@@ -72,6 +72,7 @@ class InteractionWithTokenLogpReward:
     reward: float | None = None
     parent: InteractionWithTokenLogpReward | None = None
     chat_template_type: str = "hf"
+    metadata: dict[str, Any] = field(default_factory=dict)
     trajectory_metadata: dict[str, str] = field(default_factory=dict)
     _cache: dict[str, torch.Tensor] | None = None
 
