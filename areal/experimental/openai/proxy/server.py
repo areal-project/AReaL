@@ -33,6 +33,7 @@ class StartSessionRequest(BaseModel):
     api_key: str | None = None  # Reuse a previously-issued key (refresh)
     processor_cache_group_id: str | None = None
     processor_cache_group_size: int = 1
+    metadata: dict[str, Any] | None = None
 
 
 class StartSessionResponse(BaseModel):
@@ -102,10 +103,12 @@ class SessionData:
         session_id: str,
         processor_cache: ProcessorCallCache | None = None,
         processor_cache_group_id: str | None = None,
+        metadata: dict[str, Any] | None = None,
     ):
         self.session_id = session_id
         self.processor_cache = processor_cache
         self.processor_cache_group_id = processor_cache_group_id
+        self.metadata = dict(metadata or {})
 
         self._completed = False
         self._task: InteractionCache | None = None
@@ -118,6 +121,12 @@ class SessionData:
         self._end_time = None
         self._lock = threading.Lock()
         self._processor_cache_released = False
+
+    @property
+    def generation_args(self) -> dict[str, Any]:
+        """Generation defaults for requests that omit the corresponding field."""
+        value = self.metadata.get("generation_args")
+        return value if isinstance(value, dict) else {}
 
     def update_last_access(self):
         """Update the last access time for this session."""
@@ -220,7 +229,10 @@ class SessionData:
                 ):
                     return {}
         task.apply_reward_discount(turn_discount=discount)
-        return task.export_interactions(style=style)
+        interactions = task.export_interactions(style=style)
+        for interaction in interactions.values():
+            interaction.metadata = {**self.metadata, **interaction.metadata}
+        return interactions
 
 
 # =============================================================================
@@ -334,6 +346,8 @@ def serialize_interactions(
                 "interaction_id": interaction.interaction_id,
             }
         result[key]["rollout_reward"] = interaction.rollout_reward
+        result[key]["metadata"] = dict(interaction.metadata)
+
     if tensor_store is not None:
         result = tensor_store.encode_multimodal_tensors(result)
     return serialize_value(
@@ -372,6 +386,7 @@ def deserialize_interactions(
         interaction.reward = item["reward"]
         interaction.rollout_reward = item.get("rollout_reward")
         interaction.interaction_id = item["interaction_id"]
+        interaction.metadata = dict(item.get("metadata") or {})
         result[key] = interaction
     return result
 
