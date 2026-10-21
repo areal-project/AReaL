@@ -1,0 +1,525 @@
+{
+  "date": "2026-10-19",
+  "status": "passed",
+  "branch": "feature/autopilot-elastic",
+  "scope": "Local four-GPU shared pool; tiny Qwen3 PPO with real SGLang replicas/TP and capacity settings",
+  "run": "/mnt/data/wens/areal-autopilot-elastic/elastic/joint-config-application-20261019-1792391653",
+  "source_sha256": {
+    "areal/autopilot/elastic/loop.py": "03acd85b3137a892929f6484359557196768ea5bca52c9c4992f96340a6804aa",
+    "areal/autopilot/elastic/runtime/config.py": "5521fd130206500f3e79c6ed57b68ca7b8448603c16eb95e7de583b1d1bc7b36",
+    "areal/autopilot/elastic/runtime/rollout.py": "fb94e9c54698ae81ed673c1823a5b77185ca579f19afe6499215207716798f0a",
+    "areal/autopilot/elastic/runtime/training/workers.py": "7fb8e68e951605df4113829c9b937a549105899d7554457ed0c0bccf89bdc402",
+    "examples/autopilot/elastic/fixtures/inference_service.py": "27374ebc6aad8f12dd4f13bc905fb5f6bfed93f9537c6060051935141ad3cfb8",
+    "examples/autopilot/elastic/fixtures/weight_publication.py": "640bd42e04f4b46279695912267b1cc6f0ba3fd6f51dfb0cc6bdf9980f69481f",
+    "examples/autopilot/elastic/validation/basic_policy.py": "196572a6a9ee938e8b1e610724b4df009fc1d893c1a6dfbfc80cb00809d75588",
+    "tests/test_elastic_recovery.py": "5e3d64a53bac280b1b1f5e4afb4e8bae12aad30c8ffc0674e9ba8f8111a29dfa",
+    "tests/test_elastic_ppo.py": "8d214c179dd1918888b927eab555678a94c1eba5e01233c7208bb4272b38cb45",
+    "tests/test_elastic_inference.py": "e0d5f32537f017cacbea8d253c5971b9d8d7083c297a31b59f1ca07a93ab8051"
+  },
+  "cpu": {
+    "server_passed": 474,
+    "server_skipped": 1,
+    "skip": "CUDA RNG case hidden from CPU coordinator",
+    "local_subset_passed": 337
+  },
+  "joint_apply": {
+    "successful_changes": 4,
+    "targets": [
+      {
+        "actor": {
+          "world_size": 2,
+          "profile_id": ""
+        },
+        "rollout": {
+          "model_id": "tiny-qwen3-joint-seed19",
+          "hardware_id": "baseline GPU",
+          "runtime_id": "local-sglang-v2",
+          "sampling_id": "fixed-synthetic",
+          "replicas": 1,
+          "tp": 1,
+          "max_batch_sequences": 2,
+          "max_batch_tokens": 512,
+          "kv_capacity_tokens": 1024,
+          "max_inflight_batches": 1,
+          "backend": "sglang"
+        }
+      },
+      {
+        "actor": {
+          "world_size": 1,
+          "profile_id": ""
+        },
+        "rollout": {
+          "model_id": "tiny-qwen3-joint-seed19",
+          "hardware_id": "baseline GPU",
+          "runtime_id": "local-sglang-v2",
+          "sampling_id": "fixed-synthetic",
+          "replicas": 2,
+          "tp": 1,
+          "max_batch_sequences": 3,
+          "max_batch_tokens": 1024,
+          "kv_capacity_tokens": 2048,
+          "max_inflight_batches": 1,
+          "backend": "sglang"
+        }
+      },
+      {
+        "actor": {
+          "world_size": 1,
+          "profile_id": ""
+        },
+        "rollout": {
+          "model_id": "tiny-qwen3-joint-seed19",
+          "hardware_id": "baseline GPU",
+          "runtime_id": "local-sglang-v2",
+          "sampling_id": "fixed-synthetic",
+          "replicas": 1,
+          "tp": 2,
+          "max_batch_sequences": 3,
+          "max_batch_tokens": 1024,
+          "kv_capacity_tokens": 2048,
+          "max_inflight_batches": 1,
+          "backend": "sglang"
+        }
+      },
+      {
+        "actor": {
+          "world_size": 1,
+          "profile_id": ""
+        },
+        "rollout": {
+          "model_id": "tiny-qwen3-joint-seed19",
+          "hardware_id": "baseline GPU",
+          "runtime_id": "local-sglang-v2",
+          "sampling_id": "fixed-synthetic",
+          "replicas": 1,
+          "tp": 1,
+          "max_batch_sequences": 1,
+          "max_batch_tokens": 512,
+          "kv_capacity_tokens": 1024,
+          "max_inflight_batches": 1,
+          "backend": "sglang"
+        }
+      }
+    ],
+    "generation": 4,
+    "automatic_actor_budget": "Dynamic pool size minus current Rollout GPUs; real Basic search/queue-consumption regression passed",
+    "duplicates": "Returned original receipts without restarting either role",
+    "interruption": "Injected durable receipt failure after target activation; admission stayed closed; both roles recovered source config at same checkpoint/cursor",
+    "recovery_status": "rolled_back",
+    "exact_model_adam_checks": 5,
+    "tensor_elements_per_check": [
+      4199704,
+      4199704,
+      4199704,
+      4199704,
+      4199704
+    ],
+    "checkpoint_immutable": true
+  },
+  "inference": {
+    "probes": [
+      {
+        "config": {
+          "actor": {
+            "world_size": 1,
+            "profile_id": ""
+          },
+          "rollout": {
+            "model_id": "tiny-qwen3-joint-seed19",
+            "hardware_id": "baseline GPU",
+            "runtime_id": "local-sglang-v2",
+            "sampling_id": "fixed-synthetic",
+            "replicas": 1,
+            "tp": 1,
+            "max_batch_sequences": 2,
+            "max_batch_tokens": 512,
+            "kv_capacity_tokens": 1024,
+            "max_inflight_batches": 1,
+            "backend": "sglang"
+          }
+        },
+        "version": 0,
+        "generated_tokens": 10,
+        "per_replica_tokens": [
+          4
+        ],
+        "backend_settings": [
+          {
+            "tp_size": 1,
+            "max_running_requests": 2,
+            "context_length": 512,
+            "max_prefill_tokens": 512,
+            "max_total_tokens": 1024
+          }
+        ],
+        "actor_devices": [],
+        "actor_active": false,
+        "actor_planned_devices": [
+          5
+        ],
+        "actor_search_capacity": 3,
+        "rollout_devices": [
+          4
+        ]
+      },
+      {
+        "config": {
+          "actor": {
+            "world_size": 2,
+            "profile_id": ""
+          },
+          "rollout": {
+            "model_id": "tiny-qwen3-joint-seed19",
+            "hardware_id": "baseline GPU",
+            "runtime_id": "local-sglang-v2",
+            "sampling_id": "fixed-synthetic",
+            "replicas": 1,
+            "tp": 1,
+            "max_batch_sequences": 2,
+            "max_batch_tokens": 512,
+            "kv_capacity_tokens": 1024,
+            "max_inflight_batches": 1,
+            "backend": "sglang"
+          }
+        },
+        "version": 1,
+        "generated_tokens": 32,
+        "per_replica_tokens": [
+          4
+        ],
+        "backend_settings": [
+          {
+            "tp_size": 1,
+            "max_running_requests": 2,
+            "context_length": 512,
+            "max_prefill_tokens": 512,
+            "max_total_tokens": 1024
+          }
+        ],
+        "actor_devices": [
+          5,
+          6
+        ],
+        "actor_active": true,
+        "actor_planned_devices": [
+          5,
+          6
+        ],
+        "actor_search_capacity": 3,
+        "rollout_devices": [
+          4
+        ]
+      },
+      {
+        "config": {
+          "actor": {
+            "world_size": 1,
+            "profile_id": ""
+          },
+          "rollout": {
+            "model_id": "tiny-qwen3-joint-seed19",
+            "hardware_id": "baseline GPU",
+            "runtime_id": "local-sglang-v2",
+            "sampling_id": "fixed-synthetic",
+            "replicas": 2,
+            "tp": 1,
+            "max_batch_sequences": 3,
+            "max_batch_tokens": 1024,
+            "kv_capacity_tokens": 2048,
+            "max_inflight_batches": 1,
+            "backend": "sglang"
+          }
+        },
+        "version": 1,
+        "generated_tokens": 10,
+        "per_replica_tokens": [
+          4,
+          4
+        ],
+        "backend_settings": [
+          {
+            "tp_size": 1,
+            "max_running_requests": 3,
+            "context_length": 512,
+            "max_prefill_tokens": 1024,
+            "max_total_tokens": 2048
+          },
+          {
+            "tp_size": 1,
+            "max_running_requests": 3,
+            "context_length": 512,
+            "max_prefill_tokens": 1024,
+            "max_total_tokens": 2048
+          }
+        ],
+        "actor_devices": [
+          6
+        ],
+        "actor_active": true,
+        "actor_planned_devices": [
+          6
+        ],
+        "actor_search_capacity": 2,
+        "rollout_devices": [
+          4,
+          5
+        ]
+      },
+      {
+        "config": {
+          "actor": {
+            "world_size": 1,
+            "profile_id": ""
+          },
+          "rollout": {
+            "model_id": "tiny-qwen3-joint-seed19",
+            "hardware_id": "baseline GPU",
+            "runtime_id": "local-sglang-v2",
+            "sampling_id": "fixed-synthetic",
+            "replicas": 1,
+            "tp": 2,
+            "max_batch_sequences": 3,
+            "max_batch_tokens": 1024,
+            "kv_capacity_tokens": 2048,
+            "max_inflight_batches": 1,
+            "backend": "sglang"
+          }
+        },
+        "version": 1,
+        "generated_tokens": 10,
+        "per_replica_tokens": [
+          4
+        ],
+        "backend_settings": [
+          {
+            "tp_size": 2,
+            "max_running_requests": 3,
+            "context_length": 512,
+            "max_prefill_tokens": 1024,
+            "max_total_tokens": 2048
+          }
+        ],
+        "actor_devices": [
+          6
+        ],
+        "actor_active": true,
+        "actor_planned_devices": [
+          6
+        ],
+        "actor_search_capacity": 2,
+        "rollout_devices": [
+          4,
+          5
+        ]
+      },
+      {
+        "config": {
+          "actor": {
+            "world_size": 1,
+            "profile_id": ""
+          },
+          "rollout": {
+            "model_id": "tiny-qwen3-joint-seed19",
+            "hardware_id": "baseline GPU",
+            "runtime_id": "local-sglang-v2",
+            "sampling_id": "fixed-synthetic",
+            "replicas": 1,
+            "tp": 1,
+            "max_batch_sequences": 1,
+            "max_batch_tokens": 512,
+            "kv_capacity_tokens": 1024,
+            "max_inflight_batches": 1,
+            "backend": "sglang"
+          }
+        },
+        "version": 1,
+        "generated_tokens": 10,
+        "per_replica_tokens": [
+          4
+        ],
+        "backend_settings": [
+          {
+            "tp_size": 1,
+            "max_running_requests": 1,
+            "context_length": 512,
+            "max_prefill_tokens": 512,
+            "max_total_tokens": 1024
+          }
+        ],
+        "actor_devices": [
+          5
+        ],
+        "actor_active": true,
+        "actor_planned_devices": [
+          5
+        ],
+        "actor_search_capacity": 3,
+        "rollout_devices": [
+          4
+        ]
+      },
+      {
+        "config": {
+          "actor": {
+            "world_size": 1,
+            "profile_id": ""
+          },
+          "rollout": {
+            "model_id": "tiny-qwen3-joint-seed19",
+            "hardware_id": "baseline GPU",
+            "runtime_id": "local-sglang-v2",
+            "sampling_id": "fixed-synthetic",
+            "replicas": 1,
+            "tp": 1,
+            "max_batch_sequences": 1,
+            "max_batch_tokens": 512,
+            "kv_capacity_tokens": 1024,
+            "max_inflight_batches": 1,
+            "backend": "sglang"
+          }
+        },
+        "version": 1,
+        "generated_tokens": 10,
+        "per_replica_tokens": [
+          4
+        ],
+        "backend_settings": [
+          {
+            "tp_size": 1,
+            "max_running_requests": 1,
+            "context_length": 512,
+            "max_prefill_tokens": 512,
+            "max_total_tokens": 1024
+          }
+        ],
+        "actor_devices": [
+          5
+        ],
+        "actor_active": true,
+        "actor_planned_devices": [
+          5
+        ],
+        "actor_search_capacity": 3,
+        "rollout_devices": [
+          4
+        ]
+      },
+      {
+        "config": {
+          "actor": {
+            "world_size": 1,
+            "profile_id": ""
+          },
+          "rollout": {
+            "model_id": "tiny-qwen3-joint-seed19",
+            "hardware_id": "baseline GPU",
+            "runtime_id": "local-sglang-v2",
+            "sampling_id": "fixed-synthetic",
+            "replicas": 1,
+            "tp": 1,
+            "max_batch_sequences": 1,
+            "max_batch_tokens": 512,
+            "kv_capacity_tokens": 1024,
+            "max_inflight_batches": 1,
+            "backend": "sglang"
+          }
+        },
+        "version": 3,
+        "generated_tokens": 32,
+        "per_replica_tokens": [
+          4
+        ],
+        "backend_settings": [
+          {
+            "tp_size": 1,
+            "max_running_requests": 1,
+            "context_length": 512,
+            "max_prefill_tokens": 512,
+            "max_total_tokens": 1024
+          }
+        ],
+        "actor_devices": [
+          5
+        ],
+        "actor_active": true,
+        "actor_planned_devices": [
+          5
+        ],
+        "actor_search_capacity": 3,
+        "rollout_devices": [
+          4
+        ]
+      }
+    ],
+    "weight_check": "Exact HF comparison of embedding/down-projection probes; TP rank-zero shards via native metadata, every backend reload/version, real generation",
+    "verification_limit": "Does not compare all tensors or all TP rank values"
+  },
+  "progress": {
+    "final_weight_version": 3,
+    "samples": 3,
+    "effective_tokens": 96,
+    "training_replayed": false
+  },
+  "cleanup": {
+    "containers_before_cleanup": {
+      "joint-config-application-20261019-1792391653": {
+        "status": "exited",
+        "exit_code": 0
+      }
+    },
+    "only_owned_validation_containers_removed": true,
+    "consumer_fence_reacquired": true,
+    "gpu_locks_reacquired": true,
+    "checkpoint_cursor_matches_queue": true,
+    "queue_counts": {
+      "committed": 3
+    },
+    "recovery_views_clean": true,
+    "gpus": [
+      {
+        "index": 0,
+        "memory_mib": 0
+      },
+      {
+        "index": 1,
+        "memory_mib": 0
+      },
+      {
+        "index": 2,
+        "memory_mib": 0
+      },
+      {
+        "index": 3,
+        "memory_mib": 0
+      },
+      {
+        "index": 4,
+        "memory_mib": 0
+      },
+      {
+        "index": 5,
+        "memory_mib": 0
+      },
+      {
+        "index": 6,
+        "memory_mib": 0
+      },
+      {
+        "index": 7,
+        "memory_mib": 0
+      }
+    ],
+    "free_bytes": 22381846528,
+    "running_containers": [
+      "autopilot-swe-control-plane"
+    ]
+  },
+  "limits": [
+    "Fixed model/runtime/sampling identity; one local cooperative GPU pool",
+    "Whole-episode gate, removed sessions and one inflight batch; no staleness=2 asynchronous switching",
+    "Actor v2 FSDP pure-DP only; no Archon/Megatron execution claim",
+    "Explicit joint config application verified; live joint planning and policy bundle activation pending",
+    "Synthetic PPO does not establish training quality or Tau2 cost savings"
+  ]
+}

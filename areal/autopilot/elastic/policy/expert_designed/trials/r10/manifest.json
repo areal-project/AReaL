@@ -1,0 +1,119 @@
+{
+  "schema_version": 1,
+  "id": "r10",
+  "scope": "Conditional four-problem Verified TEST training trial; not SWE generalization evaluation",
+  "profiles": {
+    "hardware": {
+      "name": "gpu-baseline",
+      "sha256": "a1de504e16db7fabcf54e3b3895e3477184d278da337052e58c1e185030bcd10"
+    },
+    "system": {
+      "name": "gpu-baseline-8gpu-r10",
+      "sha256": "5ca6ce81bcdda660da99077194b379321f7446828fc18c441a942e223f24e74d"
+    },
+    "model": {
+      "name": "qwen3-30b-a3b",
+      "sha256": "cc8f2bd9d22b6dff095d26fd0cc5073e2b671926dd272ce99ba83e7fefed43e5"
+    },
+    "actor": {
+      "name": "fsdp-dp4-offload",
+      "sha256": "5b2deecc8e1679f1eeb27e6bfdb9fec5b515e23285480a4dc08496d36a05e9e8"
+    },
+    "rollout": {
+      "name": "sglang-dp2-tp2",
+      "sha256": "381060cb8efdd4fa548362305aadbbec97d7ebb2ffd3fd06ef05c3462e5498b7"
+    }
+  },
+  "execution": {
+    "actor_devices": [
+      "gpu4",
+      "gpu5",
+      "gpu6",
+      "gpu7"
+    ],
+    "rollout_devices": [
+      "gpu0",
+      "gpu1",
+      "gpu2",
+      "gpu3"
+    ]
+  },
+  "data": {
+    "groups": {
+      "path": "workload/groups.jsonl.gz",
+      "sha256": "797f9013fd5519f8cdc05af8ea01f7b5097dbd8038d025a9966d1e7c523b9211"
+    },
+    "workload": {
+      "path": "workload.json",
+      "sha256": "3ad55f7d7fd9dbdb5b825d271b6a5b77c06b3b2922c69f88eec1e51ac72c2941"
+    },
+    "group_observations": {
+      "path": "observations/groups.jsonl",
+      "sha256": "68cbfc1a8379acb72c996d74c2fe1f06269cba7acff3f20196a31cdb408f9ad4"
+    },
+    "sample_observations": {
+      "path": "observations/samples.jsonl",
+      "sha256": "95d32853a3646170e77caae9c97f154a28d0ef70f6ebf296b5addabd75a31711"
+    },
+    "request_observations": {
+      "path": "observations/requests.jsonl",
+      "sha256": "0c5f7372d22760592b22a4c1961d9412315c4bbb346c5b25650e6c80aee3e465"
+    },
+    "tool_observations": {
+      "path": "observations/tools.jsonl",
+      "sha256": "5457edd6bad3698733c09fd1a4e0bf68de25b36b8cc851cb414b9fe4fe639772"
+    },
+    "actor_observations": {
+      "path": "observations/actor.jsonl",
+      "sha256": "76b922db1749d39b33c679041162ada22663891076b7e229cb63e7f85c29d57b"
+    },
+    "batch_observations": {
+      "path": "observations/batches.jsonl",
+      "sha256": "5a7d2ce1fa6bf17f395a46ab31fe877ca8306268d026832fb60bd661f3de8d66"
+    },
+    "control_observations": {
+      "path": "observations/control.json",
+      "sha256": "a9509a334aff39537f7d13be2404cd39bfccaa3ef0899cf2f85f4593f2da0719"
+    },
+    "observed_timeline": {
+      "path": "observations/timeline.json",
+      "sha256": "0d6de2f07cb13c9703ecc529095cdd309d20175a422c066d8ac128d4f41c59ab"
+    },
+    "calibration": {
+      "path": "calibration.json",
+      "sha256": "615105140c67375e2917d71c4622b6fa42ce0aed56d69c833d5c8c4a3d3a9466"
+    },
+    "validation": {
+      "path": "validation.json",
+      "sha256": "4b83b65ab26d64616b285ed109809147f792112d680786a1a284c6b2b4fc2314"
+    },
+    "sources": {
+      "path": "sources.json",
+      "sha256": "1dd45f36a56b8de39d474c6a1ec5bfbfbda7eb143446b3780499d86c8b484228"
+    },
+    "migration": {
+      "path": "migration.json",
+      "sha256": "c58bfe3284df91c68180d416638ceb1090e8e4bae34be754549da697924a2344"
+    }
+  },
+  "compatible_implementations": [
+    {
+      "code_revision": "f4e4d10fc25ea03858808ea1540e97ba7d552a5e1efbb77665519449ac28ed08",
+      "numerical_environment": {
+        "numpy": "2.5.4"
+      }
+    },
+    {
+      "code_revision": "f4e4d10fc25ea03858808ea1540e97ba7d552a5e1efbb77665519449ac28ed08",
+      "numerical_environment": {
+        "numpy": "1.26.4"
+      }
+    },
+    {
+      "code_revision": "1a80cf1ecb9865e7e3d5c75d429991c7a7e3f3ee7a9c42a23f93627b2bc89a25",
+      "numerical_environment": {
+        "numpy": "1.26.4"
+      }
+    }
+  ]
+}

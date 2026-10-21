@@ -1,0 +1,136 @@
+{
+  "schema": "areal-swe-r10-config-reference-v1",
+  "scope": "Configuration and behavior reference, not a standalone launch bundle. Original trial-local runtime adapters are not included.",
+  "baseline": {
+    "attempt": "qwen3-swe-trial-20261019-r10",
+    "date_hk": "2026-10-19",
+    "hardware": "8 baseline GPUs; four actor GPUs and four rollout GPUs on one Linux host",
+    "areal_base_commit": "8aaafd1efebdef9ab59e5a0ac94196c630885992",
+    "runtime_image_tag": "ghcr.io/areal-project/areal-runtime:v2.1.0-sglang",
+    "runtime_image_digest": null,
+    "pytorch_observed": "2.9.1",
+    "transformers_observed_major": 5,
+    "exact_environment_lock_included": false,
+    "model": "Qwen/Qwen3-30B-A3B",
+    "model_revision": "ad44e777bcd18fa416d9da3bd8f70d33ebb85d39",
+    "agent_commit": "f144900d5e0a019bf5381b624c442b49999ffa4d",
+    "aenvironment_commit": "667f743428d358f4fb84857835d447cd1d9b31ba"
+  },
+  "paths_replaced": [
+    "cluster.fileroot",
+    "cluster.name_resolve.nfs_record_root",
+    "actor.path",
+    "train_dataset.path",
+    "valid_dataset.path"
+  ],
+  "effective_defaults_from_base_commit": {
+    "actor.pad_to_maximum": false,
+    "dynamic_bs": false,
+    "sglang.enable_dp_attention": false,
+    "sglang.enable_ep_moe": false,
+    "sglang.dp_size": 1,
+    "sglang.ep_size": 1
+  },
+  "process_environment": {
+    "AWEX_WU_USE_GROUP": "0",
+    "NCCL_CUMEM_ENABLE": "0",
+    "NCCL_DEBUG": "INFO",
+    "OMP_NUM_THREADS": "4",
+    "TOKENIZERS_PARALLELISM": "false",
+    "WANDB_MODE": "disabled",
+    "HF_HUB_OFFLINE": "1",
+    "TRANSFORMERS_OFFLINE": "1"
+  },
+  "external_runtime_contract": {
+    "original_entrypoint": "trial.py:main -> PPOTrainer(PPOConfig, train_dataset=constructed_dataset)",
+    "workflow": "trial.SandboxWorkflow",
+    "actor_class": "trial_engine.TrialFSDPPPOActor",
+    "prefix_matcher": "trial_prefix.prefix_matcher",
+    "dataset_records": 64,
+    "dataset_task_order": [
+      "pytest-dev__pytest-7432",
+      "django__django-10914",
+      "astropy__astropy-14365",
+      "scikit-learn__scikit-learn-13496"
+    ],
+    "dataset_order": "manifest task order repeated 16 times, shuffle=false; rejected groups trigger more sampling through cycle_dataloader",
+    "dynamic_batch": "collect four accepted groups for every update; do not count rejected groups as completed training groups",
+    "context_guard": {
+      "last_per_call_total_tokens_gte": 10000,
+      "additional_message_encoding": "UTF-8 JSON bytes, excluding already-counted prior assistant response",
+      "completion_and_framing_reserve": 4608,
+      "next_request_limit": 16384,
+      "on_limit": "stop new requests, score current live patch, preserve previous concat tokens"
+    },
+    "grading_application": "existing_worktree_no_reapply",
+    "max_agent_turns": 24,
+    "cleanup": "independent pod-deletion verification after each sample, including failed/cancelled work; final ownership-based cleanup"
+  },
+  "observed_baseline_results": {
+    "steps": 16,
+    "training_groups": 64,
+    "training_samples": 256,
+    "optimizer_rank_records": 64,
+    "finite_successful_updates": 16,
+    "nonzero_gradient_steps": 13,
+    "nonconstant_training_reward_groups": 20,
+    "mean_consumed_training_reward": 0.2109375,
+    "first_8_steps_reward": 0.2109375,
+    "last_8_steps_reward": 0.2109375,
+    "all_graded_samples": 300,
+    "all_graded_reward_histogram": {
+      "0.0": 243,
+      "1.0": 57
+    },
+    "grading_failures_rejected": 8,
+    "cancelled_prefetch_samples": 16,
+    "context_budget_rate_among_graded": 0.1,
+    "weight_versions_completed": [
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+      9,
+      10,
+      11,
+      12,
+      13,
+      14,
+      15,
+      16
+    ],
+    "awex_after_nccl_events": 128,
+    "main_loop_seconds_including_save": 1809.49211,
+    "phase_seconds": {
+      "train": 892.864924,
+      "wait": 535.2501079999998,
+      "other": 2.2082340000004876,
+      "logp": 63.146650999999636,
+      "adv": 16.58917400000007,
+      "save": 157.3497119999999,
+      "sync": 141.83683599999972
+    },
+    "checkpoint_audit": "safetensors headers, index coverage, data ranges and dtype/element totals passed; no reload evaluation",
+    "reference_validation": "not run"
+  },
+  "archived_evidence_sha256": {
+    "trial.yaml": "4c49ab784110040c367a72c4b3dcd96e2b615db8779fd21e5522c9a2086420a8",
+    "agent-config.yaml": "c5255a527eb47de1740188cf5aee8233a6bd9c979d90690500064bbe43df4546",
+    "dataset-manifest.json": "8cf526d88bc581d300db56d72bd81664cd237712fd3cd3a9c45653c24ae87e35",
+    "summary.json": "662888363b0054609e65de726d0c77137a8e73819cbbef109c50668399a2ecfa",
+    "reward-curve.json": "e4833640725126db557b0c7bb381a55a1f16adec81ffa7d98060925f650a0d54",
+    "actual-timeline.json": "b8b17c8e7aa22a6f6698eb749158bec3a224a17c8cf5990652de08290303d701",
+    "checkpoint-manifest.json": "2b511a43808f8b93b58918ad95a46ef776c6b6033bc8d495690ab20fb81c677d",
+    "trial_engine.py": "7e930643ff53ce9a1e326deea662705c8909e381ce228cc7f149f90de6b58a79",
+    "trial_awex_meta.py": "8a235747e54325cdfbab735cd17f8f2211ab75a1bb3c0f807215f9bdb06f36cc",
+    "trial_awex_runtime.py": "0071a70a7eb3dea833d5f4d14c07b7984ca91d49a0bda62b9b4ede33b4348a74",
+    "trial_prefix.py": "f669ec14903865380396736a6c3bd91cafb6d5c97efefcc287461bc446e1a46f",
+    "sitecustomize.py": "3aad3d119399f0975417556c315055652266743ad1ffe50ba548d27685a6abd3",
+    "agent_worker.py": "8300400e811effe61e3820ee192082687d95e2509032a866ac1c6730cecf4a30"
+  },
+  "source_note": "Hashes identify original local evidence; files other than the two configs and normalized dataset manifest are not bundled. Machine paths, SSH endpoints, credentials, raw episodes and model weights are excluded."
+}

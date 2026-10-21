@@ -1,0 +1,1637 @@
+{
+  "scenario": "Same supplied actor workload for all trials, not inferred from prompt batch size",
+  "trials": {
+    "S031": {
+      "stages_seconds": {
+        "recompute_logp": 2.167193684827285,
+        "compute_advantage": 0.00020537731282051282,
+        "train_step": 6.04821639935023
+      },
+      "total_actor_seconds": 8.215615461490335,
+      "analytical_details_seconds": {
+        "recompute_logp": {
+          "compute": 1.2232887447968441,
+          "communication_exposed": 0.35285211689572643,
+          "pipeline_bubble": 0.5910528231347141
+        },
+        "train_step_before_aggregate_calibration": {
+          "compute": 3.6698662343905326,
+          "communication_exposed": 0.7057042337914529,
+          "pipeline_bubble": 1.6408389255682445,
+          "optimizer": 0.00973626,
+          "gradient_sync_exposed": 0.0147098304,
+          "parameter_gather": 0.007360915200000001
+        }
+      },
+      "engine_phases_before_calibration_seconds": {
+        "forward_backward_schedule": 6.01640939375023,
+        "optimizer_step_and_sync": 0.0318070056
+      },
+      "packing": {
+        "exact_lengths": false,
+        "exact_dispatch": false,
+        "train_microbatches_per_rank": [
+          8
+        ],
+        "logprob_microbatches_per_rank": 8,
+        "global_train_compute_token_slots": 1048576,
+        "global_sequence_tokens": 524288,
+        "global_loss_tokens": 131072
+      },
+      "pipeline_layers": [
+        11,
+        13,
+        13,
+        11
+      ],
+      "communication_placement": {
+        "ranks_per_pp_stage": 8,
+        "cp_rank_span": 2,
+        "assumption": "Contiguous ranks per node and backend default mesh; DP may stay inside one PP-stage node; override bandwidth for other placements",
+        "group_gbps_overrides": {}
+      },
+      "static_memory_lower_bound_gb_per_pipeline_stage": [
+        18.174587136,
+        20.375836416,
+        20.375836416,
+        18.174587136
+      ],
+      "static_memory_exceeds_capacity": false,
+      "assumptions": [
+        "Sequence distribution/DP packing inferred from summary statistics; exact lengths are optional",
+        "Unknown atomic trajectory grouping: dispatch uses a per-sequence proxy, not exact DP packing/feasibility; multi-turn trajectories can contain multiple rows",
+        "Synchronized engine microbatch counts inferred, not read from rank logs",
+        "Uniform expected MoE routing with explicit imbalance prior; no per-expert counters required",
+        "Reference group placement unless group_gbps supplied; GPU model alone does not specify network",
+        "Forward/backward and overlap are analytical; default AReaL traces do not identify each kernel",
+        "Steady state only: excludes initialization, compile warmup, checkpoint, refit and rollout",
+        "Static memory is a lower bound, not an OOM guarantee",
+        "PP fill/drain uses a service-time envelope; no exact 1F1B launch trace assumed",
+        "Expert dispatcher=alltoall; source config, not inferred from GPU count",
+        "Screenshot template: unspecified checkpoint/PPO/logprob options use ActorConfig defaults; supply --actor-overrides or resolved --config"
+      ],
+      "config": {
+        "backend": "megatron",
+        "parallel": {
+          "dp": 4,
+          "tp": 2,
+          "pp": 4,
+          "cp": 1,
+          "ep": 4,
+          "etp": 1
+        },
+        "max_tokens_per_mb": 32768,
+        "n_mbs": 1,
+        "n_mbs_divisor": 1,
+        "granularity": 1,
+        "packing_algorithm": "ffd",
+        "pad_to_maximum": true,
+        "dtype": "bfloat16",
+        "gradient_checkpointing": false,
+        "checkpoint_recompute_fraction": 1.0,
+        "checkpoint_note": "Full layer recomputation when enabled",
+        "expert_dispatcher": "alltoall",
+        "reshard_after_forward": false,
+        "reshard_head_after_forward": false,
+        "ppo_n_minibatches": 1,
+        "recompute_logprob": true,
+        "use_decoupled_loss": false,
+        "prox_logp_method": "recompute",
+        "distributed_optimizer": true,
+        "grad_bytes": 4,
+        "overlap_grad_reduce": false,
+        "compile": false,
+        "enable_tree_training": false,
+        "pipeline_layers": null
+      },
+      "workload_stats": {
+        "n_seqs": 128,
+        "sequence_tokens": 524288,
+        "max_seq_len": 8192,
+        "min_seq_len": 1024,
+        "loss_tokens": 131072,
+        "outer_padded_tokens": 1048576,
+        "sequence_lengths": null,
+        "train_microbatches": null,
+        "trajectory_group_sizes": null,
+        "trajectory_dispatch_weights": null,
+        "per_dp_sequence_lengths": null
+      },
+      "hardware": {
+        "name": "gpu_reference",
+        "bf16_tflops": 989.5,
+        "hbm_gbps": 4800,
+        "intra_node_gbps": 450,
+        "inter_node_gbps": 50,
+        "gpus_per_node": 8,
+        "memory_gb": 141,
+        "intra_latency_us": 3,
+        "inter_latency_us": 12
+      },
+      "efficiency_priors": {
+        "dense": 0.45,
+        "moe": 0.28,
+        "attention": 0.3,
+        "hbm": 0.65,
+        "network": 0.65,
+        "moe_imbalance": 1.15,
+        "kernel_launch_us": 5.0,
+        "fsdp_overlap": 0.5,
+        "ep_overlap": 0.25
+      },
+      "calibration": {
+        "train_scale": 1.0,
+        "note": "Analytical priors; no matching public fit applied",
+        "independent_stage_validation": false
+      },
+      "sensitivity": {
+        "kind": "Scenario envelope, NOT a confidence interval or guaranteed error bound",
+        "scenarios_seconds": {
+          "nominal": {
+            "recompute_logp": 2.167193684827285,
+            "compute_advantage": 0.00020537731282051282,
+            "train_step": 6.04821639935023
+          },
+          "slower_effective_rates": {
+            "recompute_logp": 2.8610799963030464,
+            "compute_advantage": 0.00020537731282051282,
+            "train_step": 7.9765453620669735
+          },
+          "faster_effective_rates": {
+            "recompute_logp": 1.7508618979418278,
+            "compute_advantage": 0.00020537731282051282,
+            "train_step": 4.891219021720184
+          },
+          "bounded_tail_lengths": {
+            "recompute_logp": 2.3188501220784756,
+            "compute_advantage": 0.00020537731282051282,
+            "train_step": 6.503185711103802
+          }
+        },
+        "unavailable_scenarios": {},
+        "range_seconds": {
+          "recompute_logp": [
+            1.7508618979418278,
+            2.8610799963030464
+          ],
+          "compute_advantage": [
+            0.00020537731282051282,
+            0.00020537731282051282
+          ],
+          "train_step": [
+            4.891219021720184,
+            7.9765453620669735
+          ]
+        }
+      }
+    },
+    "S029": {
+      "stages_seconds": {
+        "recompute_logp": 1.6322321556168082,
+        "compute_advantage": 0.00020537731282051282,
+        "train_step": 5.46791833983504
+      },
+      "total_actor_seconds": 7.100355872764669,
+      "analytical_details_seconds": {
+        "recompute_logp": {
+          "compute": 0.6016949120951549,
+          "communication_exposed": 1.0305372435216533,
+          "pipeline_bubble": 0.0
+        },
+        "train_step_before_aggregate_calibration": {
+          "compute": 1.8050847362854645,
+          "communication_exposed": 3.653659288472652,
+          "pipeline_bubble": 0.0,
+          "optimizer": 0.009174315076923076,
+          "gradient_sync_exposed": 0.0,
+          "parameter_gather": 0.0
+        }
+      },
+      "engine_phases_before_calibration_seconds": {
+        "forward_backward_schedule": 5.458744024758117,
+        "optimizer_step_and_sync": 0.009174315076923076
+      },
+      "packing": {
+        "exact_lengths": false,
+        "exact_dispatch": false,
+        "train_microbatches_per_rank": [
+          5
+        ],
+        "logprob_microbatches_per_rank": 5,
+        "global_train_compute_token_slots": 655360,
+        "global_sequence_tokens": 524288,
+        "global_loss_tokens": 131072
+      },
+      "pipeline_layers": [
+        48
+      ],
+      "communication_placement": {
+        "ranks_per_pp_stage": 32,
+        "cp_rank_span": 8,
+        "assumption": "Contiguous ranks per node and backend default mesh; DP may stay inside one PP-stage node; override bandwidth for other placements",
+        "group_gbps_overrides": {}
+      },
+      "static_memory_lower_bound_gb_per_pipeline_stage": [
+        15.266060288
+      ],
+      "static_memory_exceeds_capacity": false,
+      "assumptions": [
+        "Sequence distribution/DP packing inferred from summary statistics; exact lengths are optional",
+        "Unknown atomic trajectory grouping: dispatch uses a per-sequence proxy, not exact DP packing/feasibility; multi-turn trajectories can contain multiple rows",
+        "Synchronized engine microbatch counts inferred, not read from rank logs",
+        "Uniform expected MoE routing with explicit imbalance prior; no per-expert counters required",
+        "Reference group placement unless group_gbps supplied; GPU model alone does not specify network",
+        "Forward/backward and overlap are analytical; default AReaL traces do not identify each kernel",
+        "Steady state only: excludes initialization, compile warmup, checkpoint, refit and rollout",
+        "Static memory is a lower bound, not an OOM guarantee",
+        "No public Archon actor timing labels: backend transfer is unvalidated",
+        "Current SequentialRunner FSDP gradient reduce-scatter runs per engine microbatch; parameter AG and RS share an overlap budget",
+        "Parameter gather cache modeled within a phase; cross-phase retained unsharded weights can reduce the first gather",
+        "Expert dispatcher=alltoall; source config, not inferred from GPU count",
+        "Screenshot template: unspecified checkpoint/PPO/logprob options use ActorConfig defaults; supply --actor-overrides or resolved --config"
+      ],
+      "config": {
+        "backend": "archon",
+        "parallel": {
+          "dp": 4,
+          "tp": 4,
+          "pp": 1,
+          "cp": 2,
+          "ep": 8,
+          "etp": 1
+        },
+        "max_tokens_per_mb": 32768,
+        "n_mbs": 1,
+        "n_mbs_divisor": 1,
+        "granularity": 1,
+        "packing_algorithm": "ffd",
+        "pad_to_maximum": true,
+        "dtype": "bfloat16",
+        "gradient_checkpointing": false,
+        "checkpoint_recompute_fraction": 0.25,
+        "checkpoint_note": "Selective checkpoint recompute fraction is an analytical approximation; override if known",
+        "expert_dispatcher": "alltoall",
+        "reshard_after_forward": true,
+        "reshard_head_after_forward": false,
+        "ppo_n_minibatches": 1,
+        "recompute_logprob": true,
+        "use_decoupled_loss": false,
+        "prox_logp_method": "recompute",
+        "distributed_optimizer": true,
+        "grad_bytes": 4,
+        "overlap_grad_reduce": false,
+        "compile": false,
+        "enable_tree_training": false,
+        "pipeline_layers": null
+      },
+      "workload_stats": {
+        "n_seqs": 128,
+        "sequence_tokens": 524288,
+        "max_seq_len": 8192,
+        "min_seq_len": 1024,
+        "loss_tokens": 131072,
+        "outer_padded_tokens": 1048576,
+        "sequence_lengths": null,
+        "train_microbatches": null,
+        "trajectory_group_sizes": null,
+        "trajectory_dispatch_weights": null,
+        "per_dp_sequence_lengths": null
+      },
+      "hardware": {
+        "name": "gpu_reference",
+        "bf16_tflops": 989.5,
+        "hbm_gbps": 4800,
+        "intra_node_gbps": 450,
+        "inter_node_gbps": 50,
+        "gpus_per_node": 8,
+        "memory_gb": 141,
+        "intra_latency_us": 3,
+        "inter_latency_us": 12
+      },
+      "efficiency_priors": {
+        "dense": 0.45,
+        "moe": 0.28,
+        "attention": 0.3,
+        "hbm": 0.65,
+        "network": 0.65,
+        "moe_imbalance": 1.15,
+        "kernel_launch_us": 5.0,
+        "fsdp_overlap": 0.5,
+        "ep_overlap": 0.25
+      },
+      "calibration": {
+        "train_scale": 1.0,
+        "note": "Analytical priors; no matching public fit applied",
+        "independent_stage_validation": false
+      },
+      "sensitivity": {
+        "kind": "Scenario envelope, NOT a confidence interval or guaranteed error bound",
+        "scenarios_seconds": {
+          "nominal": {
+            "recompute_logp": 1.6322321556168082,
+            "compute_advantage": 0.00020537731282051282,
+            "train_step": 5.46791833983504
+          },
+          "slower_effective_rates": {
+            "recompute_logp": 2.5557172769542236,
+            "compute_advantage": 0.00020537731282051282,
+            "train_step": 8.430706889816516
+          },
+          "faster_effective_rates": {
+            "recompute_logp": 1.3138827860729339,
+            "compute_advantage": 0.00020537731282051282,
+            "train_step": 4.3974703196218785
+          },
+          "bounded_tail_lengths": {
+            "recompute_logp": 1.668048047210704,
+            "compute_advantage": 0.00020537731282051282,
+            "train_step": 5.575366014616727
+          }
+        },
+        "unavailable_scenarios": {},
+        "range_seconds": {
+          "recompute_logp": [
+            1.3138827860729339,
+            2.5557172769542236
+          ],
+          "compute_advantage": [
+            0.00020537731282051282,
+            0.00020537731282051282
+          ],
+          "train_step": [
+            4.3974703196218785,
+            8.430706889816516
+          ]
+        }
+      }
+    },
+    "S026": {
+      "stages_seconds": {
+        "recompute_logp": 2.411528045569982,
+        "compute_advantage": 0.00020067216410256408,
+        "train_step": 9.044648346186868
+      },
+      "total_actor_seconds": 11.456377063920952,
+      "analytical_details_seconds": {
+        "recompute_logp": {
+          "compute": 1.1804558686168865,
+          "communication_exposed": 1.2310721769530955,
+          "pipeline_bubble": 0.0
+        },
+        "train_step_before_aggregate_calibration": {
+          "compute": 3.5413676058506596,
+          "communication_exposed": 5.494106425259286,
+          "pipeline_bubble": 0.0,
+          "optimizer": 0.009174315076923076,
+          "gradient_sync_exposed": 0.0,
+          "parameter_gather": 0.0
+        }
+      },
+      "engine_phases_before_calibration_seconds": {
+        "forward_backward_schedule": 9.035474031109946,
+        "optimizer_step_and_sync": 0.009174315076923076
+      },
+      "packing": {
+        "exact_lengths": false,
+        "exact_dispatch": false,
+        "train_microbatches_per_rank": [
+          1
+        ],
+        "logprob_microbatches_per_rank": 1,
+        "global_train_compute_token_slots": 1048576,
+        "global_sequence_tokens": 524288,
+        "global_loss_tokens": 131072
+      },
+      "pipeline_layers": [
+        48
+      ],
+      "communication_placement": {
+        "ranks_per_pp_stage": 32,
+        "cp_rank_span": 1,
+        "assumption": "Contiguous ranks per node and backend default mesh; DP may stay inside one PP-stage node; override bandwidth for other placements",
+        "group_gbps_overrides": {}
+      },
+      "static_memory_lower_bound_gb_per_pipeline_stage": [
+        15.266060288
+      ],
+      "static_memory_exceeds_capacity": false,
+      "assumptions": [
+        "Sequence distribution/DP packing inferred from summary statistics; exact lengths are optional",
+        "Unknown atomic trajectory grouping: dispatch uses a per-sequence proxy, not exact DP packing/feasibility; multi-turn trajectories can contain multiple rows",
+        "Synchronized engine microbatch counts inferred, not read from rank logs",
+        "Uniform expected MoE routing with explicit imbalance prior; no per-expert counters required",
+        "Reference group placement unless group_gbps supplied; GPU model alone does not specify network",
+        "Forward/backward and overlap are analytical; default AReaL traces do not identify each kernel",
+        "Steady state only: excludes initialization, compile warmup, checkpoint, refit and rollout",
+        "Static memory is a lower bound, not an OOM guarantee",
+        "No public Archon actor timing labels: backend transfer is unvalidated",
+        "Current SequentialRunner FSDP gradient reduce-scatter runs per engine microbatch; parameter AG and RS share an overlap budget",
+        "Parameter gather cache modeled within a phase; cross-phase retained unsharded weights can reduce the first gather",
+        "Expert dispatcher=alltoall; source config, not inferred from GPU count",
+        "Screenshot template: unspecified checkpoint/PPO/logprob options use ActorConfig defaults; supply --actor-overrides or resolved --config"
+      ],
+      "config": {
+        "backend": "archon",
+        "parallel": {
+          "dp": 32,
+          "tp": 1,
+          "pp": 1,
+          "cp": 1,
+          "ep": 1,
+          "etp": 1
+        },
+        "max_tokens_per_mb": 32768,
+        "n_mbs": 1,
+        "n_mbs_divisor": 1,
+        "granularity": 1,
+        "packing_algorithm": "ffd",
+        "pad_to_maximum": true,
+        "dtype": "bfloat16",
+        "gradient_checkpointing": false,
+        "checkpoint_recompute_fraction": 0.25,
+        "checkpoint_note": "Selective checkpoint recompute fraction is an analytical approximation; override if known",
+        "expert_dispatcher": "alltoall",
+        "reshard_after_forward": true,
+        "reshard_head_after_forward": false,
+        "ppo_n_minibatches": 1,
+        "recompute_logprob": true,
+        "use_decoupled_loss": false,
+        "prox_logp_method": "recompute",
+        "distributed_optimizer": true,
+        "grad_bytes": 4,
+        "overlap_grad_reduce": false,
+        "compile": false,
+        "enable_tree_training": false,
+        "pipeline_layers": null
+      },
+      "workload_stats": {
+        "n_seqs": 128,
+        "sequence_tokens": 524288,
+        "max_seq_len": 8192,
+        "min_seq_len": 1024,
+        "loss_tokens": 131072,
+        "outer_padded_tokens": 1048576,
+        "sequence_lengths": null,
+        "train_microbatches": null,
+        "trajectory_group_sizes": null,
+        "trajectory_dispatch_weights": null,
+        "per_dp_sequence_lengths": null
+      },
+      "hardware": {
+        "name": "gpu_reference",
+        "bf16_tflops": 989.5,
+        "hbm_gbps": 4800,
+        "intra_node_gbps": 450,
+        "inter_node_gbps": 50,
+        "gpus_per_node": 8,
+        "memory_gb": 141,
+        "intra_latency_us": 3,
+        "inter_latency_us": 12
+      },
+      "efficiency_priors": {
+        "dense": 0.45,
+        "moe": 0.28,
+        "attention": 0.3,
+        "hbm": 0.65,
+        "network": 0.65,
+        "moe_imbalance": 1.15,
+        "kernel_launch_us": 5.0,
+        "fsdp_overlap": 0.5,
+        "ep_overlap": 0.25
+      },
+      "calibration": {
+        "train_scale": 1.0,
+        "note": "Analytical priors; no matching public fit applied",
+        "independent_stage_validation": false
+      },
+      "sensitivity": {
+        "kind": "Scenario envelope, NOT a confidence interval or guaranteed error bound",
+        "scenarios_seconds": {
+          "nominal": {
+            "recompute_logp": 2.411528045569982,
+            "compute_advantage": 0.00020067216410256408,
+            "train_step": 9.044648346186868
+          },
+          "slower_effective_rates": {
+            "recompute_logp": 3.9823625780806347,
+            "compute_advantage": 0.00020067216410256408,
+            "train_step": 14.357696575185493
+          },
+          "faster_effective_rates": {
+            "recompute_logp": 1.9353276549831648,
+            "compute_advantage": 0.00020067216410256408,
+            "train_step": 7.255720395546417
+          },
+          "bounded_tail_lengths": {
+            "recompute_logp": 2.5404486672489712,
+            "compute_advantage": 0.00020067216410256408,
+            "train_step": 9.431410211223836
+          }
+        },
+        "unavailable_scenarios": {},
+        "range_seconds": {
+          "recompute_logp": [
+            1.9353276549831648,
+            3.9823625780806347
+          ],
+          "compute_advantage": [
+            0.00020067216410256408,
+            0.00020067216410256408
+          ],
+          "train_step": [
+            7.255720395546417,
+            14.357696575185493
+          ]
+        }
+      }
+    },
+    "S030": {
+      "stages_seconds": {
+        "recompute_logp": 2.167193684827285,
+        "compute_advantage": 0.00020537731282051282,
+        "train_step": 6.04821639935023
+      },
+      "total_actor_seconds": 8.215615461490335,
+      "analytical_details_seconds": {
+        "recompute_logp": {
+          "compute": 1.2232887447968441,
+          "communication_exposed": 0.35285211689572643,
+          "pipeline_bubble": 0.5910528231347141
+        },
+        "train_step_before_aggregate_calibration": {
+          "compute": 3.6698662343905326,
+          "communication_exposed": 0.7057042337914529,
+          "pipeline_bubble": 1.6408389255682445,
+          "optimizer": 0.00973626,
+          "gradient_sync_exposed": 0.0147098304,
+          "parameter_gather": 0.007360915200000001
+        }
+      },
+      "engine_phases_before_calibration_seconds": {
+        "forward_backward_schedule": 6.01640939375023,
+        "optimizer_step_and_sync": 0.0318070056
+      },
+      "packing": {
+        "exact_lengths": false,
+        "exact_dispatch": false,
+        "train_microbatches_per_rank": [
+          8
+        ],
+        "logprob_microbatches_per_rank": 8,
+        "global_train_compute_token_slots": 1048576,
+        "global_sequence_tokens": 524288,
+        "global_loss_tokens": 131072
+      },
+      "pipeline_layers": [
+        11,
+        13,
+        13,
+        11
+      ],
+      "communication_placement": {
+        "ranks_per_pp_stage": 8,
+        "cp_rank_span": 2,
+        "assumption": "Contiguous ranks per node and backend default mesh; DP may stay inside one PP-stage node; override bandwidth for other placements",
+        "group_gbps_overrides": {}
+      },
+      "static_memory_lower_bound_gb_per_pipeline_stage": [
+        18.174587136,
+        20.375836416,
+        20.375836416,
+        18.174587136
+      ],
+      "static_memory_exceeds_capacity": false,
+      "assumptions": [
+        "Sequence distribution/DP packing inferred from summary statistics; exact lengths are optional",
+        "Unknown atomic trajectory grouping: dispatch uses a per-sequence proxy, not exact DP packing/feasibility; multi-turn trajectories can contain multiple rows",
+        "Synchronized engine microbatch counts inferred, not read from rank logs",
+        "Uniform expected MoE routing with explicit imbalance prior; no per-expert counters required",
+        "Reference group placement unless group_gbps supplied; GPU model alone does not specify network",
+        "Forward/backward and overlap are analytical; default AReaL traces do not identify each kernel",
+        "Steady state only: excludes initialization, compile warmup, checkpoint, refit and rollout",
+        "Static memory is a lower bound, not an OOM guarantee",
+        "PP fill/drain uses a service-time envelope; no exact 1F1B launch trace assumed",
+        "Expert dispatcher=alltoall; source config, not inferred from GPU count",
+        "Screenshot template: unspecified checkpoint/PPO/logprob options use ActorConfig defaults; supply --actor-overrides or resolved --config"
+      ],
+      "config": {
+        "backend": "megatron",
+        "parallel": {
+          "dp": 4,
+          "tp": 2,
+          "pp": 4,
+          "cp": 1,
+          "ep": 4,
+          "etp": 1
+        },
+        "max_tokens_per_mb": 32768,
+        "n_mbs": 1,
+        "n_mbs_divisor": 1,
+        "granularity": 1,
+        "packing_algorithm": "ffd",
+        "pad_to_maximum": true,
+        "dtype": "bfloat16",
+        "gradient_checkpointing": false,
+        "checkpoint_recompute_fraction": 1.0,
+        "checkpoint_note": "Full layer recomputation when enabled",
+        "expert_dispatcher": "alltoall",
+        "reshard_after_forward": false,
+        "reshard_head_after_forward": false,
+        "ppo_n_minibatches": 1,
+        "recompute_logprob": true,
+        "use_decoupled_loss": false,
+        "prox_logp_method": "recompute",
+        "distributed_optimizer": true,
+        "grad_bytes": 4,
+        "overlap_grad_reduce": false,
+        "compile": false,
+        "enable_tree_training": false,
+        "pipeline_layers": null
+      },
+      "workload_stats": {
+        "n_seqs": 128,
+        "sequence_tokens": 524288,
+        "max_seq_len": 8192,
+        "min_seq_len": 1024,
+        "loss_tokens": 131072,
+        "outer_padded_tokens": 1048576,
+        "sequence_lengths": null,
+        "train_microbatches": null,
+        "trajectory_group_sizes": null,
+        "trajectory_dispatch_weights": null,
+        "per_dp_sequence_lengths": null
+      },
+      "hardware": {
+        "name": "gpu_reference",
+        "bf16_tflops": 989.5,
+        "hbm_gbps": 4800,
+        "intra_node_gbps": 450,
+        "inter_node_gbps": 50,
+        "gpus_per_node": 8,
+        "memory_gb": 141,
+        "intra_latency_us": 3,
+        "inter_latency_us": 12
+      },
+      "efficiency_priors": {
+        "dense": 0.45,
+        "moe": 0.28,
+        "attention": 0.3,
+        "hbm": 0.65,
+        "network": 0.65,
+        "moe_imbalance": 1.15,
+        "kernel_launch_us": 5.0,
+        "fsdp_overlap": 0.5,
+        "ep_overlap": 0.25
+      },
+      "calibration": {
+        "train_scale": 1.0,
+        "note": "Analytical priors; no matching public fit applied",
+        "independent_stage_validation": false
+      },
+      "sensitivity": {
+        "kind": "Scenario envelope, NOT a confidence interval or guaranteed error bound",
+        "scenarios_seconds": {
+          "nominal": {
+            "recompute_logp": 2.167193684827285,
+            "compute_advantage": 0.00020537731282051282,
+            "train_step": 6.04821639935023
+          },
+          "slower_effective_rates": {
+            "recompute_logp": 2.8610799963030464,
+            "compute_advantage": 0.00020537731282051282,
+            "train_step": 7.9765453620669735
+          },
+          "faster_effective_rates": {
+            "recompute_logp": 1.7508618979418278,
+            "compute_advantage": 0.00020537731282051282,
+            "train_step": 4.891219021720184
+          },
+          "bounded_tail_lengths": {
+            "recompute_logp": 2.3188501220784756,
+            "compute_advantage": 0.00020537731282051282,
+            "train_step": 6.503185711103802
+          }
+        },
+        "unavailable_scenarios": {},
+        "range_seconds": {
+          "recompute_logp": [
+            1.7508618979418278,
+            2.8610799963030464
+          ],
+          "compute_advantage": [
+            0.00020537731282051282,
+            0.00020537731282051282
+          ],
+          "train_step": [
+            4.891219021720184,
+            7.9765453620669735
+          ]
+        }
+      }
+    },
+    "T0390": {
+      "stages_seconds": {
+        "recompute_logp": 2.0180523026975123,
+        "compute_advantage": 0.00020268865641025639,
+        "train_step": 6.907282925815616
+      },
+      "total_actor_seconds": 8.925537917169539,
+      "analytical_details_seconds": {
+        "recompute_logp": {
+          "compute": 0.7823427080411793,
+          "communication_exposed": 1.2357095946563332,
+          "pipeline_bubble": 0.0
+        },
+        "train_step_before_aggregate_calibration": {
+          "compute": 2.347028124123538,
+          "communication_exposed": 4.551080486615154,
+          "pipeline_bubble": 0.0,
+          "optimizer": 0.009174315076923076,
+          "gradient_sync_exposed": 0.0,
+          "parameter_gather": 0.0
+        }
+      },
+      "engine_phases_before_calibration_seconds": {
+        "forward_backward_schedule": 6.898108610738692,
+        "optimizer_step_and_sync": 0.009174315076923076
+      },
+      "packing": {
+        "exact_lengths": false,
+        "exact_dispatch": false,
+        "train_microbatches_per_rank": [
+          3
+        ],
+        "logprob_microbatches_per_rank": 3,
+        "global_train_compute_token_slots": 786432,
+        "global_sequence_tokens": 524288,
+        "global_loss_tokens": 131072
+      },
+      "pipeline_layers": [
+        48
+      ],
+      "communication_placement": {
+        "ranks_per_pp_stage": 32,
+        "cp_rank_span": 4,
+        "assumption": "Contiguous ranks per node and backend default mesh; DP may stay inside one PP-stage node; override bandwidth for other placements",
+        "group_gbps_overrides": {}
+      },
+      "static_memory_lower_bound_gb_per_pipeline_stage": [
+        15.266060288
+      ],
+      "static_memory_exceeds_capacity": false,
+      "assumptions": [
+        "Sequence distribution/DP packing inferred from summary statistics; exact lengths are optional",
+        "Unknown atomic trajectory grouping: dispatch uses a per-sequence proxy, not exact DP packing/feasibility; multi-turn trajectories can contain multiple rows",
+        "Synchronized engine microbatch counts inferred, not read from rank logs",
+        "Uniform expected MoE routing with explicit imbalance prior; no per-expert counters required",
+        "Reference group placement unless group_gbps supplied; GPU model alone does not specify network",
+        "Forward/backward and overlap are analytical; default AReaL traces do not identify each kernel",
+        "Steady state only: excludes initialization, compile warmup, checkpoint, refit and rollout",
+        "Static memory is a lower bound, not an OOM guarantee",
+        "No public Archon actor timing labels: backend transfer is unvalidated",
+        "Current SequentialRunner FSDP gradient reduce-scatter runs per engine microbatch; parameter AG and RS share an overlap budget",
+        "Parameter gather cache modeled within a phase; cross-phase retained unsharded weights can reduce the first gather",
+        "Expert dispatcher=alltoall; source config, not inferred from GPU count",
+        "Screenshot template: unspecified checkpoint/PPO/logprob options use ActorConfig defaults; supply --actor-overrides or resolved --config"
+      ],
+      "config": {
+        "backend": "archon",
+        "parallel": {
+          "dp": 8,
+          "tp": 4,
+          "pp": 1,
+          "cp": 1,
+          "ep": 4,
+          "etp": 1
+        },
+        "max_tokens_per_mb": 32768,
+        "n_mbs": 1,
+        "n_mbs_divisor": 1,
+        "granularity": 1,
+        "packing_algorithm": "ffd",
+        "pad_to_maximum": true,
+        "dtype": "bfloat16",
+        "gradient_checkpointing": false,
+        "checkpoint_recompute_fraction": 0.25,
+        "checkpoint_note": "Selective checkpoint recompute fraction is an analytical approximation; override if known",
+        "expert_dispatcher": "alltoall",
+        "reshard_after_forward": true,
+        "reshard_head_after_forward": false,
+        "ppo_n_minibatches": 1,
+        "recompute_logprob": true,
+        "use_decoupled_loss": false,
+        "prox_logp_method": "recompute",
+        "distributed_optimizer": true,
+        "grad_bytes": 4,
+        "overlap_grad_reduce": false,
+        "compile": false,
+        "enable_tree_training": false,
+        "pipeline_layers": null
+      },
+      "workload_stats": {
+        "n_seqs": 128,
+        "sequence_tokens": 524288,
+        "max_seq_len": 8192,
+        "min_seq_len": 1024,
+        "loss_tokens": 131072,
+        "outer_padded_tokens": 1048576,
+        "sequence_lengths": null,
+        "train_microbatches": null,
+        "trajectory_group_sizes": null,
+        "trajectory_dispatch_weights": null,
+        "per_dp_sequence_lengths": null
+      },
+      "hardware": {
+        "name": "gpu_reference",
+        "bf16_tflops": 989.5,
+        "hbm_gbps": 4800,
+        "intra_node_gbps": 450,
+        "inter_node_gbps": 50,
+        "gpus_per_node": 8,
+        "memory_gb": 141,
+        "intra_latency_us": 3,
+        "inter_latency_us": 12
+      },
+      "efficiency_priors": {
+        "dense": 0.45,
+        "moe": 0.28,
+        "attention": 0.3,
+        "hbm": 0.65,
+        "network": 0.65,
+        "moe_imbalance": 1.15,
+        "kernel_launch_us": 5.0,
+        "fsdp_overlap": 0.5,
+        "ep_overlap": 0.25
+      },
+      "calibration": {
+        "train_scale": 1.0,
+        "note": "Analytical priors; no matching public fit applied",
+        "independent_stage_validation": false
+      },
+      "sensitivity": {
+        "kind": "Scenario envelope, NOT a confidence interval or guaranteed error bound",
+        "scenarios_seconds": {
+          "nominal": {
+            "recompute_logp": 2.0180523026975123,
+            "compute_advantage": 0.00020268865641025639,
+            "train_step": 6.907282925815616
+          },
+          "slower_effective_rates": {
+            "recompute_logp": 3.193509162639521,
+            "compute_advantage": 0.00020268865641025639,
+            "train_step": 10.716698739857023
+          },
+          "faster_effective_rates": {
+            "recompute_logp": 1.6206557560533947,
+            "compute_advantage": 0.00020268865641025639,
+            "train_step": 5.54526614535403
+          },
+          "bounded_tail_lengths": {
+            "recompute_logp": 2.056975491172985,
+            "compute_advantage": 0.00020268865641025639,
+            "train_step": 7.024052491242032
+          }
+        },
+        "unavailable_scenarios": {},
+        "range_seconds": {
+          "recompute_logp": [
+            1.6206557560533947,
+            3.193509162639521
+          ],
+          "compute_advantage": [
+            0.00020268865641025639,
+            0.00020268865641025639
+          ],
+          "train_step": [
+            5.54526614535403,
+            10.716698739857023
+          ]
+        }
+      }
+    },
+    "S028": {
+      "stages_seconds": {
+        "recompute_logp": 1.6322321556168082,
+        "compute_advantage": 0.00020537731282051282,
+        "train_step": 5.46791833983504
+      },
+      "total_actor_seconds": 7.100355872764669,
+      "analytical_details_seconds": {
+        "recompute_logp": {
+          "compute": 0.6016949120951549,
+          "communication_exposed": 1.0305372435216533,
+          "pipeline_bubble": 0.0
+        },
+        "train_step_before_aggregate_calibration": {
+          "compute": 1.8050847362854645,
+          "communication_exposed": 3.653659288472652,
+          "pipeline_bubble": 0.0,
+          "optimizer": 0.009174315076923076,
+          "gradient_sync_exposed": 0.0,
+          "parameter_gather": 0.0
+        }
+      },
+      "engine_phases_before_calibration_seconds": {
+        "forward_backward_schedule": 5.458744024758117,
+        "optimizer_step_and_sync": 0.009174315076923076
+      },
+      "packing": {
+        "exact_lengths": false,
+        "exact_dispatch": false,
+        "train_microbatches_per_rank": [
+          5
+        ],
+        "logprob_microbatches_per_rank": 5,
+        "global_train_compute_token_slots": 655360,
+        "global_sequence_tokens": 524288,
+        "global_loss_tokens": 131072
+      },
+      "pipeline_layers": [
+        48
+      ],
+      "communication_placement": {
+        "ranks_per_pp_stage": 32,
+        "cp_rank_span": 8,
+        "assumption": "Contiguous ranks per node and backend default mesh; DP may stay inside one PP-stage node; override bandwidth for other placements",
+        "group_gbps_overrides": {}
+      },
+      "static_memory_lower_bound_gb_per_pipeline_stage": [
+        15.266060288
+      ],
+      "static_memory_exceeds_capacity": false,
+      "assumptions": [
+        "Sequence distribution/DP packing inferred from summary statistics; exact lengths are optional",
+        "Unknown atomic trajectory grouping: dispatch uses a per-sequence proxy, not exact DP packing/feasibility; multi-turn trajectories can contain multiple rows",
+        "Synchronized engine microbatch counts inferred, not read from rank logs",
+        "Uniform expected MoE routing with explicit imbalance prior; no per-expert counters required",
+        "Reference group placement unless group_gbps supplied; GPU model alone does not specify network",
+        "Forward/backward and overlap are analytical; default AReaL traces do not identify each kernel",
+        "Steady state only: excludes initialization, compile warmup, checkpoint, refit and rollout",
+        "Static memory is a lower bound, not an OOM guarantee",
+        "No public Archon actor timing labels: backend transfer is unvalidated",
+        "Current SequentialRunner FSDP gradient reduce-scatter runs per engine microbatch; parameter AG and RS share an overlap budget",
+        "Parameter gather cache modeled within a phase; cross-phase retained unsharded weights can reduce the first gather",
+        "Expert dispatcher=alltoall; source config, not inferred from GPU count",
+        "Screenshot template: unspecified checkpoint/PPO/logprob options use ActorConfig defaults; supply --actor-overrides or resolved --config"
+      ],
+      "config": {
+        "backend": "archon",
+        "parallel": {
+          "dp": 4,
+          "tp": 4,
+          "pp": 1,
+          "cp": 2,
+          "ep": 8,
+          "etp": 1
+        },
+        "max_tokens_per_mb": 32768,
+        "n_mbs": 1,
+        "n_mbs_divisor": 1,
+        "granularity": 1,
+        "packing_algorithm": "ffd",
+        "pad_to_maximum": true,
+        "dtype": "bfloat16",
+        "gradient_checkpointing": false,
+        "checkpoint_recompute_fraction": 0.25,
+        "checkpoint_note": "Selective checkpoint recompute fraction is an analytical approximation; override if known",
+        "expert_dispatcher": "alltoall",
+        "reshard_after_forward": true,
+        "reshard_head_after_forward": false,
+        "ppo_n_minibatches": 1,
+        "recompute_logprob": true,
+        "use_decoupled_loss": false,
+        "prox_logp_method": "recompute",
+        "distributed_optimizer": true,
+        "grad_bytes": 4,
+        "overlap_grad_reduce": false,
+        "compile": false,
+        "enable_tree_training": false,
+        "pipeline_layers": null
+      },
+      "workload_stats": {
+        "n_seqs": 128,
+        "sequence_tokens": 524288,
+        "max_seq_len": 8192,
+        "min_seq_len": 1024,
+        "loss_tokens": 131072,
+        "outer_padded_tokens": 1048576,
+        "sequence_lengths": null,
+        "train_microbatches": null,
+        "trajectory_group_sizes": null,
+        "trajectory_dispatch_weights": null,
+        "per_dp_sequence_lengths": null
+      },
+      "hardware": {
+        "name": "gpu_reference",
+        "bf16_tflops": 989.5,
+        "hbm_gbps": 4800,
+        "intra_node_gbps": 450,
+        "inter_node_gbps": 50,
+        "gpus_per_node": 8,
+        "memory_gb": 141,
+        "intra_latency_us": 3,
+        "inter_latency_us": 12
+      },
+      "efficiency_priors": {
+        "dense": 0.45,
+        "moe": 0.28,
+        "attention": 0.3,
+        "hbm": 0.65,
+        "network": 0.65,
+        "moe_imbalance": 1.15,
+        "kernel_launch_us": 5.0,
+        "fsdp_overlap": 0.5,
+        "ep_overlap": 0.25
+      },
+      "calibration": {
+        "train_scale": 1.0,
+        "note": "Analytical priors; no matching public fit applied",
+        "independent_stage_validation": false
+      },
+      "sensitivity": {
+        "kind": "Scenario envelope, NOT a confidence interval or guaranteed error bound",
+        "scenarios_seconds": {
+          "nominal": {
+            "recompute_logp": 1.6322321556168082,
+            "compute_advantage": 0.00020537731282051282,
+            "train_step": 5.46791833983504
+          },
+          "slower_effective_rates": {
+            "recompute_logp": 2.5557172769542236,
+            "compute_advantage": 0.00020537731282051282,
+            "train_step": 8.430706889816516
+          },
+          "faster_effective_rates": {
+            "recompute_logp": 1.3138827860729339,
+            "compute_advantage": 0.00020537731282051282,
+            "train_step": 4.3974703196218785
+          },
+          "bounded_tail_lengths": {
+            "recompute_logp": 1.668048047210704,
+            "compute_advantage": 0.00020537731282051282,
+            "train_step": 5.575366014616727
+          }
+        },
+        "unavailable_scenarios": {},
+        "range_seconds": {
+          "recompute_logp": [
+            1.3138827860729339,
+            2.5557172769542236
+          ],
+          "compute_advantage": [
+            0.00020537731282051282,
+            0.00020537731282051282
+          ],
+          "train_step": [
+            4.3974703196218785,
+            8.430706889816516
+          ]
+        }
+      }
+    },
+    "S025": {
+      "stages_seconds": {
+        "recompute_logp": 2.0180523026975123,
+        "compute_advantage": 0.00020268865641025639,
+        "train_step": 6.907282925815616
+      },
+      "total_actor_seconds": 8.925537917169539,
+      "analytical_details_seconds": {
+        "recompute_logp": {
+          "compute": 0.7823427080411793,
+          "communication_exposed": 1.2357095946563332,
+          "pipeline_bubble": 0.0
+        },
+        "train_step_before_aggregate_calibration": {
+          "compute": 2.347028124123538,
+          "communication_exposed": 4.551080486615154,
+          "pipeline_bubble": 0.0,
+          "optimizer": 0.009174315076923076,
+          "gradient_sync_exposed": 0.0,
+          "parameter_gather": 0.0
+        }
+      },
+      "engine_phases_before_calibration_seconds": {
+        "forward_backward_schedule": 6.898108610738692,
+        "optimizer_step_and_sync": 0.009174315076923076
+      },
+      "packing": {
+        "exact_lengths": false,
+        "exact_dispatch": false,
+        "train_microbatches_per_rank": [
+          3
+        ],
+        "logprob_microbatches_per_rank": 3,
+        "global_train_compute_token_slots": 786432,
+        "global_sequence_tokens": 524288,
+        "global_loss_tokens": 131072
+      },
+      "pipeline_layers": [
+        48
+      ],
+      "communication_placement": {
+        "ranks_per_pp_stage": 32,
+        "cp_rank_span": 4,
+        "assumption": "Contiguous ranks per node and backend default mesh; DP may stay inside one PP-stage node; override bandwidth for other placements",
+        "group_gbps_overrides": {}
+      },
+      "static_memory_lower_bound_gb_per_pipeline_stage": [
+        15.266060288
+      ],
+      "static_memory_exceeds_capacity": false,
+      "assumptions": [
+        "Sequence distribution/DP packing inferred from summary statistics; exact lengths are optional",
+        "Unknown atomic trajectory grouping: dispatch uses a per-sequence proxy, not exact DP packing/feasibility; multi-turn trajectories can contain multiple rows",
+        "Synchronized engine microbatch counts inferred, not read from rank logs",
+        "Uniform expected MoE routing with explicit imbalance prior; no per-expert counters required",
+        "Reference group placement unless group_gbps supplied; GPU model alone does not specify network",
+        "Forward/backward and overlap are analytical; default AReaL traces do not identify each kernel",
+        "Steady state only: excludes initialization, compile warmup, checkpoint, refit and rollout",
+        "Static memory is a lower bound, not an OOM guarantee",
+        "No public Archon actor timing labels: backend transfer is unvalidated",
+        "Current SequentialRunner FSDP gradient reduce-scatter runs per engine microbatch; parameter AG and RS share an overlap budget",
+        "Parameter gather cache modeled within a phase; cross-phase retained unsharded weights can reduce the first gather",
+        "Expert dispatcher=alltoall; source config, not inferred from GPU count",
+        "Screenshot template: unspecified checkpoint/PPO/logprob options use ActorConfig defaults; supply --actor-overrides or resolved --config"
+      ],
+      "config": {
+        "backend": "archon",
+        "parallel": {
+          "dp": 8,
+          "tp": 4,
+          "pp": 1,
+          "cp": 1,
+          "ep": 4,
+          "etp": 1
+        },
+        "max_tokens_per_mb": 32768,
+        "n_mbs": 1,
+        "n_mbs_divisor": 1,
+        "granularity": 1,
+        "packing_algorithm": "ffd",
+        "pad_to_maximum": true,
+        "dtype": "bfloat16",
+        "gradient_checkpointing": false,
+        "checkpoint_recompute_fraction": 0.25,
+        "checkpoint_note": "Selective checkpoint recompute fraction is an analytical approximation; override if known",
+        "expert_dispatcher": "alltoall",
+        "reshard_after_forward": true,
+        "reshard_head_after_forward": false,
+        "ppo_n_minibatches": 1,
+        "recompute_logprob": true,
+        "use_decoupled_loss": false,
+        "prox_logp_method": "recompute",
+        "distributed_optimizer": true,
+        "grad_bytes": 4,
+        "overlap_grad_reduce": false,
+        "compile": false,
+        "enable_tree_training": false,
+        "pipeline_layers": null
+      },
+      "workload_stats": {
+        "n_seqs": 128,
+        "sequence_tokens": 524288,
+        "max_seq_len": 8192,
+        "min_seq_len": 1024,
+        "loss_tokens": 131072,
+        "outer_padded_tokens": 1048576,
+        "sequence_lengths": null,
+        "train_microbatches": null,
+        "trajectory_group_sizes": null,
+        "trajectory_dispatch_weights": null,
+        "per_dp_sequence_lengths": null
+      },
+      "hardware": {
+        "name": "gpu_reference",
+        "bf16_tflops": 989.5,
+        "hbm_gbps": 4800,
+        "intra_node_gbps": 450,
+        "inter_node_gbps": 50,
+        "gpus_per_node": 8,
+        "memory_gb": 141,
+        "intra_latency_us": 3,
+        "inter_latency_us": 12
+      },
+      "efficiency_priors": {
+        "dense": 0.45,
+        "moe": 0.28,
+        "attention": 0.3,
+        "hbm": 0.65,
+        "network": 0.65,
+        "moe_imbalance": 1.15,
+        "kernel_launch_us": 5.0,
+        "fsdp_overlap": 0.5,
+        "ep_overlap": 0.25
+      },
+      "calibration": {
+        "train_scale": 1.0,
+        "note": "Analytical priors; no matching public fit applied",
+        "independent_stage_validation": false
+      },
+      "sensitivity": {
+        "kind": "Scenario envelope, NOT a confidence interval or guaranteed error bound",
+        "scenarios_seconds": {
+          "nominal": {
+            "recompute_logp": 2.0180523026975123,
+            "compute_advantage": 0.00020268865641025639,
+            "train_step": 6.907282925815616
+          },
+          "slower_effective_rates": {
+            "recompute_logp": 3.193509162639521,
+            "compute_advantage": 0.00020268865641025639,
+            "train_step": 10.716698739857023
+          },
+          "faster_effective_rates": {
+            "recompute_logp": 1.6206557560533947,
+            "compute_advantage": 0.00020268865641025639,
+            "train_step": 5.54526614535403
+          },
+          "bounded_tail_lengths": {
+            "recompute_logp": 2.056975491172985,
+            "compute_advantage": 0.00020268865641025639,
+            "train_step": 7.024052491242032
+          }
+        },
+        "unavailable_scenarios": {},
+        "range_seconds": {
+          "recompute_logp": [
+            1.6206557560533947,
+            3.193509162639521
+          ],
+          "compute_advantage": [
+            0.00020268865641025639,
+            0.00020268865641025639
+          ],
+          "train_step": [
+            5.54526614535403,
+            10.716698739857023
+          ]
+        }
+      }
+    },
+    "S013": {
+      "stages_seconds": {
+        "recompute_logp": 2.167193684827285,
+        "compute_advantage": 0.00020537731282051282,
+        "train_step": 6.04821639935023
+      },
+      "total_actor_seconds": 8.215615461490335,
+      "analytical_details_seconds": {
+        "recompute_logp": {
+          "compute": 1.2232887447968441,
+          "communication_exposed": 0.35285211689572643,
+          "pipeline_bubble": 0.5910528231347141
+        },
+        "train_step_before_aggregate_calibration": {
+          "compute": 3.6698662343905326,
+          "communication_exposed": 0.7057042337914529,
+          "pipeline_bubble": 1.6408389255682445,
+          "optimizer": 0.00973626,
+          "gradient_sync_exposed": 0.0147098304,
+          "parameter_gather": 0.007360915200000001
+        }
+      },
+      "engine_phases_before_calibration_seconds": {
+        "forward_backward_schedule": 6.01640939375023,
+        "optimizer_step_and_sync": 0.0318070056
+      },
+      "packing": {
+        "exact_lengths": false,
+        "exact_dispatch": false,
+        "train_microbatches_per_rank": [
+          8
+        ],
+        "logprob_microbatches_per_rank": 8,
+        "global_train_compute_token_slots": 1048576,
+        "global_sequence_tokens": 524288,
+        "global_loss_tokens": 131072
+      },
+      "pipeline_layers": [
+        11,
+        13,
+        13,
+        11
+      ],
+      "communication_placement": {
+        "ranks_per_pp_stage": 8,
+        "cp_rank_span": 2,
+        "assumption": "Contiguous ranks per node and backend default mesh; DP may stay inside one PP-stage node; override bandwidth for other placements",
+        "group_gbps_overrides": {}
+      },
+      "static_memory_lower_bound_gb_per_pipeline_stage": [
+        18.174587136,
+        20.375836416,
+        20.375836416,
+        18.174587136
+      ],
+      "static_memory_exceeds_capacity": false,
+      "assumptions": [
+        "Sequence distribution/DP packing inferred from summary statistics; exact lengths are optional",
+        "Unknown atomic trajectory grouping: dispatch uses a per-sequence proxy, not exact DP packing/feasibility; multi-turn trajectories can contain multiple rows",
+        "Synchronized engine microbatch counts inferred, not read from rank logs",
+        "Uniform expected MoE routing with explicit imbalance prior; no per-expert counters required",
+        "Reference group placement unless group_gbps supplied; GPU model alone does not specify network",
+        "Forward/backward and overlap are analytical; default AReaL traces do not identify each kernel",
+        "Steady state only: excludes initialization, compile warmup, checkpoint, refit and rollout",
+        "Static memory is a lower bound, not an OOM guarantee",
+        "PP fill/drain uses a service-time envelope; no exact 1F1B launch trace assumed",
+        "Expert dispatcher=alltoall; source config, not inferred from GPU count",
+        "Screenshot template: unspecified checkpoint/PPO/logprob options use ActorConfig defaults; supply --actor-overrides or resolved --config"
+      ],
+      "config": {
+        "backend": "megatron",
+        "parallel": {
+          "dp": 4,
+          "tp": 2,
+          "pp": 4,
+          "cp": 1,
+          "ep": 4,
+          "etp": 1
+        },
+        "max_tokens_per_mb": 32768,
+        "n_mbs": 1,
+        "n_mbs_divisor": 1,
+        "granularity": 1,
+        "packing_algorithm": "ffd",
+        "pad_to_maximum": true,
+        "dtype": "bfloat16",
+        "gradient_checkpointing": false,
+        "checkpoint_recompute_fraction": 1.0,
+        "checkpoint_note": "Full layer recomputation when enabled",
+        "expert_dispatcher": "alltoall",
+        "reshard_after_forward": false,
+        "reshard_head_after_forward": false,
+        "ppo_n_minibatches": 1,
+        "recompute_logprob": true,
+        "use_decoupled_loss": false,
+        "prox_logp_method": "recompute",
+        "distributed_optimizer": true,
+        "grad_bytes": 4,
+        "overlap_grad_reduce": false,
+        "compile": false,
+        "enable_tree_training": false,
+        "pipeline_layers": null
+      },
+      "workload_stats": {
+        "n_seqs": 128,
+        "sequence_tokens": 524288,
+        "max_seq_len": 8192,
+        "min_seq_len": 1024,
+        "loss_tokens": 131072,
+        "outer_padded_tokens": 1048576,
+        "sequence_lengths": null,
+        "train_microbatches": null,
+        "trajectory_group_sizes": null,
+        "trajectory_dispatch_weights": null,
+        "per_dp_sequence_lengths": null
+      },
+      "hardware": {
+        "name": "gpu_reference",
+        "bf16_tflops": 989.5,
+        "hbm_gbps": 4800,
+        "intra_node_gbps": 450,
+        "inter_node_gbps": 50,
+        "gpus_per_node": 8,
+        "memory_gb": 141,
+        "intra_latency_us": 3,
+        "inter_latency_us": 12
+      },
+      "efficiency_priors": {
+        "dense": 0.45,
+        "moe": 0.28,
+        "attention": 0.3,
+        "hbm": 0.65,
+        "network": 0.65,
+        "moe_imbalance": 1.15,
+        "kernel_launch_us": 5.0,
+        "fsdp_overlap": 0.5,
+        "ep_overlap": 0.25
+      },
+      "calibration": {
+        "train_scale": 1.0,
+        "note": "Analytical priors; no matching public fit applied",
+        "independent_stage_validation": false
+      },
+      "sensitivity": {
+        "kind": "Scenario envelope, NOT a confidence interval or guaranteed error bound",
+        "scenarios_seconds": {
+          "nominal": {
+            "recompute_logp": 2.167193684827285,
+            "compute_advantage": 0.00020537731282051282,
+            "train_step": 6.04821639935023
+          },
+          "slower_effective_rates": {
+            "recompute_logp": 2.8610799963030464,
+            "compute_advantage": 0.00020537731282051282,
+            "train_step": 7.9765453620669735
+          },
+          "faster_effective_rates": {
+            "recompute_logp": 1.7508618979418278,
+            "compute_advantage": 0.00020537731282051282,
+            "train_step": 4.891219021720184
+          },
+          "bounded_tail_lengths": {
+            "recompute_logp": 2.3188501220784756,
+            "compute_advantage": 0.00020537731282051282,
+            "train_step": 6.503185711103802
+          }
+        },
+        "unavailable_scenarios": {},
+        "range_seconds": {
+          "recompute_logp": [
+            1.7508618979418278,
+            2.8610799963030464
+          ],
+          "compute_advantage": [
+            0.00020537731282051282,
+            0.00020537731282051282
+          ],
+          "train_step": [
+            4.891219021720184,
+            7.9765453620669735
+          ]
+        }
+      }
+    },
+    "S024": {
+      "stages_seconds": {
+        "recompute_logp": 2.0180523026975123,
+        "compute_advantage": 0.00020268865641025639,
+        "train_step": 6.907282925815616
+      },
+      "total_actor_seconds": 8.925537917169539,
+      "analytical_details_seconds": {
+        "recompute_logp": {
+          "compute": 0.7823427080411793,
+          "communication_exposed": 1.2357095946563332,
+          "pipeline_bubble": 0.0
+        },
+        "train_step_before_aggregate_calibration": {
+          "compute": 2.347028124123538,
+          "communication_exposed": 4.551080486615154,
+          "pipeline_bubble": 0.0,
+          "optimizer": 0.009174315076923076,
+          "gradient_sync_exposed": 0.0,
+          "parameter_gather": 0.0
+        }
+      },
+      "engine_phases_before_calibration_seconds": {
+        "forward_backward_schedule": 6.898108610738692,
+        "optimizer_step_and_sync": 0.009174315076923076
+      },
+      "packing": {
+        "exact_lengths": false,
+        "exact_dispatch": false,
+        "train_microbatches_per_rank": [
+          3
+        ],
+        "logprob_microbatches_per_rank": 3,
+        "global_train_compute_token_slots": 786432,
+        "global_sequence_tokens": 524288,
+        "global_loss_tokens": 131072
+      },
+      "pipeline_layers": [
+        48
+      ],
+      "communication_placement": {
+        "ranks_per_pp_stage": 32,
+        "cp_rank_span": 4,
+        "assumption": "Contiguous ranks per node and backend default mesh; DP may stay inside one PP-stage node; override bandwidth for other placements",
+        "group_gbps_overrides": {}
+      },
+      "static_memory_lower_bound_gb_per_pipeline_stage": [
+        15.266060288
+      ],
+      "static_memory_exceeds_capacity": false,
+      "assumptions": [
+        "Sequence distribution/DP packing inferred from summary statistics; exact lengths are optional",
+        "Unknown atomic trajectory grouping: dispatch uses a per-sequence proxy, not exact DP packing/feasibility; multi-turn trajectories can contain multiple rows",
+        "Synchronized engine microbatch counts inferred, not read from rank logs",
+        "Uniform expected MoE routing with explicit imbalance prior; no per-expert counters required",
+        "Reference group placement unless group_gbps supplied; GPU model alone does not specify network",
+        "Forward/backward and overlap are analytical; default AReaL traces do not identify each kernel",
+        "Steady state only: excludes initialization, compile warmup, checkpoint, refit and rollout",
+        "Static memory is a lower bound, not an OOM guarantee",
+        "No public Archon actor timing labels: backend transfer is unvalidated",
+        "Current SequentialRunner FSDP gradient reduce-scatter runs per engine microbatch; parameter AG and RS share an overlap budget",
+        "Parameter gather cache modeled within a phase; cross-phase retained unsharded weights can reduce the first gather",
+        "Expert dispatcher=alltoall; source config, not inferred from GPU count",
+        "Screenshot template: unspecified checkpoint/PPO/logprob options use ActorConfig defaults; supply --actor-overrides or resolved --config"
+      ],
+      "config": {
+        "backend": "archon",
+        "parallel": {
+          "dp": 8,
+          "tp": 4,
+          "pp": 1,
+          "cp": 1,
+          "ep": 4,
+          "etp": 1
+        },
+        "max_tokens_per_mb": 32768,
+        "n_mbs": 1,
+        "n_mbs_divisor": 1,
+        "granularity": 1,
+        "packing_algorithm": "ffd",
+        "pad_to_maximum": true,
+        "dtype": "bfloat16",
+        "gradient_checkpointing": false,
+        "checkpoint_recompute_fraction": 0.25,
+        "checkpoint_note": "Selective checkpoint recompute fraction is an analytical approximation; override if known",
+        "expert_dispatcher": "alltoall",
+        "reshard_after_forward": true,
+        "reshard_head_after_forward": false,
+        "ppo_n_minibatches": 1,
+        "recompute_logprob": true,
+        "use_decoupled_loss": false,
+        "prox_logp_method": "recompute",
+        "distributed_optimizer": true,
+        "grad_bytes": 4,
+        "overlap_grad_reduce": false,
+        "compile": false,
+        "enable_tree_training": false,
+        "pipeline_layers": null
+      },
+      "workload_stats": {
+        "n_seqs": 128,
+        "sequence_tokens": 524288,
+        "max_seq_len": 8192,
+        "min_seq_len": 1024,
+        "loss_tokens": 131072,
+        "outer_padded_tokens": 1048576,
+        "sequence_lengths": null,
+        "train_microbatches": null,
+        "trajectory_group_sizes": null,
+        "trajectory_dispatch_weights": null,
+        "per_dp_sequence_lengths": null
+      },
+      "hardware": {
+        "name": "gpu_reference",
+        "bf16_tflops": 989.5,
+        "hbm_gbps": 4800,
+        "intra_node_gbps": 450,
+        "inter_node_gbps": 50,
+        "gpus_per_node": 8,
+        "memory_gb": 141,
+        "intra_latency_us": 3,
+        "inter_latency_us": 12
+      },
+      "efficiency_priors": {
+        "dense": 0.45,
+        "moe": 0.28,
+        "attention": 0.3,
+        "hbm": 0.65,
+        "network": 0.65,
+        "moe_imbalance": 1.15,
+        "kernel_launch_us": 5.0,
+        "fsdp_overlap": 0.5,
+        "ep_overlap": 0.25
+      },
+      "calibration": {
+        "train_scale": 1.0,
+        "note": "Analytical priors; no matching public fit applied",
+        "independent_stage_validation": false
+      },
+      "sensitivity": {
+        "kind": "Scenario envelope, NOT a confidence interval or guaranteed error bound",
+        "scenarios_seconds": {
+          "nominal": {
+            "recompute_logp": 2.0180523026975123,
+            "compute_advantage": 0.00020268865641025639,
+            "train_step": 6.907282925815616
+          },
+          "slower_effective_rates": {
+            "recompute_logp": 3.193509162639521,
+            "compute_advantage": 0.00020268865641025639,
+            "train_step": 10.716698739857023
+          },
+          "faster_effective_rates": {
+            "recompute_logp": 1.6206557560533947,
+            "compute_advantage": 0.00020268865641025639,
+            "train_step": 5.54526614535403
+          },
+          "bounded_tail_lengths": {
+            "recompute_logp": 2.056975491172985,
+            "compute_advantage": 0.00020268865641025639,
+            "train_step": 7.024052491242032
+          }
+        },
+        "unavailable_scenarios": {},
+        "range_seconds": {
+          "recompute_logp": [
+            1.6206557560533947,
+            3.193509162639521
+          ],
+          "compute_advantage": [
+            0.00020268865641025639,
+            0.00020268865641025639
+          ],
+          "train_step": [
+            5.54526614535403,
+            10.716698739857023
+          ]
+        }
+      }
+    }
+  }
+}
