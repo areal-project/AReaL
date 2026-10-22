@@ -34,6 +34,7 @@ class StartSessionRequest(BaseModel):
     processor_cache_group_id: str | None = None
     processor_cache_group_size: int = 1
     metadata: dict[str, Any] | None = None
+    request_id: str | None = None  # Stable across retries of one session start.
 
 
 class StartSessionResponse(BaseModel):
@@ -104,8 +105,11 @@ class SessionData:
         processor_cache: ProcessorCallCache | None = None,
         processor_cache_group_id: str | None = None,
         metadata: dict[str, Any] | None = None,
+        start_request: StartSessionRequest | None = None,
     ):
         self.session_id = session_id
+        self.start_request = start_request
+        self.start_request_id = start_request.request_id if start_request else None
         self.processor_cache = processor_cache
         self.processor_cache_group_id = processor_cache_group_id
         self.metadata = dict(metadata or {})
