@@ -110,6 +110,7 @@ _STREAM_HEARTBEAT_INTERVAL_SECONDS = 30.0
 
 # Session management
 _session_cache: dict[str, SessionData] = {}
+_session_start_requests: dict[str, tuple[StartSessionResponse, float | None]] = {}
 _lock = threading.Lock()
 _capacity = 0
 _last_cleanup_time: float = 0
@@ -451,6 +452,18 @@ def grant_capacity():
 # =============================================================================
 
 
+def _session_start_is_live(request_id: str, response: StartSessionResponse) -> bool:
+    """Check creation identity as session names and API keys may be reused."""
+    session = _session_cache.get(response.session_id)
+    return (
+        session is not None
+        and session.start_request_id == request_id
+        and _api_key_to_session.get(response.api_key) == response.session_id
+        and not session.is_completed
+        and not session.is_stale(_session_timeout_seconds)
+    )
+
+
 def _cleanup_stale_sessions():
     """Remove stale sessions and orphaned API key mappings.
 
@@ -503,6 +516,17 @@ def _cleanup_stale_sessions():
     if orphaned_sids:
         logger.info(f"Cleaned up {len(orphaned_sids)} orphaned API key mappings")
 
+    # Keep retired identities for one session-timeout interval. A delayed retry
+    # receives 410 instead of creating a second session and consuming capacity.
+    now = time.monotonic()
+    for request_id, (response, retired_at) in list(_session_start_requests.items()):
+        if _session_start_is_live(request_id, response):
+            continue
+        if retired_at is None:
+            _session_start_requests[request_id] = (response, now)
+        elif now - retired_at > _session_timeout_seconds:
+            del _session_start_requests[request_id]
+
 
 @app.post(f"/{RL_START_SESSION_PATHNAME}", dependencies=[Depends(_require_admin_key)])
 def start_session(request: StartSessionRequest) -> StartSessionResponse:
@@ -512,6 +536,10 @@ def start_session(request: StartSessionRequest) -> StartSessionResponse:
     a new one.  When the key already maps to a *finished* session on this
     worker, the stale mapping is cleaned up first.  If it maps to an
     *active* (unfinished) session, the request is rejected with HTTP 409.
+
+    A supplied ``request_id`` makes retries idempotent within this worker.
+    Reusing it with different session parameters returns HTTP 409.
+    Retired identities remain protected for one session-timeout interval.
     """
     global _capacity
     task_id = request.task_id
@@ -528,6 +556,21 @@ def start_session(request: StartSessionRequest) -> StartSessionResponse:
     with _lock:
         # Periodically cleanup stale sessions
         _cleanup_stale_sessions()
+
+        if request.request_id is not None:
+            previous = _session_start_requests.get(request.request_id)
+            if previous is not None:
+                response, _ = previous
+                if not _session_start_is_live(request.request_id, response):
+                    raise HTTPException(
+                        status_code=410, detail="Session ended or expired"
+                    )
+                if _session_cache[response.session_id].start_request != request:
+                    raise HTTPException(
+                        status_code=409,
+                        detail="request_id already used with different session parameters",
+                    )
+                return response
 
         if _capacity <= 0:
             raise HTTPException(
@@ -581,11 +624,15 @@ def start_session(request: StartSessionRequest) -> StartSessionResponse:
             processor_cache=processor_cache,
             processor_cache_group_id=request.processor_cache_group_id,
             metadata=request.metadata,
+            start_request=request,
         )
         _api_key_to_session[session_api_key] = session_id
         _session_to_api_key[session_id] = session_api_key
+        response = StartSessionResponse(session_id=session_id, api_key=session_api_key)
+        if request.request_id is not None:
+            _session_start_requests[request.request_id] = (response, None)
 
-    return StartSessionResponse(session_id=session_id, api_key=session_api_key)
+    return response
 
 
 @app.post(f"/{RL_END_SESSION_PATHNAME}")

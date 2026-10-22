@@ -2,14 +2,18 @@
 
 from __future__ import annotations
 
+import asyncio
 import subprocess
 import sys
 import threading
-from unittest.mock import AsyncMock, Mock
+import time
+from unittest.mock import AsyncMock, MagicMock, Mock
 
 import pytest
 import torch
+from tenacity import stop_after_attempt, wait_none
 
+from areal.experimental.openai.proxy import client_session as client_session_module
 from areal.experimental.openai.proxy import proxy_rollout_server as srv
 from areal.experimental.openai.proxy.server import SessionData, deserialize_interactions
 from areal.experimental.openai.proxy.tensor_reference import (
@@ -72,6 +76,7 @@ async def test_session_generation_defaults_respect_explicit_limits(
 def _reset_server_globals(monkeypatch):
     """Reset all module-level globals before each test."""
     monkeypatch.setattr(srv, "_session_cache", {})
+    monkeypatch.setattr(srv, "_session_start_requests", {})
     monkeypatch.setattr(srv, "_api_key_to_session", {})
     monkeypatch.setattr(srv, "_session_to_api_key", {})
     monkeypatch.setattr(srv, "_capacity", 0)
@@ -156,8 +161,191 @@ def test_anthropic_request_loads_litellm_adapter():
 
 
 # ---------------------------------------------------------------------------
-# Tests: start_session with provided api_key
+# Tests: idempotent session starts and API key handling
 # ---------------------------------------------------------------------------
+
+
+class TestStartSessionIdempotency:
+    @pytest.mark.asyncio
+    async def test_client_lost_start_response_retries_without_consuming_capacity(
+        self, monkeypatch
+    ):
+        """The server commits the first start, but its response never arrives."""
+        monkeypatch.setattr(srv, "_capacity", 1)
+        request_ids = []
+        async with _client() as client:
+
+            async def post_json(session, url, payload, headers):
+                body = payload.model_dump()
+                request_ids.append(body["request_id"])
+                response = await client.post(url, json=body, headers=headers)
+                response.raise_for_status()
+                if len(request_ids) == 1:
+                    raise TimeoutError("response lost after session creation")
+                return response.json()
+
+            monkeypatch.setattr(client_session_module, "post_json", post_json)
+            monkeypatch.setattr(
+                client_session_module,
+                "_start_session",
+                client_session_module._start_session.retry_with(
+                    wait=wait_none(), stop=stop_after_attempt(2)
+                ),
+            )
+            proxy = client_session_module.OpenAIProxyClient(
+                session=MagicMock(),
+                base_url="http://testserver",
+                task_id="group",
+                admin_api_key=_ADMIN_KEY,
+            )
+            await proxy.__aenter__()
+
+        assert len(request_ids) == 2
+        assert request_ids[0] and request_ids[0] == request_ids[1]
+        assert srv._capacity == 0
+        assert len(srv._session_cache) == 1
+        assert srv._session_to_api_key[proxy.session_id] == proxy.session_api_key
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("api_key", [None, "preferred-key"])
+    async def test_concurrent_duplicate_starts_return_one_session(
+        self, monkeypatch, api_key
+    ):
+        """Concurrent replays succeed even after the only grant is consumed."""
+        monkeypatch.setattr(srv, "_capacity", 1)
+        body = {"task_id": "group", "request_id": "same-start", "api_key": api_key}
+        async with _client() as client:
+            responses = await asyncio.gather(
+                *(
+                    client.post(
+                        "/rl/start_session", headers=_admin_headers(), json=body
+                    )
+                    for _ in range(16)
+                )
+            )
+
+        assert all(response.status_code == 200 for response in responses)
+        assert all(response.json() == responses[0].json() for response in responses)
+        assert len(srv._session_cache) == 1
+        assert srv._capacity == 0
+
+    @pytest.mark.asyncio
+    async def test_distinct_sample_requests_create_distinct_sessions(self, monkeypatch):
+        """Clients sharing a group task ID must generate independent start IDs."""
+        monkeypatch.setattr(srv, "_capacity", 16)
+        async with _client() as client:
+
+            async def post_json(session, url, payload, headers):
+                response = await client.post(
+                    url, json=payload.model_dump(), headers=headers
+                )
+                response.raise_for_status()
+                return response.json()
+
+            monkeypatch.setattr(client_session_module, "post_json", post_json)
+            proxies = [
+                client_session_module.OpenAIProxyClient(
+                    session=MagicMock(),
+                    base_url="http://testserver",
+                    task_id="group",
+                    admin_api_key=_ADMIN_KEY,
+                )
+                for _ in range(16)
+            ]
+            await asyncio.gather(*(proxy.__aenter__() for proxy in proxies))
+
+        assert len({proxy.session_id for proxy in proxies}) == 16
+        assert len(srv._session_start_requests) == 16
+        assert srv._capacity == 0
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("export_before_refresh", [False, True])
+    async def test_retired_session_replay_does_not_alias_refreshed_session(
+        self, monkeypatch, export_before_refresh
+    ):
+        """Refresh invalidates old credentials, with or without name reuse."""
+        monkeypatch.setattr(srv, "_capacity", 3)
+        body = {"task_id": "group", "request_id": "old", "api_key": "reused-key"}
+        async with _client() as client:
+            first = await client.post(
+                "/rl/start_session", headers=_admin_headers(), json=body
+            )
+            original = first.json()
+            ended = await client.post(
+                "/rl/end_session",
+                headers={"Authorization": f"Bearer {original['api_key']}"},
+            )
+            assert ended.status_code == 200
+            if export_before_refresh:
+                exported = await client.post(
+                    "/export_trajectories",
+                    headers=_admin_headers(),
+                    json={"session_id": original["session_id"]},
+                )
+                assert exported.status_code == 200
+            fresh = await client.post(
+                "/rl/start_session",
+                headers=_admin_headers(),
+                json={**body, "request_id": "new"},
+            )
+            replay = await client.post(
+                "/rl/start_session", headers=_admin_headers(), json=body
+            )
+
+        assert fresh.status_code == 200
+        assert fresh.json()["api_key"] == original["api_key"]
+        assert (
+            fresh.json()["session_id"] == original["session_id"]
+        ) == export_before_refresh
+        assert replay.status_code == 410
+        assert srv._capacity == 1
+        assert len(srv._session_cache) == (1 if export_before_refresh else 2)
+
+    @pytest.mark.asyncio
+    async def test_start_replay_after_session_expiry_is_rejected_without_new_grant(
+        self, monkeypatch
+    ):
+        """Stale cleanup cannot turn a retry into a fresh session creation."""
+        monkeypatch.setattr(srv, "_capacity", 2)
+        body = {"task_id": "group", "request_id": "expired"}
+        async with _client() as client:
+            first = await client.post(
+                "/rl/start_session", headers=_admin_headers(), json=body
+            )
+            session = srv._session_cache[first.json()["session_id"]]
+            session._last_access_time = time.time() - srv._session_timeout_seconds - 1
+            monkeypatch.setattr(srv, "_last_cleanup_time", 0)
+            replay = await client.post(
+                "/rl/start_session", headers=_admin_headers(), json=body
+            )
+
+        assert replay.status_code == 410
+        assert srv._capacity == 1
+        assert not srv._session_cache
+        assert srv._session_start_requests["expired"][1] is not None
+
+    @pytest.mark.asyncio
+    async def test_cleanup_removes_old_tombstone_but_keeps_live_request(
+        self, monkeypatch
+    ):
+        """Cleanup bounds retired records without evicting a live request."""
+        monkeypatch.setattr(srv, "_capacity", 1)
+        async with _client() as client:
+            await client.post(
+                "/rl/start_session",
+                headers=_admin_headers(),
+                json={"task_id": "group", "request_id": "live"},
+            )
+        response, _ = srv._session_start_requests["live"]
+        srv._session_start_requests["retired"] = (
+            response,
+            time.monotonic() - srv._session_timeout_seconds - 1,
+        )
+        monkeypatch.setattr(srv, "_last_cleanup_time", 0)
+
+        srv._cleanup_stale_sessions()
+
+        assert set(srv._session_start_requests) == {"live"}
 
 
 class TestStartSessionApiKey:
