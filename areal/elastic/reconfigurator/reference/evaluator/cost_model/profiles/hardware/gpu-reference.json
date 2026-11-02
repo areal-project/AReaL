@@ -1,0 +1,19 @@
+{
+  "schema_version": 1,
+  "kind": "hardware",
+  "id": "gpu-reference",
+  "version": "1",
+  "values": {
+    "bf16_tflops": 989.5,
+    "hbm_gbps": 4800,
+    "memory_gb": 141
+  },
+  "provenance": {
+    "source": "https://www.nvidia.com/en-us/data-center/",
+    "checked": "2026-10-20",
+    "scope": "Published specifications for the reference GPU configuration. Actual hardware performance was not measured.",
+    "bf16_tflops": "Dense BF16 peak = vendor sparse 1979 / 2; no sparse speedup assumed",
+    "units": "Decimal GB, GB/s and dense BF16 TFLOP/s",
+    "evidence": "specification; effective rates and usable memory require target measurements"
+  }
+}
