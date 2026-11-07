@@ -1,0 +1,33 @@
+{
+  "schema_version": 1,
+  "kind": "hardware",
+  "id": "gpu-baseline",
+  "version": "1",
+  "values": {
+    "bf16_tflops": 148,
+    "hbm_gbps": 4096,
+    "memory_gb": 102.625181696
+  },
+  "provenance": {
+    "scope": "Baseline GPU profile used by r10. Memory capacity applies only to the observed configuration.",
+    "units": {
+      "bf16_tflops": "TFLOP/s",
+      "hbm_gbps": "GB/s",
+      "memory_gb": "decimal GB"
+    },
+    "fields": {
+      "bf16_tflops": {
+        "evidence": "assumed",
+        "source": "https://arxiv.org/html/2504.02263v1#S4.T3"
+      },
+      "hbm_gbps": {
+        "evidence": "assumed",
+        "source": "https://arxiv.org/html/2504.02263v1#S4.T3"
+      },
+      "memory_gb": {
+        "evidence": "measured",
+        "source": "r10 nvidia-smi memory.total: 97871 MiB * 2**20 / 1e9"
+      }
+    }
+  }
+}
