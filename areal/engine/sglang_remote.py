@@ -652,6 +652,13 @@ class SGLangBackend:
                 fallback_base_gpu_id,
                 awex_transfer_rank_base,
             )
+        else:
+            # On XPU every worker sees the whole node, so offset base_gpu_id to
+            # this worker's first device. Identity on other platforms.
+            base_gpu_id = int(server_args.get("base_gpu_id", 0))
+            local_base_gpu_id = current_platform.local_device_index(base_gpu_id)
+            if local_base_gpu_id != base_gpu_id:
+                server_args["base_gpu_id"] = local_base_gpu_id
         cmd = SGLangConfig.build_cmd_from_args(server_args)
         _env = self.build_server_env(os.environ)
         _env.setdefault("PYTHONFAULTHANDLER", "1")
