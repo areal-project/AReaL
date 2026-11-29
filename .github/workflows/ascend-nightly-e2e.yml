@@ -54,6 +54,23 @@ jobs:
         run: |
           cp pyproject.npu.toml pyproject.toml
           python -m pip install -e . --no-deps
+      - name: Verify NPU runtime
+        timeout-minutes: 3
+        run: |
+          timeout --kill-after=5s 30s npu-smi info || echo "::warning::npu-smi info exited with status $?"
+          python -u - <<'PY'
+          import torch
+          import torch_npu
+
+          print("torch:", torch.__version__)
+          print("torch_npu:", torch_npu.__version__)
+          available = torch.npu.is_available()
+          count = torch.npu.device_count()
+          print("NPU available:", available)
+          print("NPU count:", count)
+          if not available or count != 16:
+              raise SystemExit("Ascend nightly training requires 16 visible NPUs")
+          PY
       - name: Train and verify final checkpoint
         env:
           GRPO_MODEL_PATH: ${{ vars.ASCEND_NIGHTLY_GRPO_MODEL }}
