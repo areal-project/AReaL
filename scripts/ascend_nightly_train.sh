@@ -62,7 +62,21 @@ trainer_pid=$!
     previous_main_size=-1
     previous_console_size=0
     quiet_minutes=0
+    dcmi_reported=false
     while sleep 60 && kill -0 "$trainer_pid" 2>/dev/null; do
+        if [[ "$dcmi_reported" == false ]]; then
+            # Read the trainer's existing mapping without initializing DCMI again.
+            dcmi_path=$(awk '$6 ~ /\/libdcmi\.so(\.[0-9.]+)?$/ {print $6; exit}' "/proc/$trainer_pid/maps") || dcmi_path=
+            if [[ -n "$dcmi_path" ]]; then
+                dcmi_reported=true
+                echo "Trainer PID $trainer_pid mapped DCMI: $dcmi_path"
+                sha256sum -- "$dcmi_path" || echo "DCMI checksum unavailable"
+                findmnt --target "$dcmi_path" --output TARGET,SOURCE,FSTYPE ||
+                    echo "DCMI mount source unavailable"
+                grep -iE '^(version|driver_version)[[:space:]]*=' /usr/local/Ascend/driver/version.info ||
+                    echo "Mounted Ascend driver version unavailable"
+            fi
+        fi
         main_size=$(stat -c %s "$log_dir/main.log")
         console_size=$(stat -c %s "$work/console.log")
         if [[ "$main_size" == "$previous_main_size" ]]; then
