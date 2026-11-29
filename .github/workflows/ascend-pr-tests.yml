@@ -257,6 +257,10 @@ jobs:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
+      - name: Report NPU driver and device status
+        run: |
+          timeout --kill-after=5s 30s npu-smi info ||
+            echo "::warning::npu-smi info exited with status $?"
       - name: Install the tested revision
         run: |
           cp pyproject.npu.toml pyproject.toml
