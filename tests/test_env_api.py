@@ -159,7 +159,26 @@ async def test_proxy_workflow_inline_env_backend_ok_exports_reward_and_metadata(
     assert len(backend.seen_proxies) == 1
     assert backend.seen_proxies[0].base_url == "http://proxy.local"
     assert backend.seen_proxies[0].session_id == "sess-test-1"
-    assert exported_stats["turns"] == pytest.approx(3.0)
+    assert backend.seen_proxies[0].export_style == "individual"
+    assert exported_stats["rollout/turns"] == pytest.approx(3.0)
+
+
+def test_proxy_workflow_init_validates_env_backend_run_episode():
+    class _SyncBackend:
+        name = "sync_bad"
+
+        def run_episode(self, task: dict[str, Any], proxy: ProxyEndpoint):
+            return EpisodeOutcome(reward=1.0)
+
+    with pytest.raises(TypeError, match="run_episode"):
+        OpenAIProxyWorkflow(
+            mode="inline", agent=_SyncBackend(), proxy_addr="http://proxy.local"
+        )
+
+    with pytest.raises(TypeError, match="callable 'run' or 'run_episode'"):
+        OpenAIProxyWorkflow(
+            mode="inline", agent=object(), proxy_addr="http://proxy.local"
+        )
 
 
 def test_subproc_wrap_run_dispatches_env_backend():
@@ -171,6 +190,7 @@ def test_subproc_wrap_run_dispatches_env_backend():
             "OPENAI_BASE_URL": "http://proxy.local",
             "OPENAI_API_KEY": "sk-subproc",
             "AREAL_SESSION_ID": "sess-sub-1",
+            "AREAL_EXPORT_STYLE": "concat",
         },
     )
     assert isinstance(result, EpisodeOutcome)
@@ -179,6 +199,7 @@ def test_subproc_wrap_run_dispatches_env_backend():
     assert backend.seen_proxies[0].base_url == "http://proxy.local"
     assert backend.seen_proxies[0].api_key == "sk-subproc"
     assert backend.seen_proxies[0].session_id == "sess-sub-1"
+    assert backend.seen_proxies[0].export_style == "concat"
 
 
 @pytest.mark.asyncio
@@ -225,7 +246,11 @@ async def test_proxy_workflow_episode_outcome_env_error_returns_none(monkeypatch
     _patch_proxy_workflow(monkeypatch, client)
 
     backend = _StubBackend(
-        outcome=EpisodeOutcome(status="env_error", reason="sandbox_timeout")
+        outcome=EpisodeOutcome(
+            status="env_error",
+            reason="sandbox_timeout",
+            metrics={"env_truncated": 1.0},
+        )
     )
     workflow = OpenAIProxyWorkflow(
         mode="inline", agent=backend, proxy_addr="http://proxy.local"
@@ -234,12 +259,14 @@ async def test_proxy_workflow_episode_outcome_env_error_returns_none(monkeypatch
     workflow_context.set(WorkflowContext(task_id=9, sample_idx=0, group_size=2))
     try:
         result = await workflow.arun_episode(None, {"task_id": "t2"})
+        exported_stats = stats_tracker.export_all(reset=True)
     finally:
         workflow_context.set(WorkflowContext())
         stats_tracker.export_all(reset=True)
 
     assert result is None
     assert client.last_reward is None
+    assert exported_stats["rollout/env_truncated"] == pytest.approx(1.0)
 
 
 @pytest.mark.asyncio

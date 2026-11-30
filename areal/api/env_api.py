@@ -31,6 +31,7 @@ class ProxyEndpoint:
     session_id: str
     protocol: ProxyProtocol = "openai"
     http_client: Any = None
+    export_style: str | None = None
 
     def __post_init__(self) -> None:
         if not self.base_url:

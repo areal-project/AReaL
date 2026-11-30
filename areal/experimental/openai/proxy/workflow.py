@@ -120,6 +120,7 @@ def _wrap_run(agent: Any, data: dict[str, Any], extra_envs: dict[str, str]):
             api_key=api_key,
             session_id=extra_envs.get("AREAL_SESSION_ID", "subproc"),
             protocol=protocol,
+            export_style=extra_envs.get("AREAL_EXPORT_STYLE"),
         )
         return asyncio.run(agent.run_episode(data, proxy))
     return asyncio.run(agent.run(data))
@@ -164,16 +165,22 @@ class OpenAIProxyWorkflow(RolloutWorkflow):
         else:
             if agent is None:
                 raise ValueError("agent is required when mode is 'inline' or 'subproc'")
-            # Validate that agent has an async 'run' method
-            if not hasattr(agent, "run") or not callable(getattr(agent, "run")):
+            # Validate that agent has an async 'run' or 'run_episode' method
+            run_fn = getattr(agent, "run", None)
+            run_episode_fn = getattr(agent, "run_episode", None)
+            has_run = callable(run_fn)
+            has_run_episode = callable(run_episode_fn)
+            if not has_run and not has_run_episode:
                 raise TypeError(
-                    f"Agent must have a callable 'run' method. "
-                    f"Got agent of type {type(agent).__name__} without a callable 'run' attribute."
+                    "Agent must have a callable 'run' or 'run_episode' method. "
+                    f"Got agent of type {type(agent).__name__} without either."
                 )
-            if not asyncio.iscoroutinefunction(agent.run):
+            entry_name = "run" if has_run else "run_episode"
+            entry_fn = run_fn if has_run else run_episode_fn
+            if not asyncio.iscoroutinefunction(entry_fn):
                 raise TypeError(
-                    f"Agent's 'run' method must be an async function. "
-                    f"Got {type(agent).__name__}.run which is not a coroutine function."
+                    f"Agent's '{entry_name}' method must be an async function. "
+                    f"Got {type(agent).__name__}.{entry_name} which is not a coroutine function."
                 )
 
         self.mode = mode
@@ -225,6 +232,7 @@ class OpenAIProxyWorkflow(RolloutWorkflow):
                     session_id=session_id or "default",
                     protocol=getattr(self.agent, "protocol", "openai"),
                     http_client=http_client,
+                    export_style=self.export_style,
                 )
                 return await self.agent.run_episode(data, proxy)
             extra_kwargs = {
@@ -248,6 +256,7 @@ class OpenAIProxyWorkflow(RolloutWorkflow):
                 "ANTHROPIC_BASE_URL": self.proxy_addr,
                 "ANTHROPIC_API_KEY": session_api_key,
                 "AREAL_SESSION_ID": session_id or "subproc",
+                "AREAL_EXPORT_STYLE": self.export_style,
             }
             loop = asyncio.get_running_loop()
             return await loop.run_in_executor(
@@ -478,6 +487,21 @@ class OpenAIProxyWorkflow(RolloutWorkflow):
         )
 
     @staticmethod
+    def _record_episode_outcome_metrics(
+        episode_outcome: EpisodeOutcome | None,
+    ) -> None:
+        """Record numeric backend metrics from an EpisodeOutcome."""
+        if episode_outcome is None or not episode_outcome.metrics:
+            return
+        numeric_metrics = {
+            k: float(v)
+            for k, v in episode_outcome.metrics.items()
+            if isinstance(v, (int, float)) and not isinstance(v, bool)
+        }
+        if numeric_metrics:
+            stats_tracker.get(workflow_context.stat_scope()).scalar(**numeric_metrics)
+
+    @staticmethod
     def _record_interaction_stats(
         interactions: dict[str, InteractionWithTokenLogpReward],
         *,
@@ -668,6 +692,7 @@ class OpenAIProxyWorkflow(RolloutWorkflow):
                 invalid_tool_json=float(invalid_tool_json),
                 proxy_system_error=float(proxy_client.system_error),
             )
+            self._record_episode_outcome_metrics(episode_outcome)
             await self._call_agent_hook(
                 "persist_episode_result",
                 data,
@@ -859,16 +884,7 @@ class OpenAIProxyWorkflow(RolloutWorkflow):
                 or episode_metadata.get("arena_status") == "HARNESS_FAILED",
                 harness_outcome_code=episode_metadata.get("harness_outcome_code"),
             )
-            if episode_outcome is not None and episode_outcome.metrics:
-                numeric_metrics = {
-                    k: float(v)
-                    for k, v in episode_outcome.metrics.items()
-                    if isinstance(v, (int, float)) and not isinstance(v, bool)
-                }
-                if numeric_metrics:
-                    stats_tracker.get(workflow_context.stat_scope()).scalar(
-                        **numeric_metrics
-                    )
+            self._record_episode_outcome_metrics(episode_outcome)
             self.record_episode_metrics(data, last_reward)
 
         return interactions
