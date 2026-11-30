@@ -13,6 +13,7 @@ from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any, Generic, TypeVar, Protocol
 from collections.abc import Generator
 from collections import deque
+from contextlib import nullcontext
 import torch
 import requests
 import torch.distributed as dist
@@ -49,6 +50,8 @@ from areal.utils import logging, perf_tracer, stats_tracker
 from areal.infra.utils.concurrent import get_executor
 from areal.utils.data import RolloutGroup, cycle_dataloader
 from areal.utils.perf_tracer import trace_perf, trace_session_event
+from areal.utils.session_request_ids import SessionRequestIds
+from areal.utils.rollout_phase_context import track_step_phase
 from logging import Logger
 
 if TYPE_CHECKING:
@@ -712,21 +715,22 @@ class BatchTaskDispatcher(Generic[TInput, TResult]):
             drained: list[TimedResult[TResult]] = list(self._pending_results.values())
             self._pending_results.clear()
 
-        selected, pending = _select_results(
-            drained,
-            count,
-            self.deterministic_order,
-        )
-        with self._result_cv:
-            if pending:
-                for result in pending:
-                    self._pending_results[result.task_id] = result
-                self._result_cv.notify_all()
-            for r in selected:
-                self._active_task_ids.discard(r.task_id)
-                self._task_callbacks.pop(r.task_id, None)
+        with track_step_phase("data_collect"):
+            selected, pending = _select_results(
+                drained,
+                count,
+                self.deterministic_order,
+            )
+            with self._result_cv:
+                if pending:
+                    for result in pending:
+                        self._pending_results[result.task_id] = result
+                    self._result_cv.notify_all()
+                for r in selected:
+                    self._active_task_ids.discard(r.task_id)
+                    self._task_callbacks.pop(r.task_id, None)
 
-        return [self.consume_result(r.data) for r in selected]
+            return [self.consume_result(r.data) for r in selected]
 
     def wait_for_task(
         self,
@@ -857,14 +861,15 @@ class BatchTaskDispatcher(Generic[TInput, TResult]):
                         category="scheduler",
                         args={"data": capacity},
                     )
-                for _ in range(min(batch_size, capacity)):
-                    try:
-                        self.submit_task_input(next(input_generator))
-                    except StopIteration:
-                        raise RuntimeError(
-                            "Input generator exhausted before batch completion. "
-                            "Use cycle_dataloader() or provide an infinite generator."
-                        ) from None
+                with track_step_phase("schedule_requests"):
+                    for _ in range(min(batch_size, capacity)):
+                        try:
+                            self.submit_task_input(next(input_generator))
+                        except StopIteration:
+                            raise RuntimeError(
+                                "Input generator exhausted before batch completion. "
+                                "Use cycle_dataloader() or provide an infinite generator."
+                            ) from None
             try:
                 arrived = self.wait_results(count=batch_size - accepted_cnt, timeout=1)
             except TimeoutError:
@@ -1395,6 +1400,7 @@ class WorkflowExecutor:
 
             # Set task_id in ContextVar before entering arun_episode
             perf_tracer.set_task_id(task_id)
+            perf_tracer.set_session_id(None)
 
             # Set workflow execution context
             workflow_context.set(
@@ -1407,14 +1413,40 @@ class WorkflowExecutor:
             should_accept_fn = pending_task.should_accept_fn
             should_accept: bool | None = None
             reason: str | None = None
+            request_ids: SessionRequestIds | None = None
 
             try:
                 workflow_data = pending_task.data
                 if workflow_data is not None:
-                    async with backend_session(self.inference_engine):
-                        traj = await pending_task.workflow.arun_episode(
-                            self.inference_engine, workflow_data
+                    request_ids = (
+                        SessionRequestIds()
+                        if self.config._version == "v1"
+                        and perf_tracer.get_session_tracer() is not None
+                        and not getattr(
+                            pending_task.workflow, "owns_sample_request_ids", False
                         )
+                        else None
+                    )
+                    if request_ids is not None:
+                        callback = getattr(
+                            self.inference_engine, "record_sglang_server_timing", None
+                        )
+                        if callable(callback):
+                            request_ids.set_server_timing_callback(callback)
+                        start_timing = getattr(
+                            self.inference_engine, "start_sglang_timing_session", None
+                        )
+                        if callable(start_timing):
+                            start_timing(request_ids.session_uuid, time.time())
+                    with (
+                        request_ids.activate()
+                        if request_ids is not None
+                        else nullcontext()
+                    ):
+                        async with backend_session(self.inference_engine):
+                            traj = await pending_task.workflow.arun_episode(
+                                self.inference_engine, workflow_data
+                            )
 
                 # Trajectory format checking
                 if self.config.check_trajectory_format and traj is not None:
@@ -1566,6 +1598,13 @@ class WorkflowExecutor:
                     )
                 await self._clear_rejected_trajectory(traj)
                 return None
+            finally:
+                if request_ids is not None:
+                    end_timing = getattr(
+                        self.inference_engine, "end_sglang_timing_session", None
+                    )
+                    if callable(end_timing):
+                        end_timing(request_ids.session_uuid, time.time())
 
         async def _execute_with_metrics() -> WorkflowTaskResult:
             with capture_metrics() as metrics:

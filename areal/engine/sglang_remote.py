@@ -106,6 +106,8 @@ def _resolve_colocated_base_gpu_id(
 class SGLangBackend:
     """SGLang-specific backend implementation for remote inference."""
 
+    request_id_field = "rid"
+
     def __init__(self) -> None:
         self._readiness_endpoint = "/health"
 
@@ -818,6 +820,12 @@ class RemoteSGLangEngine(InferenceEngine):
     def workflow_executor(self) -> WorkflowExecutor:
         """Get the workflow executor of the inference engine."""
         return self._engine.workflow_executor
+
+    def get_sglang_timing_sessions(
+        self, started_at: float, ended_at: float
+    ) -> list[dict[str, Any]]:
+        """Export direct session timing from the worker's internal engine."""
+        return self._engine.get_sglang_timing_sessions(started_at, ended_at)
 
     def set_version(self, version: int):
         """Set the current weight version."""
