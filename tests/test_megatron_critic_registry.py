@@ -257,14 +257,18 @@ def test_mbridge_critic_pipeline_parallel_stages_and_vlm_wrapper_untying(
     assert hasattr(gpt_last.output_layer.weight, "main_grad")
 
 
+@pytest.mark.parametrize("tp_size", [1, 2])
 def test_megatron_bridge_critic_installs_value_head_in_pre_wrap_hook(
     monkeypatch,
+    tp_size: int,
 ) -> None:
     registry = _load_registry_module()
     monkeypatch.setattr(registry, "GPTModel", _FakeGPTModel)
     monkeypatch.setattr(registry, "DDP", _FakeDDP)
+    monkeypatch.setattr(
+        registry.mpu, "get_tensor_model_parallel_world_size", lambda: tp_size
+    )
     for getter in (
-        "get_tensor_model_parallel_world_size",
         "get_pipeline_model_parallel_world_size",
         "get_context_parallel_world_size",
         "get_expert_model_parallel_world_size",
@@ -272,18 +276,25 @@ def test_megatron_bridge_critic_installs_value_head_in_pre_wrap_hook(
     ):
         monkeypatch.setattr(registry.mpu, getter, lambda: 1)
 
-    events: list[tuple[str, bool]] = []
+    events: list[tuple[object, ...]] = []
 
     class _FakeProvider:
         mtp_num_layers = None
         gradient_accumulation_fusion = False
         share_embeddings_and_output_weights = True
+        tie_embeddings_and_output_weights = True
 
         def __init__(self) -> None:
             self.hooks: list = []
 
         def finalize(self) -> None:
-            events.append(("finalize", self.share_embeddings_and_output_weights))
+            events.append(
+                (
+                    "finalize",
+                    self.share_embeddings_and_output_weights,
+                    self.tie_embeddings_and_output_weights,
+                )
+            )
 
         def register_pre_wrap_hook(self, hook) -> None:
             self.hooks.append(hook)
@@ -295,6 +306,11 @@ def test_megatron_bridge_critic_installs_value_head_in_pre_wrap_hook(
                 post_process=True,
                 share_embeddings_and_output_weights=self.share_embeddings_and_output_weights,
             )
+            model.config = SimpleNamespace(
+                hidden_size=4,
+                params_dtype=torch.float32,
+                sequence_parallel=self.sequence_parallel,
+            )
             models = [model]
             for hook in self.hooks:
                 models = hook(models)
@@ -304,24 +320,32 @@ def test_megatron_bridge_critic_installs_value_head_in_pre_wrap_hook(
             return [_FakeDDP(m) for m in models]
 
     bridge = SimpleNamespace(to_megatron_provider=lambda **kwargs: _FakeProvider())
+    tf_config = SimpleNamespace(
+        hidden_size=4,
+        params_dtype=torch.float32,
+        fp16=False,
+        bf16=False,
+        sequence_parallel=False,
+    )
     models = registry.make_mcore_model(
         hf_config=SimpleNamespace(model_type="qwen3"),
-        tf_config=SimpleNamespace(
-            hidden_size=4,
-            params_dtype=torch.float32,
-            fp16=False,
-            bf16=False,
-            sequence_parallel=False,
-        ),
+        tf_config=tf_config,
         mcore_config=MegatronEngineConfig(bridge_type="megatron-bridge"),
         bridge=bridge,
         bridge_type="megatron-bridge",
         is_critic=True,
     )
 
-    assert events == [("finalize", False), ("pre_ddp", True)]
+    expected_sp = tp_size > 1
+    assert events == [("finalize", False, False), ("pre_ddp", True)]
+    assert tf_config.sequence_parallel is expected_sp
     gpt_model = registry.unwrap_to_gpt_model(models[0])
     assert isinstance(gpt_model.output_layer, registry.ValueHead)
+    assert gpt_model.output_layer.sequence_parallel is expected_sp
+    assert (
+        getattr(gpt_model.output_layer.weight, "sequence_parallel", False)
+        is expected_sp
+    )
     assert hasattr(gpt_model.output_layer.weight, "main_grad")
 
 

@@ -361,7 +361,8 @@ def _install_value_head_on_model(
     gpt_model = unwrap_to_gpt_model(model)
     _untie_critic_embeddings(model, gpt_model)
     if getattr(gpt_model, "post_process", True):
-        _replace_output_layer_with_value_head(gpt_model, tf_config)
+        model_config = getattr(gpt_model, "config", None) or tf_config
+        _replace_output_layer_with_value_head(gpt_model, model_config)
 
 
 def _value_head_creation_callback(
@@ -697,6 +698,7 @@ def make_mcore_model(
             provider.moe_enable_routing_replay = True
 
         # Aligning tf config settings with provider for consistency.
+        tf_config.sequence_parallel = provider.sequence_parallel
         tf_config.variable_seq_lengths = provider.variable_seq_lengths
         tf_config.moe_token_dispatcher_type = provider.moe_token_dispatcher_type
         tf_config.batch_p2p_comm = provider.batch_p2p_comm
@@ -711,8 +713,11 @@ def make_mcore_model(
         if mcore_config.use_deterministic_algorithms:
             set_deterministic_algorithms(provider, prebuild=True)
 
-        if is_critic and hasattr(provider, "share_embeddings_and_output_weights"):
-            provider.share_embeddings_and_output_weights = False
+        if is_critic:
+            if hasattr(provider, "share_embeddings_and_output_weights"):
+                provider.share_embeddings_and_output_weights = False
+            if hasattr(provider, "tie_embeddings_and_output_weights"):
+                provider.tie_embeddings_and_output_weights = False
 
         provider.finalize()
 
