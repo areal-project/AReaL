@@ -24,7 +24,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import timedelta
 from pathlib import Path
-from typing import Any
+from typing import Any, ClassVar
 
 from areal.utils import logging
 
@@ -37,11 +37,6 @@ REPL_PID = f"{SANDBOX_DIR}/repl.pid"
 PYTHON_BIN = "python3"
 TIMEOUT_EXIT_CODE = 124
 DEFAULT_METADATA = {"areal-sandbox": "true"}
-# Server-side sandbox lifetime in seconds. A killed process stops renewing
-# the lease and the platform deletes the sandbox at expiry, so a failed run
-# does not consume the provider's concurrency budget. ``ttl_seconds=None``
-# requires explicit cleanup instead.
-DEFAULT_TTL_SECONDS = 3600
 # Extra seconds the exec call waits beyond the code's own ``timeout``, so the
 # in-sandbox timeout (coreutils ``timeout`` / the interpreter's SIGALRM)
 # fires first and reports a clean result.
@@ -75,6 +70,7 @@ def load_opensandbox_sdk() -> dict[str, Any]:
             NetworkPolicy,
             ConnectionConfig,
             ConnectionConfigSync,
+            SandboxException,
         )
     ):
         return {
@@ -133,6 +129,12 @@ class OpenSandboxConfig:
     points cannot drift apart.
     """
 
+    # Server-side sandbox lifetime in seconds. A killed process stops renewing
+    # the lease and the platform deletes the sandbox at expiry, so a failed run
+    # does not consume the provider's concurrency budget. ``ttl_seconds=None``
+    # requires explicit cleanup instead.
+    DEFAULT_TTL_SECONDS: ClassVar[int] = 3600
+
     image: str | None = None
     snapshot_id: str | None = None
     cpu: str | None = None
@@ -157,6 +159,14 @@ class OpenSandboxConfig:
         if self.ttl_seconds is not None and self.ttl_seconds <= 0:
             raise ValueError(
                 f"ttl_seconds must be positive or None, got {self.ttl_seconds}"
+            )
+        if self.create_timeout <= 0:
+            raise ValueError(
+                f"create_timeout must be positive, got {self.create_timeout}"
+            )
+        if self.default_timeout <= 0:
+            raise ValueError(
+                f"default_timeout must be positive, got {self.default_timeout}"
             )
         self.env_vars = dict(self.env_vars)
         self.metadata = {**DEFAULT_METADATA, **self.metadata}
@@ -196,20 +206,6 @@ class OpenSandboxConfig:
         return kwargs
 
 
-class _OpenSandboxHandle:
-    """State and helpers shared by the sync runner and the async session."""
-
-    def __init__(self, config: OpenSandboxConfig, sdk: dict[str, Any]) -> None:
-        self.config = config
-        self._sdk = sdk
-        self.sandbox_id: str | None = None
-        self._sandbox: Any = None
-
-    def _forget(self) -> None:
-        self._sandbox = None
-        self.sandbox_id = None
-
-
 @dataclass
 class OpenSandboxCellError:
     name: str
@@ -233,7 +229,11 @@ class OpenSandboxExecResult:
     error: str | None = None
 
 
-class OpenSandboxSession(_OpenSandboxHandle):
+class OpenSandboxError(RuntimeError):
+    """An OpenSandbox SDK request failed while the sandbox was still usable."""
+
+
+class OpenSandboxSession:
     """Owns one OpenSandbox sandbox.
 
     The sandbox is created with a server-side TTL (``ttl_seconds``). If this
@@ -252,7 +252,7 @@ class OpenSandboxSession(_OpenSandboxHandle):
         env_vars: Mapping[str, str] | None = None,
         metadata: Mapping[str, str] | None = None,
         network_block_all: bool = False,
-        ttl_seconds: int | None = DEFAULT_TTL_SECONDS,
+        ttl_seconds: int | None = OpenSandboxConfig.DEFAULT_TTL_SECONDS,
         api_key: str | None = None,
         domain: str | None = None,
         create_timeout: float = 120.0,
@@ -272,7 +272,10 @@ class OpenSandboxSession(_OpenSandboxHandle):
             create_timeout=create_timeout,
             default_timeout=default_timeout,
         )
-        super().__init__(config, load_opensandbox_sdk())
+        self.config = config
+        self._sdk = load_opensandbox_sdk()
+        self.sandbox_id: str | None = None
+        self._sandbox: Any = None
         self._repl_started = False
         # One lock per concern: ``_lock`` serializes interpreter cells,
         # ``_start_lock`` serializes sandbox creation (they must not nest).
@@ -359,7 +362,8 @@ class OpenSandboxSession(_OpenSandboxHandle):
         return False
 
     def _forget(self) -> None:
-        super()._forget()
+        self._sandbox = None
+        self.sandbox_id = None
         self._repl_started = False
 
     async def arun(
@@ -474,23 +478,27 @@ class OpenSandboxSession(_OpenSandboxHandle):
         is gone (it crashed, or the cell hung past its timeout), it is
         restarted and the result says that the earlier state was lost. The
         same happens in a new sandbox if this one was deleted since the last
-        call. A cell is never sent twice.
+        call. A cell is never sent twice. Raises ``OpenSandboxError`` when
+        the SDK request itself fails.
         """
         if timeout is None:
             timeout = self.config.default_timeout
         _check_timeout(timeout)
-        async with self._lock:
-            try:
-                result = await self._arun_cell_once(code, timeout=timeout)
-            except _SandboxGoneError:
-                result = _restarted_result(
-                    "RuntimeError",
-                    "The sandbox no longer exists, so a new one will be created",
-                )
-                await self.astart()
-                await self._astart_repl()
-            await self._arenew_lease()
-            return result
+        try:
+            async with self._lock:
+                try:
+                    result = await self._arun_cell_once(code, timeout=timeout)
+                except _SandboxGoneError:
+                    result = _restarted_result(
+                        "RuntimeError",
+                        "The sandbox no longer exists, so a new one will be created",
+                    )
+                    await self.astart()
+                    await self._astart_repl()
+                await self._arenew_lease()
+                return result
+        except self._sdk["SandboxException"] as exc:
+            raise OpenSandboxError(str(exc)) from exc
 
     async def _arun_cell_once(
         self, code: str, *, timeout: float
@@ -511,9 +519,15 @@ class OpenSandboxSession(_OpenSandboxHandle):
             command.append(encoded)
         try:
             result = await self.arun(command, timeout=timeout + _EXEC_GRACE_SECONDS)
-        finally:
+        except BaseException:
+            # ``_opensandbox_repl.call`` unlinks an ``@PATH`` file once it has
+            # read it, so only a call that failed earlier can leave the file
+            # behind; no remote delete is needed on the normal path.
             if transfer_path is not None:
                 await self._aremove(transfer_path)
+            raise
+        if transfer_path is not None and result.exit_code != 0:
+            await self._aremove(transfer_path)
 
         if self._repl_started and result.exit_code == 0:
             try:

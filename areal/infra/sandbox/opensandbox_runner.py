@@ -11,7 +11,7 @@ the platform deletes the sandbox instead of leaking it.
 from __future__ import annotations
 
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import timedelta
 from typing import Any
@@ -20,12 +20,10 @@ from areal.utils import logging
 
 from ._opensandbox_session import (
     _EXEC_GRACE_SECONDS,
-    DEFAULT_TTL_SECONDS,
     SANDBOX_DIR,
     TIMEOUT_EXIT_CODE,
     OpenSandboxConfig,
     _check_timeout,
-    _OpenSandboxHandle,
     _script_command,
     _to_exec_result,
     is_terminal_state,
@@ -43,7 +41,7 @@ class OpenSandboxRunResult:
     error: str | None = None
 
 
-class OpenSandboxRunner(_OpenSandboxHandle):
+class OpenSandboxRunner:
     def __init__(
         self,
         *,
@@ -51,10 +49,10 @@ class OpenSandboxRunner(_OpenSandboxHandle):
         snapshot_id: str | None = None,
         cpu: str | None = None,
         memory: str | None = None,
-        env_vars: dict[str, str] | None = None,
-        metadata: dict[str, str] | None = None,
+        env_vars: Mapping[str, str] | None = None,
+        metadata: Mapping[str, str] | None = None,
         network_block_all: bool = False,
-        ttl_seconds: int | None = DEFAULT_TTL_SECONDS,
+        ttl_seconds: int | None = OpenSandboxConfig.DEFAULT_TTL_SECONDS,
         api_key: str | None = None,
         domain: str | None = None,
         create_timeout: float = 120.0,
@@ -74,8 +72,15 @@ class OpenSandboxRunner(_OpenSandboxHandle):
             create_timeout=create_timeout,
             default_timeout=default_timeout,
         )
-        super().__init__(config, load_opensandbox_sdk())
+        self.config = config
+        self._sdk = load_opensandbox_sdk()
+        self.sandbox_id: str | None = None
+        self._sandbox: Any = None
         self._closed = False
+
+    def _forget(self) -> None:
+        self._sandbox = None
+        self.sandbox_id = None
 
     def _start(self) -> Any:
         if self._closed:
@@ -102,7 +107,7 @@ class OpenSandboxRunner(_OpenSandboxHandle):
         self,
         code: str,
         *,
-        timeout: int | None = None,
+        timeout: float | None = None,
         on_stdout: Callable[[str], None] | None = None,
         on_stderr: Callable[[str], None] | None = None,
     ) -> OpenSandboxRunResult:

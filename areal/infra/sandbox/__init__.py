@@ -9,26 +9,26 @@ Currently provides Daytona and OpenSandbox as cloud sandboxes. Install via::
 
 from ._client import DaytonaClientManager
 from ._opensandbox_session import (
-    DEFAULT_TTL_SECONDS,
     OpenSandboxCellError,
     OpenSandboxCellResult,
+    OpenSandboxConfig,
+    OpenSandboxError,
     OpenSandboxExecResult,
     OpenSandboxSession,
-    load_opensandbox_sdk,
 )
 from .opensandbox_runner import OpenSandboxRunner, OpenSandboxRunResult
 from .runner import DaytonaRunner, DaytonaRunResult
 
 __all__ = [
-    "DEFAULT_TTL_SECONDS",
     "DaytonaClientManager",
     "DaytonaRunResult",
     "DaytonaRunner",
     "OpenSandboxCellError",
     "OpenSandboxCellResult",
+    "OpenSandboxConfig",
+    "OpenSandboxError",
     "OpenSandboxExecResult",
     "OpenSandboxRunResult",
     "OpenSandboxRunner",
     "OpenSandboxSession",
-    "load_opensandbox_sdk",
 ]

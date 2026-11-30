@@ -6,11 +6,7 @@ import asyncio
 from collections.abc import Mapping
 from typing import Any
 
-from areal.infra.sandbox import (
-    DEFAULT_TTL_SECONDS,
-    OpenSandboxSession,
-    load_opensandbox_sdk,
-)
+from areal.infra.sandbox import OpenSandboxConfig, OpenSandboxSession
 from areal.utils import logging
 
 from .base import BaseTool, ToolCallStatus, ToolDescription, ToolMarkers, ToolType
@@ -44,13 +40,12 @@ class OpenSandboxPythonTool(BaseTool):
         env_vars: Mapping[str, str] | None = None,
         metadata: Mapping[str, str] | None = None,
         network_block_all: bool = False,
-        ttl_seconds: int | None = DEFAULT_TTL_SECONDS,
+        ttl_seconds: int | None = OpenSandboxConfig.DEFAULT_TTL_SECONDS,
         api_key: str | None = None,
         domain: str | None = None,
         create_timeout: float = 120.0,
     ):
         super().__init__(timeout, debug_mode)
-        self._errors = load_opensandbox_sdk()
         self._session = OpenSandboxSession(
             image=image,
             snapshot_id=snapshot_id,
@@ -110,8 +105,10 @@ class OpenSandboxPythonTool(BaseTool):
 
         try:
             result = await self._session.arun_cell(code, timeout=self.timeout)
-        except (self._errors["SandboxException"], RuntimeError, TimeoutError) as exc:
-            # TimeoutError: the sandbox did not become ready in create_timeout.
+        except (RuntimeError, TimeoutError) as exc:
+            # RuntimeError: a failed OpenSandbox SDK request (OpenSandboxError)
+            # or a sandbox startup failure. TimeoutError: the sandbox did not
+            # become ready in create_timeout.
             return str(exc) or type(exc).__name__, ToolCallStatus.ERROR
 
         if result.error is not None:

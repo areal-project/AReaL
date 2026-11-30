@@ -179,14 +179,51 @@ async def test_arun_cell_sends_large_cells_via_file(fake_sdk, monkeypatch):
     call_command = fake_sdk.state.executed_commands[-1]
     assert call_command[-1].startswith("@/tmp/.areal-sandbox/cell-")
     assert call_command[-1].endswith(".b64")
-    # The transfer file is cleaned up after the call.
+    # The REPL already unlinked the transfer file, so the session must not
+    # send a remote delete RPC for it.
     assert not [p for p in fake_sdk.state.files if "cell-" in p]
+    assert fake_sdk.state.delete_calls == []
+
+
+@pytest.mark.asyncio
+async def test_arun_cell_cleans_up_transfer_file_on_failure(fake_sdk, monkeypatch):
+    monkeypatch.setattr(session_module, "_MAX_INLINE_CELL_CHARS", 8)
+    session = session_module.OpenSandboxSession()
+    fake_sdk.state.queue_execution(FakeExecution(stdout="0\n", exit_code=0))  # start
+    fake_sdk.state.queue_execution(FakeSandboxException("exec failed"))
+
+    with pytest.raises(session_module.OpenSandboxError):
+        await session.arun_cell("print('a large cell payload')", timeout=5)
+
+    deleted = [path for call in fake_sdk.state.delete_calls for path in call]
+    assert any("cell-" in path for path in deleted)
 
 
 @pytest.mark.asyncio
 async def test_session_rejects_bad_ttl():
     with pytest.raises(ValueError, match="ttl_seconds"):
         session_module.OpenSandboxSession(ttl_seconds=0)
+
+
+@pytest.mark.asyncio
+async def test_session_rejects_bad_create_timeout():
+    with pytest.raises(ValueError, match="create_timeout"):
+        session_module.OpenSandboxSession(create_timeout=0)
+
+
+@pytest.mark.asyncio
+async def test_session_rejects_bad_default_timeout():
+    with pytest.raises(ValueError, match="default_timeout"):
+        session_module.OpenSandboxSession(default_timeout=0)
+
+
+def test_load_sdk_cache_includes_sandbox_exception(fake_sdk, monkeypatch):
+    session_module.load_opensandbox_sdk()
+    monkeypatch.setattr(session_module, "SandboxException", None)
+
+    sdk = session_module.load_opensandbox_sdk()
+
+    assert sdk["SandboxException"] is FakeSandboxException
 
 
 @pytest.mark.asyncio
