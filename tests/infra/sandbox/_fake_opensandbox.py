@@ -99,6 +99,7 @@ class _Files:
         self._state.files[path] = data
 
     def delete(self, paths):
+        self._state.delete_calls.append(list(paths))
         for path in paths:
             self._state.files.pop(path, None)
 
@@ -186,6 +187,7 @@ class FakeOpensandboxState:
         self.executed_commands: list[list[str]] = []
         self.last_opts = None
         self.files: dict[str, str] = {}
+        self.delete_calls: list[list[str]] = []
         self.write_errors: list[Exception] = []
         self.destroyed_ids: list[str] = []
         self.sandbox_counter = 0
@@ -197,6 +199,11 @@ class FakeOpensandboxState:
     def next_execution(self, command, opts):
         self.executed_commands.append(list(command))
         self.last_opts = opts
+        # ``_opensandbox_repl.call`` unlinks an ``@PATH`` transfer file once it
+        # has read it; mirror that here so the session must not delete it again.
+        for arg in command:
+            if arg.startswith("@"):
+                self.files.pop(arg[1:], None)
         if not self.executions:
             return FakeExecution(stdout="")
         result = self.executions.pop(0)
