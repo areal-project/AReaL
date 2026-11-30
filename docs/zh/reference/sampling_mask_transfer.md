@@ -107,6 +107,11 @@ patch -d "$sglang_site" -p1 < examples/mtp/sglang-0.5.20-b300-fp32-gdn.patch
 `SGLANG_RAGGED_VERIFY_MODE=static`，配置 `sglang.mamba_ssm_dtype: float32` 和
 `sglang.linear_attn_decode_backend: flashinfer`。verify 默认跟随 decode。
 
+每轮提出 4 个 draft token 时，在 draft 模型配置中设置 `block_size: 4`，并设置
+`sglang.speculative_num_draft_tokens: 5`（含 1 个 anchor）。无投机解码基线将
+`sglang.speculative_algorithm` 和 `sglang.speculative_draft_model_path` 设为 `null`，移除
+`sglang.speculative_num_draft_tokens`，保留相同的 sampling-mask 和采样参数。
+
 当整个 actor TP 组与采样端位于同一共享内存命名空间时，同卡和异卡都可按 rollout 已保存的行号直接读 mask，支持
 TP=1。每个训练分片在批内首次遇到一个来源时查询一次 `/info`，用 producer nonce 校验来源并取得页目录。每页覆盖连续 16,384 个行号，索引每行
 24 字节，记录起始候选位置、候选个数、采样 token 和策略版本。候选区只按实际个数追加 uint24 ID。页号和页内下标均从行号计算。
