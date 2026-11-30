@@ -953,24 +953,12 @@ class PPOTrainer:
             if config.rollout.agent is not None
             else None
         )
-        direct_sglang_timing = (
-            is_v1_rollout
-            and config.rollout.backend.startswith("sglang:")
-            and config.perf_tracer is not None
-            and config.perf_tracer.session_tracer is not None
-            and config.perf_tracer.session_tracer.enabled
-        )
         if (
             is_v1_rollout
             and isinstance(self.rollout, RolloutController)
-            and (
-                (
-                    self.rollout.proxy_addrs
-                    and trace_config is not None
-                    and trace_config.enabled
-                )
-                or (not self.rollout.proxy_addrs and direct_sglang_timing)
-            )
+            and self.rollout.proxy_addrs
+            and trace_config is not None
+            and trace_config.enabled
         ):
             self._rollout_trace_observer = RolloutTraceObserver(
                 self.rollout.proxy_addrs,
@@ -980,8 +968,7 @@ class PPOTrainer:
                 logger,
                 use_sglang_server_timing=config.rollout.backend.startswith("sglang:"),
             )
-            if self.rollout.proxy_addrs:
-                self._rollout_trace_observer.start()
+            self._rollout_trace_observer.start()
 
         if self.recover_info is None and self._evaluate_before_train(
             eval_workflow=eval_workflow,
@@ -1053,11 +1040,6 @@ class PPOTrainer:
                 with tracker.lock:
                     rollout_seconds = tracker.stats["timeperf/rollout"][-1]
                 try:
-                    if not trace_observer.proxy_addrs:
-                        sessions = self.rollout.get_sglang_timing_sessions(
-                            rollout_started_at, rollout_ended_at
-                        )
-                        trace_observer.load_direct_sglang_sessions(sessions)
                     if trace_observer.poll_once():
                         attributed = trace_observer.attribute_step(
                             rollout_started_at, rollout_ended_at, rollout_seconds

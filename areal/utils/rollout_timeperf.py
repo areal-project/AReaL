@@ -158,36 +158,6 @@ class RolloutTraceObserver:
         with self._lock:
             self._controller_intervals.append((phase, started_at, ended_at))
 
-    def load_direct_sglang_sessions(self, sessions: list[dict[str, Any]]) -> None:
-        """Load worker session bounds and SGLang spans for one direct-workflow step."""
-        loaded: dict[tuple[str, str], SessionTiming] = {}
-        for item in sessions:
-            session_uuid = str(item["session_uuid"])
-            session = SessionTiming(session_id=session_uuid)
-            session.apply(
-                {
-                    "kind": "session_start",
-                    "at": float(item["started_at"]),
-                    "session_uuid": session_uuid,
-                }
-            )
-            for rid, start, end in item["intervals"]:
-                session.apply(
-                    {
-                        "kind": "phase_interval",
-                        "at": end,
-                        "phase": "server_generate",
-                        "started_at": start,
-                        "ended_at": end,
-                        "source_id": rid,
-                    }
-                )
-            if item["ended_at"] is not None:
-                session.apply({"kind": "session_end", "at": float(item["ended_at"])})
-            loaded[("direct", session_uuid)] = session
-        with self._lock:
-            self._sessions = loaded
-
     def start(self) -> None:
         if self._thread is not None:
             return

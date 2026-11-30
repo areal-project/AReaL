@@ -1849,15 +1849,6 @@ class RolloutController:
     def save_perf_tracer(self, step: int | None = None, force: bool = False) -> None:
         self._collective_rpc("save_perf_tracer", step=step, force=force)
 
-    def get_sglang_timing_sessions(
-        self, started_at: float, ended_at: float
-    ) -> list[dict[str, Any]]:
-        """Collect direct v1 session lifetimes and SGLang request intervals."""
-        results = self._collective_rpc(
-            "get_sglang_timing_sessions", started_at=started_at, ended_at=ended_at
-        )
-        return [session for worker_sessions in results for session in worker_sessions]
-
     @property
     def staleness_manager(self):
         return self._staleness_manager

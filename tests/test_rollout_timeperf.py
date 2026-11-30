@@ -108,34 +108,6 @@ def test_attribute_step_sglang_report_wins_over_overlapping_client_phase():
     assert result["pre_process"] == pytest.approx(30.0)
 
 
-def test_attribute_direct_sglang_step_shares_time_with_other_active_session():
-    """A concurrent environment-bound session receives its half of wall time."""
-    observer = _observer()
-    observer.use_sglang_server_timing = True
-    observer.load_direct_sglang_sessions(
-        [
-            {
-                "session_uuid": "a",
-                "started_at": 0.0,
-                "ended_at": 60.0,
-                "intervals": [("a:1", 0.0, 60.0)],
-            },
-            {
-                "session_uuid": "b",
-                "started_at": 0.0,
-                "ended_at": 60.0,
-                "intervals": [],
-            },
-        ]
-    )
-
-    result = observer.attribute_step(0.0, 60.0, 60.0)
-
-    assert result["generate"] == pytest.approx(30.0)
-    assert result["other"] == pytest.approx(30.0)
-    assert sum(result.values()) == pytest.approx(60.0)
-
-
 def test_attribute_step_clips_sessions_and_assigns_unobserved_time_to_other():
     """Only explicit intervals inside the trainer's rollout scope are counted."""
     observer = _observer()

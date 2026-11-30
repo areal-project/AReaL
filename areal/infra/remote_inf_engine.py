@@ -11,7 +11,6 @@ import time
 import uuid
 from collections.abc import Callable
 from concurrent.futures import Future
-from contextlib import nullcontext
 from dataclasses import replace
 from datetime import datetime
 from logging import Logger
@@ -54,7 +53,7 @@ from areal.infra.utils.http import (
 )
 from areal.infra.utils.launcher import wait_llm_server_addrs
 from areal.infra.utils.proc import kill_process_tree
-from areal.utils import logging, name_resolve, names, perf_tracer, stats_tracker
+from areal.utils import logging, name_resolve, names, stats_tracker
 from areal.utils.data import RolloutGroup, concat_padded_tensors, get_batch_size
 from areal.utils.dynamic_import import bind_filter_kwargs, import_from_string
 from areal.utils.errors import ModelExecutionTimeoutError
@@ -89,8 +88,6 @@ logger = logging.getLogger("RemoteInfEngine")
 
 
 class GroupedRolloutWorkflow(RolloutWorkflow):
-    owns_sample_request_ids = True
-
     def __init__(
         self,
         workflow: RolloutWorkflow,
@@ -649,56 +646,6 @@ class RemoteInfEngine(InferenceEngine):
         self._proxy_gateway_addr: str | None = None
         self.local_server_processes: list[LocalInfServerInfo] = []
         self.route_client: RouteClient | None = None
-        self._sglang_timing_sessions: dict[str, dict[str, Any]] = {}
-        self._sglang_timing_lock = Lock()
-
-    def start_sglang_timing_session(self, session_uuid: str, started_at: float) -> None:
-        """Track a direct workflow's lifetime for fair step attribution."""
-        with self._sglang_timing_lock:
-            self._sglang_timing_sessions[session_uuid] = {
-                "session_uuid": session_uuid,
-                "started_at": started_at,
-                "ended_at": None,
-                "intervals": [],
-            }
-
-    def end_sglang_timing_session(self, session_uuid: str, ended_at: float) -> None:
-        with self._sglang_timing_lock:
-            session = self._sglang_timing_sessions.get(session_uuid)
-            if session is not None:
-                session["ended_at"] = ended_at
-
-    def record_sglang_server_timing(
-        self, rid: str, duration_seconds: float, client_finished_at: float
-    ) -> None:
-        """Keep SGLang-reported request time for step-level collection."""
-        if not rid or duration_seconds < 0:
-            return
-        session_uuid = rid.rsplit(":", 1)[0]
-        with self._sglang_timing_lock:
-            session = self._sglang_timing_sessions.get(session_uuid)
-            if session is not None:
-                session["intervals"].append(
-                    (rid, client_finished_at - duration_seconds, client_finished_at)
-                )
-
-    def get_sglang_timing_sessions(
-        self, started_at: float, ended_at: float
-    ) -> list[dict[str, Any]]:
-        """Return direct sessions and their completed SGLang request intervals."""
-        with self._sglang_timing_lock:
-            for session_uuid, session in tuple(self._sglang_timing_sessions.items()):
-                if (
-                    session["ended_at"] is not None
-                    and session["ended_at"] <= started_at
-                ):
-                    del self._sglang_timing_sessions[session_uuid]
-            return [
-                {**session, "intervals": list(session["intervals"])}
-                for session in self._sglang_timing_sessions.values()
-                if session["started_at"] < ended_at
-                and (session["ended_at"] is None or session["ended_at"] > started_at)
-            ]
 
     def _wait_for_server(self, address: str, process: subprocess.Popen | None = None):
         """Wait for a server to become healthy."""
