@@ -54,6 +54,7 @@ from areal.utils import logging, stats_tracker
 from areal.utils.dynamic_import import import_from_string
 from areal.utils.errors import ModelExecutionTimeoutError
 from areal.utils.rollout_metrics import get_arena_stream_name
+from areal.utils.rollout_timeperf import ROLLOUT_TRACE_COLLECT_INTERVAL_SECONDS
 
 logger = logging.getLogger("ArenaStreamAgent")
 
@@ -2213,7 +2214,7 @@ class ArenaStreamAgentWorkflow(ScopedRolloutWorkflow):
                         str(proxy_base_url),
                         str(proxy_api_key),
                         client,
-                        rollout_trace_config.collect_interval_seconds,
+                        ROLLOUT_TRACE_COLLECT_INTERVAL_SECONDS,
                     )
                 )
 

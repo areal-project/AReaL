@@ -1507,17 +1507,11 @@ Attributes:
 
 ## RolloutTrace Configuration
 
-Opt-in v1 proxy session timing and rollout progress reporting.
+Opt-in v1 proxy session timing and long-tail reporting.
 
-| Parameter                  | Type    | Default       | Description                                                              |
-| -------------------------- | ------- | ------------- | ------------------------------------------------------------------------ |
-| `enabled`                  | boolean | `False`       | Track v1 agent sessions for rollout timing and live logs.                |
-| `collect_interval_seconds` | float   | `60.0`        | Seconds between controller reads of proxy timing events.                 |
-| `log_interval_seconds`     | float   | `600.0`       | Seconds between rollout trace snapshots in main.log.                     |
-| `log_mode`                 | string  | `"long_tail"` | Use the existing long-tail log or AReaL-only session progress snapshots. |
-| `long_tail_seconds`        | float   | `300.0`       | Minimum active age for long_tail mode, in seconds.                       |
-| `top_n`                    | integer | `20`          | Maximum session details in each main.log snapshot.                       |
-| `show_all_sessions`        | boolean | `False`       | Show every running session in progress mode.                             |
+| Parameter | Type    | Default | Description                                                    |
+| --------- | ------- | ------- | -------------------------------------------------------------- |
+| `enabled` | boolean | `False` | Track v1 agent sessions for rollout timing and long-tail logs. |
 
 (section-scheduler)=
 

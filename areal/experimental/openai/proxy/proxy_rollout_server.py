@@ -792,8 +792,6 @@ async def start_session(
         if _session_trace is not None:
             session_uuid = _session_trace.start_session(
                 session_id,
-                task_id=request.task_id,
-                group_size=request.processor_cache_group_size,
                 session_uuid=session_data.sglang_request_ids.session_uuid,
             )
             session_data.sglang_request_ids.set_server_timing_callback(

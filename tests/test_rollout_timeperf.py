@@ -2,7 +2,6 @@
 
 """CPU-only checks for v1 rollout timing attribution."""
 
-from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
@@ -15,13 +14,7 @@ from areal.utils.rollout_timeperf import (
 
 
 def _observer() -> RolloutTraceObserver:
-    config = SimpleNamespace(
-        collect_interval_seconds=60.0,
-        log_interval_seconds=600.0,
-        long_tail_seconds=0.0,
-        top_n=20,
-    )
-    return RolloutTraceObserver([], "test-key", config, Mock())
+    return RolloutTraceObserver([], "test-key", Mock())
 
 
 def test_attribute_step_concurrent_sessions_splits_wall_time_by_active_count():

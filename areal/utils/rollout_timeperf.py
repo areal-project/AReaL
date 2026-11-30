@@ -19,6 +19,11 @@ from areal.experimental.openai.proxy.session_trace import (
 )
 from areal.utils.rollout_phase_context import step_phase_recorder
 
+ROLLOUT_TRACE_COLLECT_INTERVAL_SECONDS = 60.0
+ROLLOUT_TRACE_LOG_INTERVAL_SECONDS = 600.0
+ROLLOUT_TRACE_LONG_TAIL_SECONDS = 300.0
+ROLLOUT_TRACE_TOP_N = 20
+
 
 @dataclass
 class SessionTiming:
@@ -26,9 +31,6 @@ class SessionTiming:
     session_uuid: str | None = None
     started_at: float | None = None
     ended_at: float | None = None
-    group_id: str | None = None
-    group_size: int = 1
-    sample_idx: int | None = None
     arena_task_id: str | None = None
     attempt_id: str | None = None
     request_count: int = 0
@@ -46,11 +48,6 @@ class SessionTiming:
         if kind == "session_start":
             self.started_at = at
             self.session_uuid = event.get("session_uuid")
-            if event.get("group_id") is not None:
-                self.group_id = str(event["group_id"])
-            self.group_size = max(1, int(event.get("group_size") or 1))
-            if event.get("sample_idx") is not None:
-                self.sample_idx = int(event["sample_idx"])
         elif kind == "session_end":
             self.ended_at = at
             if self.generate_started_at is not None:
@@ -234,14 +231,8 @@ class SessionTiming:
         return totals
 
 
-@dataclass
-class GroupProgress:
-    size: int
-    finished: int = 0
-
-
 class RolloutTraceObserver:
-    """Poll proxy events for step attribution and optional progress snapshots."""
+    """Poll proxy events for step attribution and long-tail logging."""
 
     PHASES = (
         "schedule_requests",
@@ -259,20 +250,16 @@ class RolloutTraceObserver:
         self,
         proxy_addrs: list[str],
         admin_api_key: str,
-        config: Any,
         logger: Any,
         use_sglang_server_timing: bool = False,
     ) -> None:
         self.proxy_addrs = list(proxy_addrs)
         self.admin_api_key = admin_api_key
-        self.config = config
         self.logger = logger
         self.use_sglang_server_timing = use_sglang_server_timing
         self._cursors = dict.fromkeys(self.proxy_addrs, 0)
         self._sessions: dict[tuple[str, str], SessionTiming] = {}
         self._controller_intervals: list[tuple[str, float, float]] = []
-        self._groups: dict[str, GroupProgress] = {}
-        self._finished_count = 0
         self._lock = threading.Lock()
         self._poll_lock = threading.Lock()
         self._stop = threading.Event()
@@ -348,16 +335,13 @@ class RolloutTraceObserver:
                 self.poll_once()
                 if (
                     time.monotonic() - self._last_log
-                    >= self.config.log_interval_seconds
+                    >= ROLLOUT_TRACE_LOG_INTERVAL_SECONDS
                 ):
-                    if getattr(self.config, "log_mode", "long_tail") == "progress":
-                        self.log_progress()
-                    else:
-                        self.log_long_tails()
+                    self.log_long_tails()
                     self._last_log = time.monotonic()
             except Exception:
                 self.logger.exception("Rollout trace observer failed; will retry")
-            self._stop.wait(self.config.collect_interval_seconds)
+            self._stop.wait(ROLLOUT_TRACE_COLLECT_INTERVAL_SECONDS)
 
     def poll_once(self) -> bool:
         if not self.proxy_addrs:
@@ -404,21 +388,7 @@ class RolloutTraceObserver:
                         ):
                             session = SessionTiming(session_id=key[1])
                             self._sessions[key] = session
-                        was_started = session.started_at is not None
-                        was_ended = session.ended_at is not None
                         session.apply(event)
-                        if event["kind"] == "session_start" and not was_started:
-                            if session.group_id is not None:
-                                self._groups.setdefault(
-                                    session.group_id, GroupProgress(session.group_size)
-                                )
-                        elif event["kind"] == "session_end" and not was_ended:
-                            self._finished_count += 1
-                            if session.group_id in self._groups:
-                                group = self._groups[session.group_id]
-                                group.finished += 1
-                                if group.finished >= group.size:
-                                    del self._groups[session.group_id]
                 self._cursors[addr] = next_cursor
                 if next_cursor >= latest_seq:
                     return True
@@ -433,11 +403,11 @@ class RolloutTraceObserver:
                 for session in self._sessions.values()
                 if session.started_at is not None
                 and session.ended_at is None
-                and now - session.started_at >= self.config.long_tail_seconds
+                and now - session.started_at >= ROLLOUT_TRACE_LONG_TAIL_SECONDS
             ]
             long_tails.sort(key=lambda session: session.started_at or now)
             lines = []
-            for session in long_tails[: self.config.top_n]:
+            for session in long_tails[:ROLLOUT_TRACE_TOP_N]:
                 phase, phase_start = session.current_phase(now)
                 elapsed = now - session.started_at
                 durations = session.phase_durations(
@@ -483,75 +453,6 @@ class RolloutTraceObserver:
                 len(lines),
                 "\n".join(lines),
             )
-
-    def log_progress(self) -> None:
-        """Log AReaL-observed session progress without Arena phase inference."""
-        now = time.time()
-        with self._lock:
-            running = [
-                session
-                for session in self._sessions.values()
-                if session.started_at is not None and session.ended_at is None
-            ]
-            running.sort(key=lambda session: session.started_at or now)
-            selected = (
-                running
-                if self.config.show_all_sessions
-                else running[: self.config.top_n]
-            )
-            lines = []
-            for session in selected:
-                assert session.started_at is not None
-                elapsed = max(0.0, now - session.started_at)
-                generate = session.cumulative(
-                    "generate", now, server_generate=self.use_sglang_server_timing
-                )
-                non_generate = max(0.0, elapsed - generate)
-                last_generate_end = max(
-                    (end for _, end in session.generate_intervals), default=None
-                )
-                if session.generate_started_at is not None:
-                    phase = "generate"
-                    phase_started_at = session.generate_started_at
-                else:
-                    phase = "non_generate"
-                    phase_started_at = last_generate_end or session.started_at
-                group = self._groups.get(session.group_id or "")
-                group_progress = (
-                    f"{group.finished}/{group.size}"
-                    if group is not None
-                    else f"?/{session.group_size}"
-                )
-                recent = (
-                    datetime.fromtimestamp(last_generate_end)
-                    .astimezone()
-                    .strftime("%H:%M:%S")
-                    if last_generate_end is not None
-                    else "?"
-                )
-                lines.append(
-                    f"group={session.group_id or '?'} finished={group_progress} "
-                    f"| sample={session.sample_idx if session.sample_idx is not None else '?'} "
-                    f"| session={session.session_id} uuid={session.session_uuid or '?'} "
-                    f"| arena_task={session.arena_task_id or '?'} "
-                    f"arena_attempt={session.attempt_id or '?'} "
-                    f"| elapsed={elapsed / 60:.1f}m "
-                    f"| phase={phase} ({max(0.0, now - phase_started_at) / 60:.1f}m) "
-                    f"| generate={generate / 60:.1f}m "
-                    f"| {'non_generate_or_pending' if self.use_sglang_server_timing else 'non_generate'}={non_generate / 60:.1f}m "
-                    f"| last_generate_end={recent} | requests={session.request_count}"
-                )
-            finished = self._finished_count
-            unreliable = self._unreliable
-        header = (
-            f"Rollout progress: running={len(running)} finished={finished} "
-            f"showing={len(lines)}"
-        )
-        if unreliable:
-            header += " trace_lost=true"
-        if lines:
-            header += "\n" + "\n".join(lines)
-        self.logger.info("%s", header)
 
     def attribute_step(
         self, started_at: float, ended_at: float, parent_seconds: float

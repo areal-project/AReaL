@@ -57,28 +57,15 @@ class ProxySessionTrace:
         self,
         session_id: str,
         *,
-        task_id: str | None = None,
-        group_size: int = 1,
         session_uuid: str | None = None,
     ) -> str:
         with self._lock:
             self._active_sessions.add(session_id)
             session_uuid = session_uuid or uuid.uuid4().hex
-            group_id = task_id
-            sample_idx = None
-            if task_id is not None and group_size > 1:
-                # GroupedRolloutWorkflow passes "<group task id>:<sample index>".
-                prefix, separator, suffix = task_id.rpartition(":")
-                if separator and suffix.isdecimal():
-                    group_id = prefix
-                    sample_idx = int(suffix)
             self._append(
                 session_id,
                 "session_start",
                 session_uuid=session_uuid,
-                group_id=group_id,
-                group_size=group_size,
-                sample_idx=sample_idx,
             )
             return session_uuid
 

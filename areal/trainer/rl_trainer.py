@@ -977,7 +977,6 @@ class PPOTrainer:
                 config.rollout.agent.admin_api_key
                 if config.rollout.agent is not None
                 else "",
-                trace_config,
                 logger,
                 use_sglang_server_timing=config.rollout.backend.startswith("sglang:"),
             )
