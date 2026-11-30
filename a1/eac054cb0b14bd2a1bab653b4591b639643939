@@ -1,0 +1,64 @@
+areal/api/cli_args.py
+  s_b6e91874cc6835::t_c410f37c5208de 13,38-45,2019-2104,2116-2122,2283,2287-2293,2299,2411-2426,2543,2549,2551-2561,2569,2574,2576
+docs/zh/cli_reference.md
+  s_b6e91874cc6835::t_c410f37c5208de 84,408,435-436,1236-1254
+docs/zh/customization/actor_losses.md
+  s_b6e91874cc6835::t_c410f37c5208de 1-80,82-85
+  s_b6e91874cc6835::t_9bdb3731f429a9 81
+docs/en/customization/actor_losses.md
+  s_b6e91874cc6835::t_9bdb3731f429a9 106-107
+  s_b6e91874cc6835::t_c410f37c5208de 1-105,108-113
+tests/test_mopd_loss.py
+  s_b6e91874cc6835::t_c410f37c5208de 554-555,620-621
+tests/test_actor_loss_plugins.py
+  s_b6e91874cc6835::t_7636e7e124601d 555-584
+  s_b6e91874cc6835::t_c410f37c5208de 1-554
+tests/test_prompt_mean_loss.py
+  s_b6e91874cc6835::t_c410f37c5208de 285
+areal/utils/functional/loss_aggregation.py
+  s_b6e91874cc6835::t_c410f37c5208de 14-16,232-252
+tests/test_actor_loss_distributed.py
+  s_b6e91874cc6835::t_c410f37c5208de 1-76
+areal/trainer/ppo/policy_loss.py
+  s_b6e91874cc6835::t_15243e3ea294e4 5,23,45-46,70-124
+  s_b6e91874cc6835::t_c410f37c5208de 1-4,6-22,24-44,47-69,125-429
+areal/trainer/ppo/loss.py
+  s_b6e91874cc6835::t_c410f37c5208de 1-380
+areal/trainer/ppo/loss_functions.py
+  s_b6e91874cc6835::t_c410f37c5208de 1-172
+docs/en/_toc.yml
+  s_b6e91874cc6835::t_c410f37c5208de 36
+areal/trainer/ppo/actor.py
+  s_b6e91874cc6835::t_c410f37c5208de 23,36-38,43-56,154,169-170,177-188,488-497,673-684,722-728,730-745,1035,1080-1082,1084,1087-1092,1094-1099
+  s_b6e91874cc6835::t_15243e3ea294e4 57,729,1083,1085-1086
+tests/test_ppo_stats.py
+  s_b6e91874cc6835::t_c410f37c5208de 236,316
+areal/trainer/ppo/loss_reduction.py
+  s_b6e91874cc6835::t_c410f37c5208de 14,24,28-29,76,115,119,136,159-166,187,215-218
+areal/api/loss.py
+  s_b6e91874cc6835::t_c410f37c5208de 11,13,58-75
+areal/trainer/mopd/loss.py
+  s_b6e91874cc6835::t_c410f37c5208de 4,42-43,53-54,134
+docs/en/cli_reference.md
+  s_b6e91874cc6835::t_c410f37c5208de 86,410,437-438,1238-1256
+areal/trainer/ppo/turn_utils.py
+  s_b6e91874cc6835::t_c410f37c5208de 1-136
+docs/zh/_toc.yml
+  s_b6e91874cc6835::t_c410f37c5208de 36
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "a1eac054cb0b14bd2a1bab653b4591b639643939",
+  "prompts": {},
+  "sessions": {
+    "s_b6e91874cc6835": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a12f64-6fa9-7d40-99c2-67c53ed9c724",
+        "model": "gpt-6-astra"
+      },
+      "human_author": "Xujie Shen <shenxujie.sxj@antgroup.com>"
+    }
+  }
+}
