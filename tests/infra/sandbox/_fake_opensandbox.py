@@ -198,7 +198,9 @@ class FakeOpensandboxState:
         self.executions.append(result)
 
     def next_execution(self, command, opts):
-        self.executed_commands.append(command if isinstance(command, str) else list(command))
+        self.executed_commands.append(
+            command if isinstance(command, str) else list(command)
+        )
         self.last_opts = opts
         # ``_opensandbox_repl.call`` unlinks an ``@PATH`` transfer file once it
         # has read it; mirror that here so the session must not delete it again.

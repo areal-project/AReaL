@@ -329,9 +329,7 @@ class OpenSandboxSession:
         # The SDK's argv-list request shape is rejected by deployed servers
         # (RunCommandRequest.Command required); shell text is universally
         # accepted and shlex.join keeps argv semantics safe.
-        shell_command = (
-            command if isinstance(command, str) else shlex.join(command)
-        )
+        shell_command = command if isinstance(command, str) else shlex.join(command)
         try:
             execution = await sandbox.commands.run(shell_command, opts=opts)
         except self._sdk["SandboxException"] as exc:
