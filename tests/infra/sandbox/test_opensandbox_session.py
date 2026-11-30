@@ -163,7 +163,9 @@ async def test_arun_cell_sends_small_cells_on_argv(fake_sdk):
     result = await session.arun_cell("print(2)", timeout=5)
 
     assert result.stdout == "2\n"
-    assert not fake_sdk.state.executed_commands[-1][-1].startswith("@")
+    last = fake_sdk.state.executed_commands[-1]
+    last = last if isinstance(last, str) else " ".join(last)
+    assert not last.split()[-1].startswith("@")
 
 
 @pytest.mark.asyncio
@@ -177,8 +179,11 @@ async def test_arun_cell_sends_large_cells_via_file(fake_sdk, monkeypatch):
 
     assert result.stdout == "done\n"
     call_command = fake_sdk.state.executed_commands[-1]
-    assert call_command[-1].startswith("@/tmp/.areal-sandbox/cell-")
-    assert call_command[-1].endswith(".b64")
+    call_command = (
+        call_command if isinstance(call_command, str) else " ".join(call_command)
+    )
+    assert call_command.split()[-1].startswith("@/tmp/.areal-sandbox/cell-")
+    assert call_command.split()[-1].endswith(".b64")
     # The REPL already unlinked the transfer file, so the session must not
     # send a remote delete RPC for it.
     assert not [p for p in fake_sdk.state.files if "cell-" in p]
@@ -339,7 +344,9 @@ async def test_arun_cell_keeps_state_across_calls(fake_sdk):
     # One sandbox, one interpreter start, two interpreter calls.
     assert len(fake_sdk.state.create_calls) == 1
     repl_starts = [
-        c for c in fake_sdk.state.executed_commands if c[:2] == ["bash", "-c"]
+        c
+        for c in fake_sdk.state.executed_commands
+        if (c if isinstance(c, str) else " ".join(c)).startswith("bash -c ")
     ]
     assert len(repl_starts) == 1
 

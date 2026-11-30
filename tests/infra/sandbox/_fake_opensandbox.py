@@ -12,6 +12,7 @@ queue of results.
 
 from __future__ import annotations
 
+import shlex
 import sys
 import types
 from dataclasses import dataclass
@@ -197,11 +198,12 @@ class FakeOpensandboxState:
         self.executions.append(result)
 
     def next_execution(self, command, opts):
-        self.executed_commands.append(list(command))
+        self.executed_commands.append(command if isinstance(command, str) else list(command))
         self.last_opts = opts
         # ``_opensandbox_repl.call`` unlinks an ``@PATH`` transfer file once it
         # has read it; mirror that here so the session must not delete it again.
-        for arg in command:
+        argv = shlex.split(command) if isinstance(command, str) else command
+        for arg in argv:
             if arg.startswith("@"):
                 self.files.pop(arg[1:], None)
         if not self.executions:

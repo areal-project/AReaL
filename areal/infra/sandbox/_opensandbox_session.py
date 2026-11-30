@@ -19,6 +19,7 @@ import asyncio
 import base64
 import functools
 import json
+import shlex
 import uuid
 from collections.abc import Mapping
 from dataclasses import dataclass, field
@@ -325,8 +326,14 @@ class OpenSandboxSession:
         sandbox = await self.astart()
         run_command_opts = self._sdk["RunCommandOpts"]
         opts = run_command_opts(timeout=timedelta(seconds=timeout))
+        # The SDK's argv-list request shape is rejected by deployed servers
+        # (RunCommandRequest.Command required); shell text is universally
+        # accepted and shlex.join keeps argv semantics safe.
+        shell_command = (
+            command if isinstance(command, str) else shlex.join(command)
+        )
         try:
-            execution = await sandbox.commands.run(command, opts=opts)
+            execution = await sandbox.commands.run(shell_command, opts=opts)
         except self._sdk["SandboxException"] as exc:
             if await self._ais_gone():
                 raise _SandboxGoneError(str(exc)) from exc
@@ -584,8 +591,15 @@ def is_terminal_state(state: str | None) -> bool:
     return (state or "") in ("Stopping", "Terminated", "Failed")
 
 
-def _script_command(script_path: str, timeout: float) -> list[str]:
-    return ["timeout", "-k", "2", str(timeout), PYTHON_BIN, script_path]
+def _script_command(script_path: str, timeout: float) -> str:
+    """Build the timeout-wrapped interpreter invocation as shell text.
+
+    The SDK's ``commands.run`` sends argv lists to a different request shape
+    that the deployed servers reject with ``RunCommandRequest.Command
+    required``; a shell string is the form every backend accepts, and
+    ``shlex.join`` keeps the script path safe against spaces.
+    """
+    return shlex.join(["timeout", "-k", "2", str(timeout), PYTHON_BIN, script_path])
 
 
 def _to_exec_result(execution: Any) -> OpenSandboxExecResult:
