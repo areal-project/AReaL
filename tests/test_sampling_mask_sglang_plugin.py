@@ -460,8 +460,10 @@ def test_dspark_prefill_and_verify_use_scheduled_rows(upstream_runtime, monkeypa
         assert rows.versions == [17, 15]
         assert rows.leases == [(1, 2, 3), (4, 5, 6)]
     assert torch.equal(output.auxiliary_device_output.ids, policy.rows.ids[::2])
+    verified = SimpleNamespace()
+    policy.finish(verified, tokens[:, None].expand(-1, 2), torch.ones_like(tokens))
     torch.testing.assert_close(
-        policy.target_probs[torch.arange(2), 0, tokens.long()].log(),
+        verified.next_token_logprobs[:, 0],
         output.next_token_logprobs,
         atol=1e-6,
         rtol=0,
