@@ -82,6 +82,7 @@ def build_streaming_log_cmd(
     *,
     env_vars: dict[str, str] | None = None,
     target_env: dict[str, str] | None = None,
+    supervise: bool = False,
 ) -> str:
     """Build a shell command that streams output to stdout and log files.
 
@@ -105,6 +106,9 @@ def build_streaming_log_cmd(
     target_env : dict[str, str] | None
         Optional environment passed directly to the target process. ``None``
         means that the target inherits :data:`os.environ`.
+    supervise : bool
+        On Linux, supervise the target and its descendants independently of
+        the log readers. Slurm already supervises its targets inside each task.
 
     Returns
     -------
@@ -120,6 +124,12 @@ def build_streaming_log_cmd(
         use_stdbuf=_has_stdbuf,
         target_env=target_env,
     )
+    if supervise and sys.platform == "linux":
+        # A backend can outlive its Guard and keep the log pipe open. Merely
+        # polling the pipeline's Bash would then hide the Guard's exit forever.
+        # Put the subreaper on the target side of the pipe so it observes the
+        # target exit and closes inherited writers by cleaning its descendants.
+        full_cmd = build_supervised_cmd(["/bin/bash", "-c", full_cmd], sys.executable)
 
     # Build log prefix for merged log
     log_prefix = f"[{role}]".ljust(LOG_PREFIX_WIDTH)
@@ -174,6 +184,7 @@ def run_with_streaming_logs(
         role,
         env_vars=env_vars_in_cmd,
         target_env=env,
+        supervise=True,
     )
 
     return subprocess.Popen(

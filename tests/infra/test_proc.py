@@ -1,11 +1,17 @@
 from __future__ import annotations
 
+import json
 import os
+import shlex
 import shutil
 import subprocess
 import sys
+import time
 from pathlib import Path
 from unittest.mock import Mock, patch
+
+import psutil
+import pytest
 
 from areal.infra.utils.proc import (
     build_streaming_log_cmd,
@@ -49,7 +55,13 @@ def test_supervised_command_quotes_arguments_without_importing_framework(tmp_pat
 
 
 def _target_command(shell_command: str) -> str:
-    return shell_command.removeprefix("set -o pipefail; ").split(" 2>&1", maxsplit=1)[0]
+    target = shell_command.removeprefix("set -o pipefail; ").split(" 2>&1", maxsplit=1)[
+        0
+    ]
+    parts = shlex.split(target)
+    if "--" in parts and "process_supervisor.py" in target:
+        return parts[-1]
+    return target
 
 
 def test_build_streaming_log_cmd_regular_env_uses_target_stdbuf(monkeypatch):
@@ -239,3 +251,68 @@ def test_streaming_logs_preserves_worker_failure_exit_code(tmp_path):
             stdout=output,
         )
         assert process.wait(timeout=5) == 7
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux subreaper")
+@pytest.mark.parametrize("exit_code,ignore_term", [(0, False), (7, True), (137, False)])
+def test_streaming_logs_observes_exit_with_orphaned_log_writer(
+    tmp_path, exit_code, ignore_term
+):
+    """A detached log writer cannot hide the real worker's exit from poll()."""
+    pid_file = tmp_path / "orphan.json"
+    worker = """
+import json, os, signal, sys, time
+from pathlib import Path
+if os.fork() == 0:
+    os.setsid()
+    if sys.argv[3] == "True":
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    Path(sys.argv[1]).write_text(json.dumps({'pid': os.getpid()}))
+    print('descendant ready', flush=True)
+    while True:
+        signal.pause()
+while not Path(sys.argv[1]).exists():
+    time.sleep(0.01)
+print('target exiting', flush=True)
+if sys.argv[2] == '137':
+    os.kill(os.getpid(), signal.SIGKILL)
+sys.exit(int(sys.argv[2]))
+"""
+    outsider = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+    process = None
+    try:
+        with (tmp_path / "stdout").open("w") as output:
+            process = run_with_streaming_logs(
+                [
+                    sys.executable,
+                    "-c",
+                    worker,
+                    str(pid_file),
+                    str(exit_code),
+                    str(ignore_term),
+                ],
+                tmp_path / "worker.log",
+                tmp_path / "merged.log",
+                "rollout",
+                stdout=output,
+            )
+            assert process.wait(timeout=12) == exit_code
+        orphan = json.loads(pid_file.read_text())["pid"]
+        assert not psutil.pid_exists(orphan)
+        assert outsider.poll() is None
+        assert "target exiting" in (tmp_path / "worker.log").read_text()
+        merged = tmp_path / "merged.log"
+        deadline = time.monotonic() + 3
+        while not merged.exists() or "[rollout]" not in merged.read_text():
+            assert time.monotonic() < deadline, "merged log was not drained"
+            time.sleep(0.01)
+    finally:
+        if pid_file.exists():
+            pid = json.loads(pid_file.read_text())["pid"]
+            if psutil.pid_exists(pid):
+                psutil.Process(pid).kill()
+        if process is not None and process.poll() is None:
+            process.terminate()
+            process.wait(timeout=5)
+        outsider.terminate()
+        outsider.wait(timeout=5)

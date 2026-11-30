@@ -71,6 +71,7 @@ from areal.v2.inference_service.router.client import (
 from .workflow_executor import (
     WorkflowContractError,
     WorkflowContractFailure,
+    WorkflowExecutionFailure,
     WorkflowExecutor,
     validate_rollout_group_sizes,
 )
@@ -1678,12 +1679,14 @@ class RemoteInfEngine(InferenceEngine):
 
     def get_rollout_result(
         self, task_id: int, timeout: float | None = None, raise_timeout: bool = True
-    ) -> dict[str, Any] | None:
+    ) -> dict[str, Any] | WorkflowContractFailure | WorkflowExecutionFailure | None:
         """Transfer a result and its metrics without consuming them on the worker."""
         result = self.workflow_executor.dispatcher.wait_for_task(
             task_id, timeout, raise_timeout, consume=False, raise_terminal_error=False
         )
-        if result is None or isinstance(result, WorkflowContractFailure):
+        if result is None or isinstance(
+            result, (WorkflowContractFailure, WorkflowExecutionFailure)
+        ):
             return result
         # Keep tensors inside plain containers for RPC RTensor.remotize.
         return {"trajectory": result.trajectory, "metrics": result.metrics}
@@ -1696,12 +1699,14 @@ class RemoteInfEngine(InferenceEngine):
 
     def _wait_for_task_result(
         self, task_id: int, timeout: float | None = None, raise_timeout: bool = True
-    ) -> dict[str, Any] | WorkflowContractFailure | None:
+    ) -> dict[str, Any] | WorkflowContractFailure | WorkflowExecutionFailure | None:
         result = self.workflow_executor._wait_for_task_result(
             task_id, timeout, raise_timeout
         )
         # Keep successful payloads visible to the RPC guard's RTensor traversal.
-        if result is None or isinstance(result, WorkflowContractFailure):
+        if result is None or isinstance(
+            result, (WorkflowContractFailure, WorkflowExecutionFailure)
+        ):
             return result
         return result.trajectory
 

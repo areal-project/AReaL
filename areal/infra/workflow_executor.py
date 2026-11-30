@@ -279,14 +279,25 @@ class WorkflowContractFailure:
     message: str
 
 
-WorkflowTaskResult = _RolloutResult | WorkflowContractFailure
+class WorkflowExecutionError(RuntimeError):
+    """A rollout's infrastructure failed; collecting more samples cannot fix it."""
+
+
+@dataclass(frozen=True)
+class WorkflowExecutionFailure:
+    message: str
+
+
+WorkflowTaskResult = _RolloutResult | WorkflowContractFailure | WorkflowExecutionFailure
 
 
 def get_workflow_result_error(
     result: WorkflowTaskResult,
-) -> WorkflowContractError | None:
+) -> WorkflowContractError | WorkflowExecutionError | None:
     if isinstance(result, WorkflowContractFailure):
         return WorkflowContractError(result.message)
+    if isinstance(result, WorkflowExecutionFailure):
+        return WorkflowExecutionError(result.message)
     return None
 
 
@@ -794,6 +805,7 @@ class BatchTaskDispatcher(Generic[TInput, TResult]):
         input_generator: Generator[TInput, None, None],
         batch_size: int,
         dynamic_bs: bool = False,
+        stall_timeout: float | None = None,
     ) -> list[TResult]:
         """Continuously submit tasks and wait until a full batch of results is ready.
 
@@ -812,6 +824,9 @@ class BatchTaskDispatcher(Generic[TInput, TResult]):
             If True, enables dynamic batch sizing. The method will stop collecting
             when (accepted + rejected) >= batch_size, returning only accepted results.
             This results in variable-sized batches of valid data. Default is False.
+        stall_timeout : float | None, optional
+            Maximum seconds without a newly accepted rollout. Rejected samples
+            do not reset this budget. ``None`` disables the deadline.
 
         Returns
         -------
@@ -828,6 +843,8 @@ class BatchTaskDispatcher(Generic[TInput, TResult]):
         accepted_cnt = 0
         total_attempts = 0
         results = []
+        last_accepted = self.staleness_manager.get_stats().accepted
+        last_progress = time.monotonic()
 
         while True:
             # Submit tasks to maintain overlap
@@ -861,6 +878,22 @@ class BatchTaskDispatcher(Generic[TInput, TResult]):
                 arrived = self.wait_results(count=batch_size - accepted_cnt, timeout=1)
             except TimeoutError:
                 arrived = []
+
+            accepted = self.staleness_manager.get_stats().accepted
+            if accepted != last_accepted:
+                # wait_results may hold a partial batch internally. Its accepted
+                # results are still progress, even before it returns the batch.
+                last_accepted = accepted
+                last_progress = time.monotonic()
+            elif (
+                stall_timeout is not None
+                and not any(result is not None for result in arrived)
+                and time.monotonic() - last_progress >= stall_timeout
+            ):
+                raise WorkflowExecutionError(
+                    "Rollout collection stalled: no accepted rollouts for "
+                    f"{stall_timeout}s while collecting batch_size={batch_size}."
+                )
 
             for res in arrived:
                 is_accepted = res is not None
@@ -1262,7 +1295,9 @@ class WorkflowExecutor:
             task_factory=self._create_workflow_task,
             consume_result=lambda result: (
                 result
-                if isinstance(result, WorkflowContractFailure)
+                if isinstance(
+                    result, (WorkflowContractFailure, WorkflowExecutionFailure)
+                )
                 else self.consumed_metrics.consume(result)
             ),
             staleness_manager=self._staleness_manager,
@@ -1564,7 +1599,7 @@ class WorkflowExecutor:
                 result = await _execute_workflow()
             if result is None:
                 return _RolloutResult(pending_task.task_id, None, metrics)
-            if isinstance(result, WorkflowContractFailure):
+            if isinstance(result, (WorkflowContractFailure, WorkflowExecutionFailure)):
                 return result
             return replace(result, metrics=metrics)
 

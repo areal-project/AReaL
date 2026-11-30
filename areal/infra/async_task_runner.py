@@ -19,6 +19,7 @@ from dataclasses import dataclass
 from typing import Any, Generic, TypeVar, cast
 
 import uvloop
+from packaging.version import InvalidVersion, Version
 
 # Type variable for generic result types
 T = TypeVar("T")
@@ -284,7 +285,7 @@ class AsyncTaskRunner(Generic[T]):
         Runs the async event loop and handles exceptions.
         """
         try:
-            loop = uvloop.new_event_loop()
+            loop = self._create_event_loop()
             asyncio.set_event_loop(loop)
             self._loop = loop
             self._loop_ready.set()
@@ -306,6 +307,26 @@ class AsyncTaskRunner(Generic[T]):
                 loop = self._loop
                 self._loop = None
                 loop.close()
+
+    def _create_event_loop(self) -> asyncio.AbstractEventLoop:
+        # Older uvloop releases can double-close a socket when a connection is
+        # cancelled, corrupting unrelated RPC sockets in the same process.
+        # https://github.com/MagicStack/uvloop/pull/740
+        try:
+            safe_uvloop = Version(uvloop.__version__) >= Version("0.23.0")
+        except InvalidVersion:
+            safe_uvloop = False
+        if safe_uvloop:
+            return uvloop.new_event_loop()
+        if self.logger:
+            self.logger.warning(
+                "Using asyncio for AsyncTaskRunner: uvloop %s lacks the connection "
+                "cancellation fix in uvloop>=0.23.0.",
+                uvloop.__version__,
+            )
+        # new_event_loop() could still select uvloop via a global event-loop
+        # policy installed by an inference server. Choose the implementation.
+        return asyncio.SelectorEventLoop()
 
     async def _run_async_loop(self):
         """Main async event loop that processes tasks.

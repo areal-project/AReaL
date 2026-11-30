@@ -40,6 +40,7 @@ from areal.dataset.mopd import MOPD_ROUTE_METADATA_KEY, DatasetRoute
 from areal.infra.backend_router import BackendRouterService
 from areal.infra.rpc.rtensor import flatten_shard_ids
 from areal.infra.rpc.serialization import deserialize_value
+from areal.infra.scheduler.exceptions import SchedulerError
 from areal.infra.utils.concurrent import run_async_task
 from areal.infra.utils.exp_metadata import get_metadata_dir
 from areal.infra.utils.inference_targets import write_inference_targets
@@ -56,6 +57,7 @@ from ..workflow_executor import (
     BatchTaskDispatcher,
     TaskIdGenerator,
     WorkflowContractFailure,
+    WorkflowExecutionFailure,
     WorkflowTaskResult,
     _RolloutResult,
     get_workflow_result_error,
@@ -382,7 +384,9 @@ class RolloutController:
             task_factory=self._create_submit_callback,
             consume_result=lambda result: (
                 result
-                if isinstance(result, WorkflowContractFailure)
+                if isinstance(
+                    result, (WorkflowContractFailure, WorkflowExecutionFailure)
+                )
                 else self.consumed_metrics.consume(result)
             ),
             staleness_manager=self._staleness_manager,
@@ -1275,7 +1279,9 @@ class RolloutController:
                     http_timeout=self.config.request_timeout,
                 )
 
-                if isinstance(result, WorkflowContractFailure):
+                if isinstance(
+                    result, (WorkflowContractFailure, WorkflowExecutionFailure)
+                ):
                     manager.on_rollout_rejected()
                     return result
 
@@ -1298,6 +1304,15 @@ class RolloutController:
                     task_id, None, result["metrics"] if result is not None else None
                 )
 
+            except SchedulerError as exc:
+                with self._futures_lock:
+                    self._pending_futures.pop(task_id, None)
+                manager.on_rollout_rejected()
+                logger.error("Rollout worker RPC failed: %s", exc, exc_info=True)
+                # A raised task exception would be converted to None by the
+                # async runner. Preserve this fatal failure as a terminal result
+                # so the dispatcher raises it before waiting for a full batch.
+                return WorkflowExecutionFailure(message=str(exc))
             except TimeoutError:
                 if task_id is not None:
                     with self._futures_lock:
@@ -1523,6 +1538,7 @@ class RolloutController:
                 self.data_generator,
                 batch_size=dataloader.batch_size,
                 dynamic_bs=dynamic_bs,
+                stall_timeout=self.config.request_timeout,
             )
         ]
 

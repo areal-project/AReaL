@@ -7,10 +7,55 @@ async task executor.
 
 import asyncio
 import time
+from unittest.mock import Mock
 
 import pytest
 
 from areal.infra.async_task_runner import AsyncTaskRunner
+
+
+@pytest.mark.parametrize("version", ["0.21.0", "0.22.1", "0.23.0rc1", "unknown"])
+def test_runner_uses_safe_loop_for_affected_uvloop(monkeypatch, version):
+    """Global loop policies cannot select the affected uvloop cancellation path."""
+    from areal.infra import async_task_runner
+
+    monkeypatch.setattr(async_task_runner.uvloop, "__version__", version)
+    monkeypatch.setattr(
+        async_task_runner.uvloop, "new_event_loop", Mock(side_effect=AssertionError)
+    )
+    monkeypatch.setattr(asyncio, "new_event_loop", Mock(side_effect=AssertionError))
+    runner = AsyncTaskRunner[int](max_queue_size=2)
+    try:
+        runner.initialize()
+
+        async def probe():
+            assert isinstance(asyncio.get_running_loop(), asyncio.SelectorEventLoop)
+            child = asyncio.create_task(asyncio.sleep(30))
+            await asyncio.sleep(0)
+            child.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await child
+            return 7
+
+        runner.submit(probe, task_id=0)
+        assert runner.wait(count=1, timeout=3) == [7]
+    finally:
+        runner.destroy()
+
+
+@pytest.mark.parametrize("version", ["0.23.0", "0.24.0"])
+def test_runner_retains_fixed_uvloop(monkeypatch, version):
+    from areal.infra import async_task_runner
+
+    monkeypatch.setattr(async_task_runner.uvloop, "__version__", version)
+    factory = Mock(side_effect=asyncio.SelectorEventLoop)
+    monkeypatch.setattr(async_task_runner.uvloop, "new_event_loop", factory)
+    runner = AsyncTaskRunner[int](max_queue_size=1)
+    loop = runner._create_event_loop()
+    try:
+        factory.assert_called_once_with()
+    finally:
+        loop.close()
 
 
 class TestAsyncTaskRunnerBasic:

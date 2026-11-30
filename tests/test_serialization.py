@@ -12,7 +12,10 @@ from transformers import AutoTokenizer
 from tests.utils import get_model_path
 
 from areal.infra.rpc.serialization import deserialize_value, serialize_value
-from areal.infra.workflow_executor import WorkflowContractFailure
+from areal.infra.workflow_executor import (
+    WorkflowContractFailure,
+    WorkflowExecutionFailure,
+)
 
 
 @dataclass
@@ -118,9 +121,12 @@ class TestSerializationRoundTrip:
         assert deserialized.value == original.value
         assert torch.equal(deserialized.tensor, original.tensor)
 
-    def test_workflow_contract_failure(self):
-        """Workflow contract failures retain their terminal error identity."""
-        original = WorkflowContractFailure(message="invalid group shape")
+    @pytest.mark.parametrize(
+        "failure_type", [WorkflowContractFailure, WorkflowExecutionFailure]
+    )
+    def test_workflow_terminal_failure(self, failure_type):
+        """Terminal failures retain their error identity across RPC serialization."""
+        original = failure_type(message="terminal failure")
 
         deserialized = deserialize_value(serialize_value(original))
 

@@ -11,7 +11,11 @@ from areal.infra.rpc.guard.app import GuardState
 from areal.infra.rpc.guard.engine_blueprint import engine_bp
 from areal.infra.rpc.rtensor import RTensor
 from areal.infra.rpc.serialization import deserialize_value
-from areal.infra.workflow_executor import WorkflowContractFailure, _RolloutResult
+from areal.infra.workflow_executor import (
+    WorkflowContractFailure,
+    WorkflowExecutionFailure,
+    _RolloutResult,
+)
 
 
 @pytest.fixture
@@ -133,7 +137,9 @@ def test_call_engine_scopes_alias_preservation_to_supported_v1_boundaries(
     assert remotize_calls == [expected_remotize]
 
 
-@pytest.mark.parametrize("outcome", ["success", "rejected", "contract_failure"])
+@pytest.mark.parametrize(
+    "outcome", ["success", "rejected", "contract_failure", "execution_failure"]
+)
 @pytest.mark.parametrize("method", ["_wait_for_task_result", "get_rollout_result"])
 def test_raw_rollout_result_preserves_remote_tensor_transport(
     client, monkeypatch, outcome, method
@@ -154,6 +160,7 @@ def test_raw_rollout_result_preserves_remote_tensor_transport(
             else None
         ),
         "contract_failure": WorkflowContractFailure("invalid group"),
+        "execution_failure": WorkflowExecutionFailure("worker unavailable"),
     }[outcome]
 
     class Engine:
@@ -181,7 +188,7 @@ def test_raw_rollout_result_preserves_remote_tensor_transport(
     )
     assert response.status_code == 200, response.get_json()
     payload = deserialize_value(response.get_json()["result"])
-    if method == "get_rollout_result" and outcome != "contract_failure":
+    if method == "get_rollout_result" and outcome in ("success", "rejected"):
         assert payload["metrics"] == metrics
         payload = payload["trajectory"]
     if outcome != "success":

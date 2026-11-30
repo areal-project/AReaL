@@ -24,10 +24,12 @@ from areal.infra.controller.rollout_controller import (
     _merge_worker_stats,
     _RolloutResult,
 )
+from areal.infra.scheduler.exceptions import EngineCallError, WorkerFailedError
 from areal.infra.scheduler.local import LocalScheduler
 from areal.infra.workflow_executor import (
     WorkflowContractError,
     WorkflowContractFailure,
+    WorkflowExecutionError,
 )
 from areal.utils.hf_utils import load_hf_tokenizer
 
@@ -709,6 +711,81 @@ class TestRolloutControllerSubmitAndWait:
 
 
 class TestRolloutControllerBatchOperations:
+    @pytest.mark.parametrize("dynamic_bs", [False, True])
+    @pytest.mark.parametrize("method", ["submit", "get_rollout_result"])
+    @pytest.mark.parametrize("worker_died", [False, True])
+    def test_prepare_batch_propagates_worker_rpc_failure(
+        self, dynamic_bs, method, worker_died
+    ):
+        """Fatal RPC failures survive both async layers before a batch is full."""
+
+        failed_method = method
+
+        class FailedScheduler(MockScheduler):
+            async def async_call_engine(self, worker_id, method, *args, **kwargs):
+                if method == failed_method:
+                    if worker_died:
+                        raise WorkerFailedError(worker_id, 7)
+                    raise EngineCallError(worker_id, method, "connection refused", 3)
+                return await super().async_call_engine(
+                    worker_id, method, *args, **kwargs
+                )
+
+        scheduler = FailedScheduler()
+        controller = RolloutController(
+            inf_engine=MockInferenceEngine,
+            config=create_test_config(
+                backend="sglang:d1", consumer_batch_size=1, max_concurrent_rollouts=1
+            ),
+            scheduler=scheduler,
+        )
+        controller.initialize(role="rollout", server_args={})
+        try:
+            with pytest.raises(WorkflowExecutionError, match="rollout/0"):
+                controller.prepare_batch(
+                    _CyclingDataLoader(),
+                    workflow="tests.utils.TestWorkflow",
+                    dynamic_bs=dynamic_bs,
+                )
+            assert not controller._pending_futures
+        finally:
+            controller.destroy()
+
+    def test_prepare_batch_replenishes_invalid_sample_and_keeps_zero_reward(self):
+        """Sample rejection still replenishes the batch; reward zero is trainable."""
+
+        class SampleErrorScheduler(MockScheduler):
+            async def async_call_engine(self, worker_id, method, *args, **kwargs):
+                if method == "submit" and self._task_counter == 0:
+                    self._task_counter += 1
+                    raise ValueError("invalid sample")
+                result = await super().async_call_engine(
+                    worker_id, method, *args, **kwargs
+                )
+                if method == "get_rollout_result" and result is not None:
+                    result["trajectory"]["rewards"].zero_()
+                return result
+
+        controller = RolloutController(
+            inf_engine=MockInferenceEngine,
+            config=create_test_config(
+                backend="sglang:d1", consumer_batch_size=1, max_concurrent_rollouts=1
+            ),
+            scheduler=SampleErrorScheduler(),
+        )
+        loader = _CyclingDataLoader()
+        loader.batch_size = 1
+        controller.initialize(role="rollout", server_args={})
+        try:
+            batch = controller.prepare_batch(
+                loader, workflow="tests.utils.TestWorkflow"
+            )
+            assert len(batch) == 1
+            assert batch[0]["rewards"].count_nonzero() == 0
+            assert controller.staleness_manager.get_stats().rejected == 1
+        finally:
+            controller.destroy()
+
     @pytest.mark.parametrize("dynamic_bs", [False, True])
     def test_prepare_batch_propagates_workflow_contract_error(self, dynamic_bs):
         config = create_test_config(
