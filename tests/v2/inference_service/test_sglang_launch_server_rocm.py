@@ -35,12 +35,13 @@ def test_normalize_rocm_attention_backend(
     assert server_args.attention_backend == expected
 
 
+@pytest.mark.sglang
 def test_awex_entrypoint_replaces_fa3_on_rocm(monkeypatch):
     import runpy
     import sys
 
-    sglang_server_args = pytest.importorskip("sglang.srt.server_args")
-    sglang_utils = pytest.importorskip("sglang.srt.utils")
+    import sglang.srt.server_args as sglang_server_args
+    import sglang.srt.utils as sglang_utils
 
     monkeypatch.setattr(torch.version, "hip", "7.15.0", raising=False)
     server_args = SimpleNamespace(
