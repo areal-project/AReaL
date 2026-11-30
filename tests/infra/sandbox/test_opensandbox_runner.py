@@ -76,7 +76,7 @@ def test_runner_runs_code_and_removes_script(fake_sdk):
 
     assert result.exit_code == 0
     assert "hello" in result.stdout
-    assert fake_sdk.state.executed_commands[0][0] == "timeout"
+    assert fake_sdk.state.executed_commands[0].startswith("timeout -k 2 ")
     assert fake_sdk.state.files == {}
 
 
