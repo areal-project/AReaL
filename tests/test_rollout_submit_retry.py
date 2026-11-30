@@ -57,7 +57,7 @@ def test_retried_submit_runs_once_and_preserves_callback(consume_by_id):
             assert dispatcher.wait_for_task(383, timeout=5) == 383
         else:
             assert dispatcher.wait_results(1, timeout=5) == [383]
-        dispatcher._send_callback.assert_called_once_with(address, 383, 383)
+        dispatcher._send_callback.assert_called_once_with(address, 383)
         assert not dispatcher._task_callbacks
         dispatcher.submit_task_input(SimpleNamespace(task_id=999))
         assert dispatcher.wait_for_task(999, timeout=5) == 999
@@ -133,4 +133,40 @@ def test_cancelled_callback_preserves_result_retrieval():
         assert not dispatcher._task_callbacks
     finally:
         release.set()
+        dispatcher.destroy()
+
+
+def test_callback_is_retried_after_lost_ack(monkeypatch):
+    import requests
+
+    from areal.infra import workflow_executor
+
+    attempts = []
+    acknowledged = threading.Event()
+
+    def post(addr, json, timeout):
+        attempts.append(json["task_id"])
+        if len(attempts) == 1:
+            raise requests.ConnectionError("lost response")
+        acknowledged.set()
+        return Mock()
+
+    async def work():
+        return 383
+
+    monkeypatch.setattr(workflow_executor.requests, "post", post)
+    monkeypatch.setattr(workflow_executor, "_CALLBACK_RETRY_SECONDS", 0)
+    manager = Mock()
+    manager.get_capacity.return_value = 1
+    dispatcher = BatchTaskDispatcher(16, lambda _: work, manager)
+    dispatcher.initialize(Mock())
+    try:
+        dispatcher.submit_task_input(
+            SimpleNamespace(task_id=383), callback_addr="http://controller/callback"
+        )
+        assert acknowledged.wait(5)
+        assert dispatcher.wait_for_task(383) == 383
+        assert attempts == [383, 383]
+        manager.on_rollout_submitted.assert_called_once()
+    finally:
         dispatcher.destroy()

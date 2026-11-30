@@ -56,6 +56,7 @@ if TYPE_CHECKING:
 
 
 _REJECTED_TRAJECTORY_CLEAR_TIMEOUT_SECONDS = 5.0
+_CALLBACK_RETRY_SECONDS = 5.0
 
 
 def check_trajectory_format(
@@ -404,12 +405,21 @@ class BatchTaskDispatcher(Generic[TInput, TResult]):
 
         # Callback support: task_id -> callback_addr
         self._task_callbacks: dict[int, str] = {}
+        self._callback_retries: deque[tuple[float, int, str]] = deque()
 
     def _set_thread_exception(self, exc: Exception):
         """Store exception from background thread for fail-fast behavior."""
         with self._thread_exception_lock:
             if self._thread_exception is None:
                 self._thread_exception = exc
+
+    def fail(self, exc: Exception) -> None:
+        """Wake producers and consumers with the first infrastructure failure."""
+        self._set_thread_exception(exc)
+        with self._input_cv:
+            self._input_cv.notify_all()
+        with self._result_cv:
+            self._result_cv.notify_all()
 
     def _check_thread_exception(self):
         """Check if any background thread has failed and raise if so."""
@@ -436,8 +446,8 @@ class BatchTaskDispatcher(Generic[TInput, TResult]):
         with self._result_cv:
             self._task_callbacks.pop(task_id, None)
 
-    def _send_callback(self, addr: str, task_id: int, result: TResult):
-        """Send task result to callback address (fire-and-forget)."""
+    def _send_callback(self, addr: str, task_id: int):
+        """Notify the controller that the result is available until acknowledged."""
 
         def post():
             try:
@@ -448,7 +458,17 @@ class BatchTaskDispatcher(Generic[TInput, TResult]):
                 )
                 resp.raise_for_status()
             except requests.RequestException as e:
-                self.logger.error(f"Callback to {addr} failed: {e}")
+                with self._result_cv:
+                    if (
+                        self._task_callbacks.get(task_id) == addr
+                        and not self._shutdown_event.is_set()
+                    ):
+                        self.logger.warning(
+                            "Retrying callback for task %s: %s", task_id, e
+                        )
+                        self._callback_retries.append(
+                            (time.monotonic() + _CALLBACK_RETRY_SECONDS, task_id, addr)
+                        )
 
         get_executor().submit(post)
 
@@ -495,6 +515,16 @@ class BatchTaskDispatcher(Generic[TInput, TResult]):
                 # Check for errors from other threads (fail-fast)
                 self._check_thread_exception()
 
+                if self._callback_retries:
+                    with self._result_cv:
+                        while (
+                            self._callback_retries
+                            and self._callback_retries[0][0] <= time.monotonic()
+                        ):
+                            _, task_id, addr = self._callback_retries.popleft()
+                            if self._task_callbacks.get(task_id) == addr:
+                                self._send_callback(addr, task_id)
+
                 # Poll runner for available results (non-blocking)
                 output_queue_size = self.runner.get_output_queue_size()
                 count = max(1, min(output_queue_size, _MAX_FETCH_BATCH_SIZE))
@@ -513,7 +543,7 @@ class BatchTaskDispatcher(Generic[TInput, TResult]):
                         # Trigger callback if registered
                         cb_addr = self._task_callbacks.get(result.task_id)
                         if cb_addr:
-                            self._send_callback(cb_addr, result.task_id, result.data)
+                            self._send_callback(cb_addr, result.task_id)
                     self._result_cv.notify_all()
 
                 # Newly available capacity after result processing should wake producers
@@ -578,7 +608,9 @@ class BatchTaskDispatcher(Generic[TInput, TResult]):
                 )
 
         # Clear pending callbacks to prevent memory leak
-        self._task_callbacks.clear()
+        with self._result_cv:
+            self._task_callbacks.clear()
+            self._callback_retries.clear()
 
         # Shutdown the async task runner
         self.runner.destroy()
@@ -683,9 +715,9 @@ class BatchTaskDispatcher(Generic[TInput, TResult]):
                     self.health_check()
                 if terminal_error is not None:
                     raise terminal_error
+                self._check_thread_exception()
                 if len(self._pending_results) >= count:
                     break
-                self._check_thread_exception()
 
                 elapsed = time.perf_counter() - start_time
                 remaining = timeout - elapsed
@@ -745,9 +777,9 @@ class BatchTaskDispatcher(Generic[TInput, TResult]):
                         raise terminal_error
                 if self.health_check is not None:
                     self.health_check()
+                self._check_thread_exception()
                 if task_id in self._pending_results:
                     break
-                self._check_thread_exception()
 
                 elapsed = time.perf_counter() - start_time
                 remaining = timeout - elapsed

@@ -1,4 +1,6 @@
 import asyncio
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from unittest.mock import Mock
 
 import pytest
@@ -709,6 +711,80 @@ class TestRolloutControllerSubmitAndWait:
 
 
 class TestRolloutControllerBatchOperations:
+    @pytest.mark.parametrize("guard_exits", [False, True])
+    def test_last_callback_waits_for_result_or_confirmed_guard_exit(
+        self, monkeypatch, guard_exits
+    ):
+        from areal.infra.scheduler.exceptions import WorkerFailedError
+
+        submitted = []
+        fetched = []
+        all_submitted = threading.Event()
+
+        class WatchedScheduler(MockScheduler):
+            def monitor_worker_failures(self, role, on_failure):
+                self.report_failure = on_failure
+                return lambda: None
+
+            async def async_call_engine(self, worker_id, method, *args, **kwargs):
+                if method == "submit":
+                    task_id = kwargs["task_id"]
+                    submitted.append(task_id)
+                    if len(submitted) < 12:
+                        controller._resolve_task_future(task_id)
+                    else:
+                        all_submitted.set()
+                    return task_id
+                if method == "get_rollout_result":
+                    fetched.append(kwargs["task_id"])
+                    return {"trajectory": {"rewards": torch.ones(1)}, "metrics": None}
+                return await super().async_call_engine(
+                    worker_id, method, *args, **kwargs
+                )
+
+        scheduler = WatchedScheduler()
+        controller = RolloutController(
+            inf_engine=MockInferenceEngine,
+            scheduler=scheduler,
+            config=create_test_config(
+                backend="sglang:d1",
+                consumer_batch_size=12,
+                max_concurrent_rollouts=12,
+                request_timeout=0.02,
+            ),
+        )
+        # Deliver callbacks in-process; this test exercises waiting, not Flask.
+        monkeypatch.setattr(controller, "_start_callback_server", lambda: None)
+        controller._callback_host, controller._callback_port = "localhost", 1
+        controller.initialize(role="rollout", server_args={})
+        pool = ThreadPoolExecutor(max_workers=1)
+        try:
+            batch = pool.submit(
+                controller.rollout_batch,
+                [{"id": i} for i in range(12)],
+                workflow="tests.utils.TestWorkflow",
+                workflow_kwargs={},
+            )
+            assert all_submitted.wait(5)
+            with pytest.raises(TimeoutError):
+                batch.result(timeout=0.1)
+            if guard_exits:
+                scheduler.report_failure(
+                    WorkerFailedError("rollout/0", -9, "Guard PID 42")
+                )
+                with pytest.raises(RuntimeError, match="rollout/0.*exit code -9"):
+                    batch.result(timeout=2)
+            else:
+                controller._resolve_task_future(submitted[-1])
+                controller._resolve_task_future(submitted[-1])
+                assert len(batch.result(timeout=2)) == 12
+                assert sorted(fetched) == sorted(submitted)
+        finally:
+            if submitted:
+                controller._resolve_task_future(submitted[-1])
+            controller.destroy()
+            pool.shutdown(wait=False, cancel_futures=True)
+
     @pytest.mark.parametrize("dynamic_bs", [False, True])
     def test_prepare_batch_propagates_workflow_contract_error(self, dynamic_bs):
         config = create_test_config(

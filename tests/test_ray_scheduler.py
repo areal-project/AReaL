@@ -38,6 +38,7 @@ def _scheduler(tmp_path, n_gpus_per_node: int = 8) -> RayScheduler:
     scheduler.startup_timeout = 30.0
     scheduler.health_check_interval = 0.1
     scheduler.exp_config = None
+    scheduler._worker_watches = {}
     scheduler._workers = {}
     scheduler._launchers = {}
     scheduler._placement_groups = {}
@@ -770,3 +771,76 @@ def test_grouped_colocation_rejects_duplicate_nodes_before_launch(
     )
     with pytest.raises(WorkerCreationError, match="one target launcher per node"):
         scheduler.create_workers(job)
+
+
+def test_worker_watch_queries_only_unanswered_launchers_once(monkeypatch):
+    from unittest.mock import Mock
+
+    launchers = [Mock(), Mock()]
+    refs = [launcher.worker_statuses.remote.return_value for launcher in launchers]
+    watch = ray_scheduler._RayWorkerWatch(
+        [(launcher, [f"rollout/{i}"]) for i, launcher in enumerate(launchers)]
+    )
+    wait = Mock(side_effect=[([refs[0]], [refs[1]]), (refs, [])])
+    monkeypatch.setattr(ray, "wait", wait)
+    statuses = [
+        {"rollout/0": {"exists": True, "returncode": None}},
+        {"rollout/1": {"exists": True, "returncode": -9, "pid": 42}},
+    ]
+    monkeypatch.setattr(ray, "get", lambda ref: statuses[refs.index(ref)])
+    assert watch.poll() == {1}
+    with pytest.raises(ray_scheduler.WorkerFailedError, match="rollout/1") as failure:
+        watch.poll()
+    assert failure.value.exit_code == -9
+    launchers[1].worker_statuses.remote.assert_called_once()
+    assert all(call.kwargs["timeout"] == 2 for call in wait.call_args_list)
+
+
+def test_worker_watch_reports_transient_launcher_disconnect_as_unknown(monkeypatch):
+    from unittest.mock import Mock
+
+    launcher = Mock()
+    watch = ray_scheduler._RayWorkerWatch([(launcher, ["rollout/0"])])
+    monkeypatch.setattr(ray, "wait", lambda refs, **kwargs: (refs, []))
+    monkeypatch.setattr(
+        ray, "get", Mock(side_effect=ray.exceptions.RayActorError("disconnected"))
+    )
+    assert watch.poll() == {0}
+    assert not watch.pending
+
+
+def test_worker_monitor_survives_transport_error_and_reports_launcher_death(
+    monkeypatch, tmp_path
+):
+    import threading
+    from unittest.mock import Mock
+
+    scheduler = _scheduler(tmp_path)
+    scheduler.health_check_interval = 0.01
+    launcher = Mock()
+    info = _worker_info("rollout/0", role="rollout")
+    info.launchers = [launcher]
+    scheduler._workers["rollout"] = [info]
+    scheduler._launchers["rollout"] = [launcher]
+    ref = launcher.worker_statuses.remote.return_value
+    monkeypatch.setattr(
+        ray, "wait", Mock(side_effect=[ConnectionError("reconnecting"), ([ref], [])])
+    )
+    monkeypatch.setattr(ray, "get", Mock(side_effect=ray.exceptions.ActorDiedError()))
+    failures = []
+    failed = threading.Event()
+
+    def on_failure(exc):
+        failures.append(exc)
+        failed.set()
+
+    stop = scheduler.monitor_worker_failures("rollout", on_failure)
+    try:
+        assert failed.wait(2)
+        assert len(failures) == 1
+        assert isinstance(failures[0], ray_scheduler.LauncherFailedError)
+        launcher.worker_statuses.remote.assert_called_once_with(["rollout/0"])
+    finally:
+        stop()
+        scheduler._workers.clear()
+        scheduler._launchers.clear()
