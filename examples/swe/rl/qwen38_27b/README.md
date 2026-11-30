@@ -95,12 +95,11 @@ set `QWEN_TRAIN_CONFIG=train_trace.yaml` in `site.env`, and add this block under
       enabled: true
 ```
 
-When enabled, the controller polls proxy session events every 60s and appends a
-`Rollout long tails` snapshot to `main.log` every 600s for up to 20 active sessions
-older than 300s, including Arena task/attempt IDs and phase information when available.
-Each physical SGLang `/generate` request uses `rid=session_uuid:call_index.send_index`;
-retries increment the physical send index, while each new `engine.agenerate` call gets a
-new call index.
+When enabled, the controller polls proxy session timing events every 60s and attributes
+each completed training step's `timeperf/rollout` wall time across phases. Each physical
+SGLang `/generate` request uses `rid=session_uuid:call_index.send_index`; retries
+increment the physical send index, while each new `engine.agenerate` call gets a new
+call index.
 
 Each completed training step emits `timeperf/rollout/schedule_requests`, `pre_process`,
 `generate`, `post_process`, `reward`, `pause_wait`, `data_collect`, and `other`;

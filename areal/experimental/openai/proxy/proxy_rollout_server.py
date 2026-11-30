@@ -83,7 +83,6 @@ from .server import (
 from .session_trace import (
     RL_SESSION_TRACE_EVENTS_PATHNAME,
     RL_SESSION_TRACE_PHASE_PATHNAME,
-    RL_SESSION_TRACE_TASK_PATHNAME,
     ProxySessionTrace,
 )
 from .tensor_reference import GroupTensorStoreRegistry
@@ -853,16 +852,11 @@ async def end_session(session_id: str = Depends(_require_session_key)):
     }
 
 
-class _ArenaTaskLink(BaseModel):
-    task_id: str
-    attempt_id: str | None = None
-
-
-class _ArenaPhaseInterval(BaseModel):
+class _SessionPhaseInterval(BaseModel):
     phase: str
     started_at: float
     ended_at: float | None = None
-    attempt_id: str | None = None
+    source_id: str | None = None
 
 
 @app.get(
@@ -870,7 +864,7 @@ class _ArenaPhaseInterval(BaseModel):
     dependencies=[Depends(_require_admin_key)],
 )
 def session_trace_events(after: int = 0) -> dict[str, Any]:
-    """Read v1 timing transitions for the controller's live observer."""
+    """Read v1 timing transitions for the controller's trace observer."""
     if _session_trace is None:
         return {"events": [], "next_cursor": after, "lost": False, "latest_seq": 0}
     if after < 0:
@@ -878,31 +872,15 @@ def session_trace_events(after: int = 0) -> dict[str, Any]:
     return _session_trace.events_after(after)
 
 
-@app.post(f"/{RL_SESSION_TRACE_TASK_PATHNAME}")
-def session_trace_task(
-    request: _ArenaTaskLink, session_id: str = Depends(_require_session_key)
-) -> dict[str, str]:
-    """Join a launched Arena task to the authenticated proxy session."""
-    if _session_trace is None:
-        return {"status": "disabled"}
-    if not request.task_id.strip():
-        raise HTTPException(status_code=400, detail="task_id must be non-empty")
-    if not _session_trace.bind_arena_task(
-        session_id, request.task_id, request.attempt_id
-    ):
-        raise HTTPException(status_code=410, detail="session trace is no longer active")
-    return {"status": "ok"}
-
-
 @app.post(f"/{RL_SESSION_TRACE_PHASE_PATHNAME}")
 def session_trace_phase(
-    request: _ArenaPhaseInterval, session_id: str = Depends(_require_session_key)
+    request: _SessionPhaseInterval, session_id: str = Depends(_require_session_key)
 ) -> dict[str, str]:
-    """Accept an explicitly timestamped phase observed by the Arena client."""
+    """Accept an explicitly timestamped phase reported for the active session."""
     if _session_trace is None:
         return {"status": "disabled"}
     if request.phase not in {"reward", "pause_wait", "toolcall"}:
-        raise HTTPException(status_code=400, detail="unsupported Arena phase")
+        raise HTTPException(status_code=400, detail="unsupported phase")
     if (
         not math.isfinite(request.started_at)
         or (request.ended_at is not None and not math.isfinite(request.ended_at))
@@ -914,7 +892,7 @@ def session_trace_phase(
         request.phase,
         request.started_at,
         request.ended_at,
-        request.attempt_id,
+        source_id=request.source_id,
     ):
         raise HTTPException(status_code=400, detail="unsupported or inactive phase")
     return {"status": "ok"}
@@ -1424,7 +1402,6 @@ async def _call_client_create(
         if trace is not None:
             phase_started_at = time.time()
             phase_source_id = uuid.uuid4().hex
-            trace.record_request(session_id)
             trace.record_phase(
                 session_id,
                 phase_name,
@@ -1449,7 +1426,7 @@ async def _call_client_create(
                 phase_name = next_phase
                 phase_started_at = now
                 if next_phase == "generate":
-                    trace.begin_generate(session_id, record_request=False)
+                    trace.begin_generate(session_id)
                 elif next_phase == "post_process":
                     trace.record_phase(
                         session_id,

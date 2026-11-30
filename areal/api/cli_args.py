@@ -3063,13 +3063,11 @@ class PRMConfig:
 
 @dataclass
 class RolloutTraceConfig:
-    """Opt-in v1 proxy session timing and long-tail reporting."""
+    """Opt-in v1 proxy session timing for step rollout breakdown."""
 
     enabled: bool = field(
         default=False,
-        metadata={
-            "help": "Track v1 agent sessions for rollout timing and long-tail logs."
-        },
+        metadata={"help": "Track v1 agent sessions for step rollout timing breakdown."},
     )
 
 
@@ -3241,7 +3239,7 @@ class AgentConfig:
     )
     rollout_trace: RolloutTraceConfig = field(
         default_factory=RolloutTraceConfig,
-        metadata={"help": "Optional v1 session timing and long-tail reporting."},
+        metadata={"help": "Optional v1 session timing for step rollout breakdown."},
     )
 
     def __post_init__(self) -> None:

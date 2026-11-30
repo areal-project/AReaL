@@ -1317,7 +1317,7 @@ class ArenaOpenAPIClient:
                 attempt_id,
                 {
                     "phase": "reward",
-                    "attempt_id": attempt_id,
+                    "source_id": attempt_id,
                     "started_at": None,
                     "ended_at": None,
                 },
@@ -1331,20 +1331,6 @@ class ArenaOpenAPIClient:
             for interval in attempts.values()
             if interval["started_at"] is not None
         ]
-
-    @staticmethod
-    def latest_attempt_id(trace: Mapping[str, Any]) -> str | None:
-        events = trace.get("events")
-        if not isinstance(events, list):
-            return None
-        attempts = [
-            event["attempt"]
-            for event in events
-            if isinstance(event, Mapping)
-            and isinstance(event.get("attempt"), int)
-            and event["attempt"] > 0
-        ]
-        return str(max(attempts)) if attempts else None
 
     async def launch_one_task(
         self,

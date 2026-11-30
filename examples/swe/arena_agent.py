@@ -44,7 +44,6 @@ from areal.experimental.openai.finalization import (
 )
 from areal.experimental.openai.proxy.session_trace import (
     RL_SESSION_TRACE_PHASE_PATHNAME,
-    RL_SESSION_TRACE_TASK_PATHNAME,
 )
 from areal.experimental.openai.proxy.workflow import HARNESS_OUTCOME_METRIC_CODES
 from areal.experimental.openai.tool_call_parser import InvalidToolCallError
@@ -546,15 +545,6 @@ class ArenaStreamAgentWorkflow(ScopedRolloutWorkflow):
         """Publish only Arena reward intervals with explicit event timestamps."""
         try:
             trace = await self.client.get_task_trace_async(task_id, client=client)
-            attempt_id = self.client.latest_attempt_id(trace)
-            if attempt_id is not None:
-                response = await client.post(
-                    f"{proxy_base_url.rstrip('/')}/{RL_SESSION_TRACE_TASK_PATHNAME}",
-                    json={"task_id": task_id, "attempt_id": attempt_id},
-                    headers={"Authorization": f"Bearer {proxy_api_key}"},
-                    timeout=5.0,
-                )
-                response.raise_for_status()
             for interval in self.client.reward_phase_intervals(trace):
                 response = await client.post(
                     f"{proxy_base_url.rstrip('/')}/{RL_SESSION_TRACE_PHASE_PATHNAME}",
@@ -578,38 +568,11 @@ class ArenaStreamAgentWorkflow(ScopedRolloutWorkflow):
         client: httpx.AsyncClient,
         interval_seconds: float,
     ) -> None:
-        while not await self._bind_arena_task(
-            task_id, proxy_base_url, proxy_api_key, client
-        ):
-            await asyncio.sleep(interval_seconds)
         while True:
             await self._publish_arena_trace(
                 task_id, proxy_base_url, proxy_api_key, client
             )
             await asyncio.sleep(interval_seconds)
-
-    async def _bind_arena_task(
-        self,
-        task_id: str,
-        proxy_base_url: str,
-        proxy_api_key: str,
-        client: httpx.AsyncClient,
-    ) -> bool:
-        task_url = f"{proxy_base_url.rstrip('/')}/{RL_SESSION_TRACE_TASK_PATHNAME}"
-        try:
-            response = await client.post(
-                task_url,
-                json={"task_id": task_id},
-                headers={"Authorization": f"Bearer {proxy_api_key}"},
-                timeout=5.0,
-            )
-            response.raise_for_status()
-            return True
-        except Exception:
-            logger.debug(
-                "Arena task trace binding unavailable: %s", task_id, exc_info=True
-            )
-            return False
 
     _SYSTEM_FAILURE_STATUSES = ArenaOpenAPIClient.FAILED_TASK_STATUSES - {
         "HARNESS_FAILED",
@@ -2527,12 +2490,6 @@ class ArenaStreamAgentWorkflow(ScopedRolloutWorkflow):
                     except Exception:
                         logger.debug("Arena trace monitor stopped", exc_info=True)
             if rollout_trace_enabled and launched_task_id:
-                await self._bind_arena_task(
-                    launched_task_id,
-                    str(proxy_base_url),
-                    str(proxy_api_key),
-                    client,
-                )
                 await self._publish_arena_trace(
                     launched_task_id,
                     str(proxy_base_url),

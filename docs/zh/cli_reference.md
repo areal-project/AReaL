@@ -1002,7 +1002,7 @@ Consolidates proxy settings (mode, parsers, export) with agent-service orchestra
 | `session_timeout_seconds`         | integer                                       | `3600`               | Session timeout in seconds. Sessions inactive longer than this will be garbage collected.                                                                                                                                                                                                                                                                                                                                                                                                        |
 | `set_reward_finish_timeout`       | float                                         | `0.0`                | Timeout in seconds to wait for additional reward updates before finalizing a session.                                                                                                                                                                                                                                                                                                                                                                                                            |
 | `prm`                             | [`PRMConfig`](section-prm)                    | *PRMConfig*          | Process-reward shaping applied by the v1 or v2 proxy on concat trajectory export, before interactions are serialized.                                                                                                                                                                                                                                                                                                                                                                            |
-| `rollout_trace`                   | [`RolloutTraceConfig`](section-rollout-trace) | *RolloutTraceConfig* | Optional v1 session timing and long-tail reporting.                                                                                                                                                                                                                                                                                                                                                                                                                                              |
+| `rollout_trace`                   | [`RolloutTraceConfig`](section-rollout-trace) | *RolloutTraceConfig* | Optional v1 session timing for step rollout breakdown.                                                                                                                                                                                                                                                                                                                                                                                                                                           |
 
 (section-archon-engine)=
 
@@ -1505,11 +1505,11 @@ Attributes:
 
 ## RolloutTrace Configuration
 
-Opt-in v1 proxy session timing and long-tail reporting.
+Opt-in v1 proxy session timing for step rollout breakdown.
 
-| Parameter | Type    | Default | Description                                                    |
-| --------- | ------- | ------- | -------------------------------------------------------------- |
-| `enabled` | boolean | `False` | Track v1 agent sessions for rollout timing and long-tail logs. |
+| Parameter | Type    | Default | Description                                                |
+| --------- | ------- | ------- | ---------------------------------------------------------- |
+| `enabled` | boolean | `False` | Track v1 agent sessions for step rollout timing breakdown. |
 
 (section-scheduler)=
 
