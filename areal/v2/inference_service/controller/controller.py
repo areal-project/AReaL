@@ -48,7 +48,8 @@ _DEFAULT_SERVICE_LOG_LEVEL = "warning"
 
 @dataclass
 class _OnlineWaiter:
-    future: asyncio.Future
+    future: asyncio.Future[None]
+    wake_scheduled: bool = False
 
 
 class _DummyDataLoader:
@@ -1063,34 +1064,57 @@ class RolloutControllerV2:
             raise RuntimeError("Callback server not started")
         return format_hostport(self._callback_host, self._callback_port)
 
-    def _pop_online_waiter(self) -> _OnlineWaiter | None:
-        with self._online_waiters_lock:
-            while self._online_waiters:
-                waiter = self._online_waiters.popleft()
-                if not waiter.future.cancelled():
-                    return waiter
-        return None
+    @staticmethod
+    def _wake_online_waiter(future: asyncio.Future[None]) -> None:
+        # Run on the waiter's loop, where cancellation and wakeup are serialized.
+        if not future.done():
+            future.set_result(None)
 
-    def _remove_online_waiter(self, future: asyncio.Future) -> None:
-        with self._online_waiters_lock:
-            self._online_waiters = deque(
-                waiter for waiter in self._online_waiters if waiter.future is not future
-            )
+    def _schedule_online_wake_locked(self) -> None:
+        if not self._completed_online_results:
+            return
+        for waiter in self._online_waiters:
+            if waiter.wake_scheduled:
+                continue
+            loop = waiter.future.get_loop()
+            try:
+                loop.call_soon_threadsafe(self._wake_online_waiter, waiter.future)
+            except RuntimeError:
+                if not loop.is_closed():
+                    raise
+                # A closed consumer loop cannot claim the buffered result.
+                waiter.wake_scheduled = True
+                continue
+            waiter.wake_scheduled = True
+            return
 
     async def wait_for_online_trajectory(
         self, timeout: float | None = None
     ) -> dict[str, Any]:
-        future = asyncio.get_running_loop().create_future()
-        with self._online_waiters_lock:
-            if self._completed_online_results:
-                return self._completed_online_results.popleft()
-            self._online_waiters.append(_OnlineWaiter(future=future))
-        try:
-            if timeout is None:
-                return await future
-            return await asyncio.wait_for(future, timeout=timeout)
-        finally:
-            self._remove_online_waiter(future)
+        loop = asyncio.get_running_loop()
+        async with asyncio.timeout(timeout):
+            while True:
+                with self._online_waiters_lock:
+                    if self._shutdown_requested.is_set():
+                        raise RuntimeError(
+                            "Online trajectory controller is shutting down"
+                        )
+                    if self._completed_online_results:
+                        return self._completed_online_results.popleft()
+                    waiter = _OnlineWaiter(future=loop.create_future())
+                    self._online_waiters.append(waiter)
+                try:
+                    await waiter.future
+                finally:
+                    with self._online_waiters_lock:
+                        self._online_waiters = deque(
+                            other
+                            for other in self._online_waiters
+                            if other is not waiter
+                        )
+                        # Cancellation before or after the wake leaves the item in
+                        # the queue. Another waiter must be able to claim it.
+                        self._schedule_online_wake_locked()
 
     async def _handle_online_ready_callback(
         self, payload: dict[str, Any]
@@ -1105,17 +1129,15 @@ class RolloutControllerV2:
             "trajectory_id": int(trajectory_id),
         }
 
-        waiter = self._pop_online_waiter()
-        if waiter is None:
-            with self._online_waiters_lock:
-                self._completed_online_results.append(export_request)
-        elif waiter.future.cancelled() or waiter.future.done():
-            with self._online_waiters_lock:
-                self._completed_online_results.append(export_request)
-        else:
-            waiter.future.get_loop().call_soon_threadsafe(
-                waiter.future.set_result, export_request
-            )
+        with self._online_waiters_lock:
+            if self._shutdown_requested.is_set():
+                raise RuntimeError("Online trajectory controller is shutting down")
+            if len(self._completed_online_results) == _MAX_COMPLETED_ONLINE_RESULTS:
+                # Do not acknowledge a notification that would evict another one.
+                # The callback route exposes RuntimeError as 425, which the proxy retries.
+                raise RuntimeError("Online trajectory notification queue is full")
+            self._completed_online_results.append(export_request)
+            self._schedule_online_wake_locked()
         return {
             "status": "ok",
             "session_id": session_id,
@@ -1188,8 +1210,12 @@ class RolloutControllerV2:
         self._server_infos.clear()
         with self._online_waiters_lock:
             for waiter in self._online_waiters:
-                if not waiter.future.done():
-                    waiter.future.cancel()
+                loop = waiter.future.get_loop()
+                try:
+                    loop.call_soon_threadsafe(waiter.future.cancel)
+                except RuntimeError:
+                    if not loop.is_closed():
+                        raise
             self._online_waiters.clear()
             self._completed_online_results.clear()
         self._inf_addrs.clear()
