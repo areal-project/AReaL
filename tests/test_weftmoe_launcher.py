@@ -80,3 +80,27 @@ def test_launcher_does_not_start_when_key_generation_fails(launcher, monkeypatch
     result, recorded = launcher()
     assert result.returncode == 23
     assert recorded is None
+
+
+@pytest.mark.parametrize("enabled", ["0", "1"])
+def test_recipe_uses_same_nccl_cumem_for_actor_and_rollout(monkeypatch, enabled):
+    from omegaconf import OmegaConf
+
+    monkeypatch.setenv("AREAL_USE_WEFTMOE", enabled)
+    recipe = OmegaConf.load(SCRIPT.with_name("dapo_math_grpo.yaml"))
+    for role in (recipe.actor, recipe.rollout):
+        assert role.scheduling_spec[0].env_vars.NCCL_CUMEM_ENABLE == enabled
+
+
+@pytest.mark.parametrize("v2", [False, True])
+def test_weftmoe_rejects_non_awex_sglang_at_launch(monkeypatch, v2):
+    from areal.engine.sglang_remote import SGLangBackend
+    from areal.v2.inference_service.sglang.launch_server import areal_launch_server
+
+    monkeypatch.setenv("AREAL_USE_WEFTMOE", "1")
+    monkeypatch.delenv("AWEX_META_SERVER_ADDR", raising=False)
+    with pytest.raises(ValueError, match="v1 colocated AWEX"):
+        if v2:
+            areal_launch_server(None)
+        else:
+            SGLangBackend().launch_server({"nccl_port": 1234})

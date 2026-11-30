@@ -6,6 +6,8 @@ from __future__ import annotations
 
 import os
 
+from areal.utils.environ import weftmoe_enabled
+
 
 def patch_tms_hook_mode() -> None:
     """Keep pauseable CUDA graphs on torch-memory-saver's preload hook.
@@ -38,7 +40,7 @@ def patch_tms_hook_mode() -> None:
 
     def safe_setter(self, value):
         if value == "torch" and (
-            os.environ.get("AREAL_USE_WEFTMOE") == "1"
+            weftmoe_enabled()
             or os.environ.get("SGLANG_MEMORY_SAVER_CUDA_GRAPH", "").lower()
             in {"1", "true", "yes", "on"}
         ):

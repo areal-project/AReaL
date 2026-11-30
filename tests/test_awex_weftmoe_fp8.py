@@ -218,12 +218,10 @@ def test_fp8_reader_rebinds_after_offload_before_publishing(
         wire_parameter_provider=lambda: dict(current),
         update_weights=receive,
     )
-    adapter = AwexSGLangAdapter.__new__(AwexSGLangAdapter)
+    adapter = AwexSGLangAdapter(SimpleNamespace())
     adapter._initialized = True
     adapter._legacy_reader = reader
     adapter._parameters = dict(current)
-    adapter._qwen35_fp8_receiver = None
-    adapter._qwen4_frozen_contract = None
     adapter._rebuild_derived_weights = lambda: events.append(("rebuild", None))
     stale = current["expert.weight"]
     adapter.release_fp8_bindings()
@@ -271,12 +269,15 @@ def test_fp8_reader_initializes_canonical_views_without_reconverting(monkeypatch
 
 
 @pytest.mark.parametrize("colocated", [False, True])
-def test_v2_fp8_is_rejected_before_transport_setup(monkeypatch, colocated):
+@pytest.mark.parametrize("training", [False, True])
+def test_v2_fp8_is_rejected_before_transport_setup(monkeypatch, colocated, training):
+    from areal.engine.awex.adapters.megatron_adapter import AwexMegatronAdapter
     from areal.engine.awex.adapters.sglang_adapter import AwexSGLangAdapter
 
     monkeypatch.setenv("AREAL_USE_WEFTMOE", "1")
     monkeypatch.setenv("WEFTMOE_FP8", "1")
-    adapter = AwexSGLangAdapter.__new__(AwexSGLangAdapter)
+    adapter_type = AwexMegatronAdapter if training else AwexSGLangAdapter
+    adapter = adapter_type.__new__(adapter_type)
     kwargs = dict(
         pair_name="test",
         kv_store_url="unused",
@@ -293,3 +294,14 @@ def test_v2_fp8_is_rejected_before_transport_setup(monkeypatch, colocated):
             adapter.init_weight_update_group(
                 **kwargs, master_addr="unused", world_size=16
             )
+
+
+@pytest.mark.parametrize("shape", [(128,), (129, 128), (128, 255)])
+@pytest.mark.parametrize("metadata", [False, True])
+def test_fp8_expert_rejects_invalid_block_shape(shape, metadata):
+    from areal.engine.awex.adapters.weftmoe_fp8 import train_parameter
+
+    param = torch.empty(shape, device="meta")
+    primary = SimpleNamespace(bindings={id(param): object()})
+    with pytest.raises(ValueError, match="divisible by 128"):
+        train_parameter(primary, param, metadata=metadata)

@@ -60,7 +60,11 @@ def assert_alloc_conf_supports_memory_saver(conf: str) -> None:
 assert_alloc_conf_supports_memory_saver(os.environ.get("PYTORCH_CUDA_ALLOC_CONF", ""))
 
 from areal.utils import pkg_version  # noqa: E402
-from areal.utils.environ import get_float_env_var  # noqa: E402
+from areal.utils.environ import (  # noqa: E402
+    get_float_env_var,
+    weftmoe_enabled,
+    weftmoe_fp8_enabled,
+)
 from areal.utils.logging import getLogger  # noqa: E402
 
 logger = getLogger("AwexSGLangPlugin")
@@ -244,6 +248,9 @@ class AwexSchedulerPlugin:
         self._initialization_error: Exception | None = None
         self._weight_queue: queue.Queue = queue.Queue()
         self._version = 0
+        self._weftmoe_released: set[str] = set()
+        self._weftmoe_waiting_for_weights = False
+        self._weftmoe_suspended = False
         # Positive actor-side proof is published during receiver initialization.
         # Unknown/legacy senders retain conservative visual-cache invalidation.
         self._visual_embeddings_frozen = False
@@ -391,15 +398,14 @@ class AwexSchedulerPlugin:
                 )
 
                 return ReleaseMemoryOccupationReqOutput()
-            if os.environ.get("AREAL_USE_WEFTMOE") == "1":
+            if weftmoe_enabled():
                 from weftmoe.sglang import suspend
 
                 if self._receiver is not None:
                     self._receiver.release_fp8_bindings()
                 suspend(
                     scheduler.tp_worker.model_runner,
-                    discard_fp8=os.environ.get("WEFTMOE_FP8") == "1"
-                    and "weights" in (getattr(filtered, "tags", None) or ["weights"]),
+                    discard_fp8=weftmoe_fp8_enabled() and _includes_weights(filtered),
                 )
             with _retract_memory_idle(scheduler, owner):
                 if _includes_weights(filtered) and frozen_draft is None:
@@ -413,7 +419,17 @@ class AwexSchedulerPlugin:
                             frozen_draft.tensor_count,
                             frozen_draft.nbytes,
                         )
-                return original_release(filtered, *args, **kwargs)
+                result = original_release(filtered, *args, **kwargs)
+                if weftmoe_enabled():
+                    from sglang.srt.constants import GPU_MEMORY_ALL_TYPES
+
+                    self._weftmoe_suspended = True
+                    self._weftmoe_released.update(
+                        getattr(filtered, "tags", None) or GPU_MEMORY_ALL_TYPES
+                    )
+                    if _includes_weights(filtered):
+                        self._weftmoe_waiting_for_weights = True
+                return result
 
         def _resume(request: Any, *args: Any, **kwargs: Any) -> Any:
             filtered = _filtered_request(request, release=False)
@@ -427,13 +443,13 @@ class AwexSchedulerPlugin:
             if _includes_weights(filtered) and frozen_draft is not None:
                 frozen_draft.restore()
                 logger.info("[AWEX] restored frozen draft weights and buffers")
-            if os.environ.get("AREAL_USE_WEFTMOE") == "1" and not getattr(
-                owner, "offload_tags", set()
-            ):
-                from weftmoe.sglang import resume
-
-                # Capture after both weight transfer and KV/graph restoration.
-                resume(scheduler.tp_worker.model_runner)
+            if weftmoe_enabled():
+                tags = getattr(filtered, "tags", None)
+                if tags:
+                    self._weftmoe_released.difference_update(tags)
+                else:
+                    self._weftmoe_released.clear()
+                self._resume_weftmoe_if_ready()
             return result
 
         scheduler.release_memory_occupation = _release
@@ -478,11 +494,24 @@ class AwexSchedulerPlugin:
                 mapping[request_type] = scheduler.flush_cache
         scheduler._areal_awex_memory_transitions_patched = True
 
+    def _resume_weftmoe_if_ready(self) -> None:
+        if (
+            self._weftmoe_suspended
+            and not self._weftmoe_waiting_for_weights
+            and not self._weftmoe_released
+        ):
+            from weftmoe.sglang import resume
+
+            resume(self._scheduler.tp_worker.model_runner)
+            self._weftmoe_suspended = False
+
     def awex_init_receiver(self, **kwargs: Any) -> None:
         self._require_receiver().initialize(**kwargs)
 
     def awex_receive_weights(self, version: int = 0) -> None:
         self._require_receiver().update_weights(version)
+        self._weftmoe_waiting_for_weights = False
+        self._resume_weftmoe_if_ready()
 
     def awex_release_memory(self, tags: list[str] | None = None) -> None:
         self._require_receiver().release_memory(tags)
@@ -590,7 +619,7 @@ class AwexSchedulerPlugin:
         # handshake (put weights_update_finished + barrier + get_then_delete
         # write_finished + flush_cache) to the awex-native worker reader.
         try:
-            receiver.update_weights(version)
+            self.awex_receive_weights(version)
             logger.info(
                 f"[AWEX] main loop: weight update done for v{version} (gpu_id={gpu_id})",
             )
@@ -1251,7 +1280,7 @@ def awex_run_scheduler_process(*args, **kwargs):
     """
     import os
 
-    if os.environ.get("AREAL_USE_WEFTMOE") == "1":
+    if weftmoe_enabled():
         from weftmoe.sglang import install
 
         install()

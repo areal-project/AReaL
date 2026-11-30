@@ -133,3 +133,52 @@ def test_fa3_cp_modern_or_absent_interface_is_unchanged(monkeypatch, available):
     monkeypatch.setattr(backends, "_flash_attn_fwd_v3", original)
     assert not patch_te_flash_attention_3()
     assert backends._flash_attn_fwd_v3 is original
+
+
+def test_implicit_flash_cp_uses_compatibility_hook(monkeypatch):
+    from megatron.core.transformer.enums import AttnBackend
+
+    from areal.models.mcore import flash_attention_compat, registry
+
+    calls = []
+    monkeypatch.setattr(
+        flash_attention_compat, "patch_te_flash_attention_3", lambda: calls.append(True)
+    )
+    registry._configure_attention_backend(
+        SimpleNamespace(attention_backend=AttnBackend.flash, context_parallel_size=2),
+        MegatronEngineConfig(use_deterministic_algorithms=True),
+    )
+    assert calls == [True]
+
+
+def test_fa3_cp_existing_kwargs_and_invalid_backward(monkeypatch):
+    from transformer_engine.pytorch.attention.dot_product_attention import backends
+
+    from areal.models.mcore.flash_attention_compat import patch_te_flash_attention_3
+
+    def forward(*, window_size):
+        return window_size
+
+    def backward(*, window_size, causal):
+        assert window_size == (8, 0) and causal
+        return None
+
+    monkeypatch.setattr(backends, "_flash_attn_fwd_v3", forward)
+    monkeypatch.setattr(backends, "_flash_attn_bwd_v3", None)
+    assert not patch_te_flash_attention_3()
+    monkeypatch.setattr(backends, "_flash_attn_bwd_v3", backward)
+    assert patch_te_flash_attention_3()
+    assert backends._flash_attn_fwd_v3(window_size=(8, 0)) == (8, 0)
+    with pytest.raises(RuntimeError, match="four tuple entries"):
+        backends._flash_attn_bwd_v3(causal=True, window_size=(8, 0))
+
+
+def test_fa3_cp_uninspectable_forward_is_left_alone(monkeypatch):
+    from transformer_engine.pytorch.attention.dot_product_attention import backends
+
+    from areal.models.mcore.flash_attention_compat import patch_te_flash_attention_3
+
+    monkeypatch.setattr(backends, "_flash_attn_fwd_v3", iter)
+    monkeypatch.setattr(backends, "_flash_attn_bwd_v3", lambda **kwargs: None)
+    assert not patch_te_flash_attention_3()
+    assert backends._flash_attn_fwd_v3 is iter

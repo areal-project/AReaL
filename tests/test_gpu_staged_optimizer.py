@@ -918,3 +918,39 @@ def test_master_writer_preserves_complete_matrix_and_skips_bf16_writeback() -> N
     torch.testing.assert_close(params[1], references[1].bfloat16(), rtol=0, atol=0)
     with pytest.raises(ValueError, match="fitting one staging slot"):
         staged.set_master_writers({params[2]: lambda master: None})
+
+
+def test_oversized_whole_parameter_rejected_before_planning():
+    from areal.engine.megatron_utils.gpu_staged_optimizer import _ParamLayout
+
+    param = torch.nn.Parameter(torch.ones(9))
+    with pytest.raises(ValueError, match="exceeds the staging bucket"):
+        GPUStagedAdamW._build_units([_ParamLayout(param, 0, 0, 9)], 8, {id(param)})
+
+
+@pytest.mark.skipif(not CUDA_AVAILABLE, reason="CUDA is required for staged AdamW")
+def test_master_writer_removal_after_restore_preserves_slot_capacity():
+    params = [torch.nn.Parameter(torch.ones(5, device="cuda")) for _ in range(2)]
+    staged = GPUStagedAdamW(params, staged_config=_tiny_config(bucket_numel=8))
+    staged.bind_owned_params(staged.param_groups)
+    staged.set_master_writers({params[1]: lambda master: None})
+    staged.offload_to_cpu()
+    staged.restore_from_cpu()
+    staged.set_master_writers({})
+    for param in params:
+        param.decoupled_grad = torch.ones_like(param)
+    staged.step()
+    staged.drain()
+    assert all(slot.master.numel() == 8 for slot in staged._slots)
+
+
+@pytest.mark.skipif(not CUDA_AVAILABLE, reason="CUDA is required for staged AdamW")
+def test_partial_writer_unit_fails_with_runtime_error():
+    param = torch.nn.Parameter(torch.ones(9, device="cuda", dtype=torch.bfloat16))
+    staged = GPUStagedAdamW([param], staged_config=_tiny_config(bucket_numel=8))
+    staged.bind_owned_params(staged.param_groups)
+    # Simulate a stale writer paired with a split layout, past the public guard.
+    staged._master_writers[id(param)] = lambda master: pytest.fail("partial write")
+    param.decoupled_grad = torch.ones_like(param, dtype=torch.float32)
+    with pytest.raises(RuntimeError, match="complete parameter in one staging slot"):
+        staged.step()

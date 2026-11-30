@@ -408,14 +408,13 @@ def make_mcore_layer_specs(hf_config: PretrainedConfig, tf_config: TransformerCo
 def _configure_attention_backend(
     model_config: TransformerConfig, engine_config: MegatronEngineConfig
 ) -> None:
-    if engine_config.attention_backend is None:
-        return
-    model_config.attention_backend = AttnBackend[engine_config.attention_backend]
-    logger.info(
-        "Training attention_backend set to %s.", engine_config.attention_backend
-    )
+    if engine_config.attention_backend is not None:
+        model_config.attention_backend = AttnBackend[engine_config.attention_backend]
+        logger.info(
+            "Training attention_backend set to %s.", engine_config.attention_backend
+        )
     if (
-        model_config.attention_backend == AttnBackend.flash
+        getattr(model_config, "attention_backend", None) == AttnBackend.flash
         and getattr(model_config, "context_parallel_size", 1) > 1
     ):
         from areal.models.mcore.flash_attention_compat import patch_te_flash_attention_3
@@ -433,7 +432,9 @@ def make_mcore_model(
     is_critic: bool = False,
     use_lora: bool = False,
 ) -> list[GPTModel | DDP]:
-    if mcore_config is not None:
+    if mcore_config is not None and (
+        bridge is None or bridge_type != "megatron-bridge"
+    ):
         # mbridge and mcore-bridge return their own config as tf_config.
         # Apply before get_model(), including the direct GPTModel path.
         _configure_attention_backend(tf_config, mcore_config)

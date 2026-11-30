@@ -3,11 +3,22 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterable, Iterator, Mapping
+from typing import TYPE_CHECKING, Any
+
 import torch
 import torch.distributed as dist
 
+if TYPE_CHECKING:
+    from awex.meta.train_meta_resolver import McoreParamMetaResolver
+    from weftmoe._master_weights import MasterWeights
 
-def convert_fp8(converter, name, data, scales, **kwargs):
+    from areal.engine.megatron_engine import MegatronEngine
+
+
+def convert_fp8(
+    converter: Any, name: str, data: torch.Tensor, scales: torch.Tensor, **kwargs: Any
+) -> Iterator[tuple[str, torch.Tensor]]:
     # Reuse the exact gate/up/expert/PP mapping for both weight bytes and block
     # scales. This is bit reinterpretation, never FP8 -> integer conversion.
     yield from converter.convert_param(name, data.view(torch.uint8), **kwargs)
@@ -15,14 +26,20 @@ def convert_fp8(converter, name, data, scales, **kwargs):
         yield target + "_scale_inv", value
 
 
-def train_primary(engine):
+def train_primary(engine: MegatronEngine) -> MasterWeights | None:
     adapter = getattr(engine, "_weftmoe_adapter", None)
     return getattr(adapter, "master_weights", None)
 
 
-def train_parameter(primary, parameter, *, metadata=False):
+def train_parameter(
+    primary: MasterWeights | None, parameter: torch.Tensor, *, metadata: bool = False
+) -> tuple[torch.Tensor, torch.Tensor] | None:
     if primary is None or id(parameter) not in primary.bindings:
         return None
+    if parameter.ndim != 2 or any(dim % 128 for dim in parameter.shape):
+        raise ValueError(
+            f"WeftMoE FP8 requires a 2D expert weight with dimensions divisible by 128, got {tuple(parameter.shape)}"
+        )
     if metadata:
         rows, cols = parameter.shape
         return (
@@ -33,7 +50,9 @@ def train_parameter(primary, parameter, *, metadata=False):
     return weight.data, weight.scales
 
 
-def train_meta_resolver(engine, shim, infer_conf):
+def train_meta_resolver(
+    engine: MegatronEngine, shim: Any, infer_conf: dict[str, Any]
+) -> McoreParamMetaResolver:
     from awex.converter.mcore_converter import get_mcore_model_parameters
     from awex.meta.train_meta_resolver import (
         McoreParamMetaResolver,
@@ -45,7 +64,9 @@ def train_meta_resolver(engine, shim, infer_conf):
     primary = train_primary(engine)
 
     class Resolver(McoreParamMetaResolver):
-        def _collect_model_param_raw_info(self, convert_params=False, **kwargs):
+        def _collect_model_param_raw_info(
+            self, convert_params: bool = False, **kwargs: Any
+        ) -> list[dict[str, Any]]:
             if not convert_params:
                 return super()._collect_model_param_raw_info(convert_params, **kwargs)
             converter = get_train_weights_converter(
@@ -101,17 +122,21 @@ def train_meta_resolver(engine, shim, infer_conf):
 class WireModel:
     """Reader-only view: tensor names already use AWEX's canonical mapping."""
 
-    def __init__(self, model, parameters):
+    def __init__(
+        self, model: torch.nn.Module, parameters: Mapping[str, torch.Tensor]
+    ) -> None:
         self.model = model
         self.wire_parameters = parameters
 
-    def __getattr__(self, name):
+    def __getattr__(self, name: str) -> Any:
         return getattr(self.model, name)
 
-    def named_parameters(self):
+    def named_parameters(self) -> Iterable[tuple[str, torch.Tensor]]:
         return self.wire_parameters.items()
 
 
 class WireConverter:
-    def convert_param(self, name, parameter):
+    def convert_param(
+        self, name: str, parameter: torch.Tensor
+    ) -> list[tuple[str, torch.Tensor]]:
         return [(name, parameter)]

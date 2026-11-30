@@ -43,7 +43,7 @@ def test_unbuffered_offload_preserves_shared_storage_and_optimizer(device):
 
 
 @pytest.mark.parametrize("device", ["cpu", "cuda"])
-@pytest.mark.parametrize("master_change", ["inplace", "replace"])
+@pytest.mark.parametrize("master_change", ["inplace", "data", "replace"])
 def test_expert_direct_release_restores_master_and_preserves_storage(
     device, master_change, monkeypatch
 ):
@@ -128,10 +128,175 @@ def test_expert_direct_release_restores_master_and_preserves_storage(
                 param.detach().view(torch.int16).cpu(), expected, rtol=0, atol=0
             )
     residency._offload_unbuffered_weights([module], set())
-    if master_change == "inplace":
+    if master_change == "data":
+        master.data.copy_(master + 1)
+    elif master_change == "inplace":
         master.add_(1)
     else:
         owner.state[module.expert]["master_param"] = master.clone()
     with pytest.raises(RuntimeError, match="master changed"):
         residency._reload_unbuffered_weights()
     assert all(p.untyped_storage().nbytes() == 0 for p in module.parameters())
+
+
+def test_shared_master_slab_sibling_writes_and_nested_optimizer():
+    module = torch.nn.Linear(2, 2, bias=False, dtype=torch.bfloat16)
+    module.weight.allreduce = False
+    slab = torch.arange(8, dtype=torch.float32)
+    master = slab[:4]
+    owner = SimpleNamespace(get_full_parameter_master=lambda param: master)
+    optimizer = SimpleNamespace(
+        optimizers=[SimpleNamespace(chained_optimizers=[owner])]
+    )
+    residency = MegatronWeightResidency(
+        SimpleNamespace(model=[module], optimizer=optimizer)
+    )
+    residency._offload_unbuffered_weights([module], set())
+    assert len(residency._master_backed_weights) == 1
+    slab[4:].add_(100)
+    residency._reload_unbuffered_weights()
+    torch.testing.assert_close(
+        module.weight, master.view(2, 2).bfloat16(), rtol=0, atol=0
+    )
+
+
+def test_snapshot_allocation_failure_preserves_storage_and_can_retry(monkeypatch):
+    module = torch.nn.Linear(4, 3)
+    expected = {name: param.clone() for name, param in module.named_parameters()}
+    residency = MegatronWeightResidency(SimpleNamespace(model=[module]))
+    original = torch.empty
+    allocations = 0
+
+    def fail_second(*args, **kwargs):
+        nonlocal allocations
+        if "pin_memory" in kwargs:
+            allocations += 1
+            if allocations == 2:
+                raise RuntimeError("injected allocation failure")
+        return original(*args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(torch, "empty", fail_second)
+        with pytest.raises(RuntimeError, match="injected allocation failure"):
+            residency._offload_unbuffered_weights([module], set())
+    assert not residency._unbuffered_weights and not residency._master_backed_weights
+    residency._offload_unbuffered_weights([module], set())
+    residency._reload_unbuffered_weights()
+    for name, param in module.named_parameters():
+        torch.testing.assert_close(param, expected[name], rtol=0, atol=0)
+
+
+def test_mixed_ddp_rejected_before_unbuffered_offload(monkeypatch):
+    from megatron.core import distributed
+
+    class DDP(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.buffers = []
+            self.expert_parallel_buffers = []
+            self.weight = torch.nn.Parameter(torch.ones(4))
+
+    monkeypatch.setattr(distributed, "DistributedDataParallel", DDP)
+    good = DDP()
+    residency = MegatronWeightResidency(
+        SimpleNamespace(model=[good, torch.nn.Linear(2, 2)])
+    )
+    with pytest.raises(RuntimeError, match="flat-buffer residency requires MCore DDP"):
+        residency._offload_model_weights()
+    assert good.weight.untyped_storage().nbytes() == 16
+
+
+def test_managed_flat_buffer_excluded_from_offloaded_bytes(monkeypatch):
+    from megatron.core import distributed
+
+    from areal.engine.megatron_utils import weight_residency as wr
+
+    class DDP(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.expert_parallel_buffers = []
+            self.buffers = [
+                SimpleNamespace(
+                    param_data=torch.ones(3),
+                    _weftmoe_fp8_master_managed=True,
+                    offload_to_cpu=lambda move_params: moves.append(move_params),
+                ),
+                SimpleNamespace(
+                    param_data=torch.ones(2),
+                    offload_to_cpu=lambda move_params: moves.append(move_params),
+                ),
+            ]
+
+    moves = []
+    records = []
+    monkeypatch.setattr(distributed, "DistributedDataParallel", DDP)
+    monkeypatch.setattr(wr.current_platform, "synchronize", lambda: None)
+    monkeypatch.setattr(wr.logger, "info", lambda fmt, *args: records.append(args))
+    residency = MegatronWeightResidency(SimpleNamespace(model=[DDP()]))
+    residency._offload_model_weights()
+    assert moves == [False, True]
+    assert records == [(1, 0, 8, 0)]
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available(), reason="Requires device-backed storage"
+)
+def test_unbuffered_copy_syncs_via_platform_before_release_and_after_reload(
+    monkeypatch,
+):
+    from areal.engine.megatron_utils import weight_residency as wr
+
+    model = torch.nn.Linear(4, 4, bias=False, device="cuda")
+    storage = model.weight.untyped_storage()
+    sizes = []
+
+    def synchronize():
+        torch.cuda.synchronize()
+        sizes.append(storage.nbytes())
+
+    monkeypatch.setattr(wr.current_platform, "synchronize", synchronize)
+    residency = MegatronWeightResidency(SimpleNamespace(model=[model]))
+    residency._offload_unbuffered_weights([model], set())
+    assert storage.nbytes() == 0 and sizes == [64, 64]
+    residency._reload_unbuffered_weights()
+    assert sizes == [64, 64, 64]
+
+
+def test_release_retry_preserves_committed_optimizer_and_unbuffered_snapshots(
+    monkeypatch,
+):
+    from megatron.core import distributed
+
+    from areal.engine.megatron_utils import weight_residency as wr
+
+    attempts = []
+
+    def offload(move_params):
+        attempts.append(move_params)
+        if len(attempts) == 1:
+            raise RuntimeError("injected flat-buffer allocation failure")
+
+    class DDP(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.weight = torch.nn.Parameter(torch.arange(4.0))
+            self.expert_parallel_buffers = []
+            self.buffers = [SimpleNamespace(param_data=None, offload_to_cpu=offload)]
+
+    monkeypatch.setattr(distributed, "DistributedDataParallel", DDP)
+    monkeypatch.setattr(wr.current_platform, "clear_memory", lambda: None)
+    monkeypatch.setattr(wr.current_platform, "synchronize", lambda: None)
+    module = DDP()
+    residency = MegatronWeightResidency(SimpleNamespace(model=[module]))
+    optimizer_calls = []
+    monkeypatch.setattr(
+        residency, "_offload_optimizer_states", lambda: optimizer_calls.append(True)
+    )
+    with pytest.raises(RuntimeError, match="allocation failure"):
+        residency.release_memory()
+    assert residency.released_tags == {"optimizer"}
+    residency.release_memory()
+    assert residency.released_tags == {"weights", "optimizer"}
+    assert optimizer_calls == [True]
+    residency._reload_unbuffered_weights()
+    torch.testing.assert_close(module.weight, torch.arange(4.0), rtol=0, atol=0)

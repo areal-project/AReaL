@@ -302,6 +302,7 @@ class GPUStagedAdamW(torch.optim.AdamW):
             self.staged_config.buffer_count,
             ("master", "exp_avg", "exp_avg_sq", "grad"),
         )
+        self._slot_capacity = 0
         self._bound = False
 
     @property
@@ -386,8 +387,10 @@ class GPUStagedAdamW(torch.optim.AdamW):
         assert device is not None
         if device.type != "cuda":
             raise ValueError("staged AdamW device must be CUDA")
-        capacity = max((unit.numel for unit in self._units), default=None)
-        self._runtime.bind(capacity=capacity, device=device)
+        # Writer-specific boundaries can shrink temporarily. Keep the capacity
+        # of the original layout across offload and writer removal.
+        self._slot_capacity = max((unit.numel for unit in self._units), default=0)
+        self._runtime.bind(capacity=self._slot_capacity or None, device=device)
 
         self.state.clear()
         for layout in self._layouts:
@@ -444,7 +447,15 @@ class GPUStagedAdamW(torch.optim.AdamW):
     ) -> tuple[_UpdateUnit, ...]:
         units: list[_UpdateUnit] = []
         by_group: dict[int, list[_ParamLayout]] = {}
+        if bucket_numel <= 0:
+            raise ValueError("Staging bucket size must be positive")
         for layout in layouts:
+            if (
+                whole_params
+                and id(layout.param) in whole_params
+                and layout.numel > bucket_numel
+            ):
+                raise ValueError("Whole parameter exceeds the staging bucket size")
             by_group.setdefault(layout.group_index, []).append(layout)
         for group_index, group_layouts in by_group.items():
             group_start = group_layouts[0].offset
@@ -609,7 +620,10 @@ class GPUStagedAdamW(torch.optim.AdamW):
             for part, master_part in zip(active_parts, master_parts, strict=True):
                 writer = self._master_writers.get(id(part.param))
                 if writer is not None:
-                    assert part.param_offset == 0 and part.numel == part.param.numel()
+                    if part.param_offset != 0 or part.numel != part.param.numel():
+                        raise RuntimeError(
+                            "Master writer requires a complete parameter in one staging slot"
+                        )
                     writer(master_part)
                 else:
                     part.param.detach().view(-1).narrow(
@@ -668,9 +682,8 @@ class GPUStagedAdamW(torch.optim.AdamW):
     def restore_from_cpu(self) -> None:
         if not self._bound or not self._units or self._slots:
             return
-        capacity = max(unit.numel for unit in self._units)
         device = self._layouts[0].param.device
-        self._runtime.restore_slots(capacity=capacity, device=device)
+        self._runtime.restore_slots(capacity=self._slot_capacity, device=device)
 
     def prepare_checkpoint_save(self) -> None:
         """Drain GPU staging before synchronous DCP reads the CPU slabs."""
