@@ -170,3 +170,12 @@ def test_callback_is_retried_after_lost_ack(monkeypatch):
         manager.on_rollout_submitted.assert_called_once()
     finally:
         dispatcher.destroy()
+
+
+def test_ready_task_ids_includes_rejected_results_without_consuming():
+    from areal.infra.async_task_runner import TimedResult
+
+    dispatcher = BatchTaskDispatcher(16, Mock(), Mock())
+    dispatcher._pending_results[8] = TimedResult(task_id=8, data=None, create_time=0)
+    assert dispatcher.ready_task_ids([7, 8]) == [8]
+    assert dispatcher.ready_task_ids([8]) == [8]

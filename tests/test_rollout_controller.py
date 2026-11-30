@@ -711,17 +711,26 @@ class TestRolloutControllerSubmitAndWait:
 
 
 class TestRolloutControllerBatchOperations:
-    @pytest.mark.parametrize("guard_exits", [False, True])
+    @pytest.mark.parametrize(
+        "outcome", ["late_callback", "missing_callback", "guard_exit"]
+    )
     def test_last_callback_waits_for_result_or_confirmed_guard_exit(
-        self, monkeypatch, guard_exits
+        self, monkeypatch, outcome
     ):
-        from areal.infra.scheduler.exceptions import WorkerFailedError
+        from areal.infra.controller import rollout_controller
+        from areal.infra.scheduler.exceptions import EngineCallError, WorkerFailedError
+
+        monkeypatch.setattr(rollout_controller, "_CALLBACK_POLL_INTERVAL_SECONDS", 0.01)
 
         submitted = []
         fetched = []
         all_submitted = threading.Event()
+        result_ready = threading.Event()
+        probed = threading.Event()
 
         class WatchedScheduler(MockScheduler):
+            probe_count = 0
+
             def monitor_worker_failures(self, role, on_failure):
                 self.report_failure = on_failure
                 return lambda: None
@@ -735,6 +744,15 @@ class TestRolloutControllerBatchOperations:
                     else:
                         all_submitted.set()
                     return task_id
+                if method == "ready_task_ids":
+                    self.probe_count += 1
+                    if self.probe_count == 1:
+                        raise EngineCallError(worker_id, method, "connection refused")
+                    probed.set()
+                    if result_ready.is_set():
+                        assert submitted[-1] in kwargs["task_ids"]
+                        return [submitted[-1]]
+                    return []
                 if method == "get_rollout_result":
                     fetched.append(kwargs["task_id"])
                     return {"trajectory": {"rewards": torch.ones(1)}, "metrics": None}
@@ -766,19 +784,25 @@ class TestRolloutControllerBatchOperations:
                 workflow_kwargs={},
             )
             assert all_submitted.wait(5)
+            assert probed.wait(5)
             with pytest.raises(TimeoutError):
                 batch.result(timeout=0.1)
-            if guard_exits:
+            if outcome == "guard_exit":
                 scheduler.report_failure(
                     WorkerFailedError("rollout/0", -9, "Guard PID 42")
                 )
                 with pytest.raises(RuntimeError, match="rollout/0.*exit code -9"):
                     batch.result(timeout=2)
             else:
-                controller._resolve_task_future(submitted[-1])
-                controller._resolve_task_future(submitted[-1])
+                if outcome == "missing_callback":
+                    result_ready.set()
+                else:
+                    controller._resolve_task_future(submitted[-1])
+                    controller._resolve_task_future(submitted[-1])
                 assert len(batch.result(timeout=2)) == 12
                 assert sorted(fetched) == sorted(submitted)
+                assert not controller._callback_pollers
+                assert not controller._callback_waiters
         finally:
             if submitted:
                 controller._resolve_task_future(submitted[-1])

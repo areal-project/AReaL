@@ -21,6 +21,7 @@ import ray
 import ray.exceptions
 import requests
 from ray.actor import ActorHandle
+from ray.util.client.common import ClientObjectRef
 from ray.util.placement_group import placement_group, remove_placement_group
 from ray.util.scheduling_strategies import (
     NodeAffinitySchedulingStrategy,
@@ -460,7 +461,12 @@ class _RayWorkerWatch:
         for index, (launcher, ids) in enumerate(self.groups):
             if index not in self.pending:
                 try:
-                    self.pending[index] = launcher.worker_statuses.remote(ids)
+                    ref = launcher.worker_statuses.remote(ids)
+                    if isinstance(ref, ClientObjectRef):
+                        # Ray Client resolves scheduling asynchronously. Validate the
+                        # ID here so a failed ref never enters the shared wait.
+                        ref.binary()
+                    self.pending[index] = ref
                 except ray.exceptions.ActorDiedError as exc:
                     raise LauncherFailedError(
                         f"Ray launcher for {ids} died: {exc}"

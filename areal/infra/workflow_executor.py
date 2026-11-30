@@ -752,6 +752,11 @@ class BatchTaskDispatcher(Generic[TInput, TResult]):
 
         return [self.consume_result(r.data) for r in selected]
 
+    def ready_task_ids(self, task_ids: list[int]) -> list[int]:
+        """Return completed IDs without consuming results, including rejected ones."""
+        with self._result_cv:
+            return [task_id for task_id in task_ids if task_id in self._pending_results]
+
     def wait_for_task(
         self,
         task_id: int,
