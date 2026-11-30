@@ -746,10 +746,10 @@ async def end_session(session_id: str = Depends(_require_session_key)):
     cache_group_id = session.take_processor_cache_group_id()
     if cache_group_id is not None:
         _processor_cache_registry.release(cache_group_id)
-    timing = session.completions.generation_timing
+    timing = session.generation_timing
     return {
         "message": "success",
-        **(timing.receipt() if timing is not None else {}),
+        **(timing.snapshot() if timing is not None else {}),
         "interaction_count": interaction_count,
         "context_overflow": session.context_overflow,
         "context_overflow_message": session.context_overflow_message,
@@ -1045,7 +1045,11 @@ async def _call_client_create(
     # dropping it leaves the generated ChatCompletion with no usable model
     # identity and fails with ``Model type must be specified``.
     areal_client_ignored_args = extra_ignored_args or []
-    areal_client_disallowed_args = ["areal_cache", "processor_cache"]
+    areal_client_disallowed_args = [
+        "areal_cache",
+        "processor_cache",
+        "generation_timing",
+    ]
     areal_client_allowed_args = list(
         k
         for k in sig.parameters.keys()
@@ -1090,6 +1094,8 @@ async def _call_client_create(
         session_data.mark_system_error(message)
         logger.exception("Failed to normalize proxy request for classification")
         raise HTTPException(status_code=500, detail=message) from e
+    # Both request types use the original session timer.
+    generation_timing = session_data.generation_timing
     if is_auxiliary:
         # Serve explicitly identified auxiliary calls without adding a reward
         # target or failure state to the task's training trajectory.
@@ -1098,10 +1104,6 @@ async def _call_client_create(
             sampling_seed_identity=session_data.sampling_seed_identity,
             processor_cache=session_data.processor_cache,
             metadata=session_data.metadata,
-        )
-        # Auxiliary calls use a separate training cache but occupy the same rollout.
-        auxiliary_session.completions.generation_timing = (
-            session_data.completions.generation_timing
         )
         auxiliary_session.backend_session_id = session_data.backend_session_id
         session_data = auxiliary_session
@@ -1234,6 +1236,8 @@ async def _call_client_create(
             "areal_cache": session_data.completions,
             **kwargs,
         }
+        if generation_timing is not None and "generation_timing" in sig.parameters:
+            client_kwargs["generation_timing"] = generation_timing
         if supports_processor_cache:
             client_kwargs["processor_cache"] = session_data.processor_cache
         async with backend_session(

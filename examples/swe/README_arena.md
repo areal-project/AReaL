@@ -272,7 +272,7 @@ Overlapping calls occupy separate lanes. Gray gaps can include remote tools, san
 work, or other uninstrumented activity. `generate_s` sums individual call durations;
 `inference_wall_s` in the optional Arena timing metrics counts overlapping time once.
 The per-call trace works independently of `arena_log_rollout_timing`. Missing
-session-end receipts or older proxies leave the corresponding intervals unavailable.
+end-session responses or older proxies leave the corresponding intervals unavailable.
 
 ### Task failure metrics in W&B
 

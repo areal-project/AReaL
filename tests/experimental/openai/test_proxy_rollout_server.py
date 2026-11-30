@@ -42,21 +42,21 @@ def test_session_generation_wall_time_overlapping_and_failed_requests(monkeypatc
     """Overlapping calls count once, and a failed call closes its interval."""
     clock = MagicMock()
     clock.monotonic.side_effect = [1.0, 2.0, 4.0, 6.0, 8.0, 10.0]
-    monkeypatch.setattr("areal.experimental.openai.cache.time", clock)
+    monkeypatch.setattr("areal.experimental.openai.generation_timing.time", clock)
     clock.time.side_effect = [101.0, 102.0, 108.0]
     session = SessionData("sample-1", metadata={"trace_generation_spans": True})
-    timing = session.completions.generation_timing
+    timing = session.generation_timing
     assert timing is not None
     with timing.time_generation(), timing.time_generation():
-        assert "inference_wall_s" not in timing.receipt()
+        assert "inference_wall_s" not in timing.snapshot()
     with pytest.raises(RuntimeError), timing.time_generation():
         raise RuntimeError("engine failed")
 
-    assert timing.receipt() == {
+    assert timing.snapshot() == {
         "inference_wall_s": 7.0,
         "generation_spans": [(101, 106), (102, 104), (108, 110)],
     }
-    assert SessionData("sample-2").completions.generation_timing is None
+    assert SessionData("sample-2").generation_timing is None
 
 
 @pytest.mark.asyncio
@@ -1249,7 +1249,7 @@ class TestStartSessionApiKey:
 async def test_end_session_reports_engine_time_for_generation_api(
     monkeypatch, path, timing_mode
 ):
-    """Exercise each client API from HTTP request to end-session timing receipt."""
+    """Exercise each client API from HTTP request to session timing summary."""
     metadata = {
         "off": {},
         "summary": {"measure_inference_time": True},
@@ -1262,7 +1262,7 @@ async def test_end_session_reports_engine_time_for_generation_api(
     clock = MagicMock()
     clock.time.return_value = 100.0
     clock.monotonic.side_effect = [10.0, 12.5]
-    monkeypatch.setattr("areal.experimental.openai.cache.time", clock)
+    monkeypatch.setattr("areal.experimental.openai.generation_timing.time", clock)
     tokenizer = MagicMock(eos_token_id=2, pad_token_id=0)
     tokenizer.apply_chat_template.return_value = {"input_ids": [1]}
     tokenizer.decode.return_value = "ok"

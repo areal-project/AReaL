@@ -63,6 +63,7 @@ from areal.experimental.openai.finalization import (
     final_response_error,
     finalize_interactions,
 )
+from areal.experimental.openai.generation_timing import GenerationTiming
 from areal.experimental.openai.tool_call_parser import (
     InvalidToolCallError,
     process_tool_calls,
@@ -1171,6 +1172,7 @@ class AsyncCompletionsWithReward(BaseAsyncCompletions):
         top_p: float | None | NotGiven = NOT_GIVEN,
         extra_body: Body | None = None,
         areal_cache: InteractionCache | None = None,
+        generation_timing: GenerationTiming | None = None,
         processor_cache: ProcessorCallCache | None = None,
         **kwargs: Any,
     ) -> AsyncGenerator[ChatCompletionChunk, None]: ...
@@ -1198,6 +1200,7 @@ class AsyncCompletionsWithReward(BaseAsyncCompletions):
         top_p: float | None | NotGiven = NOT_GIVEN,
         extra_body: Body | None = None,
         areal_cache: InteractionCache | None = None,
+        generation_timing: GenerationTiming | None = None,
         processor_cache: ProcessorCallCache | None = None,
         **kwargs: Any,
     ) -> ChatCompletion: ...
@@ -1224,6 +1227,7 @@ class AsyncCompletionsWithReward(BaseAsyncCompletions):
         top_p: float | None | NotGiven = NOT_GIVEN,
         extra_body: Body | None = None,
         areal_cache: InteractionCache | None = None,
+        generation_timing: GenerationTiming | None = None,
         processor_cache: ProcessorCallCache | None = None,
         **kwargs: Any,
     ) -> ChatCompletion | AsyncGenerator[ChatCompletionChunk, None]:
@@ -1441,12 +1445,11 @@ class AsyncCompletionsWithReward(BaseAsyncCompletions):
         )
 
         # Call inference engine
-        timing = (
-            areal_cache.generation_timing
-            if isinstance(areal_cache, InteractionCache)
-            else None
-        )
-        with timing.time_generation() if timing is not None else nullcontext():
+        with (
+            generation_timing.time_generation()
+            if generation_timing is not None
+            else nullcontext()
+        ):
             response = await self.engine.agenerate(model_request)
         output_text = self.tokenizer.decode(response.output_tokens_without_stop)
         reasoning_prefilled = (
@@ -1759,6 +1762,7 @@ class AsyncResponsesWithReward(BaseAsyncResponses):
         frequency_penalty: float | None | NotGiven = NOT_GIVEN,
         extra_body: Body | None = None,
         areal_cache: dict[str, InteractionWithTokenLogpReward] | None = None,
+        generation_timing: GenerationTiming | None = None,
         processor_cache: ProcessorCallCache | None = None,
         **kwargs: Any,
     ) -> Response:
@@ -1943,12 +1947,11 @@ class AsyncResponsesWithReward(BaseAsyncResponses):
         )
 
         # Call inference engine
-        timing = (
-            areal_cache.generation_timing
-            if isinstance(areal_cache, InteractionCache)
-            else None
-        )
-        with timing.time_generation() if timing is not None else nullcontext():
+        with (
+            generation_timing.time_generation()
+            if generation_timing is not None
+            else nullcontext()
+        ):
             engine_resp = await self.engine.agenerate(model_request)
         output_text = self.tokenizer.decode(engine_resp.output_tokens_without_stop)
         reasoning_prefilled = (

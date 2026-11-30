@@ -85,10 +85,10 @@ def arena_agent(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_proxy_generation_receipts_reach_the_owning_arena_session(
+async def test_proxy_generation_spans_reach_the_owning_arena_session(
     tmp_path, monkeypatch, arena_agent
 ):
-    """Two samples of one task can overlap and return their receipts out of order."""
+    """Two samples of one task can overlap and return their timing data out of order."""
     clock = Mock(wraps=perf_tracer.time)
     clock.time.return_value = 100.0
     monkeypatch.setattr(perf_tracer, "time", clock)
