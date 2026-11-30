@@ -39,10 +39,14 @@ from areal.experimental.openai.finalization import (
     ResponseValidationPolicy,
     response_validator_for_policy,
 )
-from areal.experimental.openai.proxy.workflow import HARNESS_OUTCOME_METRIC_CODES
+from areal.experimental.openai.proxy.workflow import (
+    HARNESS_OUTCOME_METRIC_CODES,
+    ProxyEpisodeTiming,
+)
 from areal.experimental.openai.tool_call_parser import InvalidToolCallError
+from areal.experimental.openai.types import InteractionWithTokenLogpReward
 from areal.infra import workflow_context
-from areal.utils import logging, stats_tracker
+from areal.utils import logging, perf_tracer, stats_tracker
 from areal.utils.dynamic_import import import_from_string
 from areal.utils.errors import ModelExecutionTimeoutError
 from areal.utils.rollout_metrics import get_arena_stream_name
@@ -1846,7 +1850,16 @@ class ArenaStreamAgentWorkflow:
     def get_session_metadata(self, data: dict[str, Any]) -> dict[str, Any]:
         """Supply generation defaults for requests that omit these fields."""
         del data
-        metadata = {"generation_args": dict(self.gen_args)} if self.gen_args else {}
+        metadata: dict[str, Any] = (
+            {"generation_args": dict(self.gen_args)} if self.gen_args else {}
+        )
+        if self.econfig.get("arena_log_rollout_timing", False):
+            metadata["measure_inference_time"] = True
+        if (
+            perf_tracer.get_session_id() is not None
+            and perf_tracer.get_session_tracer() is not None
+        ):
+            metadata["trace_generation_spans"] = True
         auxiliary_prompts = self.econfig.get("arena_auxiliary_system_prompts", [])
         if auxiliary_prompts:
             if not isinstance(auxiliary_prompts, list) or any(
@@ -1858,6 +1871,76 @@ class ArenaStreamAgentWorkflow:
                 )
             metadata["auxiliary_system_prompts"] = list(auxiliary_prompts)
         return metadata
+
+    async def record_rollout_timing(
+        self,
+        data: dict[str, Any],
+        timing: ProxyEpisodeTiming,
+        rollout_wall_s: float,
+        *,
+        interactions: dict[str, InteractionWithTokenLogpReward] | None,
+        error: Exception | None,
+    ) -> dict[str, Any] | None:
+        """Publish available timing once for a completed or failed proxy episode."""
+        summary = self.econfig.get("arena_log_rollout_timing", False)
+        tracer = perf_tracer.get_session_tracer()
+        trace_id = perf_tracer.get_session_id()
+        include_trace = tracer is not None and trace_id is not None
+        if not (include_trace or summary):
+            return None
+
+        task_id = getattr(error, "task_id", None)
+        if interactions:
+            task_id = (
+                next(iter(interactions.values())).metadata.get("arena_task_id")
+                or task_id
+            )
+        if (
+            not task_id
+            and timing.session_id
+            and self._proxy_session_id.get() == timing.session_id
+        ):
+            result = self._task_result.get()
+            task_id = result.task_id if result else None
+        timings = {"rollout_wall_s": rollout_wall_s}
+        if task_id:
+            try:
+                remote, spans = await self.client.get_task_timing(
+                    task_id,
+                    client=await workflow_context.get_httpx_client(),
+                    timeout=min(self.request_timeout, 5.0),
+                    include_trace=include_trace,
+                )
+            except (httpx.HTTPError, ValueError):
+                logger.warning("Arena timing lookup failed for task %s", task_id)
+            else:
+                timings.update(remote)
+                if tracer is not None and trace_id is not None:
+                    tracer.record_phase_spans(trace_id, "reward", spans)
+        if not summary:
+            return None
+
+        inference_s = timing.inference_wall_s
+        if type(inference_s) in (int, float) and 0 <= inference_s <= rollout_wall_s:
+            timings["inference_wall_s"] = inference_s
+            timings["rollout_non_inference_s"] = rollout_wall_s - inference_s
+        metrics = {f"timing/{key}": value for key, value in timings.items()}
+        stream = get_arena_stream_name(data) or self.default_stream_name
+        if stream:
+            metrics.update(
+                {f"stream/{stream}/{key}": value for key, value in metrics.items()}
+            )
+        _record_arena_metrics(**metrics)
+        context = workflow_context.get()
+        logger.info(
+            "Arena rollout timing: task_id=%s sample_idx=%s arena_task_id=%s session_id=%s timings=%s",
+            context.task_id,
+            context.sample_idx,
+            task_id,
+            timing.session_id,
+            json.dumps(timings),
+        )
+        return {"arena_timing": timings}
 
     async def record_failure_disposition(
         self,

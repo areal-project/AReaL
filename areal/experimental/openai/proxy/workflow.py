@@ -8,7 +8,9 @@ import inspect
 import json
 import os
 import threading
+import time
 from concurrent.futures import ProcessPoolExecutor
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal
 
 import aiohttp
@@ -59,6 +61,14 @@ AgentFailureDisposition = Literal[
     "system_failure_reject",
     "unknown_failure_reject",
 ]
+
+
+@dataclass
+class ProxyEpisodeTiming:
+    """Per-episode telemetry for agents that implement record_rollout_timing."""
+
+    session_id: str | None = None
+    inference_wall_s: float | None = None
 
 
 # Lazy-initialized process pool for running agent tasks
@@ -501,6 +511,45 @@ class OpenAIProxyWorkflow(RolloutWorkflow):
     async def arun_episode(
         self, engine: TRolloutEngine, data: dict[str, Any]
     ) -> dict[str, InteractionWithTokenLogpReward] | None:
+        if not callable(getattr(self.agent, "record_rollout_timing", None)):
+            return await self._run_episode(engine, data, None)
+        timing = ProxyEpisodeTiming()
+        started = time.monotonic()
+
+        async def publish(
+            interactions: dict[str, InteractionWithTokenLogpReward] | None = None,
+            error: Exception | None = None,
+        ) -> None:
+            try:
+                metadata = await self._call_agent_hook(
+                    "record_rollout_timing",
+                    data,
+                    timing,
+                    time.monotonic() - started,
+                    interactions=interactions,
+                    error=error,
+                )
+                if metadata and interactions:
+                    self._stamp_interaction_metadata(interactions, metadata)
+            except Exception:
+                logger.warning(
+                    "Could not record optional rollout timing", exc_info=True
+                )
+
+        try:
+            result = await self._run_episode(engine, data, timing)
+        except Exception as exc:
+            await publish(error=exc)
+            raise
+        await publish(interactions=result)
+        return result
+
+    async def _run_episode(
+        self,
+        engine: TRolloutEngine,
+        data: dict[str, Any],
+        timing: ProxyEpisodeTiming | None,
+    ) -> dict[str, InteractionWithTokenLogpReward] | None:
         context = workflow_context.get()
         task_id = context.task_id
         # Qualify the proxy session with the group sample index so each group
@@ -580,26 +629,34 @@ class OpenAIProxyWorkflow(RolloutWorkflow):
             metadata=await self._get_agent_session_metadata(data),
         )
         agent_error: Exception | None = None
-        async with proxy_client:
-            # Run the user code.
-            try:
-                rewards = await self._run_agent(
-                    proxy_client.session_api_key,
-                    data,
-                    session_id=proxy_client.session_id,
-                    worker_runtime=engine,
-                )
-            except Exception as exc:
-                agent_error = exc
-            else:
-                # Assign rewards back according to user code output
-                if isinstance(rewards, dict):
-                    for completion_id, reward in rewards.items():
-                        await proxy_client.set_reward(completion_id, reward)
-                elif isinstance(rewards, float):
-                    await proxy_client.set_last_reward(rewards)
+        try:
+            async with proxy_client:
+                if timing is not None:
+                    timing.session_id = proxy_client.session_id
+                # Run the user code.
+                try:
+                    rewards = await self._run_agent(
+                        proxy_client.session_api_key,
+                        data,
+                        session_id=proxy_client.session_id,
+                        worker_runtime=engine,
+                    )
+                except Exception as exc:
+                    agent_error = exc
                 else:
-                    raise ValueError(f"Invalid reward type: {type(rewards)}")
+                    # Assign rewards back according to user code output
+                    if isinstance(rewards, dict):
+                        for completion_id, reward in rewards.items():
+                            await proxy_client.set_reward(completion_id, reward)
+                    elif isinstance(rewards, float):
+                        await proxy_client.set_last_reward(rewards)
+                    else:
+                        raise ValueError(f"Invalid reward type: {type(rewards)}")
+        finally:
+            if timing is not None:
+                timing.inference_wall_s = getattr(
+                    proxy_client, "inference_wall_s", None
+                )
 
         invalid_tool_json = bool(getattr(proxy_client, "invalid_tool_json", False))
         model_execution_timeout = bool(

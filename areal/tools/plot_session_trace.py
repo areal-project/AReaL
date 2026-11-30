@@ -495,6 +495,8 @@ def _build_timeline(
             duration: float,
             segment_key: str,
             segment_label: str | None = None,
+            lane: int = 0,
+            generation_number: int | None = None,
         ) -> None:
             if duration <= 0:
                 return
@@ -513,6 +515,8 @@ def _build_timeline(
                 f"Session: {label}",
                 f"Segment: {label_text}",
             ]
+            if generation_number is not None:
+                hover_lines.append(f"Model call #{generation_number}")
             hover_lines.extend(
                 [
                     f"Start offset: {start:.3f}s",
@@ -525,7 +529,7 @@ def _build_timeline(
             fig.add_trace(
                 go.Bar(
                     x=[duration],
-                    y=[label],
+                    y=[label if lane == 0 else f"{label} · lane {lane + 1}"],
                     base=start,
                     orientation="h",
                     marker=dict(
@@ -547,25 +551,34 @@ def _build_timeline(
         # Build the timeline: fill the entire submit->finalized span
         current_time = submit_offset
 
-        # Add idle from submit to first phase (if any)
-        if all_spans:
-            first_phase_start = all_spans[0][0]
-            gap_duration = first_phase_start - current_time
-            if gap_duration > 1e-6:  # Only add gap if meaningful
-                add_segment(current_time, gap_duration, "idle", "Idle")
-                current_time = first_phase_start
-
-        # Add all phases and gaps between them
-        for i, (phase_start, phase_end, phase_name) in enumerate(all_spans):
-            # Add gap before this phase if there is one
+        lane_ends: list[float] = []
+        generation_number = 0
+        for phase_start, phase_end, phase_name in all_spans:
             gap_duration = phase_start - current_time
-            if gap_duration > 1e-6:  # Only add gap if it's meaningful (> 1 microsecond)
+            if gap_duration > 1e-6:
                 add_segment(current_time, gap_duration, "idle", "Idle")
 
-            # Add the phase segment
-            phase_duration = phase_end - phase_start
-            add_segment(phase_start, phase_duration, phase_name)
-            current_time = phase_end
+            # Overlapping calls need separate lanes so both bars can be inspected.
+            lane = next(
+                (i for i, end in enumerate(lane_ends) if end <= phase_start),
+                len(lane_ends),
+            )
+            if lane == len(lane_ends):
+                lane_ends.append(phase_end)
+            else:
+                lane_ends[lane] = phase_end
+            if phase_name == "generate":
+                generation_number += 1
+            add_segment(
+                phase_start,
+                phase_end - phase_start,
+                phase_name,
+                lane=lane,
+                generation_number=generation_number
+                if phase_name == "generate"
+                else None,
+            )
+            current_time = max(current_time, phase_end)
 
         # Add idle from last phase to finalized (if finalized exists and is after last phase)
         if math.isfinite(finalized_offset) and finalized_offset > current_time:
@@ -573,6 +586,7 @@ def _build_timeline(
             if gap_duration > 1e-6:
                 add_segment(current_time, gap_duration, "idle", "Idle")
 
+    fig.update_layout(barmode="overlay")
     fig.update_yaxes(autorange="reversed", title="Session", row=row, col=col)
     fig.update_xaxes(title="Time offset (s)", row=row, col=col)
 
@@ -964,6 +978,8 @@ def build_timeline_figures(
     # Filter to top N sessions by earliest finalized timestamp if limit is specified
     timeline_df = df.dropna(subset=["submit_ts"]).copy()
     total_sessions = len(timeline_df)
+    # Match the submit/finalized offsets even when -N excludes the earliest submit.
+    base_time = float(timeline_df["submit_ts"].min()) if total_sessions else 0.0
 
     if max_sessions is not None and max_sessions > 0 and total_sessions > max_sessions:
         # Sort by finalized_ts and take the first max_sessions
@@ -986,13 +1002,6 @@ def build_timeline_figures(
         )
 
     rank_list = sorted(ranked_values)
-
-    # Calculate base_time once for all ranks using the full timeline_df
-    base_time = (
-        float(timeline_df["submit_ts"].min())
-        if "submit_ts" in timeline_df.columns and not timeline_df.empty
-        else 0.0
-    )
 
     # Build separate figures for each rank
     figures: dict[str, go.Figure] = {}

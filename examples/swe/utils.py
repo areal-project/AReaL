@@ -106,6 +106,12 @@ class SWEEnvConfig:
             "help": "Maximum serialized Arena raw payload bytes per audit record."
         },
     )
+    arena_log_rollout_timing: bool = field(
+        default=False,
+        metadata={
+            "help": "Log per-rollout timing and fetch Arena task phase durations."
+        },
+    )
     arena_log_per_task_reward: bool = field(
         default=False,
         metadata={

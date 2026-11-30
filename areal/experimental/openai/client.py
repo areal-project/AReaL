@@ -7,6 +7,7 @@ import os
 import re
 import uuid
 from collections.abc import AsyncGenerator, Iterable, Mapping
+from contextlib import nullcontext
 from copy import deepcopy
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal, Protocol, TypeVar, cast, overload
@@ -1440,7 +1441,13 @@ class AsyncCompletionsWithReward(BaseAsyncCompletions):
         )
 
         # Call inference engine
-        response = await self.engine.agenerate(model_request)
+        timing = (
+            areal_cache.generation_timing
+            if isinstance(areal_cache, InteractionCache)
+            else None
+        )
+        with timing.time_generation() if timing is not None else nullcontext():
+            response = await self.engine.agenerate(model_request)
         output_text = self.tokenizer.decode(response.output_tokens_without_stop)
         reasoning_prefilled = (
             not self.tool_call_parser_allow_recovery
@@ -1936,7 +1943,13 @@ class AsyncResponsesWithReward(BaseAsyncResponses):
         )
 
         # Call inference engine
-        engine_resp = await self.engine.agenerate(model_request)
+        timing = (
+            areal_cache.generation_timing
+            if isinstance(areal_cache, InteractionCache)
+            else None
+        )
+        with timing.time_generation() if timing is not None else nullcontext():
+            engine_resp = await self.engine.agenerate(model_request)
         output_text = self.tokenizer.decode(engine_resp.output_tokens_without_stop)
         reasoning_prefilled = (
             not self.tool_call_parser_allow_recovery

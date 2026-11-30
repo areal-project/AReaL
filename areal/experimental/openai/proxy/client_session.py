@@ -19,6 +19,7 @@ from tenacity import (
 
 from areal.infra.rpc.serialization import deserialize_value
 from areal.infra.utils.http import ensure_end_with_slash
+from areal.utils import perf_tracer
 from areal.utils.logging import getLogger
 
 from .server import (
@@ -109,11 +110,13 @@ class OpenAIProxyClient:
         self._processor_cache_group_size = processor_cache_group_size
         self._shared_tensor_resolver = shared_tensor_resolver
         self._metadata = metadata
+        self._trace_session_id: int | None = None
         if processor_cache_group_id is not None and shared_tensor_resolver is None:
             self._shared_tensor_resolver = SharedTensorResolver()
         self.session_id: str | None = None
         self._session_api_key: str | None = None
         self.interaction_count = 0
+        self.inference_wall_s: float | None = None
         self.context_overflow = False
         self.context_overflow_message = ""
         self.invalid_tool_json = False
@@ -269,6 +272,7 @@ class OpenAIProxyClient:
 
     async def __aenter__(self) -> OpenAIProxyClient:
         """Start the RL session via HTTP request."""
+        self._trace_session_id = perf_tracer.get_session_id()
         data = await _start_session(
             self._session,
             url=f"{self.base_url}{RL_START_SESSION_PATHNAME}",
@@ -306,6 +310,16 @@ class OpenAIProxyClient:
                 headers=self._session_auth_headers(),
             )
             self.interaction_count = int(data.get("interaction_count", 0))
+            self.inference_wall_s = data.get("inference_wall_s")
+            tracer = perf_tracer.get_session_tracer()
+            spans = data.get("generation_spans")
+            if (
+                tracer is not None
+                and self._trace_session_id is not None
+                and isinstance(spans, list)
+            ):
+                tracer.record_generation_spans(self._trace_session_id, spans)
+                self._trace_session_id = None
             self.context_overflow = bool(data.get("context_overflow", False))
             self.context_overflow_message = str(
                 data.get("context_overflow_message", "")

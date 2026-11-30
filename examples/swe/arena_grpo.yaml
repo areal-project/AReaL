@@ -190,5 +190,6 @@ econfig:
   stream_id: ${oc.env:ARENA_STREAM_ID,""}
   arena_base_url: ${oc.env:ARENA_OPENAPI_BASE}
   arena_llm_route_mode: session_gateway
+  arena_log_rollout_timing: true
   arena_result_dump_dir: ${cluster.fileroot}/${experiment_name}/${trial_name}/arena_results
   timeout: 1800.0

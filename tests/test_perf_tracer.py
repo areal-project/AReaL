@@ -776,3 +776,83 @@ async def test_trace_session_phase_with_exception(tmp_path):
 
     finally:
         perf_tracer.reset()
+
+
+def test_session_timeline_overlapping_calls_show_separate_bars_and_correct_gaps():
+    """A nested, shorter model call must not hide a call or create a false idle gap."""
+    pytest.importorskip("plotly")
+    import pandas as pd
+
+    from areal.tools import plot_session_trace as plot
+
+    frame = pd.DataFrame(
+        [
+            {
+                "session_id": 1,
+                "task_id": 2,
+                "rank": 0,
+                "submit_ts": 10,
+                "finalized_ts": 20,
+                "phases": {
+                    "generate": [
+                        {"start_ts": 11, "end_ts": 16},
+                        {"start_ts": 12, "end_ts": 14},
+                        {"start_ts": 17, "end_ts": 19},
+                    ]
+                },
+            }
+        ]
+    )
+    plot._extract_phase_timestamps(frame)
+    plot._compute_offsets(frame)
+    bars = plot.build_timeline_figures(frame)["r0"].data
+    calls = [bar for bar in bars if "Model call #" in bar.hovertemplate]
+    assert [(bar.base, bar.x[0]) for bar in calls] == [(1, 5), (2, 2), (7, 2)]
+    assert calls[0].y == calls[2].y and calls[1].y != calls[0].y
+    assert all(
+        f"Model call #{i}" in bar.hovertemplate for i, bar in enumerate(calls, 1)
+    )
+    idle = [bar for bar in bars if "Segment: Idle" in bar.hovertemplate]
+    assert [(bar.base, bar.x[0]) for bar in idle] == [(0, 1), (6, 1), (9, 1)]
+
+
+def test_session_timeline_limit_preserves_phase_and_idle_offsets():
+    """Filtering out the earliest submission keeps the report's global time origin."""
+    pytest.importorskip("plotly")
+    import pandas as pd
+
+    from areal.tools import plot_session_trace as plot
+
+    frame = pd.DataFrame(
+        [
+            {
+                "rank": 0,
+                "task_id": 1,
+                "session_id": 1,
+                "submit_ts": 100,
+                "finalized_ts": 200,
+            },
+            {
+                "rank": 0,
+                "task_id": 2,
+                "session_id": 2,
+                "submit_ts": 112,
+                "finalized_ts": 120,
+                "phases": {
+                    "generate": [{"start_ts": 113, "end_ts": 115}],
+                    "reward": [{"start_ts": 117, "end_ts": 120}],
+                },
+            },
+        ]
+    )
+    plot._extract_phase_timestamps(frame)
+    plot._compute_offsets(frame)
+
+    bars = plot.build_timeline_figures(frame, max_sessions=1)["r0"].data
+
+    assert [(bar.base, bar.x[0]) for bar in bars] == [
+        (12, 1),
+        (13, 2),
+        (15, 2),
+        (17, 3),
+    ]

@@ -7,17 +7,18 @@ import atexit
 import functools
 import getpass
 import json
+import math
 import os
 import tempfile
 import threading
 import time
 import warnings
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from contextlib import AbstractAsyncContextManager, AbstractContextManager
 from contextvars import ContextVar, Token
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import Any, ClassVar, cast
+from typing import Any, ClassVar, Literal, cast
 
 import orjson
 from torch import profiler
@@ -1008,6 +1009,31 @@ class SessionTracer:
             )
             self._task_to_sessions.setdefault(task_id, set()).add(session_id)
         return session_id
+
+    def record_generation_spans(self, session_id: int, spans: list[object]) -> None:
+        """Import paired proxy timestamps without replaying concurrent start/end events."""
+        self.record_phase_spans(session_id, "generate", spans)
+
+    def record_phase_spans(
+        self,
+        session_id: int,
+        phase: Literal["generate", "reward"],
+        spans: Sequence[object],
+    ) -> None:
+        """Attach complete external intervals to their owning rollout session."""
+        completed = []
+        for pair in spans:
+            if not isinstance(pair, (list, tuple)) or len(pair) != 2:
+                continue
+            start, end = pair
+            if not all(type(ts) in (int, float) and 0 <= ts < math.inf for ts in pair):
+                continue
+            if end >= start:
+                completed.append(PhaseSpan(start_ts=start, end_ts=end))
+        with self._lock:
+            record = self._records.get(session_id)
+            if record is not None:
+                record.phases[phase].extend(completed)
 
     def get_session_ids(self, task_id: int) -> list[int]:
         """Get all session IDs associated with the given task_id."""

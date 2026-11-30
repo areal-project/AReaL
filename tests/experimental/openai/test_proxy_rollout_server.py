@@ -15,7 +15,7 @@ import torch
 
 from areal.api import ModelResponse
 from areal.experimental.openai.cache import InteractionCache
-from areal.experimental.openai.client import ContextLengthExceededError
+from areal.experimental.openai.client import ArealOpenAI, ContextLengthExceededError
 from areal.experimental.openai.proxy import proxy_rollout_server as srv
 from areal.experimental.openai.proxy.server import (
     SessionData,
@@ -36,6 +36,27 @@ from areal.utils import stats_tracker
 # ---------------------------------------------------------------------------
 
 _ADMIN_KEY = "test-admin-key"
+
+
+def test_session_generation_wall_time_overlapping_and_failed_requests(monkeypatch):
+    """Overlapping calls count once, and a failed call closes its interval."""
+    clock = MagicMock()
+    clock.monotonic.side_effect = [1.0, 2.0, 4.0, 6.0, 8.0, 10.0]
+    monkeypatch.setattr("areal.experimental.openai.cache.time", clock)
+    clock.time.side_effect = [101.0, 102.0, 108.0]
+    session = SessionData("sample-1", metadata={"trace_generation_spans": True})
+    timing = session.completions.generation_timing
+    assert timing is not None
+    with timing.time_generation(), timing.time_generation():
+        assert "inference_wall_s" not in timing.receipt()
+    with pytest.raises(RuntimeError), timing.time_generation():
+        raise RuntimeError("engine failed")
+
+    assert timing.receipt() == {
+        "inference_wall_s": 7.0,
+        "generation_spans": [(101, 106), (102, 104), (108, 110)],
+    }
+    assert SessionData("sample-2").completions.generation_timing is None
 
 
 @pytest.mark.asyncio
@@ -1222,6 +1243,93 @@ class TestStartSessionApiKey:
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("timing_mode", ["off", "summary", "trace", "auxiliary"])
+@pytest.mark.parametrize("path", ["/chat/completions", "/responses"])
+async def test_end_session_reports_engine_time_for_generation_api(
+    monkeypatch, path, timing_mode
+):
+    """Exercise each client API from HTTP request to end-session timing receipt."""
+    metadata = {
+        "off": {},
+        "summary": {"measure_inference_time": True},
+        "trace": {"trace_generation_spans": True},
+        "auxiliary": {
+            "trace_generation_spans": True,
+            "auxiliary_system_prompts": ["Generate a title."],
+        },
+    }[timing_mode]
+    clock = MagicMock()
+    clock.time.return_value = 100.0
+    clock.monotonic.side_effect = [10.0, 12.5]
+    monkeypatch.setattr("areal.experimental.openai.cache.time", clock)
+    tokenizer = MagicMock(eos_token_id=2, pad_token_id=0)
+    tokenizer.apply_chat_template.return_value = {"input_ids": [1]}
+    tokenizer.decode.return_value = "ok"
+
+    class Engine:
+        async def agenerate(self, request):
+            return ModelResponse(
+                input_tokens=request.input_ids,
+                output_tokens=[3, 2],
+                output_logprobs=[0.0, 0.0],
+                output_versions=[0, 0],
+                stop_reason="stop",
+                tokenizer=tokenizer,
+            )
+
+    monkeypatch.setattr(srv, "_capacity", 1)
+    async with (
+        ArealOpenAI(
+            engine=Engine(),
+            tokenizer=tokenizer,
+            api_key="test",
+            reasoning_parser="",
+            http_client=httpx.AsyncClient(trust_env=False),
+        ) as model,
+        _client() as client,
+    ):
+        monkeypatch.setattr(srv, "_openai_client", model)
+        started = await client.post(
+            "/rl/start_session",
+            headers=_admin_headers(),
+            json={
+                "task_id": "timing",
+                "metadata": metadata,
+            },
+        )
+        headers = {"Authorization": f"Bearer {started.json()['api_key']}"}
+        messages = [{"role": "user", "content": "test"}]
+        if timing_mode == "auxiliary" and path == "/chat/completions":
+            messages.insert(0, {"role": "system", "content": "Generate a title."})
+        body = (
+            {"messages": messages, "max_tokens": 4, "stream": True}
+            if path == "/chat/completions"
+            else {"input": messages, "max_output_tokens": 4}
+        )
+        if timing_mode == "auxiliary" and path == "/responses":
+            body["instructions"] = "Generate a title."
+        response = await client.post(
+            path, headers=headers, json={"model": "test", **body}
+        )
+        assert response.status_code == 200, response.text
+        if path == "/chat/completions":
+            assert "data: [DONE]" in response.text
+            assert '"error"' not in response.text
+        ended = await client.post("/rl/end_session", headers=headers, json={})
+        if timing_mode == "auxiliary":
+            assert ended.json()["interaction_count"] == 0
+        if timing_mode == "off":
+            assert "inference_wall_s" not in ended.json()
+            clock.monotonic.assert_not_called()
+        else:
+            assert ended.json()["inference_wall_s"] == 2.5
+        if timing_mode in {"trace", "auxiliary"}:
+            assert ended.json()["generation_spans"] == [[100.0, 102.5]]
+        else:
+            assert "generation_spans" not in ended.json()
+
+
 class TestEndSessionInteractionCount:
     @pytest.mark.asyncio
     @pytest.mark.parametrize("overflow_first", [False, True])
@@ -1394,6 +1502,7 @@ class TestEndSessionInteractionCount:
             assert resp_end.status_code == 200
             data = resp_end.json()
             assert data["interaction_count"] == 0
+            assert "inference_wall_s" not in data
 
     @pytest.mark.asyncio
     async def test_context_overflow_is_reported_when_session_ends(self, monkeypatch):

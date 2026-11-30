@@ -9,6 +9,7 @@ import time
 import uuid
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
+from datetime import datetime
 from numbers import Real
 from typing import Any, Literal
 from urllib.parse import parse_qs, quote, urlsplit
@@ -316,6 +317,56 @@ def _llm_registration_payload(
     }
 
 
+def _reward_spans(
+    task_id: str, events: list[Any], *, task_verified: bool
+) -> list[tuple[float, float]]:
+    """Pair complete Gateway reward events within each task attempt."""
+    starts: dict[int, float] = {}
+    ends: dict[int, float] = {}
+    scored: dict[int, float] = {}
+    for event in events:
+        if not isinstance(event, dict):
+            continue
+        if event.get("task_id", task_id if task_verified else None) != task_id:
+            continue
+        attempt = event.get("attempt")
+        if type(attempt) is not int or attempt < 0:
+            continue
+        phase, status = event.get("phase"), event.get("status")
+        if phase not in (
+            "WAITING_REWARD_SBX_SLOT",
+            "CREATING_REWARD_SBX",
+            "EVALUATING",
+        ):
+            continue
+        timestamp = event.get("timestamp")
+        if not isinstance(timestamp, str):
+            continue
+        try:
+            stamp = datetime.fromisoformat(timestamp.replace("Z", "+00:00"))
+            if stamp.tzinfo is None:
+                continue
+            ts = stamp.timestamp()
+        except (ValueError, OverflowError, OSError):
+            continue
+        if status == "started" or (
+            phase == "EVALUATING" and status in ("preparing", "resumed")
+        ):
+            starts[attempt] = min(starts.get(attempt, ts), ts)
+        elif phase == "EVALUATING" and status in ("done", "error"):
+            ends[attempt] = max(ends.get(attempt, ts), ts)
+        elif phase == "EVALUATING" and status == "scored":
+            # A terminal result can be visible before sandbox teardown finishes.
+            scored[attempt] = max(scored.get(attempt, ts), ts)
+
+    spans = []
+    for attempt, start in starts.items():
+        end = ends.get(attempt, scored.get(attempt))
+        if end is not None and end > start:
+            spans.append((start, end))
+    return sorted(spans)
+
+
 class ArenaOpenAPIClient:
     """Small sync/async client for Stream discovery, datasets, and task launch."""
 
@@ -332,6 +383,51 @@ class ArenaOpenAPIClient:
         "SETUP_FAILED",
         "TIMEOUT",
     }
+
+    async def get_task_timing(
+        self,
+        task_id: str,
+        *,
+        client: httpx.AsyncClient,
+        timeout: float,
+        include_trace: bool,
+    ) -> tuple[dict[str, float], list[tuple[float, float]]]:
+        """Read optional phase counters and requested trace spans in one Gateway GET."""
+        url = f"{self.base_url}/openapi/v1/tasks/{quote(task_id, safe='')}"
+        response = await client.get(
+            f"{url}/trace" if include_trace else url,
+            headers=self._headers,
+            timeout=timeout,
+        )
+        response.raise_for_status()
+        payload = response.json()
+        if not isinstance(payload, dict):
+            return {}, []
+        data = payload.get("data", payload)
+        if not isinstance(data, dict):
+            return {}, []
+        task = data.get("task") if include_trace else data
+        if isinstance(task, dict) and task.get("task_id", task_id) != task_id:
+            return {}, []
+        task_verified = isinstance(task, dict) and task.get("task_id") == task_id
+        seconds = {}
+        timings = task.get("timings") if task_verified else None
+        if isinstance(timings, dict):
+            for source, metric in (
+                ("agent_ms", "harness_wall_s"),
+                ("eval_ms", "eval_wall_s"),
+            ):
+                ms = timings.get(source)
+                if type(ms) is int and 0 <= ms <= 2**63 - 1:
+                    seconds[metric] = ms / 1000
+
+        events = data.get("events") if include_trace else None
+        spans = (
+            _reward_spans(task_id, events, task_verified=task_verified)
+            if isinstance(events, list)
+            else []
+        )
+        return seconds, spans
 
     async def get_harness_result_async(
         self,

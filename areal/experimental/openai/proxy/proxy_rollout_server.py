@@ -746,8 +746,10 @@ async def end_session(session_id: str = Depends(_require_session_key)):
     cache_group_id = session.take_processor_cache_group_id()
     if cache_group_id is not None:
         _processor_cache_registry.release(cache_group_id)
+    timing = session.completions.generation_timing
     return {
         "message": "success",
+        **(timing.receipt() if timing is not None else {}),
         "interaction_count": interaction_count,
         "context_overflow": session.context_overflow,
         "context_overflow_message": session.context_overflow_message,
@@ -1096,6 +1098,10 @@ async def _call_client_create(
             sampling_seed_identity=session_data.sampling_seed_identity,
             processor_cache=session_data.processor_cache,
             metadata=session_data.metadata,
+        )
+        # Auxiliary calls use a separate training cache but occupy the same rollout.
+        auxiliary_session.completions.generation_timing = (
+            session_data.completions.generation_timing
         )
         auxiliary_session.backend_session_id = session_data.backend_session_id
         session_data = auxiliary_session

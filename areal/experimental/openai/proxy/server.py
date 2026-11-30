@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING, Any
 
 from pydantic import BaseModel, Field
 
-from areal.experimental.openai.cache import InteractionCache
+from areal.experimental.openai.cache import GenerationTiming, InteractionCache
 from areal.experimental.openai.finalization import (
     ResponseValidationPolicy,
     finalize_interactions,
@@ -156,6 +156,12 @@ class SessionData:
             session_id=session_id,
             prefix_matcher=prefix_matcher,
         )
+        measure_time = self.metadata.pop("measure_inference_time", False) is True
+        trace_spans = self.metadata.pop("trace_generation_spans", False) is True
+        if measure_time or trace_spans:
+            self._completions.generation_timing = GenerationTiming(
+                capture_spans=trace_spans
+            )
         self._completed_event = threading.Event()
         self._start_time = time.time()
         self._last_access_time = time.time()

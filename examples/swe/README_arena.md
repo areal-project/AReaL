@@ -217,6 +217,63 @@ empty mapping `{}` disables item-count validation; a zero value disallows that m
 Only the specified modalities are limited. Larger limits allow larger multimodal inputs
 and can increase preprocessing memory use.
 
+### Per-rollout timing
+
+The Arena GRPO example enables `econfig.arena_log_rollout_timing`. Set this field to
+`true` in other Arena experiments to record one observation per completed proxy
+workflow, including rejected exports. W&B shows batch means under `rollout/timing/` and
+`rollout/stream/<name>/timing/`. Read a single rollout from the worker log entry
+`Arena rollout timing` or from `metadata.arena_timing` in the trajectory dump when
+`rollout.dump_to_file` is enabled. Multiple exported branches share their episode's
+measurements.
+
+| Field                     | Measurement in seconds                                                                                                                                |
+| ------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `rollout_wall_s`          | Proxy workflow entry through result export or failure. Includes session setup and finalization. Ends before the optional timing lookup.               |
+| `inference_wall_s`        | Time with at least one engine generation request in flight in this proxy session. Includes backend queuing and retries. Overlapping calls count once. |
+| `rollout_non_inference_s` | Rollout wall time outside those engine intervals, including sandbox, tool, evaluation and workflow overhead.                                          |
+| `harness_wall_s`          | Gateway's `timings.agent_ms` for the task, converted to seconds. Includes model calls during the Harness phase.                                       |
+| `eval_wall_s`             | Gateway's `timings.eval_ms` for the evaluation phase, converted to seconds.                                                                           |
+
+When a task ID is available, timing makes one Gateway request. With session tracing
+enabled, the task trace supplies both the intervals and the task detail counters.
+Missing phase measurements and unavailable inference measurements are omitted. A proxy
+session with zero engine calls records zero inference seconds. Cancelled workflows do
+not emit a completed rollout timing. Historical Gateway task details can still supply
+recorded Harness and evaluation durations.
+
+### Inference and reward timeline
+
+To trace individual Arena model calls, enable `perf_tracer.session_tracer.enabled=true`
+in the Arena training configuration. Each engine call through the training proxy appears
+in `phases.generate` with Unix timestamps in seconds. The proxy returns completed calls
+when the session closes, including calls that raised. Use synchronized host clocks when
+the proxy and workflow run on different machines.
+
+With session tracing enabled, the Arena workflow also fetches the Gateway task trace at
+rollout completion. Red `Reward` bars come from completed event pairs within the same
+attempt. Each starts at the earliest observed reward queue, sandbox creation or
+evaluation start (including shared-sandbox preparation or resumption). It ends at
+evaluation `done` or `error`; if teardown has not been reported, `scored` is an observed
+end. Missing or incomplete pairs leave gaps. `reward_s` sums these bars, while
+`eval_wall_s` comes from the separate Gateway task-detail counter. Their boundaries can
+differ.
+
+Render the rollout worker's session JSONL using the experiment's global consumer batch
+size:
+
+```bash
+python -m areal.tools.plot_session_trace "$SESSION_TRACE_DIR" -B "$BATCH_SIZE" -L
+```
+
+Open the lifecycle HTML for the desired rank. Hover over a blue bar for the model call
+number, start, end and duration. Hover over a red bar for the observed reward interval.
+Overlapping calls occupy separate lanes. Gray gaps can include remote tools, sandbox
+work, or other uninstrumented activity. `generate_s` sums individual call durations;
+`inference_wall_s` in the optional Arena timing metrics counts overlapping time once.
+The per-call trace works independently of `arena_log_rollout_timing`. Missing
+session-end receipts or older proxies leave the corresponding intervals unavailable.
+
 ### Task failure metrics in W&B
 
 Arena task outcomes are recorded once when each agent call finishes, before proxy
