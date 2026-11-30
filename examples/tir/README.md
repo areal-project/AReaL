@@ -247,6 +247,10 @@ tir:
   enable_tools: "opensandbox_python"
 ```
 
+For a ready-to-run training config, see
+[`tir_math_opensandbox_config.yaml`](tir_math_opensandbox_config.yaml) and the launch
+recipe in [`examples/sandbox_opensandbox/README.md`](../sandbox_opensandbox/README.md).
+
 Notes:
 
 - `opensandbox_python` keeps Python state across tool calls within one trajectory.
