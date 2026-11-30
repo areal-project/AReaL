@@ -15,6 +15,7 @@ import aiohttp
 import torch
 
 from areal.api import RolloutWorkflow
+from areal.api.env_api import EpisodeOutcome, ProxyEndpoint
 from areal.infra import workflow_context
 from areal.utils import logging, stats_tracker
 from areal.utils.perf_tracer import session_context, trace_session
@@ -97,9 +98,30 @@ def _shutdown_executor() -> None:
 
 
 def _wrap_run(agent: Any, data: dict[str, Any], extra_envs: dict[str, str]):
-    """Run agent in subprocess with environment variables."""
+    """Run agent or EnvBackend in subprocess with environment variables."""
     for key, value in extra_envs.items():
         os.environ[key] = value
+    if callable(getattr(agent, "run_episode", None)) and not callable(
+        getattr(agent, "run", None)
+    ):
+        protocol = getattr(agent, "protocol", "openai")
+        base_url = (
+            extra_envs.get("ANTHROPIC_BASE_URL", "")
+            if protocol == "anthropic"
+            else extra_envs.get("OPENAI_BASE_URL", "")
+        )
+        api_key = (
+            extra_envs.get("ANTHROPIC_API_KEY", "")
+            if protocol == "anthropic"
+            else extra_envs.get("OPENAI_API_KEY", "")
+        )
+        proxy = ProxyEndpoint(
+            base_url=base_url,
+            api_key=api_key,
+            session_id=extra_envs.get("AREAL_SESSION_ID", "subproc"),
+            protocol=protocol,
+        )
+        return asyncio.run(agent.run_episode(data, proxy))
     return asyncio.run(agent.run(data))
 
 
@@ -188,21 +210,34 @@ class OpenAIProxyWorkflow(RolloutWorkflow):
     ):
         if self.mode == "inline":
             http_client = await workflow_context.get_httpx_client()
+            gateway_api_key = derive_session_gateway_api_key(self._admin_api_key)
+            session_token = (
+                derive_session_gateway_token(self._admin_api_key, session_id)
+                if session_id is not None
+                else None
+            )
+            if callable(getattr(self.agent, "run_episode", None)) and not callable(
+                getattr(self.agent, "run", None)
+            ):
+                proxy = ProxyEndpoint(
+                    base_url=self.proxy_addr,
+                    api_key=session_api_key,
+                    session_id=session_id or "default",
+                    protocol=getattr(self.agent, "protocol", "openai"),
+                    http_client=http_client,
+                )
+                return await self.agent.run_episode(data, proxy)
             extra_kwargs = {
                 "base_url": self.proxy_addr,
                 "http_client": http_client,
                 "api_key": session_api_key,
                 # The public gateway receives only a generation-scoped key,
                 # never the control-plane admin credential.
-                "proxy_gateway_api_key": derive_session_gateway_api_key(
-                    self._admin_api_key
-                ),
+                "proxy_gateway_api_key": gateway_api_key,
             }
             if session_id is not None:
                 extra_kwargs["session_id"] = session_id
-                extra_kwargs["proxy_session_token"] = derive_session_gateway_token(
-                    self._admin_api_key, session_id
-                )
+                extra_kwargs["proxy_session_token"] = session_token
             if worker_runtime is not None:
                 extra_kwargs["worker_runtime"] = worker_runtime
             return await self.agent.run(data, **extra_kwargs)
@@ -212,6 +247,7 @@ class OpenAIProxyWorkflow(RolloutWorkflow):
                 "OPENAI_API_KEY": session_api_key,
                 "ANTHROPIC_BASE_URL": self.proxy_addr,
                 "ANTHROPIC_API_KEY": session_api_key,
+                "AREAL_SESSION_ID": session_id or "subproc",
             }
             loop = asyncio.get_running_loop()
             return await loop.run_in_executor(
@@ -561,8 +597,8 @@ class OpenAIProxyWorkflow(RolloutWorkflow):
             self._stamp_interaction_metadata(interactions, episode_metadata)
             self._record_interaction_stats(
                 interactions,
-                is_harness_error=episode_metadata.get("arena_status")
-                == "HARNESS_FAILED",
+                is_harness_error=bool(episode_metadata.get("harness_failed"))
+                or episode_metadata.get("arena_status") == "HARNESS_FAILED",
                 harness_outcome_code=episode_metadata.get("harness_outcome_code"),
             )
             return interactions
@@ -580,10 +616,12 @@ class OpenAIProxyWorkflow(RolloutWorkflow):
             metadata=await self._get_agent_session_metadata(data),
         )
         agent_error: Exception | None = None
+        episode_outcome: EpisodeOutcome | None = None
+        rewards: float | dict[str, float] | None = None
         async with proxy_client:
             # Run the user code.
             try:
-                rewards = await self._run_agent(
+                raw_result = await self._run_agent(
                     proxy_client.session_api_key,
                     data,
                     session_id=proxy_client.session_id,
@@ -592,8 +630,17 @@ class OpenAIProxyWorkflow(RolloutWorkflow):
             except Exception as exc:
                 agent_error = exc
             else:
+                if isinstance(raw_result, EpisodeOutcome):
+                    episode_outcome = raw_result
+                    if episode_outcome.status == "ok":
+                        rewards = episode_outcome.reward
+                else:
+                    rewards = raw_result
+
                 # Assign rewards back according to user code output
-                if isinstance(rewards, dict):
+                if episode_outcome is not None and episode_outcome.status != "ok":
+                    pass
+                elif isinstance(rewards, dict):
                     for completion_id, reward in rewards.items():
                         await proxy_client.set_reward(completion_id, reward)
                 elif isinstance(rewards, float):
@@ -605,6 +652,29 @@ class OpenAIProxyWorkflow(RolloutWorkflow):
         model_execution_timeout = bool(
             getattr(proxy_client, "model_execution_timeout", False)
         )
+        if episode_outcome is not None and (
+            episode_outcome.status == "env_error"
+            or (episode_outcome.status == "model_error" and proxy_client.system_error)
+        ):
+            logger.warning(
+                "Env episode rejected with status=%s, reason=%s, "
+                "proxy_system_error=%s.",
+                episode_outcome.status,
+                episode_outcome.reason,
+                proxy_client.system_error,
+            )
+            stats_tracker.get(workflow_context.stat_scope()).scalar(
+                context_overflow=float(proxy_client.context_overflow),
+                invalid_tool_json=float(invalid_tool_json),
+                proxy_system_error=float(proxy_client.system_error),
+            )
+            await self._call_agent_hook(
+                "persist_episode_result",
+                data,
+                None,
+            )
+            return None
+
         if (
             agent_error is None
             and (proxy_client.context_overflow or invalid_tool_json)
@@ -671,6 +741,7 @@ class OpenAIProxyWorkflow(RolloutWorkflow):
             proxy_client.context_overflow
             or invalid_tool_json
             or failure_disposition == "model_failure_zero"
+            or (episode_outcome is not None and episode_outcome.status == "model_error")
         )
         if recover_model_failure:
             logger.warning(
@@ -760,6 +831,16 @@ class OpenAIProxyWorkflow(RolloutWorkflow):
 
         self._set_individual_rollout_reward(interactions)
         episode_metadata = await self._get_agent_episode_metadata()
+        if episode_outcome is not None:
+            for key, value in episode_outcome.metadata.items():
+                episode_metadata.setdefault(key, value)
+            episode_metadata.setdefault(
+                "harness_failed", episode_outcome.status != "ok"
+            )
+            if episode_outcome.reason is not None:
+                episode_metadata.setdefault(
+                    "harness_outcome_code", episode_outcome.reason
+                )
         episode_metadata["session_id"] = proxy_client.session_id
         self._stamp_interaction_metadata(interactions, episode_metadata)
 
@@ -774,10 +855,20 @@ class OpenAIProxyWorkflow(RolloutWorkflow):
             )
             self._record_interaction_stats(
                 interactions,
-                is_harness_error=episode_metadata.get("arena_status")
-                == "HARNESS_FAILED",
+                is_harness_error=bool(episode_metadata.get("harness_failed"))
+                or episode_metadata.get("arena_status") == "HARNESS_FAILED",
                 harness_outcome_code=episode_metadata.get("harness_outcome_code"),
             )
+            if episode_outcome is not None and episode_outcome.metrics:
+                numeric_metrics = {
+                    k: float(v)
+                    for k, v in episode_outcome.metrics.items()
+                    if isinstance(v, (int, float)) and not isinstance(v, bool)
+                }
+                if numeric_metrics:
+                    stats_tracker.get(workflow_context.stat_scope()).scalar(
+                        **numeric_metrics
+                    )
             self.record_episode_metrics(data, last_reward)
 
         return interactions
