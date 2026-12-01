@@ -750,7 +750,7 @@ async def test_session_generation_defaults_respect_explicit_limits(
 def _reset_server_globals(monkeypatch):
     """Reset all module-level globals before each test."""
     monkeypatch.setattr(srv, "_session_cache", {})
-    monkeypatch.setattr(srv, "_closed_session_groups", {})
+    monkeypatch.setattr(srv, "_pending_backend_closes", {})
     monkeypatch.setattr(srv, "_api_key_to_session", {})
     monkeypatch.setattr(srv, "_session_to_api_key", {})
     monkeypatch.setattr(srv, "_session_invalid_tool_errors", {})
@@ -838,7 +838,7 @@ async def test_export_restores_session_and_interaction_metadata(
 @pytest.mark.asyncio
 async def test_finalized_group_discards_unexported_sessions_only(monkeypatch):
     """Completed exports survive while a pruned member's cache and keys are released."""
-    monkeypatch.setattr(srv, "_capacity", 4)
+    monkeypatch.setattr(srv, "_capacity", 5)
     async with _client() as client:
 
         async def start(task_id, group):
@@ -899,8 +899,28 @@ async def test_finalized_group_discards_unexported_sessions_only(monkeypatch):
             assert sid not in srv._session_to_api_key
             assert abandoned["api_key"] not in srv._api_key_to_session
             assert sid not in srv._session_invalid_tool_errors
+            assert not srv._pending_backend_closes
 
-        assert (await start("10:late", group)).status_code == 410
+        late = await start("10:late", group)
+        assert late.status_code == 200
+        late_id = late.json()["session_id"]
+        assert srv._session_to_api_key[late_id] == late.json()["api_key"]
+        # Expire only the late member, then trigger the regular start-time sweep.
+        late_session = srv._session_cache[late_id]
+        router = SimpleNamespace(
+            route_client=MagicMock(), close_backend_session=AsyncMock()
+        )
+        monkeypatch.setattr(srv, "_engine", router)
+        monkeypatch.setattr(late_session, "_last_access_time", 0.0)
+        monkeypatch.setattr(srv, "_last_cleanup_time", 0.0)
+        assert (await start("11:0", "next-group")).status_code == 200
+        assert late_id not in srv._session_cache
+        assert late_id not in srv._session_to_api_key
+        assert late.json()["api_key"] not in srv._api_key_to_session
+        router.close_backend_session.assert_awaited_once_with(
+            late_session.backend_session_id
+        )
+        assert not srv._pending_backend_closes
         assert srv._api_key_to_session[survivor["api_key"]] == survivor["session_id"]
         assert await export(survivor) == 1.0
 
@@ -946,9 +966,7 @@ async def test_group_cleanup_retries_backend_close_without_retaining_trajectory(
             assert sid not in srv._session_cache
             assert started["api_key"] not in srv._api_key_to_session
             if expected_status == 503:
-                # A failed background retry after TTL must not lose the close or
-                # prevent an unrelated start on the same worker.
-                monkeypatch.setattr(srv, "_session_timeout_seconds", 0)
+                # The next regular sweep retries the close even before session TTL.
                 monkeypatch.setattr(srv, "_last_cleanup_time", 0)
                 other = await client.post(
                     "/rl/start_session",
@@ -957,6 +975,11 @@ async def test_group_cleanup_retries_backend_close_without_retaining_trajectory(
                 )
                 assert other.status_code == 200
                 assert engine.close_backend_session.await_count == 2
+                assert srv._pending_backend_closes == {
+                    session.backend_session_id: group
+                }
+            else:
+                assert not srv._pending_backend_closes
     assert [call.args for call in engine.close_backend_session.await_args_list] == [
         (session.backend_session_id,)
     ] * 3

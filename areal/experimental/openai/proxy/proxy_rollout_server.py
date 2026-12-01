@@ -13,7 +13,6 @@ import threading
 import time
 import uuid
 from collections.abc import AsyncGenerator, Iterable, Mapping
-from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
 import aiohttp
@@ -127,18 +126,12 @@ _resume_streams: asyncio.Event | None = None
 _prm_runner = None
 
 
-@dataclass
-class _ClosedSessionGroup:
-    closed_at: float = field(default_factory=time.monotonic)
-    pending_backend_closes: set[str] = field(default_factory=set)
-
-
 # Session management
 _session_cache: dict[str, SessionData] = {}
 _session_invalid_tool_errors: dict[str, str] = {}
 _lock = threading.Lock()
 _capacity = 0
-_closed_session_groups: dict[str, _ClosedSessionGroup] = {}
+_pending_backend_closes: dict[str, str] = {}  # physical session ID -> owning group
 _last_cleanup_time: float = 0
 _session_timeout_seconds: int = 3600  # Default timeout (overridden by config)
 _processor_cache_registry = ProcessorCacheRegistry()
@@ -580,25 +573,19 @@ def grant_capacity():
 # =============================================================================
 
 
-async def _close_group_backends(closed: _ClosedSessionGroup) -> bool:
-    """Remove only acknowledged closes so a competing request or sweep can retry."""
+async def _close_pending_backends(backend_ids: tuple[str, ...]) -> bool:
+    """Forget a physical session ID once the router acknowledges its close."""
+    outcomes = await asyncio.gather(
+        *(_engine.close_backend_session(sid) for sid in backend_ids),
+        return_exceptions=True,
+    )
     with _lock:
-        pending = tuple(closed.pending_backend_closes)
-    if pending:
-        outcomes = await asyncio.gather(
-            *(_engine.close_backend_session(sid) for sid in pending),
-            return_exceptions=True,
-        )
-        with _lock:
-            for sid, outcome in zip(pending, outcomes):
-                if isinstance(outcome, BaseException):
-                    logger.warning(
-                        "Could not close routed session %s: %s", sid, outcome
-                    )
-                else:
-                    closed.pending_backend_closes.discard(sid)
-            return not closed.pending_backend_closes
-    return True
+        for sid, outcome in zip(backend_ids, outcomes):
+            if isinstance(outcome, BaseException):
+                logger.warning("Could not close routed session %s: %s", sid, outcome)
+            else:
+                _pending_backend_closes.pop(sid, None)
+        return all(sid not in _pending_backend_closes for sid in backend_ids)
 
 
 def _cleanup_stale_sessions(background_tasks: BackgroundTasks) -> list[str]:
@@ -622,17 +609,6 @@ def _cleanup_stale_sessions(background_tasks: BackgroundTasks) -> list[str]:
 
     _last_cleanup_time = current_time
 
-    # Keep the execution fence for one session lifetime, and longer if the
-    # router still owes us a close. Retry those closes after serving the start.
-    cutoff = time.monotonic() - _session_timeout_seconds
-    for group_id, closed in list(_closed_session_groups.items()):
-        if closed.closed_at > cutoff:
-            break
-        if closed.pending_backend_closes:
-            background_tasks.add_task(_close_group_backends, closed)
-        else:
-            del _closed_session_groups[group_id]
-
     closed_backend_sessions = []
     stale_sessions = []
     for session_id, session_data in _session_cache.items():
@@ -648,7 +624,11 @@ def _cleanup_stale_sessions(background_tasks: BackgroundTasks) -> list[str]:
                 _engine.route_client.close_local_session(
                     session_data.backend_session_id
                 )
-                closed_backend_sessions.append(session_data.backend_session_id)
+                group_id = session_data.processor_cache_group_id
+                if group_id is None:
+                    closed_backend_sessions.append(session_data.backend_session_id)
+                else:
+                    _pending_backend_closes[session_data.backend_session_id] = group_id
             cache_group_id = session_data.take_processor_cache_group_id()
             if cache_group_id is not None:
                 _processor_cache_registry.release(cache_group_id)
@@ -670,6 +650,10 @@ def _cleanup_stale_sessions(background_tasks: BackgroundTasks) -> list[str]:
         _remove_api_keys_for_session(sid)
     if orphaned_sids:
         logger.info(f"Cleaned up {len(orphaned_sids)} orphaned API key mappings")
+    if _pending_backend_closes:
+        background_tasks.add_task(
+            _close_pending_backends, tuple(_pending_backend_closes)
+        )
     return closed_backend_sessions
 
 
@@ -703,10 +687,6 @@ async def start_session(
         await _engine.close_backend_session(backend_id)
 
     with _lock:
-        if request.processor_cache_group_id in _closed_session_groups:
-            raise HTTPException(
-                status_code=410, detail="Rollout group already finalized"
-            )
         if _capacity <= 0:
             raise HTTPException(
                 status_code=429,
@@ -824,7 +804,6 @@ async def end_processor_cache_group(request: ProcessorCacheGroupRequest):
         if not request.discard_sessions:
             return {"message": "success"}
 
-        closed = _closed_session_groups.setdefault(group_id, _ClosedSessionGroup())
         residual = [
             session
             for session in _session_cache.values()
@@ -837,15 +816,17 @@ async def end_processor_cache_group(request: ProcessorCacheGroupRequest):
                 and getattr(_engine, "route_client", None) is not None
             ):
                 _engine.route_client.close_local_session(session.backend_session_id)
-                closed.pending_backend_closes.add(session.backend_session_id)
+                _pending_backend_closes[session.backend_session_id] = group_id
             session.finish()
             session.take_processor_cache_group_id()
             del _session_cache[session.session_id]
             _session_invalid_tool_errors.pop(session.session_id, None)
             _remove_api_keys_for_session(session.session_id)
 
-    # Remote retries carry physical IDs only. The heavy proxy state is gone.
-    if not await _close_group_backends(closed):
+        pending = tuple(
+            sid for sid, owner in _pending_backend_closes.items() if owner == group_id
+        )
+    if pending and not await _close_pending_backends(pending):
         raise HTTPException(status_code=503, detail="Backend session cleanup pending")
     return {"message": "success"}
 
