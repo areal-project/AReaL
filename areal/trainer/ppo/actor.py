@@ -38,7 +38,6 @@ from areal.trainer.ppo.loss_reduction import (
 )
 from areal.trainer.ppo.stats import (
     infer_token_denominator,
-    log_arena_stream_training_counts,
 )
 from areal.utils import logging, stats_tracker
 from areal.utils.constants import (
@@ -450,7 +449,6 @@ class PPOActor:
     ) -> None:
         batched, meta = concat_batch(data)
         self._ppo_update(batched, meta, max_head_offpolicyness=max_head_offpolicyness)
-        log_arena_stream_training_counts(meta, batched["loss_mask"])
 
     def _ppo_update(
         self,

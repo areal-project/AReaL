@@ -20,9 +20,6 @@ def _is_sensitive_key(key: object) -> bool:
             "password",
             "secret",
             "token",
-            # The encoded Stream payload may contain per-task environment
-            # credentials whose nested keys are invisible to recursive redaction.
-            "arena_streams_yaml_b64",
         }
         or "api_key" in normalized
         or normalized.endswith(("_password", "_secret", "_token", "_credential"))

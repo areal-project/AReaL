@@ -213,14 +213,6 @@ class GroupedRolloutWorkflow(RolloutWorkflow):
             )
             for result in valid_results
         )
-        if interaction_group:
-            record_group_metrics = getattr(self.workflow, "record_group_metrics", None)
-            if callable(record_group_metrics):
-                rewards = [
-                    result[next(reversed(result))].reward if result else None
-                    for result in results
-                ]
-                record_group_metrics(data, rewards, self.group_size)
         if group_error is not None:
             raise group_error
 

@@ -191,7 +191,7 @@ class InteractionCache(OrderedDict[str, InteractionWithTokenLogpReward]):
 
         Call only on a view of exported leaves, before tensor serialization.
         This is an explicit opt-in for agents with episode-level rewards, such
-        as Arena tasks whose context compaction creates independent chains.
+        as multi-segment tasks whose context compaction creates independent chains.
         Shared ancestry or explicit process/branch rewards retain their current
         semantics: validate every chain before making any changes.
         """

@@ -105,7 +105,6 @@ def filter_by_accuracy(
     all-correct groups. Correctness uses original rewards when available, with
     one vote per logical rollout rather than per exported turn/sequence. A
     SWEPPOConfig.should_accept_kwargs mapping can override these options.
-    When Arena stream provenance is present, record per-Arena-stream metrics too.
     """
     validate_accuracy_filter(
         min_accuracy=min_accuracy,
@@ -136,13 +135,6 @@ def filter_by_accuracy(
         "rejected_by_low_accuracy": int(too_low),
         "rejected_by_high_accuracy": int(too_high),
     }
-    if group is not None and group.arena_stream_name:
-        metrics.update(
-            {
-                f"stream/{group.arena_stream_name}/{key}": value
-                for key, value in metrics.items()
-            }
-        )
     stats_tracker.get("rollout").scalar(**metrics)
     return not (too_low or too_high)
 
