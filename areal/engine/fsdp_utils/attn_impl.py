@@ -93,7 +93,9 @@ def packed_sdpa_attention_forward(
     seq_len = query.shape[2]
     if bounds[-1] < seq_len:  # trailing padding forms its own segment
         bounds = (*bounds, seq_len)
-    sliding_window = getattr(module, "sliding_window", None)
+    sliding_window = getattr(module, "sliding_window", None) or kwargs.get(
+        "sliding_window"
+    )
     outputs = []
     for start, end in zip(bounds[:-1], bounds[1:]):
         mask = None

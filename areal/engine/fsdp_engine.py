@@ -873,15 +873,19 @@ class FSDPEngine(TrainEngine):
                 tree_attn_keys = list(tree_kwargs.keys())
 
             packed_mask_applied = (
-                self._use_packed_attn_mask
+                getattr(self, "_use_packed_attn_mask", False)
                 and self.parallel_helper.sp_size == 1
                 and isinstance(inputs.get("attention_mask"), dict)
             )
             if packed_mask_applied:
                 if self.config.attn_impl == "sdpa":
-                    inputs[PACKED_SEQ_BOUNDS_KWARG] = tuple(
-                        inputs["cu_seqlens"].tolist()
-                    )
+                    # Normally precomputed on CPU in _prepare_mb_list, so this
+                    # loop does not sync the device. Fall back for callers that
+                    # build micro-batches themselves.
+                    if PACKED_SEQ_BOUNDS_KWARG not in inputs:
+                        inputs[PACKED_SEQ_BOUNDS_KWARG] = tuple(
+                            inputs["cu_seqlens"].tolist()
+                        )
                 else:
                     inputs["attention_mask"] = self._packed_attention_masks(inputs)
 
@@ -2242,6 +2246,15 @@ class FSDPEngine(TrainEngine):
                 padded_mb["attention_mask"] = dict(
                     full_attention=None, sliding_attention=None
                 )
+                if (
+                    getattr(self, "_use_packed_attn_mask", False)
+                    and self.config.attn_impl == "sdpa"
+                    and self.parallel_helper.sp_size == 1
+                ):
+                    # cu_seqlens is still on CPU here, so this does not sync.
+                    padded_mb[PACKED_SEQ_BOUNDS_KWARG] = tuple(
+                        padded_mb["cu_seqlens"].tolist()
+                    )
             _prepare_multimodal_forward_inputs(mb, padded_mb)
         _drop_multimodal_payloads(mb_list.data)
         return mb_list

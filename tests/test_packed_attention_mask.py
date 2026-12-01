@@ -3,14 +3,27 @@
 import pytest
 import torch
 from torch.testing import assert_close
-from transformers import AutoConfig, AutoModelForCausalLM
+from transformers import AttentionInterface, AutoConfig, AutoModelForCausalLM
+from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
 
 from areal.engine.fsdp_utils.attn_impl import (
     PACKED_MASK_ATTN_IMPLS,
     PACKED_SEQ_BOUNDS_KWARG,
     build_packed_attention_mask,
+    packed_sdpa_attention_forward,
     register_packed_sdpa,
 )
+
+
+@pytest.fixture(autouse=True)
+def preserve_sdpa_registration():
+    """Do not leak the global SDPA override into other tests."""
+    original = ALL_ATTENTION_FUNCTIONS["sdpa"]
+    try:
+        yield
+    finally:
+        AttentionInterface.register("sdpa", original)
+
 
 # Two packed sequences of length 2 and 3, plus one trailing padding position.
 CU_SEQLENS = torch.tensor([0, 2, 5], dtype=torch.int32)
@@ -135,10 +148,29 @@ def test_registered_sdpa_is_unchanged_without_packed_bounds():
     model = _tiny_qwen3("sdpa")
     with torch.no_grad():
         from transformers.integrations.sdpa_attention import sdpa_attention_forward
-        from transformers.modeling_utils import AttentionInterface
 
         AttentionInterface.register("sdpa", sdpa_attention_forward)
         before = model(input_ids).logits
         register_packed_sdpa()
         after = model(input_ids).logits
     assert torch.equal(before, after)
+
+
+def test_packed_sdpa_reads_sliding_window_from_kwargs():
+    """Models may pass ``sliding_window`` as a kwarg instead of a module attribute."""
+    torch.manual_seed(0)
+    q, k, v = (torch.randn(1, 2, 9, 8) for _ in range(3))
+    bounds = (0, 4, 9)
+
+    def run(module, **kwargs):
+        out, _ = packed_sdpa_attention_forward(
+            module, q, k, v, None, **{PACKED_SEQ_BOUNDS_KWARG: bounds}, **kwargs
+        )
+        return out
+
+    with_attribute = torch.nn.Module()
+    with_attribute.sliding_window = 2
+    from_kwargs = run(torch.nn.Module(), sliding_window=2)
+
+    assert_close(from_kwargs, run(with_attribute), rtol=0, atol=0)
+    assert not torch.allclose(from_kwargs, run(torch.nn.Module()))
