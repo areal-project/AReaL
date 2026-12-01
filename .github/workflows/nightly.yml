@@ -52,6 +52,8 @@ jobs:
     name: Provision GCP runner
     needs: guard
     runs-on: ubuntu-latest
+    outputs:
+      zone: ${{ steps.create-instance.outputs.zone }}
     env:
       CONTAINER_IMAGE: ghcr.io/areal-project/areal-runtime:${{ inputs.image_tag || 'dev' }}-${{ inputs.variant || 'sglang' }}
       RUNNER_LABELS: areal-nightly-run-${{ github.run_id }}-${{ github.run_attempt }}
@@ -307,14 +309,30 @@ jobs:
       - name: Delete runner instance
         env:
           INSTANCE_NAME: areal-nightly-${{ github.run_id }}-${{ github.run_attempt }}
+          PROVISIONED_ZONE: ${{ needs.provision-runner.outputs.zone }}
         run: |
-          INSTANCE_ZONE=$(gcloud compute instances list \
-            --project "$GCP_PROJECT_ID" \
-            --filter="name=$INSTANCE_NAME" \
-            --format="value(zone)") || {
-            echo "⚠️ gcloud lookup failed (exit $?), instance may need manual cleanup"
-            INSTANCE_ZONE=""
-          }
+          set -euo pipefail
+
+          INSTANCE_ZONE="$PROVISIONED_ZONE"
+          if [ -z "$INSTANCE_ZONE" ]; then
+            lookup_ok=false
+            for attempt in 1 2 3; do
+              if INSTANCE_ZONE=$(gcloud compute instances list \
+                --project "$GCP_PROJECT_ID" \
+                --filter="name=$INSTANCE_NAME" \
+                --format="value(zone)"); then
+                lookup_ok=true
+                break
+              fi
+              echo "gcloud lookup failed (attempt ${attempt}/3), retrying..." >&2
+              sleep 5
+            done
+
+            if [ "$lookup_ok" != "true" ]; then
+              echo "Error: Failed to look up zone for $INSTANCE_NAME after 3 attempts; instance may need manual cleanup." >&2
+              exit 1
+            fi
+          fi
 
           if [ -z "$INSTANCE_ZONE" ]; then
             echo "Instance $INSTANCE_NAME not found; skipping cleanup."
