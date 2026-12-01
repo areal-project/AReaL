@@ -399,32 +399,38 @@ class OpenAIProxyWorkflow(RolloutWorkflow):
             return
 
         async def finalize() -> None:
-            http_session = await workflow_context.get_aiohttp_session()
-            await post_json_with_retry(
-                http_session,
-                url=f"{self.proxy_addr}/{RL_END_PROCESSOR_CACHE_GROUP_PATHNAME}",
-                payload=ProcessorCacheGroupRequest(
-                    group_id=group_id,
-                    discard_sessions=context.group_execution_id is not None,
-                ),
-                headers={"Authorization": f"Bearer {self._admin_api_key}"},
-            )
+            try:
+                http_session = await workflow_context.get_aiohttp_session()
+                await post_json_with_retry(
+                    http_session,
+                    url=f"{self.proxy_addr}/{RL_END_PROCESSOR_CACHE_GROUP_PATHNAME}",
+                    payload=ProcessorCacheGroupRequest(
+                        group_id=group_id,
+                        discard_sessions=context.group_execution_id is not None,
+                    ),
+                    headers={"Authorization": f"Bearer {self._admin_api_key}"},
+                )
+            finally:
+                self._shared_tensor_resolver.discard(group_id)
 
-        # Keep the worker's bounded cleanup request alive if the parent is
-        # cancelled while waiting for the discarded sessions to be reclaimed.
         cleanup = asyncio.create_task(finalize())
         interrupted = None
-        try:
-            while not cleanup.done():
-                try:
-                    await asyncio.shield(cleanup)
-                except asyncio.CancelledError as exc:
-                    interrupted = exc
-            cleanup.result()
-        finally:
-            self._shared_tensor_resolver.discard(group_id)
+        while not cleanup.done():
+            try:
+                # Wait for completion without forwarding cancellation or raising
+                # the cleanup error before we know the caller's disposition.
+                await asyncio.wait({cleanup})
+            except asyncio.CancelledError as exc:
+                interrupted = exc
+
         if interrupted is not None:
-            raise interrupted
+            error = None if cleanup.cancelled() else cleanup.exception()
+            if error is not None:
+                logger.warning(
+                    "Failed to finalize cancelled rollout group %s: %s", group_id, error
+                )
+            raise interrupted from error
+        cleanup.result()
 
     def _set_individual_rollout_reward(
         self, interactions: dict[str, InteractionWithTokenLogpReward]

@@ -28,6 +28,7 @@ from areal.experimental.openai.proxy.tensor_reference import GroupTensorStoreReg
 from areal.experimental.openai.tool_call_parser import InvalidToolCallError
 from areal.experimental.openai.types import InteractionWithTokenLogpReward
 from areal.infra.processor_cache import ProcessorCacheRegistry
+from areal.infra.remote_inf_engine import GroupedRolloutWorkflow
 from areal.infra.rpc.serialization import deserialize_value
 from areal.infra.workflow_context import WorkflowContext
 from areal.reward.prm import BaseScorer, PRMConfig, PRMRunner
@@ -1073,6 +1074,52 @@ async def test_cancelling_finalizer_drains_one_group_cleanup(monkeypatch):
                 await asyncio.wait_for(task, 2)
     send.assert_awaited_once()
     assert "leftover" not in srv._session_cache
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cancel", [False, True], ids=["active", "cancelled"])
+async def test_group_finalizer_failure_respects_parent_cancellation(
+    monkeypatch, cancel
+):
+    """A cleanup error must not release completed trajectories from a cancelled group."""
+    started, release = asyncio.Event(), asyncio.Event()
+    rpc_error = RuntimeError("proxy unavailable")
+    proxy = proxy_workflow.OpenAIProxyWorkflow(
+        mode="inline", agent=SimpleNamespace(run=AsyncMock())
+    )
+
+    async def finalize(*args, **kwargs):
+        started.set()
+        await release.wait()
+        raise rpc_error
+
+    async def finished_member(engine, data):
+        index = proxy_workflow.workflow_context.get().sample_idx
+        return {str(index): InteractionWithTokenLogpReward(reward=float(index))}
+
+    monkeypatch.setattr(proxy, "arun_episode", finished_member)
+    monkeypatch.setattr(proxy_workflow, "post_json_with_retry", finalize)
+    monkeypatch.setattr(
+        proxy_workflow.workflow_context, "get_aiohttp_session", AsyncMock()
+    )
+    group = GroupedRolloutWorkflow(proxy, 2, MagicMock(), min_usable_group_size=2)
+    task = asyncio.create_task(group.arun_episode(None, {}))
+    try:
+        await asyncio.wait_for(started.wait(), 2)
+        if cancel:
+            task.cancel()
+            await asyncio.sleep(0)
+        release.set()
+        if cancel:
+            with pytest.raises(asyncio.CancelledError) as caught:
+                await asyncio.wait_for(task, 2)
+            assert caught.value.__cause__ is rpc_error
+        else:
+            assert set(await asyncio.wait_for(task, 2)) == {"0", "1"}
+    finally:
+        release.set()
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
 
 
 class _Request:
