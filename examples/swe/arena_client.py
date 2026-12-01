@@ -7,7 +7,7 @@ import math
 import os
 import time
 import uuid
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Coroutine, Mapping
 from dataclasses import dataclass
 from numbers import Real
 from typing import Any, Literal
@@ -314,6 +314,21 @@ def _llm_registration_payload(
         "enabled": True,
         "metadata": {"deployment_id": deployment_id},
     }
+
+
+async def _run_cleanup(operation: Coroutine[Any, Any, None]) -> None:
+    """Finish one bounded cleanup before letting its caller release the HTTP client."""
+    cleanup = asyncio.create_task(operation)
+    interrupted = None
+    while not cleanup.done():
+        try:
+            # Cancellation of the waiter leaves the cleanup and its deadline intact.
+            await asyncio.wait({cleanup})
+        except asyncio.CancelledError as exc:
+            interrupted = exc
+    if interrupted is not None:
+        raise interrupted from (None if cleanup.cancelled() else cleanup.exception())
+    cleanup.result()
 
 
 class ArenaOpenAPIClient:
@@ -984,22 +999,34 @@ class ArenaOpenAPIClient:
         try:
             return await asyncio.shield(post)
         except asyncio.CancelledError:
-            try:
-                response = await asyncio.wait_for(post, timeout=min(self.timeout, 10.0))
-                payload = _response_json(response)
-                result = _parse_task_result(payload)
-                if result.status not in self.FAILED_TASK_STATUSES | {"DONE", "OK"}:
-                    try:
-                        if on_launch_success is not None:
-                            on_launch_success(result.task_id)
-                    finally:
-                        await self._cancel_launched_job(client, payload, result.task_id)
-            except Exception as exc:
-                logger.warning(
-                    "Could not recover Arena launch receipt after cancellation (%s)",
-                    type(exc).__name__,
-                )
+            await _run_cleanup(
+                self._recover_cancelled_launch(client, post, on_launch_success)
+            )
             raise
+
+    async def _recover_cancelled_launch(
+        self,
+        client: httpx.AsyncClient,
+        post: asyncio.Task[httpx.Response],
+        on_launch_success: Callable[[str | None], None] | None,
+    ) -> None:
+        try:
+            response = await asyncio.wait_for(post, timeout=min(self.timeout, 10.0))
+            payload = _response_json(response)
+            result = _parse_task_result(payload)
+            if result.status not in self.FAILED_TASK_STATUSES | {"DONE", "OK"}:
+                try:
+                    if on_launch_success is not None:
+                        on_launch_success(result.task_id)
+                finally:
+                    await self._request_job_cancellation(
+                        client, payload, result.task_id
+                    )
+        except Exception as exc:
+            logger.warning(
+                "Could not recover Arena launch receipt after cancellation (%s)",
+                type(exc).__name__,
+            )
 
     async def _async_request(
         self,
@@ -1197,7 +1224,9 @@ class ArenaOpenAPIClient:
                     # Worker destruction cancels pending workflows before Ray
                     # stops the RPC processes. Finish remote cleanup while the
                     # workflow's HTTP client and proxy route are still alive.
-                    await self._cancel_launched_job(client, payload, task_id)
+                    await _run_cleanup(
+                        self._request_job_cancellation(client, payload, task_id)
+                    )
                     raise
             raise ArenaAPIError(
                 f"launch_one_task response has status {status} but no task_id to poll"
@@ -1210,28 +1239,6 @@ class ArenaOpenAPIClient:
         if on_launch_success is not None:
             on_launch_success(task_id if has_task_id else None)
         return result
-
-    async def _cancel_launched_job(
-        self,
-        client: httpx.AsyncClient,
-        launch_payload: Any,
-        task_id: str,
-    ) -> None:
-        """Keep the HTTP client alive until this launch's bounded cleanup finishes."""
-        cleanup = asyncio.create_task(
-            self._request_job_cancellation(client, launch_payload, task_id)
-        )
-        interrupted: asyncio.CancelledError | None = None
-        while not cleanup.done():
-            try:
-                await asyncio.shield(cleanup)
-            except asyncio.CancelledError as exc:
-                # Pruning and worker shutdown can both cancel the same waiter.
-                # Rejoin the existing cleanup before propagating cancellation.
-                interrupted = exc
-        cleanup.result()
-        if interrupted is not None:
-            raise interrupted
 
     async def _request_job_cancellation(
         self,

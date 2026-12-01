@@ -611,19 +611,32 @@ async def test_slow_job_cleanup_is_bounded_and_preserves_cancellation(monkeypatc
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("late_status", ["DONE", "HARNESS_FAILED", None])
-async def test_cancel_during_launch_does_not_retry_or_cancel_terminal_jobs(late_status):
-    """A terminal or lost launch receipt never justifies a second launch."""
+@pytest.mark.parametrize("late_status", ["RUNNING", "DONE", "HARNESS_FAILED", None])
+@pytest.mark.parametrize(
+    "cancel_again", [False, True], ids=["prune", "prune-and-timeout"]
+)
+async def test_cancel_during_launch_recovers_only_the_live_job(
+    late_status, cancel_again
+):
+    """A second cancellation must not lose an accepted launch's late receipt."""
     entered = asyncio.Event()
     release = asyncio.Event()
     calls = []
 
     async def handle(request):
-        calls.append(request.url.path)
+        calls.append((request.method, request.url.path))
+        if request.url.path.endswith("/cancel"):
+            return httpx.Response(200, json={"cancelled_tasks": 1})
         entered.set()
         await release.wait()
         return httpx.Response(
-            200, json={"task_id": "task-1", "status": late_status, "score": 1.0}
+            200,
+            json={
+                "job_id": "owned-job",
+                "task_id": "task-1",
+                "status": late_status,
+                "score": 1.0,
+            },
         )
 
     client = _client()
@@ -633,8 +646,15 @@ async def test_cancel_during_launch_does_not_retry_or_cancel_terminal_jobs(late_
         task = asyncio.create_task(_launch(client, http))
         await asyncio.wait_for(entered.wait(), 2)
         task.cancel()
+        if cancel_again:
+            # Deliver the first cancellation while the POST remains pending.
+            await asyncio.sleep(0)
+            task.cancel()
         if late_status is not None:
             release.set()
         with pytest.raises(asyncio.CancelledError):
             await asyncio.wait_for(task, 2)
-    assert calls == ["/openapi/v1/streams/stream-1/launch_one_task"]
+    expected = [("POST", "/openapi/v1/streams/stream-1/launch_one_task")]
+    if late_status == "RUNNING":
+        expected.append(("POST", "/openapi/v1/jobs/owned-job/cancel"))
+    assert calls == expected
