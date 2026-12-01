@@ -556,3 +556,33 @@ async def test_slow_job_cleanup_is_bounded_and_preserves_cancellation(monkeypatc
             await asyncio.wait_for(_launch(client, http_client), timeout=1)
     assert cancel_entered.is_set()
     assert caught.value is original
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("late_status", ["DONE", "HARNESS_FAILED", None])
+async def test_cancel_during_launch_does_not_retry_or_cancel_terminal_jobs(late_status):
+    """A terminal or lost launch receipt never justifies a second launch."""
+    entered = asyncio.Event()
+    release = asyncio.Event()
+    calls = []
+
+    async def handle(request):
+        calls.append(request.url.path)
+        entered.set()
+        await release.wait()
+        return httpx.Response(
+            200, json={"task_id": "task-1", "status": late_status, "score": 1.0}
+        )
+
+    client = _client()
+    client.timeout = 0.1
+    client.request_retries = 3
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as http:
+        task = asyncio.create_task(_launch(client, http))
+        await asyncio.wait_for(entered.wait(), 2)
+        task.cancel()
+        if late_status is not None:
+            release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(task, 2)
+    assert calls == ["/openapi/v1/streams/stream-1/launch_one_task"]

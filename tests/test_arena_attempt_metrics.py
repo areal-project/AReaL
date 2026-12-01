@@ -3,10 +3,11 @@
 import asyncio
 from dataclasses import asdict, replace
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import httpx
 import pytest
+import torch
 from omegaconf import OmegaConf
 
 from examples.swe.arena_agent import ArenaStreamAgentWorkflow
@@ -18,6 +19,10 @@ from tests.test_swe_arena_multi_stream import (
     _core_tool_budget_failure_error,
 )
 
+from areal.api import RolloutWorkflow
+from areal.infra import workflow_context
+from areal.infra.remote_inf_engine import GroupedRolloutWorkflow
+from areal.utils import stats_tracker
 from areal.utils.rollout_metrics import ConsumedMetrics, capture_metrics
 
 
@@ -574,3 +579,117 @@ async def test_stream_attempts_keep_independent_terminal_denominators(workflow):
     assert stats["rollout/stream/b/task_result_count"] == 1
     assert stats["rollout/stream/b/task_attempt_count"] == 2
     assert stats["rollout/task_result_count"] == 3
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("has_finished_jobs", [False, True])
+async def test_impossible_group_cancels_only_outstanding_arena_jobs(
+    workflow, has_finished_jobs
+):
+    """Prune only live jobs; publish metrics only from finished rollout members."""
+    finished_jobs = {9, 10} if has_finished_jobs else set()
+    exporting = asyncio.Event()
+    completed = asyncio.Event()
+    first_four_done = asyncio.Event()
+    allow_fifth = asyncio.Event()
+    release_receipt = asyncio.Event()
+    all_launched = asyncio.Event()
+    launched = []
+    cancelled = []
+    rejected = []
+    never = asyncio.Event()
+
+    async def handle(request):
+        index = workflow_context.get().sample_idx
+        path = request.url.path
+        if path.endswith("/launch_one_task"):
+            launched.append(index)
+            if len(launched) == 12:
+                all_launched.set()
+            if index == 11:
+                await release_receipt.wait()
+            return httpx.Response(
+                202,
+                json={
+                    "job_id": f"j-{index}",
+                    "task_id": f"t-{index}",
+                    "status": "RUNNING",
+                },
+            )
+        if path == f"/openapi/v1/tasks/t-{index}/result":
+            await all_launched.wait()
+            if index in finished_jobs:
+                return httpx.Response(200, json={"status": "DONE", "score": 0.75})
+            if index == 4:
+                await allow_fifth.wait()
+            elif index > 4:
+                await never.wait()
+            return httpx.Response(200, json={"status": "EVAL_FAILED"})
+        assert (request.method, path) == ("POST", f"/openapi/v1/jobs/j-{index}/cancel")
+        cancelled.append(index)
+        release_receipt.set()
+        return httpx.Response(200, json={})
+
+    class Member(RolloutWorkflow):
+        record_group_metrics = Mock()
+
+        async def arun_episode(self, engine, data):
+            try:
+                reward = await workflow.run(
+                    data,
+                    base_url="http://proxy",
+                    api_key="test",
+                    arena_http_client=http,
+                )
+            except ArenaTaskFailedError:
+                rejected.append(workflow_context.get().sample_idx)
+                if len(rejected) == 4:
+                    first_four_done.set()
+                return None
+            if workflow_context.get().sample_idx == 9:
+                completed.set()
+                return {"completed": torch.tensor([reward])}
+            # The Arena call already emitted success. Its proxy export is still pending.
+            exporting.set()
+            await never.wait()
+
+    inner = Member()
+    grouped = GroupedRolloutWorkflow(inner, 12, Mock(), min_usable_group_size=8)
+    stats_tracker.get("rollout").export()
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as http:
+        with capture_metrics() as metrics:
+            task = asyncio.create_task(
+                grouped.arun_episode(None, {"stream_id": "s", "data_id": "d"})
+            )
+            try:
+                await asyncio.wait_for(first_four_done.wait(), 3)
+                if has_finished_jobs:
+                    await asyncio.wait_for(completed.wait(), 3)
+                    await asyncio.wait_for(exporting.wait(), 3)
+                assert not task.done()
+                assert not cancelled
+                allow_fifth.set()
+                assert await asyncio.wait_for(asyncio.shield(task), 3) is None
+            finally:
+                release_receipt.set()
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+
+    assert sorted(launched) == list(range(12))
+    assert sorted(rejected) == list(range(5))
+    assert sorted(cancelled) == sorted(set(range(5, 12)) - finished_jobs)
+    observed = 6 if has_finished_jobs else 5
+    inner.record_group_metrics.assert_not_called()
+    consumed = ConsumedMetrics()
+    consumed.consume(SimpleNamespace(metrics=metrics, trajectory=None))
+    stats = consumed.export()
+    for scope in ("rollout", "rollout/stream/s"):
+        assert stats[f"{scope}/task_attempt_count"] == observed
+        assert stats[f"{scope}/task_result_count"] == observed
+        assert stats[f"{scope}/task_attempt/error"] == pytest.approx(5 / observed)
+        assert stats[f"{scope}/task_status/EVAL_FAILED"] == pytest.approx(5 / observed)
+        assert stats[f"{scope}/task_attempt/cancelled"] == 0
+    assert stats["rollout/incomplete_trajectories"] == 5
+    operational = stats_tracker.get("rollout").export()
+    for name in ("launch_success", "call_success", "cleanup_success"):
+        assert operational[f"rollout/arena/{name}__count"] == observed

@@ -971,6 +971,36 @@ class ArenaOpenAPIClient:
                 request_client.close()
         raise AssertionError("unreachable")
 
+    async def _post_launch(
+        self,
+        client: httpx.AsyncClient,
+        url: str,
+        on_launch_success: Callable[[str | None], None] | None,
+        **kwargs: Any,
+    ) -> httpx.Response:
+        # Shield only the POST already in flight. Cancellation during retry backoff
+        # must never start another launch merely to recover an ID.
+        post = asyncio.create_task(client.request("POST", url, **kwargs))
+        try:
+            return await asyncio.shield(post)
+        except asyncio.CancelledError:
+            try:
+                response = await asyncio.wait_for(post, timeout=min(self.timeout, 10.0))
+                payload = _response_json(response)
+                result = _parse_task_result(payload)
+                if result.status not in self.FAILED_TASK_STATUSES | {"DONE", "OK"}:
+                    try:
+                        if on_launch_success is not None:
+                            on_launch_success(result.task_id)
+                    finally:
+                        await self._cancel_launched_job(client, payload, result.task_id)
+            except Exception as exc:
+                logger.warning(
+                    "Could not recover Arena launch receipt after cancellation (%s)",
+                    type(exc).__name__,
+                )
+            raise
+
     async def _async_request(
         self,
         client: httpx.AsyncClient,
@@ -978,12 +1008,20 @@ class ArenaOpenAPIClient:
         url: str,
         _retry_count: int | None = None,
         _retry_gateway_timeout: bool = False,
+        *,
+        _launch: bool = False,
+        _on_launch_success: Callable[[str | None], None] | None = None,
         **kwargs: Any,
     ) -> httpx.Response:
         retries = self.request_retries if _retry_count is None else _retry_count
         for attempt in range(retries + 1):
             try:
-                response = await client.request(method, url, **kwargs)
+                if _launch:
+                    response = await self._post_launch(
+                        client, url, _on_launch_success, **kwargs
+                    )
+                else:
+                    response = await client.request(method, url, **kwargs)
             except httpx.RequestError as exc:
                 if attempt == retries:
                     raise ArenaAPIError(
@@ -1128,6 +1166,8 @@ class ArenaOpenAPIClient:
             client,
             "POST",
             url,
+            _launch=True,
+            _on_launch_success=on_launch_success,
             json=request,
             headers=self._headers,
         )
