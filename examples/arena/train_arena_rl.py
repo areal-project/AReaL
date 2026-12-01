@@ -12,6 +12,7 @@ from dataclasses import asdict, replace
 from typing import Any
 
 from datasets import Dataset
+
 from examples.arena.arena_client import (
     ArenaAPIError,
     ArenaOpenAPIClient,

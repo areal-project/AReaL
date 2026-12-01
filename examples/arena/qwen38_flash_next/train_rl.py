@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     from datasets import Dataset
+
     from examples.arena.arena_stream import ArenaStreamDataset
     from examples.arena.utils import ArenaStreamConfig, SWEPPOConfig
 

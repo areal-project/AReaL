@@ -71,6 +71,7 @@ def test_arena_qwen_recipe_uses_stream_feedback_with_filter_disabled(
     monkeypatch, version, single_controller, stream_count, enabled
 ):
     from datasets import Dataset
+
     from examples.arena.arena_stream_dataloader import ArenaStreamDataLoader
     from examples.arena.qwen38_flash_next import train_rl
     from examples.arena.utils import SWEPPOConfig

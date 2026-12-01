@@ -3,10 +3,9 @@
 from collections.abc import Callable
 from typing import Any
 
+from datasets import Dataset
 from torch.utils.data import DistributedSampler
 from torchdata.stateful_dataloader import StatefulDataLoader
-
-from datasets import Dataset
 
 from areal.api.cli_args import ValidDatasetConfig, _DatasetConfig
 from areal.dataset.mopd import is_remote_dataset
