@@ -9,13 +9,9 @@ from collections.abc import Callable, Hashable, Mapping, Sequence, Set
 from dataclasses import dataclass
 from math import gcd, isfinite, log2
 from operator import attrgetter
-from typing import TYPE_CHECKING
 
-from .contracts import nonnegative
+from .contracts import Layout, RoleLayout, nonnegative
 from .workload import ExecutionConfig, parse_actor_parallel
-
-if TYPE_CHECKING:
-    from ..optimizer import Layout, RoleLayout
 
 
 @dataclass(frozen=True)
@@ -268,3 +264,40 @@ class ReconfigurationModel:
             + len(new_r) * (finish - r_start)
         )
         return Cutover(self.pause_disconnect + finish, gpu_seconds)
+
+
+def build_reconfiguration_model(
+    parameters, models, place, warm_actor, warm_rollout
+) -> ReconfigurationModel:
+    stages = parameters.get("cutover_parameters")
+    if not stages:
+        raise ValueError(
+            "Elastic settings require cutover_parameters for the hardware and model"
+        )
+    if any(stages[k] != parameters["profiles"][k] for k in ("hardware", "model")):
+        raise ValueError(
+            "Cutover parameters must match the hardware and model profiles"
+        )
+    shape = models.actor_model.model
+    weight = shape.total_parameters * 2 / 1e9
+    actor = ActorStages(
+        weight,
+        6 * weight,
+        IOBandwidth(**stages["write_GBps"]),
+        IOBandwidth(**stages["read_GBps"]),
+        warm_nodes=frozenset(warm_actor),
+        expert_fraction=shape.layers
+        * shape.expert_parameters_per_layer
+        / shape.total_parameters
+        if shape.mlp_type == "moe"
+        else 0.0,
+        **stages["actor"],
+    )
+    rollout = RolloutStages(warm_nodes=frozenset(warm_rollout), **stages["rollout"])
+    return ReconfigurationModel(
+        actor.predict,
+        rollout.predict,
+        place,
+        stages["pause_disconnect"],
+        stages["reconnect_resume"],
+    )

@@ -155,6 +155,22 @@ class ExecutionConfig:
         dims = _dimensions(text.split(":", 1)[1], "dtp")
         return dims.get("d", 1), dims.get("t", 1), dims.get("p", 1)
 
+    @classmethod
+    def from_runtime(cls, config, layout):
+        return cls(
+            layout.actor.backend,
+            layout.rollout.backend,
+            actor_n_mbs=config.actor.mb_spec.n_mbs,
+            actor_max_tokens_per_mb=config.actor.mb_spec.max_tokens_per_mb,
+            actor_pad_to_maximum=getattr(config.actor, "pad_to_maximum", False),
+            sglang_dp_size=dict(layout.rollout.options).get("sglang_dp_size", 1),
+            sglang_enable_dp_attention=config.sglang.enable_dp_attention,
+            sglang_max_running_requests=config.sglang.max_running_requests,
+            sglang_mem_fraction_static=config.sglang.mem_fraction_static,
+            sglang_max_prefill_tokens=config.sglang.max_prefill_tokens,
+            rollout_max_concurrent_rollouts=config.rollout.max_concurrent_rollouts,
+        )
+
     def __post_init__(self) -> None:
         _, _, _, _, ep, etp = self.actor_parallel
         if ep != 1 or etp != 1:

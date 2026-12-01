@@ -83,7 +83,7 @@ class InfBridge:
         self._control_client = httpx.AsyncClient(timeout=request_timeout)
         self._elastic_events = None
         if directory := os.getenv("AREAL_ELASTIC_EVENT_DIR"):
-            from areal.elastic.reconfigurator.observation import EventWriter
+            from areal.elastic.observation import EventWriter
 
             self._elastic_events = EventWriter(directory)
         self._segments = asyncio.Condition()

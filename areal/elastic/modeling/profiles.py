@@ -13,7 +13,6 @@ from .actor import (
     Efficiency,
     ExpertActorModel,
     actor_config,
-    estimate_actor_capacity,
     publication_seconds,
 )
 from .contracts import (
@@ -27,8 +26,7 @@ from .contracts import (
     positive,
 )
 from .packing import DispatchConfig
-from .rollout import ExpertRolloutModel, SGLangScheduler, rollout_config, rollout_slo
-from .workload import ExecutionConfig, ServingSLO
+from .rollout import ExpertRolloutModel, SGLangScheduler, rollout_config
 
 _KINDS = {"hardware", "topology", "models", "execution/actor", "execution/rollout"}
 
@@ -40,22 +38,15 @@ class LoadedProfiles:
     rollout_model: ExpertRolloutModel
     rollout_template: RolloutConfig
     publication_GBps: float
+    cutover_publication_GBps: float | None = None
 
-
-@dataclass(frozen=True)
-class CapacityEvaluator:
-    models: LoadedProfiles
-    template: ExecutionConfig
-    slo: ServingSLO
-    batch_size: int
-    concurrency: int
-
-    def publication_duration(self) -> float:
-        actor = actor_config(self.models.actor_template, self.template)
-        rollout = rollout_config(
-            self.models.rollout_template, self.models.rollout_model, self.template
-        )
-        model = self.models.actor_model
+    def publication_duration(self, execution, *, cutover=False) -> float:
+        actor = actor_config(self.actor_template, execution)
+        rollout = rollout_config(self.rollout_template, self.rollout_model, execution)
+        bandwidth = self.publication_GBps
+        if cutover and self.cutover_publication_GBps is not None:
+            bandwidth = self.cutover_publication_GBps
+        model = self.actor_model
         return publication_seconds(
             model.model,
             model.hardware,
@@ -63,23 +54,7 @@ class CapacityEvaluator:
             (rollout,),
             weight_bytes=model.model.total_parameters * 2,
             hbm_efficiency=model.efficiency.hbm,
-            bandwidth=self.models.publication_GBps,
-        )
-
-    def actor_capacity(self, role, pattern, publication):
-        return estimate_actor_capacity(
-            self.models, self.template, role, pattern, publication
-        )
-
-    def rollout_slo(self, role, pattern, rate):
-        execution = replace(
-            self.template, rollout_backend=role.backend, **dict(role.options)
-        )
-        config = rollout_config(
-            self.models.rollout_template, self.models.rollout_model, execution
-        )
-        return rollout_slo(
-            pattern, rate, config, self.models.rollout_model, self.slo, self.concurrency
+            bandwidth=bandwidth,
         )
 
 
@@ -176,6 +151,7 @@ def load_profiles(
     catalog: Catalog,
     calibration: Path | None = None,
     actor_runtime: ActorConfig | None = None,
+    role_calibration_only: bool = False,
 ) -> LoadedProfiles:
     """Load profiles and optional fitted coefficients from JSON."""
     positive("bandwidth_GBps", bandwidth_GBps)
@@ -219,6 +195,7 @@ def load_profiles(
         InferenceRates(**rollout_prof["rates"]),
         rollout_prof["runtime_revision"],
     )
+    cutover_bandwidth = None
     if calibration is not None:
         data = _read_json(Path(calibration))
         if data.pop("hardware", None) != hardware or data.pop("model", None) != model:
@@ -226,8 +203,54 @@ def load_profiles(
         fit_topology = data.pop("topology", None)
         if fit_topology is not None and fit_topology != topology:
             raise ValueError("Calibration belongs to another topology")
-        if not data or not data.keys() <= {"actor", "rollout"}:
+        if role_calibration_only and (
+            not data or not data.keys() <= {"actor", "rollout"}
+        ):
             raise ValueError("Calibration requires actor or rollout parameters")
+        publication = data.pop("publication", None)
+        if publication is not None:
+            if fit_topology is None or set(publication) != {"steady_GBps"}:
+                raise ValueError(
+                    "Publication calibration requires topology and steady_GBps"
+                )
+            positive("steady_GBps", publication["steady_GBps"])
+            cutover_bandwidth = bandwidth_GBps
+            bandwidth_GBps = publication["steady_GBps"]
+        fabric = data.pop("fabric", None)
+        if fabric is not None:
+            if fit_topology is None or set(fabric) != {
+                "intra_node_gbps",
+                "inter_node_gbps",
+                "intra_latency_us",
+                "inter_latency_us",
+            }:
+                raise ValueError(
+                    "Fabric calibration requires topology and both link profiles"
+                )
+            if inter_node_GBps is not None or any(
+                "network" in data.get(role, {}).get("parameters", {})
+                for role in ("actor", "rollout")
+            ):
+                raise ValueError(
+                    "Effective fabric calibration conflicts with a network override"
+                )
+            # Measured collective rates already include the backend's communication efficiency.
+            hw = replace(hw, **fabric)
+            actor_model = replace(
+                actor_model,
+                hardware=hw,
+                efficiency=replace(actor_model.efficiency, network=1.0),
+            )
+            rollout_model = replace(
+                rollout_model,
+                hardware=hw,
+                rates=replace(rollout_model.rates, network=1.0),
+            )
+        if (not data and publication is None and fabric is None) or not data.keys() <= {
+            "actor",
+            "rollout",
+        }:
+            raise ValueError("Unknown or empty calibration parameters")
         if fit_topology is None and any(
             "network" in fit["parameters"] for fit in data.values()
         ):
@@ -271,4 +294,20 @@ def load_profiles(
         rollout_model,
         rollout_template,
         bandwidth_GBps,
+        cutover_bandwidth,
     )
+
+
+def load_evaluator_settings(path: Path, catalog: Catalog, *, actor_runtime=None):
+    """Load the live or replay settings; calibration paths are relative to this file."""
+    path = Path(path)
+    settings = _read_json(path)
+    calibration = settings.get("calibration")
+    models = load_profiles(
+        **settings["profiles"],
+        bandwidth_GBps=settings["publication_GBps"],
+        catalog=catalog,
+        calibration=path.parent / calibration if calibration is not None else None,
+        actor_runtime=actor_runtime,
+    )
+    return settings, models

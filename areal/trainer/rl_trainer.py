@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import functools
+import json
 import os
 import time
 from collections.abc import Callable, Sequence
 from copy import deepcopy
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
 import torch.distributed as dist
@@ -78,6 +80,7 @@ from areal.v2.inference_service.controller.controller import (
 if TYPE_CHECKING:
     from datasets import Dataset
 
+    from areal.elastic.autopilot import AutoPilot
     from areal.engine import (
         FSDPPPOActor,
         FSDPPPOCritic,
@@ -208,17 +211,33 @@ class PPOTrainer:
         valid_dataset: Dataset | None = None,
         *,
         reconfiguration_devices: Sequence[Device] | None = None,
+        autopilot: AutoPilot | None = None,
+        reconfigurator: str = "v0",
     ):
         """With a Ray pool, actor/rollout gpu_devices index reconfiguration_devices.
 
         LocalScheduler accepts node-local GPU IDs. Layout requests on either
         scheduler identify each GPU by its worker node IP and local ID.
         """
+        from areal.elastic.policies import PACKAGES, load_policy, startup_scaling
+
+        if reconfigurator not in PACKAGES:
+            raise ValueError(f"Unknown reconfigurator {reconfigurator!r}")
+        if autopilot is not None and config.elastic is None:
+            raise ValueError("AutoPilot requires an elastic configuration")
         if config.elastic is not None:
-            from areal.elastic.reconfigurator.controller import configure_devices
+            from areal.elastic.controller import configure_devices
+
+            load_policy(reconfigurator)
 
             config = deepcopy(config)
-            reconfiguration_devices = configure_devices(config, reconfiguration_devices)
+            parameters = json.loads(Path(config.elastic.settings).read_text())
+            scaling = startup_scaling(
+                reconfigurator, parameters, config.train_dataset.batch_size
+            )
+            reconfiguration_devices = configure_devices(
+                config, reconfiguration_devices, scaling
+            )
         self._reconfiguration_devices = (
             tuple(reconfiguration_devices)
             if reconfiguration_devices is not None
@@ -228,9 +247,14 @@ class PPOTrainer:
         try:
             self._init_impl(config, train_dataset, valid_dataset)
             if config.elastic is not None:
-                from areal.elastic.reconfigurator.controller import ElasticController
+                from areal.elastic.controller import ElasticController
 
-                self._elastic_controller = ElasticController(self)
+                self._elastic_controller = ElasticController(
+                    self,
+                    scaling,
+                    autopilot=autopilot,
+                    reconfigurator=reconfigurator,
+                )
         except Exception:
             logger.error(
                 "PPOTrainer construction failed; tearing down partially "

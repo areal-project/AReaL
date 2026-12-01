@@ -6,10 +6,11 @@ from __future__ import annotations
 
 import math
 from collections import deque
+from collections.abc import Callable
 from dataclasses import dataclass, field, replace
+from functools import lru_cache
 from heapq import heapify, heappop, heappush
-from itertools import count
-from time import perf_counter
+from itertools import count, islice
 from typing import ClassVar
 from zlib import crc32
 
@@ -54,6 +55,7 @@ def supports_layout(model: ModelShape, config: RolloutConfig) -> bool:
     )
 
 
+@lru_cache(maxsize=512)
 def memory_per_rank(model: ModelShape, config: RolloutConfig) -> tuple[float, float]:
     """Analytical maximum-stage weight bytes and KV bytes per token per DP group."""
     layers = math.ceil(model.layers / config.pp)
@@ -161,8 +163,13 @@ def _distributed_iteration_cost(
     """SGLang PP/DP-Attention/EP roofline prior with explicit grouping costs."""
     m, h, r, c = model, hardware, rates, config
     groups: list[list[ServiceSlice]] = [[] for _ in range(c.dp_size)]
-    for item in slices:
-        groups[SGLangScheduler.attention_group(item.request_id, c.dp_size)].append(item)
+    if c.dp_size == 1:
+        groups = [slices]
+    else:
+        for item in slices:
+            groups[SGLangScheduler.attention_group(item.request_id, c.dp_size)].append(
+                item
+            )
     group_tokens = [sum(s.query_tokens for s in row) for row in groups]
     actual_tokens = sum(group_tokens)
     tokens = (
@@ -172,38 +179,50 @@ def _distributed_iteration_cost(
     )
     pairs = max(sum(s.attention_pairs for s in row) for row in groups)
     emitted = sum(s.emit_token for s in slices)
+    group_decode = (
+        [(sum(s.context_tokens + 1 for s in row), len(row)) for row in groups]
+        if decode_lines is not None
+        else ()
+    )
+    return _distributed_cost_from_counts(
+        m,
+        h,
+        r,
+        c,
+        kv_after,
+        len(slices),
+        sum(s.context_tokens for s in slices),
+        actual_tokens,
+        tokens,
+        max(group_tokens),
+        pairs,
+        emitted,
+        group_decode,
+        decode_lines,
+    )
+
+
+@lru_cache(maxsize=2048)
+def _distributed_terms(m, h, r, c, width, tokens, largest_group, emitted):
+    """Roofline terms shared by iterations with the same token and rank counts."""
     active = m.active_expert_parameters_per_layer
     linear = (
         2
         * m.layers
         * (
             tokens * (active + m.router_parameters_per_layer) / c.tp
-            + max(group_tokens) * m.attention_parameters_per_rank(c.attention_tp)
+            + largest_group * m.attention_parameters_per_rank(c.attention_tp)
         )
         + 2 * emitted * m.head_parameters / c.tp
     )
     pair_flops = m.attention_flops_per_pair(m.layers)
-    attention = pair_flops * pairs / c.attention_tp
-    compute = compute_seconds(h, linear, r.dense) + compute_seconds(
-        h, attention, r.attention
-    )
     weights, kv_width = memory_per_rank(m, c)
     microbatches = min(
         c.pp,
         max(
             1,
-            math.ceil(len(slices) / max(1, c.max_batch_sequences // c.dp_size // c.pp)),
+            math.ceil(width / max(1, c.max_batch_sequences // c.dp_size // c.pp)),
         ),
-    )
-    memory = memory_seconds(
-        h,
-        weights * microbatches * c.pp
-        + (sum(s.context_tokens for s in slices) + actual_tokens)
-        * kv_width
-        * c.pp
-        / c.dp_size
-        + tokens * m.layers * m.hidden_size * c.weight_bytes * 24 / c.tp,
-        r.hbm,
     )
 
     def collective(payload, size, span, *, allreduce=True):
@@ -242,24 +261,74 @@ def _distributed_iteration_cost(
         latency = (h.inter_latency_us if remote else h.intra_latency_us) * 1e-6
         pipeline = (c.pp - 1) * (payload / c.tp / bandwidth + microbatches * latency)
     bubble = (c.pp + microbatches - 1) / (c.pp * microbatches)
-    seconds = (
-        max(compute, memory) + network + m.layers * r.launch_seconds * microbatches
-    ) * bubble + pipeline
+    return (
+        compute_seconds(h, linear, r.dense),
+        pair_flops,
+        weights,
+        kv_width,
+        weights * microbatches * c.pp,
+        tokens * m.layers * m.hidden_size * c.weight_bytes * 24 / c.tp,
+        network,
+        m.layers * r.launch_seconds * microbatches,
+        bubble,
+        pipeline,
+    )
+
+
+def _distributed_cost_from_counts(
+    m,
+    h,
+    r,
+    c,
+    kv_after,
+    width,
+    context,
+    actual_tokens,
+    tokens,
+    largest_group,
+    pairs,
+    emitted,
+    group_decode,
+    decode_lines,
+    terms=None,
+):
+    (
+        dense,
+        pair_flops,
+        weights,
+        kv_width,
+        weight_traffic,
+        activation_traffic,
+        network,
+        launch,
+        bubble,
+        pipeline,
+    ) = (
+        terms
+        if terms is not None
+        else _distributed_terms(m, h, r, c, width, tokens, largest_group, emitted)
+    )
+    compute = dense + compute_seconds(
+        h, pair_flops * pairs / c.attention_tp, r.attention
+    )
+    memory = memory_seconds(
+        h,
+        weight_traffic
+        + (context + actual_tokens) * kv_width * c.pp / c.dp_size
+        + activation_traffic,
+        r.hbm,
+    )
+    seconds = (max(compute, memory) + network + launch) * bubble + pipeline
     if decode_lines is not None:
-        fixed = (
-            network + m.layers * r.launch_seconds * microbatches
-        ) * bubble + pipeline
-        for row in groups:
-            group_pairs = sum(s.context_tokens + 1 for s in row)
+        fixed = (network + launch) * bubble + pipeline
+        for group_pairs, group_width in group_decode:
             group_attention = pair_flops * group_pairs / c.attention_tp
-            group_compute = compute_seconds(h, linear, r.dense) + compute_seconds(
-                h, group_attention, r.attention
-            )
+            group_compute = dense + compute_seconds(h, group_attention, r.attention)
             decode_lines.append(
                 (
                     group_compute * bubble + fixed,
                     pair_flops
-                    * len(row)
+                    * group_width
                     / c.attention_tp
                     / (h.bf16_tflops * 1e12 * r.attention)
                     * bubble,
@@ -268,7 +337,7 @@ def _distributed_iteration_cost(
         decode_lines.append(
             (
                 memory * bubble + fixed,
-                len(slices)
+                width
                 * kv_width
                 * c.pp
                 / c.dp_size
@@ -296,7 +365,9 @@ class ExpertRolloutModel:
         kv_tokens: int,
         ready_requests: tuple[ServiceSlice, ...],
     ) -> float:
-        slices = tuple(ready_requests)
+        return self._checked_cost(config, kv_tokens, tuple(ready_requests))[0]
+
+    def _checked_cost(self, config, kv_tokens, slices, decode_lines=None):
         if not slices or len({s.request_id for s in slices}) != len(slices):
             raise ValueError("A service iteration needs distinct requests")
         tokens = sum(s.query_tokens for s in slices)
@@ -322,23 +393,100 @@ class ExpertRolloutModel:
         if not supports_layout(self.model, config):
             raise ValueError("Model dimensions do not divide the SGLang layout")
         seconds, lower_bound = iteration_cost(
-            self.model, self.hardware, self.rates, config, slices, kv_after
+            self.model,
+            self.hardware,
+            self.rates,
+            config,
+            slices,
+            kv_after,
+            _decode_lines=decode_lines,
         )
         if lower_bound > self.hardware.memory_gb * 1e9 * config.mem_fraction_static:
             raise ValueError("Rollout memory exceeds static HBM budget")
-        return seconds
+        return seconds, lower_bound
+
+    def _pipeline_decoder(self, config, width):
+        # A resident microbatch keeps its layout and width until its members change.
+        if not supports_layout(self.model, config):
+            raise ValueError("Model dimensions do not divide the SGLang layout")
+        terms = _distributed_terms(
+            self.model, self.hardware, self.rates, config, width, width, width, width
+        )
+        rank_memory = memory_per_rank(self.model, config)
+        budget = self.hardware.memory_gb * 1e9 * config.mem_fraction_static
+
+        def decode(kv, context, remaining):
+            kv_after = kv + width
+            if kv_after > config.kv_capacity_tokens:
+                raise ValueError("Service batch exceeds sequence/token/KV limit")
+            pairs = context + width
+            lines = []
+            first, lower = _distributed_cost_from_counts(
+                self.model,
+                self.hardware,
+                self.rates,
+                config,
+                kv_after,
+                width,
+                context,
+                width,
+                width,
+                width,
+                pairs,
+                width,
+                [(pairs, width)],
+                lines,
+                terms,
+            )
+            if lower > budget:
+                raise ValueError("Rollout memory exceeds static HBM budget")
+            if remaining == 1:
+                return first, 0.0, 1
+            return self._decode_span(
+                config, kv, width, remaining, first, lower, lines, rank_memory
+            )
+
+        return decode
+
+    def pipeline_decode(self, config, kv, width, context, remaining):
+        return self._pipeline_decoder(config, width)(kv, context, remaining)
 
     def decode_interval(self, config, kv_tokens, slices, max_steps):
         """First step duration, per-step growth and length of one stable decode interval."""
-        first = self.step_seconds(config, kv_tokens, slices)
         if max_steps == 1:
-            return first, 0.0, 1
+            return self.step_seconds(config, kv_tokens, slices), 0.0, 1
+        lines = []
+        first, lower = self._checked_cost(config, kv_tokens, slices, lines)
         width = len(slices)
-        kv_after = kv_tokens + width
-        lines: list[tuple[float, float]] = []
-        args = self.model, self.hardware, self.rates, config, slices
-        _, lower = iteration_cost(*args, kv_after, _decode_lines=lines)
-        _, next_lower = iteration_cost(*args, kv_after + width)
+        return self._decode_span(
+            config, kv_tokens, width, max_steps, first, lower, lines
+        )
+
+    def _decode_span(
+        self, config, kv_tokens, width, max_steps, first, lower, lines, rank_memory=None
+    ):
+        next_kv = kv_tokens + 2 * width
+        if (
+            config.pp != 1
+            or config.dp_size != 1
+            or config.ep_size != 1
+            or config.tp > self.model.kv_heads
+        ):
+            weights, kv_width = (
+                rank_memory
+                if rank_memory is not None
+                else memory_per_rank(self.model, config)
+            )
+            next_lower = weights + next_kv / config.dp_size * kv_width
+        else:
+            m = self.model
+            kv_width = kv_cache_bytes_per_token(
+                m, m.layers, max(1.0, m.kv_heads / config.tp), config.kv_bytes
+            )
+            next_lower = (
+                m.total_parameters * config.weight_bytes / config.tp
+                + next_kv * kv_width
+            )
         room = self.hardware.memory_gb * 1e9 * config.mem_fraction_static - lower
         steps = min(max_steps, (config.kv_capacity_tokens - kv_tokens) // width)
         if next_lower > lower:
@@ -444,15 +592,22 @@ class SGLangScheduler:
             [min(budget, chunk // dp_size)] * dp_size if chunk is not None else None
         )
         separate = config.pp > 1
-        decode_only = separate and any(r.generated for r in rows)
+        decode_only = separate and all(r.generated for r in rows)
         slices, keys = [], []
-        for request in sorted(rows, key=lambda r: (not bool(r.generated), r.order)):
+        for request in sorted(
+            rows,
+            key=lambda r: (
+                not bool(r.generated),
+                separate and not bool(r.prefilled),
+                r.order,
+            ),
+        ):
             if separate and bool(request.generated) != decode_only:
                 continue
             if prefill_budgets is None and not budget:
                 break
             identity = f"{request.group_id}/{request.request.name}"
-            inner = self.attention_group(identity, dp_size)
+            inner = self.attention_group(identity, dp_size) if dp_size > 1 else 0
             if request.generated:
                 item = ServiceSlice(identity, request.kv_tokens, 1, "decode", True)
             else:
@@ -488,6 +643,7 @@ class _Call:
     prefilled: int = 0
     generated: int = 0
     first: float | None = None
+    slot: int | None = None
 
     @property
     def kv_tokens(self) -> int:
@@ -521,17 +677,222 @@ class _DecodeSpan:
 
 
 @dataclass
+class _PipelineBatch:
+    items: tuple
+    seconds: float
+    increment: float
+    steps: int
+    context: int = 0
+    remaining: int = 0
+    decode: Callable[[int, int, int], tuple[float, float, int]] | None = None
+
+
+_DECODE_RECEIPT = ServiceSlice("", 0, 1, "decode", True)
+
+
+@dataclass
+class _Pipeline:
+    # Default SGLang pp_async_batch_depth=0: one cyclic microbatch per stage.
+    flights: list[_PipelineBatch | None]
+    cursor: int = 0
+    slot_capacity: int = 0
+    last_finished: _PipelineBatch | None = None
+    # Counts are maintained by the event loop. Standalone callers supply rows directly.
+    pending_fresh: int | None = None
+    pending_chunks: int = 0
+
+    def has_pending(self, replica, room):
+        if self.pending_fresh is None:
+            return any(
+                r.slot is None and (room or r.prefilled) for r in replica.rows.values()
+            )
+        return self.pending_chunks or (room and self.pending_fresh)
+
+    def launch(self, replica, config, scheduler, model):
+        slot = self.cursor
+        previous = self.last_finished
+        self.last_finished = None
+        if previous is not None and previous.remaining > 1:
+            width = len(previous.items)
+            room = width < self.slot_capacity
+            if not self.has_pending(replica, room):
+                # No member has finished and no prefill can enter this slot.
+                previous.remaining -= 1
+                previous.context += width
+                seconds, slope, steps = previous.decode(
+                    replica.kv_tokens, previous.context, previous.remaining
+                )
+                previous.seconds = seconds / config.pp
+                previous.increment = slope / config.pp
+                previous.steps = steps
+                self.flights[slot] = previous
+                return self._next_tick(slot)
+        resident = [r for r in replica.rows.values() if r.slot == slot]
+        room = max(1, config.max_batch_sequences // config.pp) - len(resident)
+        pending = [r for r in replica.rows.values() if r.slot is None]
+        # An admitted chunk may continue on a full slot. It already owns pool
+        # capacity, and SGLang exempts it from the new-request limit.
+        chunks = [r for r in pending if r.prefilled]
+        fresh = (r for r in pending if not r.prefilled)
+        candidates = (
+            resident + chunks[:1] + list(islice(fresh, max(0, room - len(chunks[:1]))))
+        )
+        if (
+            resident
+            and len(candidates) == len(resident)
+            and config.dp_size == 1
+            and type(model) is ExpertRolloutModel
+            and type(scheduler) is SGLangScheduler
+            and len(resident)
+            <= min(config.max_batch_tokens, config.max_batch_sequences)
+            and all(r.generated for r in resident)
+        ):
+            # All residents fit, so selection only orders the decode receipts.
+            resident.sort(key=lambda r: r.order)
+            width = len(resident)
+            context = sum(r.prefilled + r.generated - 1 for r in resident)
+            remaining = min(r.request.output_tokens - r.generated for r in resident)
+            decode = model._pipeline_decoder(config, width)
+            seconds, slope, steps = decode(replica.kv_tokens, context, remaining)
+            items = tuple(
+                ((r.group_id, r.request.name), _DECODE_RECEIPT) for r in resident
+            )
+            self.flights[slot] = _PipelineBatch(
+                items,
+                seconds / config.pp,
+                slope / config.pp,
+                steps,
+                context,
+                remaining,
+                decode,
+            )
+        elif candidates:
+            slices, keys = scheduler.batch(config, candidates)
+            if not slices:
+                raise ValueError("PP microbatch cannot schedule pending tokens")
+            items = tuple(zip(keys, slices))
+            for (key, _), _item in items:
+                row = replica.rows[key]
+                if row.slot is None and self.pending_fresh is not None:
+                    if row.prefilled:
+                        self.pending_chunks -= 1
+                    else:
+                        self.pending_fresh -= 1
+                row.slot = slot
+            kv = replica.kv_tokens
+            if all(item.kind == "decode" for item in slices):
+                remaining = min(
+                    replica.rows[key].request.output_tokens
+                    - replica.rows[key].generated
+                    for key, _ in keys
+                )
+                seconds, slope, steps = model.decode_interval(
+                    config, kv, slices, remaining
+                )
+            else:
+                seconds = model.step_seconds(config, kv, slices)
+                slope, steps = 0.0, 1
+            self.flights[slot] = _PipelineBatch(
+                items, seconds / config.pp, slope / config.pp, steps
+            )
+        return self._next_tick(slot)
+
+    def _next_tick(self, slot):
+        self.cursor = (slot + 1) % len(self.flights)
+        # Balanced-stage timing approximation. Every occupied stage advances once.
+        return max(f.seconds for f in self.flights if f is not None)
+
+    def finish_tick(self):
+        flight = self.flights[self.cursor]
+        self.flights[self.cursor] = None
+        self.last_finished = flight
+        return flight.items if flight is not None else ()
+
+    def skip_rotations(self, replica, boundary):
+        """Skip whole decode rotations before the next arrival or batch change."""
+        ordered = self.flights[self.cursor :] + self.flights[: self.cursor]
+        live = [f for f in ordered if f is not None]
+        limit = min(f.steps for f in live) - 1
+        if limit <= 0:
+            return 0.0
+        if sum(len(f.items) for f in live) != len(replica.rows):
+            # Fresh offers cannot enter a full slot until a decoding row finishes.
+            # A partially prefilled request can enter even a full slot.
+            if (
+                len(live) != len(ordered)
+                or any(len(f.items) != self.slot_capacity for f in live)
+                or (
+                    self.pending_fresh
+                    if self.pending_fresh is not None
+                    else sum(
+                        r.slot is None and not r.prefilled
+                        for r in replica.rows.values()
+                    )
+                )
+                != len(replica.rows) - sum(len(f.items) for f in live)
+            ):
+                return 0.0
+        # The next tick is already scheduled. After each tick one slot completes
+        # and relaunches at its next affine decode cost. The slowest live stage
+        # determines each tick. Stop at any crossing of two stage costs.
+        first = slope = 0.0
+        costs = [f.seconds if f else 0.0 for f in ordered]
+        slopes = [f.increment if f else 0.0 for f in ordered]
+        for i in range(len(ordered)):
+            winner = max(range(len(costs)), key=lambda j: (costs[j], slopes[j]))
+            base, inc = costs[winner], slopes[winner]
+            first += base
+            slope += inc
+            for other, growth in zip(costs, slopes):
+                if growth > inc:
+                    limit = min(
+                        limit, max(1, math.ceil((base - other) / (growth - inc)))
+                    )
+            costs[i] += slopes[i]
+
+        def elapsed(n):
+            return n * first + slope * n * (n - 1) / 2
+
+        low, high = 0, limit
+        while low < high:
+            mid = (low + high + 1) // 2
+            if elapsed(mid) < boundary - 1e-9:
+                low = mid
+            else:
+                high = mid - 1
+        if low:
+            for flight in live:
+                if replica.tracked_kv is not None:
+                    replica.tracked_kv += low * len(flight.items)
+                for (key, _), _item in flight.items:
+                    replica.rows[key].generated += low
+                flight.seconds += low * flight.increment
+                flight.steps -= low
+                if flight.remaining:
+                    flight.remaining -= low
+                    flight.context += low * len(flight.items)
+        return elapsed(low)
+
+
+@dataclass
 class _Replica:
     rows: dict = field(default_factory=dict)
     busy: bool = False
     decode_span: _DecodeSpan | None = None
+    pipeline: _Pipeline | None = None
+    tracked_kv: int | None = None
+    tracked_reserved: int | None = None
 
     @property
     def kv_tokens(self) -> int:
+        if self.tracked_kv is not None:
+            return self.tracked_kv
         return sum(r.kv_tokens for r in self.rows.values())
 
     @property
     def reserved_tokens(self) -> int:
+        if self.tracked_reserved is not None:
+            return self.tracked_reserved
         return sum(
             r.request.input_tokens + r.request.output_tokens - 1
             for r in self.rows.values()
@@ -544,7 +905,20 @@ def offered_fraction(forecast, rc, rollout_model, scheduler, slo, concurrency) -
     offered = {e.episode_id: e.available_at for e in forecast.episodes}
     end = forecast.input_closes_at
     arrivals, waiting, active = deque(), {}, set()
-    replicas = {i: _Replica() for i in range(rc.replicas)}
+    replicas = {
+        i: _Replica(
+            tracked_kv=0,
+            tracked_reserved=0,
+            pipeline=_Pipeline(
+                [None] * rc.pp,
+                slot_capacity=max(1, rc.max_batch_sequences // rc.pp),
+                pending_fresh=0,
+            )
+            if rc.pp > 1
+            else None,
+        )
+        for i in range(rc.replicas)
+    }
     events, serial = [], count(len(offered))
     passed = 0
     routing_dirty = True
@@ -573,6 +947,7 @@ def offered_fraction(forecast, rc, rollout_model, scheduler, slo, concurrency) -
 
     def simulate_step():
         nonlocal routing_dirty
+        launched_tick = False
         while arrivals and len(active) < concurrency:
             key, at = arrivals.popleft()
             active.add(key)
@@ -582,9 +957,22 @@ def offered_fraction(forecast, rc, rollout_model, scheduler, slo, concurrency) -
                 rid = scheduler.choose_replica(rc, call, replicas)
                 if rid is not None:
                     replicas[rid].rows[key] = waiting.pop(key)
+                    if replicas[rid].pipeline is not None:
+                        replicas[rid].pipeline.pending_fresh += 1
+                    replicas[rid].tracked_reserved += (
+                        call.request.input_tokens + call.request.output_tokens - 1
+                    )
             routing_dirty = False
         for rid, replica in replicas.items():
             if replica.rows and not replica.busy:
+                if replica.pipeline is not None:
+                    tick = replica.pipeline.launch(
+                        replica, rc, scheduler, rollout_model
+                    )
+                    replica.busy = True
+                    launched_tick = True
+                    push(now + tick, "pp_tick", rid)
+                    continue
                 slices, keys = scheduler.batch(rc, list(replica.rows.values()))
                 if not slices:
                     raise ValueError(
@@ -621,6 +1009,8 @@ def offered_fraction(forecast, rc, rollout_model, scheduler, slo, concurrency) -
                 replica.busy = True
                 push(now + duration, "tokens", (rid, tuple(zip(keys, slices))))
 
+        return launched_tick
+
     def advance_decode():
         boundary = end
         spans = []
@@ -638,6 +1028,7 @@ def offered_fraction(forecast, rc, rollout_model, scheduler, slo, concurrency) -
         for index, rid, span, items in spans:
             steps = span.steps_before(boundary)
             if steps:
+                replicas[rid].tracked_kv += steps * len(items)
                 for (key, _), _ in items:
                     replicas[rid].rows[key].generated += steps
                 moved.append((span.end(steps), rid, index))
@@ -664,14 +1055,24 @@ def offered_fraction(forecast, rc, rollout_model, scheduler, slo, concurrency) -
                 push_next_offer()
             elif kind == "tool":
                 add_call(*payload, now)
-            elif kind == "tokens":
-                rid, items = payload
+            elif kind in ("tokens", "pp_tick"):
+                if kind == "pp_tick":
+                    rid = payload
+                    items = replicas[rid].pipeline.finish_tick()
+                else:
+                    rid, items = payload
                 replica = replicas[rid]
                 replica.busy = False
                 for (key, _), item in items:
                     call = replica.rows[key]
+                    replica.tracked_kv += item.query_tokens
                     if item.kind == "prefill":
                         call.prefilled += item.query_tokens
+                        if not item.emit_token:
+                            # A chunk can continue in a later PP microbatch.
+                            call.slot = None
+                            if replica.pipeline is not None:
+                                replica.pipeline.pending_chunks += 1
                     if not item.emit_token:
                         continue
                     if call.generated == 0:
@@ -679,6 +1080,10 @@ def offered_fraction(forecast, rc, rollout_model, scheduler, slo, concurrency) -
                     call.generated += 1
                     if call.generated != call.request.output_tokens:
                         continue
+                    replica.tracked_reserved -= (
+                        call.request.input_tokens + call.request.output_tokens - 1
+                    )
+                    replica.tracked_kv -= call.kv_tokens
                     del replica.rows[key]
                     routing_dirty = True
                     if call.index == 0:
@@ -692,48 +1097,22 @@ def offered_fraction(forecast, rc, rollout_model, scheduler, slo, concurrency) -
                         push(now + turn.tool_seconds, "tool", (key, call.index + 1))
         if now >= end or not (events or arrivals or active):
             break
-        simulate_step()
-        advance_decode()
+        launched_tick = simulate_step()
+        if rc.pp == 1:
+            advance_decode()
+        elif rc.replicas == 1 and launched_tick:
+            replica = replicas[0]
+            if replica.busy:
+                boundary = min(t for t, _, kind, _ in events if kind != "pp_tick")
+                moved = replica.pipeline.skip_rotations(replica, boundary - now)
+                if moved:
+                    for index, (_, order, kind, payload) in enumerate(events):
+                        if kind == "pp_tick":
+                            tick = max(f.seconds for f in replica.pipeline.flights if f)
+                            events[index] = (now + moved + tick, order, kind, payload)
+                            break
+                    heapify(events)
     return passed / len(offered)
-
-
-@dataclass(frozen=True)
-class RolloutCapacity:
-    lower: float | None
-    upper: float | None
-    probes: tuple[tuple[float, float | None], ...]
-    seconds: float
-
-    @property
-    def rate(self) -> float | None:
-        return self.lower if self.lower is not None else self.upper
-
-
-def probe_capacity(
-    check, observed_rate, target, *, max_probes=4, require_observed_rate=False
-) -> RolloutCapacity:
-    started = perf_counter()
-    lower = upper = None
-    probes = []
-    rate = observed_rate
-    for _ in range(max_probes):
-        score = check(rate)
-        probes.append((rate, score))
-        if score is None or (
-            require_observed_rate and len(probes) == 1 and score < target
-        ):
-            break
-        if score + 1e-12 >= target:
-            lower = rate
-        else:
-            upper = rate
-        if lower is None:
-            rate /= 2
-        elif upper is None:
-            rate *= 2
-        else:
-            rate = (lower + upper) / 2
-    return RolloutCapacity(lower, upper, tuple(probes), perf_counter() - started)
 
 
 def rollout_slo(pattern, rate, config, model, slo, concurrency) -> float:

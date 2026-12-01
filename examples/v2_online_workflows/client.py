@@ -49,7 +49,7 @@ class EpisodeClient:
         self._events = None
         directory = elastic_event_dir or os.getenv("AREAL_ELASTIC_EVENT_DIR")
         if directory:
-            from areal.elastic.reconfigurator.observation import EventWriter
+            from areal.elastic.observation import EventWriter
 
             self._events = EventWriter(directory)
 

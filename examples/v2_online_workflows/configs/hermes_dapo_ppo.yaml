@@ -9,8 +9,10 @@
 #   catalog: ${oc.env:AREAL_ELASTIC_CATALOG}
 #   settings: ${oc.env:AREAL_ELASTIC_SETTINGS}
 #   devices: ${oc.decode:${oc.env:AREAL_ELASTIC_DEVICES}}
-# For multiple nodes, use scheduler.type=ray and set cluster.n_nodes.
-# Set actor.gpu_devices and rollout.gpu_devices to disjoint lists of pool indices.
+# The default v0 policy starts with the Actor and Rollout backends below.
+# The trainer assigns initial GPU slots from the pool for each role that
+# omits gpu_devices. Explicit GPU lists select that role's starting devices.
+# For multiple nodes use scheduler.type=ray and set cluster.n_nodes.
 # External timed producers call EpisodeClient.record_arrival(id, time.time())
 # at enqueue, before handing the request to a concurrency-limited worker.
 experiment_name: hermes-dapo-ppo

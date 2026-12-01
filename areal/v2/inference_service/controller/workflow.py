@@ -76,7 +76,7 @@ class InferenceServiceWorkflow(RolloutWorkflow):
         self.min_usable_group_size = min_usable_group_size
         self._elastic_events = None
         if elastic_event_dir is not None:
-            from areal.elastic.reconfigurator.observation import EventWriter
+            from areal.elastic.observation import EventWriter
 
             self._elastic_events = EventWriter(elastic_event_dir)
 

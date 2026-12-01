@@ -11,7 +11,8 @@ from pathlib import Path
 from threading import Lock
 from uuid import uuid4
 
-from .evaluator.workload import (
+from areal.elastic.autopilot.observation import observation
+from areal.elastic.modeling.workload import (
     EpisodeView,
     OnlineObservation,
     Turn,
@@ -65,6 +66,15 @@ class LiveObservation:
                         self.ready[row["session_id"]] = row["at"]
                     self.offsets[path] = stream.tell()
 
+    def offered_times(self, at):
+        """Return offered times relative to the first observed arrival."""
+        self._read()
+        if not self.arrivals:
+            return None
+        if self.origin is None:
+            self.origin = min(self.arrivals.values())
+        return at - self.origin, (t - self.origin for t in self.arrivals.values())
+
     def snapshot(self, version, *, at=None):
         at = time.time() if at is None else at
         self._read()
@@ -110,6 +120,47 @@ class LiveObservation:
             )
         return OnlineObservation(
             at - self.origin, tuple(episodes), version, version, False, False
+        )
+
+    def progress(self, key, view, consumed):
+        sid, at = self.sessions.get(key, (None, None))
+        ends = sorted(
+            call["completed_at"] - self.origin
+            for call in self.calls.get(sid, {}).values()
+            if call["completed_at"] - self.origin <= view.now
+        )
+        waiting = (
+            sid in self.ready
+            and self.ready[sid] - self.origin <= view.now
+            and sid not in consumed
+        )
+        return at - self.origin if at is not None else None, ends, waiting
+
+    def autopilot_observation(
+        self, snapshot, session_ids, initial_layout, events, ttft, tpot
+    ):
+        def requests():
+            for episode in snapshot.episodes:
+                key = episode.episode_id
+                sid, admission = self.sessions.get(key, (None, None))
+                finish = episode.completed_at
+                yield (
+                    key,
+                    self.arrivals[key],
+                    admission,
+                    self.origin + finish if finish is not None else None,
+                    self.calls.get(sid, {}).values(),
+                )
+
+        return observation(
+            snapshot.now,
+            requests(),
+            self.episode_ids(session_ids),
+            initial_layout,
+            events,
+            origin=self.origin,
+            ttft_seconds=ttft,
+            tpot_seconds=tpot,
         )
 
     def episode_ids(self, session_ids):

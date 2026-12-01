@@ -433,3 +433,31 @@ class ModelShape:
             + (1 if self.tied_embeddings else 2) * self.head_parameters
             + self.hidden_size
         )
+
+
+Value = bool | int | float | str | None
+
+
+@dataclass(frozen=True)
+class RoleLayout:
+    backend: str
+    gpus: int
+    options: tuple[tuple[str, Value], ...] = ()
+
+    @property
+    def key(self) -> tuple:
+        return self.backend, self.gpus, repr(self.options)
+
+
+@dataclass(frozen=True)
+class Layout:
+    actor: RoleLayout
+    rollout: RoleLayout
+
+    @property
+    def gpus(self) -> int:
+        return self.actor.gpus + self.rollout.gpus
+
+    @property
+    def key(self) -> tuple:
+        return self.actor.key, self.rollout.key
