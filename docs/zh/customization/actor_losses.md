@@ -78,7 +78,9 @@ mapping 均只读，也不要原地修改其中的 tensor。 返回与 mask 同�
 - 命名 MOPD 使用不可变的 `mopd_behavior_logprobs`，不使用重算后的 PPO logprobs。 命名项的 coefficient 和
   `importance_ratio_cap` kwarg 决定实际目标。 `mopd.loss` 仍决定是否准备教师目标和 RL advantage，但不额外叠加隐式
   loss，也不覆盖命名系数。 使用命名 MOPD 必须启用教师目标；policy 项不能配合纯蒸馏预处理。
-- Score centering 目前仅支持未命名目标；显式命名 loss 会拒绝 `use_score_centering=True`。
+- `actor.use_score_centering: true` 时，内置 `policy` 项沿用未命名 policy 的 score-centered
+  REINFORCE 目标，各项仍可独立配置 support、归一化和系数。使用 actor 的 `rejection_sampling` 设置，以便采样项和共享
+  correction 使用相同的权重规则。Score centering 原有的后端和蒸馏限制继续适用。
 - 显式命名 loss 不支持旧式 `teacher_logp` 和依赖 forward 的 M2PO 选择；原有未命名路径继续支持。
 - tree-packed 训练仅支持 `token_mean`。
 - 独立 process reward loss 路由、efficiency presets 和 turn reward 数据接入不属于本接口。 现有 PRM
