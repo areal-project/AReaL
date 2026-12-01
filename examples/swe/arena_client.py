@@ -1217,6 +1217,28 @@ class ArenaOpenAPIClient:
         launch_payload: Any,
         task_id: str,
     ) -> None:
+        """Keep the HTTP client alive until this launch's bounded cleanup finishes."""
+        cleanup = asyncio.create_task(
+            self._request_job_cancellation(client, launch_payload, task_id)
+        )
+        interrupted: asyncio.CancelledError | None = None
+        while not cleanup.done():
+            try:
+                await asyncio.shield(cleanup)
+            except asyncio.CancelledError as exc:
+                # Pruning and worker shutdown can both cancel the same waiter.
+                # Rejoin the existing cleanup before propagating cancellation.
+                interrupted = exc
+        cleanup.result()
+        if interrupted is not None:
+            raise interrupted
+
+    async def _request_job_cancellation(
+        self,
+        client: httpx.AsyncClient,
+        launch_payload: Any,
+        task_id: str,
+    ) -> None:
         """Best-effort, bounded cleanup of this launch's single-task job.
 
         Never scan an experiment or cancel by shared model name: other workflows

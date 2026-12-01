@@ -376,6 +376,58 @@ async def test_legacy_launch_resolves_job_using_exact_task(monkeypatch):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "cancel_again", [False, True], ids=["prune", "prune-and-shutdown"]
+)
+async def test_cancellation_during_job_lookup_finishes_remote_cleanup(
+    cancel_again: bool,
+):
+    """Pruning during job lookup must still cancel the owned job."""
+    lookup_started = asyncio.Event()
+    release_lookup = asyncio.Event()
+    requests = []
+
+    async def handle(request):
+        path = request.url.path
+        requests.append((request.method, path))
+        if path.endswith("/launch_one_task"):
+            return httpx.Response(202, json={"task_id": "task-1", "status": "PENDING"})
+        if path.endswith("/result"):
+            return httpx.Response(400)  # Poll failure starts cleanup.
+        if path == "/openapi/v1/tasks/task-1":
+            lookup_started.set()
+            await release_lookup.wait()
+            return httpx.Response(
+                200, json={"task_id": "task-1", "job_id": "owned-job"}
+            )
+        assert path == "/openapi/v1/jobs/owned-job/cancel"
+        return httpx.Response(200, json={"cancelled_tasks": 1})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as http:
+        member = asyncio.create_task(_launch(_client(), http))
+        try:
+            await asyncio.wait_for(lookup_started.wait(), 2)
+            member.cancel()
+            if cancel_again:
+                # Deliver pruning before the shutdown cancellation.
+                await asyncio.sleep(0)
+                member.cancel()
+        finally:
+            release_lookup.set()
+            (outcome,) = await asyncio.wait_for(
+                asyncio.gather(member, return_exceptions=True), 2
+            )
+
+    assert requests == [
+        ("POST", "/openapi/v1/streams/stream-1/launch_one_task"),
+        ("GET", "/openapi/v1/tasks/task-1/result"),
+        ("GET", "/openapi/v1/tasks/task-1"),
+        ("POST", "/openapi/v1/jobs/owned-job/cancel"),
+    ]
+    assert isinstance(outcome, asyncio.CancelledError)
+
+
+@pytest.mark.asyncio
 async def test_cleanup_retries_transient_arena_failure(monkeypatch):
     """An idempotent cancellation can recover within the existing retry budget."""
     cancellations = 0
