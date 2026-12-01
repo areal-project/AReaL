@@ -586,7 +586,7 @@ async def test_stream_attempts_keep_independent_terminal_denominators(workflow):
 async def test_impossible_group_cancels_only_outstanding_arena_jobs(
     workflow, has_finished_jobs
 ):
-    """Prune only live jobs; publish metrics only from finished rollout members."""
+    """Prune only live jobs and retain observed attempts, terminal results, and scores."""
     finished_jobs = {9, 10} if has_finished_jobs else set()
     exporting = asyncio.Event()
     completed = asyncio.Event()
@@ -679,22 +679,28 @@ async def test_impossible_group_cancels_only_outstanding_arena_jobs(
     assert sorted(launched) == list(range(12))
     assert sorted(rejected) == list(range(5))
     assert sorted(cancelled) == sorted(set(range(5, 12)) - finished_jobs)
-    observed = 6 if has_finished_jobs else 5
+    terminal_count = len(rejected) + len(finished_jobs)
     inner.record_group_metrics.assert_not_called()
     consumed = ConsumedMetrics()
     consumed.consume(SimpleNamespace(metrics=metrics, trajectory=None))
     stats = consumed.export()
     for scope in ("rollout", "rollout/stream/s"):
-        assert stats[f"{scope}/task_attempt_count"] == observed
-        assert stats[f"{scope}/task_result_count"] == observed
-        assert stats[f"{scope}/task_attempt/error"] == pytest.approx(5 / observed)
-        assert stats[f"{scope}/task_status/EVAL_FAILED"] == pytest.approx(5 / observed)
-        assert stats[f"{scope}/task_attempt/cancelled"] == 0
+        assert stats[f"{scope}/task_attempt_count"] == len(launched)
+        assert stats[f"{scope}/task_result_count"] == terminal_count
+        assert stats[f"{scope}/task_attempt/error"] == pytest.approx(
+            len(rejected) / len(launched)
+        )
+        assert stats[f"{scope}/task_status/EVAL_FAILED"] == pytest.approx(
+            len(rejected) / terminal_count
+        )
+        assert stats[f"{scope}/task_attempt/cancelled"] == pytest.approx(
+            len(cancelled) / len(launched)
+        )
     assert stats["rollout/incomplete_trajectories"] == 5
     for key in ("rollout/arena_score", "rollout/raw_reward"):
         if has_finished_jobs:
             assert stats[key] == pytest.approx(0.75)
-            assert stats[f"{key}__count"] == 1
+            assert stats[f"{key}__count"] == len(finished_jobs)
         else:
             assert key not in stats
 

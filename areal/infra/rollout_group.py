@@ -4,8 +4,6 @@
 import asyncio
 from collections.abc import Awaitable, Callable
 
-from areal.utils.rollout_metrics import capture_member_metrics
-
 
 async def run_rollout_group(
     run_member: Callable[[int], Awaitable[bool]],
@@ -17,11 +15,8 @@ async def run_rollout_group(
     pruned: set[int] = set()
 
     async def run(index: int) -> bool:
-        if minimum <= 1:
-            # The last failure is the earliest the group can become unusable.
-            return await run_member(index)
-        with capture_member_metrics(keep=lambda: index not in pruned):
-            return await run_member(index)
+        # Invoke the factory in its member task, including for custom awaitables.
+        return await run_member(index)
 
     tasks = {asyncio.create_task(run(index)): index for index in range(size)}
     pending = set(tasks)

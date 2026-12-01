@@ -226,10 +226,9 @@ and can increase preprocessing memory use.
 
 ### Task failure metrics in W&B
 
-When a training group is pruned, only completed members contribute to its attempt,
-terminal-result and reward scalars. Arena operational metrics count observed operations,
-including launches and cleanup for cancelled members. A pruned group counts as a
-rejected group. Its fixed-size pass@k and slot yields are omitted.
+A pruned group counts as a rejected group. Its fixed-size pass@k and slot yields are
+omitted. Members that already reported a score retain that observation. Members
+cancelled while waiting for a score contribute no reward observation.
 
 Arena task outcomes are recorded once when each agent call finishes, before proxy
 export, zero-reward recovery, or group filtering. Rejected attempts are included when
@@ -237,10 +236,9 @@ their rollout results are consumed to form a training batch; pending attempts be
 a later batch's metric window.
 
 - `rollout/task_attempt_count`: all finished agent calls, including local errors and
-  cancellations unrelated to group pruning.
-  `rollout/task_attempt/{success,error,cancelled}` are fractions of these calls. Success
-  here means the Arena call returned a reward, not that the trajectory was accepted for
-  training.
+  cancellations during group pruning. `rollout/task_attempt/{success,error,cancelled}`
+  are fractions of these calls. Success here means the Arena call returned a reward, not
+  that the trajectory was accepted for training.
 - `rollout/task_result_count`: calls with an observed Arena terminal status.
   `rollout/harness_success` counts `DONE`/`OK`; `rollout/harness_error` counts
   `HARNESS_FAILED`. `rollout/task_error` includes all failed terminal statuses, such as
@@ -250,9 +248,9 @@ a later batch's metric window.
   for unrecognized or missing Harness outcome codes. A model failure recovered as zero
   reward still counts once as its original task failure.
 
-Local timeouts and non-pruning cancellations without a remote terminal result contribute
-only to the call metrics. Reward metrics retain their valid-export denominator, exposed
-as `rollout/reward_sample_count`; they must not be used as the task-failure denominator.
+Local timeouts and cancellations without a remote terminal result contribute only to the
+call metrics. Reward metrics retain their valid-export denominator, exposed as
+`rollout/reward_sample_count`; they must not be used as the task-failure denominator.
 
 Verified model-attributed Harness failures additionally record
 `rollout/harness_error/tool_call_argument_bytes_exceeded` and
