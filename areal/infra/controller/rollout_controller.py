@@ -666,12 +666,20 @@ class RolloutController:
         errors: list[str] = []
 
         # Stop externally reachable/background work before deleting any role.
+        cleanup_steps = []
         if self._server_watchdog is not None:
-            self._server_watchdog.stop()
-        self._stop_proxy_gateway()
+            cleanup_steps.append(("server watchdog stop", self._server_watchdog.stop))
+        cleanup_steps.append(("proxy gateway stop", self._stop_proxy_gateway))
         if self._dispatcher is not None:
-            self._dispatcher.destroy()
-        self._stop_callback_server()
+            cleanup_steps.append(("dispatcher destroy", self._dispatcher.destroy))
+        cleanup_steps.append(("callback server stop", self._stop_callback_server))
+        for name, cleanup in cleanup_steps:
+            try:
+                cleanup()
+            except Exception as exc:
+                # In particular, an OOM here must not skip destroy RPCs: those
+                # cancel pending workflows and their external Arena jobs.
+                errors.append(f"{name}: {exc}")
 
         # Proxy is a logical leaf of rollout. Destroy its engines and workers
         # while the rollout alias still resolves to the actual process owner.

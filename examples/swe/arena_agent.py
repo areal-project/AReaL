@@ -44,6 +44,7 @@ from areal.experimental.openai.tool_call_parser import InvalidToolCallError
 from areal.infra import workflow_context
 from areal.utils import logging, stats_tracker
 from areal.utils.dynamic_import import import_from_string
+from areal.utils.errors import ModelExecutionTimeoutError
 from areal.utils.rollout_metrics import get_arena_stream_name
 
 logger = logging.getLogger("ArenaStreamAgent")
@@ -596,6 +597,7 @@ class ArenaStreamAgentWorkflow:
         self.result_dump_dir = str(
             self.econfig.get("arena_result_dump_dir", "") or ""
         ).strip()
+        self.log_per_task_reward = self.econfig.get("arena_log_per_task_reward", False)
         self.response_validation_policy = self.econfig.get(
             "arena_response_validation_policy", "final_response"
         )
@@ -839,6 +841,11 @@ class ArenaStreamAgentWorkflow:
         This envelope alone is not model attribution: callers must also have
         the proxy's session-scoped InvalidToolCallError and a matching receipt.
         """
+        return cls._is_core_proxy_model_failure(raw, InvalidToolCallError.code)
+
+    @classmethod
+    def _is_core_proxy_model_failure(cls, raw: Any, code: str) -> bool:
+        """Recognize a proxy error envelope; local typed evidence is still required."""
         if not isinstance(raw, dict):
             return False
         outcome = raw.get("outcome")
@@ -857,8 +864,8 @@ class ArenaStreamAgentWorkflow:
             and source in {"provider_stream", "provider_http"}
             and details.get("errorShape") == "object"
             and details.get("errorType") == "invalid_request_error"
-            and details.get("code") in (None, "invalid_tool_json")
-            and details.get("reason") in (None, "invalid_tool_json")
+            and details.get("code") in (None, code)
+            and details.get("reason") in (None, code)
             and details.get("eventType")
             == ("error" if source == "provider_stream" else "http_error")
             and (source != "provider_http" or details.get("httpStatus") == 422)
@@ -872,8 +879,10 @@ class ArenaStreamAgentWorkflow:
             and raw.get("failure") is None
         )
 
-    @staticmethod
-    def _core_terminal_failure_error(receipt: dict[str, Any]) -> dict[str, Any] | None:
+    @classmethod
+    def _core_terminal_failure_error(
+        cls, receipt: dict[str, Any]
+    ) -> dict[str, Any] | None:
         """Validate a completed prefix followed by one failed Core turn."""
         turns = receipt.get("turn_statuses")
         errors = receipt.get("error")
@@ -896,7 +905,15 @@ class ArenaStreamAgentWorkflow:
                 return None
         delivery = receipt.get("delivery")
         if not multiple_turns:
-            if delivery is not None:
+            # Observational runners can report their configured policy without
+            # performing a delivery. Do not accept execution results or failures.
+            if delivery is not None and (
+                not isinstance(delivery, dict)
+                or set(delivery) != {"policy", "independent_blender_reopen"}
+                or delivery["policy"] != "observation_only"
+                or delivery["independent_blender_reopen"] is not False
+                or cls._has_harness_receipt_system_failure(receipt)
+            ):
                 return None
         elif (
             "delivery" not in receipt
@@ -934,7 +951,9 @@ class ArenaStreamAgentWorkflow:
         return terminal_error
 
     @staticmethod
-    def _core_terminal_diagnostics_match(details: Any, *, tool_failure: bool) -> bool:
+    def _core_terminal_diagnostics_match(
+        details: Any, *, tool_failure: bool, model_execution_timeout: bool = False
+    ) -> bool:
         """Reject service hints and bind legacy tool failures to the last turn."""
         if not isinstance(details, dict):
             return False
@@ -947,19 +966,33 @@ class ArenaStreamAgentWorkflow:
             )
         ):
             return False
-        if tool_failure and not (
-            details.get("code") == "invalid_tool_json"
-            or details.get("reason") == "invalid_tool_json"
+        if (
+            model_execution_timeout
+            or tool_failure
+            and not (
+                details.get("code") == "invalid_tool_json"
+                or details.get("reason") == "invalid_tool_json"
+            )
         ):
             # A session flag may refer to an earlier, completed turn. The
             # legacy Core drops our code, so bind its terminal diagnostic
             # to the exact typed proxy error instead of guessing from it.
+            expected_message = (
+                ModelExecutionTimeoutError.message.encode("utf-8")
+                if model_execution_timeout
+                else _PROXY_INVALID_TOOL_JSON_MESSAGE
+            )
+            expected_digest = (
+                hashlib.sha256(expected_message).hexdigest()
+                if model_execution_timeout
+                else _PROXY_INVALID_TOOL_JSON_SHA256
+            )
             if (
                 not isinstance(signals, dict)
-                or signals.get("messageSha256") != _PROXY_INVALID_TOOL_JSON_SHA256
+                or signals.get("messageSha256") != expected_digest
                 or any(
                     type(signals.get(field)) is not int
-                    or signals[field] != len(_PROXY_INVALID_TOOL_JSON_MESSAGE)
+                    or signals[field] != len(expected_message)
                     for field in ("messageBytes", "messageScannedChars")
                 )
             ):
@@ -1041,7 +1074,12 @@ class ArenaStreamAgentWorkflow:
 
     @classmethod
     def _is_core_agent_zero_failure(
-        cls, raw: Any, receipt: Any, *, invalid_tool_json: bool = False
+        cls,
+        raw: Any,
+        receipt: Any,
+        *,
+        invalid_tool_json: bool = False,
+        model_execution_timeout: bool = False,
     ) -> bool:
         """Match the terminal model failure, including completed continuations."""
         message = cls._core_model_zero_failure_message(raw)
@@ -1052,8 +1090,14 @@ class ArenaStreamAgentWorkflow:
             message = cls._core_context_zero_failure_message(raw)
         context_failure = cls._is_structured_context_failure(raw)
         tool_failure = invalid_tool_json and cls._is_core_invalid_tool_json_failure(raw)
+        timeout_failure = model_execution_timeout and cls._is_core_proxy_model_failure(
+            raw, ModelExecutionTimeoutError.code
+        )
         if (
-            message is None and not context_failure and not tool_failure
+            message is None
+            and not context_failure
+            and not tool_failure
+            and not timeout_failure
         ) or not isinstance(receipt, dict):
             return False
         if (
@@ -1064,14 +1108,36 @@ class ArenaStreamAgentWorkflow:
             or receipt.get("summary") != raw["harness"]["summary"]
         ):
             return False
-        if budget_message is not None and cls._has_harness_receipt_system_failure(
-            receipt
-        ):
+        if (
+            budget_message is not None or timeout_failure
+        ) and cls._has_harness_receipt_system_failure(receipt):
             return False
         terminal_error = cls._core_terminal_failure_error(receipt)
         if terminal_error is None:
             return False
         multiple_turns = len(receipt["turn_statuses"]) > 1
+        if timeout_failure:
+            details = raw["outcome"]["details"]
+
+            def label(value: str | None) -> str:
+                return "None" if value is None else f'Some("{value}")'
+
+            expected_message = (
+                "model reported a streaming error "
+                f"(event={details['eventType']}, code={label(details.get('code'))}, "
+                f"type={label(details['errorType'])}, "
+                f"reason={label(details.get('reason'))})"
+            )
+            allowed_messages = {expected_message}
+            if details["eventType"] == "http_error":
+                allowed_messages.update(
+                    {
+                        "model HTTP status 422",
+                        "model HTTP status 422 Unprocessable Entity",
+                    }
+                )
+            if terminal_error["message"] not in allowed_messages:
+                return False
         if (
             message is not None
             and terminal_error["message"] != message
@@ -1082,8 +1148,10 @@ class ArenaStreamAgentWorkflow:
             )
         ):
             return False
-        if (tool_failure or multiple_turns) and _HARNESS_SYSTEM_ERROR_PATTERN.search(
-            terminal_error["message"]
+        if (
+            not timeout_failure
+            and (tool_failure or multiple_turns)
+            and _HARNESS_SYSTEM_ERROR_PATTERN.search(terminal_error["message"])
         ):
             return False
         expected = raw["outcome"]
@@ -1098,8 +1166,12 @@ class ArenaStreamAgentWorkflow:
                 for field in ("code", "class", "source", "details")
             ):
                 return False
-        return not multiple_turns or cls._core_terminal_diagnostics_match(
-            expected.get("details"), tool_failure=tool_failure
+        return not (
+            multiple_turns or timeout_failure
+        ) or cls._core_terminal_diagnostics_match(
+            expected.get("details"),
+            tool_failure=tool_failure,
+            model_execution_timeout=timeout_failure,
         )
 
     @staticmethod
@@ -1489,6 +1561,7 @@ class ArenaStreamAgentWorkflow:
         *,
         context_overflow: bool = False,
         invalid_tool_json: bool = False,
+        model_execution_timeout: bool = False,
     ) -> bool:
         """Select one result family, then apply only that family's admission rules."""
         result = error.result
@@ -1528,7 +1601,10 @@ class ArenaStreamAgentWorkflow:
             and result is not None
             and result.score == 0.0
             and cls._is_core_agent_zero_failure(
-                raw, error.harness_result, invalid_tool_json=invalid_tool_json
+                raw,
+                error.harness_result,
+                invalid_tool_json=invalid_tool_json,
+                model_execution_timeout=model_execution_timeout,
             )
         ):
             return True
@@ -1574,6 +1650,7 @@ class ArenaStreamAgentWorkflow:
         context_overflow: bool,
         interaction_count: int,
         invalid_tool_json: bool = False,
+        model_execution_timeout: bool = False,
     ) -> str:
         """Retain model-attributed failures using the identified Harness format.
 
@@ -1593,6 +1670,7 @@ class ArenaStreamAgentWorkflow:
                 error,
                 context_overflow=context_overflow,
                 invalid_tool_json=invalid_tool_json,
+                model_execution_timeout=model_execution_timeout,
             )
         ):
             return "model_failure_zero"
@@ -1706,14 +1784,16 @@ class ArenaStreamAgentWorkflow:
             )
         try:
             _record_arena_metrics(**metrics)
-            if result is not None and result.score is not None:
+            if (
+                self.log_per_task_reward
+                and result is not None
+                and result.score is not None
+            ):
                 data_id = str(data.get("data_id") or "").strip()
-            else:
-                data_id = ""
-            if data_id:
-                stats_tracker.get("debug").scalar(
-                    **{f"task/{data_id}/raw_reward": result.score}
-                )
+                if data_id:
+                    stats_tracker.get("debug").scalar(
+                        **{f"task/{data_id}/raw_reward": result.score}
+                    )
             _record_arena_domain_reward(reward, arena_task_type)
         finally:
             self._task_result.set(None)
@@ -1766,7 +1846,18 @@ class ArenaStreamAgentWorkflow:
     def get_session_metadata(self, data: dict[str, Any]) -> dict[str, Any]:
         """Supply generation defaults for requests that omit these fields."""
         del data
-        return {"generation_args": dict(self.gen_args)} if self.gen_args else {}
+        metadata = {"generation_args": dict(self.gen_args)} if self.gen_args else {}
+        auxiliary_prompts = self.econfig.get("arena_auxiliary_system_prompts", [])
+        if auxiliary_prompts:
+            if not isinstance(auxiliary_prompts, list) or any(
+                not isinstance(prompt, str) or not prompt
+                for prompt in auxiliary_prompts
+            ):
+                raise ValueError(
+                    "Arena auxiliary system prompts must be nonempty strings"
+                )
+            metadata["auxiliary_system_prompts"] = list(auxiliary_prompts)
+        return metadata
 
     async def record_failure_disposition(
         self,
@@ -2002,8 +2093,8 @@ class ArenaStreamAgentWorkflow:
         async def audit_incomplete_task(status: str) -> None:
             if not launched_task_id:
                 return
-            # TODO(agent): call Arena task cancellation here once a supported
-            # endpoint is present in the published OpenAPI schema.
+            # The client cancels the launched job before propagating a local
+            # cancellation/timeout. Keep the local failure receipt unscored.
             incomplete_result = ArenaTaskResult(
                 task_id=launched_task_id,
                 status=status,
@@ -2183,6 +2274,9 @@ class ArenaStreamAgentWorkflow:
                         is not None
                         or self._is_structured_context_failure(exc.result.raw)
                         or self._is_core_invalid_tool_json_failure(exc.result.raw)
+                        or self._is_core_proxy_model_failure(
+                            exc.result.raw, ModelExecutionTimeoutError.code
+                        )
                     ):
                         try:
                             exc.harness_result = (
