@@ -270,6 +270,71 @@ async def test_proxy_workflow_episode_outcome_env_error_returns_none(monkeypatch
 
 
 @pytest.mark.asyncio
+async def test_proxy_workflow_episode_outcome_ok_rejects_on_proxy_system_error(
+    monkeypatch,
+):
+    client = _FakeProxyClient(system_error=True)
+    client.export_interactions = AsyncMock(
+        return_value={"completion-1": client.interaction}
+    )
+    _patch_proxy_workflow(monkeypatch, client)
+
+    backend = _StubBackend(
+        outcome=EpisodeOutcome(
+            reward=1.0,
+            reason="solved",
+            metrics={"turns": 2.0},
+        )
+    )
+    workflow = OpenAIProxyWorkflow(
+        mode="inline", agent=backend, proxy_addr="http://proxy.local"
+    )
+    monkeypatch.setattr(workflow, "_grant_capacity", AsyncMock())
+    workflow_context.set(WorkflowContext(task_id=11, sample_idx=0, group_size=2))
+    try:
+        result = await workflow.arun_episode(None, {"task_id": "t-ok-sys-err"})
+        exported_stats = stats_tracker.export_all(reset=True)
+    finally:
+        workflow_context.set(WorkflowContext())
+        stats_tracker.export_all(reset=True)
+
+    assert result is None
+    client.export_interactions.assert_not_awaited()
+    assert exported_stats["rollout/turns"] == pytest.approx(2.0)
+
+
+@pytest.mark.asyncio
+async def test_proxy_workflow_episode_outcome_model_error_zero_interactions_records_metrics(
+    monkeypatch,
+):
+    client = _FakeProxyClient(interaction_count=0)
+    _patch_proxy_workflow(monkeypatch, client)
+
+    backend = _StubBackend(
+        outcome=EpisodeOutcome(
+            status="model_error",
+            reason="max_turns",
+            metrics={"turns": 0.0},
+        )
+    )
+    workflow = OpenAIProxyWorkflow(
+        mode="inline", agent=backend, proxy_addr="http://proxy.local"
+    )
+    monkeypatch.setattr(workflow, "_grant_capacity", AsyncMock())
+    workflow_context.set(WorkflowContext(task_id=12, sample_idx=0, group_size=2))
+    try:
+        result = await workflow.arun_episode(None, {"task_id": "t-zero-int"})
+        exported_stats = stats_tracker.export_all(reset=True)
+    finally:
+        workflow_context.set(WorkflowContext())
+        stats_tracker.export_all(reset=True)
+
+    assert result is None
+    assert client.last_reward is None
+    assert exported_stats["rollout/turns"] == pytest.approx(0.0)
+
+
+@pytest.mark.asyncio
 async def test_proxy_workflow_legacy_float_agent_remains_compatible(monkeypatch):
     client = _FakeProxyClient()
     _patch_proxy_workflow(monkeypatch, client)

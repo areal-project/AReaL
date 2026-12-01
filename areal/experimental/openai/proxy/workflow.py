@@ -677,8 +677,7 @@ class OpenAIProxyWorkflow(RolloutWorkflow):
             getattr(proxy_client, "model_execution_timeout", False)
         )
         if episode_outcome is not None and (
-            episode_outcome.status == "env_error"
-            or (episode_outcome.status == "model_error" and proxy_client.system_error)
+            episode_outcome.status == "env_error" or proxy_client.system_error
         ):
             logger.warning(
                 "Env episode rejected with status=%s, reason=%s, "
@@ -785,6 +784,7 @@ class OpenAIProxyWorkflow(RolloutWorkflow):
                 proxy_system_error=float(proxy_client.system_error),
             )
             if proxy_client.interaction_count == 0:
+                self._record_episode_outcome_metrics(episode_outcome)
                 await self._call_agent_hook(
                     "persist_episode_result",
                     data,
@@ -847,6 +847,7 @@ class OpenAIProxyWorkflow(RolloutWorkflow):
                 "Task %s exported no usable interactions; trajectory will be rejected.",
                 task_id,
             )
+            self._record_episode_outcome_metrics(episode_outcome)
             await self._call_agent_hook(
                 "persist_episode_result",
                 data,
