@@ -4,7 +4,7 @@
 import asyncio
 from collections.abc import Awaitable, Callable
 
-from areal.utils import stats_tracker
+from areal.utils.rollout_metrics import capture_member_metrics
 
 
 async def run_rollout_group(
@@ -20,12 +20,8 @@ async def run_rollout_group(
         if minimum <= 1:
             # The last failure is the earliest the group can become unusable.
             return await run_member(index)
-        with stats_tracker.buffer_sample_scalars() as discard_metrics:
-            try:
-                return await run_member(index)
-            finally:
-                if index in pruned:
-                    discard_metrics()
+        with capture_member_metrics(keep=lambda: index not in pruned):
+            return await run_member(index)
 
     tasks = {asyncio.create_task(run(index)): index for index in range(size)}
     pending = set(tasks)

@@ -646,10 +646,11 @@ async def test_impossible_group_cancels_only_outstanding_arena_jobs(
                 if len(rejected) == 4:
                     first_four_done.set()
                 return None
+            workflow.record_episode_metrics(data, reward)
             if workflow_context.get().sample_idx == 9:
                 completed.set()
                 return {"completed": torch.tensor([reward])}
-            # The Arena call already emitted success. Its proxy export is still pending.
+            # The score is recorded, but this member is still closing its session.
             exporting.set()
             await never.wait()
 
@@ -690,6 +691,13 @@ async def test_impossible_group_cancels_only_outstanding_arena_jobs(
         assert stats[f"{scope}/task_status/EVAL_FAILED"] == pytest.approx(5 / observed)
         assert stats[f"{scope}/task_attempt/cancelled"] == 0
     assert stats["rollout/incomplete_trajectories"] == 5
+    for key in ("rollout/arena_score", "rollout/raw_reward"):
+        if has_finished_jobs:
+            assert stats[key] == pytest.approx(0.75)
+            assert stats[f"{key}__count"] == 1
+        else:
+            assert key not in stats
+
     operational = stats_tracker.get("rollout").export()
     for name in ("launch_success", "call_success", "cleanup_success"):
-        assert operational[f"rollout/arena/{name}__count"] == observed
+        assert operational[f"rollout/arena/{name}__count"] == len(launched)

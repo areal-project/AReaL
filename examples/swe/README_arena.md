@@ -226,10 +226,10 @@ and can increase preprocessing memory use.
 
 ### Task failure metrics in W&B
 
-Members cancelled because their group can no longer train contribute no sample scalars,
-including attempt, result, reward and operational success rates. The completed members
-retain their observations globally and per stream. A pruned group counts as a rejected
-group. Its fixed-size pass@k and slot yields are omitted.
+When a training group is pruned, only completed members contribute to its attempt,
+terminal-result and reward scalars. Arena operational metrics count observed operations,
+including launches and cleanup for cancelled members. A pruned group counts as a
+rejected group. Its fixed-size pass@k and slot yields are omitted.
 
 Arena task outcomes are recorded once when each agent call finishes, before proxy
 export, zero-reward recovery, or group filtering. Rejected attempts are included when

@@ -1,12 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 
-from __future__ import annotations
-
 import time
 from collections import defaultdict
-from collections.abc import Callable, Iterator
 from contextlib import contextmanager
-from contextvars import ContextVar
 from dataclasses import dataclass
 from enum import Enum, auto
 from threading import Lock
@@ -41,36 +37,6 @@ class _StatMetadata:
 
 
 MOE_AUX_LOSSES = {}
-
-
-class _SampleScalars:
-    def __init__(self) -> None:
-        self.values: defaultdict[DistributedStatsTracker, list[tuple[str, float]]] = (
-            defaultdict(list)
-        )
-        self.closed = False
-
-
-_sample_scalars: ContextVar[_SampleScalars | None] = ContextVar(
-    "sample_scalars", default=None
-)
-
-
-@contextmanager
-def buffer_sample_scalars() -> Iterator[Callable[[], None]]:
-    """Publish a member's scalars together so pruning can discard its observations."""
-    sample = _SampleScalars()
-    token = _sample_scalars.set(sample)
-    try:
-        yield sample.values.clear
-    finally:
-        sample.closed = True
-        _sample_scalars.reset(token)
-        for tracker, observations in sample.values.items():
-            with tracker.lock:
-                for key, value in observations:
-                    tracker._record_scalar(key, value, None)
-        sample.values.clear()
 
 
 class DistributedStatsTracker:
@@ -165,23 +131,12 @@ class DistributedStatsTracker:
         with self.lock:
             for key, value in kwargs.items():
                 full_key = self._get_full_key(key)
-                self._record_scalar(full_key, value, reduce_group)
-
-    def _record_scalar(
-        self, full_key: str, value: float, reduce_group: dist.ProcessGroup | None
-    ) -> None:
-        # Called under this tracker's lock, with the scope fixed at observation time.
-        if reduce_group is None:
-            sample = _sample_scalars.get()
-            if sample is not None and not sample.closed:
-                sample.values[self].append((full_key, float(value)))
-                return
-            if capture_scalar(full_key, value):
-                return
-        self._set_reduce_type(full_key, ReduceType.SCALAR)
-        self.stats[full_key].append(float(value))
-        if reduce_group is not None:
-            self.reduce_groups[full_key] = reduce_group
+                if reduce_group is None and capture_scalar(full_key, value):
+                    continue
+                self._set_reduce_type(full_key, ReduceType.SCALAR)
+                self.stats[full_key].append(float(value))
+                if reduce_group is not None:
+                    self.reduce_groups[full_key] = reduce_group
 
     def stat(
         self,

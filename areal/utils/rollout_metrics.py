@@ -7,7 +7,7 @@ Group metrics (e.g. pass@k) count groups; episode reward counts recorded episode
 Tensor distributions, operational metrics and proxy PRM keep their existing scopes.
 """
 
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from threading import Lock
@@ -55,6 +55,23 @@ def capture_metrics() -> Iterator[Metrics]:
         yield metrics
     finally:
         _CAPTURE.reset(token)
+
+
+@contextmanager
+def capture_member_metrics(keep: Callable[[], bool]) -> Iterator[None]:
+    """Merge a member's training metrics into the enclosing rollout on completion."""
+    parent = _CAPTURE.get()
+    if parent is None:
+        yield
+        return
+
+    with capture_metrics() as member:
+        try:
+            yield
+        finally:
+            if keep():
+                for key, values in member.items():
+                    parent.setdefault(key, []).extend(values)
 
 
 class _MetricResult(Protocol):
