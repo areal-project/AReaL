@@ -166,6 +166,12 @@ class OpenAIProxyWorkflow(RolloutWorkflow):
         self.r3_num_moe_layers = r3_num_moe_layers
         self.r3_topk = r3_topk
 
+    @property
+    def supports_group_pruning(self) -> bool:
+        # Online sessions belong to external callers. A running process-pool
+        # agent also outlives cancellation of its local waiter.
+        return self.mode == "inline"
+
     def _configure_r3_interactions(
         self,
         interactions: dict[str, InteractionWithTokenLogpReward],

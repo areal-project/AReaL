@@ -165,13 +165,20 @@ class GroupedRolloutWorkflow(RolloutWorkflow):
                 return False
             return bool(result)
 
+        minimum = (
+            self.group_size
+            if self.drop_incomplete_group
+            else self.min_usable_group_size
+        )
+        # A zero pruning threshold waits for every member. The training
+        # eligibility checks below still use the configured minimum.
+        if not getattr(self.workflow, "supports_group_pruning", True):
+            minimum = 0
         try:
             pruned = await run_rollout_group(
                 run_sample,
                 self.group_size,
-                self.group_size
-                if self.drop_incomplete_group
-                else self.min_usable_group_size,
+                minimum,
             )
         except Exception as exc:
             group_error = exc

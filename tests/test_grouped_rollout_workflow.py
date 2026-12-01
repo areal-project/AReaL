@@ -563,3 +563,48 @@ async def test_eight_successes_wait_for_remaining_trainable_members():
     finally:
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["online", "subproc", "inline"])
+async def test_proxy_pruning_respects_member_lifetime(mode, monkeypatch):
+    from areal.experimental.openai.proxy.workflow import OpenAIProxyWorkflow
+
+    class Agent:
+        async def run(self, data):
+            return 0.0
+
+    proxy = OpenAIProxyWorkflow(
+        mode, agent=Agent(), proxy_gateway_addr="http://gateway.invalid"
+    )
+    group = GroupedRolloutWorkflow(proxy, 2, _Logger(), drop_incomplete_group=True)
+    finished = asyncio.Event()
+    first_result = asyncio.get_running_loop().create_future()
+    release = asyncio.Event()
+
+    async def episode(engine, data):
+        if workflow_context.get().sample_idx == 0:
+            first_result.set_result(asyncio.current_task())
+            return None
+        await release.wait()
+        finished.set()
+        return {"slow": _interaction(1.0)}
+
+    finalized = []
+
+    async def finalize(context):
+        finalized.append(finished.is_set())
+
+    monkeypatch.setattr(proxy, "arun_episode", episode)
+    monkeypatch.setattr(proxy, "_afinalize_processor_cache_group", finalize)
+    task = asyncio.create_task(group.arun_episode(None, {}))
+    try:
+        await (await first_result)
+        if mode != "inline":
+            # Schedule release after the group sees the first member finish.
+            asyncio.get_running_loop().call_soon(release.set)
+        assert await asyncio.wait_for(task, 2) is None
+        assert finalized == [mode != "inline"]
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
