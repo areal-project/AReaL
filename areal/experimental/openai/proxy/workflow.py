@@ -426,20 +426,14 @@ class OpenAIProxyWorkflow(RolloutWorkflow):
         )
         if (
             agent_error is None
-            and (
-                proxy_client.context_overflow
-                or invalid_tool_json
-                or model_execution_timeout
-            )
+            and (proxy_client.context_overflow or invalid_tool_json)
             and proxy_client.system_error
         ):
             agent_error = RuntimeError(
                 "Proxy session had a system failure as well as a model failure"
             )
         recoverable_model_failure = not proxy_client.system_error and (
-            proxy_client.context_overflow
-            or invalid_tool_json
-            or model_execution_timeout
+            proxy_client.context_overflow or invalid_tool_json
         )
         if agent_error is not None and not recoverable_model_failure:
             logger.warning(

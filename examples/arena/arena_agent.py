@@ -38,19 +38,42 @@ from examples.arena.arena_reward_mapping import (
 )
 from examples.arena.arena_types import ArenaRewardRefConfig, ArenaStreamConfig
 
-from areal.experimental.openai.finalization import (
-    ResponseValidationPolicy,
-    response_validator_for_policy,
-)
-from areal.experimental.openai.proxy.workflow import HARNESS_OUTCOME_METRIC_CODES
 from areal.experimental.openai.tool_call_parser import InvalidToolCallError
 from areal.infra import workflow_context
 from areal.utils import logging, stats_tracker
 from areal.utils.dynamic_import import import_from_string
 from areal.utils.errors import ModelExecutionTimeoutError
-from areal.utils.rollout_metrics import get_arena_stream_name
 
 logger = logging.getLogger("ArenaStreamAgent")
+
+ResponseValidationPolicy = Literal["final_response", "artifact_reward"]
+HARNESS_OUTCOME_METRIC_CODES = frozenset(
+    {
+        "AGENT_MAX_TURNS_EXCEEDED",
+        "AGENT_RUN_TIMEOUT",
+        "AUTONOMOUS_INCOMPLETE_NO_SHIP",
+        "GAMEAGENT_RUN_FAILED",
+        "INVALID_TOOL_JSON",
+        "LLM_CONTEXT_WINDOW_EXCEEDED",
+        "LLM_RESPONSE_FAILED",
+        "LLM_RESPONSE_TIMEOUT",
+    }
+)
+
+
+def _validate_response_validation_policy(policy: str) -> ResponseValidationPolicy:
+    if policy not in ("final_response", "artifact_reward"):
+        raise ValueError(f"Unknown response validation policy: {policy!r}")
+    return policy
+
+
+def get_arena_stream_name(data: dict[str, Any] | None) -> str | None:
+    """Return the configured Arena stream name, falling back to its stream ID."""
+    if not data:
+        return None
+    name = data.get("arena_stream_name") or data.get("stream_id")
+    return str(name) if name else None
+
 
 _ARENA_SESSION_ID_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,199}$")
 _GAMEAGENT_OUTCOME_CODE_PATTERN = re.compile(
@@ -604,7 +627,7 @@ class ArenaStreamAgentWorkflow:
         self.response_validation_policy = self.econfig.get(
             "arena_response_validation_policy", "final_response"
         )
-        response_validator_for_policy(self.response_validation_policy)
+        _validate_response_validation_policy(self.response_validation_policy)
         self.result_dump_max_bytes = int(
             self.econfig.get("arena_result_dump_max_bytes", 1_000_000)
         )
