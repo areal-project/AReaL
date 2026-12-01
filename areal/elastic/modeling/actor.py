@@ -7,6 +7,7 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass, field, fields, replace
 
+from .actor_step import ActorStepCosts
 from .contracts import ActorConfig, Hardware, ModelShape, ParallelLayout, positive
 from .packing import DispatchConfig, Microbatch, plan_workload
 from .rollout import memory_per_rank
@@ -135,6 +136,17 @@ class Context:
     def owned_parameters(self) -> tuple[float, float]:
         return (self.backend or _MEGATRON).owned_parameters(self)
 
+    def dense_work(self, mb: Microbatch, *, last_stage: bool) -> tuple[float, float]:
+        p = self.config.parallel
+        return _training_dense_work(
+            self.model,
+            self.layers,
+            mb.compute_tokens,
+            p.tp,
+            p.cp,
+            last_stage=last_stage,
+        )
+
 
 def partition_layers(config: ActorConfig, model: ModelShape) -> tuple[int, ...]:
     if config.pipeline_layers is not None:
@@ -250,9 +262,7 @@ class MegatronCosts:
     def forward_cost(self, ctx: Context, mb: Microbatch) -> dict[str, float]:
         m, p, op = ctx.model, ctx.config.parallel, ctx.operators
         t = mb.compute_tokens / (p.tp * p.cp)
-        dense_flops, dense_bytes = _training_dense_work(
-            m, ctx.layers, mb.compute_tokens, p.tp, p.cp, last_stage=ctx.last
-        )
+        dense_flops, dense_bytes = ctx.dense_work(mb, last_stage=ctx.last)
         dense = op.roofline(dense_flops, dense_bytes, "dense")
         moe_params = ctx.layers * m.expert_parameters_per_layer / (p.ep * p.etp)
         moe = (
@@ -461,18 +471,27 @@ def pipeline_time(
 
 
 def _transformer_seconds(
-    ranks, contexts, backend: MegatronCosts, training: bool
+    ranks,
+    contexts,
+    backend: MegatronCosts,
+    training: bool,
+    step_costs: ActorStepCosts | None = None,
 ) -> float:
     forward = [[] for _ in contexts]
     backward = [[] for _ in contexts]
     for s, ctx in enumerate(contexts):
         for index in range(len(ranks[0])):
             parts = []
+            local = replace(ctx, microbatch_index=index, training=training)
             for rank in ranks:
-                local = replace(ctx, microbatch_index=index, training=training)
-                f = backend.forward_cost(local, rank[index])
+                mb = rank[index]
+                if step_costs is not None:
+                    cp = backend.forward_comm(local, mb)["cp"]
+                    parts.append(step_costs.microbatch_seconds(local, mb, cp))
+                    continue
+                f = backend.forward_cost(local, mb)
                 ftime = f["compute"] + f["communication_exposed"]
-                total = backend.execution_cost(local, rank[index], training=training)
+                total = backend.execution_cost(local, mb, training=training)
                 ttime = total["compute"] + total["communication_exposed"]
                 parts.append((ftime, max(0.0, ttime - ftime)))
             forward[s].append(max(v[0] for v in parts))
@@ -583,6 +602,7 @@ class ExpertActorModel:
     efficiency: Efficiency = field(default_factory=Efficiency)
     group_gbps: tuple[tuple[str, float], ...] = ()
     dispatch: DispatchConfig = field(default_factory=DispatchConfig)
+    step_costs: ActorStepCosts | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "group_gbps", tuple(tuple(x) for x in self.group_gbps))
@@ -620,14 +640,22 @@ class ExpertActorModel:
             Context(config, m, op, count, i == 0, i == p.pp - 1, backend=_MEGATRON)
             for i, count in enumerate(partition)
         )
+        step_costs = self.step_costs
+        if step_costs is not None and not step_costs.supports(m, config):
+            step_costs = None
         logprob = (
-            _transformer_seconds(plan.logprob, contexts, _MEGATRON, False)
+            _transformer_seconds(plan.logprob, contexts, _MEGATRON, False, step_costs)
             if plan.logprob
             else 0.0
         )
+        optimizer = max(_MEGATRON.optimizer_update(ctx) for ctx in contexts)
+        if step_costs is not None:
+            optimizer = (
+                step_costs.optimizer_constant + step_costs.optimizer_scale * optimizer
+            )
         train = sum(
-            _transformer_seconds(ranks, contexts, _MEGATRON, True)
-            + max(_MEGATRON.optimizer_update(ctx) for ctx in contexts)
+            _transformer_seconds(ranks, contexts, _MEGATRON, True, step_costs)
+            + optimizer
             for ranks in plan.train
         )
         advantage = (

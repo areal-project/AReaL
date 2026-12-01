@@ -129,6 +129,8 @@ class Microbatch:
     compute_tokens: int
     attention_length_squared: int
     padding_tokens: int
+    # Native THD packing represents a nonempty alignment tail as one sequence.
+    sequence_count: int = 0
 
 
 @dataclass(frozen=True)
@@ -150,7 +152,11 @@ def _pad(lengths: list[int], config: ActorConfig) -> Microbatch:
         raise ValueError("Packed microbatch cannot fit the token limit/layout")
     padding = computed - total
     return Microbatch(
-        sum(lengths), computed, sum(n * n for n in aligned) + padding * padding, padding
+        sum(lengths),
+        computed,
+        sum(n * n for n in aligned) + padding * padding,
+        padding,
+        len(lengths) + int(padding > 0),
     )
 
 

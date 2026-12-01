@@ -15,6 +15,7 @@ from .actor import (
     actor_config,
     publication_seconds,
 )
+from .actor_step import ActorStepCosts
 from .contracts import (
     ActorConfig,
     Hardware,
@@ -204,7 +205,7 @@ def load_profiles(
         if fit_topology is not None and fit_topology != topology:
             raise ValueError("Calibration belongs to another topology")
         if role_calibration_only and (
-            not data or not data.keys() <= {"actor", "rollout"}
+            not data or not data.keys() <= {"actor", "actor_step", "rollout"}
         ):
             raise ValueError("Calibration requires actor or rollout parameters")
         publication = data.pop("publication", None)
@@ -246,7 +247,22 @@ def load_profiles(
                 hardware=hw,
                 rates=replace(rollout_model.rates, network=1.0),
             )
-        if (not data and publication is None and fabric is None) or not data.keys() <= {
+        step = data.pop("actor_step", None)
+        if step is not None:
+            if fit_topology is None:
+                raise ValueError("Actor step calibration requires a topology")
+            if set(step) != {"runtime_revision", "parameters"} or (
+                step["runtime_revision"] != actor_model.runtime_revision
+            ):
+                raise ValueError(
+                    "Actor step calibration must match the Actor backend revision"
+                )
+            actor_model = replace(
+                actor_model, step_costs=ActorStepCosts(**step["parameters"])
+            )
+        if (
+            not data and publication is None and fabric is None and step is None
+        ) or not data.keys() <= {
             "actor",
             "rollout",
         }:
