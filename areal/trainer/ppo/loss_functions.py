@@ -34,10 +34,11 @@ def policy_loss(
     sapo_tau_neg: float = 1.05,
     use_cispo_loss: bool = False,
     use_decoupled_loss: bool = False,
+    use_score_centering: bool = False,
     advantages_key: str = "advantages",
     advantages: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Compute the PPO/SAPO/CISPO surrogate without reduction or teacher terms."""
+    """Compute the configured policy surrogate without reduction or teacher terms."""
     # Teacher objectives are peers in the named interface, never implicit here.
     data = {
         key: value
@@ -55,6 +56,9 @@ def policy_loss(
     if advantages is None:
         advantages = data[advantages_key]
     data["advantages"] = torch.where(mask, advantages.detach(), 0.0)
+    correction = outputs.get("sc_correction") if use_score_centering else None
+    if correction is not None:
+        correction = torch.where(mask, correction, 0.0)
     loss, stat, effective_mask, _ = compute_policy_surrogate(
         torch.where(mask, outputs["logprobs"], 0.0),
         data,
@@ -72,6 +76,8 @@ def policy_loss(
         sapo_tau_neg=sapo_tau_neg,
         use_cispo_loss=use_cispo_loss,
         use_decoupled_loss=use_decoupled_loss,
+        use_score_centering=use_score_centering,
+        sc_correction=correction,
     )
     stats_tracker.denominator(n_valid_tokens=effective_mask.bool())
     stats_tracker.stat(
@@ -81,6 +87,10 @@ def policy_loss(
         dual_clip_ratio=stat["dual_clip_mask"].float(),
         denominator="n_valid_tokens",
     )
+    if correction is not None:
+        stats_tracker.stat(
+            sc_correction=correction.detach().float(), denominator="n_valid_tokens"
+        )
     if "behave_mask" in stat:
         stats_tracker.denominator(n_retained_tokens=stat["behave_mask"])
         stats_tracker.stat(

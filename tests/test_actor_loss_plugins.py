@@ -6,7 +6,7 @@ from unittest.mock import patch
 import pytest
 import torch
 
-from areal.api.cli_args import LossTermConfig, PPOActorConfig
+from areal.api.cli_args import LossTermConfig, PPOActorConfig, RejectionSamplingConfig
 from areal.api.loss import get_named_loss_names
 from areal.trainer.mopd.loss import mopd_loss_fn
 from areal.trainer.ppo.actor import grpo_loss_fn
@@ -554,11 +554,118 @@ def test_custom_support_is_prediction_aligned_and_not_shifted_again():
     torch.testing.assert_close(support, data["selected"], rtol=0, atol=0)
 
 
-def test_named_losses_reject_score_centering():
-    config = _config()
-    config.use_score_centering = True
-    with pytest.raises(ValueError, match="score centering"):
+@pytest.mark.parametrize(
+    "kwargs,match",
+    [
+        ({"use_score_centering": False}, "must match actor.use_score_centering"),
+        (
+            {"rejection_sampling": {"action": "clamp", "upper": 3.0}},
+            "shared correction",
+        ),
+        ({"importance_sampling_level": "sequence"}, "token-wise REINFORCE"),
+        ({"use_sapo_loss": True}, "token-wise REINFORCE"),
+        ({"use_cispo_loss": True, "eps_clip_higher": 0.2}, "token-wise REINFORCE"),
+    ],
+)
+def test_named_score_centering_rejects_incompatible_term_options(kwargs, match):
+    config = PPOActorConfig(
+        backend="fsdp:d1",
+        use_score_centering=True,
+        recompute_logprob=False,
+        rejection_sampling=RejectionSamplingConfig(action="clamp", upper=2.0),
+        losses={"objective": LossTermConfig(implementation="policy", kwargs=kwargs)},
+    )
+    with pytest.raises(ValueError, match=match):
         ActorLoss(config)
+
+
+@pytest.mark.parametrize(
+    "implementation,match",
+    [("entropy", "active named policy"), ("mopd", "distillation")],
+)
+def test_named_score_centering_requires_supported_policy(implementation, match):
+    config = PPOActorConfig(
+        backend="fsdp:d1",
+        use_score_centering=True,
+        recompute_logprob=False,
+        losses={"objective": LossTermConfig(implementation=implementation)},
+    )
+    with pytest.raises(ValueError, match=match):
+        ActorLoss(config)
+
+
+def test_named_score_centering_requires_engine_correction():
+    config = PPOActorConfig(
+        backend="fsdp:d1",
+        use_score_centering=True,
+        recompute_logprob=False,
+        losses={"objective": LossTermConfig(implementation="policy")},
+    )
+    data = _data()
+    (step,) = ActorLoss(config).prepare(data).for_steps([data])
+    with pytest.raises(ValueError, match="score-centering logprob path"):
+        step(data["logprobs"], torch.zeros_like(data["logprobs"]), data)
+
+
+def test_named_icepop_keeps_correction_on_rejected_tokens_and_original_support():
+    # Every sampled score is rejected. The support and version masks still
+    # select correction terms, and the original per-term denominator stays fixed.
+    data = _data()
+    data["policy_version_mask"] = torch.tensor(
+        [[0, 1, 0, 1, 0], [0, 1, 0, 0, 0]] + [[0] * 5] * 2, dtype=torch.bool
+    )
+    subset = torch.zeros_like(data["loss_mask"])
+    subset[0, 1:3] = True
+    subset[1, 1] = True
+    data["subset"] = subset
+    config = PPOActorConfig(
+        backend="fsdp:d1",
+        use_score_centering=True,
+        recompute_logprob=False,
+        rejection_sampling=RejectionSamplingConfig(action="mask", lower=0.5, upper=2.0),
+        losses={
+            "all": LossTermConfig(implementation="policy", coefficient=0.7),
+            "subset": LossTermConfig(
+                implementation="policy",
+                reduction="seq_mean",
+                mask_key="subset",
+                coefficient=0.3,
+            ),
+        },
+    )
+    (step,) = ActorLoss(config).prepare(data).for_steps([data])
+    logprobs = torch.full_like(data["logprobs"], -3.0, requires_grad=True)
+    correction = torch.ones_like(logprobs, requires_grad=True)
+    with patch("areal.trainer.ppo.loss.stats_tracker"):
+        numerators = step(
+            logprobs, torch.zeros_like(logprobs), data, sc_correction=correction
+        )
+    weights = step.loss_weight(data)
+    assert weights["all"] == 9
+    assert weights["subset"] == 2
+    actual = sum(numerators[key] / weights[key] for key in numerators)
+    expected = (
+        0.7
+        * (
+            data["advantages"][0, 1]
+            + data["advantages"][0, 3]
+            + data["advantages"][1, 1]
+        )
+        / 9
+        + 0.3 * (data["advantages"][0, 1] / 2 + data["advantages"][1, 1]) / 2
+    )
+    torch.testing.assert_close(actual, expected, rtol=1e-6, atol=1e-7)
+    grad_logprobs, grad_correction = torch.autograd.grad(actual, (logprobs, correction))
+    expected_correction_grad = torch.zeros_like(grad_correction)
+    expected_correction_grad[0, 1] = data["advantages"][0, 1] * (0.7 / 9 + 0.3 / 4)
+    expected_correction_grad[0, 3] = data["advantages"][0, 3] * (0.7 / 9)
+    expected_correction_grad[1, 1] = data["advantages"][1, 1] * (0.7 / 9 + 0.3 / 2)
+    torch.testing.assert_close(
+        grad_logprobs, torch.zeros_like(logprobs), rtol=0, atol=0
+    )
+    torch.testing.assert_close(
+        grad_correction, expected_correction_grad, rtol=1e-6, atol=1e-7
+    )
 
 
 @pytest.mark.parametrize("implementation", ["policy", "mopd"])

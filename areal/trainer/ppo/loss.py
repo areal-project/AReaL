@@ -26,6 +26,7 @@ from areal.trainer.ppo.loss_reduction import (
 from areal.utils import stats_tracker
 from areal.utils.constants import ProxLogpMethod
 from areal.utils.dynamic_import import import_from_string
+from areal.utils.score_centering import resolve_score_centering_rejection
 
 
 def _bind_loss_function(
@@ -38,7 +39,7 @@ def _bind_loss_function(
     if runtime_names & kwargs.keys():
         raise ValueError("Loss kwargs cannot override outputs, batch, or mask")
     defaults = {}
-    if function in {policy_loss}:
+    if function is policy_loss:
         defaults = {
             name: getattr(config, name)
             for name in (
@@ -53,9 +54,12 @@ def _bind_loss_function(
                 "sapo_tau_neg",
                 "use_cispo_loss",
                 "use_decoupled_loss",
+                "use_score_centering",
             )
         }
     elif function is mopd_loss:
+        if config.use_score_centering:
+            raise ValueError("Score centering with distillation is not supported")
         defaults = {
             # Legacy SAPO does not narrow its teacher support via rejection.
             # Explicit per-term kwargs may still opt into independent filtering.
@@ -68,7 +72,7 @@ def _bind_loss_function(
     if function in {policy_loss, mopd_loss}:
         # These options also control actor-side preprocessing/forward passes.
         # A per-term override cannot silently change the meaning of batch data.
-        for name in ("prox_logp_method", "use_decoupled_loss"):
+        for name in ("prox_logp_method", "use_decoupled_loss", "use_score_centering"):
             if name in options and options[name] != getattr(config, name):
                 raise ValueError(
                     f"Loss {name} must match actor.{name}; it controls batch preparation"
@@ -91,12 +95,28 @@ def _bind_loss_function(
             rejection, RejectionSamplingConfig
         ):
             raise ValueError("Loss rejection_sampling must be a config mapping or None")
-    if function in {policy_loss}:
+    if function is policy_loss:
         if "advantages" in kwargs:
             raise ValueError(
                 "Loss advantages are runtime targets; configure advantages_key instead"
             )
         _validate_policy_options(options)
+        if config.use_score_centering:
+            if (
+                options["use_sapo_loss"]
+                or options["use_cispo_loss"]
+                or options["importance_sampling_level"] != "token"
+            ):
+                raise ValueError(
+                    "Score centering requires a token-wise REINFORCE policy"
+                )
+            if resolve_score_centering_rejection(
+                options["rejection_sampling"]
+            ) != resolve_score_centering_rejection(config.rejection_sampling):
+                raise ValueError(
+                    "Score-centered policy rejection_sampling must match "
+                    "actor.rejection_sampling; the engine computes a shared correction"
+                )
     validation_function = function
     try:
         parameters = signature(function).parameters
@@ -120,7 +140,12 @@ def _bind_loss_function(
 
 def _validate_policy_options(options: dict[str, Any]) -> None:
     """Validate the effective per-term surrogate, not only actor defaults."""
-    for name in ("use_sapo_loss", "use_cispo_loss", "use_decoupled_loss"):
+    for name in (
+        "use_sapo_loss",
+        "use_cispo_loss",
+        "use_decoupled_loss",
+        "use_score_centering",
+    ):
         if not isinstance(options[name], bool):
             raise ValueError(f"Loss {name} must be boolean")
     if options["importance_sampling_level"] not in {"token", "sequence"}:
@@ -297,8 +322,6 @@ class ActorLoss:
 
     def __init__(self, config: PPOActorConfig):
         self.config = config
-        if config.use_score_centering:
-            raise ValueError("Named losses do not support score centering")
         if config.m2_threshold is not None:
             raise ValueError(
                 "Named losses do not support forward-dependent M2PO selection"
@@ -338,6 +361,10 @@ class ActorLoss:
             )
         if not terms:
             raise ValueError("At least one active loss term is required")
+        if config.use_score_centering and not any(
+            term.function.func is policy_loss for term in terms
+        ):
+            raise ValueError("Score centering requires an active named policy term")
         self.terms = tuple(terms)
 
     def prepare(self, data: dict[str, Any], group_sizes=None) -> PreparedActorLoss:

@@ -103,8 +103,11 @@ callback may receive padded or packed tensors and must handle both layouts.
   does not add a second implicit loss or override named coefficients. Enable teacher
   targets when using a named MOPD term. A policy term cannot be combined with
   pure-distillation preprocessing.
-- Score centering is currently supported only by the unnamed objective; explicit named
-  losses reject `use_score_centering=True`.
+- With `actor.use_score_centering: true`, built-in `policy` terms use the same
+  score-centered REINFORCE objective as the unnamed policy. Each term still applies its
+  own support, reduction, and coefficient. Use the actor's `rejection_sampling` settings
+  so the sampled score and the shared correction use the same weights. The existing
+  score-centering restrictions on backends and distillation still apply.
 - Legacy single-teacher `teacher_logp` and forward-dependent M2PO selection are
   unsupported with explicit named losses; their unnamed paths remain available.
 - Tree-packed training supports only `token_mean` terms.
