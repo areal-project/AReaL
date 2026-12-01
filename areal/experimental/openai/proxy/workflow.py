@@ -20,7 +20,7 @@ from areal.utils import logging, stats_tracker
 from areal.utils.perf_tracer import session_context, trace_session
 from areal.utils.stats_tracker import DistributedStatsTracker, ReduceType
 
-from .client_session import OpenAIProxyClient, post_json
+from .client_session import OpenAIProxyClient, post_json_with_retry
 from .server import (
     DEFAULT_ADMIN_API_KEY,
     GRANT_CAPACITY_PATHNAME,
@@ -381,7 +381,11 @@ class OpenAIProxyWorkflow(RolloutWorkflow):
     def _processor_cache_group_id(
         self, context: workflow_context.WorkflowContext
     ) -> str | None:
-        if self.mode == "online" or context.group_size <= 1 or context.task_id is None:
+        if self.mode == "online" or context.group_size <= 1:
+            return None
+        if context.group_execution_id is not None:
+            return context.group_execution_id
+        if context.task_id is None:
             return None
         scope = "eval" if context.is_eval else "train"
         return f"{scope}:{context.task_id}"
@@ -394,16 +398,33 @@ class OpenAIProxyWorkflow(RolloutWorkflow):
         if group_id is None:
             return
 
-        http_session = await workflow_context.get_aiohttp_session()
-        try:
-            await post_json(
+        async def finalize() -> None:
+            http_session = await workflow_context.get_aiohttp_session()
+            await post_json_with_retry(
                 http_session,
-                url=(f"{self.proxy_addr}/{RL_END_PROCESSOR_CACHE_GROUP_PATHNAME}"),
-                payload=ProcessorCacheGroupRequest(group_id=group_id),
+                url=f"{self.proxy_addr}/{RL_END_PROCESSOR_CACHE_GROUP_PATHNAME}",
+                payload=ProcessorCacheGroupRequest(
+                    group_id=group_id,
+                    discard_sessions=context.group_execution_id is not None,
+                ),
                 headers={"Authorization": f"Bearer {self._admin_api_key}"},
             )
+
+        # Keep the worker's bounded cleanup request alive if the parent is
+        # cancelled while waiting for the discarded sessions to be reclaimed.
+        cleanup = asyncio.create_task(finalize())
+        interrupted = None
+        try:
+            while not cleanup.done():
+                try:
+                    await asyncio.shield(cleanup)
+                except asyncio.CancelledError as exc:
+                    interrupted = exc
+            cleanup.result()
         finally:
             self._shared_tensor_resolver.discard(group_id)
+        if interrupted is not None:
+            raise interrupted
 
     def _set_individual_rollout_reward(
         self, interactions: dict[str, InteractionWithTokenLogpReward]

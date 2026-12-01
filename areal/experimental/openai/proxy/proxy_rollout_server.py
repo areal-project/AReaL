@@ -13,12 +13,13 @@ import threading
 import time
 import uuid
 from collections.abc import AsyncGenerator, Iterable, Mapping
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
 import aiohttp
 import uvicorn
 from anthropic.types.message import Message
-from fastapi import Depends, FastAPI, HTTPException, Request
+from fastapi import BackgroundTasks, Depends, FastAPI, HTTPException, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, StreamingResponse
 from openai.types.chat import ChatCompletion, ChatCompletionChunk
@@ -125,11 +126,19 @@ _openai_client: ArealOpenAI | None = None
 _resume_streams: asyncio.Event | None = None
 _prm_runner = None
 
+
+@dataclass
+class _ClosedSessionGroup:
+    closed_at: float = field(default_factory=time.monotonic)
+    pending_backend_closes: set[str] = field(default_factory=set)
+
+
 # Session management
 _session_cache: dict[str, SessionData] = {}
 _session_invalid_tool_errors: dict[str, str] = {}
 _lock = threading.Lock()
 _capacity = 0
+_closed_session_groups: dict[str, _ClosedSessionGroup] = {}
 _last_cleanup_time: float = 0
 _session_timeout_seconds: int = 3600  # Default timeout (overridden by config)
 _processor_cache_registry = ProcessorCacheRegistry()
@@ -571,7 +580,28 @@ def grant_capacity():
 # =============================================================================
 
 
-def _cleanup_stale_sessions() -> list[str]:
+async def _close_group_backends(closed: _ClosedSessionGroup) -> bool:
+    """Remove only acknowledged closes so a competing request or sweep can retry."""
+    with _lock:
+        pending = tuple(closed.pending_backend_closes)
+    if pending:
+        outcomes = await asyncio.gather(
+            *(_engine.close_backend_session(sid) for sid in pending),
+            return_exceptions=True,
+        )
+        with _lock:
+            for sid, outcome in zip(pending, outcomes):
+                if isinstance(outcome, BaseException):
+                    logger.warning(
+                        "Could not close routed session %s: %s", sid, outcome
+                    )
+                else:
+                    closed.pending_backend_closes.discard(sid)
+            return not closed.pending_backend_closes
+    return True
+
+
+def _cleanup_stale_sessions(background_tasks: BackgroundTasks) -> list[str]:
     """Remove stale sessions and orphaned API key mappings.
 
     Called periodically (at most once per minute) during start_session to clean up
@@ -592,12 +622,23 @@ def _cleanup_stale_sessions() -> list[str]:
 
     _last_cleanup_time = current_time
 
+    # Keep the execution fence for one session lifetime, and longer if the
+    # router still owes us a close. Retry those closes after serving the start.
+    cutoff = time.monotonic() - _session_timeout_seconds
+    for group_id, closed in list(_closed_session_groups.items()):
+        if closed.closed_at > cutoff:
+            break
+        if closed.pending_backend_closes:
+            background_tasks.add_task(_close_group_backends, closed)
+        else:
+            del _closed_session_groups[group_id]
+
+    closed_backend_sessions = []
     stale_sessions = []
     for session_id, session_data in _session_cache.items():
         if session_data.is_stale(timeout_seconds=_session_timeout_seconds):
             stale_sessions.append(session_id)
 
-    closed_backend_sessions = []
     for session_id in stale_sessions:
         logger.warning(f"Removing stale session: {session_id}")
         session_data = _session_cache.pop(session_id, None)
@@ -633,7 +674,9 @@ def _cleanup_stale_sessions() -> list[str]:
 
 
 @app.post(f"/{RL_START_SESSION_PATHNAME}", dependencies=[Depends(_require_admin_key)])
-async def start_session(request: StartSessionRequest) -> StartSessionResponse:
+async def start_session(
+    request: StartSessionRequest, background_tasks: BackgroundTasks
+) -> StartSessionResponse:
     """Start a new RL session and allocate a unique session API key.
 
     If ``request.api_key`` is provided, reuse that key instead of generating
@@ -655,11 +698,15 @@ async def start_session(request: StartSessionRequest) -> StartSessionResponse:
 
     with _lock:
         # Periodically cleanup stale sessions
-        closed_backend_sessions = _cleanup_stale_sessions()
+        closed_backend_sessions = _cleanup_stale_sessions(background_tasks)
     for backend_id in closed_backend_sessions:
         await _engine.close_backend_session(backend_id)
 
     with _lock:
+        if request.processor_cache_group_id in _closed_session_groups:
+            raise HTTPException(
+                status_code=410, detail="Rollout group already finalized"
+            )
         if _capacity <= 0:
             raise HTTPException(
                 status_code=429,
@@ -667,9 +714,14 @@ async def start_session(request: StartSessionRequest) -> StartSessionResponse:
             )
 
         # Generate unique session ID
-        idx = 0
-        while (session_id := f"{task_id}-{idx}") in _session_cache:
-            idx += 1
+        if request.processor_cache_group_id is not None:
+            # A retried logical task must not revive an old gateway capability.
+            # Sampling continues to use task_id below.
+            session_id = f"{task_id}-{uuid.uuid4().hex}"
+        else:
+            idx = 0
+            while (session_id := f"{task_id}-{idx}") in _session_cache:
+                idx += 1
 
         # Resolve session API key
         if request.api_key:
@@ -763,10 +815,38 @@ async def end_session(session_id: str = Depends(_require_session_key)):
     f"/{RL_END_PROCESSOR_CACHE_GROUP_PATHNAME}",
     dependencies=[Depends(_require_admin_key)],
 )
-def end_processor_cache_group(request: ProcessorCacheGroupRequest):
-    """Discard processor and shared-tensor state after a rollout group finishes."""
-    _processor_cache_registry.discard(request.group_id)
-    _group_tensor_store_registry.discard(request.group_id)
+async def end_processor_cache_group(request: ProcessorCacheGroupRequest):
+    """Release a drained group's caches and any sessions left without an export."""
+    group_id = request.group_id
+    with _lock:
+        _processor_cache_registry.discard(group_id)
+        _group_tensor_store_registry.discard(group_id)
+        if not request.discard_sessions:
+            return {"message": "success"}
+
+        closed = _closed_session_groups.setdefault(group_id, _ClosedSessionGroup())
+        residual = [
+            session
+            for session in _session_cache.values()
+            if session.processor_cache_group_id == group_id
+        ]
+        for session in residual:
+            # end_session already closed the backend for completed members.
+            if (
+                not session.is_completed
+                and getattr(_engine, "route_client", None) is not None
+            ):
+                _engine.route_client.close_local_session(session.backend_session_id)
+                closed.pending_backend_closes.add(session.backend_session_id)
+            session.finish()
+            session.take_processor_cache_group_id()
+            del _session_cache[session.session_id]
+            _session_invalid_tool_errors.pop(session.session_id, None)
+            _remove_api_keys_for_session(session.session_id)
+
+    # Remote retries carry physical IDs only. The heavy proxy state is gone.
+    if not await _close_group_backends(closed):
+        raise HTTPException(status_code=503, detail="Backend session cleanup pending")
     return {"message": "success"}
 
 
@@ -1255,7 +1335,8 @@ async def _call_client_create(
         # a real HTTP 422 before it starts another model generation.
         if not is_auxiliary:
             with _lock:
-                _session_invalid_tool_errors[session_id] = str(exc)
+                if _session_cache.get(session_id) is session_data:
+                    _session_invalid_tool_errors[session_id] = str(exc)
         logger.warning("Session %s emitted invalid tool JSON", session_id)
         raise
     except ContextLengthExceededError as e:
@@ -1734,6 +1815,9 @@ async def export_trajectories(
 
     # Wait for session to complete (non-blocking, outside lock)
     await session_data.wait_for_finish()
+    with _lock:
+        if _session_cache.get(session_id) is not session_data:
+            raise HTTPException(status_code=410, detail="Session already discarded")
 
     if request.episode_reward is not None and request.style != "concat":
         raise HTTPException(
@@ -1794,9 +1878,11 @@ async def export_trajectories(
                 prm_fallback=0.0
             )
 
-    # Remove session from cache and clean up API key mapping
+    # A cancelled export may finish scoring after its group has been finalized.
     with _lock:
-        _session_cache.pop(session_id, None)
+        if _session_cache.get(session_id) is not session_data:
+            raise HTTPException(status_code=410, detail="Session already discarded")
+        del _session_cache[session_id]
         _session_invalid_tool_errors.pop(session_id, None)
         _remove_api_keys_for_session(session_id)
 

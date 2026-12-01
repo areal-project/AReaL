@@ -11,6 +11,7 @@ import time
 import uuid
 from collections.abc import Callable
 from concurrent.futures import Future
+from dataclasses import replace
 from datetime import datetime
 from logging import Logger
 from threading import Lock
@@ -131,6 +132,7 @@ class GroupedRolloutWorkflow(RolloutWorkflow):
             task_id=parent.task_id,
             group_size=self.group_size,
             processor_cache=shared_processor_cache,
+            group_execution_id=uuid.uuid4().hex,
         )
 
         completed_results: list[Any] = [None] * self.group_size
@@ -140,15 +142,7 @@ class GroupedRolloutWorkflow(RolloutWorkflow):
         pruned: set[int] = set()
 
         async def run_sample(sample_idx: int) -> bool:
-            workflow_context.set(
-                WorkflowContext(
-                    is_eval=group_context.is_eval,
-                    task_id=group_context.task_id,
-                    sample_idx=sample_idx,
-                    group_size=group_context.group_size,
-                    processor_cache=shared_processor_cache,
-                )
-            )
+            workflow_context.set(replace(group_context, sample_idx=sample_idx))
             async with backend_session(engine):
                 result = await self.workflow.arun_episode(engine, data)
             completed_results[sample_idx] = result
