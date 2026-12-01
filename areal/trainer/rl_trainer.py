@@ -910,6 +910,14 @@ class PPOTrainer:
             raise ValueError(f"Total epochs must be positive: {total_epochs}")
         steps_per_epoch = len(self.train_dataloader)
         max_steps = total_epochs * steps_per_epoch
+        # Configure recovery once per trainer so all Ray rollout workers share a generation.
+        if (
+            workflow == "examples.swe.arena_agent.ArenaStreamAgentWorkflow"
+            and config.scheduler.type == "ray"
+        ):
+            from examples.swe.arena_recovery import training_kwargs
+
+            workflow_kwargs = training_kwargs(config.cluster.fileroot, workflow_kwargs)
         workflow_kwargs = self._maybe_inject_r3_workflow_kwargs(
             workflow, workflow_kwargs
         )

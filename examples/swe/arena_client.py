@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import math
 import os
+import ssl
 import time
 import uuid
 from collections.abc import Callable, Mapping
@@ -24,6 +25,14 @@ LLMProtocol = Literal["anthropic", "responses", "chat_completions"]
 
 class ArenaAPIError(RuntimeError):
     """Raised when the Arena OpenAPI returns an invalid or failed response."""
+
+
+class ArenaNotFound(ArenaAPIError):
+    """A resource was absent after the request budget was exhausted."""
+
+
+class ArenaConfigurationError(ArenaAPIError):
+    """Incompatible configured stream or reward reference."""
 
 
 @dataclass(frozen=True)
@@ -132,7 +141,8 @@ def _response_json(response: httpx.Response) -> Any:
         response.raise_for_status()
     except httpx.HTTPStatusError as exc:
         body = response.text[:500]
-        raise ArenaAPIError(
+        error = ArenaNotFound if response.status_code == 404 else ArenaAPIError
+        raise error(
             f"Arena OpenAPI returned HTTP {response.status_code}: {body}"
         ) from exc
     try:
@@ -396,7 +406,9 @@ class ArenaOpenAPIClient:
         timeout: float = 60.0,
         poll_interval: float = 5.0,
         request_retries: int = 3,
+        group_recovery_enabled: bool = False,
     ) -> None:
+        self.group_recovery_enabled = group_recovery_enabled
         self.base_url, self.api_token = resolve_arena_credentials(
             base_url=base_url,
             api_token=api_token,
@@ -971,6 +983,56 @@ class ArenaOpenAPIClient:
                 request_client.close()
         raise AssertionError("unreachable")
 
+    async def probe_stream(self, stream_id: str) -> bool:
+        from areal.infra.workflow_context import get_httpx_client
+        from areal.infra.workflow_executor import WorkflowContractError
+
+        client = await get_httpx_client()
+        if not stream_id:
+            raise WorkflowContractError(
+                "Arena recovery requires the configured stream ID"
+            )
+        url = f"{self.base_url}/openapi/v1/streams/{quote(stream_id, safe='')}"
+        try:
+            async with asyncio.timeout(5.0):
+                response = await client.get(url, headers=self._headers, timeout=5.0)
+        except TimeoutError:
+            return False
+        except (httpx.InvalidURL, httpx.UnsupportedProtocol) as exc:
+            raise WorkflowContractError("Invalid Arena probe URL") from exc
+        except httpx.TransportError as exc:
+            cause = exc
+            while cause is not None:
+                if isinstance(cause, ssl.SSLCertVerificationError):
+                    raise WorkflowContractError(
+                        "Arena probe TLS verification failed"
+                    ) from exc
+                cause = cause.__cause__ or cause.__context__
+            return False
+        if response.status_code in (
+            408,
+            429,
+            500,
+            502,
+            503,
+            504,
+        ) or _is_retryable_response(response, "GET"):
+            return False
+        if response.status_code != 200:
+            raise WorkflowContractError(
+                f"Arena stream probe returned HTTP {response.status_code}; check routing and credentials"
+            )
+        try:
+            stream = _stream_from_payload(response.json())
+        except (ValueError, ArenaAPIError) as exc:
+            raise WorkflowContractError("Invalid Arena stream probe payload") from exc
+        if (
+            stream.get("stream_id") != stream_id
+            or stream.get("status", "ACTIVE") != "ACTIVE"
+        ):
+            raise WorkflowContractError("Arena stream identity or status mismatch")
+        return True
+
     async def _async_request(
         self,
         client: httpx.AsyncClient,
@@ -980,6 +1042,27 @@ class ArenaOpenAPIClient:
         _retry_gateway_timeout: bool = False,
         **kwargs: Any,
     ) -> httpx.Response:
+        if self.group_recovery_enabled:
+            for attempt in range(3):
+                try:
+                    response = await client.request(method, url, **kwargs)
+                except httpx.RequestError as exc:
+                    raise ArenaAPIError("Arena transport failure") from exc
+                if response.status_code != 404:
+                    if (
+                        response.is_error
+                        and method != "DELETE"
+                        and _retry_count is None
+                    ):
+                        _response_json(response)
+                    return response
+                if attempt < 2:
+                    await response.aclose()
+                    await asyncio.sleep(0.25 * (attempt + 1))
+            if method != "DELETE" and _retry_count is None:
+                _response_json(response)
+            return response
+
         retries = self.request_retries if _retry_count is None else _retry_count
         for attempt in range(retries + 1):
             try:
@@ -1262,6 +1345,8 @@ class ArenaOpenAPIClient:
                     headers=self._headers,
                 )
             except ArenaAPIError as exc:
+                if self.group_recovery_enabled:
+                    raise
                 cause = exc.__cause__
                 if not isinstance(
                     cause,
@@ -1285,7 +1370,9 @@ class ArenaOpenAPIClient:
                 # the caller's episode timeout/cancellation still bounds this wait.
                 await asyncio.sleep(self.poll_interval)
                 continue
-            if _is_retryable_result_response(response):
+            if not self.group_recovery_enabled and _is_retryable_result_response(
+                response
+            ):
                 failed_reads += 1
                 if failed_reads & (failed_reads - 1) == 0:
                     logger.warning(

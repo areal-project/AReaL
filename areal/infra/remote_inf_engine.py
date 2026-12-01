@@ -118,6 +118,14 @@ class GroupedRolloutWorkflow(RolloutWorkflow):
     async def arun_episode(
         self, engine: InferenceEngine, data: dict[str, Any]
     ) -> dict[str, Any] | None:
+        recovery = getattr(self.workflow, "__dict__", {}).get("group_recovery")
+        if recovery is None:
+            return await self._run_group_attempt(engine, data, None)
+        return await recovery.run_group(
+            data, lambda attempt: self._run_group_attempt(engine, data, attempt)
+        )
+
+    async def _run_group_attempt(self, engine, data, attempt_id):
         from areal.experimental.openai import InteractionWithTokenLogpReward
         from areal.infra import workflow_context
         from areal.infra.processor_cache import ProcessorCallCache
@@ -130,6 +138,7 @@ class GroupedRolloutWorkflow(RolloutWorkflow):
             task_id=parent.task_id,
             group_size=self.group_size,
             processor_cache=shared_processor_cache,
+            attempt_id=attempt_id,
         )
 
         completed_results: list[Any] = [None] * self.group_size
@@ -143,10 +152,15 @@ class GroupedRolloutWorkflow(RolloutWorkflow):
                     sample_idx=sample_idx,
                     group_size=group_context.group_size,
                     processor_cache=shared_processor_cache,
+                    attempt_id=attempt_id,
                 )
             )
             async with backend_session(engine):
-                result = await self.workflow.arun_episode(engine, data)
+                episode = self.workflow.arun_episode(engine, data)
+                if attempt_id is None:
+                    result = await episode
+                else:
+                    result = await self.workflow.group_recovery.run_slot(data, episode)
             completed_results[sample_idx] = result
             return sample_idx, result
 
@@ -167,7 +181,11 @@ class GroupedRolloutWorkflow(RolloutWorkflow):
         finally:
             try:
                 # Drain cancellation handlers before releasing shared resources.
-                await asyncio.gather(*group_tasks, return_exceptions=True)
+                drained = await asyncio.gather(*group_tasks, return_exceptions=True)
+                if attempt_id is not None:
+                    for outcome in drained:
+                        if isinstance(outcome, WorkflowContractError):
+                            raise outcome
             finally:
                 finalizer = getattr(
                     self.workflow, "_afinalize_processor_cache_group", None
@@ -176,11 +194,17 @@ class GroupedRolloutWorkflow(RolloutWorkflow):
                     try:
                         await finalizer(group_context)
                     except Exception as exc:
+                        if attempt_id is not None:
+                            raise WorkflowContractError(
+                                "Failed to retire Arena attempt resources"
+                            ) from exc
                         self.logger.warning(
                             "Failed to finalize rollout group resources (%s: %s).",
                             type(exc).__name__,
                             exc,
                         )
+        if attempt_id is not None and group_error is not None:
+            raise group_error
         if group_error is None:
             indexed_results.sort(key=lambda item: item[0])
             sample_indices = [sample_idx for sample_idx, _ in indexed_results]
@@ -1003,8 +1027,10 @@ class RemoteInfEngine(InferenceEngine):
                 )
             resolved = self._wrap_openai_agent(workflow, proxy_addr=proxy_addr)
 
-        # Wrap with GroupedRolloutWorkflow if group_size > 1
-        if group_size > 1:
+        if (
+            group_size > 1
+            or getattr(resolved, "__dict__", {}).get("group_recovery") is not None
+        ):
             resolved = GroupedRolloutWorkflow(
                 resolved,
                 group_size,
