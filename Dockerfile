@@ -117,8 +117,9 @@ RUN uv pip -v install --no-build-isolation --no-cache-dir \
 # CUDA 13 moved the CCCL headers (cuda/std/*, thrust, cub) to include/cccl. nvcc adds
 # that path itself, but host-compiled .cpp sources that include CUTLASS (FlashMLA,
 # DeepGEMM, DeepEP) need it on the g++ include path. No-op for CUDA 12, where the
-# directory does not exist.
-ENV CPLUS_INCLUDE_PATH=/usr/local/cuda/include/cccl
+# directory does not exist. Prepend to any inherited value; ${VAR:+:...} avoids a
+# trailing colon when it is unset, which g++ would read as the current directory.
+ENV CPLUS_INCLUDE_PATH=/usr/local/cuda/include/cccl${CPLUS_INCLUDE_PATH:+:${CPLUS_INCLUDE_PATH}}
 
 # FlashMLA (Multi-head Latent Attention for DeepSeek-V3)
 RUN git clone https://github.com/deepseek-ai/FlashMLA.git /flash-mla \

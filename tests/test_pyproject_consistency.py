@@ -4,6 +4,8 @@ import runpy
 from copy import deepcopy
 from pathlib import Path
 
+import pytest
+
 # This metadata checker does not need AReaL's optional training dependencies.
 _Checker = runpy.run_path(
     str(Path(__file__).parents[1] / "areal/tools/check_pyproject_consistency.py")
@@ -92,4 +94,18 @@ def test_shared_index_must_match_even_when_torch_uses_it():
 def test_non_torch_index_must_match():
     a, b = _torch_uv("cu129"), _torch_uv("cu129")
     b["tool"]["uv"]["index"].append({"name": "extra", "url": "https://example.invalid"})
+    assert _Checker("sglang", "vllm").run(a, b) == 1
+
+
+@pytest.mark.parametrize("explicit", [None, False])
+def test_non_explicit_torch_only_index_must_match(explicit):
+    # uv searches a non-explicit index for every package, so a backend-specific
+    # divergence there is not safe even if only escapable packages pin it.
+    a, b = _torch_uv("cu129"), _torch_uv("cu130")
+    for cfg in (a, b):
+        entry = cfg["tool"]["uv"]["index"][0]
+        if explicit is None:
+            del entry["explicit"]
+        else:
+            entry["explicit"] = explicit
     assert _Checker("sglang", "vllm").run(a, b) == 1

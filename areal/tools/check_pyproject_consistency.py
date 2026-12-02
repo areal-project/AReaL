@@ -296,14 +296,23 @@ class _Checker:
         sources_a: dict[str, Any],
         sources_b: dict[str, Any],
     ) -> None:
-        # Indexes used only by escapable packages are backend-specific; all
-        # other indexes must match exactly.
+        # Explicit indexes used only by escapable packages are backend-specific;
+        # all other indexes must match exactly. A non-explicit index is searched
+        # for every package, so it can never be exempt.
         skip_a = self._escapable_only_indexes(sources_a)
         skip_b = self._escapable_only_indexes(sources_b)
         self._cmp_values(
             "tool.uv.index",
-            [e for e in index_a if e.get("name") not in skip_a],
-            [e for e in index_b if e.get("name") not in skip_b],
+            [
+                e
+                for e in index_a
+                if not (e.get("explicit") is True and e.get("name") in skip_a)
+            ],
+            [
+                e
+                for e in index_b
+                if not (e.get("explicit") is True and e.get("name") in skip_b)
+            ],
         )
 
     # ── [tool.uv] (top-level) ──────────────────────────────────────────
