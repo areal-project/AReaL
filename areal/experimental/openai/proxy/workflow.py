@@ -724,14 +724,17 @@ class OpenAIProxyWorkflow(RolloutWorkflow):
         model_execution_timeout = bool(
             getattr(proxy_client, "model_execution_timeout", False)
         )
-        if episode_outcome is not None and (
-            episode_outcome.status == "env_error" or proxy_client.system_error
+        env_error = (
+            episode_outcome is not None and episode_outcome.status == "env_error"
+        )
+        if env_error or (
+            proxy_client.system_error
+            and (episode_outcome is not None or self.group_recovery is not None)
         ):
             logger.warning(
-                "Env episode rejected with status=%s, reason=%s, "
-                "proxy_system_error=%s.",
-                episode_outcome.status,
-                episode_outcome.reason,
+                "Rejecting rollout slot: status=%s, reason=%s, proxy_system_error=%s.",
+                episode_outcome.status if episode_outcome else None,
+                episode_outcome.reason if episode_outcome else None,
                 proxy_client.system_error,
             )
             stats_tracker.get(workflow_context.stat_scope()).scalar(
@@ -739,14 +742,25 @@ class OpenAIProxyWorkflow(RolloutWorkflow):
                 invalid_tool_json=float(invalid_tool_json),
                 proxy_system_error=float(proxy_client.system_error),
             )
+            if agent_error is not None:
+                await self._call_agent_hook(
+                    "record_failure_disposition",
+                    data,
+                    agent_error,
+                    "system_failure_reject",
+                )
             self._record_episode_outcome_metrics(episode_outcome)
             await self._call_agent_hook(
                 "persist_episode_result",
                 data,
                 None,
             )
-            if self.group_recovery is not None and proxy_client.system_error:
-                await self.group_recovery.handle_slot_failure(agent_error, data)
+            if (
+                env_error
+                and not proxy_client.system_error
+                and self.group_recovery is not None
+            ):
+                await self.group_recovery.handle_slot_failure(None, data)
             return None
 
         if (
@@ -775,9 +789,7 @@ class OpenAIProxyWorkflow(RolloutWorkflow):
             )
 
         if self.group_recovery is not None:
-            if proxy_client.system_error or (
-                agent_error is not None and failure_disposition != "model_failure_zero"
-            ):
+            if agent_error is not None and failure_disposition != "model_failure_zero":
                 await self.group_recovery.handle_slot_failure(agent_error, data)
                 return None
             if (

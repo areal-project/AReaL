@@ -645,3 +645,46 @@ async def test_group_recovery_executes_slots_with_one_attempt():
     assert set(await group.arun_episode(None, {})) == {"a", "b"}
     assert attempts == ["attempt-id", "attempt-id"]
     policy.run_group.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_external_cancel_drains_slots_and_survives_retirement_failure():
+    import asyncio
+    from unittest.mock import AsyncMock, Mock
+
+    from areal.infra.group_recovery import GroupRecoveryPolicy
+
+    started = asyncio.Event()
+    drained = asyncio.Event()
+
+    async def run_group(data, run_attempt):
+        workflow.group_recovery = None
+        return await run_attempt("attempt-id")
+
+    async def run_slot(data, episode):
+        try:
+            await episode
+        finally:
+            drained.set()
+
+    async def episode(engine, data):
+        started.set()
+        await asyncio.Future()
+
+    policy = Mock(spec=GroupRecoveryPolicy)
+    policy.run_group.side_effect = run_group
+    policy.run_slot.side_effect = run_slot
+    workflow = _ListWorkflow([])
+    workflow.arun_episode = episode
+    workflow.group_recovery = policy
+    workflow._afinalize_processor_cache_group = AsyncMock(
+        side_effect=OSError("proxy closed")
+    )
+    group = GroupedRolloutWorkflow(workflow, 1, Mock())
+    task = asyncio.create_task(group.arun_episode(None, {}))
+    await asyncio.wait_for(started.wait(), timeout=2)
+    task.cancel("trainer stopping")
+    with pytest.raises(asyncio.CancelledError, match="trainer stopping"):
+        await task
+    assert drained.is_set()
+    workflow._afinalize_processor_cache_group.assert_awaited_once()

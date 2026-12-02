@@ -123,12 +123,13 @@ class GroupedRolloutWorkflow(RolloutWorkflow):
     ) -> dict[str, Any] | None:
         recovery = group_recovery_for(self.workflow)
         if recovery is None:
-            return await self._run_group_attempt(engine, data, None)
+            return await self._run_group_attempt(engine, data, None, None)
         return await recovery.run_group(
-            data, lambda attempt: self._run_group_attempt(engine, data, attempt)
+            data,
+            lambda attempt: self._run_group_attempt(engine, data, attempt, recovery),
         )
 
-    async def _run_group_attempt(self, engine, data, attempt_id):
+    async def _run_group_attempt(self, engine, data, attempt_id, recovery):
         from areal.experimental.openai import InteractionWithTokenLogpReward
         from areal.infra import workflow_context
         from areal.infra.processor_cache import ProcessorCallCache
@@ -153,15 +154,15 @@ class GroupedRolloutWorkflow(RolloutWorkflow):
         pruned: set[int] = set()
 
         async def run_sample(sample_idx: int) -> bool:
-            workflow_context.set(replace(group_context, sample_idx=sample_idx))
             nonlocal contract_error
+            workflow_context.set(replace(group_context, sample_idx=sample_idx))
             try:
                 async with backend_session(engine):
                     episode = self.workflow.arun_episode(engine, data)
-                    if attempt_id is None:
+                    if recovery is None:
                         result = await episode
                     else:
-                        result = await self.workflow.group_recovery.run_slot(data, episode)
+                        result = await recovery.run_slot(data, episode)
             except WorkflowContractError as exc:
                 # The group runner also drains siblings cancelled during pruning.
                 contract_error = exc
@@ -195,12 +196,16 @@ class GroupedRolloutWorkflow(RolloutWorkflow):
         # eligibility checks below still use the configured minimum.
         if not getattr(self.workflow, "supports_group_pruning", True):
             minimum = 0
+        cancelled = False
         try:
             pruned = await run_rollout_group(
                 run_sample,
                 self.group_size,
                 minimum,
             )
+        except asyncio.CancelledError:
+            cancelled = True
+            raise
         except Exception as exc:
             group_error = exc
         finally:
@@ -209,8 +214,10 @@ class GroupedRolloutWorkflow(RolloutWorkflow):
                 try:
                     await finalizer(group_context)
                 except Exception as exc:
-                    if attempt_id is not None:
-                        raise WorkflowContractError("Failed to retire rollout attempt resources") from exc
+                    if recovery is not None and not cancelled:
+                        raise WorkflowContractError(
+                            "Failed to retire rollout attempt resources"
+                        ) from exc
                     self.logger.warning(
                         "Failed to finalize rollout group resources (%s: %s).",
                         type(exc).__name__,
