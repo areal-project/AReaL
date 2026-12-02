@@ -17,9 +17,13 @@ async def test_recovery_clock_pauses_only_during_confirmed_outage(tmp_path):
     try:
         await asyncio.sleep(0.08)
         assert not wait.done()
-        clock.write_text('{"generation": 2, "paused": false}')
+        published = tmp_path / "next"
+        published.write_text('{"generation": 2, "paused": false}')
+        published.replace(clock)
+        done, _ = await asyncio.wait({wait}, timeout=1)
+        assert wait in done
         with pytest.raises(TimeoutError):
-            await asyncio.wait_for(wait, 1)
+            await wait
     finally:
         future.cancel()
         wait.cancel()
