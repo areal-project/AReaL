@@ -663,7 +663,9 @@ def test_programmatic_trainer_workflow_scope(tmp_path, as_string):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("failure", ["isolated", "permission", "retirement", "backend"])
+@pytest.mark.parametrize(
+    "failure", ["isolated", "permission", "retirement", "backend", "proxy"]
+)
 async def test_single_failure_boundary_after_eleven_successes(
     build, monkeypatch, failure
 ):
@@ -687,8 +689,14 @@ async def test_single_failure_boundary_after_eleven_successes(
 
     monkeypatch.setattr(remote_inf_engine, "backend_session", backend_scope)
 
+    if failure == "proxy":
+        failed_slot = property(lambda self: workflow_context.get().sample_idx == 11)
+        monkeypatch.setattr(Session, "system_error", failed_slot)
+        monkeypatch.setattr(Session, "context_overflow", failed_slot)
+
     async def api(request):
         if request.url.path.endswith("/streams/s"):
+            assert failure != "proxy", "Proxy failures must not probe Arena"
             return httpx.Response(200, json={"stream_id": "s"})
         slot = workflow_context.get().sample_idx
         if slot == 11:
@@ -706,7 +714,7 @@ async def test_single_failure_boundary_after_eleven_successes(
                 "retirement"
             )
         episode = group.arun_episode(None, {"stream_id": "s"})
-        if failure == "isolated":
+        if failure in ("isolated", "proxy"):
             assert len(await episode) == 11
         elif failure == "backend":
             with pytest.raises(WorkflowContractError, match="complete or retire"):
