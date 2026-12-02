@@ -476,9 +476,6 @@ class RemotevLLMEngine(InferenceEngine):
         """Wait for a specified number of requests to complete."""
         return self._engine.wait(count, timeout, raise_timeout)
 
-    def ready_task_ids(self, task_ids: list[int]) -> list[int]:
-        return self._engine.ready_task_ids(task_ids)
-
     def get_rollout_result(
         self, task_id: int, timeout: float | None = None, raise_timeout: bool = True
     ) -> dict[str, Any] | None:

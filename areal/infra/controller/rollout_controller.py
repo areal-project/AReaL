@@ -42,7 +42,6 @@ from areal.infra.rpc.rtensor import flatten_shard_ids
 from areal.infra.rpc.serialization import deserialize_value
 from areal.infra.scheduler.exceptions import (
     LauncherFailedError,
-    SchedulerError,
     WorkerFailedError,
 )
 from areal.infra.utils.concurrent import run_async_task
@@ -69,8 +68,6 @@ from ..workflow_executor import (
 )
 
 logger = logging.getLogger("RolloutController")
-
-_CALLBACK_POLL_INTERVAL_SECONDS = 30.0
 
 
 def _merge_worker_stats(
@@ -230,9 +227,6 @@ class RolloutController:
         # Task completion futures
         self._pending_futures: dict[int, asyncio.Future] = {}
         self._futures_lock = threading.Lock()
-        # Owned by the dispatcher's asyncio loop, keyed by worker and engine.
-        self._callback_waiters: dict[tuple[str, str], set[int]] = {}
-        self._callback_pollers: dict[tuple[str, str], asyncio.Task[None]] = {}
         self._stop_worker_monitor: Callable[[], None] | None = None
 
         # Proxy worker management (for AgentWorkflow support)
@@ -1111,91 +1105,8 @@ class RolloutController:
         """Resolve a pending future with the task result."""
         with self._futures_lock:
             future = self._pending_futures.pop(task_id, None)
-        if future is not None:
-
-            def resolve():
-                if not future.done():
-                    future.set_result(None)
-
-            future.get_loop().call_soon_threadsafe(resolve)
-
-    async def _poll_rollout_callbacks(
-        self, worker_id: str, engine_name: str, task_ids: set[int]
-    ) -> None:
-        while True:
-            await asyncio.sleep(_CALLBACK_POLL_INTERVAL_SECONDS)
-            try:
-                ready = await self.scheduler.async_call_engine(
-                    worker_id,
-                    "ready_task_ids",
-                    engine_name=engine_name,
-                    task_ids=list(task_ids),
-                    http_timeout=min(self.config.request_timeout, 5.0),
-                    max_retries=1,
-                )
-            except (WorkerFailedError, LauncherFailedError):
-                raise
-            except (SchedulerError, TimeoutError) as exc:
-                logger.warning(
-                    "Rollout completion probe failed on %s: %s", worker_id, exc
-                )
-                continue
-            for task_id in ready:
-                self._resolve_task_future(task_id)
-
-    async def _wait_for_rollout_callback(
-        self, worker_id: str, engine_name: str, task_id: int, future: asyncio.Future
-    ) -> None:
-        if self._stop_worker_monitor is None:
-            await asyncio.wait_for(future, timeout=self.config.request_timeout)
-            return
-
-        # Most tasks arrive through the callback. Share one read-only fallback
-        # per engine for tasks whose callback route is unavailable.
-        if future.done():
-            return
-        key = (worker_id, engine_name)
-        task_ids = self._callback_waiters.setdefault(key, set())
-        task_ids.add(task_id)
-        try:
-            while True:
-                poller = self._callback_pollers.get(key)
-                if poller is None:
-                    poller = asyncio.create_task(
-                        self._poll_rollout_callbacks(worker_id, engine_name, task_ids)
-                    )
-                    self._callback_pollers[key] = poller
-                done, _ = await asyncio.wait(
-                    (future, poller), return_when=asyncio.FIRST_COMPLETED
-                )
-                if poller in done:
-                    is_current = self._callback_pollers.get(key) is poller
-                    if is_current:
-                        del self._callback_pollers[key]
-                    # During normal operation this loop runs until the last waiter
-                    # leaves. If it exits unexpectedly, existing waiters rearm it.
-                    if not poller.cancelled():
-                        try:
-                            poller.result()
-                        except (WorkerFailedError, LauncherFailedError):
-                            raise
-                        except Exception:
-                            if is_current:
-                                logger.exception(
-                                    "Rollout callback poller exited on %s", worker_id
-                                )
-                if future in done:
-                    await future
-                    return
-        finally:
-            if not future.done():
-                future.cancel()
-            task_ids.remove(task_id)
-            if not task_ids:
-                del self._callback_waiters[key]
-                poller = self._callback_pollers.pop(key, None)
-                if poller is not None:
-                    poller.cancel()
+        if future:
+            future.get_loop().call_soon_threadsafe(future.set_result, None)
 
     def _collective_rpc(self, method: str, *args, **kwargs) -> list[Any]:
         return run_async_task(self._collective_rpc_async, method, *args, **kwargs)
@@ -1361,9 +1272,8 @@ class RolloutController:
 
                 assert task_id == engine_task_id, (task_id, engine_task_id)
 
-                await self._wait_for_rollout_callback(
-                    worker.id, engine_name, task_id, future
-                )
+                # Wait for callback to resolve the future
+                await asyncio.wait_for(future, timeout=self.config.request_timeout)
 
                 # Fetch the result
                 result = await self.scheduler.async_call_engine(
