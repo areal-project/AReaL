@@ -17,6 +17,7 @@ import torch
 from areal.api import RolloutWorkflow
 from areal.api.env_api import EpisodeOutcome, ProxyEndpoint
 from areal.infra import workflow_context
+from areal.infra.group_recovery import group_recovery_for
 from areal.utils import logging, stats_tracker
 from areal.utils.perf_tracer import session_context, trace_session
 from areal.utils.stats_tracker import DistributedStatsTracker, ReduceType
@@ -187,6 +188,7 @@ class OpenAIProxyWorkflow(RolloutWorkflow):
 
         self.mode = mode
         self.agent = agent
+        self.group_recovery = group_recovery_for(agent)
         self.proxy_addr = proxy_addr
         self._admin_api_key = admin_api_key
         self.discount = discount
@@ -598,6 +600,16 @@ class OpenAIProxyWorkflow(RolloutWorkflow):
                     num_turns,
                 )
 
+    @staticmethod
+    async def _assign_rewards(proxy_client, rewards):
+        if isinstance(rewards, dict):
+            for completion_id, reward in rewards.items():
+                await proxy_client.set_reward(completion_id, reward)
+        elif isinstance(rewards, float):
+            await proxy_client.set_last_reward(rewards)
+        else:
+            raise ValueError(f"Invalid reward type: {type(rewards)}")
+
     @session_context()
     async def arun_episode(
         self, engine: TRolloutEngine, data: dict[str, Any]
@@ -611,6 +623,8 @@ class OpenAIProxyWorkflow(RolloutWorkflow):
             if context.sample_idx is not None
             else str(task_id)
         )
+        if context.attempt_id:
+            proxy_task_id = f"{proxy_task_id}:{context.attempt_id}"
         processor_cache_group_id = self._processor_cache_group_id(context)
 
         http_session = await workflow_context.get_aiohttp_session()
@@ -701,17 +715,10 @@ class OpenAIProxyWorkflow(RolloutWorkflow):
                         rewards = episode_outcome.reward
                 else:
                     rewards = raw_result
-
-                # Assign rewards back according to user code output
-                if episode_outcome is not None and episode_outcome.status != "ok":
-                    pass
-                elif isinstance(rewards, dict):
-                    for completion_id, reward in rewards.items():
-                        await proxy_client.set_reward(completion_id, reward)
-                elif isinstance(rewards, float):
-                    await proxy_client.set_last_reward(rewards)
-                else:
-                    raise ValueError(f"Invalid reward type: {type(rewards)}")
+                if self.group_recovery is None and (
+                    episode_outcome is None or episode_outcome.status == "ok"
+                ):
+                    await self._assign_rewards(proxy_client, rewards)
 
         invalid_tool_json = bool(getattr(proxy_client, "invalid_tool_json", False))
         model_execution_timeout = bool(
@@ -738,6 +745,8 @@ class OpenAIProxyWorkflow(RolloutWorkflow):
                 data,
                 None,
             )
+            if self.group_recovery is not None and proxy_client.system_error:
+                await self.group_recovery.handle_slot_failure(agent_error, data)
             return None
 
         if (
@@ -764,6 +773,19 @@ class OpenAIProxyWorkflow(RolloutWorkflow):
                 agent_error,
                 failure_disposition,
             )
+
+        if self.group_recovery is not None:
+            if proxy_client.system_error or (
+                agent_error is not None and failure_disposition != "model_failure_zero"
+            ):
+                await self.group_recovery.handle_slot_failure(agent_error, data)
+                return None
+            if (
+                agent_error is None
+                and (episode_outcome is None or episode_outcome.status == "ok")
+                and not (proxy_client.context_overflow or invalid_tool_json)
+            ):
+                await self._assign_rewards(proxy_client, rewards)
 
         reject_failed_sample = getattr(self.agent, "should_reject_failed_sample", None)
         if (

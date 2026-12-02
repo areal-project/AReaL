@@ -42,6 +42,7 @@ from areal.api.io_struct import (
     WeightUpdateRequests,
 )
 from areal.infra import workflow_context
+from areal.infra.group_recovery import group_recovery_for
 from areal.infra.platforms import current_platform
 from areal.infra.rollout_group import run_rollout_group
 from areal.infra.utils.concurrent import get_executor
@@ -120,6 +121,14 @@ class GroupedRolloutWorkflow(RolloutWorkflow):
     async def arun_episode(
         self, engine: InferenceEngine, data: dict[str, Any]
     ) -> dict[str, Any] | None:
+        recovery = group_recovery_for(self.workflow)
+        if recovery is None:
+            return await self._run_group_attempt(engine, data, None)
+        return await recovery.run_group(
+            data, lambda attempt: self._run_group_attempt(engine, data, attempt)
+        )
+
+    async def _run_group_attempt(self, engine, data, attempt_id):
         from areal.experimental.openai import InteractionWithTokenLogpReward
         from areal.infra import workflow_context
         from areal.infra.processor_cache import ProcessorCallCache
@@ -132,20 +141,31 @@ class GroupedRolloutWorkflow(RolloutWorkflow):
             task_id=parent.task_id,
             group_size=self.group_size,
             processor_cache=shared_processor_cache,
-            attempt_id=parent.attempt_id,
+            attempt_id=attempt_id if attempt_id is not None else parent.attempt_id,
             group_execution_id=uuid.uuid4().hex,
         )
 
         completed_results: list[Any] = [None] * self.group_size
         group_error: Exception | None = None
 
+        contract_error: WorkflowContractError | None = None
         unscored_slots: set[int] = set()
         pruned: set[int] = set()
 
         async def run_sample(sample_idx: int) -> bool:
             workflow_context.set(replace(group_context, sample_idx=sample_idx))
-            async with backend_session(engine):
-                result = await self.workflow.arun_episode(engine, data)
+            nonlocal contract_error
+            try:
+                async with backend_session(engine):
+                    episode = self.workflow.arun_episode(engine, data)
+                    if attempt_id is None:
+                        result = await episode
+                    else:
+                        result = await self.workflow.group_recovery.run_slot(data, episode)
+            except WorkflowContractError as exc:
+                # The group runner also drains siblings cancelled during pruning.
+                contract_error = exc
+                raise
             completed_results[sample_idx] = result
             if (
                 result
@@ -189,11 +209,18 @@ class GroupedRolloutWorkflow(RolloutWorkflow):
                 try:
                     await finalizer(group_context)
                 except Exception as exc:
+                    if attempt_id is not None:
+                        raise WorkflowContractError("Failed to retire rollout attempt resources") from exc
                     self.logger.warning(
                         "Failed to finalize rollout group resources (%s: %s).",
                         type(exc).__name__,
                         exc,
                     )
+        if attempt_id is not None:
+            if contract_error is not None:
+                raise contract_error
+            if group_error is not None:
+                raise group_error
         results = [
             result if result and index not in pruned else None
             for index, result in enumerate(completed_results)
@@ -1009,8 +1036,7 @@ class RemoteInfEngine(InferenceEngine):
                 )
             resolved = self._wrap_openai_agent(workflow, proxy_addr=proxy_addr)
 
-        # Wrap with GroupedRolloutWorkflow if group_size > 1
-        if group_size > 1:
+        if group_size > 1 or group_recovery_for(resolved) is not None:
             resolved = GroupedRolloutWorkflow(
                 resolved,
                 group_size,
