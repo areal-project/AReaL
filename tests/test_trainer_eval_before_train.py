@@ -158,6 +158,7 @@ def _build_ppo_trainer(events: list[tuple], *, recovered: bool = False):
     trainer = PPOTrainer.__new__(PPOTrainer)
     trainer.mopd_execution_plan = None
     trainer.config = SimpleNamespace(
+        scheduler=SimpleNamespace(type="local"),
         total_train_epochs=1,
         total_train_steps=None,
         rollout=InferenceEngineConfig(agent=None, _version="v1"),
@@ -558,3 +559,50 @@ def test_initial_eval_stats_use_step_zero_before_first_update(monkeypatch):
 
     assert logged_steps == [0, 1]
     assert stats_logger.state_dict() == {"last_commit_step": 1}
+
+
+@pytest.mark.parametrize(
+    "version,scheduler,enabled",
+    [("v1", "ray", True), ("v2", "ray", False), ("v1", "local", False)],
+)
+def test_training_scopes_match_rollout_backend(
+    tmp_path, monkeypatch, version, scheduler, enabled
+):
+    from contextlib import ExitStack
+    from pathlib import Path
+
+    from examples.swe.arena_agent import ArenaStreamAgentWorkflow
+
+    trainer = _build_ppo_trainer([])
+    trainer.config.rollout._version = version
+    trainer.config.scheduler.type = scheduler
+    trainer.config.cluster = SimpleNamespace(fileroot=str(tmp_path))
+    trainer._workflow_scopes = ExitStack()
+    captured = []
+
+    class Captured(Exception):
+        pass
+
+    def capture(workflow, kwargs):
+        captured.append(kwargs)
+        if len(captured) == 2:
+            raise Captured
+        return kwargs
+
+    monkeypatch.setattr(trainer, "_maybe_inject_r3_workflow_kwargs", capture)
+    try:
+        with pytest.raises(Captured):
+            trainer.train(
+                workflow=ArenaStreamAgentWorkflow,
+                eval_workflow="examples.swe.arena_agent.ArenaStreamAgentWorkflow",
+                workflow_kwargs={"timeout": 1},
+                eval_workflow_kwargs={"timeout": 2},
+            )
+        for i, kw in enumerate(captured, 1):
+            assert kw["timeout"] == i
+            assert ("recovery_directory" in kw) == enabled
+            if enabled:
+                assert Path(kw["recovery_directory"]).is_dir()
+    finally:
+        trainer._workflow_scopes.close()
+    assert not list(tmp_path.iterdir())

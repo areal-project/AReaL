@@ -595,3 +595,28 @@ Multiple `arena_streams` entries may share a `stream_id` to run the same dataset
 different Harnesses. Give every entry a unique `name`; sampling weights, Harness
 selection, reward settings, and per-stream metrics use that logical name. Each entry
 contributes its own sampling weight even when its Stream ID is shared.
+
+## Rollout failures during training
+
+For v1 single-controller Ray training, `ArenaStreamAgentWorkflow` coordinates recovery
+across the workers of a training workflow using the shared run filesystem. The trainer
+creates and removes its coordination directory. When supplying `recovery_directory`, use
+a separate writable run directory and manage its lifetime. Local, SPMD, and v2 training
+do not opt into this policy. It recovers an outage while the trainer is alive.
+
+The Qwen 27B recipe requests 12 slots with a minimum of 8. With
+`drop_incomplete_group: false`, only usable slots contribute to reward normalization. A
+model-attributed failure with exportable interactions can contribute a zero; a missing
+resource or empty export contributes no reward. With `drop_incomplete_group: true`, one
+missing slot rejects the group. The configured dynamic filter still runs after group
+admission.
+
+An isolated resource 404 has a three-request budget including the first request. A
+transient result read keeps the known task and polls it again while service probes are
+healthy. A confirmed outage invalidates the attempt, drains owned sessions, and replays
+all slots of the same reserved prompt after recovery. The controller suspends the
+callback deadline during the outage; successful result reads and slot completions can
+renew it during replay. An idle healthy replay still times out. Permission, probe
+configuration, and unrecoverable cleanup errors propagate to the trainer. Gateway
+deployments that mask routing errors as bare 404s must support read-only method
+discovery on the affected route or expose a readable reference result.

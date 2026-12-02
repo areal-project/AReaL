@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -260,7 +261,9 @@ def test_dist_rollout_coordinator_forwards_reward_group_flags(monkeypatch):
         "_broadcast_and_redistribute_trajectories",
         lambda trajectories, preparation_error=None: trajectories,
     )
-    monkeypatch.setattr(dist_rollout.current_platform, "current_device", lambda: "cpu")
+    monkeypatch.setattr(
+        dist_rollout, "current_platform", SimpleNamespace(current_device=lambda: "cpu")
+    )
     monkeypatch.setattr(dist_rollout, "tensor_container_to", lambda data, device: data)
 
     coordinator.prepare_batch(

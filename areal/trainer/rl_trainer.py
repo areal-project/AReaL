@@ -6,6 +6,7 @@ import functools
 import os
 import time
 from collections.abc import Callable
+from contextlib import ExitStack
 from copy import deepcopy
 from typing import TYPE_CHECKING, Any, cast
 
@@ -49,6 +50,7 @@ from areal.infra import (
 from areal.infra.data_service import DataController
 from areal.infra.data_service.controller.config import DataServiceConfig
 from areal.infra.data_service.rdataset import RDataset
+from areal.infra.group_recovery import enter_workflow_scope
 from areal.infra.utils.concurrent import call_maybe_async
 from areal.infra.workflow_executor import (
     MAX_CONSECUTIVE_EMPTY_ROLLOUT_ROUNDS,
@@ -204,6 +206,7 @@ class PPOTrainer:
         train_dataset: Dataset | None = None,
         valid_dataset: Dataset | None = None,
     ):
+        self._workflow_scopes = ExitStack()
         try:
             self._init_impl(config, train_dataset, valid_dataset)
         except Exception:
@@ -910,14 +913,19 @@ class PPOTrainer:
             raise ValueError(f"Total epochs must be positive: {total_epochs}")
         steps_per_epoch = len(self.train_dataloader)
         max_steps = total_epochs * steps_per_epoch
-        # Configure recovery once per trainer so all Ray rollout workers share a generation.
-        if (
-            workflow == "examples.swe.arena_agent.ArenaStreamAgentWorkflow"
-            and config.scheduler.type == "ray"
-        ):
-            from examples.swe.arena_recovery import training_kwargs
-
-            workflow_kwargs = training_kwargs(config.cluster.fileroot, workflow_kwargs)
+        if is_v1_rollout and config.scheduler.type == "ray" and is_single_controller():
+            workflow_kwargs = enter_workflow_scope(
+                self._workflow_scopes,
+                workflow,
+                config.cluster.fileroot,
+                workflow_kwargs,
+            )
+            eval_workflow_kwargs = enter_workflow_scope(
+                self._workflow_scopes,
+                eval_workflow,
+                config.cluster.fileroot,
+                eval_workflow_kwargs,
+            )
         workflow_kwargs = self._maybe_inject_r3_workflow_kwargs(
             workflow, workflow_kwargs
         )
@@ -1465,6 +1473,9 @@ class PPOTrainer:
                     logger.warning(
                         f"{attr}.destroy() failed during close", exc_info=True
                     )
+        scopes = getattr(self, "_workflow_scopes", None)
+        if scopes is not None:
+            scopes.close()
         try:
             perf_tracer.save(force=True)
         except Exception:

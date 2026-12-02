@@ -41,6 +41,7 @@ from areal.api.io_struct import (
     WeightUpdateRequests,
 )
 from areal.infra import workflow_context
+from areal.infra.group_recovery import group_recovery_for
 from areal.infra.platforms import current_platform
 from areal.infra.utils.concurrent import get_executor
 from areal.infra.utils.http import (
@@ -118,7 +119,7 @@ class GroupedRolloutWorkflow(RolloutWorkflow):
     async def arun_episode(
         self, engine: InferenceEngine, data: dict[str, Any]
     ) -> dict[str, Any] | None:
-        recovery = getattr(self.workflow, "__dict__", {}).get("group_recovery")
+        recovery = group_recovery_for(self.workflow)
         if recovery is None:
             return await self._run_group_attempt(engine, data, None)
         return await recovery.run_group(
@@ -196,7 +197,7 @@ class GroupedRolloutWorkflow(RolloutWorkflow):
                     except Exception as exc:
                         if attempt_id is not None:
                             raise WorkflowContractError(
-                                "Failed to retire Arena attempt resources"
+                                "Failed to retire rollout attempt resources"
                             ) from exc
                         self.logger.warning(
                             "Failed to finalize rollout group resources (%s: %s).",
@@ -1027,10 +1028,7 @@ class RemoteInfEngine(InferenceEngine):
                 )
             resolved = self._wrap_openai_agent(workflow, proxy_addr=proxy_addr)
 
-        if (
-            group_size > 1
-            or getattr(resolved, "__dict__", {}).get("group_recovery") is not None
-        ):
+        if group_size > 1 or group_recovery_for(resolved) is not None:
             resolved = GroupedRolloutWorkflow(
                 resolved,
                 group_size,

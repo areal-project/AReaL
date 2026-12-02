@@ -38,6 +38,13 @@ from areal.api.cli_args import (
 )
 from areal.dataset.mopd import MOPD_ROUTE_METADATA_KEY, DatasetRoute
 from areal.infra.backend_router import BackendRouterService
+from areal.infra.group_recovery import (
+    CALLBACK_CLOCK,
+    RecoveryClockError,
+    recovery_clock,
+    replay_progress_path,
+    wait_for_completion,
+)
 from areal.infra.rpc.rtensor import flatten_shard_ids
 from areal.infra.rpc.serialization import deserialize_value
 from areal.infra.utils.concurrent import run_async_task
@@ -1238,13 +1245,25 @@ class RolloutController:
                 proxy_addr = pending_task.proxy_addr
                 if self._proxy_started and proxy_addr is None:
                     proxy_addr = self.get_proxy_addr(rank)
+                worker_kwargs = pending_task.workflow_kwargs
+                clock_path = None
+                if worker_kwargs and CALLBACK_CLOCK in worker_kwargs:
+                    worker_kwargs = worker_kwargs.copy()
+                    clock_path = worker_kwargs.pop(CALLBACK_CLOCK)
+                initial = (0, False, 0)
+                if clock_path:
+                    initial = await asyncio.to_thread(
+                        recovery_clock,
+                        clock_path,
+                        replay_progress_path(clock_path, task_id, pending_task.is_eval),
+                    )
                 engine_task_id = await self.scheduler.async_call_engine(
                     worker.id,
                     "submit",
                     engine_name=engine_name,
                     data=pending_task.data,
                     workflow=pending_task.workflow,
-                    workflow_kwargs=pending_task.workflow_kwargs,
+                    workflow_kwargs=worker_kwargs,
                     should_accept_fn=pending_task.should_accept_fn,
                     should_accept_kwargs=pending_task.should_accept_kwargs,
                     http_timeout=self.config.request_timeout,
@@ -1262,7 +1281,14 @@ class RolloutController:
                 assert task_id == engine_task_id, (task_id, engine_task_id)
 
                 # Wait for callback to resolve the future
-                await asyncio.wait_for(future, timeout=self.config.request_timeout)
+                await wait_for_completion(
+                    future,
+                    self.config.request_timeout,
+                    clock_path,
+                    task_id,
+                    pending_task.is_eval,
+                    initial,
+                )
 
                 # Fetch the result
                 result = await self.scheduler.async_call_engine(
@@ -1298,6 +1324,15 @@ class RolloutController:
                     task_id, None, result["metrics"] if result is not None else None
                 )
 
+            except asyncio.CancelledError:
+                with self._futures_lock:
+                    self._pending_futures.pop(task_id, None)
+                raise
+            except RecoveryClockError as exc:
+                with self._futures_lock:
+                    self._pending_futures.pop(task_id, None)
+                manager.on_rollout_rejected()
+                return WorkflowContractFailure(message=str(exc))
             except TimeoutError:
                 if task_id is not None:
                     with self._futures_lock:

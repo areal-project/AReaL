@@ -110,7 +110,7 @@ async def test_slot_admission(build, successes, code):
         )
     assert all(calls[i] == 1 for i in range(successes))
     assert all(calls[i] == (3 if code == 404 else 1) for i in range(successes, 12))
-    assert bool(calls["probe"]) == (code != 404)
+    assert calls["probe"] >= 1
     if successes == 7:
         normalize.assert_not_called()
         assert result is None
@@ -217,7 +217,7 @@ async def test_poll_404_three_gets_one_launch_one_owned_cancel():
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("status", [401, 403, 404])
+@pytest.mark.parametrize("status", [401, 403])
 async def test_probe_configuration_fails_closed(status, monkeypatch, tmp_path):
     cli = ArenaOpenAPIClient("https://arena.invalid", "test")
     guard = ArenaRecovery(tmp_path, cli)
@@ -270,7 +270,7 @@ async def test_retirement_revokes_only_attempt_and_rejects_late_start_and_export
     store = {"obsolete": owned, "sibling": other}
     monkeypatch.setattr(server, "_session_cache", store)
     monkeypatch.setattr(server, "_session_invalid_tool_errors", {})
-    monkeypatch.setattr(server, "_retired_groups", set())
+    monkeypatch.setattr(server, "_retired_groups", {})
     monkeypatch.setattr(
         server,
         "_session_to_api_key",
@@ -437,3 +437,342 @@ async def test_missing_shared_route_is_repaired_without_admitting_failed_slot():
     await registry._ensure_target_locked(("arena", "proxy"), slot)
     registry._register_target.assert_awaited_once()
     client.llm_proxy_exists_async.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("flag", ["context_overflow", "invalid_tool_json"])
+@pytest.mark.parametrize("has_interaction", [True, False])
+async def test_partial_group_counts_model_zero(
+    build, monkeypatch, flag, has_interaction
+):
+    async def api(req):
+        if req.url.path.endswith("streams/s"):
+            return httpx.Response(200, json={"stream_id": "s"})
+        slot = workflow_context.get().sample_idx
+        if slot < 8:
+            return httpx.Response(200, json={"status": "DONE", "score": 1})
+        return httpx.Response(404)
+
+    monkeypatch.setattr(
+        Session, flag, property(lambda self: workflow_context.get().sample_idx == 7)
+    )
+    if not has_interaction:
+        monkeypatch.setattr(
+            Session,
+            "interaction_count",
+            property(lambda self: int(workflow_context.get().sample_idx != 7)),
+        )
+    async with httpx.AsyncClient(transport=httpx.MockTransport(api)) as http:
+        group = build(http)
+        observed = []
+        normalize = group._normalize_group_rewards
+
+        def record_inputs(results):
+            observed.extend(next(iter(result.values())).reward for result in results)
+            return normalize(results)
+
+        group._normalize_group_rewards = record_inputs
+        out = await group.arun_episode(None, {"stream_id": "s"})
+        if not has_interaction:
+            assert out is None and not observed
+            return
+        assert len(out) == 8
+        assert sorted(observed) == [0] + [1] * 7
+        assert sum(v.rollout_reward < 0 for v in out.values()) == 1
+
+
+@pytest.mark.asyncio
+async def test_poll_503_reads_same_result_without_cancel(build):
+    calls = Counter()
+
+    async def api(req):
+        path = req.url.path
+        calls[path] += 1
+        if path.endswith("/streams/s"):
+            return httpx.Response(200, json={"stream_id": "s"})
+        if path.endswith("/result"):
+            return (
+                httpx.Response(503)
+                if calls[path] == 1
+                else httpx.Response(
+                    200, json={"task_id": "t", "status": "DONE", "score": 1}
+                )
+            )
+        assert path.endswith("/launch_one_task")
+        return httpx.Response(
+            200, json={"task_id": "t", "status": "RUNNING", "job_id": "j"}
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(api)) as http:
+        agent = build(http).workflow.agent
+        agent.client.poll_interval = 0
+        result = await agent.client._launch_and_wait(
+            http, "https://arena.invalid/openapi/v1/streams/s/launch_one_task", {}
+        )
+        assert result.task_id == "t"
+        assert sorted(calls.values()) == [1, 1, 2]
+
+
+@pytest.mark.asyncio
+async def test_global_404_then_recovery_replays_once(build):
+    calls = Counter()
+    healthy = False
+
+    async def api(req):
+        nonlocal healthy
+        path = req.url.path
+        if path == "/openapi/v1/streams":
+            calls["control"] += 1
+            healthy = True
+            return httpx.Response(404)
+        if path.endswith("/streams/s"):
+            return (
+                httpx.Response(200, json={"stream_id": "s"})
+                if healthy
+                else httpx.Response(404)
+            )
+        ctx = workflow_context.get()
+        calls[ctx.attempt_id, ctx.sample_idx] += 1
+        return (
+            httpx.Response(200, json={"status": "DONE", "score": 1})
+            if healthy
+            else httpx.Response(404)
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(api)) as http:
+        group = build(http)
+        out = await asyncio.wait_for(group.arun_episode(None, {"stream_id": "s"}), 5)
+        assert len(out) == 12 and calls.pop("control") == 1
+        assert Counter(calls.values()) == {3: 12, 1: 12}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("transient", [True, False])
+async def test_launch_permission_is_operation_specific(build, transient):
+    calls = Counter()
+
+    async def api(req):
+        calls[req.url.path] += 1
+        if req.url.path.endswith("/streams/s"):
+            return httpx.Response(200, json={"stream_id": "s"})
+        return httpx.Response(
+            403,
+            text="spanner-http-ant-group-watch-all"
+            if transient
+            else "permission denied",
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(api)) as http:
+        group = build(http)
+        if transient:
+            assert await group.arun_episode(None, {"stream_id": "s"}) is None
+            assert calls["/openapi/v1/streams/s"] > 0
+        else:
+            with pytest.raises(WorkflowContractError, match="permission denied"):
+                await group.arun_episode(None, {"stream_id": "s"})
+            assert calls["/openapi/v1/streams/s"] == 0
+
+
+@pytest.mark.asyncio
+async def test_gateway_keepalive_recreates_missing_alias(build):
+    registered = asyncio.Event()
+    calls = []
+
+    async def api(req):
+        calls.append(req.method)
+        if req.method == "PATCH":
+            return httpx.Response(404)
+        assert req.method == "POST"
+        registered.set()
+        return httpx.Response(200, json={"model_name": "stream-areal-test"})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(api)) as http:
+        agent = build(http).workflow.agent
+        agent.registration_probe_interval = 0.01
+        work = asyncio.create_task(
+            agent._maintain_gateway_registration(
+                model_name="stream-areal-test",
+                deployment_id="test",
+                proxy_base_url="http://example.invalid/v1",
+                proxy_api_key="test",
+                protocol="chat_completions",
+                client=http,
+            )
+        )
+        try:
+            await asyncio.wait_for(registered.wait(), 3)
+        finally:
+            work.cancel()
+            await asyncio.gather(work, return_exceptions=True)
+        assert calls == ["PATCH"] * 3 + ["POST"]
+
+
+@pytest.mark.asyncio
+async def test_result_route_outage_while_stream_is_healthy(tmp_path, monkeypatch):
+    calls = Counter()
+
+    def api(req):
+        calls[req.url.path] += 1
+        if req.url.path.endswith("/streams/s"):
+            return httpx.Response(200, json={"stream_id": "s"})
+        assert req.url.path.endswith("/tasks/known/result")
+        return (
+            httpx.Response(404)
+            if calls[req.url.path] == 1
+            else httpx.Response(
+                200, json={"task_id": "known", "status": "DONE", "score": 0}
+            )
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(api)) as http:
+        monkeypatch.setattr(
+            workflow_context, "get_httpx_client", AsyncMock(return_value=http)
+        )
+        guard = ArenaRecovery(
+            tmp_path, ArenaOpenAPIClient("https://arena.invalid", "test")
+        )
+        guard.interval = 0.005
+        guard.client.last_readable_result = "known"
+        assert not await guard.diagnose({"stream_id": "s"}, reference="known")
+        # Another worker can own the recovery probe.
+        other = ArenaRecovery(
+            tmp_path, ArenaOpenAPIClient("https://arena.invalid", "test")
+        )
+        other.interval = 0.005
+        assert await other.wait_ready({"stream_id": "s"}) == 1
+        assert set(calls.values()) == {2}
+
+
+def test_recovery_directory_ownership(tmp_path):
+    from pathlib import Path
+
+    from examples.swe.arena_recovery import training_kwargs
+
+    from areal.infra.group_recovery import CALLBACK_CLOCK
+
+    with training_kwargs(str(tmp_path), {}) as kw:
+        owned = Path(kw["recovery_directory"])
+        assert owned.is_dir() and Path(kw[CALLBACK_CLOCK]).parent == owned
+    assert not owned.exists()
+    with training_kwargs(
+        str(tmp_path), {"recovery_directory": str(tmp_path / "provided")}
+    ) as kw:
+        provided = Path(kw["recovery_directory"])
+    assert provided.is_dir()
+
+
+@pytest.mark.asyncio
+async def test_launch_route_wide_404_probes_method_without_relaunch(build):
+    attempts = Counter()
+    probes = 0
+
+    async def api(req):
+        nonlocal probes
+        if req.url.path.endswith("/streams/s"):
+            return httpx.Response(200, json={"stream_id": "s"})
+        if req.method == "OPTIONS":
+            probes += 1
+            return (
+                httpx.Response(404)
+                if probes == 1
+                else httpx.Response(405, headers={"Allow": "POST"})
+            )
+        attempts[workflow_context.get().attempt_id] += 1
+        return (
+            httpx.Response(404, text="404 page not found")
+            if probes < 2
+            else httpx.Response(200, json={"status": "DONE", "score": 1})
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(api)) as http:
+        group = build(http)
+
+        async def actual_launch(*args, **kwargs):
+            return (
+                await group.workflow.agent.client._launch_and_wait(
+                    http,
+                    "https://arena.invalid/openapi/v1/streams/s/launch_one_task",
+                    {},
+                )
+            ).score
+
+        group.workflow._run_agent = actual_launch
+        out = await asyncio.wait_for(group.arun_episode(None, {"stream_id": "s"}), 5)
+        assert len(out) == 12 and list(attempts.values()) == [36, 12] and probes == 2
+
+
+@pytest.mark.parametrize("as_string", [True, False])
+def test_programmatic_trainer_workflow_scope(tmp_path, as_string):
+    from contextlib import ExitStack
+    from pathlib import Path
+
+    from areal.infra.group_recovery import enter_workflow_scope
+
+    workflow = (
+        "examples.swe.arena_agent.ArenaStreamAgentWorkflow"
+        if as_string
+        else ArenaStreamAgentWorkflow
+    )
+    with ExitStack() as stack:
+        train = enter_workflow_scope(stack, workflow, str(tmp_path), {"timeout": 60})
+        evaluate = enter_workflow_scope(stack, workflow, str(tmp_path), {"timeout": 20})
+        assert train["timeout"] == 60 and evaluate["timeout"] == 20
+        assert train["recovery_directory"] != evaluate["recovery_directory"]
+        assert all(Path(kw["recovery_directory"]).exists() for kw in (train, evaluate))
+    assert not list(tmp_path.iterdir())
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["isolated", "permission", "retirement", "backend"])
+async def test_single_failure_boundary_after_eleven_successes(
+    build, monkeypatch, failure
+):
+    from contextlib import asynccontextmanager
+
+    from areal.infra import remote_inf_engine
+
+    finished = set()
+    ready = asyncio.Event()
+
+    @asynccontextmanager
+    async def backend_scope(engine):
+        yield
+        slot = workflow_context.get().sample_idx
+        if slot < 11:
+            finished.add(slot)
+            if len(finished) == 11:
+                ready.set()
+        elif failure == "backend":
+            raise OSError("backend session close")
+
+    monkeypatch.setattr(remote_inf_engine, "backend_session", backend_scope)
+
+    async def api(request):
+        if request.url.path.endswith("/streams/s"):
+            return httpx.Response(200, json={"stream_id": "s"})
+        slot = workflow_context.get().sample_idx
+        if slot == 11:
+            await asyncio.wait_for(ready.wait(), 2)
+            if failure == "permission":
+                return httpx.Response(403)
+            if failure == "isolated":
+                return httpx.Response(500)
+        return httpx.Response(200, json={"status": "DONE", "score": float(slot)})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(api)) as http:
+        group = build(http)
+        if failure == "retirement":
+            group.workflow._afinalize_processor_cache_group.side_effect = OSError(
+                "retirement"
+            )
+        episode = group.arun_episode(None, {"stream_id": "s"})
+        if failure == "isolated":
+            assert len(await episode) == 11
+        elif failure == "backend":
+            with pytest.raises(WorkflowContractError, match="complete or retire"):
+                await episode
+        else:
+            with pytest.raises(WorkflowContractError):
+                await episode
+        assert finished == set(range(11))
+        group.workflow._afinalize_processor_cache_group.assert_awaited_once()

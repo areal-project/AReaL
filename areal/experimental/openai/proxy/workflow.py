@@ -16,6 +16,7 @@ import torch
 
 from areal.api import RolloutWorkflow
 from areal.infra import workflow_context
+from areal.infra.group_recovery import group_recovery_for
 from areal.utils import logging, stats_tracker
 from areal.utils.perf_tracer import session_context, trace_session
 from areal.utils.stats_tracker import DistributedStatsTracker, ReduceType
@@ -156,7 +157,7 @@ class OpenAIProxyWorkflow(RolloutWorkflow):
 
         self.mode = mode
         self.agent = agent
-        self.group_recovery = getattr(agent, "__dict__", {}).get("group_recovery")
+        self.group_recovery = group_recovery_for(agent)
         self.proxy_addr = proxy_addr
         self._admin_api_key = admin_api_key
         self.discount = discount
@@ -617,18 +618,6 @@ class OpenAIProxyWorkflow(RolloutWorkflow):
                 if self.group_recovery is None:
                     await self._assign_rewards(proxy_client, rewards)
 
-        if self.group_recovery is not None:
-            if (
-                agent_error is not None
-                or proxy_client.system_error
-                or proxy_client.context_overflow
-                or getattr(proxy_client, "invalid_tool_json", False)
-                or getattr(proxy_client, "model_execution_timeout", False)
-            ):
-                await self.agent.reject_failed_rollout(agent_error, data)
-                return None
-            await self._assign_rewards(proxy_client, rewards)
-
         invalid_tool_json = bool(getattr(proxy_client, "invalid_tool_json", False))
         model_execution_timeout = bool(
             getattr(proxy_client, "model_execution_timeout", False)
@@ -657,6 +646,17 @@ class OpenAIProxyWorkflow(RolloutWorkflow):
                 agent_error,
                 failure_disposition,
             )
+
+        if self.group_recovery is not None:
+            if proxy_client.system_error or (
+                agent_error is not None and failure_disposition != "model_failure_zero"
+            ):
+                await self.group_recovery.handle_slot_failure(agent_error, data)
+                return None
+            if agent_error is None and not (
+                proxy_client.context_overflow or invalid_tool_json
+            ):
+                await self._assign_rewards(proxy_client, rewards)
 
         reject_failed_sample = getattr(self.agent, "should_reject_failed_sample", None)
         if (

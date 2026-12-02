@@ -33,6 +33,7 @@ from examples.swe.arena_client import (
     infer_llm_protocol_from_harness,
 )
 from examples.swe.arena_config import load_arena_stream_configs
+from examples.swe.arena_recovery import training_kwargs
 from examples.swe.arena_reward_breakdown import arena_reward_metrics
 from examples.swe.arena_reward_mapping import load_harness_mapping, load_reward_mapping
 from examples.swe.arena_types import ArenaRewardRefConfig, ArenaStreamConfig
@@ -44,6 +45,7 @@ from areal.experimental.openai.finalization import (
 from areal.experimental.openai.proxy.workflow import HARNESS_OUTCOME_METRIC_CODES
 from areal.experimental.openai.tool_call_parser import InvalidToolCallError
 from areal.infra import workflow_context
+from areal.infra.group_recovery import ScopedRolloutWorkflow
 from areal.utils import logging, stats_tracker
 from areal.utils.dynamic_import import import_from_string
 from areal.utils.errors import ModelExecutionTimeoutError
@@ -524,8 +526,10 @@ class _ArenaTaskWaitTimeout(TimeoutError):
         )
 
 
-class ArenaStreamAgentWorkflow:
+class ArenaStreamAgentWorkflow(ScopedRolloutWorkflow):
     """Launch an Arena online task and use its returned reward for RL."""
+
+    training_kwargs = staticmethod(training_kwargs)
 
     _SYSTEM_FAILURE_STATUSES = ArenaOpenAPIClient.FAILED_TASK_STATUSES - {
         "HARNESS_FAILED",
@@ -648,24 +652,6 @@ class ArenaStreamAgentWorkflow:
                     for name, stream in self.stream_configs.items()
                 },
             )
-
-    async def reject_failed_rollout(self, error, data):
-        from examples.swe.arena_recovery import ArenaUnavailable
-
-        from areal.infra.workflow_executor import WorkflowContractError
-
-        if isinstance(error, ArenaConfigurationError):
-            raise WorkflowContractError(str(error)) from error
-        if error is not None and not isinstance(
-            error, (ArenaAPIError, httpx.RequestError, TimeoutError)
-        ):
-            raise WorkflowContractError("Fatal Arena workflow exception") from error
-        if isinstance(error, ArenaNotFound):
-            _record_arena_metrics(**{"arena/rejected_sample_404": 1.0})
-            return
-        if not await self.group_recovery.diagnose(data):
-            raise ArenaUnavailable from error
-        _record_arena_metrics(**{"arena/rejected_sample_service_healthy": 1.0})
 
     def record_group_metrics(
         self,
@@ -2307,12 +2293,6 @@ class ArenaStreamAgentWorkflow:
             except ArenaTaskFailedError as exc:
                 _record_arena_metrics(**{"arena/terminal_success": 0.0})
                 _record_arena_metrics(**{"arena/call_success": 0.0})
-                if self.group_recovery is not None:
-                    # The recovery policy excludes every failed slot from training.
-                    # Receipt enrichment belongs to the reward-attribution policy.
-                    if exc.result is not None:
-                        self._task_result.set(exc.result)
-                    raise
                 if exc.result is not None:
                     self._task_result.set(exc.result)
                     if exc.status == "HARNESS_FAILED" and (
