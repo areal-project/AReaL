@@ -173,7 +173,7 @@ def test_process_tool_calls_qwen3_coder_xml_parameters_without_sglang():
 
 
 def test_qwen3_coder_repairs_declared_tool_mislabeled_as_parameter():
-    """Replay the malformed outer tag observed in a Qwen3.8 Arena failure."""
+    """Replay the malformed outer tag observed in a Qwen3.8 failure."""
     tools: list[ChatCompletionToolParam] = [
         {
             "type": "function",

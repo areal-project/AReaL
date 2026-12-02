@@ -34,7 +34,6 @@ from areal.utils.rollout_metrics import (
     ConsumedMetrics,
     Metrics,
     capture_metrics,
-    get_arena_stream_name,
 )
 from areal.infra import workflow_context
 from .workflow_context import WorkflowContext
@@ -1188,17 +1187,8 @@ class WorkflowExecutor:
                     if sample_metadata is not None and sample_metadata[i]:
                         metadata = sample_metadata[i]
                         record["metadata"] = metadata
-                        # Promote stable Arena join fields so rollout and
-                        # arena_results shards can be joined directly without
-                        # parsing nested metadata or relying on row order.
-                        for key in (
-                            "session_id",
-                            "arena_task_id",
-                            "arena_status",
-                            "harness_outcome_code",
-                        ):
-                            if key in metadata:
-                                record[key] = metadata[key]
+                        if "session_id" in metadata:
+                            record["session_id"] = metadata["session_id"]
 
                     original_rewards = traj.get("original_rewards")
                     if original_rewards is not None:
@@ -1361,25 +1351,15 @@ class WorkflowExecutor:
             filtering/validation.
         """
 
-        arena_stream_name = get_arena_stream_name(pending_task.data)
-
-        def record_arena_stream_disposition(
+        def record_rollout_disposition(
             accepted: bool, *, filter_rejected: bool = False
         ) -> None:
-            """Record global and per-Arena-stream acceptance and filtering."""
-            metrics = dict(
+            """Record global rollout acceptance and filtering metrics."""
+            stats_tracker.get(workflow_context.stat_scope()).scalar(
                 accepted=int(accepted),
                 rejected=int(not accepted),
                 filter_rejected=int(filter_rejected),
             )
-            if arena_stream_name:
-                metrics.update(
-                    {
-                        f"stream/{arena_stream_name}/{key}": value
-                        for key, value in metrics.items()
-                    }
-                )
-            stats_tracker.get(workflow_context.stat_scope()).scalar(**metrics)
 
         async def _execute_workflow() -> WorkflowTaskResult | None:
             """Execute workflow.arun_episode and apply AReaL-specific logic."""
@@ -1465,8 +1445,6 @@ class WorkflowExecutor:
                         if not isinstance(group, RolloutGroup):
                             raise ValueError("rollout_group must be a RolloutGroup")
                         group = group.validate_rows(rows)
-                        if arena_stream_name:
-                            group = replace(group, arena_stream_name=arena_stream_name)
                         traj = {k: v for k, v in traj.items() if k != "rollout_reward"}
                         traj["rollout_group"] = group
                     except (TypeError, ValueError) as exc:
@@ -1499,7 +1477,7 @@ class WorkflowExecutor:
 
                 if should_accept_traj:
                     manager.on_rollout_accepted()
-                    record_arena_stream_disposition(True)
+                    record_rollout_disposition(True)
                     trace_session_event(
                         "mark_finalized",
                         task_id=task_id,
@@ -1513,9 +1491,7 @@ class WorkflowExecutor:
                     return _RolloutResult(task_id=task_id, trajectory=traj)
 
                 manager.on_rollout_rejected()
-                record_arena_stream_disposition(
-                    False, filter_rejected=reason == "rejected"
-                )
+                record_rollout_disposition(False, filter_rejected=reason == "rejected")
                 trace_session_event(
                     "mark_finalized",
                     task_id=task_id,
@@ -1531,7 +1507,7 @@ class WorkflowExecutor:
 
             except (WorkflowContractError, RoutingError) as exc:
                 manager.on_rollout_rejected()
-                record_arena_stream_disposition(False)
+                record_rollout_disposition(False)
                 trace_session_event(
                     "mark_finalized",
                     task_id=task_id,
@@ -1545,7 +1521,7 @@ class WorkflowExecutor:
                 return WorkflowContractFailure(message=str(exc))
             except Exception as exc:  # pragma: no cover - workflow execution errors
                 manager.on_rollout_rejected()
-                record_arena_stream_disposition(False)
+                record_rollout_disposition(False)
                 trace_session_event(
                     "mark_finalized",
                     task_id=task_id,

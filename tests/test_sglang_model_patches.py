@@ -450,7 +450,8 @@ def test_recipe_uses_automatic_model_dispatch_and_preserves_group_filter():
 
     config = yaml.safe_load(
         (
-            Path(__file__).parents[1] / "examples/swe/qwen38_flash_next/swe_mm_rl.yaml"
+            Path(__file__).parents[1]
+            / "examples/arena/qwen38_flash_next/swe_mm_rl.yaml"
         ).read_text()
     )
     commands = config["rollout"]["scheduling_spec"][0]["additional_bash_cmds"]

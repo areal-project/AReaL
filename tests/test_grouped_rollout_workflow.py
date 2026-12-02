@@ -204,7 +204,7 @@ async def test_grouped_rollout_reward_normalization_rejects_missing_reward():
 async def test_grouped_rollout_unscored_branches_preserve_healthy_slots_and_metrics(
     monkeypatch, unscored_slots, drop_incomplete, accepted
 ):
-    # Each episode has a valid terminal Arena score; some also export an
+    # Each episode has a valid terminal score; some also export an
     # unscored branch, as can happen after context compaction.
     episodes = [{f"terminal-{i}": _interaction(float(i))} for i in range(12)]
     for i in range(12 - unscored_slots, 12):
@@ -212,10 +212,6 @@ async def test_grouped_rollout_unscored_branches_preserve_healthy_slots_and_metr
         orphan.reward = None
         episodes[i] = {f"unscored-{i}": orphan, **episodes[i]}
     inner = _ListWorkflow(episodes)
-    recorded_metrics = []
-    inner.record_group_metrics = lambda data, rewards, size: recorded_metrics.append(
-        (rewards, size)
-    )
     workflow = GroupedRolloutWorkflow(
         inner,
         group_size=12,
@@ -235,7 +231,6 @@ async def test_grouped_rollout_unscored_branches_preserve_healthy_slots_and_metr
     result = await workflow.arun_episode(engine=None, data={})
 
     usable = 12 - unscored_slots
-    assert recorded_metrics == [([float(i) for i in range(12)], 12)]
     assert training_stats == [(usable, accepted)]
     if accepted:
         assert list(result) == [f"terminal-{i}" for i in range(usable)]
@@ -420,47 +415,6 @@ async def test_group_failure_cancels_siblings_before_finalizing(failure):
     finally:
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)
-
-
-@pytest.mark.asyncio
-async def test_group_metrics_include_failed_slots_before_propagating_error():
-    """Completed rewards survive a sibling error in attempted-group metrics."""
-    completed = asyncio.Event()
-    metrics = []
-
-    class Workflow(RolloutWorkflow):
-        async def arun_episode(self, engine, data):
-            if workflow_context.get().sample_idx == 0:
-                completed.set()
-                return {"completion": _interaction(0.75)}
-            await completed.wait()
-            raise ValueError("failed slot")
-
-        def record_group_metrics(self, data, rewards, group_size):
-            metrics.append((rewards, group_size))
-
-    workflow = GroupedRolloutWorkflow(Workflow(), group_size=2, logger=_Logger())
-    with pytest.raises(ValueError, match="failed slot"):
-        await workflow.arun_episode(engine=None, data={})
-
-    assert metrics == [([0.75, None], 2)]
-
-
-@pytest.mark.asyncio
-async def test_group_metrics_observe_rewards_before_normalization():
-    """Per-Stream pass rates must use terminal rewards, not normalized values."""
-    metrics = []
-    agent = _ListWorkflow([{"first": _interaction(0.0)}, {"second": _interaction(1.0)}])
-    agent.record_group_metrics = lambda data, rewards, size: metrics.append(rewards)
-    workflow = GroupedRolloutWorkflow(
-        agent, group_size=2, logger=_Logger(), reward_normalization=True
-    )
-
-    result = await workflow.arun_episode(engine=None, data={})
-
-    assert metrics == [[0.0, 1.0]]
-    assert result["first"].reward == pytest.approx(-1.0)
-    assert result["second"].reward == pytest.approx(1.0)
 
 
 @pytest.mark.asyncio

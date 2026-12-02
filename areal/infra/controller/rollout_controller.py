@@ -44,7 +44,6 @@ from areal.infra.utils.concurrent import run_async_task
 from areal.infra.utils.exp_metadata import get_metadata_dir
 from areal.infra.utils.inference_targets import write_inference_targets
 from areal.utils import logging, perf_tracer
-from areal.utils.arena_stream_dataloader import ArenaStreamDataLoader
 from areal.utils.data import cycle_dataloader
 from areal.utils.dynamic_import import bind_filter_kwargs, import_from_string
 from areal.utils.network import find_free_ports, format_hostport, gethostip
@@ -164,7 +163,6 @@ class _RemoteRolloutTaskInput:
     reward_normalization_use_std: bool = True
     drop_incomplete_group: bool = False
     should_accept_kwargs: dict[str, Any] | None = None
-    arena_stream_dataloader: ArenaStreamDataLoader | None = None
 
 
 class RolloutController:
@@ -658,7 +656,7 @@ class RolloutController:
                 cleanup()
             except Exception as exc:
                 # In particular, an OOM here must not skip destroy RPCs: those
-                # cancel pending workflows and their external Arena jobs.
+                # cancel pending workflows and their external jobs.
                 errors.append(f"{name}: {exc}")
 
         # Proxy is a logical leaf of rollout. Destroy its engines and workers
@@ -1313,29 +1311,7 @@ class RolloutController:
                 logger.error("Workflow execution failed: %s", exc, exc_info=True)
                 return None
 
-        if pending_task.arena_stream_dataloader is None:
-            return _submit_then_wait
-
-        async def _submit_with_arena_stream_feedback() -> WorkflowTaskResult | None:
-            accepted = None
-            try:
-                result = await _submit_then_wait()
-                accepted = (
-                    isinstance(result, _RolloutResult) and result.trajectory is not None
-                )
-                return result
-            except Exception:
-                accepted = False
-                raise
-            finally:
-                # Cancellation releases a reservation without declaring an
-                # unfinished base task rejected. Feedback precedes consumption
-                # so a partial batch can immediately replenish its source.
-                pending_task.arena_stream_dataloader.complete_arena_rollout(
-                    pending_task.task_id, accepted
-                )
-
-        return _submit_with_arena_stream_feedback
+        return _submit_then_wait
 
     def get_capacity(self):
         return self.staleness_manager.get_capacity()
@@ -1444,7 +1420,7 @@ class RolloutController:
     @trace_perf("rollout_controller.prepare_batch", category="scheduler")
     def prepare_batch(
         self,
-        dataloader: StatefulDataLoader | ArenaStreamDataLoader,
+        dataloader: StatefulDataLoader,
         workflow: WorkflowLike,
         workflow_kwargs: dict[str, Any] | None = None,
         should_accept_fn: str | None = None,
@@ -1472,45 +1448,27 @@ class RolloutController:
         should_accept_fn = self._resolve_should_accept_fn(
             should_accept_fn, should_accept_kwargs
         )
-        arena_stream_dataloader = (
-            dataloader if isinstance(dataloader, ArenaStreamDataLoader) else None
-        )
 
         def task_input_generator():
-            base_items = (
-                item for data in cycle_dataloader(dataloader) for item in data
-            )
-            while True:
-                task_id = self._task_id_generator.next()
-                item = (
-                    arena_stream_dataloader.next_arena_rollout(task_id)
-                    if arena_stream_dataloader is not None
-                    else next(base_items)
-                )
-                try:
+            for data in cycle_dataloader(dataloader):
+                for item in data:
                     workflow_data, mopd_route = self._extract_mopd_route(
                         item, required=self._mopd_routing_enabled
                     )
-                    task = _RemoteRolloutTaskInput(
+                    yield _RemoteRolloutTaskInput(
                         data=workflow_data,
                         workflow=workflow_str,
                         workflow_kwargs=workflow_kwargs,
                         should_accept_fn=should_accept_fn,
                         should_accept_kwargs=should_accept_kwargs,
-                        task_id=task_id,
+                        task_id=self._task_id_generator.next(),
                         mopd_route=mopd_route,
                         group_size=group_size,
                         min_usable_group_size=min_usable_group_size,
                         reward_normalization=reward_normalization,
                         reward_normalization_use_std=reward_normalization_use_std,
                         drop_incomplete_group=drop_incomplete_group,
-                        arena_stream_dataloader=arena_stream_dataloader,
                     )
-                except BaseException:
-                    if arena_stream_dataloader is not None:
-                        arena_stream_dataloader.complete_arena_rollout(task_id, None)
-                    raise
-                yield task
 
         if not hasattr(self, "data_generator"):
             self.data_generator = task_input_generator()

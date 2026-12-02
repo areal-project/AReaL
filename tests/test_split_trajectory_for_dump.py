@@ -124,7 +124,7 @@ class TestComputeOutputVersions:
 
 class TestDumpTrajectory:
     @pytest.mark.asyncio
-    async def test_writes_ordered_sample_metadata_and_promotes_join_keys(
+    async def test_writes_ordered_sample_metadata_and_promotes_session_id(
         self, tmp_path
     ):
         executor = WorkflowExecutor.__new__(WorkflowExecutor)
@@ -140,14 +140,13 @@ class TestDumpTrajectory:
         metadata = [
             {
                 "session_id": "268-1",
-                "arena_task_id": "arena-a",
-                "arena_status": "DONE",
+                "task_label": "task-a",
+                "status": "DONE",
             },
             {
                 "session_id": "268-2",
-                "arena_task_id": "arena-b",
-                "arena_status": "HARNESS_FAILED",
-                "harness_outcome_code": "AUTONOMOUS_INCOMPLETE_NO_SHIP",
+                "task_label": "task-b",
+                "status": "FAILED",
             },
         ]
 
@@ -165,9 +164,7 @@ class TestDumpTrajectory:
         ]
         assert [record["sample_idx"] for record in records] == [0, 1]
         assert [record["session_id"] for record in records] == ["268-1", "268-2"]
-        assert records[0]["arena_task_id"] == "arena-a"
-        assert records[1]["arena_task_id"] == "arena-b"
-        assert records[1]["harness_outcome_code"] == ("AUTONOMOUS_INCOMPLETE_NO_SHIP")
+        assert records[0]["metadata"] == metadata[0]
         assert records[1]["metadata"] == metadata[1]
         assert "metadata" not in traj
 
