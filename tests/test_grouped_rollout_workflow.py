@@ -500,7 +500,9 @@ async def test_group_prunes_on_unscored_member_only_below_minimum(fifth_usable):
         async def arun_episode(self, engine, data):
             index = workflow_context.get().sample_idx
             if index < 4:
-                return None
+                interaction = _interaction(0.0)
+                interaction.reward = None
+                return {str(index): interaction}
             if index == 4:
                 await last_seven_started.wait()
                 interaction = _interaction(0.0)
@@ -520,6 +522,8 @@ async def test_group_prunes_on_unscored_member_only_below_minimum(fifth_usable):
     group = GroupedRolloutWorkflow(
         Member(), 12, _Logger(), min_usable_group_size=8, reward_normalization=True
     )
+    tracker = stats_tracker.get("rollout")
+    tracker.export()
     task = asyncio.create_task(group.arun_episode(None, {}))
     try:
         await asyncio.wait_for(last_seven_started.wait(), 2)
@@ -529,6 +533,9 @@ async def test_group_prunes_on_unscored_member_only_below_minimum(fifth_usable):
     finally:
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)
+    stats = tracker.export()
+    assert stats["rollout/incomplete_trajectories"] == (4 if fifth_usable else 5)
+    assert stats["rollout/incomplete_group"] == 1
     if fifth_usable:
         assert list(result) == [str(i) for i in range(4, 12)]
         assert cancelled == []

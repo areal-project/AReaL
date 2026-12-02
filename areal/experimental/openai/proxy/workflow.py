@@ -41,6 +41,8 @@ from ..types import configure_r3_interactions
 logger = logging.getLogger("OpenAIProxyWorkflow")
 
 
+_GROUP_FINALIZE_TIMEOUT_SECONDS = 15
+
 HARNESS_OUTCOME_METRIC_CODES = frozenset(
     {
         "AGENT_MAX_TURNS_EXCEEDED",
@@ -406,16 +408,17 @@ class OpenAIProxyWorkflow(RolloutWorkflow):
 
         async def finalize() -> None:
             try:
-                http_session = await workflow_context.get_aiohttp_session()
-                await post_json_with_retry(
-                    http_session,
-                    url=f"{self.proxy_addr}/{RL_END_PROCESSOR_CACHE_GROUP_PATHNAME}",
-                    payload=ProcessorCacheGroupRequest(
-                        group_id=group_id,
-                        discard_sessions=context.group_execution_id is not None,
-                    ),
-                    headers={"Authorization": f"Bearer {self._admin_api_key}"},
-                )
+                async with asyncio.timeout(_GROUP_FINALIZE_TIMEOUT_SECONDS):
+                    http_session = await workflow_context.get_aiohttp_session()
+                    await post_json_with_retry(
+                        http_session,
+                        url=f"{self.proxy_addr}/{RL_END_PROCESSOR_CACHE_GROUP_PATHNAME}",
+                        payload=ProcessorCacheGroupRequest(
+                            group_id=group_id,
+                            discard_sessions=context.group_execution_id is not None,
+                        ),
+                        headers={"Authorization": f"Bearer {self._admin_api_key}"},
+                    )
             finally:
                 self._shared_tensor_resolver.discard(group_id)
 

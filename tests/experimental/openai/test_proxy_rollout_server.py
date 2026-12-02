@@ -1077,6 +1077,46 @@ async def test_cancelling_finalizer_drains_one_group_cleanup(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_group_finalizer_bounds_retry_time_and_discards_local_tensors(
+    monkeypatch,
+):
+    """A stalled proxy must release the caller and its local tensor cache."""
+    proxy = proxy_workflow.OpenAIProxyWorkflow(
+        mode="inline", agent=SimpleNamespace(run=AsyncMock())
+    )
+    context = WorkflowContext(group_size=2, group_execution_id="stalled")
+    cancelled = asyncio.Event()
+    release = asyncio.Event()
+
+    async def stalled_post(*args, **kwargs):
+        try:
+            await release.wait()
+        except asyncio.CancelledError:
+            cancelled.set()
+            raise
+
+    monkeypatch.setattr(proxy_workflow, "_GROUP_FINALIZE_TIMEOUT_SECONDS", 0.02)
+    monkeypatch.setattr(
+        proxy_workflow.workflow_context, "get_aiohttp_session", AsyncMock()
+    )
+    monkeypatch.setattr(proxy_workflow, "post_json_with_retry", stalled_post)
+    discard = MagicMock()
+    monkeypatch.setattr(proxy._shared_tensor_resolver, "discard", discard)
+
+    finalizer = asyncio.create_task(proxy._afinalize_processor_cache_group(context))
+    try:
+        done, _ = await asyncio.wait({finalizer}, timeout=1)
+        assert finalizer in done
+        with pytest.raises(TimeoutError):
+            await finalizer
+        assert cancelled.is_set()
+        discard.assert_called_once_with("stalled")
+    finally:
+        release.set()
+        await asyncio.gather(finalizer, return_exceptions=True)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("cancel", [False, True], ids=["active", "cancelled"])
 async def test_group_finalizer_failure_respects_parent_cancellation(
     monkeypatch, cancel

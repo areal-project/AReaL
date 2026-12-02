@@ -197,7 +197,13 @@ class GroupedRolloutWorkflow(RolloutWorkflow):
             result if result and index not in pruned else None
             for index, result in enumerate(completed_results)
         ]
-        valid_results = [r for r in results if r is not None]
+        # Keep observed terminal rewards for episode metrics, even if another
+        # unscored interaction makes the logical sample unusable for training.
+        valid_results = [
+            result
+            for index, result in enumerate(results)
+            if result is not None and index not in unscored_slots
+        ]
         usable_slot_count = len(valid_results)
         failed_slot_count = self.group_size - len(pruned) - usable_slot_count
         is_incomplete = failed_slot_count > 0
@@ -230,14 +236,6 @@ class GroupedRolloutWorkflow(RolloutWorkflow):
                 record_group_metrics(data, rewards, self.group_size)
         if group_error is not None:
             raise group_error
-
-        if unscored_slots:
-            valid_results = [
-                result
-                for i, result in enumerate(results)
-                if result and i not in unscored_slots
-            ]
-            usable_slot_count = len(valid_results)
 
         if pruned:
             # Fixed-size group yields and pass@k require observing every member.
