@@ -127,6 +127,7 @@ _prm_runner = None
 
 # Session management
 _session_cache: dict[str, SessionData] = {}
+_retired_groups: dict[str, float] = {}
 _session_invalid_tool_errors: dict[str, str] = {}
 _lock = threading.Lock()
 _capacity = 0
@@ -612,6 +613,10 @@ def _cleanup_stale_sessions() -> list[str]:
             if cache_group_id is not None:
                 _processor_cache_registry.release(cache_group_id)
 
+    cutoff = time.monotonic() - _session_timeout_seconds
+    for group_id, retired_at in list(_retired_groups.items()):
+        if retired_at <= cutoff:
+            del _retired_groups[group_id]
     _processor_cache_registry.discard_stale(_session_timeout_seconds)
     _group_tensor_store_registry.discard_stale(_session_timeout_seconds)
 
@@ -646,11 +651,11 @@ async def start_session(request: StartSessionRequest) -> StartSessionResponse:
 
     if (
         request.processor_cache_group_id is not None
-        and request.processor_cache_group_size < 2
+        and request.processor_cache_group_size < 1
     ):
         raise HTTPException(
             status_code=400,
-            detail="processor_cache_group_size must be at least 2 for grouped caching",
+            detail="processor_cache_group_size must be at least 1 for grouped sessions",
         )
 
     with _lock:
@@ -660,6 +665,9 @@ async def start_session(request: StartSessionRequest) -> StartSessionResponse:
         await _engine.close_backend_session(backend_id)
 
     with _lock:
+        if request.processor_cache_group_id in _retired_groups:
+            raise HTTPException(status_code=410, detail="Rollout attempt has ended")
+
         if _capacity <= 0:
             raise HTTPException(
                 status_code=429,
@@ -700,7 +708,10 @@ async def start_session(request: StartSessionRequest) -> StartSessionResponse:
                 session_api_key = secrets.token_urlsafe(32)
 
         processor_cache = None
-        if request.processor_cache_group_id is not None:
+        if (
+            request.processor_cache_group_id is not None
+            and request.processor_cache_group_size > 1
+        ):
             processor_cache = _processor_cache_registry.acquire(
                 request.processor_cache_group_id,
                 request.processor_cache_group_size,
@@ -763,10 +774,39 @@ async def end_session(session_id: str = Depends(_require_session_key)):
     f"/{RL_END_PROCESSOR_CACHE_GROUP_PATHNAME}",
     dependencies=[Depends(_require_admin_key)],
 )
-def end_processor_cache_group(request: ProcessorCacheGroupRequest):
+async def end_processor_cache_group(request: ProcessorCacheGroupRequest):
     """Discard processor and shared-tensor state after a rollout group finishes."""
+    if request.retire_sessions:
+        with _lock:
+            _retired_groups[request.group_id] = time.monotonic()
+            owned = [
+                session
+                for session in _session_cache.values()
+                if session.processor_cache_group_id == request.group_id
+            ]
+            for session in owned:
+                _remove_api_keys_for_session(session.session_id)
+                _session_invalid_tool_errors.pop(session.session_id, None)
+                session.finish()
+        # Revoke all local ownership even if one backend close fails. Keep only
+        # failed closes in the cache so a retried retirement can finish them.
+        first_error = None
+        for session in owned:
+            try:
+                if getattr(_engine, "route_client", None) is not None:
+                    await _engine.close_backend_session(session.backend_session_id)
+            except Exception as exc:
+                if first_error is None:
+                    first_error = exc
+                continue
+            with _lock:
+                _session_cache.pop(session.session_id, None)
     _processor_cache_registry.discard(request.group_id)
     _group_tensor_store_registry.discard(request.group_id)
+    if request.retire_sessions and first_error is not None:
+        raise HTTPException(
+            status_code=503, detail="Backend session retirement failed"
+        ) from first_error
     return {"message": "success"}
 
 
@@ -1734,6 +1774,8 @@ async def export_trajectories(
 
     # Wait for session to complete (non-blocking, outside lock)
     await session_data.wait_for_finish()
+    if session_data.processor_cache_group_id in _retired_groups:
+        raise HTTPException(status_code=410, detail="Rollout attempt has ended")
 
     if request.episode_reward is not None and request.style != "concat":
         raise HTTPException(
@@ -1794,8 +1836,13 @@ async def export_trajectories(
                 prm_fallback=0.0
             )
 
-    # Remove session from cache and clean up API key mapping
+    # A PRM await can overlap attempt retirement. Fence before publishing tensor refs.
     with _lock:
+        if (
+            _session_cache.get(session_id) is not session_data
+            or session_data.processor_cache_group_id in _retired_groups
+        ):
+            raise HTTPException(status_code=410, detail="Rollout attempt has ended")
         _session_cache.pop(session_id, None)
         _session_invalid_tool_errors.pop(session_id, None)
         _remove_api_keys_for_session(session_id)
