@@ -172,7 +172,7 @@ A dummy place holder of GRPO config for backward compatibility.
 | `teacher`            | [`TeacherConfig`](section-teacher) \| None                                | `None`                      | Optional teacher model configuration used for on-policy distillation during PPO training. If provided, the actor may be trained to match the teacher in addition to the standard PPO objective.                                                                     |
 | `mopd`               | [`MOPDConfig`](section-mopd) \| None                                      | `None`                      | Optional multi-teacher on-policy distillation config.                                                                                                                                                                                                               |
 | `dynamic_bs`         | boolean                                                                   | `False`                     | Enable dynamic batch sizing in prepare_batch. When True, batch collection stops when (accepted + rejected) >= batch_size, returning only accepted results. This results in variable-sized batches of valid data.                                                    |
-| `elastic`            | [`ElasticConfig`](section-elastic) \| None                                | `None`                      | -                                                                                                                                                                                                                                                                   |
+| `elastic`            | [`ElasticConfig`](section-elastic) \| None                                | `None`                      | Optional online elastic Actor/Rollout scheduling configuration.                                                                                                                                                                                                     |
 
 (section-ppo)=
 
@@ -213,7 +213,7 @@ Configuration for Proximal Policy Optimization (PPO) reinforcement learning expe
 | `teacher`            | [`TeacherConfig`](section-teacher) \| None                                | `None`                      | Optional teacher model configuration used for on-policy distillation during PPO training. If provided, the actor may be trained to match the teacher in addition to the standard PPO objective.                                                                     |
 | `mopd`               | [`MOPDConfig`](section-mopd) \| None                                      | `None`                      | Optional multi-teacher on-policy distillation config.                                                                                                                                                                                                               |
 | `dynamic_bs`         | boolean                                                                   | `False`                     | Enable dynamic batch sizing in prepare_batch. When True, batch collection stops when (accepted + rejected) >= batch_size, returning only accepted results. This results in variable-sized batches of valid data.                                                    |
-| `elastic`            | [`ElasticConfig`](section-elastic) \| None                                | `None`                      | -                                                                                                                                                                                                                                                                   |
+| `elastic`            | [`ElasticConfig`](section-elastic) \| None                                | `None`                      | Optional online elastic Actor/Rollout scheduling configuration.                                                                                                                                                                                                     |
 
 (section-rw)=
 
@@ -1212,17 +1212,15 @@ Refer to Megatron-LM documentation for details.
 
 ## Elastic Configuration
 
-Reference policy inputs and shared storage for one online PPO run.
+Online elastic scheduling inputs and shared run directory for PPO.
 
-| Parameter                  | Type           | Default      | Description |
-| -------------------------- | -------------- | ------------ | ----------- |
-| `run_dir`                  | string         | **Required** | -           |
-| `catalog`                  | string         | **Required** | -           |
-| `settings`                 | string         | **Required** | -           |
-| `devices`                  | list of string | `[]`         | -           |
-| `poll_seconds`             | float          | `5.0`        | -           |
-| `forecast_seconds`         | float          | `360.0`      | -           |
-| `estimated_search_seconds` | float          | `40.0`       | -           |
+| Parameter      | Type           | Default      | Description                                                                    |
+| -------------- | -------------- | ------------ | ------------------------------------------------------------------------------ |
+| `run_dir`      | string         | **Required** | Shared directory for online elastic events and snapshots.                      |
+| `catalog`      | string         | **Required** | Root directory of the hardware/model profile catalog.                          |
+| `settings`     | string         | **Required** | Path to the elastic evaluator settings JSON file.                              |
+| `devices`      | list of string | `[]`         | Allocated GPU pool entries in 'node:gpu_id' order for elastic reconfiguration. |
+| `poll_seconds` | float          | `5.0`        | Control-plane polling interval in seconds.                                     |
 
 (section-fp8-engine)=
 

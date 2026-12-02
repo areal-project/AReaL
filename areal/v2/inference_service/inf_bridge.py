@@ -70,9 +70,13 @@ class InfBridge:
         resubmit_wait: float = 0.5,
         version: int = 0,
         return_routed_experts: bool = False,
+        router_addr: str = "",
+        admin_api_key: str = "",
     ) -> None:
         self.backend = backend
         self.backend_addr = backend_addr.rstrip("/")
+        self.router_addr = router_addr.rstrip("/")
+        self.admin_api_key = admin_api_key
         self.pause_state = pause_state
         self.request_timeout = request_timeout
         self.max_resubmit_retries = max_resubmit_retries
@@ -107,16 +111,6 @@ class InfBridge:
             if not self._generation_held:
                 raise RuntimeError("Hold generation before waiting for segments")
             await self._segments.wait_for(lambda: self._active_segments == 0)
-
-    async def rebind(self, backend_addr: str) -> None:
-        """Change the backend after held segments have finished unwinding."""
-        backend_addr = backend_addr.rstrip("/")
-        if not backend_addr.startswith(("http://", "https://")):
-            raise ValueError("backend_addr must be an HTTP(S) URL")
-        async with self._segments:
-            if not self._generation_held or self._active_segments:
-                raise RuntimeError("Backend rebinding requires held, idle generation")
-            self.backend_addr = backend_addr
 
     async def release_generation(self) -> None:
         """Release logical requests after the backend has been prepared."""
@@ -188,29 +182,12 @@ class InfBridge:
         *,
         timeout: float | None = None,
         control: bool = False,
+        target_addr: str | None = None,
     ) -> dict[str, Any]:
-        """Send an :class:`HttpRequest` and return the parsed JSON body.
-
-        Parameters
-        ----------
-        http_req:
-            The endpoint + payload to send.
-        timeout:
-            Per-request timeout override.  Falls back to
-            ``self.request_timeout``.
-
-        Returns
-        -------
-        dict
-            Parsed JSON response.
-
-        Raises
-        ------
-        httpx.HTTPStatusError
-            On non-2xx responses.
-        """
+        """Send an :class:`HttpRequest` and return the parsed JSON body."""
         _timeout = timeout if timeout is not None else self.request_timeout
-        url = f"{self.backend_addr}{http_req.endpoint}"
+        base = (target_addr or self.backend_addr).rstrip("/")
+        url = f"{base}{http_req.endpoint}"
         client = self._control_client if control else self._client
         if http_req.method == "GET":
             resp = await client.get(url, timeout=_timeout)
@@ -221,6 +198,58 @@ class InfBridge:
             logger.error("Backend returned %d for %s: %s", resp.status_code, url, body)
         resp.raise_for_status()
         return resp.json()
+
+    async def _acquire_router_segment(
+        self,
+        request_id: str,
+        input_tokens: int,
+        remaining_tokens: int,
+        resumed: bool,
+    ) -> tuple[str | None, str, int]:
+        """Lease an ACTIVE backend from Router when dynamic routing is configured."""
+        if not self.router_addr:
+            return None, self.backend_addr, self._version
+        headers = (
+            {"Authorization": f"Bearer {self.admin_api_key}"}
+            if self.admin_api_key
+            else {}
+        )
+        while True:
+            resp = await self._control_client.post(
+                f"{self.router_addr}/elastic/acquire",
+                json={
+                    "request_id": request_id,
+                    "input_tokens": max(1, input_tokens),
+                    "remaining_output_tokens": max(1, remaining_tokens),
+                    "is_resumed_prefix": resumed,
+                },
+                headers=headers,
+                timeout=10.0,
+            )
+            if resp.status_code == 503:
+                await asyncio.sleep(self.resubmit_wait)
+                continue
+            resp.raise_for_status()
+            data = resp.json()
+            return data["lease_id"], data["backend_addr"], int(data["version"])
+
+    async def _release_router_segment(self, lease_id: str | None) -> None:
+        if not lease_id or not self.router_addr:
+            return
+        headers = (
+            {"Authorization": f"Bearer {self.admin_api_key}"}
+            if self.admin_api_key
+            else {}
+        )
+        try:
+            await self._control_client.post(
+                f"{self.router_addr}/elastic/release",
+                json={"lease_id": lease_id},
+                headers=headers,
+                timeout=5.0,
+            )
+        except httpx.HTTPError:
+            pass
 
     # -- main generation with pause/abort/resubmit --------------------------
 
@@ -276,6 +305,7 @@ class InfBridge:
                 await asyncio.sleep(self.resubmit_wait)
 
             await self._begin_segment()
+            lease_id: str | None = None
             try:
                 # Adjust max_new_tokens for already-generated tokens
                 remaining = ori_max_new_tokens - len(accumulated_tokens)
@@ -291,10 +321,15 @@ class InfBridge:
                     remaining,
                 )
 
-                # A weight update may complete before this segment's response arrives.
-                request_version = self._version
+                lease_id, seg_addr, seg_version = await self._acquire_router_segment(
+                    request_id=f"{req.rid}-{_attempt}",
+                    input_tokens=len(req.input_ids) + len(accumulated_tokens),
+                    remaining_tokens=remaining,
+                    resumed=bool(accumulated_tokens),
+                )
+                request_version = seg_version if self.router_addr else self._version
                 sent = time.monotonic() - t0
-                data = await self._send_request(http_req)
+                data = await self._send_request(http_req, target_addr=seg_addr)
                 result = self.backend.parse_generation_response(data)
 
                 if requested_routing and result.routed_experts is None:
@@ -370,6 +405,7 @@ class InfBridge:
                     len(accumulated_tokens),
                 )
             finally:
+                await self._release_router_segment(lease_id)
                 await self._end_segment()
 
         # Final abort at max retries → treat as length

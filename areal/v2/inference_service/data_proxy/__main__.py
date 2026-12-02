@@ -56,6 +56,10 @@ def main():
         default="areal-admin-key",
     )
     parser.add_argument(
+        "--router-addr",
+        default="",
+    )
+    parser.add_argument(
         "--callback-server-addr",
         default="",
     )
@@ -136,6 +140,7 @@ def main():
         request_timeout=args.request_timeout,
         set_reward_finish_timeout=args.set_reward_finish_timeout,
         admin_api_key=args.admin_api_key,
+        router_addr=args.router_addr,
         callback_server_addr=args.callback_server_addr,
         deterministic_sampling=args.deterministic_sampling,
         serving_addr=format_hostport(serving_host, args.port),

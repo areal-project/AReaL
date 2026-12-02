@@ -75,9 +75,8 @@ class GatewayTrainController:
         self._weight_update_ctrl: Any | None = None
         self._weight_update_meta: WeightUpdateMeta | None = None
         self._weight_update_connected = False
+        self._bound_inference_urls: list[str] = []
         self._weight_update_port_owner: tuple[str, str, int] | None = None
-        self._reconfiguration_lock = Lock()
-        self._reconfiguration_phase = "idle"
 
         # Version management
         self._version_lock = Lock()
@@ -1229,28 +1228,26 @@ class GatewayTrainController:
         self._training_held = True
         run_async_task(self._async_training_control, "/hold_training", {})
 
-    def release_training(self) -> None:
+    def release_training(self, *, allow_detached: bool = False) -> None:
         """Release calls after state restoration and any required AWEX publication."""
         self._ensure_initialized()
         if not self._engine_rebuild_ready:
             raise RuntimeError(
                 "Complete Engine initialization and topology binding first"
             )
-        if self.rollout is not None and (
-            not self._weight_update_connected
-            or self.rollout.get_version() != self.get_version()
+        if (
+            not allow_detached
+            and self.rollout is not None
+            and (
+                not self._weight_update_connected
+                or self.rollout.get_version() != self.get_version()
+            )
         ):
             raise RuntimeError(
                 "Reconnect and publish the matching rollout version first"
             )
         run_async_task(self._async_training_control, "/release_training", {})
         self._training_held = False
-
-    def rebuild_engines(self, backend: str, gpu_devices: list[int]) -> None:
-        """Replace Engines in the fixed worker pool, returning held with fresh state."""
-        with self._reconfiguration_lock, self._clear_batches_lock:
-            alloc = self._validate_engine_rebuild(backend, gpu_devices)
-            self._rebuild_engines_locked(alloc, gpu_devices)
 
     def _validate_engine_rebuild(self, backend: str, gpu_devices: list[int]):
         from areal.api.alloc_mode import ModelAllocation
@@ -1280,35 +1277,6 @@ class GatewayTrainController:
                 "Finish pending batch storage cleanup before rebuilding Engines"
             )
         return alloc
-
-    def _rebuild_engines_locked(self, alloc: Any, gpu_devices: list[int]) -> None:
-        self.hold_training()
-        self._engine_rebuild_ready = False
-        try:
-            self._reconfiguration_phase = "disconnecting-actor"
-            self.disconnect_engine()
-            self._reconfiguration_phase = "rebuilding-engines"
-            run_async_task(self._async_rebuild_engines, alloc, list(gpu_devices))
-            self._reconfiguration_phase = "actor-held"
-        except BaseException:
-            logger.exception(
-                "Actor Engine rebuild failed during %s", self._reconfiguration_phase
-            )
-            raise
-
-    def reconfigure_actor(
-        self, backend: str, gpu_devices: list[int], state_path: str
-    ) -> None:
-        """Apply an Actor layout through the unified idle-boundary coordinator."""
-        from areal.v2.reconfiguration import ExecutionLayout, reconfigure
-
-        reconfigure(
-            self,
-            actor_layout=ExecutionLayout.from_gpu_slots(
-                backend, gpu_devices, self._ray_pool
-            ),
-            state_path=state_path,
-        )
 
     async def _async_prefetch_model_state(
         self, path: str, version: int, devices: list[int]
@@ -1366,10 +1334,6 @@ class GatewayTrainController:
             response.raise_for_status()
             self._engine_rendezvous_owner = None
 
-    async def _async_rebuild_engines(self, alloc: Any, gpu_devices: list[int]) -> None:
-        await self._async_release_engines()
-        await self._async_create_engines(alloc, gpu_devices)
-
     async def _async_release_engines(self) -> None:
         self._engine_rebuild_ready = False
         client = await self._get_async_client()
@@ -1419,7 +1383,14 @@ class GatewayTrainController:
             self._version = 0
         self._engine_rebuild_ready = True
 
-    def connect_engine(self, rollout: Any, meta: Any) -> None:
+    def connect_engine(
+        self,
+        rollout: Any,
+        meta: Any,
+        *,
+        inference_urls: list[str] | None = None,
+        inf_guard_addrs: list[str] | None = None,
+    ) -> None:
         self._ensure_initialized()
         import requests
 
@@ -1474,22 +1445,31 @@ class GatewayTrainController:
                 self._weight_update_ctrl = None
                 raise
 
-        inference_urls: list[str] = rollout.inference_worker_urls
-        if not inference_urls:
+        target_urls: list[str] = (
+            list(inference_urls)
+            if inference_urls is not None
+            else list(rollout.inference_worker_urls)
+        )
+        if not target_urls:
             raise RuntimeError("No inference servers available for weight transfer")
         pair_name = f"{self._role}-rollout"
         self._weight_update_meta = meta
         self._weight_update_connected = True
+        self._bound_inference_urls = list(target_urls)
 
         if meta.type == "awex":
             # NCCL rendezvous master must live on the rank-0 process's node.
             # awex assigns rank 0 to inference[0], so allocate on the inference
             # rank-0 guard rather than a train guard.
-            inf_guard_addrs = rollout.inference_guard_addrs
+            guard_addrs = (
+                list(inf_guard_addrs)
+                if inf_guard_addrs
+                else list(rollout.inference_guard_addrs)
+            )
             owner_role = f"{pair_name}-awex"
-            self._weight_update_port_owner = (inf_guard_addrs[0], owner_role, 0)
+            self._weight_update_port_owner = (guard_addrs[0], owner_role, 0)
             resp = requests.post(
-                f"{inf_guard_addrs[0]}/alloc_ports",
+                f"{guard_addrs[0]}/alloc_ports",
                 json={"count": 1, "role": owner_role, "worker_index": 0},
                 timeout=30,
             )
@@ -1498,7 +1478,7 @@ class GatewayTrainController:
             ctrl.connect(
                 pair_name=pair_name,
                 train_worker_urls=self._worker_addrs,
-                inference_worker_urls=inference_urls,
+                inference_worker_urls=target_urls,
                 mode="awex",
                 nccl_master_addr=port_data["host"],
                 nccl_master_port=port_data["ports"][0],
@@ -1507,7 +1487,7 @@ class GatewayTrainController:
             ctrl.connect(
                 pair_name=pair_name,
                 train_worker_urls=self._worker_addrs,
-                inference_worker_urls=inference_urls,
+                inference_worker_urls=target_urls,
                 mode="disk",
                 save_path=meta.path or "",
                 use_lora=meta.use_lora,
@@ -1518,7 +1498,7 @@ class GatewayTrainController:
             "WeightUpdateController connected (pair=%s, train=%d, inf=%d)",
             pair_name,
             len(self._worker_addrs),
-            len(inference_urls),
+            len(target_urls),
         )
 
     def _release_weight_update_port(self) -> None:
@@ -1543,7 +1523,12 @@ class GatewayTrainController:
         self._ensure_initialized()
         if self._weight_update_connected:
             if self._weight_update_meta.type == "awex":
-                urls = self._worker_addrs + self.rollout.inference_worker_urls
+                inf_urls = (
+                    list(self._bound_inference_urls)
+                    if self._bound_inference_urls
+                    else list(self.rollout.inference_worker_urls)
+                )
+                urls = self._worker_addrs + inf_urls
 
                 async def teardown() -> None:
                     client = await self._get_async_client()
@@ -1553,56 +1538,41 @@ class GatewayTrainController:
                     )
                     for response in responses:
                         if isinstance(response, BaseException):
-                            raise response
-                        response.raise_for_status()
+                            logger.warning("AWEX teardown ignored error: %s", response)
+                        elif response.status_code >= 400:
+                            logger.warning(
+                                "AWEX teardown returned %s: %s",
+                                response.status_code,
+                                response.text,
+                            )
 
                 run_async_task(teardown)
             self._weight_update_ctrl.disconnect()
             self._weight_update_connected = False
+            self._bound_inference_urls.clear()
         self._release_weight_update_port()
 
-    def reconfigure_rollout(self, backend: str, gpu_devices: list[int]) -> None:
-        """Apply a rollout layout through the unified idle-boundary coordinator."""
-        from areal.v2.reconfiguration import ExecutionLayout, reconfigure
+    @property
+    def is_weight_update_connected(self) -> bool:
+        return self._weight_update_connected
 
-        reconfigure(
-            self,
-            rollout_layout=ExecutionLayout.from_gpu_slots(
-                backend, gpu_devices, self._ray_pool
-            ),
-        )
-
-    def update_weights(self, meta: Any, *, resume_generation: bool = True) -> None:
+    def update_weights(self, meta: Any) -> None:
         if self._weight_update_ctrl is None or self.rollout is None:
             raise RuntimeError(
                 "connect_engine() must be called before update_weights()"
             )
-        self.rollout.pause_generation()
-        if resume_generation:
-            assert meta.version is not None and meta.version > 0, (
-                f"meta.version must be a positive integer, got {meta.version}"
+        if meta.version is None or meta.version < 0:
+            raise ValueError(
+                f"meta.version must be a non-negative integer, got {meta.version}"
             )
-        elif meta.version is None or meta.version < 0:
-            raise ValueError("meta.version must be a non-negative integer")
+        self.rollout.pause_generation()
         result = self._weight_update_ctrl.update_weights(version=meta.version)
-        # Publish the version before resuming generation. Requests unblocked by
-        # continue_generation() are served by the new weights, so they must be
-        # stamped with the new version; otherwise every segment resumed during
-        # the version broadcast is recorded as pre-update policy and downstream
-        # importance ratios pick the wrong behavior policy for it.
+        # Publish the version before resuming generation so resumed segments
+        # are stamped with the updated weights' version.
         try:
-            if not resume_generation and (
-                result.status != "ok" or result.version != meta.version
-            ):
-                raise RuntimeError(
-                    f"Weight publication failed for version {meta.version}: {result.error}"
-                )
             self.rollout.set_version(meta.version)
-            if not resume_generation:
-                self.rollout.verify_proxy_versions(meta.version)
         finally:
-            if resume_generation:
-                self.rollout.continue_generation()
+            self.rollout.continue_generation()
         logger.info(
             "Weight update v%d completed (%s, %.0fms)",
             meta.version,

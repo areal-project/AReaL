@@ -18,6 +18,7 @@ class DataProxyConfig:
     max_resubmit_retries: int = 20  # max abort/resubmit cycles before giving up
     resubmit_wait: float = 0.5  # seconds between is_paused polls
     admin_api_key: str = "areal-admin-key"  # admin key for authentication
+    router_addr: str = ""  # optional Router URL for dynamic per-segment routing
     callback_server_addr: str = ""
     deterministic_sampling: bool = False
     # Resolved serving address (host:port) used as node_addr for RTensor shards.

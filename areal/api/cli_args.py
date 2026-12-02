@@ -4448,15 +4448,27 @@ class MOPDConfig:
 
 @dataclass
 class ElasticConfig:
-    """Reference policy inputs and shared storage for one online PPO run."""
+    """Online elastic scheduling inputs and shared run directory for PPO."""
 
-    run_dir: str
-    catalog: str
-    settings: str
-    devices: list[str] = field(default_factory=list)
-    poll_seconds: float = 5.0
-    forecast_seconds: float = 360.0
-    estimated_search_seconds: float = 40.0
+    run_dir: str = field(
+        metadata={"help": "Shared directory for online elastic events and snapshots."}
+    )
+    catalog: str = field(
+        metadata={"help": "Root directory of the hardware/model profile catalog."}
+    )
+    settings: str = field(
+        metadata={"help": "Path to the elastic evaluator settings JSON file."}
+    )
+    devices: list[str] = field(
+        default_factory=list,
+        metadata={
+            "help": "Allocated GPU pool entries in 'node:gpu_id' order for elastic reconfiguration."
+        },
+    )
+    poll_seconds: float = field(
+        default=5.0,
+        metadata={"help": "Control-plane polling interval in seconds."},
+    )
 
 
 @dataclass
@@ -4500,7 +4512,13 @@ class PPOConfig(BaseExperimentConfig):
         },
     )
 
-    elastic: ElasticConfig | None = field(default=None, kw_only=True)
+    elastic: ElasticConfig | None = field(
+        default=None,
+        kw_only=True,
+        metadata={
+            "help": "Optional online elastic Actor/Rollout scheduling configuration."
+        },
+    )
 
     def __post_init__(self):
         """Validate the eval generation config."""

@@ -1,23 +1,19 @@
 # SPDX-License-Identifier: Apache-2.0
 
-"""Coordinate elastic layout searches and cutovers alongside online PPO."""
+"""Coordinate elastic Trigger + Planner and non-blocking primitive execution."""
 
 from __future__ import annotations
 
 import json
 import math
-import time
 from collections import defaultdict
-from collections.abc import Callable
-from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict
-from functools import cache, partial
+from functools import cache
 from itertools import combinations
 from pathlib import Path
-from threading import Event, Lock, Thread
-from uuid import uuid4
+from threading import Condition, Event, Lock, Thread
+from typing import Any
 
-from areal.elastic.autopilot.observation import job_constraints
 from areal.utils import logging
 from areal.v2.reconfiguration import (
     Device,
@@ -26,22 +22,43 @@ from areal.v2.reconfiguration import (
     sglang_gpus_per_node,
 )
 
-from .modeling.contracts import Layout, RoleLayout
-from .modeling.search_space import coordinates
+from .modeling.profiles import Catalog, LoadedProfiles, load_evaluator_settings
 from .modeling.workload import ExecutionConfig
 from .observation import LiveObservation
-from .policies import load_policy
+from .policy import ElasticPolicy
+from .primitives import (
+    BoundarySnapshot,
+    BufferedTrajectorySummary,
+    ClusterState,
+    InflightRequestSummary,
+    InstanceRoutingView,
+    LivePrimitives,
+    RunningSchedule,
+    SnapshotInflightCall,
+    SnapshotReplica,
+    TransitionPlan,
+    YieldMode,
+    allocate_contiguous_slots,
+)
 
 logger = logging.getLogger("ElasticController")
 
+_DEFAULT_STAGE_TIMINGS: dict[str, float] = {
+    "actor_save_s": 5.0,
+    "actor_release_s": 1.0,
+    "actor_load_s": 7.0,
+    "rollout_release_s": 1.0,
+    "rollout_warm_base_s": 10.0,
+    "rollout_group_doubling_s": 1.5,
+}
 
-def configure_devices(config, supplied, scaling):
-    """Set up event forwarding before PPOTrainer constructs its scheduler."""
+
+def configure_devices(config, supplied) -> list[Device]:
+    """Set up event forwarding and initial GPU slots before PPOTrainer constructs its scheduler."""
     settings = config.elastic
-    devices = []
-    for address in settings.devices:
-        node, _, index = address.rpartition(":")
-        devices.append(Device(node, int(index)))
+    devices = [
+        Device(n, int(i)) for n, _, i in (a.rpartition(":") for a in settings.devices)
+    ]
     if supplied is not None:
         if devices and tuple(devices) != tuple(supplied):
             raise ValueError(
@@ -50,36 +67,16 @@ def configure_devices(config, supplied, scaling):
         devices = list(supplied)
     if not devices:
         raise ValueError("Automatic elastic PPO requires an allocated device list")
-    if not all(
-        math.isfinite(x) and x > 0
-        for x in (settings.poll_seconds, settings.forecast_seconds)
-    ):
-        raise ValueError("Polling and forecasting periods must be positive")
-    directory = Path(settings.run_dir).resolve()
+    if not math.isfinite(settings.poll_seconds) or settings.poll_seconds <= 0:
+        raise ValueError("Polling period must be positive")
     config.rollout.scheduling_spec[0].env_vars["AREAL_ELASTIC_EVENT_DIR"] = str(
-        directory
+        Path(settings.run_dir).resolve()
     )
-    pool = tuple(devices)
-    if scaling is None:
-        _set_initial_slots(config, pool)
-        return devices
-    layout, (actors, rollouts) = initial_deployment(
-        pool, config.train_dataset.batch_size, scaling
-    )
-    slots = RayDevicePool(pool) if config.scheduler.type == "ray" else None
-    for engine, role, group in (
-        (config.actor, layout.actor, actors),
-        (config.rollout, layout.rollout, rollouts),
-    ):
-        engine.backend = role.backend
-        engine.gpu_devices = ExecutionLayout(role.backend, group).gpu_slots(slots)
-    config.sglang.dp_size = 1
-    config.sglang.enable_dp_attention = False
+    _set_initial_slots(config, tuple(devices))
     return devices
 
 
-def _set_initial_slots(config, pool):
-    """Place the configured parallel shapes, preserving any explicit GPU lists."""
+def _set_initial_slots(config, pool: tuple[Device, ...]) -> None:
     actor, rollout = config.actor, config.rollout
     if actor.gpu_devices is not None and rollout.gpu_devices is not None:
         return
@@ -110,22 +107,13 @@ def _set_initial_slots(config, pool):
             available = tuple(d for d in available if d not in devices)
 
 
-def initial_deployment(devices, batch_size, scaling):
-    place = _placement(tuple(devices), None, None, None, node_local_tp=True)
-    return (
-        load_policy("heteroscale")
-        .Optimizer(batch_size, len(devices), scaling.plan, place)
-        .initial()
-    )
-
-
 def _pack_rollout(
     devices: tuple[Device, ...],
     tp_size: int,
     pp_size: int,
     replicas: int,
     *,
-    node_local_tp=False,
+    node_local_tp: bool = False,
 ) -> tuple[Device, ...] | None:
     by_node: dict[str, list[Device]] = defaultdict(list)
     for device in devices:
@@ -140,7 +128,6 @@ def _pack_rollout(
     required = replicas * replica_size
     if len(slots) >= required:
         return slots[:required]
-
     if node_local_tp and pp_size == 1:
         return None
 
@@ -151,10 +138,9 @@ def _pack_rollout(
         1, min(len(by_node), pp_size if node_local_tp else replica_size) + 1
     ):
         try:
-            local = sglang_gpus_per_node(tp_size, pp_size, nnodes)
+            widths.append((nnodes, sglang_gpus_per_node(tp_size, pp_size, nnodes)))
         except ValueError:
             continue
-        widths.append((nnodes, local))
 
     @cache
     def pack(available: tuple[int, ...], count: int) -> tuple[Device, ...] | None:
@@ -164,25 +150,24 @@ def _pack_rollout(
             return None
         examined = set()
         for nnodes, local in widths:
-            eligible = [i for i, capacity in enumerate(available) if capacity >= local]
+            eligible = [i for i, cap in enumerate(available) if cap >= local]
             for nodes in combinations(eligible, nnodes):
-                remainder = list(available)
+                rem = list(available)
                 for node in nodes:
-                    remainder[node] -= local
-                # Node identity does not affect feasibility for node-local ranks.
-                shape = tuple(sorted(remainder))
+                    rem[node] -= local
+                shape = tuple(sorted(rem))
                 if shape in examined:
                     continue
                 examined.add(shape)
-                placement = pack(tuple(remainder), count - 1)
+                placement = pack(tuple(rem), count - 1)
                 if placement is not None:
                     return (
                         tuple(
-                            device
+                            dev
                             for node in nodes
-                            for device in devices_by_node[node][
+                            for dev in devices_by_node[node][
                                 capacities[node] - available[node] : capacities[node]
-                                - remainder[node]
+                                - rem[node]
                             ]
                         )
                         + placement
@@ -192,478 +177,651 @@ def _pack_rollout(
     return pack(capacities, replicas)
 
 
-def _placement(
-    pool: tuple[Device, ...],
-    current: Layout | None,
-    actor_layout: ExecutionLayout | None,
-    rollout_layout: ExecutionLayout | None,
-    *,
-    node_local_tp=False,
-) -> Callable[[Layout], tuple[tuple[Device, ...], tuple[Device, ...]]]:
-    actor_devices = actor_layout.devices if actor_layout else ()
-    rollout_devices = rollout_layout.devices if rollout_layout else ()
-    active = set(actor_devices + rollout_devices)
-    ordered = (
-        rollout_devices
-        + tuple(device for device in pool if device not in active)
-        + actor_devices
-    )
-    active_actor = set(actor_devices)
-    without_actor = tuple(device for device in ordered if device not in active_actor)
+class _ControllerPrimitivesProxy:
+    """Thin adapter passed to ``StageStep.run(p)`` inside ``ElasticController``."""
 
-    def place(layout: Layout) -> tuple[tuple[Device, ...], tuple[Device, ...]]:
-        if layout.gpus > len(pool):
-            raise ValueError("Layout exceeds the GPU pool")
-        keep_actor = current is not None and layout.actor == current.actor
-        if current is not None and layout.rollout == current.rollout:
-            rollouts = rollout_devices
-        else:
-            replicas, tp_size, pp_size = ExecutionConfig(
-                layout.actor.backend, layout.rollout.backend
-            ).rollout_parallel
-            rollouts = (
-                _pack_rollout(
-                    without_actor,
-                    tp_size,
-                    pp_size,
-                    replicas,
-                    node_local_tp=node_local_tp,
-                )
-                if keep_actor
-                else None
-            )
-            if rollouts is None:
-                rollouts = _pack_rollout(
-                    ordered, tp_size, pp_size, replicas, node_local_tp=node_local_tp
-                )
-            if rollouts is None:
-                raise ValueError("The SGLang replicas do not fit in the GPU pool")
-        occupied = set(rollouts)
-        if keep_actor and active_actor.isdisjoint(occupied):
-            return actor_devices, rollouts
-        available = tuple(device for device in ordered if device not in occupied)
-        if node_local_tp:
-            dp, tp, pp, cp, _, _ = coordinates(layout.actor)
-            width = tp * cp
-            if width > 1:
-                actors = _pack_rollout(available, width, 1, dp * pp, node_local_tp=True)
-                if actors is None:
-                    raise ValueError("Actor TP×CP groups do not fit within nodes")
-                return actors, rollouts
-        return available[-layout.actor.gpus :], rollouts
+    def __init__(self, controller: ElasticController) -> None:
+        self._ctrl = controller
 
-    return place
+    def add_rollout(
+        self, tp: int, pp: int = 1, slots: tuple[int, ...] | None = None
+    ) -> int:
+        return self._ctrl._spawn_rollout_async(tp=tp, pp=pp, slots=slots)
 
+    def remove_rollout(self, instance_id: int, tau: float = 2.5) -> None:
+        self._ctrl._remove_rollout_async(instance_id=instance_id, tau=tau)
 
-def _policy(trainer, binding, policy, factory, warm_nodes=None):
-    actor, rollout, dp = binding
-    current = Layout(
-        RoleLayout(actor.backend, len(actor.devices)),
-        RoleLayout(
-            rollout.backend,
-            len(rollout.devices),
-            (("sglang_dp_size", dp),) if dp != 1 else (),
-        ),
-    )
-    pool = tuple(trainer._reconfiguration_devices)
-    place = _placement(pool, current, actor, rollout, node_local_tp=True)
+    def detach_awex(self) -> None:
+        self._ctrl.primitives.detach_awex()
 
-    def place_candidate(candidate):
-        return place(
-            Layout(
-                RoleLayout(**asdict(candidate.actor)),
-                RoleLayout(**asdict(candidate.rollout)),
-            )
-        )
+    def rebind_awex(self) -> bool:
+        return self._ctrl._try_rebind_awex_locked()
 
-    runtime = policy
-    if getattr(factory, "requires_workload", False):
-        runtime = dict(
-            config=trainer.config,
-            layout=current,
-            warm_nodes=warm_nodes
-            or ({d.node for d in actor.devices}, {d.node for d in rollout.devices}),
-        )
-    reconfigurator = factory(
-        runtime,
-        trainer.config.train_dataset.batch_size,
-        len(pool),
-        place_candidate,
-    )
-    return reconfigurator, current, place
+    def suspend_actor(self, yield_mode: YieldMode = "step_boundary") -> None:
+        self._ctrl._request_actor_suspend(yield_mode=yield_mode)
 
-
-def mesh(layout):
-    return coordinates(layout.actor)[:4], coordinates(layout.rollout)[:3]
+    def restore_actor(
+        self, actor_backend: str, slots: tuple[int, ...] | None = None
+    ) -> None:
+        self._ctrl._restore_actor_locked(actor_backend=actor_backend, slots=slots)
 
 
 class ElasticController:
+    """Trainer-side controller hosting paired Trigger + Planner and non-blocking ScheduleExecutor."""
+
     def __init__(
         self,
         trainer,
-        scaling,
         *,
-        autopilot=None,
-        reconfigurator="v0",
-    ):
-        self.package = load_policy(reconfigurator)
-        self.instance_plan = scaling.plan if reconfigurator == "heteroscale" else None
-        self.consumed_sessions = set() if reconfigurator == "v0" else None
-        self.autopilot = autopilot
-        self.batch_sessions = ()
+        policy: ElasticPolicy | None = None,
+        profiles: LoadedProfiles | None = None,
+        start_thread: bool = True,
+    ) -> None:
         self.trainer = trainer
         self.settings = trainer.config.elastic
         self.directory = Path(self.settings.run_dir).resolve()
         self.directory.mkdir(parents=True, exist_ok=True)
-        # Event streams belong to a single training invocation. Producers may
-        # start first, so reserve ownership separately from creating the directory.
-        (self.directory / "trainer-run").mkdir()
-        if autopilot is not None:
-            self._init_autopilot(autopilot)
+        (self.directory / "trainer-run").mkdir(exist_ok=True)
+        self._snapshots_path = self.directory / "boundary-snapshots.jsonl"
+
         self.reader = LiveObservation(self.directory)
-        self.scaling = scaling
-        self.interval_seconds = (
-            scaling.interval_seconds if scaling is not None else 10.0
-        )
-        self.last_cutover = -math.inf
+        self.policy = policy if policy is not None else ElasticPolicy()
         self.lock = Lock()
         self._step_lock = Lock()
         self._step_held = False
+        self._actor_cond = Condition(self.lock)
         self.stop = Event()
         self.wake = Event()
-        self.binding = self._binding()
-        self.warm_nodes = (set(), set())
-        self.policy = self._bind(self.binding)
-        self.version = trainer.actor.get_version()
-        self.switching = False
-        self.generation = 0
-        self.running = None
-        self.ready = None
-        self.error = None
-        self.thread = Thread(target=self._run, name="elastic-observe", daemon=True)
-        self.thread.start()
+        self.error: BaseException | None = None
 
-    def _init_autopilot(self, autopilot):
-        autopilot.start_trace()
-        self.autopilot = autopilot
-        self.pilot_batches = []
-        self.pilot_events = []
-        self.pilot_event_lock = Lock()
+        raw_settings: dict[str, Any] = {}
+        self.profiles: LoadedProfiles | None = profiles
+        if (
+            profiles is None
+            and getattr(self.settings, "settings", "")
+            and getattr(self.settings, "catalog", "")
+        ):
+            spath, cpath = Path(self.settings.settings), Path(self.settings.catalog)
+            if spath.is_file() and cpath.is_dir():
+                raw_settings, self.profiles = load_evaluator_settings(
+                    spath, Catalog(cpath)
+                )
 
-    def _pilot_event(self, kind, at, **data):
-        with self.pilot_event_lock:
-            event = dict(kind=kind, at=at, **data)
-            self.pilot_events.append(event)
-            with (self.directory / "autopilot-events.jsonl").open("a") as stream:
-                print(json.dumps(event), file=stream)
+        slo_cfg = raw_settings.get("slo") or raw_settings.get("objective") or {}
+        self.ttft_slo: float = float(slo_cfg.get("ttft_seconds", 1.6))
+        self.tpot_slo: float = float(slo_cfg.get("tpot_seconds", 0.016))
+        self.stage_timings: dict[str, float] = {
+            **_DEFAULT_STAGE_TIMINGS,
+            **(raw_settings.get("stage_timings") or {}),
+        }
 
-    def _binding(self):
-        pool = RayDevicePool.for_scheduler(self.trainer.scheduler)
-
-        def read(role):
-            return ExecutionLayout.from_gpu_slots(
-                role.config.backend, role.config.gpu_devices, pool
+        pool_slots = tuple(
+            getattr(trainer, "_reconfiguration_pool", None)
+            or tuple(
+                sorted(
+                    set(trainer.actor.config.gpu_devices or ())
+                    | set(trainer.rollout.config.gpu_devices or ())
+                )
             )
+        )
+        gpus_per_node = int(
+            getattr(getattr(trainer.config, "cluster", None), "n_gpus_per_node", 8) or 8
+        )
+        self.primitives = LivePrimitives(
+            actor=trainer.actor,
+            rollout=trainer.rollout,
+            pool_slots=pool_slots,
+            gpus_per_node=gpus_per_node,
+            run_dir=self.directory / "trainer-run",
+            trainer=trainer,
+            on_state_change=self._on_primitive_state_change,
+        )
+        self.rollout_target_backend: str = str(trainer.rollout.config.backend)
+        self._proxy = _ControllerPrimitivesProxy(self)
 
-        return (
-            read(self.trainer.actor),
-            read(self.trainer.rollout),
-            self.trainer.config.sglang.dp_size,
+        self._pending_suspend_actor: bool = False
+        self._pending_rebind_awex: bool = False
+        self._running_schedule: RunningSchedule | None = None
+        self._virtual_spawns: dict[int, tuple[int, int, tuple[int, ...]]] = {}
+        self._next_virtual_id: int = -1
+        self._bg_threads: list[Thread] = []
+        self._instance_versions: dict[int, int] = {}
+        self._last_snapshot_at: float = -1e9
+        self._snapshot_interval_s: float = max(
+            15.0, float(getattr(self.settings, "poll_seconds", 5.0)) * 3.0
         )
 
-    def _bind(self, binding):
-        for nodes, role in zip(self.warm_nodes, binding[:2]):
-            nodes.update(d.node for d in role.devices)
-        return _policy(
-            self.trainer,
-            binding,
-            self.scaling,
-            self.package.Reconfigurator,
-            self.warm_nodes,
-        )
+        self._thread: Thread | None = None
+        if start_thread:
+            self._thread = Thread(
+                target=self._control_loop, name="ElasticControllerLoop", daemon=True
+            )
+            self._thread.start()
 
-    def begin_training_step(self):
-        """Block reconfiguration while Actor training / weight update is active."""
-        self._step_lock.acquire()
-        self._step_held = True
+    def _on_primitive_state_change(self) -> None:
+        with self._actor_cond:
+            self._actor_cond.notify_all()
+        self.wake.set()
 
-    def end_training_step(self):
-        """Release the training-step lock so idle-period reconfiguration can run."""
-        if self._step_held:
-            self._step_held = False
+    # -- Trainer Step-Boundary Handshake ------------------------------------
+
+    def begin_training_step(self) -> None:
+        while not self.stop.is_set():
+            with self._actor_cond:
+                if self.error is not None:
+                    raise RuntimeError(
+                        "ElasticController background error"
+                    ) from self.error
+                if self.primitives.actor_state != "IDLE" or self._pending_suspend_actor:
+                    self._actor_cond.wait(timeout=0.25)
+                    continue
+            self._step_lock.acquire()
+            with self.lock:
+                if (
+                    self.primitives.actor_state == "IDLE"
+                    and not self._pending_suspend_actor
+                ):
+                    self._step_held = True
+                    self.primitives.actor_state = "TRAINING"
+                    return
             self._step_lock.release()
+
+    def end_training_step(self) -> None:
+        if self._step_held:
+            with self.lock:
+                self._step_held = False
+                if self.primitives.actor_state == "TRAINING":
+                    self.primitives.actor_state = "IDLE"
+            self._step_lock.release()
+            with self._actor_cond:
+                self._actor_cond.notify_all()
             self.wake.set()
 
-    def on_actor_batch(self, batch):
-        sessions = tuple(
-            t["_elastic_session_id"] for t in batch if "_elastic_session_id" in t
-        )
-        with self.lock:
-            self.batch_sessions = sessions
-            if self.consumed_sessions is not None:
-                self.consumed_sessions.update(sessions)
-            if self.autopilot is not None:
-                self.pilot_batches.append((time.time(), sessions))
+    def on_actor_batch(self, batch) -> None:
         for trajectory in batch:
             trajectory.pop("_elastic_session_id", None)
 
-    def _run(self):
-        try:
-            with ThreadPoolExecutor(
-                max_workers=1, thread_name_prefix="elastic-search"
-            ) as worker:
-                self._observe(worker)
-        except Exception as exc:
-            with self.lock:
-                self.error = exc
-            logger.exception("Automatic elastic search failed")
+    def at_boundary(self) -> None:
+        with self.lock:
+            if self.error is not None:
+                raise RuntimeError("ElasticController background error") from self.error
 
-    def _observe(self, worker):
-        next_poll = time.monotonic()
-        while not self.stop.is_set():
-            self.wake.clear()
-            with self.lock:
-                self._collect_search()
-            self._try_apply_async()
-            if time.monotonic() >= next_poll:
-                next_poll = time.monotonic() + self.interval_seconds
-                self._poll_trigger(worker)
-            self.wake.wait(
-                min(self.settings.poll_seconds, max(0, next_poll - time.monotonic()))
+    # -- Live ClusterState & BoundarySnapshot Assembly ----------------------
+
+    def _effective_free_slots(self) -> set[int]:
+        free = self.primitives.free_slots()
+        for _, _, slots in self._virtual_spawns.values():
+            free -= set(slots)
+        return free
+
+    def build_cluster_state(self, *, at: float | None = None) -> ClusterState:
+        now, recent_arrivals, recent_completions = self.reader.recent_events(at=at)
+        router_payload = self.trainer.rollout.fetch_router_elastic_state()
+        actor_ver = int(self.trainer.actor.get_version())
+        max_seq, kv_cap = self.trainer.rollout._router_instance_caps()
+        instances: list[InstanceRoutingView] = []
+        inst_versions: dict[int, int] = {}
+
+        if router_payload and "instances" in router_payload:
+            for item in router_payload["instances"]:
+                iid = int(item["instance_id"])
+                inst_versions[iid] = int(item.get("version", actor_ver))
+                instances.append(
+                    InstanceRoutingView(
+                        iid,
+                        item["state"],
+                        int(item["tp"]),
+                        int(item["pp"]),
+                        tuple(int(x) for x in item.get("slots", ())),
+                        int(item.get("active_requests", 0)),
+                        int(item.get("max_batch_sequences", max_seq)),
+                        int(item.get("reserved_kv_tokens", 0)),
+                        int(item.get("kv_capacity_tokens", kv_cap)),
+                        bool(item.get("paused", False)),
+                    )
+                )
+        else:
+            for iid, rec in sorted(
+                getattr(self.trainer.rollout, "_replicas", {}).items()
+            ):
+                iid_int = int(iid)
+                inst_versions[iid_int] = int(getattr(rec, "version", actor_ver))
+                instances.append(
+                    InstanceRoutingView(
+                        iid_int,
+                        rec.state,
+                        int(rec.tp),
+                        int(rec.pp),
+                        tuple(rec.gpu_slots),
+                        0,
+                        max_seq,
+                        0,
+                        kv_cap,
+                        False,
+                    )
+                )
+        self._instance_versions = inst_versions
+
+        known_ids = {i.instance_id for i in instances}
+        for vid, (tp, pp, slots) in sorted(self._virtual_spawns.items()):
+            if vid not in known_ids:
+                instances.append(
+                    InstanceRoutingView(
+                        vid, "WARMING", tp, pp, slots, 0, max_seq, 0, kv_cap, False
+                    )
+                )
+
+        waiting_count = int(
+            router_payload.get("waiting_count", 0) if router_payload else 0
+        )
+        inflight: list[InflightRequestSummary] = []
+        if router_payload and "inflight_requests" in router_payload:
+            for item in router_payload["inflight_requests"]:
+                inflight.append(
+                    InflightRequestSummary(
+                        str(item["request_id"]),
+                        None
+                        if item.get("instance_id") is None
+                        else int(item["instance_id"]),
+                        max(1, int(item.get("input_tokens", 1024))),
+                        0,
+                        max(1, int(item.get("remaining_output_tokens", 512))),
+                    )
+                )
+        else:
+            idx = 0
+            for inst in instances:
+                for _ in range(inst.active_requests):
+                    avg_kv = inst.reserved_kv_tokens // max(1, inst.active_requests)
+                    rem_out = max(64, min(2048, avg_kv // 2))
+                    inflight.append(
+                        InflightRequestSummary(
+                            f"live-{inst.instance_id}-{idx}",
+                            inst.instance_id,
+                            max(256, avg_kv - rem_out),
+                            0,
+                            rem_out,
+                        )
+                    )
+                    idx += 1
+
+        ring_items = self.trainer.rollout.ring_buffer_snapshot()
+        ready_buf = tuple(
+            BufferedTrajectorySummary(
+                str(it.get("session_id") or f"buf-{i}"),
+                int(actor_ver if it.get("version") is None else it["version"]),
+                max(1, int(it.get("input_tokens") or 1024)),
+                max(1, int(it.get("output_tokens") or 512)),
+            )
+            for i, it in enumerate(ring_items)
+        )
+
+        rb = self.trainer.rollout._ring_buffer
+        return ClusterState(
+            now,
+            len(self.primitives.pool_slots),
+            self.primitives.gpus_per_node,
+            rb.batch_size,
+            rb.max_staleness,
+            rb.capacity,
+            self.ttft_slo,
+            self.tpot_slo,
+            dict(self.stage_timings),
+            self.primitives.actor_backend,
+            self.primitives.actor_state,
+            actor_ver,
+            self.primitives.actor_slots,
+            self.rollout_target_backend,
+            tuple(sorted(self._effective_free_slots())),
+            self.primitives.awex_state,
+            self._running_schedule is not None,
+            tuple(instances),
+            waiting_count,
+            tuple(inflight),
+            ready_buf,
+            recent_arrivals,
+            recent_completions,
+        )
+
+    def export_boundary_snapshot(self, s_t: ClusterState) -> BoundarySnapshot:
+        replicas = tuple(
+            SnapshotReplica(
+                inst.instance_id,
+                inst.tp,
+                inst.pp,
+                inst.slots,
+                self._instance_versions.get(inst.instance_id, s_t.actor_version),
+                inst.state,
+            )
+            for inst in s_t.instances
+            if inst.instance_id >= 0
+        )
+        inflight_calls = tuple(
+            SnapshotInflightCall(
+                req.episode_id,
+                "live",
+                s_t.now,
+                req.input_tokens,
+                req.generated_tokens + req.remaining_output_tokens,
+                10.0,
+                req.input_tokens,
+                req.remaining_output_tokens,
+                0,
+                0,
+                req.generated_tokens,
+                None,
+                0,
+                0,
+                req.instance_id,
+            )
+            for req in s_t.inflight_requests
+        )
+        return BoundarySnapshot(
+            s_t.now,
+            s_t.actor_backend,
+            s_t.actor_state,
+            s_t.actor_version,
+            s_t.actor_slots,
+            s_t.awex_state,
+            s_t.rollout_target_backend,
+            replicas,
+            inflight_calls,
+            s_t.ready_buffer,
+        )
+
+    def _maybe_record_boundary_snapshot(self, s_t: ClusterState) -> None:
+        if s_t.now - self._last_snapshot_at < self._snapshot_interval_s:
+            return
+        self._last_snapshot_at = s_t.now
+        with self._snapshots_path.open("a", encoding="utf-8") as stream:
+            stream.write(
+                json.dumps(asdict(self.export_boundary_snapshot(s_t)), allow_nan=False)
+                + "\n"
             )
 
-    def _try_apply_async(self):
-        """Apply a ready decision immediately whenever PPOTrainer is idle (e.g. prepare_batch)."""
+    # -- Asynchronous Primitive Execution Helpers ---------------------------
+
+    def _start_bg(self, name: str, fn) -> None:
+        t = Thread(target=fn, name=name, daemon=True)
         with self.lock:
-            if self.ready is None or self.switching:
+            self._bg_threads = [th for th in self._bg_threads if th.is_alive()]
+            self._bg_threads.append(t)
+        t.start()
+
+    def _spawn_rollout_async(
+        self, tp: int, pp: int = 1, slots: tuple[int, ...] | None = None
+    ) -> int:
+        needed = tp * pp
+        with self.lock:
+            free = self._effective_free_slots()
+            chosen = (
+                allocate_contiguous_slots(
+                    free,
+                    needed,
+                    self.primitives.gpus_per_node,
+                    tp if pp == 1 else max(1, needed // pp),
+                )
+                if slots is None
+                else tuple(slots)
+            )
+            if (
+                chosen is None
+                or len(chosen) != needed
+                or not set(chosen).issubset(free)
+            ):
+                raise RuntimeError(
+                    f"Insufficient free GPU slots for async add_rollout(tp={tp}, pp={pp})"
+                )
+            vid = self._next_virtual_id
+            self._next_virtual_id -= 1
+            self._virtual_spawns[vid] = (tp, pp, chosen)
+
+        def _worker() -> None:
+            try:
+                real_iid = self.primitives.add_rollout(tp=tp, pp=pp, slots=chosen)
+                with self.lock:
+                    self._virtual_spawns.pop(vid, None)
+                    if self._running_schedule is not None:
+                        self._running_schedule.pending_warm_rids.discard(vid)
+                        rec = getattr(self.trainer.rollout, "_replicas", {}).get(
+                            real_iid
+                        )
+                        if rec is not None and rec.state != "ACTIVE":
+                            self._running_schedule.pending_warm_rids.add(real_iid)
+            except BaseException as exc:
+                with self.lock:
+                    self._virtual_spawns.pop(vid, None)
+                    if self.error is None:
+                        self.error = exc
+            finally:
+                self.wake.set()
+
+        self._start_bg(f"AddRollout-{vid}", _worker)
+        return vid
+
+    def _remove_rollout_async(self, instance_id: int, tau: float = 2.5) -> None:
+        def _worker() -> None:
+            try:
+                self.primitives.remove_rollout(instance_id=instance_id, tau=tau)
+                with self.lock:
+                    if self._running_schedule is not None:
+                        self._running_schedule.pending_release_rids.discard(instance_id)
+            except BaseException as exc:
+                with self.lock:
+                    if self.error is None:
+                        self.error = exc
+            finally:
+                self.wake.set()
+
+        self._start_bg(f"RemoveRollout-{instance_id}", _worker)
+
+    def _request_actor_suspend(self, yield_mode: YieldMode = "step_boundary") -> None:
+        with self.lock:
+            if self.primitives.actor_state == "OFFLINE":
                 return
+            self._pending_suspend_actor = True
+        self._try_execute_pending_step_primitives()
+
+    def _restore_actor_locked(
+        self, actor_backend: str, slots: tuple[int, ...] | None = None
+    ) -> None:
+        with self._step_lock:
+            self.primitives.restore_actor(actor_backend=actor_backend, slots=slots)
+            with self._actor_cond:
+                if self._running_schedule is not None:
+                    self._running_schedule.waiting_actor_ready = False
+                self._actor_cond.notify_all()
+        self.wake.set()
+
+    def _try_rebind_awex_locked(self) -> bool:
         if not self._step_lock.acquire(blocking=False):
-            return
+            with self.lock:
+                self._pending_rebind_awex = True
+            return False
         try:
-            self._apply_ready()
+            ok = self.primitives.rebind_awex()
+            with self.lock:
+                self._pending_rebind_awex = not ok
+                if ok and self._running_schedule is not None:
+                    self._running_schedule.waiting_rebind = False
+            return ok
         finally:
             self._step_lock.release()
 
-    def _poll_trigger(self, worker):
+    def _try_execute_pending_step_primitives(self) -> None:
+        if not (self._pending_suspend_actor or self._pending_rebind_awex):
+            return
+        if not self._step_lock.acquire(blocking=False):
+            return
+        try:
+            if self._pending_suspend_actor:
+                if self.primitives.actor_state != "OFFLINE":
+                    self.primitives.suspend_actor()
+                with self._actor_cond:
+                    self._pending_suspend_actor = False
+                    if self._running_schedule is not None:
+                        self._running_schedule.waiting_actor_offline = False
+                    self._actor_cond.notify_all()
+            if self._pending_rebind_awex and self.primitives.actor_state == "IDLE":
+                ok = self.primitives.rebind_awex()
+                with self.lock:
+                    if ok:
+                        self._pending_rebind_awex = False
+                        if self._running_schedule is not None:
+                            self._running_schedule.waiting_rebind = False
+        finally:
+            self._step_lock.release()
+
+    # -- ScheduleExecutor & Background Control Loop -------------------------
+
+    def submit_plan(self, plan: TransitionPlan) -> bool:
         with self.lock:
-            busy = self.switching or self.running is not None or self.ready is not None
-            if busy:
-                return
-            at = time.time()
-            batch_sessions = self.batch_sessions
-            consumed = getattr(self, "consumed_sessions", None)
-            if consumed is not None:
-                consumed = frozenset(consumed)
-            version, policy = self.version, self.policy
-            elapsed = time.monotonic() - self.last_cutover
-        observation = self.reader.offered_times(at)
-        if observation is None:
-            return
-        now, arrivals = observation
-        reconfigurator, layout, _ = policy
-        snapshot = self.reader.snapshot(version, at=at)
-        if snapshot is None:
-            return
-        obs = dict(workload=snapshot, batch_ids=self.reader.episode_ids(batch_sessions))
-        if consumed is not None:
-            obs["progress"] = lambda key: self.reader.progress(key, snapshot, consumed)
-        proposal = reconfigurator.poll(layout, now, arrivals, elapsed, obs)
-        if proposal is None:
-            return
-        signal, decide = proposal
+            if self._running_schedule is not None or not plan.stages:
+                return False
+            self.rollout_target_backend = plan.target_rollout
+            self._running_schedule = RunningSchedule(plan=plan)
+        logger.info(
+            "Submitted TransitionPlan -> (%s, %s) [%s]",
+            plan.target_actor,
+            plan.target_rollout,
+            plan.reason,
+        )
+        self.step_once()
+        return True
+
+    def _refresh_schedule_barriers(self) -> None:
         with self.lock:
-            if self.switching or policy is not self.policy:
+            rs = self._running_schedule
+            if rs is None:
                 return
-            if self.autopilot is not None:
-                features, _ = self.reader.autopilot_observation(
-                    snapshot,
-                    batch_sessions,
-                    mesh(layout),
-                    tuple(self.pilot_events),
-                    self.autopilot.ttft_seconds,
-                    self.autopilot.tpot_seconds,
-                )
-                features["job"] = job_constraints(
-                    self.trainer.config,
-                    self.trainer._reconfiguration_devices,
-                    getattr(self, "instance_plan", None),
-                )
-                if self.autopilot.confirmed is not None:
-                    start = self.autopilot.confirmed["at"]
-                    self.pilot_batches = [
-                        (t, ids)
-                        for t, ids in self.pilot_batches
-                        if t - self.reader.origin > start
-                    ]
-                    batches = [(t, ids) for t, ids in self.pilot_batches if t <= at]
-                    keys = iter(
-                        self.reader.episode_ids(
-                            [sid for _, ids in batches for sid in ids]
+            replicas = getattr(self.trainer.rollout, "_replicas", {})
+            for rid in list(rs.pending_warm_rids):
+                if rid >= 0 and (
+                    replicas.get(rid) is None or replicas[rid].state == "ACTIVE"
+                ):
+                    rs.pending_warm_rids.discard(rid)
+            for rid in list(rs.pending_release_rids):
+                if rid not in replicas and rid not in self.primitives.replica_slots:
+                    rs.pending_release_rids.discard(rid)
+            if rs.waiting_actor_offline and self.primitives.actor_state == "OFFLINE":
+                rs.waiting_actor_offline = False
+            if rs.waiting_actor_ready and self.primitives.actor_state in {
+                "IDLE",
+                "TRAINING",
+            }:
+                rs.waiting_actor_ready = False
+            if rs.waiting_rebind and self.primitives.awex_state == "BOUND":
+                rs.waiting_rebind = False
+
+    def _advance_schedule(self) -> None:
+        self._try_execute_pending_step_primitives()
+        self._refresh_schedule_barriers()
+
+        while True:
+            with self.lock:
+                rs = self._running_schedule
+                if rs is None:
+                    return
+                if rs.stage_idx >= len(rs.plan.stages):
+                    if not rs.has_pending_barriers:
+                        logger.info(
+                            "Completed TransitionPlan (%s, %s)",
+                            rs.plan.target_actor,
+                            rs.plan.target_rollout,
                         )
+                        self._running_schedule = None
+                    return
+
+                stage = rs.plan.stages[rs.stage_idx]
+                already_issued = rs.stage_issued
+                if not already_issued:
+                    if not rs.stage_ready(
+                        stage,
+                        actor_state=self.primitives.actor_state,
+                        free_slots=self._effective_free_slots(),
+                        gpus_per_node=self.primitives.gpus_per_node,
+                    ):
+                        return
+                    if (
+                        stage.waits_actor_offline
+                        and self.primitives.actor_state != "OFFLINE"
+                    ):
+                        rs.waiting_actor_offline = True
+                    if stage.waits_actor_ready:
+                        rs.waiting_actor_ready = True
+                    replicas = getattr(self.trainer.rollout, "_replicas", {})
+                    rs.pending_release_rids.update(
+                        rid
+                        for rid in stage.waits_retire_ids
+                        if rid in replicas or rid in self.primitives.replica_slots
                     )
-                    history = [
-                        (t - self.reader.origin, tuple(next(keys) for _ in ids))
-                        for t, ids in batches
-                    ]
-                    features["workload_history"] = self.autopilot.workload_history(
-                        snapshot, history
-                    )
-                self._pilot_event("search_started", now, trigger=signal)
-                decide = partial(self.autopilot.search, decide, features, signal)
-            future = worker.submit(decide)
-            self.running = (future, self.generation, policy, at, signal)
-            future.add_done_callback(lambda _: self.wake.set())
+                    rs.stage_issued = True
 
-    def _collect_search(self):
-        """Collect under the controller lock, including at the publication boundary."""
-        if self.running is None or not self.running[0].done():
-            return
-        future, epoch, source, at, change = self.running
-        self.running = None
-        stale = (
-            epoch != self.generation or source is not self.policy or self.stop.is_set()
-        )
-        if stale and (future.cancelled() or future.exception() is not None):
-            return
-        outcome = future.result()
-        if self.autopilot is not None:
-            decision, approval = outcome
-            self._pilot_event(
-                "apply_review" if approval["model_called"] else "initial_trigger",
-                time.time() - self.reader.origin,
-                stale=stale,
-                proposed=mesh(decision.target)
-                if decision is not None and decision.target is not None
-                else None,
-                **approval,
-            )
-            if approval["action"] != "apply":
-                if not stale:
-                    self._pilot_event(
-                        "layout_held",
-                        time.time() - self.reader.origin,
-                        reason=approval["reason"],
-                    )
+            if not already_issued:
+                spawned = stage.run(self._proxy)
+                with self.lock:
+                    rs = self._running_schedule
+                    if rs is None:
+                        return
+                    if spawned:
+                        replicas = getattr(self.trainer.rollout, "_replicas", {})
+                        for sid in spawned:
+                            if sid in self._virtual_spawns or (
+                                replicas.get(sid) is not None
+                                and replicas[sid].state != "ACTIVE"
+                            ):
+                                rs.pending_warm_rids.add(sid)
+                    if stage.waits_rebind and self._pending_rebind_awex:
+                        rs.waiting_rebind = True
+
+            self._try_execute_pending_step_primitives()
+            self._refresh_schedule_barriers()
+
+            with self.lock:
+                rs = self._running_schedule
+                if rs is None or (stage.barrier and rs.has_pending_barriers):
+                    return
+                rs.stage_idx += 1
+                rs.stage_issued = False
+
+    def step_once(self, *, at: float | None = None) -> TransitionPlan | None:
+        self._advance_schedule()
+        s_t = self.build_cluster_state(at=at)
+        self._maybe_record_boundary_snapshot(s_t)
+        if s_t.transition_active or self.profiles is None:
+            return None
+        signal = self.policy.trigger(s_t)
+        if signal is None:
+            return None
+        plan = self.policy.plan(s_t, self.profiles, signal)
+        if plan is not None and plan.stages:
+            self.submit_plan(plan)
+            return plan
+        return None
+
+    def _control_loop(self) -> None:
+        poll_s = max(0.2, float(getattr(self.settings, "poll_seconds", 5.0)))
+        while not self.stop.is_set():
+            try:
+                self.step_once()
+            except BaseException as exc:
+                logger.error("ElasticController loop error: %s", exc, exc_info=True)
+                with self._actor_cond:
+                    if self.error is None:
+                        self.error = exc
+                    self._actor_cond.notify_all()
                 return
-        else:
-            decision = outcome
-        if stale or decision is None:
-            return
-        logger.info(
-            "Elastic decision %s: %s -> %s (%s)",
-            epoch,
-            decision.source,
-            decision.target,
-            decision.reason,
-        )
-        self.ready = (source, decision, at)
-        self._layout_ready(decision)
+            self.wake.wait(timeout=poll_s)
+            self.wake.clear()
 
-    def _layout_ready(self, decision):
-        if self.autopilot is None:
-            return
-        at = time.time() - self.reader.origin
-        if decision.target is None or decision.target == decision.source:
-            self._pilot_event("layout_held", at, reason=decision.reason)
-        else:
-            self._pilot_event(
-                "layout_ready",
-                at,
-                source=mesh(decision.source),
-                target=mesh(decision.target),
-            )
-
-    def at_boundary(self):
-        """Propagate background errors and apply any ready decision at step end."""
-        with self._step_lock:
-            self._apply_ready(raise_error=True)
-
-    def _apply_ready(self, *, raise_error: bool = False):
-        """Apply a ready decision while holding _step_lock (idle Actor/Rollout)."""
-        binding = self._binding()
-        with self.lock:
-            self.version = self.trainer.actor.get_version()
-            if raise_error and self.error is not None:
-                raise RuntimeError("Automatic elastic search failed") from self.error
-            if binding != self.binding:
-                self.binding = binding
-                self.policy = self._bind(binding)
-                self.generation += 1
-                self.ready = None
-                self.last_cutover = time.monotonic()
-            self._collect_search()
-            if self.ready is None:
-                return
-            source, decision, started = self.ready
-            self.ready = None
-            _, layout, place = source
-            if (
-                self.stop.is_set()
-                or source is not self.policy
-                or decision.source != layout
-                or time.time() - started >= self.settings.forecast_seconds
-            ):
-                return
-            if decision.target is None:
-                return
-            if decision.target == layout:
-                if hasattr(decision, "change"):
-                    source[0].trigger.bind(decision.change)
-                return
-            self.switching = True
-
-        target = decision.target
-        actors, rollouts = place(target)
-        actor_layout = None
-        rollout_layout = None
-        state_path = None
-        if target.actor != layout.actor or actors != binding[0].devices:
-            actor_layout = ExecutionLayout(target.actor.backend, actors)
-            state_path = str(
-                self.directory / f"actor-state-{self.version}-{uuid4().hex}"
-            )
-        if target.rollout != layout.rollout or rollouts != binding[1].devices:
-            dp = dict(target.rollout.options).get("sglang_dp_size")
-            rollout_layout = ExecutionLayout(
-                target.rollout.backend, rollouts, attention_dp_size=dp
-            )
-        if self.autopilot is not None:
-            self._pilot_event(
-                "cutover_started",
-                time.time() - self.reader.origin,
-                source=mesh(layout),
-                target=mesh(target),
-            )
-        self.trainer._apply_reconfiguration(
-            actor_layout=actor_layout,
-            rollout_layout=rollout_layout,
-            state_path=state_path,
-        )
-        binding = self._binding()
-        with self.lock:
-            self.binding = binding
-            self.policy = self._bind(binding)
-            if hasattr(decision, "change"):
-                self.policy[0].trigger = source[0].trigger
-                self.policy[0].trigger.bind(decision.change)
-            self.generation += 1
-            self.ready = None
-            self.last_cutover = time.monotonic()
-            self.switching = False
-            if self.autopilot is not None:
-                self._pilot_event(
-                    "cutover_completed",
-                    time.time() - self.reader.origin,
-                    target=mesh(target),
-                )
-        logger.info(
-            "Automatic elastic applied layout at version %s: %s",
-            self.version,
-            binding,
-        )
-
-    def close(self):
+    def close(self) -> None:
         self.stop.set()
         self.wake.set()
+        with self._actor_cond:
+            self._actor_cond.notify_all()
         self.end_training_step()
-        self.thread.join()
+        if self._thread is not None and self._thread.is_alive():
+            self._thread.join(timeout=5.0)
+        for t in list(self._bg_threads):
+            if t.is_alive():
+                t.join(timeout=2.0)

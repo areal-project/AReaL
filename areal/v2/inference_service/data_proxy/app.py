@@ -253,6 +253,8 @@ def _create_inf_bridge(
         max_resubmit_retries=config.max_resubmit_retries,
         resubmit_wait=config.resubmit_wait,
         return_routed_experts=config.return_routed_experts,
+        router_addr=config.router_addr,
+        admin_api_key=config.admin_api_key,
     )
 
 
@@ -295,6 +297,9 @@ async def _post_online_ready_callback(
                 json={
                     "session_id": notification.session_id,
                     "trajectory_id": notification.trajectory_id,
+                    "version": notification.version,
+                    "input_tokens": notification.input_tokens,
+                    "output_tokens": notification.output_tokens,
                 },
                 headers={"Authorization": f"Bearer {admin_api_key}"},
                 timeout=timeout,
@@ -375,23 +380,6 @@ async def _ready_trajectory_loop(app: FastAPI) -> None:
     while True:
         await _flush_ready_trajectories(app)
         await asyncio.sleep(0.1)
-
-
-async def _online_control(
-    app: FastAPI, endpoint: str, payload: dict[str, Any]
-) -> dict[str, Any]:
-    config: DataProxyConfig = app.state.config
-    if not config.callback_server_addr:
-        return {"enabled": False}
-    response = await app.state.http_client.post(
-        f"{config.callback_server_addr.rstrip('/')}/callback/{endpoint}",
-        json=payload,
-        headers={"Authorization": f"Bearer {config.admin_api_key}"},
-        timeout=config.request_timeout,
-    )
-    if response.is_error:
-        raise HTTPException(status_code=response.status_code, detail=response.json())
-    return response.json()
 
 
 def create_app(config: DataProxyConfig) -> FastAPI:
@@ -672,14 +660,7 @@ def create_app(config: DataProxyConfig) -> FastAPI:
         store: SessionStore = app.state.session_store
         _require_admin_key(request, store)
 
-        admission_payload = {
-            "task_id": body.task_id,
-            "worker_addr": config.serving_addr,
-            "group_size": body.group_size,
-        }
-        admission = await _online_control(app, "online_admission", admission_payload)
-        admitted = admission["enabled"]
-        group_id = f"grp-{body.task_id}" if admitted else f"grp-{uuid.uuid4()}"
+        group_id = f"grp-{uuid.uuid4()}"
         group_size = max(body.group_size, 1)
         credentials: list[SessionCredentials] = []
         for i in range(group_size):
@@ -692,26 +673,13 @@ def create_app(config: DataProxyConfig) -> FastAPI:
                     ),
                     processor_cache_group_id=group_id if group_size > 1 else None,
                     processor_cache_group_size=group_size,
-                    idempotent=admitted,
                 )
             except ValueError as e:
-                if admitted:
-                    await _online_control(
-                        app,
-                        "online_ready",
-                        {"task_id": body.task_id, "execution_failed": True},
-                    )
                 raise HTTPException(status_code=409, detail=str(e))
             credentials.append(
                 SessionCredentials(
                     session_id=session_id, session_api_key=session_api_key
                 )
-            )
-        if admitted:
-            await _online_control(
-                app,
-                "online_admission",
-                {**admission_payload, "session_id": credentials[0].session_id},
             )
         return StartSessionResponse(group_id=group_id, sessions=credentials)
 
@@ -730,11 +698,7 @@ def create_app(config: DataProxyConfig) -> FastAPI:
                 session.mark_execution_failed()
             except ValueError as exc:
                 raise HTTPException(status_code=409, detail=str(exc)) from exc
-            await _online_control(
-                app,
-                "online_ready",
-                {"session_id": session.session_id, "execution_failed": True},
-            )
+            store.remove_session(session.session_id, expected_session=session)
             return SetRewardResponse(
                 message="execution_failed",
                 interaction_count=0,
@@ -1209,7 +1173,7 @@ def create_app(config: DataProxyConfig) -> FastAPI:
 
     @app.post("/configure_backend", response_model=ConfigureBackendResponse)
     async def configure_backend(request: Request):
-        """Bind a backend, preserving an existing held InfBridge and its calls."""
+        """Reconfigure the inference backend address after process start."""
         store: SessionStore = app.state.session_store
         _require_admin_key(request, store)
         body = await request.json()
@@ -1218,17 +1182,6 @@ def create_app(config: DataProxyConfig) -> FastAPI:
             raise HTTPException(status_code=400, detail="backend_addr is required")
         pause_state: PauseState = app.state.pause_state
         tok: TokenizerProxy = app.state.tokenizer
-
-        old_inf_bridge: InfBridge | None = app.state.inf_bridge
-        if old_inf_bridge is not None and body.get("preserve_requests", False):
-            try:
-                await old_inf_bridge.rebind(new_addr)
-            except (RuntimeError, ValueError) as exc:
-                raise HTTPException(status_code=409, detail=str(exc)) from exc
-            from dataclasses import replace as _dc_replace
-
-            app.state.config = _dc_replace(app.state.config, backend_addr=new_addr)
-            return ConfigureBackendResponse(status="ok", backend_addr=new_addr)
 
         # Recreate InfBridge + ArealOpenAI with new backend address
         new_inf_bridge = _create_inf_bridge(new_addr, pause_state, app.state.config)
@@ -1244,6 +1197,7 @@ def create_app(config: DataProxyConfig) -> FastAPI:
         # Swap references first so new requests immediately use the new bridge.
         from dataclasses import replace as _dc_replace
 
+        old_inf_bridge = app.state.inf_bridge
         new_config = _dc_replace(app.state.config, backend_addr=new_addr)
         app.state.config = new_config
         app.state.inf_bridge = new_inf_bridge

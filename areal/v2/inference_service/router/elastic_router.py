@@ -1,0 +1,264 @@
+# SPDX-License-Identifier: Apache-2.0
+
+"""Single-instance Elastic Rollout routing table backed by ``router_policy``.
+
+Maintained inside the InferenceRouter FastAPI process so per-segment dispatch
+executes locally in <1 ms with zero RPC back to Trainer, supporting:
+  - Per-instance lifecycle transitions (WARMING -> ACTIVE -> DRAINING -> removed)
+  - Live in-flight request & reserved KV token tracking (s_t^inf)
+"""
+
+from __future__ import annotations
+
+import asyncio
+import time
+from dataclasses import dataclass, field
+
+from pydantic import BaseModel, Field
+
+from areal.elastic.policy import router_policy
+from areal.elastic.primitives import (
+    InferenceState,
+    InstanceRoutingView,
+    ReplicaState,
+    RequestRoutingQuery,
+)
+
+
+class UpsertInstanceRequest(BaseModel):
+    instance_id: int = Field(ge=0)
+    backend_addr: str = Field(min_length=1)
+    state: ReplicaState = "ACTIVE"
+    tp: int = Field(default=1, ge=1)
+    pp: int = Field(default=1, ge=1)
+    slots: list[int] = Field(default_factory=list)
+    max_batch_sequences: int = Field(default=256, ge=1)
+    kv_capacity_tokens: int = Field(default=524288, ge=1)
+    version: int = Field(default=0, ge=0)
+    paused: bool = False
+
+
+class UpdateInstanceStateRequest(BaseModel):
+    state: ReplicaState | None = None
+    version: int | None = None
+    paused: bool | None = None
+
+
+class AcquireSegmentRequest(BaseModel):
+    request_id: str = Field(min_length=1)
+    input_tokens: int = Field(ge=1)
+    remaining_output_tokens: int = Field(ge=1)
+    is_resumed_prefix: bool = False
+
+
+class AcquireSegmentResponse(BaseModel):
+    lease_id: str
+    instance_id: int
+    backend_addr: str
+    version: int
+
+
+class ReleaseSegmentRequest(BaseModel):
+    lease_id: str
+
+
+@dataclass
+class _LeaseEntry:
+    request_id: str
+    input_tokens: int
+    remaining_output_tokens: int
+    reserved_tokens: int
+    is_resumed_prefix: bool = False
+
+
+@dataclass
+class _InstanceEntry:
+    instance_id: int
+    backend_addr: str
+    state: ReplicaState
+    tp: int
+    pp: int
+    slots: tuple[int, ...]
+    max_batch_sequences: int
+    kv_capacity_tokens: int
+    version: int
+    paused: bool = False
+    active_leases: dict[str, _LeaseEntry] = field(default_factory=dict)
+
+
+class ElasticInstanceRouter:
+    """Thread-safe local routing table backing ``Router`` (pi_theta^router)."""
+
+    _WAITING_TTL_S = 3.0
+
+    def __init__(self) -> None:
+        self._lock = asyncio.Lock()
+        self._instances: dict[int, _InstanceEntry] = {}
+        self._leases: dict[str, int] = {}  # lease_id -> instance_id
+        self._waiting_requests: dict[str, float] = {}  # request_id -> monotonic ts
+        self._seq: int = 0
+
+    def _prune_waiting_unlocked(self, now: float) -> None:
+        cutoff = now - self._WAITING_TTL_S
+        stale = [rid for rid, ts in self._waiting_requests.items() if ts < cutoff]
+        for rid in stale:
+            self._waiting_requests.pop(rid, None)
+
+    async def upsert_instance(self, req: UpsertInstanceRequest) -> None:
+        addr = req.backend_addr.rstrip("/")
+        async with self._lock:
+            existing = self._instances.get(req.instance_id)
+            leases = existing.active_leases if existing is not None else {}
+            self._instances[req.instance_id] = _InstanceEntry(
+                instance_id=req.instance_id,
+                backend_addr=addr,
+                state=req.state,
+                tp=req.tp,
+                pp=req.pp,
+                slots=tuple(req.slots),
+                max_batch_sequences=req.max_batch_sequences,
+                kv_capacity_tokens=req.kv_capacity_tokens,
+                version=req.version,
+                paused=req.paused,
+                active_leases=leases,
+            )
+
+    async def update_instance(
+        self, instance_id: int, req: UpdateInstanceStateRequest
+    ) -> bool:
+        async with self._lock:
+            inst = self._instances.get(instance_id)
+            if inst is None:
+                return False
+            if req.state is not None:
+                inst.state = req.state
+            if req.version is not None:
+                inst.version = req.version
+            if req.paused is not None:
+                inst.paused = req.paused
+            return True
+
+    async def remove_instance(self, instance_id: int) -> bool:
+        async with self._lock:
+            inst = self._instances.pop(instance_id, None)
+            if inst is None:
+                return False
+            for lid in inst.active_leases:
+                self._leases.pop(lid, None)
+            return True
+
+    def _build_inference_state_unlocked(self) -> InferenceState:
+        views = tuple(
+            InstanceRoutingView(
+                instance_id=inst.instance_id,
+                state=inst.state,
+                tp=inst.tp,
+                pp=inst.pp,
+                slots=inst.slots,
+                active_requests=len(inst.active_leases),
+                max_batch_sequences=inst.max_batch_sequences,
+                reserved_kv_tokens=sum(
+                    le.reserved_tokens for le in inst.active_leases.values()
+                ),
+                kv_capacity_tokens=inst.kv_capacity_tokens,
+                paused=inst.paused,
+            )
+            for _, inst in sorted(self._instances.items())
+        )
+        return InferenceState(now=time.monotonic(), instances=views)
+
+    async def acquire_segment(
+        self, req: AcquireSegmentRequest
+    ) -> AcquireSegmentResponse | None:
+        query = RequestRoutingQuery(
+            request_id=req.request_id,
+            input_tokens=req.input_tokens,
+            remaining_output_tokens=req.remaining_output_tokens,
+            is_resumed_prefix=req.is_resumed_prefix,
+        )
+        async with self._lock:
+            now = time.monotonic()
+            self._prune_waiting_unlocked(now)
+            s_inf = self._build_inference_state_unlocked()
+            chosen_id = router_policy.route(query, s_inf)
+            if chosen_id is None:
+                # Fallback if all ACTIVE instances exceeded soft KV estimate: pick least-busy ACTIVE
+                active = [
+                    i
+                    for i in self._instances.values()
+                    if i.state == "ACTIVE" and not i.paused
+                ]
+                if not active:
+                    self._waiting_requests[req.request_id] = now
+                    return None
+                chosen = min(
+                    active, key=lambda x: (len(x.active_leases), x.instance_id)
+                )
+            else:
+                chosen = self._instances.get(chosen_id)
+                if chosen is None or chosen.state != "ACTIVE" or chosen.paused:
+                    self._waiting_requests[req.request_id] = now
+                    return None
+
+            self._waiting_requests.pop(req.request_id, None)
+            self._seq += 1
+            lease_id = f"seg-{self._seq}"
+            need_tokens = req.input_tokens + req.remaining_output_tokens - 1
+            chosen.active_leases[lease_id] = _LeaseEntry(
+                request_id=req.request_id,
+                input_tokens=req.input_tokens,
+                remaining_output_tokens=req.remaining_output_tokens,
+                reserved_tokens=max(1, need_tokens),
+                is_resumed_prefix=req.is_resumed_prefix,
+            )
+            self._leases[lease_id] = chosen.instance_id
+            return AcquireSegmentResponse(
+                lease_id=lease_id,
+                instance_id=chosen.instance_id,
+                backend_addr=chosen.backend_addr,
+                version=chosen.version,
+            )
+
+    async def release_segment(self, lease_id: str) -> None:
+        async with self._lock:
+            iid = self._leases.pop(lease_id, None)
+            if iid is not None and iid in self._instances:
+                self._instances[iid].active_leases.pop(lease_id, None)
+
+    async def snapshot(self) -> dict:
+        async with self._lock:
+            now = time.monotonic()
+            self._prune_waiting_unlocked(now)
+            s_inf = self._build_inference_state_unlocked()
+            inflight_requests = [
+                {
+                    "request_id": le.request_id,
+                    "instance_id": inst.instance_id,
+                    "input_tokens": le.input_tokens,
+                    "remaining_output_tokens": le.remaining_output_tokens,
+                    "is_resumed_prefix": le.is_resumed_prefix,
+                }
+                for _, inst in sorted(self._instances.items())
+                for le in inst.active_leases.values()
+            ]
+            return {
+                "waiting_count": len(self._waiting_requests),
+                "inflight_requests": inflight_requests,
+                "instances": [
+                    {
+                        "instance_id": v.instance_id,
+                        "backend_addr": self._instances[v.instance_id].backend_addr,
+                        "state": v.state,
+                        "tp": v.tp,
+                        "pp": v.pp,
+                        "slots": list(v.slots),
+                        "active_requests": v.active_requests,
+                        "max_batch_sequences": v.max_batch_sequences,
+                        "reserved_kv_tokens": v.reserved_kv_tokens,
+                        "kv_capacity_tokens": v.kv_capacity_tokens,
+                        "version": self._instances[v.instance_id].version,
+                        "paused": v.paused,
+                    }
+                    for v in s_inf.instances
+                ],
+            }

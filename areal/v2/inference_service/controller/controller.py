@@ -15,7 +15,6 @@ import concurrent.futures
 import json
 import os
 import sys
-import tempfile
 import threading
 import time
 import traceback
@@ -25,7 +24,6 @@ from collections.abc import AsyncGenerator, Callable
 from copy import deepcopy
 from dataclasses import dataclass
 from itertools import accumulate
-from pathlib import Path
 from threading import Lock
 from typing import TYPE_CHECKING, Any, cast
 
@@ -44,6 +42,12 @@ from areal.api.io_struct import LocalInfServerInfo
 from areal.utils import logging, stats_tracker
 from areal.utils.dynamic_import import bind_filter_kwargs
 from areal.utils.network import format_hostport
+from areal.v2.inference_service.controller.ring_buffer import (
+    ReplicaRecord as _ReplicaRecord,
+)
+from areal.v2.inference_service.controller.ring_buffer import (
+    TrajectoryRingBuffer,
+)
 from areal.v2.reconfiguration import RayDevicePool
 
 logger = logging.getLogger("RolloutControllerV2")
@@ -55,13 +59,6 @@ _DEFAULT_SERVICE_LOG_LEVEL = "warning"
 @dataclass
 class _OnlineWaiter:
     future: asyncio.Future
-
-
-@dataclass
-class _OnlineAdmission:
-    worker_addr: str
-    session_id: str | None = None
-    finished: bool = False
 
 
 class _DummyDataLoader:
@@ -173,8 +170,6 @@ class RolloutControllerV2:
         self._router_addr: str = ""
         self._data_proxy_addrs: list[str] = []
         self._data_proxy_backends: dict[str, str] = {}
-        self._reconfiguration_prepared = False
-        self._backend_bindings_ready = True
         self._gateway_addr: str = ""
 
         # Worker ID mapping (data proxy addr → router-assigned worker_id)
@@ -190,13 +185,28 @@ class RolloutControllerV2:
         # Staleness manager (created in initialize)
         self._staleness_manager = None
 
-        # Online callback server / waiter state
+        # Single-instance ReplicaTable & monotonic IDs
+        self._replicas: dict[int, _ReplicaRecord] = {}
+        self._next_instance_id: int = 0
+        self._next_fork_index: int = 0
+        self._latest_weight_path: str | None = None
+
+        # Non-blocking Online Serving RL trajectory ring buffer
+        event_writer = None
+        if config.scheduling_spec:
+            ev_dir = config.scheduling_spec[0].env_vars.get("AREAL_ELASTIC_EVENT_DIR")
+            if ev_dir:
+                from areal.elastic.observation import EventWriter
+
+                event_writer = EventWriter(ev_dir)
+        self._ring_buffer = TrajectoryRingBuffer(
+            batch_size=config.consumer_batch_size or 1,
+            max_staleness=config.max_head_offpolicyness,
+            event_writer=event_writer,
+        )
         self._online_waiters: deque[_OnlineWaiter] = deque()
         self._online_waiters_lock = Lock()
-        self._completed_online_results: deque[dict[str, Any]] = deque()
-        self._online_admissions: dict[str, _OnlineAdmission] = {}
-        self._online_session_requests: dict[str, str] = {}
-        self._online_active_admissions = 0
+        self._seen_trajectories: set[tuple[str | None, int | None]] = set()
         self._callback_app = None
         self._callback_server = None
         self._callback_server_thread: threading.Thread | None = None
@@ -228,7 +238,6 @@ class RolloutControllerV2:
         self._init_lock = threading.Lock()
         self._workers_ready = threading.Event()
         self._shutdown_requested = threading.Event()
-        self._stages_flashinfer_cache = False
 
     # -- Initialize --------------------------------------------------------
 
@@ -366,11 +375,7 @@ class RolloutControllerV2:
             future = self._init_future
             if future is None:
                 return
-            timeout = self.config.setup_timeout
-            if self._stages_flashinfer_cache:
-                # Sampling JIT warmup is bounded separately from server startup.
-                timeout += self.config.setup_timeout
-            future.result(timeout=timeout)
+            future.result(timeout=self.config.setup_timeout)
             self._init_future = None
 
     async def _async_initialize(
@@ -461,26 +466,6 @@ class RolloutControllerV2:
                         inf_spec.gpu = gpus_per_worker
 
             inf_spec.cmd = "python -m areal.v2.inference_service.guard"
-
-        if (
-            guard_pool is not None
-            and self._ray_pool is not None
-            and inf_backend == "sglang"
-        ):
-            from areal.v2.inference_service.sglang.flashinfer_cache import (
-                supports_cache_staging,
-            )
-
-            self._stages_flashinfer_cache = supports_cache_staging()
-            if self._stages_flashinfer_cache:
-                workspace = Path.home() / ".cache/sglang"
-                for name, default in (
-                    ("FLASHINFER_WORKSPACE_BASE", workspace),
-                    ("CUDA_CACHE_PATH", workspace / "nv"),
-                ):
-                    inf_spec.env_vars.setdefault(
-                        name, os.environ.get(name, str(default))
-                    )
 
         inf_role = f"{self._worker_role}{self._INF_SUFFIX}"
         inf_job = Job(
@@ -586,8 +571,6 @@ class RolloutControllerV2:
                 server_args,
                 worker_groups=worker_groups,
             )
-            if self._ray_pool is not None and inf_backend == "sglang":
-                await self._async_stage_sglang_jit_cache(server_args)
         logger.info("Inference servers: %s", self._inf_addrs)
 
         router_host, router_port = await router_task
@@ -672,6 +655,8 @@ class RolloutControllerV2:
                     self._inf_addrs[group_idx % dp_size],
                     "--backend-type",
                     inf_backend or "sglang",
+                    "--router-addr",
+                    self._router_addr,
                 ]
             host, port = await self._async_fork_on_guard(
                 guard_addr=guard_addr,
@@ -726,79 +711,231 @@ class RolloutControllerV2:
         self._gateway_addr = f"http://{format_hostport(gw_host, gw_port)}"
         logger.info("Gateway: %s", self._gateway_addr)
 
-    async def _async_stage_sglang_jit_cache(
-        self, server_args: dict[str, Any] | None = None
+        if not self.external_mode and self._inf_addrs and alloc is not None:
+            self._latest_weight_path = (server_args or {}).get("model_path")
+            await self._async_seed_initial_replicas(alloc)
+
+    async def _async_cleanup_inf_forks(
+        self,
+        owners: list[tuple[str, int]],
     ) -> None:
-        # Inference processes and Guards share the node-local caches.
-        pool = {w.ip: w for w in self.workers}
-        sources = {w.ip: w for w in self._inference_workers}
-        targets = [pool[ip] for ip in sorted(pool.keys() - sources.keys())]
-        if not targets or not self.scheduler.fileroot:
-            return
+        """Best-effort rollback for owner-bound inference reservations."""
         client = await self._get_async_client()
 
-        async def warm(addr: str) -> None:
-            context_length = (server_args or {}).get("context_length") or 4360
-            max_new_tokens = min(8, max(1, context_length - 1))
-            input_length = min(4352, max(1, context_length - max_new_tokens))
-            response = await client.post(
-                f"{addr}/generate",
-                json={
-                    "input_ids": ([123, 500, 808, 1152] * 1088)[:input_length],
-                    "sampling_params": {
-                        "temperature": 1.0,
-                        "top_p": 0.95,
-                        "top_k": 50,
-                        "max_new_tokens": max_new_tokens,
-                        "ignore_eos": True,
-                    },
-                    "return_logprob": True,
-                },
-                timeout=self.config.setup_timeout,
-            )
-            response.raise_for_status()
-            if response.json()["meta_info"]["completion_tokens"] != max_new_tokens:
-                raise RuntimeError("SGLang sampling warmup did not finish")
-            logger.info("FlashInfer prefill and sampling warmup complete on %s", addr)
-
-        if self._stages_flashinfer_cache:
-            results = await asyncio.gather(
-                *(warm(addr) for addr in self._inf_addrs), return_exceptions=True
-            )
-            for result in results:
-                if isinstance(result, Exception):
-                    logger.warning("FlashInfer sampling warmup failed: %s", result)
-
-        async def configure(worker: Worker, action: str, directory: str) -> None:
-            addr = format_hostport(worker.ip, int(worker.worker_ports[0]))
-            response = await client.post(
-                f"http://{addr}/configure",
-                json={"sglang_jit_cache": {"action": action, "directory": directory}},
-                timeout=self.config.setup_timeout,
-            )
-            response.raise_for_status()
-            logger.info("SGLang JIT %s on %s: %s", action, worker.ip, response.json())
-
-        try:
-            parent = logging.get_experiment_log_path(
-                self.scheduler.experiment_name,
-                self.scheduler.trial_name,
-                self.scheduler.fileroot,
-            )
-            with tempfile.TemporaryDirectory(dir=parent, prefix=".sglang-jit-") as tmp:
-                for action, workers in (
-                    ("export", sources.values()),
-                    ("install", targets),
-                ):
-                    results = await asyncio.gather(
-                        *(configure(w, action, Path(tmp).name) for w in workers),
-                        return_exceptions=True,
+        async def _cleanup_owner(guard_addr: str, worker_index: int) -> None:
+            payload = {"role": "inf-server", "worker_index": worker_index}
+            for endpoint in ("kill_forked_worker", "release_ports"):
+                try:
+                    await client.post(
+                        f"{guard_addr}/{endpoint}",
+                        json=payload,
+                        timeout=10.0,
                     )
-                    for result in results:
-                        if isinstance(result, Exception):
-                            logger.warning("SGLang JIT %s skipped: %s", action, result)
-        except OSError as exc:
-            logger.warning("SGLang JIT staging unavailable: %s", exc)
+                except Exception:
+                    pass
+
+        await asyncio.gather(*[_cleanup_owner(guard, index) for guard, index in owners])
+
+    async def _async_fork_inf_group(
+        self,
+        *,
+        inf_backend: str,
+        group_workers: list[Worker],
+        start_index: int,
+        worker_env: dict[str, str],
+        server_args: dict[str, Any] | None,
+        guard_devices: dict[str, list[int]],
+        on_ports_allocated: Callable[[str], Any] | None = None,
+    ) -> tuple[str, int, list[tuple[str, str, int]]]:
+        if inf_backend == "sglang":
+            from areal.api.cli_args import SGLangConfig
+
+            _build_launch_cmd = SGLangConfig.build_cmd_from_args
+        elif inf_backend == "vllm":
+            from areal.api.cli_args import vLLMConfig
+
+            _build_launch_cmd = vLLMConfig.build_cmd_from_args
+        else:
+            raise ValueError(f"Unsupported inference backend: {inf_backend!r}")
+
+        nnodes = len(group_workers)
+        client = await self._get_async_client()
+        owners = [
+            (
+                f"http://{format_hostport(worker.ip, int(worker.worker_ports[0]))}",
+                start_index + node_rank,
+            )
+            for node_rank, worker in enumerate(group_workers)
+        ]
+
+        async def _alloc_node(
+            node_rank: int, guard_addr: str, worker_index: int
+        ) -> dict[str, Any]:
+            count = 2 if node_rank == 0 and nnodes > 1 else 1
+            resp = await client.post(
+                f"{guard_addr}/alloc_ports",
+                json={
+                    "count": count,
+                    "role": "inf-server",
+                    "worker_index": worker_index,
+                },
+                timeout=30.0,
+            )
+            resp.raise_for_status()
+            return resp.json()
+
+        allocation_results = await asyncio.gather(
+            *[
+                _alloc_node(rank, guard, worker_index)
+                for rank, (guard, worker_index) in enumerate(owners)
+            ],
+            return_exceptions=True,
+        )
+        allocation_error = next(
+            (
+                result
+                for result in allocation_results
+                if isinstance(result, BaseException)
+            ),
+            None,
+        )
+        if allocation_error is not None:
+            await self._async_cleanup_inf_forks(owners)
+            raise allocation_error
+
+        port_data_by_node = cast(list[dict[str, Any]], allocation_results)
+        dist_init_addr = (
+            format_hostport(
+                port_data_by_node[0]["host"], port_data_by_node[0]["ports"][1]
+            )
+            if nnodes > 1
+            else None
+        )
+        head_host: str = port_data_by_node[0]["host"]
+        head_port: int = port_data_by_node[0]["ports"][0]
+
+        if on_ports_allocated is not None:
+            try:
+                maybe_coro = on_ports_allocated(
+                    f"http://{format_hostport(head_host, head_port)}"
+                )
+                if asyncio.iscoroutine(maybe_coro):
+                    await maybe_coro
+            except BaseException:
+                await self._async_cleanup_inf_forks(owners)
+                raise
+
+        async def _fork_node(
+            node_rank: int,
+            worker_index: int,
+            guard_addr: str,
+            port_data: dict[str, Any],
+        ) -> tuple[str, int, str]:
+            inf_host: str = port_data["host"]
+            inf_port: int = port_data["ports"][0]
+            local_args = {
+                **(server_args or {}),
+                "host": inf_host,
+                "port": inf_port,
+                "nnodes": nnodes,
+                "node_rank": node_rank,
+                "dist_init_addr": dist_init_addr,
+            }
+            cmd = _build_launch_cmd(local_args)
+            env_map = dict(worker_env)
+            if inf_backend == "sglang":
+                from areal.infra.utils.launcher import (
+                    TRITON_CACHE_PATH as _TRITON_CACHE,
+                )
+
+                cache_suffix = f"inf-server-{worker_index}-{uuid.uuid4()}"
+                triton_cache_dir = worker_env.get(
+                    "TRITON_CACHE_DIR",
+                    os.environ.get("TRITON_CACHE_DIR", _TRITON_CACHE),
+                )
+                triton_cache_path = worker_env.get(
+                    "TRITON_CACHE_PATH",
+                    os.environ.get("TRITON_CACHE_PATH", triton_cache_dir),
+                )
+                env_map.update(
+                    {
+                        "TRITON_CACHE_DIR": os.path.join(
+                            triton_cache_dir, cache_suffix
+                        ),
+                        "TRITON_CACHE_PATH": os.path.join(
+                            triton_cache_path, cache_suffix
+                        ),
+                    }
+                )
+            elif inf_backend == "vllm":
+                from areal.infra.utils.launcher import (
+                    TRITON_CACHE_PATH as _TRITON_CACHE,
+                )
+                from areal.infra.utils.launcher import (
+                    VLLM_CACHE_ROOT as _VLLM_CACHE,
+                )
+
+                env_map.update(
+                    {
+                        "TRITON_CACHE_PATH": os.path.join(
+                            os.environ.get("TRITON_CACHE_PATH", _TRITON_CACHE),
+                            str(uuid.uuid4()),
+                        ),
+                        "VLLM_CACHE_ROOT": os.path.join(
+                            os.environ.get("VLLM_CACHE_ROOT", _VLLM_CACHE),
+                            str(uuid.uuid4()),
+                        ),
+                        "VLLM_ALLOW_RUNTIME_LORA_UPDATING": "True",
+                    }
+                )
+
+            devices = guard_devices.get(group_workers[node_rank].id)
+            if devices is not None:
+                from areal.infra.platforms import current_platform
+
+                if self._ray_pool is not None:
+                    devices = self._ray_pool.local_gpu_ids(
+                        group_workers[node_rank].ip, devices
+                    )
+                env_map[current_platform.device_control_env_var] = ",".join(
+                    str(device) for device in devices
+                )
+
+            fork_payload: dict[str, Any] = {
+                "role": "inf-server",
+                "worker_index": worker_index,
+                "raw_cmd": cmd,
+                "env": env_map,
+            }
+            resp = await client.post(
+                f"{guard_addr}/fork",
+                json=fork_payload,
+                timeout=30.0,
+            )
+            resp.raise_for_status()
+            return inf_host, inf_port, guard_addr
+
+        node_results = await asyncio.gather(
+            *[
+                _fork_node(rank, worker_index, guard, port_data_by_node[rank])
+                for rank, (guard, worker_index) in enumerate(owners)
+            ],
+            return_exceptions=True,
+        )
+        fork_error = next(
+            (result for result in node_results if isinstance(result, BaseException)),
+            None,
+        )
+        if fork_error is not None:
+            await self._async_cleanup_inf_forks(owners)
+            raise fork_error
+
+        successful_nodes = cast(list[tuple[str, int, str]], node_results)
+        forked: list[tuple[str, str, int]] = [
+            (guard_addr, "inf-server", start_index + rank)
+            for rank, (_, _, guard_addr) in enumerate(successful_nodes)
+        ]
+        return (head_host, head_port, forked)
 
     async def _async_fork_inf_servers(
         self,
@@ -814,39 +951,6 @@ class RolloutControllerV2:
         worker_groups: list[list[Worker]] | None = None,
         guard_devices: dict[str, list[int]] | None = None,
     ) -> None:
-        if inf_backend == "sglang":
-            from areal.api.cli_args import SGLangConfig
-
-            _build_launch_cmd = SGLangConfig.build_cmd_from_args
-        elif inf_backend == "vllm":
-            from areal.api.cli_args import vLLMConfig
-
-            _build_launch_cmd = vLLMConfig.build_cmd_from_args
-        else:
-            raise ValueError(f"Unsupported inference backend: {inf_backend!r}")
-
-        async def _cleanup_forks(
-            owners: list[tuple[str, int]],
-        ) -> None:
-            """Best-effort rollback for owner-bound inference reservations."""
-            client = await self._get_async_client()
-
-            async def _cleanup_owner(guard_addr: str, worker_index: int) -> None:
-                payload = {"role": "inf-server", "worker_index": worker_index}
-                for endpoint in ("kill_forked_worker", "release_ports"):
-                    try:
-                        await client.post(
-                            f"{guard_addr}/{endpoint}",
-                            json=payload,
-                            timeout=10.0,
-                        )
-                    except Exception:
-                        pass
-
-            await asyncio.gather(
-                *[_cleanup_owner(guard, index) for guard, index in owners]
-            )
-
         if worker_groups is None:
             worker_groups = [
                 inf_workers[i * nnodes_per_instance : (i + 1) * nnodes_per_instance]
@@ -860,184 +964,16 @@ class RolloutControllerV2:
         if guard_devices is None:
             guard_devices = self._inference_gpu_devices
 
-        async def _fork_group(
-            group_workers: list[Worker],
-            start: int,
-        ) -> tuple[str, int, list[tuple[str, str, int]]]:
-            nnodes = len(group_workers)
-            client = await self._get_async_client()
-
-            owners = [
-                (
-                    f"http://{format_hostport(worker.ip, int(worker.worker_ports[0]))}",
-                    start + node_rank,
-                )
-                for node_rank, worker in enumerate(group_workers)
-            ]
-
-            async def _alloc_node(
-                node_rank: int, guard_addr: str, worker_index: int
-            ) -> dict[str, Any]:
-                # The group head owns both its inference port and the distributed
-                # rendezvous port. Guard permits one reservation per owner.
-                count = 2 if node_rank == 0 and nnodes > 1 else 1
-                resp = await client.post(
-                    f"{guard_addr}/alloc_ports",
-                    json={
-                        "count": count,
-                        "role": "inf-server",
-                        "worker_index": worker_index,
-                    },
-                    timeout=30.0,
-                )
-                resp.raise_for_status()
-                return resp.json()
-
-            allocation_results = await asyncio.gather(
-                *[
-                    _alloc_node(rank, guard, worker_index)
-                    for rank, (guard, worker_index) in enumerate(owners)
-                ],
-                return_exceptions=True,
-            )
-            allocation_error = next(
-                (
-                    result
-                    for result in allocation_results
-                    if isinstance(result, BaseException)
-                ),
-                None,
-            )
-            if allocation_error is not None:
-                await _cleanup_forks(owners)
-                raise allocation_error
-
-            port_data_by_node = cast(list[dict[str, Any]], allocation_results)
-            dist_init_addr = None
-            if nnodes > 1:
-                rendezvous_host = port_data_by_node[0]["host"]
-                rendezvous_port = port_data_by_node[0]["ports"][1]
-                dist_init_addr = format_hostport(rendezvous_host, rendezvous_port)
-
-            async def _fork_node(
-                node_rank: int,
-                worker_index: int,
-                guard_addr: str,
-                port_data: dict[str, Any],
-            ) -> tuple[str, int, str]:
-                inf_host: str = port_data["host"]
-                inf_port: int = port_data["ports"][0]
-
-                local_args = {
-                    **(server_args or {}),
-                    "host": inf_host,
-                    "port": inf_port,
-                    "nnodes": nnodes,
-                    "node_rank": node_rank,
-                    "dist_init_addr": dist_init_addr,
-                }
-                cmd = _build_launch_cmd(local_args)
-
-                fork_payload: dict[str, Any] = {
-                    "role": "inf-server",
-                    "worker_index": worker_index,
-                    "raw_cmd": cmd,
-                }
-                if inf_backend == "sglang":
-                    from areal.infra.utils.launcher import (
-                        TRITON_CACHE_PATH as _TRITON_CACHE,
-                    )
-
-                    cache_suffix = (
-                        f"inf-server-{fork_payload['worker_index']}-{uuid.uuid4()}"
-                    )
-                    triton_cache_dir = worker_env.get(
-                        "TRITON_CACHE_DIR",
-                        os.environ.get("TRITON_CACHE_DIR", _TRITON_CACHE),
-                    )
-                    triton_cache_path = worker_env.get(
-                        "TRITON_CACHE_PATH",
-                        os.environ.get("TRITON_CACHE_PATH", triton_cache_dir),
-                    )
-                    fork_payload["env"] = {
-                        "TRITON_CACHE_DIR": os.path.join(
-                            triton_cache_dir, cache_suffix
-                        ),
-                        "TRITON_CACHE_PATH": os.path.join(
-                            triton_cache_path, cache_suffix
-                        ),
-                    }
-                if inf_backend == "vllm":
-                    from areal.infra.utils.launcher import (
-                        TRITON_CACHE_PATH as _TRITON_CACHE,
-                    )
-                    from areal.infra.utils.launcher import (
-                        VLLM_CACHE_ROOT as _VLLM_CACHE,
-                    )
-
-                    fork_payload["env"] = {
-                        "TRITON_CACHE_PATH": os.path.join(
-                            os.environ.get("TRITON_CACHE_PATH", _TRITON_CACHE),
-                            str(uuid.uuid4()),
-                        ),
-                        "VLLM_CACHE_ROOT": os.path.join(
-                            os.environ.get("VLLM_CACHE_ROOT", _VLLM_CACHE),
-                            str(uuid.uuid4()),
-                        ),
-                        "VLLM_ALLOW_RUNTIME_LORA_UPDATING": "True",
-                    }
-
-                devices = guard_devices.get(group_workers[node_rank].id)
-                if devices is not None:
-                    from areal.infra.platforms import current_platform
-
-                    if self._ray_pool is not None:
-                        devices = self._ray_pool.local_gpu_ids(
-                            group_workers[node_rank].ip, devices
-                        )
-                    fork_payload.setdefault("env", {})[
-                        current_platform.device_control_env_var
-                    ] = ",".join(str(device) for device in devices)
-
-                resp = await client.post(
-                    f"{guard_addr}/fork",
-                    json=fork_payload,
-                    timeout=30.0,
-                )
-                resp.raise_for_status()
-                return inf_host, inf_port, guard_addr
-
-            node_results = await asyncio.gather(
-                *[
-                    _fork_node(rank, worker_index, guard, port_data_by_node[rank])
-                    for rank, (guard, worker_index) in enumerate(owners)
-                ],
-                return_exceptions=True,
-            )
-
-            fork_error = next(
-                (
-                    result
-                    for result in node_results
-                    if isinstance(result, BaseException)
-                ),
-                None,
-            )
-            if fork_error is not None:
-                await _cleanup_forks(owners)
-                raise fork_error
-
-            successful_nodes = cast(list[tuple[str, int, str]], node_results)
-            head_inf_host, head_inf_port, _ = successful_nodes[0]
-            forked: list[tuple[str, str, int]] = [
-                (guard_addr, "inf-server", start + rank)
-                for rank, (_, _, guard_addr) in enumerate(successful_nodes)
-            ]
-            return (head_inf_host, head_inf_port, forked)
-
         raw_group_results = await asyncio.gather(
             *[
-                _fork_group(group, start)
+                self._async_fork_inf_group(
+                    inf_backend=inf_backend,
+                    group_workers=group,
+                    start_index=start,
+                    worker_env=worker_env,
+                    server_args=server_args,
+                    guard_devices=guard_devices,
+                )
                 for group, start in zip(worker_groups, offsets)
             ],
             return_exceptions=True,
@@ -1056,7 +992,7 @@ class RolloutControllerV2:
             if not isinstance(result, BaseException)
         ]
         if group_error is not None:
-            await _cleanup_forks(
+            await self._async_cleanup_inf_forks(
                 [
                     (guard_addr, worker_index)
                     for _, _, forked in successful_groups
@@ -1068,13 +1004,11 @@ class RolloutControllerV2:
         group_results = cast(
             list[tuple[str, int, list[tuple[str, str, int]]]], successful_groups
         )
-
         inf_addrs = [
             f"http://{format_hostport(host, port)}" for host, port, _ in group_results
         ]
 
         try:
-            # Wait for all inference servers to be healthy in parallel.
             await asyncio.gather(
                 *[
                     self._async_wait_for_service(
@@ -1084,7 +1018,7 @@ class RolloutControllerV2:
                 ]
             )
         except BaseException:
-            await _cleanup_forks(
+            await self._async_cleanup_inf_forks(
                 [
                     (guard_addr, worker_index)
                     for _, _, forked in group_results
@@ -1224,15 +1158,6 @@ class RolloutControllerV2:
 
         app = Flask("online_rollout_callback")
 
-        @app.route("/callback/online_admission", methods=["POST"])
-        def online_admission():
-            if request.headers.get("Authorization") != (
-                f"Bearer {self.config.admin_api_key}"
-            ):
-                return jsonify({"error": "Invalid admin API key"}), 403
-            result, status = self._handle_online_admission(request.get_json() or {})
-            return jsonify(result), status
-
         @app.route("/callback/online_ready", methods=["POST"])
         def online_ready():
             if request.headers.get("Authorization") != (
@@ -1307,38 +1232,6 @@ class RolloutControllerV2:
             raise RuntimeError("Callback server not started")
         return format_hostport(self._callback_host, self._callback_port)
 
-    def _handle_online_admission(
-        self, payload: dict[str, Any]
-    ) -> tuple[dict[str, Any], int]:
-        if self.config.agent is None or self.config.agent.mode != "online":
-            return {"enabled": False}, 200
-        request_id = payload.get("task_id")
-        worker_addr = payload.get("worker_addr")
-        session_id = payload.get("session_id")
-        if not request_id or not worker_addr or payload.get("group_size", 1) != 1:
-            return {"code": "invalid_online_admission"}, 422
-        with self._online_waiters_lock:
-            admission = self._online_admissions.get(request_id)
-            if admission is None:
-                if session_id:
-                    return {"code": "missing_online_admission"}, 409
-                waiting = sum(not w.future.done() for w in self._online_waiters)
-                # Each waiting workflow already holds one native dispatcher slot.
-                # Reserving against those slots links session creation to its quota.
-                if waiting <= self._online_active_admissions:
-                    return {"code": "online_capacity_exhausted"}, 429
-                admission = _OnlineAdmission(worker_addr=worker_addr)
-                self._online_admissions[request_id] = admission
-                self._online_active_admissions += 1
-            if admission.worker_addr != worker_addr or admission.finished:
-                return {"code": "online_admission_conflict"}, 409
-            if session_id:
-                if admission.session_id not in (None, session_id):
-                    return {"code": "online_session_conflict"}, 409
-                admission.session_id = session_id
-                self._online_session_requests[session_id] = request_id
-            return {"enabled": True}, 200
-
     def _remove_online_waiter(self, future: asyncio.Future) -> None:
         with self._online_waiters_lock:
             self._online_waiters = deque(
@@ -1350,8 +1243,9 @@ class RolloutControllerV2:
     ) -> dict[str, Any]:
         future = asyncio.get_running_loop().create_future()
         with self._online_waiters_lock:
-            if self._completed_online_results:
-                return self._completed_online_results.popleft()
+            item = self._ring_buffer.pop_valid(self.get_version())
+            if item is not None:
+                return item
             self._online_waiters.append(_OnlineWaiter(future=future))
         try:
             if timeout is None:
@@ -1369,48 +1263,55 @@ class RolloutControllerV2:
         if not execution_failed and (not session_id or trajectory_id is None):
             raise RuntimeError("Missing session_id or trajectory_id")
 
-        export_request = {
+        dedup_key = (
+            session_id or payload.get("task_id"),
+            None if execution_failed else int(trajectory_id),
+        )
+        export_request: dict[str, Any] = {
             "session_id": session_id,
             "trajectory_id": None if execution_failed else int(trajectory_id),
+            "version": payload.get("version"),
+            "input_tokens": int(payload.get("input_tokens") or 0),
+            "output_tokens": int(payload.get("output_tokens") or 0),
         }
         if execution_failed:
             export_request["execution_failed"] = True
 
+        curr_ver = self.get_version()
         with self._online_waiters_lock:
-            request_id = self._online_session_requests.get(session_id)
-            if request_id is None and execution_failed:
-                request_id = payload.get("task_id")
-            admission = self._online_admissions.get(request_id)
-            if admission is not None and admission.finished:
+            if dedup_key in self._seen_trajectories:
                 return {"status": "ok"}
+            self._seen_trajectories.add(dedup_key)
+
+            # Drop already-stale trajectories immediately upon arrival
+            ver = export_request.get("version")
             if (
-                admission is None
-                and self.config.agent is not None
-                and self.config.agent.mode == "online"
-                and session_id != "__hitl__"
+                not execution_failed
+                and ver is not None
+                and curr_ver - int(ver) > self._ring_buffer.max_staleness
             ):
-                raise RuntimeError("Online result has no admitted session")
-            if len(self._completed_online_results) >= _MAX_COMPLETED_ONLINE_RESULTS:
-                raise RuntimeError("Online result queue is full; retry delivery")
+                self._ring_buffer._record_eviction(export_request, "version_staleness")
+                return {
+                    "status": "ok",
+                    "session_id": session_id,
+                    "trajectory_id": export_request["trajectory_id"],
+                }
+
             waiter = None
             while self._online_waiters:
                 candidate = self._online_waiters.popleft()
                 if not candidate.future.done():
                     waiter = candidate
                     break
-            if admission is not None:
-                admission.finished = True
-                self._online_active_admissions -= 1
             if waiter is None:
-                self._completed_online_results.append(export_request)
+                self._ring_buffer.push(export_request, curr_ver)
+
         if waiter is not None:
 
             def deliver():
                 if waiter.future.done():
-                    # The callback has been acknowledged; preserve its result
-                    # if the native workflow was cancelled before delivery.
                     with self._online_waiters_lock:
-                        self._completed_online_results.append(export_request)
+                        self._ring_buffer.push(export_request, self.get_version())
                 else:
                     waiter.future.set_result(export_request)
 
@@ -1494,12 +1395,12 @@ class RolloutControllerV2:
                 if not waiter.future.done():
                     waiter.future.cancel()
             self._online_waiters.clear()
-            self._completed_online_results.clear()
+            self._ring_buffer.clear()
+            self._seen_trajectories.clear()
+        self._replicas.clear()
         self._inf_addrs.clear()
         self._data_proxy_addrs.clear()
         self._data_proxy_backends.clear()
-        self._reconfiguration_prepared = False
-        self._backend_bindings_ready = True
         self._worker_ids.clear()
         self._router_addr = ""
         self._gateway_addr = ""
@@ -1517,31 +1418,34 @@ class RolloutControllerV2:
             run_async_task(self._async_set_version, version)
         with self._version_lock:
             self._version = version
+        with self._online_waiters_lock:
+            self._ring_buffer.evict_stale(version)
 
     async def _async_set_version(self, version: int) -> None:
         await self._post_to_proxies(
             self._data_proxy_addrs, "/set_version", {"version": version}
         )
-
-    def verify_proxy_versions(self, version: int) -> None:
-        """Read every proxy's published version before releasing held requests."""
-        from areal.infra.utils.concurrent import run_async_task
-
-        self._ensure_initialized()
-
-        async def verify(addr: str) -> None:
+        if self._router_addr and self._replicas:
             client = await self._get_async_client()
-            response = await client.get(f"{addr}/health")
-            response.raise_for_status()
-            if response.json()["version"] != version:
-                raise RuntimeError(
-                    f"Data proxy {addr} has not published version {version}"
-                )
-
-        async def verify_all() -> None:
-            await asyncio.gather(*(verify(addr) for addr in self._data_proxy_addrs))
-
-        run_async_task(verify_all)
+            headers = {"Authorization": f"Bearer {self.config.admin_api_key}"}
+            for iid, rec in list(self._replicas.items()):
+                if rec.state == "ACTIVE":
+                    rec.version = version
+                    try:
+                        resp = await client.patch(
+                            f"{self._router_addr}/elastic/instances/{iid}",
+                            json={"version": version},
+                            headers=headers,
+                            timeout=5.0,
+                        )
+                        resp.raise_for_status()
+                    except httpx.HTTPError as exc:
+                        logger.warning(
+                            "Failed to sync version=%d for replica %d on router: %s",
+                            version,
+                            iid,
+                            exc,
+                        )
 
     def get_version(self) -> int:
         """Return the local version (compatible with VersionProvider protocol)."""
@@ -1941,101 +1845,6 @@ class RolloutControllerV2:
         }
         return groups, assigned
 
-    def rebuild_model_servers(self, backend: str, gpu_devices: list[int]) -> None:
-        """Rebuild held model servers while preserving Guards, proxies and sessions.
-
-        The caller disconnects weight-transfer groups before this call and
-        publishes current Actor weights before continuing generation.
-        """
-        from areal.infra.utils.concurrent import run_async_task
-
-        alloc = self.validate_reconfiguration(backend, gpu_devices)
-        if not self._reconfiguration_prepared:
-            raise RuntimeError("Pause and collect generation before rebuilding servers")
-        run_async_task(self._async_rebuild_model_servers, alloc, list(gpu_devices))
-
-    async def _async_rebuild_model_servers(
-        self, alloc: ModelAllocation, gpu_devices: list[int]
-    ) -> None:
-        await self._async_release_model_servers()
-        await self._async_create_model_servers(alloc, gpu_devices)
-
-    async def _async_release_model_servers(self) -> None:
-        client = await self._get_async_client()
-        self._backend_bindings_ready = False
-        servers = [row for row in self._forked_services if row[1] == "inf-server"]
-        for guard, role, index in servers:
-            response = await client.post(
-                f"{guard}/kill_forked_worker",
-                json={"role": role, "worker_index": index},
-            )
-            if response.status_code != 404:
-                response.raise_for_status()
-            self._forked_services.remove((guard, role, index))
-
-    async def _async_create_model_servers(
-        self,
-        alloc: ModelAllocation,
-        gpu_devices: list[int],
-        *,
-        attention_dp_size: int | None = None,
-    ) -> None:
-        client = await self._get_async_client()
-        groups, assigned = self._guard_layout(alloc, gpu_devices)
-        workers = [worker for group in groups for worker in group]
-        self._inf_addrs.clear()
-        self._server_infos.clear()
-        args = deepcopy(self._model_server_args)
-        args.update(
-            tp_size=alloc.parallel.tp_size,
-            pp_size=alloc.parallel.pp_size,
-            base_gpu_id=0,
-            load_format="dummy",
-        )
-        if attention_dp_size is not None:
-            args.update(
-                dp_size=attention_dp_size,
-                enable_dp_attention=attention_dp_size > 1,
-            )
-        await self._async_fork_inf_servers(
-            self.config,
-            alloc,
-            "sglang",
-            workers,
-            alloc.parallel.dp_size,
-            1,
-            dict(self.config.scheduling_spec[0].env_vars),
-            args,
-            worker_groups=groups,
-            guard_devices=assigned,
-        )
-        self._inference_workers = workers
-        self._inference_gpu_devices = assigned
-        responses = await asyncio.gather(
-            *(
-                client.post(f"{addr}/pause_generation", json={})
-                for addr in self._inf_addrs
-            ),
-            return_exceptions=True,
-        )
-        for response in responses:
-            if isinstance(response, BaseException):
-                raise response
-            response.raise_for_status()
-        await self._async_rebind_backends(
-            {
-                proxy: self._inf_addrs[index % len(self._inf_addrs)]
-                for index, proxy in enumerate(self._data_proxy_addrs)
-            }
-        )
-        self.rollout_alloc = alloc
-        self._model_server_args = args
-        self.config.backend = str(alloc)
-        self.config.gpu_devices = gpu_devices
-        logger.info(
-            "Rebuilt rollout model servers as %s on GPUs %s", alloc, gpu_devices
-        )
-
     def pause(self) -> None:
         """Pause dispatcher + pause all workers."""
         self._ensure_initialized()
@@ -2102,7 +1911,6 @@ class RolloutControllerV2:
         run_async_task(self._async_pause_generation)
 
     async def _async_pause_generation(self) -> None:
-        self._reconfiguration_prepared = False
         await self._post_to_proxies(self._data_proxy_addrs, "/hold_generation", {})
         backends = self._backend_proxy_addrs()
         if self.rollout_alloc is not None and self.rollout_alloc.backend == "sglang":
@@ -2123,54 +1931,6 @@ class RolloutControllerV2:
             await self._post_to_proxies(
                 self._data_proxy_addrs, "/wait_generation_idle", {}
             )
-        self._reconfiguration_prepared = True
-
-    def rebind_backends(self, proxy_backends: dict[str, str]) -> None:
-        """Rebind every held data proxy to its prepared inference backend."""
-        from areal.infra.utils.concurrent import run_async_task
-
-        self._ensure_initialized()
-        run_async_task(self._async_rebind_backends, proxy_backends)
-
-    async def _async_rebind_backends(self, proxy_backends: dict[str, str]) -> None:
-        if not self._reconfiguration_prepared:
-            raise RuntimeError("Pause and collect all segments before rebinding")
-        if set(proxy_backends) != set(self._data_proxy_addrs):
-            raise ValueError("Provide a backend for every existing data proxy")
-        if any(
-            not isinstance(addr, str) or not addr.startswith(("http://", "https://"))
-            for addr in proxy_backends.values()
-        ):
-            raise ValueError("Backend addresses must be HTTP(S) URLs")
-        self._backend_bindings_ready = False
-
-        async def rebind_one(proxy: str, backend: str) -> None:
-            await self._async_data_proxy_post(
-                proxy,
-                "/configure_backend",
-                {"backend_addr": backend, "preserve_requests": True},
-            )
-            self._data_proxy_backends[proxy] = backend.rstrip("/")
-
-        results = await asyncio.gather(
-            *(rebind_one(proxy, backend) for proxy, backend in proxy_backends.items()),
-            return_exceptions=True,
-        )
-        failed = [result for result in results if isinstance(result, BaseException)]
-        if failed:
-            raise RuntimeError(
-                "Backend rebinding incomplete; generation remains held"
-            ) from failed[0]
-        self._inf_addrs = list(dict.fromkeys(self._data_proxy_backends.values()))
-        self._server_infos = [
-            LocalInfServerInfo(
-                host=url.host,
-                port=url.port or (443 if url.scheme == "https" else 80),
-                process=None,
-            )
-            for url in (httpx.URL(addr) for addr in self._inf_addrs)
-        ]
-        self._backend_bindings_ready = True
 
     def continue_generation(self) -> None:
         """Resume each backend, then release all retained logical requests."""
@@ -2180,9 +1940,6 @@ class RolloutControllerV2:
         run_async_task(self._async_continue_generation)
 
     async def _async_continue_generation(self) -> None:
-        if not self._backend_bindings_ready:
-            raise RuntimeError("Complete backend rebinding before resuming generation")
-        self._reconfiguration_prepared = False
         await self._post_to_proxies(
             self._backend_proxy_addrs(), "/continue_generation", {}
         )
@@ -2209,6 +1966,361 @@ class RolloutControllerV2:
     def proxy_gateway_addr(self) -> str:
         self._ensure_initialized()
         return self._gateway_addr
+
+    # -- Single-Instance Elastic Rollout Primitives -------------------------
+
+    def _router_instance_caps(self) -> tuple[int, int]:
+        max_seq = int(self._model_server_args.get("max_running_requests") or 256)
+        ctx = int(self._model_server_args.get("context_length") or 32768)
+        return max_seq, max(ctx, max_seq * 2048)
+
+    async def _async_seed_initial_replicas(self, alloc: ModelAllocation) -> None:
+        """Populate ReplicaTable & Router elastic table with initial ACTIVE instances."""
+        tp = alloc.parallel.tp_size
+        pp = alloc.parallel.pp_size
+        width = tp * pp
+        active_slots = list(
+            self.config.gpu_devices
+            if self.config.gpu_devices is not None
+            else range(len(self._inf_addrs) * width)
+        )
+        inf_forks = [row for row in self._forked_services if row[1] == "inf-server"]
+        nodes_per = max(1, len(inf_forks) // max(1, len(self._inf_addrs)))
+        max_seq, kv_cap = self._router_instance_caps()
+        client = await self._get_async_client()
+        headers = {"Authorization": f"Bearer {self.config.admin_api_key}"}
+
+        for idx, addr in enumerate(self._inf_addrs):
+            iid = self._next_instance_id
+            self._next_instance_id += 1
+            slots = tuple(active_slots[idx * width : (idx + 1) * width])
+            owners = inf_forks[idx * nodes_per : (idx + 1) * nodes_per]
+            for _, _, widx in owners:
+                self._next_fork_index = max(self._next_fork_index, widx + 1)
+            self._replicas[iid] = _ReplicaRecord(
+                instance_id=iid,
+                backend_addr=addr,
+                tp=tp,
+                pp=pp,
+                gpu_slots=slots,
+                forked_owners=list(owners),
+                state="ACTIVE",
+                version=self._version,
+            )
+            if self._router_addr:
+                resp = await client.post(
+                    f"{self._router_addr}/elastic/instances",
+                    json={
+                        "instance_id": iid,
+                        "backend_addr": addr,
+                        "state": "ACTIVE",
+                        "tp": tp,
+                        "pp": pp,
+                        "slots": list(slots),
+                        "max_batch_sequences": max_seq,
+                        "kv_capacity_tokens": kv_cap,
+                        "version": self._version,
+                    },
+                    headers=headers,
+                    timeout=10.0,
+                )
+                resp.raise_for_status()
+
+    def _sync_active_inf_addrs(self) -> None:
+        """Keep ``_inf_addrs`` / ``_server_infos`` reflecting ACTIVE replicas."""
+        active = [
+            r.backend_addr
+            for _, r in sorted(self._replicas.items())
+            if r.state == "ACTIVE"
+        ]
+        self._inf_addrs = active
+        self._server_infos = [
+            LocalInfServerInfo(
+                host=url.host,
+                port=url.port or (443 if url.scheme == "https" else 80),
+                process=None,
+            )
+            for url in (httpx.URL(addr) for addr in active)
+        ]
+
+    def active_homogeneous_replicas(self) -> tuple[bool, list[str], list[str]]:
+        """Check if ACTIVE replicas share a single (tp, pp) shape and no replica is WARMING/DRAINING.
+
+        Returns ``(is_ready_and_homogeneous, active_backend_urls, active_guard_addrs)``.
+        """
+        if not self._replicas:
+            return True, list(self._inf_addrs), self.inference_guard_addrs
+        if any(r.state != "ACTIVE" for r in self._replicas.values()):
+            return False, [], []
+        ordered = [r for _, r in sorted(self._replicas.items())]
+        shapes = {(r.tp, r.pp) for r in ordered}
+        if len(shapes) > 1:
+            return False, [], []
+        urls = [r.backend_addr for r in ordered]
+        guards = [
+            r.forked_owners[0][0] for r in ordered if r.forked_owners
+        ] or self.inference_guard_addrs
+        return True, urls, guards
+
+    def set_latest_weight_path(self, path: str | None) -> None:
+        """Record latest published model checkpoint path for snapshot-direct ``add_rollout``."""
+        self._latest_weight_path = path
+
+    def ring_buffer_snapshot(self) -> list[dict[str, Any]]:
+        """Thread-safe snapshot of buffered online trajectory metadata."""
+        with self._online_waiters_lock:
+            return self._ring_buffer.snapshot()
+
+    def fetch_router_elastic_state(self) -> dict[str, Any] | None:
+        """Read ``/elastic/state`` from InferenceRouter if available."""
+        if not self._router_addr:
+            return None
+        headers = {"Authorization": f"Bearer {self.config.admin_api_key}"}
+        try:
+            resp = self._sync_client.get(
+                f"{self._router_addr}/elastic/state", headers=headers, timeout=3.0
+            )
+            if resp.status_code == 200:
+                return resp.json()
+        except httpx.HTTPError:
+            pass
+        return None
+
+    def spawn_replica(
+        self,
+        tp: int,
+        pp: int = 1,
+        gpu_slots: list[int] | None = None,
+        *,
+        weight_path: str | None = None,
+    ) -> int:
+        """Primitive helper for ``add_rollout``: launch 1 instance with version-v weights -> ACTIVE."""
+        from areal.api.alloc_mode import ModelAllocation
+        from areal.infra.utils.concurrent import run_async_task
+
+        self._ensure_initialized()
+        alloc = ModelAllocation.from_str(f"sglang:d1t{tp}p{pp}")
+        if gpu_slots is None:
+            raise ValueError("spawn_replica requires explicit gpu_slots")
+        self.validate_reconfiguration(str(alloc), list(gpu_slots))
+        return run_async_task(
+            self._async_spawn_replica, alloc, list(gpu_slots), weight_path
+        )
+
+    async def _async_spawn_replica(
+        self,
+        alloc: ModelAllocation,
+        gpu_slots: list[int],
+        weight_path: str | None = None,
+    ) -> int:
+        tp = alloc.parallel.tp_size
+        pp = alloc.parallel.pp_size
+        groups, assigned = self._guard_layout(alloc, gpu_slots)
+        group_workers = groups[0]
+        nnodes = len(group_workers)
+        client = await self._get_async_client()
+        headers = {"Authorization": f"Bearer {self.config.admin_api_key}"}
+        max_seq, kv_cap = self._router_instance_caps()
+
+        iid = self._next_instance_id
+        self._next_instance_id += 1
+        start_idx = self._next_fork_index
+        self._next_fork_index += nnodes
+
+        base_args = deepcopy(self._model_server_args)
+        resolved_model = (
+            weight_path or self._latest_weight_path or base_args.get("model_path")
+        )
+        base_args.update(
+            tp_size=tp,
+            pp_size=pp,
+            base_gpu_id=0,
+            load_format="auto",  # Load published weight snapshot directly without Actor AWEX!
+        )
+        if resolved_model:
+            base_args["model_path"] = resolved_model
+
+        async def _register_warming(head_addr: str) -> None:
+            if self._router_addr:
+                await client.post(
+                    f"{self._router_addr}/elastic/instances",
+                    json={
+                        "instance_id": iid,
+                        "backend_addr": head_addr,
+                        "state": "WARMING",
+                        "tp": tp,
+                        "pp": pp,
+                        "slots": list(gpu_slots),
+                        "max_batch_sequences": max_seq,
+                        "kv_capacity_tokens": kv_cap,
+                        "version": self._version,
+                    },
+                    headers=headers,
+                    timeout=10.0,
+                )
+
+        worker_env = dict(self.config.scheduling_spec[0].env_vars)
+        forked: list[tuple[str, str, int]] = []
+        try:
+            head_host, head_port, forked = await self._async_fork_inf_group(
+                inf_backend="sglang",
+                group_workers=group_workers,
+                start_index=start_idx,
+                worker_env=worker_env,
+                server_args=base_args,
+                guard_devices=assigned,
+                on_ports_allocated=_register_warming,
+            )
+            head_addr = f"http://{format_hostport(head_host, head_port)}"
+            await self._async_wait_for_service(
+                f"{head_addr}/health",
+                f"InfReplica-{iid}",
+                timeout=self.config.setup_timeout,
+            )
+        except BaseException:
+            if forked:
+                await self._async_cleanup_inf_forks(
+                    [(guard_addr, widx) for guard_addr, _, widx in forked]
+                )
+            if self._router_addr:
+                await client.delete(
+                    f"{self._router_addr}/elastic/instances/{iid}", headers=headers
+                )
+            raise
+
+        self._forked_services.extend(forked)
+        self._replicas[iid] = _ReplicaRecord(
+            instance_id=iid,
+            backend_addr=head_addr,
+            tp=tp,
+            pp=pp,
+            gpu_slots=tuple(gpu_slots),
+            forked_owners=forked,
+            state="ACTIVE",
+            version=self._version,
+        )
+        self._sync_active_inf_addrs()
+        if self._router_addr:
+            resp = await client.patch(
+                f"{self._router_addr}/elastic/instances/{iid}",
+                json={"state": "ACTIVE", "version": self._version},
+                headers=headers,
+                timeout=10.0,
+            )
+            resp.raise_for_status()
+        return iid
+
+    def drain_and_remove_replica(
+        self,
+        instance_id: int,
+        tau: float = 2.5,
+        on_released: Callable[[], None] | None = None,
+    ) -> None:
+        """Primitive helper for ``remove_rollout(id, tau)``: drain <= tau, abort stragglers, kill & free."""
+        from areal.infra.utils.concurrent import run_async_task
+
+        self._ensure_initialized()
+        run_async_task(
+            self._async_drain_and_remove_replica, instance_id, tau, on_released
+        )
+
+    async def _async_drain_and_remove_replica(
+        self,
+        instance_id: int,
+        tau: float,
+        on_released: Callable[[], None] | None = None,
+    ) -> None:
+        rec = self._replicas.get(instance_id)
+        if rec is None:
+            if on_released is not None:
+                on_released()
+            return
+
+        rec.state = "DRAINING"
+        self._sync_active_inf_addrs()
+        client = await self._get_async_client()
+        headers = {"Authorization": f"Bearer {self.config.admin_api_key}"}
+
+        if self._router_addr:
+            await client.patch(
+                f"{self._router_addr}/elastic/instances/{instance_id}",
+                json={"state": "DRAINING"},
+                headers=headers,
+                timeout=10.0,
+            )
+
+        # Wait up to tau seconds for active_requests on this instance to drain naturally
+        deadline = time.monotonic() + max(0.0, float(tau))
+        while time.monotonic() < deadline:
+            active_cnt = 0
+            if self._router_addr:
+                r = await client.get(
+                    f"{self._router_addr}/elastic/state",
+                    headers=headers,
+                    timeout=5.0,
+                )
+                if r.status_code == 200:
+                    insts = r.json().get("instances", [])
+                    match = next(
+                        (x for x in insts if x["instance_id"] == instance_id), None
+                    )
+                    active_cnt = int(match["active_requests"]) if match else 0
+            if active_cnt == 0:
+                break
+            await asyncio.sleep(min(0.1, max(0.01, deadline - time.monotonic())))
+
+        # Abort any remaining stragglers ONLY on this retiring instance (InfBridge auto-reroutes prefix)
+        try:
+            await client.post(
+                f"{rec.backend_addr}/abort_request",
+                json={"abort_all": True},
+                timeout=10.0,
+            )
+        except Exception:
+            pass
+
+        # Brief grace for InfBridge to receive partial abort response before process kill
+        if self._router_addr:
+            unwind_deadline = time.monotonic() + 2.0
+            while time.monotonic() < unwind_deadline:
+                r = await client.get(
+                    f"{self._router_addr}/elastic/state", headers=headers, timeout=5.0
+                )
+                if r.status_code == 200:
+                    match = next(
+                        (
+                            x
+                            for x in r.json().get("instances", [])
+                            if x["instance_id"] == instance_id
+                        ),
+                        None,
+                    )
+                    if not match or int(match["active_requests"]) == 0:
+                        break
+                await asyncio.sleep(0.05)
+            await client.delete(
+                f"{self._router_addr}/elastic/instances/{instance_id}",
+                headers=headers,
+                timeout=10.0,
+            )
+
+        for guard_addr, role, widx in rec.forked_owners:
+            for ep in ("kill_forked_worker", "release_ports"):
+                try:
+                    await client.post(
+                        f"{guard_addr}/{ep}",
+                        json={"role": role, "worker_index": widx},
+                        timeout=10.0,
+                    )
+                except Exception:
+                    pass
+            if (guard_addr, role, widx) in self._forked_services:
+                self._forked_services.remove((guard_addr, role, widx))
+
+        self._replicas.pop(instance_id, None)
+        self._sync_active_inf_addrs()
+        if on_released is not None:
+            on_released()
 
     # -- Properties --------------------------------------------------------
 

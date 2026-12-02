@@ -188,7 +188,6 @@ def areal_run_scheduler_process_0520(server_args, *args, **kwargs):
     """Attach AReaL's RPCs after SGLang 0.5.20 creates the scheduler."""
     from sglang.srt.managers import scheduler as upstream
 
-    from areal.v2.inference_service.sglang.flashinfer_cache import enable_staged_aot
     from areal.v2.inference_service.sglang.mtp_weight_update_bridge import (
         MTPDistributedWeightUpdateBridge,
     )
@@ -199,7 +198,6 @@ def areal_run_scheduler_process_0520(server_args, *args, **kwargs):
 
     if server_args.enable_return_routed_experts:
         apply_sglang_routed_experts_token_cache_patch()
-    enable_staged_aot()
     upstream.load_plugins()
     original = upstream.Scheduler
 

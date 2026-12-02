@@ -35,6 +35,14 @@ from areal.v2.inference_service.router.backend import (
     SetPoolState,
 )
 from areal.v2.inference_service.router.config import RouterConfig
+from areal.v2.inference_service.router.elastic_router import (
+    AcquireSegmentRequest,
+    AcquireSegmentResponse,
+    ElasticInstanceRouter,
+    ReleaseSegmentRequest,
+    UpdateInstanceStateRequest,
+    UpsertInstanceRequest,
+)
 from areal.v2.inference_service.router.state import (
     GroupRegistry,
     ModelRegistry,
@@ -202,6 +210,7 @@ def create_app(config: RouterConfig) -> FastAPI:
     model_registry = ModelRegistry()
     group_registry = GroupRegistry()
     backend_registry = BackendRegistry()
+    elastic_router = ElasticInstanceRouter()
     strategy = get_strategy(config.routing_strategy)
 
     async def _poll_workers() -> None:
@@ -282,6 +291,56 @@ def create_app(config: RouterConfig) -> FastAPI:
     app.state.group_registry = group_registry
     app.state.strategy = strategy
     app.state.backend_registry = backend_registry
+    app.state.elastic_router = elastic_router
+
+    # =========================================================================
+    # Single-instance Elastic Rollout routing endpoints (admin key required)
+    # =========================================================================
+
+    @app.post("/elastic/instances", response_model=StatusResponse)
+    async def upsert_elastic_instance(body: UpsertInstanceRequest, request: Request):
+        _require_admin_key(request, config.admin_api_key)
+        await elastic_router.upsert_instance(body)
+        return StatusResponse(status="ok")
+
+    @app.patch("/elastic/instances/{instance_id}", response_model=StatusResponse)
+    async def update_elastic_instance(
+        instance_id: int, body: UpdateInstanceStateRequest, request: Request
+    ):
+        _require_admin_key(request, config.admin_api_key)
+        ok = await elastic_router.update_instance(instance_id, body)
+        if not ok:
+            raise HTTPException(
+                status_code=404, detail=f"Instance {instance_id} not found"
+            )
+        return StatusResponse(status="ok")
+
+    @app.delete("/elastic/instances/{instance_id}", response_model=StatusResponse)
+    async def delete_elastic_instance(instance_id: int, request: Request):
+        _require_admin_key(request, config.admin_api_key)
+        await elastic_router.remove_instance(instance_id)
+        return StatusResponse(status="ok")
+
+    @app.post("/elastic/acquire", response_model=AcquireSegmentResponse)
+    async def acquire_elastic_segment(body: AcquireSegmentRequest, request: Request):
+        _require_admin_key(request, config.admin_api_key)
+        lease = await elastic_router.acquire_segment(body)
+        if lease is None:
+            raise HTTPException(
+                status_code=503, detail="No ACTIVE inference instance available"
+            )
+        return lease
+
+    @app.post("/elastic/release", response_model=StatusResponse)
+    async def release_elastic_segment(body: ReleaseSegmentRequest, request: Request):
+        _require_admin_key(request, config.admin_api_key)
+        await elastic_router.release_segment(body.lease_id)
+        return StatusResponse(status="ok")
+
+    @app.get("/elastic/state")
+    async def get_elastic_state(request: Request):
+        _require_admin_key(request, config.admin_api_key)
+        return await elastic_router.snapshot()
 
     @app.exception_handler(RoutingError)
     async def routing_error_handler(request: Request, exc: RoutingError):

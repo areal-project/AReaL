@@ -3,12 +3,10 @@
 from __future__ import annotations
 
 import functools
-import json
 import os
 import time
 from collections.abc import Callable, Sequence
 from copy import deepcopy
-from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
 import torch.distributed as dist
@@ -80,7 +78,6 @@ from areal.v2.inference_service.controller.controller import (
 if TYPE_CHECKING:
     from datasets import Dataset
 
-    from areal.elastic.autopilot import AutoPilot
     from areal.engine import (
         FSDPPPOActor,
         FSDPPPOCritic,
@@ -90,7 +87,7 @@ if TYPE_CHECKING:
     from areal.experimental.engine.archon_engine import ArchonPPOActor, ArchonPPOCritic
     from areal.trainer.ppo.actor import PPOActorController
     from areal.trainer.ppo.critic import PPOCriticController
-    from areal.v2.reconfiguration import Device, ExecutionLayout
+    from areal.v2.reconfiguration import Device
 
 logger = logging.getLogger("RLTrainer")
 
@@ -211,33 +208,17 @@ class PPOTrainer:
         valid_dataset: Dataset | None = None,
         *,
         reconfiguration_devices: Sequence[Device] | None = None,
-        autopilot: AutoPilot | None = None,
-        reconfigurator: str = "v0",
     ):
         """With a Ray pool, actor/rollout gpu_devices index reconfiguration_devices.
 
         LocalScheduler accepts node-local GPU IDs. Layout requests on either
         scheduler identify each GPU by its worker node IP and local ID.
         """
-        from areal.elastic.policies import PACKAGES, load_policy, startup_scaling
-
-        if reconfigurator not in PACKAGES:
-            raise ValueError(f"Unknown reconfigurator {reconfigurator!r}")
-        if autopilot is not None and config.elastic is None:
-            raise ValueError("AutoPilot requires an elastic configuration")
         if config.elastic is not None:
             from areal.elastic.controller import configure_devices
 
-            load_policy(reconfigurator)
-
             config = deepcopy(config)
-            parameters = json.loads(Path(config.elastic.settings).read_text())
-            scaling = startup_scaling(
-                reconfigurator, parameters, config.train_dataset.batch_size
-            )
-            reconfiguration_devices = configure_devices(
-                config, reconfiguration_devices, scaling
-            )
+            reconfiguration_devices = configure_devices(config, reconfiguration_devices)
         self._reconfiguration_devices = (
             tuple(reconfiguration_devices)
             if reconfiguration_devices is not None
@@ -249,12 +230,7 @@ class PPOTrainer:
             if config.elastic is not None:
                 from areal.elastic.controller import ElasticController
 
-                self._elastic_controller = ElasticController(
-                    self,
-                    scaling,
-                    autopilot=autopilot,
-                    reconfigurator=reconfigurator,
-                )
+                self._elastic_controller = ElasticController(self)
         except Exception:
             logger.error(
                 "PPOTrainer construction failed; tearing down partially "
@@ -741,10 +717,27 @@ class PPOTrainer:
         ):
             engine.offload()
 
+    def _is_awex_detached(self) -> bool:
+        """Whether ElasticController / LivePrimitives temporarily detached AWEX."""
+        connected = getattr(
+            self.actor,
+            "is_weight_update_connected",
+            getattr(self.actor, "_weight_update_connected", True),
+        )
+        return not bool(connected)
+
     def _update_weights_and_publish_version(
         self, meta: WeightUpdateMeta, new_version: int
     ) -> None:
         """Update weights, publish their version, and discard stale AWEX requests."""
+        if self._is_awex_detached():
+            # Decoupled transition mode: advance Actor version without pausing
+            # serving or broadcasting over AWEX until rebind_awex() reconnects.
+            self.actor.set_version(new_version)
+            if self.critic is not None:
+                self.critic.set_version(new_version)
+            return
+
         self.actor.update_weights(meta)
 
         self.actor.set_version(new_version)
@@ -1286,7 +1279,10 @@ class PPOTrainer:
                 actor_stats_before_exchange = self.actor.export_stats()
 
             # pause inference for updating weights, save, and evaluation
-            self.rollout.pause()
+            rollout_paused = False
+            if not self._is_awex_detached():
+                self.rollout.pause()
+                rollout_paused = True
 
             # Actor already onloaded; engine-internal _offload_aware_context
             # calls in update_weights/save are no-ops.
@@ -1411,7 +1407,8 @@ class PPOTrainer:
                 if self._elastic_controller is not None:
                     self._elastic_controller.end_training_step()
                     self._elastic_controller.at_boundary()
-                self.rollout.resume()
+                if rollout_paused:
+                    self.rollout.resume()
             else:
                 if self._elastic_controller is not None:
                     self._elastic_controller.end_training_step()
@@ -1531,38 +1528,6 @@ class PPOTrainer:
                 config.rollout.gpu_devices, parallel.tp_size, parallel.pp_size
             )
         return pool
-
-    def _apply_reconfiguration(
-        self,
-        *,
-        actor_layout: ExecutionLayout | None = None,
-        rollout_layout: ExecutionLayout | None = None,
-        state_path: str | None = None,
-    ) -> None:
-        from areal.v2.reconfiguration import reconfigure
-
-        reconfigure(
-            self.actor,
-            actor_layout=actor_layout,
-            rollout_layout=rollout_layout,
-            state_path=state_path,
-        )
-        for name in ("actor", "rollout"):
-            current = getattr(self, name).config
-            configured = getattr(self.config, name)
-            configured.backend = current.backend
-            configured.gpu_devices = list(current.gpu_devices)
-        self.actor_alloc = ModelAllocation.from_str(
-            self.config.actor.backend, name="actor"
-        )
-        self.rollout_alloc = ModelAllocation.from_str(
-            self.config.rollout.backend, name="rollout"
-        )
-        if rollout_layout is not None and rollout_layout.attention_dp_size is not None:
-            self.config.sglang.dp_size = rollout_layout.attention_dp_size
-            self.config.sglang.enable_dp_attention = (
-                rollout_layout.attention_dp_size > 1
-            )
 
     def close(self):
         if self._elastic_controller is not None:
@@ -2020,6 +1985,18 @@ class PPOTrainer:
             tokenizer=self.tokenizer,
             processor=self.processor,
         )
+        if hasattr(self.rollout, "set_latest_weight_path"):
+            hf_dir = os.path.join(
+                Saver.get_model_save_root(
+                    self.config.experiment_name,
+                    self.config.trial_name,
+                    self.config.cluster.fileroot,
+                    name="default",
+                ),
+                f"epoch{epoch}epochstep{epoch_step}globalstep{global_step}",
+            )
+            if os.path.isdir(hf_dir):
+                self.rollout.set_latest_weight_path(hf_dir)
         if self.critic is not None:
             self.saver.save(
                 self.critic,

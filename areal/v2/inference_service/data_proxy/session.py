@@ -118,6 +118,9 @@ class RewardResult:
 class ReadyNotification:
     session_id: str
     trajectory_id: int
+    version: int | None = None
+    input_tokens: int = 0
+    output_tokens: int = 0
 
 
 @dataclass
@@ -128,6 +131,9 @@ class ReadyTrajectory:
     interaction_id: str
     completions: InteractionCache
     created_at: float
+    version: int | None = None
+    input_tokens: int = 0
+    output_tokens: int = 0
     needs_online_callback: bool = False
     callback_delivered: bool = False
 
@@ -239,6 +245,15 @@ class SessionData:
         if resolved_interaction_id is None:
             raise ValueError("No reward has been set for the active trajectory")
 
+        responses = [
+            item.model_response
+            for item in completions.values()
+            if getattr(item, "model_response", None) is not None
+        ]
+        versions = [int(v) for mr in responses for v in (mr.output_versions or ())]
+        min_ver = min(versions) if versions else None
+        max_in = max((len(mr.input_tokens) for mr in responses), default=0)
+        max_out = max((len(mr.output_tokens) for mr in responses), default=0)
         trajectory_id = self._next_trajectory_id
         self._next_trajectory_id += 1
         ready = ReadyTrajectory(
@@ -246,6 +261,9 @@ class SessionData:
             interaction_id=resolved_interaction_id,
             completions=completions,
             created_at=now,
+            version=min_ver,
+            input_tokens=max_in,
+            output_tokens=max_out,
             needs_online_callback=True,
         )
         self._ready_trajectories[trajectory_id] = ready
@@ -353,6 +371,9 @@ class SessionData:
                 ReadyNotification(
                     session_id=self.session_id,
                     trajectory_id=ready.trajectory_id,
+                    version=ready.version,
+                    input_tokens=ready.input_tokens,
+                    output_tokens=ready.output_tokens,
                 )
                 for ready in self._ready_trajectories.values()
                 if ready.needs_online_callback and not ready.callback_delivered
@@ -455,7 +476,6 @@ class SessionStore:
         self._session_to_api_key: dict[str, str] = {}
         self._lock = threading.Lock()
         self._capacity: int = 0
-        self._online_task_sessions: dict[str, str] = {}
         self._admin_api_key: str = "areal-admin-key"
         self._set_reward_finish_timeout = set_reward_finish_timeout
         self._prefix_matcher = prefix_matcher
@@ -479,7 +499,6 @@ class SessionStore:
         sampling_seed_identity: str | None = None,
         processor_cache_group_id: str | None = None,
         processor_cache_group_size: int = 1,
-        idempotent: bool = False,
     ) -> tuple[str, str]:
         """Start a new session, returning (session_id, session_api_key).
 
@@ -487,12 +506,6 @@ class SessionStore:
         fresh opaque key is generated.
         """
         with self._lock:
-            if idempotent and task_id in self._online_task_sessions:
-                session_id = self._online_task_sessions[task_id]
-                session_api_key = self._session_to_api_key.get(session_id)
-                if session_api_key is None:
-                    raise ValueError("Online request session has already closed")
-                return session_id, session_api_key
             if processor_cache_group_id is not None and processor_cache_group_size < 2:
                 raise ValueError(
                     "A shared processor cache requires at least two sessions"
@@ -539,8 +552,6 @@ class SessionStore:
             )
             self._api_key_to_session[session_api_key] = session_id
             self._session_to_api_key[session_id] = session_api_key
-            if idempotent:
-                self._online_task_sessions[task_id] = session_id
 
         return (session_id, session_api_key)
 

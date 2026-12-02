@@ -1,35 +1,26 @@
 # SPDX-License-Identifier: Apache-2.0
 
-"""Load profiles and assemble independent Actor and Rollout capacity estimates."""
+"""Load or construct Actor and Rollout performance/memory profiles."""
 
 from __future__ import annotations
 
 import json
-import re
 from dataclasses import dataclass, replace
 from pathlib import Path
 
-from .actor import (
-    Efficiency,
-    ExpertActorModel,
-    actor_config,
-    publication_seconds,
-)
-from .actor_step import ActorStepCosts
+from .actor import Efficiency, ExpertActorModel, actor_config
 from .contracts import (
     ActorConfig,
     Hardware,
     InferenceRates,
     ModelShape,
     ParallelLayout,
-    ParameterCalibration,
     RolloutConfig,
     positive,
 )
-from .packing import DispatchConfig
-from .rollout import ExpertRolloutModel, SGLangScheduler, rollout_config
-
-_KINDS = {"hardware", "topology", "models", "execution/actor", "execution/rollout"}
+from .rollout import ExpertRolloutModel, offered_fraction, rollout_config
+from .sglang_sim import SGLANG_SCHEDULER
+from .workload import EpisodeSample, ExecutionConfig, Forecast, ServingSLO, Turn
 
 
 @dataclass(frozen=True)
@@ -39,105 +30,158 @@ class LoadedProfiles:
     rollout_model: ExpertRolloutModel
     rollout_template: RolloutConfig
     publication_GBps: float
-    cutover_publication_GBps: float | None = None
-
-    def publication_duration(self, execution, *, cutover=False) -> float:
-        actor = actor_config(self.actor_template, execution)
-        rollout = rollout_config(self.rollout_template, self.rollout_model, execution)
-        bandwidth = self.publication_GBps
-        if cutover and self.cutover_publication_GBps is not None:
-            bandwidth = self.cutover_publication_GBps
-        model = self.actor_model
-        return publication_seconds(
-            model.model,
-            model.hardware,
-            actor.parallel,
-            (rollout,),
-            weight_bytes=model.model.total_parameters * 2,
-            hbm_efficiency=model.efficiency.hbm,
-            bandwidth=bandwidth,
-        )
 
 
-def _read_json(path: Path) -> dict:
-    def reject_nonfinite(value: str):
-        raise ValueError(f"Nonfinite archive number: {value}")
-
-    return json.loads(path.read_text(encoding="utf-8"), parse_constant=reject_nonfinite)
-
-
-def _hardware(gpu: dict, topology: dict, hardware_name: str) -> Hardware:
-    if topology["hardware_profile"] != hardware_name:
-        raise ValueError("Topology belongs to another GPU profile")
-    if gpu.keys() & topology["hardware"].keys():
-        raise ValueError("GPU and topology hardware fields must be disjoint")
-    return Hardware(**gpu, **topology["hardware"])
-
-
-def _model(value: dict) -> ModelShape:
-    config = value["hf_config"]
-    architecture = value["architecture"]
-    if (
-        architecture not in {"qwen3_moe", "qwen3"}
-        or config["model_type"] != architecture
-    ):
-        raise ValueError("This model adapter covers Qwen3 dense and MoE")
-    dense = architecture == "qwen3"
-    if (
-        config.get("decoder_sparse_step", 1) != 1
-        or config.get("mlp_only_layers")
-        or config.get("use_sliding_window")
-        or config.get("attention_bias")
-        or config.get("hidden_act", "silu") != "silu"
-    ):
-        raise ValueError("Unsupported mixed/alternate Qwen3 attention or MLP rules")
-    shape = ModelShape(
-        config["hidden_size"],
-        config["intermediate_size"] if dense else config["moe_intermediate_size"],
-        config["num_hidden_layers"],
-        config["num_attention_heads"],
-        config["num_key_value_heads"],
-        config["head_dim"],
-        1 if dense else config["num_experts"],
-        1 if dense else config["num_experts_per_tok"],
-        config["vocab_size"],
-        config["tie_word_embeddings"],
-        "dense" if dense else "moe",
+def build_loaded_profiles(spec: dict) -> LoadedProfiles:
+    """Build ``LoadedProfiles`` directly from an in-memory cluster/model/runtime spec."""
+    hw = Hardware(**spec["cluster"]["hardware"])
+    shape = ModelShape(**spec["model"]["shape"])
+    rt = spec["runtime"]
+    actor_model = ExpertActorModel(
+        model=shape,
+        hardware=hw,
+        runtime_revision="megatron-b300",
+        efficiency=Efficiency(
+            dense=0.45, attention=0.3, hbm=0.65, network=1.0, kernel_launch_us=5.0
+        ),
     )
-    if shape != ModelShape(**value["shape"]):
-        raise ValueError("Model dimensions disagree with the archived HF configuration")
-    return shape
+    actor_template = ActorConfig(
+        backend="megatron",
+        parallel=ParallelLayout(),
+        max_tokens_per_mb=rt["actor_max_tokens_per_mb"],
+        n_mbs=1,
+        gradient_checkpointing=True,
+        distributed_optimizer=True,
+        entropy_requires_grad=True,
+    )
+    rollout_model = ExpertRolloutModel(
+        model=shape,
+        hardware=hw,
+        rates=InferenceRates(
+            dense=0.45, attention=0.3, hbm=0.65, network=1.0, launch_seconds=5e-6
+        ),
+        runtime_revision="sglang-b300",
+    )
+    rollout_template = RolloutConfig(
+        replicas=1,
+        tp=1,
+        max_batch_sequences=rt["max_batch_sequences"],
+        max_batch_tokens=rt["max_batch_tokens"],
+        prefill_chunk_tokens=rt["prefill_chunk_tokens"],
+        kv_capacity_tokens=1,
+        mem_fraction_static=rt["mem_fraction_static"],
+    )
+    return LoadedProfiles(
+        actor_model=actor_model,
+        actor_template=actor_template,
+        rollout_model=rollout_model,
+        rollout_template=rollout_template,
+        publication_GBps=spec["cluster"]["publication_gbps"],
+    )
+
+
+def single_replica_rollout_config(
+    profiles: LoadedProfiles, tp: int, pp: int = 1
+) -> RolloutConfig:
+    exec_cfg = ExecutionConfig(
+        actor_backend="megatron:d1t1p1c1",
+        rollout_backend=f"sglang:d1t{tp}p{pp}",
+        sglang_max_running_requests=profiles.rollout_template.max_batch_sequences,
+        sglang_max_prefill_tokens=profiles.rollout_template.max_batch_tokens,
+        sglang_mem_fraction_static=profiles.rollout_template.mem_fraction_static,
+    )
+    return rollout_config(profiles.rollout_template, profiles.rollout_model, exec_cfg)
+
+
+def actor_config_and_gpus(
+    profiles: LoadedProfiles, actor_backend: str
+) -> tuple[ActorConfig, int]:
+    exec_cfg = ExecutionConfig(
+        actor_backend=actor_backend,
+        rollout_backend="sglang:d1t1p1",
+        actor_max_tokens_per_mb=profiles.actor_template.max_tokens_per_mb,
+        actor_n_mbs=1,
+    )
+    return actor_config(profiles.actor_template, exec_cfg), exec_cfg.actor_gpus
+
+
+class ModelAdvisor:
+    """Memoized read-only capacity queries over ``LoadedProfiles``."""
+
+    _CACHE: dict[tuple, object] = {}
+
+    def rollout_rate_ok(
+        self,
+        profiles: LoadedProfiles,
+        reps: int,
+        tp: int,
+        plen: int,
+        rlen: int,
+        rate: float,
+        ttft_slo: float,
+        tpot_slo: float,
+    ) -> bool:
+        key = (profiles, "r", reps, tp, plen, rlen, round(rate, 2), ttft_slo, tpot_slo)
+        if key in self._CACHE:
+            return bool(self._CACHE[key])
+        rc0 = single_replica_rollout_config(profiles, tp, 1)
+        rcfg = replace(rc0, replicas=reps)
+        if rcfg.kv_capacity_tokens < plen + rlen:
+            self._CACHE[key] = False
+            return False
+        slo = ServingSLO(ttft_slo, tpot_slo, 0.9)
+        samples = tuple(
+            EpisodeSample(f"p-{i}", "f", i / max(0.05, rate), (Turn(plen, rlen),))
+            for i in range(16)
+        )
+        ok = (
+            offered_fraction(
+                Forecast(samples, 16 / max(0.05, rate) + 90.0),
+                rcfg,
+                profiles.rollout_model,
+                SGLANG_SCHEDULER,
+                slo,
+                64 * reps,
+            )
+            >= 0.92
+        )
+        self._CACHE[key] = ok
+        return ok
+
+    def actor_rate_ok(
+        self,
+        profiles: LoadedProfiles,
+        actor_backend: str,
+        batch_size: int,
+        plen: int,
+        rlen: int,
+        rate: float,
+    ) -> tuple[bool, int]:
+        cfg, gpus = actor_config_and_gpus(profiles, actor_backend)
+        key = (profiles, "a", actor_backend, batch_size, plen, rlen)
+        if key not in self._CACHE:
+            batch = tuple((Turn(plen, rlen),) for _ in range(batch_size))
+            est = profiles.actor_model.estimate_batch(cfg, batch)
+            self._CACHE[key] = (
+                0.0
+                if est.infeasible or not est.duration or est.duration <= 0
+                else batch_size / (est.duration + 1.0)
+            )
+        return float(self._CACHE[key]) >= rate * 1.05, gpus
 
 
 @dataclass(frozen=True)
 class Catalog:
-    """External catalog root containing profiles/<kind>/<id>.json."""
-
     root: Path
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "root", Path(self.root).resolve())
 
     def profile(self, kind: str, name: str) -> dict:
-        if kind not in _KINDS:
-            raise ValueError("Unknown profile kind")
-        if not isinstance(name, str) or not re.fullmatch(
-            "[a-zA-Z0-9][a-zA-Z0-9_.-]*", name
-        ):
-            raise ValueError("Catalog names must be simple identifiers")
         path = (self.root / f"profiles/{kind}/{name}.json").resolve()
         if not path.is_relative_to(self.root):
             raise ValueError("Profile path must remain inside catalog root")
-        value = _read_json(path)
-        if (value.get("schema_version"), value.get("kind"), value.get("id")) != (
-            1,
-            kind,
-            name,
-        ):
-            raise ValueError("Profile schema, kind or identity mismatch")
-        if not value.get("version") or not isinstance(value.get("values"), dict):
-            raise ValueError("Profiles require versioned values")
-        return value
+        return json.loads(path.read_text(encoding="utf-8"))
 
 
 def load_profiles(
@@ -150,13 +194,10 @@ def load_profiles(
     bandwidth_GBps: float,
     inter_node_GBps: float | None = None,
     catalog: Catalog,
-    calibration: Path | None = None,
     actor_runtime: ActorConfig | None = None,
-    role_calibration_only: bool = False,
 ) -> LoadedProfiles:
-    """Load profiles and optional fitted coefficients from JSON."""
     positive("bandwidth_GBps", bandwidth_GBps)
-    profiles = {
+    profs = {
         role: catalog.profile(kind, name)["values"]
         for role, kind, name in (
             ("hardware", "hardware", hardware),
@@ -166,164 +207,58 @@ def load_profiles(
             ("rollout", "execution/rollout", rollout),
         )
     }
-    for role in ("actor", "rollout"):
-        if profiles[role].get("model_profile", model) != model:
-            raise ValueError(f"{role} profile belongs to another model")
-    hw = _hardware(profiles["hardware"], profiles["topology"], hardware)
+    hw = Hardware(**profs["hardware"], **profs["topology"]["hardware"])
     if inter_node_GBps is not None:
-        positive("inter_node_GBps", inter_node_GBps)
         hw = replace(hw, inter_node_gbps=inter_node_GBps)
-    shape = _model(profiles["model"])
-    actor_prof, rollout_prof = profiles["actor"], profiles["rollout"]
-    if actor_prof.get("advantage"):
-        raise ValueError("Legacy aggregate advantage fits require the archived model")
-    if actor_prof["dispatch"]["mode"] != "controller":
-        raise ValueError("Reference requires a single-controller Actor profile")
-
+    shape = ModelShape(**profs["model"]["shape"])
+    a_prof, r_prof = profs["actor"], profs["rollout"]
+    eff_dict = {
+        k: v
+        for k, v in a_prof["efficiency"].items()
+        if k in {"dense", "attention", "hbm", "network", "kernel_launch_us"}
+    }
     actor_model = ExpertActorModel(
-        shape,
-        hw,
-        actor_prof["runtime_revision"],
-        efficiency=Efficiency(
-            **{k: v for k, v in actor_prof["efficiency"].items() if k != "fsdp_overlap"}
-        ),
-        group_gbps=tuple(profiles["topology"]["group_gbps"]),
-        dispatch=DispatchConfig(group_size=actor_prof["dispatch"]["group_size"]),
+        shape, hw, a_prof["runtime_revision"], Efficiency(**eff_dict)
     )
     rollout_model = ExpertRolloutModel(
-        shape,
-        hw,
-        InferenceRates(**rollout_prof["rates"]),
-        rollout_prof["runtime_revision"],
+        shape, hw, InferenceRates(**r_prof["rates"]), r_prof["runtime_revision"]
     )
-    cutover_bandwidth = None
-    if calibration is not None:
-        data = _read_json(Path(calibration))
-        if data.pop("hardware", None) != hardware or data.pop("model", None) != model:
-            raise ValueError("Calibration hardware or model differs from profiles")
-        fit_topology = data.pop("topology", None)
-        if fit_topology is not None and fit_topology != topology:
-            raise ValueError("Calibration belongs to another topology")
-        if role_calibration_only and (
-            not data or not data.keys() <= {"actor", "actor_step", "rollout"}
-        ):
-            raise ValueError("Calibration requires actor or rollout parameters")
-        publication = data.pop("publication", None)
-        if publication is not None:
-            if fit_topology is None or set(publication) != {"steady_GBps"}:
-                raise ValueError(
-                    "Publication calibration requires topology and steady_GBps"
-                )
-            positive("steady_GBps", publication["steady_GBps"])
-            cutover_bandwidth = bandwidth_GBps
-            bandwidth_GBps = publication["steady_GBps"]
-        fabric = data.pop("fabric", None)
-        if fabric is not None:
-            if fit_topology is None or set(fabric) != {
-                "intra_node_gbps",
-                "inter_node_gbps",
-                "intra_latency_us",
-                "inter_latency_us",
-            }:
-                raise ValueError(
-                    "Fabric calibration requires topology and both link profiles"
-                )
-            if inter_node_GBps is not None or any(
-                "network" in data.get(role, {}).get("parameters", {})
-                for role in ("actor", "rollout")
-            ):
-                raise ValueError(
-                    "Effective fabric calibration conflicts with a network override"
-                )
-            # Measured collective rates already include the backend's communication efficiency.
-            hw = replace(hw, **fabric)
-            actor_model = replace(
-                actor_model,
-                hardware=hw,
-                efficiency=replace(actor_model.efficiency, network=1.0),
-            )
-            rollout_model = replace(
-                rollout_model,
-                hardware=hw,
-                rates=replace(rollout_model.rates, network=1.0),
-            )
-        step = data.pop("actor_step", None)
-        if step is not None:
-            if fit_topology is None:
-                raise ValueError("Actor step calibration requires a topology")
-            if set(step) != {"runtime_revision", "parameters"} or (
-                step["runtime_revision"] != actor_model.runtime_revision
-            ):
-                raise ValueError(
-                    "Actor step calibration must match the Actor backend revision"
-                )
-            actor_model = replace(
-                actor_model, step_costs=ActorStepCosts(**step["parameters"])
-            )
-        if (
-            not data and publication is None and fabric is None and step is None
-        ) or not data.keys() <= {
-            "actor",
-            "rollout",
-        }:
-            raise ValueError("Unknown or empty calibration parameters")
-        if fit_topology is None and any(
-            "network" in fit["parameters"] for fit in data.values()
-        ):
-            raise ValueError("Calibrated communication efficiency requires a topology")
-        if "actor" in data:
-            fit = ParameterCalibration(**data["actor"])
-            actor_model = replace(
-                actor_model,
-                efficiency=fit.apply(
-                    actor_model.efficiency, actor_model.runtime_revision
-                ),
-            )
-        if "rollout" in data:
-            fit = ParameterCalibration(**data["rollout"])
-            rollout_model = replace(
-                rollout_model,
-                rates=fit.apply(rollout_model.rates, rollout_model.runtime_revision),
-            )
-
-    actor_template = (
-        actor_runtime
-        if actor_runtime is not None
-        else ActorConfig(**{**actor_prof["config"], "parallel": ParallelLayout()})
+    a_cfg_fields = {
+        k: v
+        for k, v in a_prof["config"].items()
+        if k in ActorConfig.__dataclass_fields__
+    }
+    actor_template = actor_runtime or ActorConfig(
+        **{**a_cfg_fields, "parallel": ParallelLayout()}
     )
-    if rollout_prof["policy"] != SGLangScheduler.version:
-        raise ValueError("Unknown rollout scheduler")
+    r_cfg_fields = {
+        k: v
+        for k, v in r_prof["config"].items()
+        if k in RolloutConfig.__dataclass_fields__
+    }
     rollout_template = RolloutConfig(
         **{
-            **rollout_prof["config"],
-            "mem_fraction_static": rollout_prof["config"].get(
-                "mem_fraction_static", 0.9
-            ),
+            **r_cfg_fields,
+            "mem_fraction_static": r_cfg_fields.get("mem_fraction_static", 0.9),
         },
         tp=1,
         replicas=1,
         kv_capacity_tokens=1,
     )
     return LoadedProfiles(
-        actor_model,
-        actor_template,
-        rollout_model,
-        rollout_template,
-        bandwidth_GBps,
-        cutover_bandwidth,
+        actor_model, actor_template, rollout_model, rollout_template, bandwidth_GBps
     )
 
 
 def load_evaluator_settings(path: Path, catalog: Catalog, *, actor_runtime=None):
-    """Load the live or replay settings; calibration paths are relative to this file."""
     path = Path(path)
-    settings = _read_json(path)
-    calibration = settings.get("calibration")
+    settings = json.loads(path.read_text(encoding="utf-8"))
+    if "cluster" in settings and "model" in settings and "runtime" in settings:
+        return settings, build_loaded_profiles(settings)
     models = load_profiles(
         **settings["profiles"],
         bandwidth_GBps=settings["publication_GBps"],
         catalog=catalog,
-        calibration=path.parent / calibration if calibration is not None else None,
         actor_runtime=actor_runtime,
     )
     return settings, models
