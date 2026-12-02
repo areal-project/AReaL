@@ -488,3 +488,30 @@ async def test_incomplete_group_metrics_include_complete_groups_in_denominator()
     assert stats["rollout/incomplete_trajectories"] == 0.5
     assert stats["rollout/incomplete_group"] == 0.5
     assert stats["rollout/incomplete_group__count"] == 2
+
+
+@pytest.mark.asyncio
+async def test_group_recovery_executes_slots_with_one_attempt():
+    from unittest.mock import AsyncMock, Mock
+
+    from areal.infra.group_recovery import GroupRecoveryPolicy
+    from areal.infra.workflow_context import get
+
+    attempts = []
+
+    async def run_group(data, run_attempt):
+        return await run_attempt("attempt-id")
+
+    async def run_slot(data, episode):
+        attempts.append(get().attempt_id)
+        return await episode
+
+    policy = Mock(spec=GroupRecoveryPolicy)
+    policy.run_group = AsyncMock(side_effect=run_group)
+    policy.run_slot = AsyncMock(side_effect=run_slot)
+    workflow = _ListWorkflow([{"a": _interaction(1)}, {"b": _interaction(2)}])
+    workflow.group_recovery = policy
+    group = GroupedRolloutWorkflow(workflow, 2, _Logger(), reward_normalization=True)
+    assert set(await group.arun_episode(None, {})) == {"a", "b"}
+    assert attempts == ["attempt-id", "attempt-id"]
+    policy.run_group.assert_awaited_once()

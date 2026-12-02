@@ -1474,12 +1474,14 @@ class PPOTrainer:
                         f"{attr}.destroy() failed during close", exc_info=True
                     )
         scopes = getattr(self, "_workflow_scopes", None)
-        if scopes is not None:
-            scopes.close()
         try:
-            perf_tracer.save(force=True)
-        except Exception:
-            logger.warning("perf_tracer.save() failed during close", exc_info=True)
+            if scopes is not None:
+                scopes.close()
+        finally:
+            try:
+                perf_tracer.save(force=True)
+            except Exception:
+                logger.warning("perf_tracer.save() failed during close", exc_info=True)
 
     def _config_perf_tracer(self):
         rank = int(os.getenv("RANK", "0"))

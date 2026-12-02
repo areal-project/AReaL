@@ -561,6 +561,28 @@ def test_initial_eval_stats_use_step_zero_before_first_update(monkeypatch):
     assert stats_logger.state_dict() == {"last_commit_step": 1}
 
 
+@pytest.mark.parametrize("training_fails", [False, True])
+def test_workflow_scope_failure_preserves_primary_error_and_flushes_trace(
+    monkeypatch, training_fails
+):
+    from contextlib import ExitStack
+
+    trainer = object.__new__(PPOTrainer)
+    trainer._workflow_scopes = ExitStack()
+    release = Mock(side_effect=OSError("scope cleanup failed"))
+    trainer._workflow_scopes.callback(release)
+    save_trace = Mock()
+    monkeypatch.setattr(rl_trainer.perf_tracer, "save", save_trace)
+
+    expected = ValueError if training_fails else OSError
+    message = "training failed" if training_fails else "scope cleanup failed"
+    with pytest.raises(expected, match=message), trainer:
+        if training_fails:
+            raise ValueError(message)
+    release.assert_called_once_with()
+    save_trace.assert_called_once_with(force=True)
+
+
 @pytest.mark.parametrize(
     "version,scheduler,enabled",
     [("v1", "ray", True), ("v2", "ray", False), ("v1", "local", False)],
