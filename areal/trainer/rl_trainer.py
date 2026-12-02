@@ -1996,7 +1996,9 @@ class PPOTrainer:
                 f"epoch{epoch}epochstep{epoch_step}globalstep{global_step}",
             )
             if os.path.isdir(hf_dir):
-                self.rollout.set_latest_weight_path(hf_dir)
+                self.rollout.set_latest_weight_path(
+                    hf_dir, version=self.actor.get_version()
+                )
         if self.critic is not None:
             self.saver.save(
                 self.critic,

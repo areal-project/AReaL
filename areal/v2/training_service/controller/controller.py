@@ -8,6 +8,7 @@ import sys
 import threading
 import time
 import traceback
+import weakref
 from copy import deepcopy
 from threading import Lock
 from typing import TYPE_CHECKING, Any
@@ -16,7 +17,11 @@ from uuid import uuid4
 
 import aiohttp
 
-from areal.infra.utils.concurrent import get_executor, run_async_task
+from areal.infra.utils.concurrent import (
+    get_executor,
+    register_loop_cleanup,
+    run_async_task,
+)
 from areal.infra.utils.http import create_httpx_client
 from areal.utils import logging
 from areal.utils.network import format_hostport, gethostip
@@ -82,9 +87,11 @@ class GatewayTrainController:
         self._version_lock = Lock()
         self._version = 0
 
-        # Shared HTTP client (lazy, per-event-loop)
-        self._async_client: Any | None = None
-        self._async_client_loop: asyncio.AbstractEventLoop | None = None
+        # Shared HTTP clients (lazy, per-event-loop)
+        self._async_clients: weakref.WeakKeyDictionary[
+            asyncio.AbstractEventLoop, Any
+        ] = weakref.WeakKeyDictionary()
+        self._async_clients_lock = Lock()
         self._pending_clear_shards: dict[str, dict[Any, int]] = {}
         self._clear_shards_lock = Lock()
         self._clear_batches_lock = Lock()
@@ -162,16 +169,13 @@ class GatewayTrainController:
 
     async def _get_async_client(self):
         current_loop = asyncio.get_running_loop()
-        if self._async_client is None or self._async_client_loop is not current_loop:
-            old = self._async_client
-            self._async_client = create_httpx_client(timeout=self.config.setup_timeout)
-            self._async_client_loop = current_loop
-            if old is not None:
-                try:
-                    await old.aclose()
-                except Exception:
-                    pass
-        return self._async_client
+        with self._async_clients_lock:
+            client = self._async_clients.get(current_loop)
+            if client is None or client.is_closed:
+                client = create_httpx_client(timeout=self.config.setup_timeout)
+                self._async_clients[current_loop] = client
+                register_loop_cleanup(client.aclose, loop=current_loop)
+        return client
 
     async def _async_initialize(
         self,
@@ -1764,13 +1768,8 @@ class GatewayTrainController:
         self._model_addr = ""
         self.api_key = None
 
-        if self._async_client is not None:
-            try:
-                run_async_task(self._async_client.aclose)
-            except Exception:
-                pass
-            self._async_client = None
-            self._async_client_loop = None
+        with self._async_clients_lock:
+            self._async_clients.clear()
 
         import torch.distributed as dist
 

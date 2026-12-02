@@ -84,6 +84,8 @@ class _InstanceEntry:
     version: int
     paused: bool = False
     active_leases: dict[str, _LeaseEntry] = field(default_factory=dict)
+    dispatched_segments: int = 0
+    completed_segments: int = 0
 
 
 class ElasticInstanceRouter:
@@ -109,6 +111,8 @@ class ElasticInstanceRouter:
         async with self._lock:
             existing = self._instances.get(req.instance_id)
             leases = existing.active_leases if existing is not None else {}
+            dispatched = existing.dispatched_segments if existing is not None else 0
+            completed = existing.completed_segments if existing is not None else 0
             self._instances[req.instance_id] = _InstanceEntry(
                 instance_id=req.instance_id,
                 backend_addr=addr,
@@ -121,6 +125,8 @@ class ElasticInstanceRouter:
                 version=req.version,
                 paused=req.paused,
                 active_leases=leases,
+                dispatched_segments=dispatched,
+                completed_segments=completed,
             )
 
     async def update_instance(
@@ -211,6 +217,7 @@ class ElasticInstanceRouter:
                 reserved_tokens=max(1, need_tokens),
                 is_resumed_prefix=req.is_resumed_prefix,
             )
+            chosen.dispatched_segments += 1
             self._leases[lease_id] = chosen.instance_id
             return AcquireSegmentResponse(
                 lease_id=lease_id,
@@ -223,7 +230,8 @@ class ElasticInstanceRouter:
         async with self._lock:
             iid = self._leases.pop(lease_id, None)
             if iid is not None and iid in self._instances:
-                self._instances[iid].active_leases.pop(lease_id, None)
+                if self._instances[iid].active_leases.pop(lease_id, None) is not None:
+                    self._instances[iid].completed_segments += 1
 
     async def snapshot(self) -> dict:
         async with self._lock:
@@ -258,6 +266,12 @@ class ElasticInstanceRouter:
                         "kv_capacity_tokens": v.kv_capacity_tokens,
                         "version": self._instances[v.instance_id].version,
                         "paused": v.paused,
+                        "dispatched_segments": self._instances[
+                            v.instance_id
+                        ].dispatched_segments,
+                        "completed_segments": self._instances[
+                            v.instance_id
+                        ].completed_segments,
                     }
                     for v in s_inf.instances
                 ],

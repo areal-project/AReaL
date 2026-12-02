@@ -20,8 +20,9 @@ class ReplicaRecord:
     pp: int
     gpu_slots: tuple[int, ...]
     forked_owners: list[tuple[str, str, int]]
-    state: str = "ACTIVE"  # "WARMING" | "ACTIVE" | "DRAINING"
+    state: str = "ACTIVE"  # "WARMING" | "ACTIVE" | "DRAINING" | "RELEASING"
     version: int = 0
+    health_ready: bool = True
 
 
 class TrajectoryRingBuffer:

@@ -586,7 +586,9 @@ class ElasticController:
                         rec = getattr(self.trainer.rollout, "_replicas", {}).get(
                             real_iid
                         )
-                        if rec is not None and rec.state != "ACTIVE":
+                        if rec is not None and not getattr(
+                            rec, "health_ready", rec.state == "ACTIVE"
+                        ):
                             self._running_schedule.pending_warm_rids.add(real_iid)
             except BaseException as exc:
                 with self.lock:
@@ -697,7 +699,10 @@ class ElasticController:
             replicas = getattr(self.trainer.rollout, "_replicas", {})
             for rid in list(rs.pending_warm_rids):
                 if rid >= 0 and (
-                    replicas.get(rid) is None or replicas[rid].state == "ACTIVE"
+                    replicas.get(rid) is None
+                    or getattr(
+                        replicas[rid], "health_ready", replicas[rid].state == "ACTIVE"
+                    )
                 ):
                     rs.pending_warm_rids.discard(rid)
             for rid in list(rs.pending_release_rids):
@@ -710,7 +715,11 @@ class ElasticController:
                 "TRAINING",
             }:
                 rs.waiting_actor_ready = False
-            if rs.waiting_rebind and self.primitives.awex_state == "BOUND":
+            if (
+                rs.waiting_rebind
+                and not self._pending_rebind_awex
+                and self.primitives.awex_state == "BOUND"
+            ):
                 rs.waiting_rebind = False
 
     def _advance_schedule(self) -> None:
@@ -768,7 +777,11 @@ class ElasticController:
                         for sid in spawned:
                             if sid in self._virtual_spawns or (
                                 replicas.get(sid) is not None
-                                and replicas[sid].state != "ACTIVE"
+                                and not getattr(
+                                    replicas[sid],
+                                    "health_ready",
+                                    replicas[sid].state == "ACTIVE",
+                                )
                             ):
                                 rs.pending_warm_rids.add(sid)
                     if stage.waits_rebind and self._pending_rebind_awex:

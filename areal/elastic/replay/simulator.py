@@ -941,7 +941,6 @@ class ReplaySimulator:
                     rep = self.replicas.get(payload)
                     if rep is not None and rep.state == "WARMING":
                         rep.state = "ACTIVE"
-                        rep.version = self.actor_version
                         self.routing_dirty = True
                         if self._running_schedule is not None:
                             self._running_schedule.pending_warm_rids.discard(payload)

@@ -389,10 +389,12 @@ def build_prewarm_or_rolling_schedule(
     cur_a_gpus, t_a_gpus = len(s_t.actor_slots), t_exec.actor_gpus
     _, a_tp, _, a_cp = t_exec.actor_parallel
     t_a_intra = a_tp * a_cp
-    need_detach = actor_changed or (t_tp, t_pp) != (
+    shape_or_actor_changed = actor_changed or (t_tp, t_pp) != (
         cur_exec.rollout_tp,
         cur_exec.rollout_pp,
     )
+    need_detach = shape_or_actor_changed or bool(retire_ids)
+    need_rebind = need_detach or needed_new > 0 or s_t.awex_state == "DETACHED"
 
     stages: list[StageStep] = []
     if need_detach:
@@ -457,7 +459,11 @@ def build_prewarm_or_rolling_schedule(
 
     if cur < len(retire_ids):
         stages.append(
-            _remove_step(tuple(retire_ids[cur:]), tau, barrier=not actor_handled)
+            _remove_step(
+                tuple(retire_ids[cur:]),
+                tau,
+                barrier=not actor_handled or need_rebind,
+            )
         )
 
     if not actor_handled:
@@ -482,13 +488,13 @@ def build_prewarm_or_rolling_schedule(
             )
         )
 
-    if need_detach:
+    if need_rebind:
         stages.append(
             StageStep(
                 "rebind_awex",
                 lambda p: None if p.rebind_awex() else (),
                 waits_rebind=True,
-                barrier=False,
+                barrier=True,
             )
         )
     return TransitionPlan(target_actor, target_rollout, tuple(stages), reason=reason)
@@ -692,7 +698,12 @@ class LivePrimitives:
             raise RuntimeError(
                 f"Insufficient free GPU slots for add_rollout(tp={tp}, pp={pp})"
             )
-        instance_id = self.rollout.spawn_replica(tp=tp, pp=pp, gpu_slots=list(chosen))
+        instance_id = self.rollout.spawn_replica(
+            tp=tp,
+            pp=pp,
+            gpu_slots=list(chosen),
+            activate=(self.awex_state != "BOUND"),
+        )
         self.replica_slots[instance_id] = chosen
         self._notify()
         return instance_id
@@ -720,11 +731,12 @@ class LivePrimitives:
         ready, target_urls, guard_addrs = self.rollout.active_homogeneous_replicas()
         if not ready:
             return False
+        actor_ver = int(self.actor.get_version())
         meta = getattr(self.actor, "_weight_update_meta", None)
         if meta is not None and target_urls:
             if self._actor_connected():
                 self.actor.disconnect_engine()
-            meta = meta.with_version(self.actor.get_version())
+            meta = meta.with_version(actor_ver)
             self.actor.connect_engine(
                 self.rollout,
                 meta,
@@ -732,6 +744,8 @@ class LivePrimitives:
                 inf_guard_addrs=guard_addrs,
             )
             self.actor.update_weights(meta)
+        if hasattr(self.rollout, "activate_synced_replicas"):
+            self.rollout.activate_synced_replicas(actor_ver)
         self.awex_state = "BOUND"
         self._notify()
         return True

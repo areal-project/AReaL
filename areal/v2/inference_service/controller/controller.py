@@ -19,6 +19,7 @@ import threading
 import time
 import traceback
 import uuid
+import weakref
 from collections import deque
 from collections.abc import AsyncGenerator, Callable
 from copy import deepcopy
@@ -190,6 +191,7 @@ class RolloutControllerV2:
         self._next_instance_id: int = 0
         self._next_fork_index: int = 0
         self._latest_weight_path: str | None = None
+        self._latest_weight_version: int = 0
 
         # Non-blocking Online Serving RL trajectory ring buffer
         event_writer = None
@@ -222,10 +224,12 @@ class RolloutControllerV2:
         # Each entry: (guard_addr, role, worker_index) for /kill_forked_worker.
         self._forked_services: list[tuple[str, str, int]] = []
 
-        # Shared HTTP clients
+        # Shared HTTP clients (sync + per-event-loop async)
         self._sync_client = httpx.Client(timeout=30.0)
-        self._async_client: httpx.AsyncClient | None = None
-        self._async_client_loop: asyncio.AbstractEventLoop | None = None
+        self._async_clients: weakref.WeakKeyDictionary[
+            asyncio.AbstractEventLoop, httpx.AsyncClient
+        ] = weakref.WeakKeyDictionary()
+        self._async_clients_lock = Lock()
         self._destroyed = False
 
         # Proxy compatibility (no-ops — gateway IS the proxy)
@@ -1069,8 +1073,12 @@ class RolloutControllerV2:
                 if resp.status_code == 200:
                     logger.info("%s is ready at %s", name, url)
                     return
-            except Exception:
+            except httpx.HTTPError:
                 pass
+            except Exception as exc:
+                raise RuntimeError(
+                    f"{name} health check failed unexpectedly at {url}: {exc}"
+                ) from exc
             await asyncio.sleep(0.1)
         raise TimeoutError(f"{name} did not become healthy at {url} within {timeout}s")
 
@@ -1357,17 +1365,10 @@ class RolloutControllerV2:
                 )
         self._forked_services.clear()
 
-        # Close shared HTTP clients after all kill requests have been sent
+        # Close sync client; per-loop AsyncClients close automatically via register_loop_cleanup
         self._sync_client.close()
-        if self._async_client is not None:
-            try:
-                from areal.infra.utils.concurrent import run_async_task
-
-                run_async_task(self._async_client.aclose)
-            except Exception:
-                pass
-            self._async_client = None
-            self._async_client_loop = None
+        with self._async_clients_lock:
+            self._async_clients.clear()
 
         # RPCGuard's shutdown `finally` block automatically kills all
         # forked children, so explicit teardown above is best-effort.
@@ -1885,7 +1886,50 @@ class RolloutControllerV2:
                 f"{endpoint} failed on {len(failed)}/{len(addrs)} proxies"
             ) from failed[0]
 
+    def _live_replica_addrs(self) -> list[str]:
+        return [
+            r.backend_addr
+            for _, r in sorted(self._replicas.items())
+            if r.health_ready and r.state in {"ACTIVE", "WARMING", "DRAINING"}
+        ]
+
+    async def _post_to_backends(
+        self,
+        addrs: list[str],
+        endpoint: str,
+        payload: dict[str, Any],
+        *,
+        timeout: float = 10.0,
+    ) -> None:
+        if not addrs:
+            return
+        client = await self._get_async_client()
+        results = await asyncio.gather(
+            *(
+                client.post(f"{addr}{endpoint}", json=payload, timeout=timeout)
+                for addr in addrs
+            ),
+            return_exceptions=True,
+        )
+        for addr, res in zip(addrs, results):
+            if isinstance(res, BaseException):
+                raise RuntimeError(
+                    f"{endpoint} failed on backend {addr}: {res}"
+                ) from res
+            if res.status_code >= 400:
+                raise RuntimeError(
+                    f"{endpoint} on backend {addr} returned {res.status_code}: {res.text}"
+                )
+
     async def _async_offload(self) -> None:
+        if self._replicas:
+            await self._post_to_backends(
+                self._live_replica_addrs(),
+                "/release_memory_occupation",
+                {},
+                timeout=30.0,
+            )
+            return
         await self._post_to_proxies(
             self._backend_proxy_addrs(), "/release_memory_occupation", {}
         )
@@ -1899,6 +1943,14 @@ class RolloutControllerV2:
 
     async def _async_onload(self, tags: list[str] | None = None) -> None:
         payload = {"tags": tags} if tags is not None else {}
+        if self._replicas:
+            await self._post_to_backends(
+                self._live_replica_addrs(),
+                "/resume_memory_occupation",
+                payload,
+                timeout=30.0,
+            )
+            return
         await self._post_to_proxies(
             self._backend_proxy_addrs(), "/resume_memory_occupation", payload
         )
@@ -1912,6 +1964,22 @@ class RolloutControllerV2:
 
     async def _async_pause_generation(self) -> None:
         await self._post_to_proxies(self._data_proxy_addrs, "/hold_generation", {})
+        if self._replicas:
+            live_backends = self._live_replica_addrs()
+            async with asyncio.TaskGroup() as group:
+                idle = group.create_task(
+                    self._post_to_proxies(
+                        self._data_proxy_addrs, "/wait_generation_idle", {}
+                    )
+                )
+                while not idle.done():
+                    await self._post_to_backends(
+                        live_backends, "/abort_request", {"abort_all": True}
+                    )
+                    await asyncio.wait({idle}, timeout=1.0)
+            await self._post_to_backends(live_backends, "/pause_generation", {})
+            return
+
         backends = self._backend_proxy_addrs()
         if self.rollout_alloc is not None and self.rollout_alloc.backend == "sglang":
             # Keep SGLang admission open until segments already sent by the
@@ -1940,9 +2008,14 @@ class RolloutControllerV2:
         run_async_task(self._async_continue_generation)
 
     async def _async_continue_generation(self) -> None:
-        await self._post_to_proxies(
-            self._backend_proxy_addrs(), "/continue_generation", {}
-        )
+        if self._replicas:
+            await self._post_to_backends(
+                self._live_replica_addrs(), "/continue_generation", {}
+            )
+        else:
+            await self._post_to_proxies(
+                self._backend_proxy_addrs(), "/continue_generation", {}
+            )
         await self._post_to_proxies(self._data_proxy_addrs, "/release_generation", {})
 
     # -- Stats -------------------------------------------------------------
@@ -2044,13 +2117,17 @@ class RolloutControllerV2:
         ]
 
     def active_homogeneous_replicas(self) -> tuple[bool, list[str], list[str]]:
-        """Check if ACTIVE replicas share a single (tp, pp) shape and no replica is WARMING/DRAINING.
+        """Check if non-retiring replicas are healthy and share a single (tp, pp) shape.
 
-        Returns ``(is_ready_and_homogeneous, active_backend_urls, active_guard_addrs)``.
+        Healthy ``WARMING`` replicas awaiting AWEX weight sync are included so
+        ``rebind_awex`` can push Actor weights into them before marking ``ACTIVE``.
         """
         if not self._replicas:
             return True, list(self._inf_addrs), self.inference_guard_addrs
-        if any(r.state != "ACTIVE" for r in self._replicas.values()):
+        if any(
+            r.state in {"DRAINING", "RELEASING"} or not r.health_ready
+            for r in self._replicas.values()
+        ):
             return False, [], []
         ordered = [r for _, r in sorted(self._replicas.items())]
         shapes = {(r.tp, r.pp) for r in ordered}
@@ -2062,9 +2139,44 @@ class RolloutControllerV2:
         ] or self.inference_guard_addrs
         return True, urls, guards
 
-    def set_latest_weight_path(self, path: str | None) -> None:
-        """Record latest published model checkpoint path for snapshot-direct ``add_rollout``."""
+    def activate_synced_replicas(self, version: int) -> None:
+        """Promote healthy ``WARMING`` replicas to ``ACTIVE`` after AWEX weight sync."""
+        from areal.infra.utils.concurrent import run_async_task
+
+        self._ensure_initialized()
+        run_async_task(self._async_activate_synced_replicas, int(version))
+
+    async def _async_activate_synced_replicas(self, version: int) -> None:
+        with self._version_lock:
+            self._version = version
+        with self._online_waiters_lock:
+            self._ring_buffer.evict_stale(version)
+        promoted: list[int] = []
+        for iid, rec in sorted(self._replicas.items()):
+            if rec.health_ready and rec.state in {"ACTIVE", "WARMING"}:
+                rec.state = "ACTIVE"
+                rec.version = version
+                promoted.append(iid)
+        self._sync_active_inf_addrs()
+        if self._router_addr and promoted:
+            client = await self._get_async_client()
+            headers = {"Authorization": f"Bearer {self.config.admin_api_key}"}
+            for iid in promoted:
+                resp = await client.patch(
+                    f"{self._router_addr}/elastic/instances/{iid}",
+                    json={"state": "ACTIVE", "version": version},
+                    headers=headers,
+                    timeout=10.0,
+                )
+                resp.raise_for_status()
+
+    def set_latest_weight_path(
+        self, path: str | None, version: int | None = None
+    ) -> None:
+        """Record latest published model checkpoint path and version for ``add_rollout``."""
         self._latest_weight_path = path
+        if version is not None:
+            self._latest_weight_version = int(version)
 
     def ring_buffer_snapshot(self) -> list[dict[str, Any]]:
         """Thread-safe snapshot of buffered online trajectory metadata."""
@@ -2093,8 +2205,9 @@ class RolloutControllerV2:
         gpu_slots: list[int] | None = None,
         *,
         weight_path: str | None = None,
+        activate: bool = True,
     ) -> int:
-        """Primitive helper for ``add_rollout``: launch 1 instance with version-v weights -> ACTIVE."""
+        """Primitive helper for ``add_rollout``: launch 1 instance and wait for /health."""
         from areal.api.alloc_mode import ModelAllocation
         from areal.infra.utils.concurrent import run_async_task
 
@@ -2104,7 +2217,7 @@ class RolloutControllerV2:
             raise ValueError("spawn_replica requires explicit gpu_slots")
         self.validate_reconfiguration(str(alloc), list(gpu_slots))
         return run_async_task(
-            self._async_spawn_replica, alloc, list(gpu_slots), weight_path
+            self._async_spawn_replica, alloc, list(gpu_slots), weight_path, activate
         )
 
     async def _async_spawn_replica(
@@ -2112,6 +2225,7 @@ class RolloutControllerV2:
         alloc: ModelAllocation,
         gpu_slots: list[int],
         weight_path: str | None = None,
+        activate: bool = True,
     ) -> int:
         tp = alloc.parallel.tp_size
         pp = alloc.parallel.pp_size
@@ -2130,6 +2244,15 @@ class RolloutControllerV2:
         base_args = deepcopy(self._model_server_args)
         resolved_model = (
             weight_path or self._latest_weight_path or base_args.get("model_path")
+        )
+        loaded_version = (
+            self._latest_weight_version
+            if (
+                weight_path is None
+                and self._latest_weight_path
+                and resolved_model == self._latest_weight_path
+            )
+            else 0
         )
         base_args.update(
             tp_size=tp,
@@ -2153,7 +2276,7 @@ class RolloutControllerV2:
                         "slots": list(gpu_slots),
                         "max_batch_sequences": max_seq,
                         "kv_capacity_tokens": kv_cap,
-                        "version": self._version,
+                        "version": loaded_version,
                     },
                     headers=headers,
                     timeout=10.0,
@@ -2188,6 +2311,7 @@ class RolloutControllerV2:
                 )
             raise
 
+        init_state = "ACTIVE" if activate else "WARMING"
         self._forked_services.extend(forked)
         self._replicas[iid] = _ReplicaRecord(
             instance_id=iid,
@@ -2196,14 +2320,15 @@ class RolloutControllerV2:
             pp=pp,
             gpu_slots=tuple(gpu_slots),
             forked_owners=forked,
-            state="ACTIVE",
-            version=self._version,
+            state=init_state,
+            version=loaded_version,
+            health_ready=True,
         )
         self._sync_active_inf_addrs()
-        if self._router_addr:
+        if activate and self._router_addr:
             resp = await client.patch(
                 f"{self._router_addr}/elastic/instances/{iid}",
-                json={"state": "ACTIVE", "version": self._version},
+                json={"state": "ACTIVE", "version": loaded_version},
                 headers=headers,
                 timeout=10.0,
             )
@@ -2304,6 +2429,7 @@ class RolloutControllerV2:
                 timeout=10.0,
             )
 
+        rec.state = "RELEASING"
         for guard_addr, role, widx in rec.forked_owners:
             for ep in ("kill_forked_worker", "release_ports"):
                 try:
@@ -2690,27 +2816,22 @@ class RolloutControllerV2:
             )
 
     async def _get_async_client(self) -> httpx.AsyncClient:
-        """Return the shared async HTTP client, recreating it when the event loop changes.
+        """Return an AsyncClient bound to the current running event loop.
 
-        ``run_async_task`` creates a fresh event loop per invocation via
-        ``asyncio.run()``.  TCP connections are tied to the loop that opened
-        them, so we must recreate the client when the loop changes.  Within
-        a single loop lifetime all callers (e.g. concurrent ``asyncio.gather``
-        calls) share one client and its connection pool.
+        Concurrent ``run_async_task`` threads each own a distinct event loop;
+        caching per loop avoids closing another thread's active client while
+        reusing connection pools within each loop and cleaning up on loop close.
         """
+        from areal.infra.utils.concurrent import register_loop_cleanup
+
         current_loop = asyncio.get_running_loop()
-        if self._async_client is None or self._async_client_loop is not current_loop:
-            old = self._async_client
-            self._async_client = create_httpx_client(
-                timeout=self.config.request_timeout
-            )
-            self._async_client_loop = current_loop
-            if old is not None:
-                try:
-                    await old.aclose()
-                except Exception:
-                    pass
-        return self._async_client
+        with self._async_clients_lock:
+            client = self._async_clients.get(current_loop)
+            if client is None or client.is_closed:
+                client = create_httpx_client(timeout=self.config.request_timeout)
+                self._async_clients[current_loop] = client
+                register_loop_cleanup(client.aclose, loop=current_loop)
+        return client
 
     @async_http_retry
     async def _async_data_proxy_post(
