@@ -82,6 +82,7 @@ class ProcessorCacheGroupRequest(BaseModel):
     """Request to discard one completed or aborted processor-cache group."""
 
     group_id: str
+    retire_sessions: bool = False
     discard_sessions: bool = False
 
 

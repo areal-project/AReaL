@@ -752,6 +752,7 @@ def _reset_server_globals(monkeypatch):
     """Reset all module-level globals before each test."""
     monkeypatch.setattr(srv, "_session_cache", {})
     monkeypatch.setattr(srv, "_pending_backend_closes", {})
+    monkeypatch.setattr(srv, "_retired_groups", {})
     monkeypatch.setattr(srv, "_api_key_to_session", {})
     monkeypatch.setattr(srv, "_session_to_api_key", {})
     monkeypatch.setattr(srv, "_session_invalid_tool_errors", {})
@@ -1031,6 +1032,35 @@ async def test_export_in_progress_cannot_recreate_finalized_group(monkeypatch):
     assert response.status_code == 410
     with pytest.raises(KeyError):
         srv._group_tensor_store_registry.fetch(group, [])
+
+
+@pytest.mark.asyncio
+async def test_grouped_rollout_retires_the_attempt_used_by_its_members(monkeypatch):
+    proxy = proxy_workflow.OpenAIProxyWorkflow(
+        mode="inline", agent=SimpleNamespace(run=AsyncMock())
+    )
+    groups = []
+
+    async def member(engine, data):
+        groups.append(
+            proxy._processor_cache_group_id(proxy_workflow.workflow_context.get())
+        )
+        return None
+
+    monkeypatch.setattr(proxy, "arun_episode", member)
+    monkeypatch.setattr(
+        proxy_workflow.workflow_context, "get_aiohttp_session", AsyncMock()
+    )
+    send = AsyncMock()
+    monkeypatch.setattr(proxy_workflow, "post_json_with_retry", send)
+    proxy_workflow.workflow_context.set(WorkflowContext(task_id=7, attempt_id="retry"))
+    await GroupedRolloutWorkflow(proxy, 2, MagicMock()).arun_episode(None, {})
+
+    assert groups == ["attempt:train:7:retry"] * 2
+    send.assert_awaited_once()
+    retirement = send.await_args.kwargs["payload"]
+    assert retirement.group_id == groups[0]
+    assert retirement.retire_sessions
 
 
 @pytest.mark.asyncio

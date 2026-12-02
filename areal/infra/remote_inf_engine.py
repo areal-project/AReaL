@@ -132,6 +132,7 @@ class GroupedRolloutWorkflow(RolloutWorkflow):
             task_id=parent.task_id,
             group_size=self.group_size,
             processor_cache=shared_processor_cache,
+            attempt_id=parent.attempt_id,
             group_execution_id=uuid.uuid4().hex,
         )
 

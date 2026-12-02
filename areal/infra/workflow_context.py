@@ -40,6 +40,8 @@ class WorkflowContext:
         Number of samples in the current rollout group.
     processor_cache : ProcessorCallCache | None
         Group-scoped cache shared by candidate workflows in the same process.
+    attempt_id : str | None
+        Caller-supplied attempt whose proxy sessions must be retired together.
     group_execution_id : str | None
         Identifies one execution even when a logical task is retried.
     """
@@ -49,6 +51,7 @@ class WorkflowContext:
     sample_idx: int | None = None
     group_size: int = 1
     processor_cache: ProcessorCallCache | None = None
+    attempt_id: str | None = None
     group_execution_id: str | None = None
 
 
