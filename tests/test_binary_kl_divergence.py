@@ -91,3 +91,19 @@ def test_binary_kl_rejection_still_filters_different_policies():
 
     torch.testing.assert_close(result.loss_mask, torch.tensor([[False, True]]))
     assert result.filtered_fraction == 0.5
+
+
+@pytest.mark.parametrize("dtype", DTYPES)
+def test_binary_kl_rejection_keeps_near_certain_policies_below_threshold(dtype):
+    """The complementary probability remains nonzero near unit probability."""
+    proximal_logprobs = torch.tensor([[-0.01]], dtype=dtype)
+    old_logprobs = torch.tensor([[-1e-8]], dtype=dtype)
+    loss_mask = torch.ones_like(proximal_logprobs, dtype=torch.bool)
+    config = RejectionSamplingConfig(metric="binary_kl", upper=0.2)
+
+    result = apply_rejection_sampling(
+        proximal_logprobs, old_logprobs, loss_mask, cu_seqlens=None, config=config
+    )
+
+    torch.testing.assert_close(result.loss_mask, loss_mask, rtol=0, atol=0)
+    assert result.filtered_fraction == 0.0
