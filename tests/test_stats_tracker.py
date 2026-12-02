@@ -39,6 +39,37 @@ def test_compact_stats_no_valid_tokens_omit_avg_but_keep_sum():
     assert tracker.export() == {"count": 0}
 
 
+@pytest.mark.parametrize(
+    ("backend", "expected_dtype"),
+    [("hccl", torch.float32), ("gloo", torch.float64)],
+)
+def test_compact_stats_use_backend_supported_reduction_dtype(backend, expected_dtype):
+    tracker = DistributedStatsTracker()
+    tracker.stat_compact(
+        torch.tensor([True, False, True]),
+        ReduceType.AVG_MIN_MAX,
+        value=torch.tensor([2.0, float("nan"), 6.0]),
+    )
+    reduce_group = object()
+    operations = []
+
+    def all_reduce(tensor, *, group, op=None):
+        assert group is reduce_group
+        assert tensor.dtype == expected_dtype
+        operations.append(op)
+
+    platform = SimpleNamespace(communication_backend="hccl", device_type="cpu")
+    with (
+        patch("areal.utils.stats_tracker.dist.get_backend", return_value=backend),
+        patch("areal.utils.stats_tracker.current_platform", platform),
+        patch("areal.utils.stats_tracker.dist.all_reduce", side_effect=all_reduce),
+    ):
+        result = tracker.export(key="value", reduce_group=reduce_group)
+
+    assert operations == [None, dist.ReduceOp.MIN, dist.ReduceOp.MAX]
+    assert result == {"value/avg": 4.0, "value/min": 2.0, "value/max": 6.0}
+
+
 def test_compact_stats_cannot_reuse_a_normal_stat_key():
     tracker = DistributedStatsTracker()
     mask = torch.tensor([True])
