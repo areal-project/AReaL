@@ -38,7 +38,7 @@ class EnvSession(Protocol):
     ) -> None: ...
 
 
-class EnvBackend(Protocol):
+class StepEnvBackend(Protocol):
     """Allocate an independent session for each rollout."""
 
     async def acquire(self, task_data: Mapping[str, Any]) -> EnvSession: ...

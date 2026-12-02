@@ -1,11 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import asyncio
-from types import SimpleNamespace
+from types import MappingProxyType, SimpleNamespace
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
-from areal.experimental.env.openenv import OpenEnvBackend
+from areal.api import EnvBackend, EpisodeOutcome, ProxyEndpoint
+from areal.experimental.env import StepEnvAdapter, StepEnvBackend
+from areal.experimental.env.openenv import OpenEnvBackend, OpenEnvSession
 from areal.experimental.env.protocol import StepResult
 from areal.experimental.env.rollout import EnvRolloutRejected, run_environment
 
@@ -34,7 +37,7 @@ class FakeSession:
         return next(self.steps)
 
 
-class FakeBackend:
+class FakeBackend(StepEnvBackend):
     def __init__(self, steps):
         self.session = FakeSession(steps)
 
@@ -45,6 +48,124 @@ class FakeBackend:
 
 async def decide(observation):
     return f"turn-{observation}", observation + 10
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "steps, adapter_kwargs, export_style, reward, reason, terminated, stop_reason",
+    [
+        pytest.param(
+            [
+                StepResult(1, 0.25),
+                StepResult(2, 0.0, terminated=True, stop_reason="goal"),
+            ],
+            {},
+            "concat",
+            0.0,
+            "goal",
+            True,
+            "goal",
+            id="terminal-zero",
+        ),
+        pytest.param(
+            [StepResult(1, 0.25), StepResult(2, 0.5, terminated=True)],
+            {"reward_mode": "dense"},
+            "individual",
+            {"turn-0": 0.25, "turn-1": 0.5},
+            None,
+            True,
+            None,
+            id="dense",
+        ),
+        pytest.param(
+            [StepResult(1), StepResult(2, terminated=True)],
+            {"reward_mode": "dense", "missing_reward_policy": "ignore"},
+            "individual",
+            {},
+            None,
+            True,
+            None,
+            id="dense-empty",
+        ),
+        pytest.param(
+            [StepResult(1, 0.25), StepResult(2, 0.5)],
+            {},
+            "concat",
+            None,
+            "max_turns",
+            False,
+            "max_turns",
+            id="truncation-rejected",
+        ),
+        pytest.param(
+            [StepResult(1), StepResult(2, 0.5, terminated=True)],
+            {"reward_mode": "dense"},
+            "individual",
+            None,
+            "rollout_rejected",
+            True,
+            None,
+            id="missing-reward-rejected",
+        ),
+    ],
+)
+async def test_step_env_adapter_returns_episode_outcome(
+    steps, adapter_kwargs, export_style, reward, reason, terminated, stop_reason
+):
+    """The episode backend preserves helper scores and environment stop details."""
+    backend = FakeBackend(steps)
+    factory = Mock(return_value=decide)
+    adapter = StepEnvAdapter("sample", backend, factory, max_turns=2, **adapter_kwargs)
+    task = {"task": "sample"}
+    proxy = ProxyEndpoint(
+        "http://proxy.invalid", "key", "session", export_style=export_style
+    )
+
+    outcome = await adapter.run_episode(task, proxy)
+
+    assert isinstance(adapter, EnvBackend)
+    assert adapter.name == "sample"
+    assert outcome == EpisodeOutcome(
+        status="env_error" if reward is None else "ok",
+        reward=reward,
+        reason=reason,
+        metrics={"env_truncated": float(not terminated)},
+        metadata={
+            "env_terminated": terminated,
+            "env_truncated": not terminated,
+            "env_stop_reason": stop_reason,
+        },
+    )
+    factory.assert_called_once_with(task, proxy)
+    assert factory.call_args.args[0] is task
+    assert factory.call_args.args[1] is proxy
+    assert backend.task_data is task
+    assert backend.session.actions == [10, 11]
+    assert backend.session.closed
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("export_style", [None, "concat"])
+async def test_step_env_adapter_rejects_incompatible_dense_export_before_rollout(
+    export_style, monkeypatch
+):
+    """Invalid dense export fails before constructing a policy or acquiring a session."""
+    backend = FakeBackend([])
+    acquire = AsyncMock(wraps=backend.acquire)
+    monkeypatch.setattr(backend, "acquire", acquire)
+    factory = Mock(return_value=decide)
+    adapter = StepEnvAdapter(
+        "sample", backend, factory, max_turns=1, reward_mode="dense"
+    )
+    proxy = ProxyEndpoint(
+        "http://proxy.invalid", "key", "session", export_style=export_style
+    )
+
+    with pytest.raises(ValueError, match='export_style="individual"'):
+        await adapter.run_episode({}, proxy)
+
+    factory.assert_not_called()
+    acquire.assert_not_called()
 
 
 @pytest.mark.asyncio
@@ -218,6 +339,103 @@ async def test_openenv_backend_owns_distinct_clients_and_maps_done():
         await session_a.aclose()
 
     assert closed == [("a", None), ("b", None)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "done, attributes, metadata, terminated, truncated, stop_reason",
+    [
+        pytest.param(False, {}, None, False, False, None, id="no-metadata"),
+        pytest.param(
+            True, {}, {"terminated": False}, True, False, None, id="done-wins"
+        ),
+        pytest.param(
+            True,
+            {},
+            {"truncated": True, "stop_reason": "time_limit", "backend": "openenv"},
+            False,
+            True,
+            "time_limit",
+            id="done-with-metadata-truncation",
+        ),
+        pytest.param(
+            False,
+            {"terminated": None, "truncated": None, "stop_reason": None},
+            {"terminated": True, "truncated": False, "stop_reason": "goal"},
+            False,
+            False,
+            "goal",
+            id="none-attributes-use-metadata",
+        ),
+        pytest.param(
+            True,
+            {"terminated": False, "truncated": False, "stop_reason": ""},
+            {"terminated": True, "truncated": True, "stop_reason": "time_limit"},
+            True,
+            False,
+            "",
+            id="false-and-empty-attributes-override-metadata",
+        ),
+        pytest.param(
+            True,
+            {"truncated": True, "stop_reason": "time_limit"},
+            {"truncated": False, "stop_reason": "goal"},
+            False,
+            True,
+            "time_limit",
+            id="done-with-explicit-truncation",
+        ),
+        pytest.param(
+            True,
+            {"truncated": True, "stop_reason": "time_limit"},
+            None,
+            False,
+            True,
+            "time_limit",
+            id="truncation-without-metadata",
+        ),
+        pytest.param(
+            False,
+            {},
+            {"truncated": "false"},
+            None,
+            None,
+            None,
+            id="non-boolean-truncation",
+        ),
+    ],
+)
+async def test_openenv_session_maps_step_stop_details(
+    done, attributes, metadata, terminated, truncated, stop_reason
+):
+    """OpenEnv flags and metadata survive normalization into a step result."""
+    response = SimpleNamespace(
+        observation="observation", reward=0.25, done=done, **attributes
+    )
+    if metadata is not None:
+        response.metadata = MappingProxyType(metadata)
+    step = AsyncMock(return_value=response)
+    session = OpenEnvSession(SimpleNamespace(step=step))
+
+    if truncated is None:
+        with pytest.raises(TypeError, match="truncated flag must be a bool, got str"):
+            await session.step("move")
+        step.assert_awaited_once_with("move")
+        return
+
+    result = await session.step("move")
+
+    step.assert_awaited_once_with("move")
+    assert result == StepResult(
+        "observation",
+        reward=0.25,
+        terminated=terminated,
+        truncated=truncated,
+        stop_reason=stop_reason,
+        info={} if metadata is None else metadata,
+    )
+    assert isinstance(result.info, dict)
+    assert result.info is not metadata
 
 
 @pytest.mark.asyncio

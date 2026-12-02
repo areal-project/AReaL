@@ -1,32 +1,40 @@
 # SPDX-License-Identifier: Apache-2.0
 
-"""Run the OpenEnv Echo environment with an inline OpenAI proxy agent."""
+"""Run the OpenEnv Echo environment with an OpenAI proxy agent."""
+
+from __future__ import annotations
 
 import argparse
 import asyncio
 import os
-from contextvars import ContextVar
-from typing import Any
+from collections.abc import Mapping
+from dataclasses import replace
+from functools import partial
+from typing import TYPE_CHECKING, Any
 
+from areal.api import EpisodeOutcome, ProxyEndpoint
+from areal.experimental.env import StepEnvAdapter
 from areal.experimental.env.openenv import OpenEnvBackend
 from areal.experimental.env.rollout import (
-    EnvRolloutRejected,
-    EnvRolloutResult,
+    Decide,
     MissingRewardPolicy,
     RewardMode,
     TruncationPolicy,
     run_environment,
 )
-from areal.infra import workflow_context
-from areal.utils import logging, stats_tracker
 
-logger = logging.getLogger("OpenEnvEcho")
+if TYPE_CHECKING:
+    from echo_env import EchoEnv
+
+
+def _echo_client(_task: Mapping[str, Any], *, url: str) -> EchoEnv:
+    from echo_env import EchoEnv
+
+    return EchoEnv(base_url=url)
 
 
 def echo_backend(url: str) -> OpenEnvBackend:
-    from echo_env import EchoEnv
-
-    return OpenEnvBackend(lambda _task: EchoEnv(base_url=url))
+    return OpenEnvBackend(partial(_echo_client, url=url))
 
 
 def echo_action(message: str) -> Any:
@@ -36,6 +44,8 @@ def echo_action(message: str) -> Any:
 
 
 class EchoAgent:
+    name = "openenv_echo"
+
     def __init__(
         self,
         max_turns: int = 1,
@@ -48,58 +58,31 @@ class EchoAgent:
         max_completion_tokens: int | None = None,
         max_tokens: int | None = None,
     ):
-        self.backend = echo_backend(os.environ["OPENENV_BASE_URL"])
-        self.max_turns = max_turns
-        self.reward_mode = reward_mode
-        self.missing_reward_policy = missing_reward_policy
-        self.truncation_policy = truncation_policy
         self.temperature = temperature
         self.top_p = top_p
         self.max_completion_tokens = (
             max_completion_tokens if max_completion_tokens is not None else max_tokens
         )
-        self._result: ContextVar[EnvRolloutResult | None] = ContextVar(
-            "openenv_rollout", default=None
+        self._adapter = StepEnvAdapter(
+            self.name,
+            echo_backend(os.environ["OPENENV_BASE_URL"]),
+            self._make_decide,
+            max_turns=max_turns,
+            reward_mode=reward_mode,
+            missing_reward_policy=missing_reward_policy,
+            truncation_policy=truncation_policy,
         )
 
-    @staticmethod
-    def should_reject_failed_sample(error: Exception, _disposition: str) -> bool:
-        return isinstance(error, EnvRolloutRejected)
-
-    def get_episode_metadata(self) -> dict[str, Any]:
-        result = self._result.get()
-        if result is None:
-            return {}
-        return {
-            "env_terminated": result.terminated,
-            "env_truncated": result.truncated,
-            "env_stop_reason": result.stop_reason,
-        }
-
-    async def run(
-        self, data: dict[str, Any], **proxy_context: Any
-    ) -> float | dict[str, float]:
+    def _make_decide(self, task: dict[str, Any], proxy: ProxyEndpoint) -> Decide:
         from openai import AsyncOpenAI
 
-        self._result.set(None)
-        if self.reward_mode == "dense":
-            worker_runtime = proxy_context.get("worker_runtime")
-            if (
-                worker_runtime is None
-                or worker_runtime.config.agent.export_style != "individual"
-            ):
-                raise ValueError(
-                    "EchoAgent dense rewards require agent.export_style='individual' "
-                    "on the inline worker"
-                )
-
         client = AsyncOpenAI(
-            base_url=proxy_context["base_url"],
-            api_key=proxy_context["api_key"],
-            http_client=proxy_context["http_client"],
+            base_url=proxy.base_url,
+            api_key=proxy.api_key,
+            http_client=proxy.http_client,
             max_retries=0,
         )
-        messages = [dict(message) for message in data["messages"]]
+        messages = [dict(message) for message in task["messages"]]
 
         async def decide(observation: Any) -> tuple[str, Any]:
             messages.append({"role": "user", "content": str(observation)})
@@ -117,26 +100,23 @@ class EchoAgent:
             messages.append(message.model_dump(exclude_none=True))
             return response.id, echo_action(content)
 
-        result = await run_environment(
-            self.backend,
-            data,
-            decide,
-            max_turns=self.max_turns,
-            reward_mode=self.reward_mode,
-            missing_reward_policy=self.missing_reward_policy,
-            truncation_policy=self.truncation_policy,
-        )
-        self._result.set(result)
-        stats_tracker.get(workflow_context.stat_scope()).scalar(
-            env_truncated=float(result.truncated)
-        )
-        logger.debug(
-            "OpenEnv rollout finished (turns=%d, truncated=%s, stop_reason=%r)",
-            result.turns,
-            result.truncated,
-            result.stop_reason,
-        )
-        return result.proxy_reward()
+        return decide
+
+    async def run_episode(
+        self, task: dict[str, Any], proxy: ProxyEndpoint
+    ) -> EpisodeOutcome:
+        if proxy.http_client is not None:
+            return await self._adapter.run_episode(task, proxy)
+
+        from openai import DefaultAsyncHttpxClient
+
+        async with DefaultAsyncHttpxClient() as http_client:
+            return await self._adapter.run_episode(
+                task, replace(proxy, http_client=http_client)
+            )
+
+    async def aclose(self) -> None:
+        await self._adapter.aclose()
 
 
 async def demo(url: str, message: str) -> None:

@@ -5,8 +5,11 @@ from dataclasses import dataclass
 from math import isfinite
 from typing import Any, Literal
 
-from .protocol import EnvBackend
+from areal.api.env_api import EpisodeOutcome, ProxyEndpoint
 
+from .protocol import StepEnvBackend
+
+Decide = Callable[[Any], Awaitable[tuple[str, Any]]]
 RewardMode = Literal["episode", "dense"]
 MissingRewardPolicy = Literal["reject", "ignore", "zero", "terminal_fallback"]
 TruncationPolicy = Literal["drop", "retain_terminal", "retain_zero"]
@@ -60,9 +63,9 @@ def _resolve_rewards(
 
 
 async def run_environment(
-    backend: EnvBackend,
+    backend: StepEnvBackend,
     task_data: Mapping[str, Any],
-    decide: Callable[[Any], Awaitable[tuple[str, Any]]],
+    decide: Decide,
     *,
     max_turns: int,
     reward_mode: RewardMode = "episode",
@@ -122,3 +125,61 @@ async def run_environment(
     return EnvRolloutResult(
         rewards_for_proxy, len(rewards), terminated, truncated, stop_reason
     )
+
+
+class StepEnvAdapter:
+    """Run a step environment through the episode-level backend interface."""
+
+    def __init__(
+        self,
+        name: str,
+        backend: StepEnvBackend,
+        decide_factory: Callable[[dict[str, Any], ProxyEndpoint], Decide],
+        *,
+        max_turns: int,
+        reward_mode: RewardMode = "episode",
+        truncation_policy: TruncationPolicy = "drop",
+        missing_reward_policy: MissingRewardPolicy = "reject",
+    ):
+        self.name = name
+        self._backend = backend
+        self._decide_factory = decide_factory
+        self._max_turns = max_turns
+        self._reward_mode = reward_mode
+        self._truncation_policy = truncation_policy
+        self._missing_reward_policy = missing_reward_policy
+
+    async def run_episode(
+        self, task: dict[str, Any], proxy: ProxyEndpoint
+    ) -> EpisodeOutcome:
+        if self._reward_mode == "dense" and proxy.export_style != "individual":
+            raise ValueError(
+                'Dense environment rewards require export_style="individual"'
+            )
+
+        result = await run_environment(
+            self._backend,
+            task,
+            self._decide_factory(task, proxy),
+            max_turns=self._max_turns,
+            reward_mode=self._reward_mode,
+            truncation_policy=self._truncation_policy,
+            missing_reward_policy=self._missing_reward_policy,
+        )
+        reason = result.stop_reason
+        if result.reward is None and not reason:
+            reason = "rollout_rejected"
+        return EpisodeOutcome(
+            status="env_error" if result.reward is None else "ok",
+            reward=result.reward,
+            reason=reason,
+            metrics={"env_truncated": float(result.truncated)},
+            metadata={
+                "env_terminated": result.terminated,
+                "env_truncated": result.truncated,
+                "env_stop_reason": result.stop_reason,
+            },
+        )
+
+    async def aclose(self) -> None:
+        """Each rollout closes its own session."""

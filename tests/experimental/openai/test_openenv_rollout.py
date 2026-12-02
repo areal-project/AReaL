@@ -1,14 +1,17 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import json
+import pickle
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import httpx
+import openai
 import pytest
 
-from areal.api import ModelResponse
+from areal.api import EnvBackend, EpisodeOutcome, ModelResponse
 from areal.api.cli_args import AgentConfig, InferenceEngineConfig
 from areal.experimental.openai.proxy import workflow as workflow_module
 from areal.experimental.openai.proxy.server import SessionData
@@ -20,6 +23,7 @@ from areal.utils import stats_tracker
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["inline", "subproc"])
 @pytest.mark.parametrize(
     "step_rewards, done, agent_kwargs, export_style, model_stop_reason, "
     "expected_assignments, expected_returns",
@@ -84,6 +88,16 @@ from areal.utils import stats_tracker
             None,
             id="drop",
         ),
+        pytest.param(
+            (None,),
+            True,
+            {},
+            "individual",
+            "stop",
+            [],
+            None,
+            id="missing-terminal-reward",
+        ),
     ],
 )
 async def test_openenv_agent_exports_environment_metadata_through_proxy(
@@ -95,8 +109,9 @@ async def test_openenv_agent_exports_environment_metadata_through_proxy(
     model_stop_reason,
     expected_assignments,
     expected_returns,
+    mode,
 ):
-    """Exercise the inline runtime, SDK requests, and individual proxy exporter."""
+    """Exercise episode dispatch, SDK requests, and individual proxy export."""
 
     class EchoClient:
         def __init__(self, *, base_url):
@@ -200,6 +215,8 @@ async def test_openenv_agent_exports_environment_metadata_through_proxy(
             )
 
     closed = []
+    outcomes = []
+    owned_http_clients = []
     received = []
     request_messages = []
     export_calls = []
@@ -219,7 +236,7 @@ async def test_openenv_agent_exports_environment_metadata_through_proxy(
     monkeypatch.setattr(workflow_context, "get_aiohttp_session", AsyncMock())
     agent_config = AgentConfig(
         agent_cls_path="examples.openenv.agent.EchoAgent",
-        mode="inline",
+        mode=mode,
         export_style=export_style,
     )
     engine = RemoteInfEngine(
@@ -230,28 +247,79 @@ async def test_openenv_agent_exports_environment_metadata_through_proxy(
         {"max_turns": len(step_rewards), **agent_kwargs},
         proxy_addr="http://proxy.invalid",
     )
+    assert isinstance(workflow, workflow_module.OpenAIProxyWorkflow)
+    if mode == "subproc":
+        workflow.agent = pickle.loads(pickle.dumps(workflow.agent))
+        for var in (
+            "OPENAI_BASE_URL",
+            "OPENAI_API_KEY",
+            "ANTHROPIC_BASE_URL",
+            "ANTHROPIC_API_KEY",
+            "AREAL_SESSION_ID",
+            "AREAL_EXPORT_STYLE",
+        ):
+            monkeypatch.setenv(var, "")
+    agent = workflow.agent
+    assert isinstance(agent, EnvBackend)
+    assert agent.name == "openenv_echo"
+    run_backend_episode = agent.run_episode
+    default_http_client = openai.DefaultAsyncHttpxClient
+
+    def create_owned_http_client():
+        client = default_http_client(transport=httpx.MockTransport(completion_endpoint))
+        owned_http_clients.append(client)
+        return client
+
+    monkeypatch.setattr(openai, "DefaultAsyncHttpxClient", create_owned_http_client)
     monkeypatch.setattr(workflow, "_grant_capacity", AsyncMock())
     original_context = workflow_context.get()
     workflow_context.set(WorkflowContext(task_id=1))
     try:
-        async with httpx.AsyncClient(
-            transport=httpx.MockTransport(completion_endpoint)
-        ) as http:
-            monkeypatch.setattr(
-                workflow_context, "get_httpx_client", AsyncMock(return_value=http)
-            )
-            if export_style == "concat":
-                with pytest.raises(ValueError, match="agent.export_style='individual'"):
-                    await workflow.arun_episode(engine, {"messages": []})
-            else:
-                interactions = await workflow.arun_episode(engine, {"messages": []})
-        metrics = stats_tracker.export_all(reset=True)
+        # Run the subprocess entry point on a worker thread to share test doubles.
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            if mode == "subproc":
+                monkeypatch.setattr(
+                    workflow_module, "_get_executor", lambda *, max_workers: executor
+                )
+            async with httpx.AsyncClient(
+                transport=httpx.MockTransport(completion_endpoint)
+            ) as http:
+                shared_http = AsyncMock(return_value=http)
+                monkeypatch.setattr(workflow_context, "get_httpx_client", shared_http)
+
+                async def run_episode(task, proxy):
+                    assert proxy.http_client is (http if mode == "inline" else None)
+                    assert proxy.session_id == session.session_id
+                    assert proxy.export_style == export_style
+                    outcome = await run_backend_episode(task, proxy)
+                    outcomes.append(outcome)
+                    return outcome
+
+                monkeypatch.setattr(agent, "run_episode", run_episode)
+                if export_style == "concat":
+                    with pytest.raises(
+                        ValueError, match=r"export_style=['\"]individual['\"]"
+                    ):
+                        await workflow.arun_episode(engine, {"messages": []})
+                else:
+                    interactions = await workflow.arun_episode(engine, {"messages": []})
+                assert not http.is_closed
+                assert shared_http.await_count == int(mode == "inline")
+                if mode == "subproc":
+                    if export_style != "concat":
+                        assert len(owned_http_clients) == 1
+                    assert all(client.is_closed for client in owned_http_clients)
+                else:
+                    assert not owned_http_clients
     finally:
         workflow_context.set(original_context)
+        metrics = stats_tracker.export_all(reset=True)
+        await agent.aclose()
 
     assert session.is_completed
     assert received == expected_assignments
     if export_style == "concat":
+        assert not outcomes
         assert not request_messages
         assert not closed
         assert not export_calls
@@ -274,12 +342,30 @@ async def test_openenv_agent_exports_environment_metadata_through_proxy(
             is session.completions["completion-1"]
         )
     assert len(closed) == 1
-    assert metrics["rollout/env_truncated"] == float(not done)
+    expected_metadata = {
+        "env_terminated": done,
+        "env_truncated": not done,
+        "env_stop_reason": None if done else "max_turns",
+    }
+    (outcome,) = outcomes
+    assert isinstance(outcome, EpisodeOutcome)
+    assert outcome.metadata == expected_metadata
+    assert outcome.metrics == {"env_truncated": float(not done)}
+    assert metrics["rollout/env_truncated"] == outcome.metrics["env_truncated"]
     if expected_returns is None:
+        assert outcome.status == "env_error"
+        assert outcome.reason == ("rollout_rejected" if done else "max_turns")
+        assert outcome.reward is None
         assert interactions is None
         assert not export_calls
         return
 
+    assert outcome.status == "ok"
+    assert outcome.reason == expected_metadata["env_stop_reason"]
+    if agent_kwargs.get("reward_mode") == "dense":
+        assert outcome.reward == dict(expected_assignments)
+    else:
+        assert outcome.reward == expected_assignments[0][1]
     assert export_calls == [(1.0, "individual", False, False)]
     assert list(interactions) == [
         f"completion-{turn}" for turn in range(1, len(step_rewards) + 1)
@@ -287,13 +373,12 @@ async def test_openenv_agent_exports_environment_metadata_through_proxy(
     assert [
         interaction.reward for interaction in interactions.values()
     ] == expected_returns
+    expected_metadata["harness_failed"] = False
+    if outcome.reason is not None:
+        expected_metadata["harness_outcome_code"] = outcome.reason
+    expected_metadata["session_id"] = "session-1"
     for interaction in interactions.values():
-        assert interaction.metadata == {
-            "env_terminated": done,
-            "env_truncated": not done,
-            "env_stop_reason": None if done else "max_turns",
-            "session_id": "session-1",
-        }
+        assert interaction.metadata == expected_metadata
         assert interaction.to_tensor_dict()["is_truncated"].item() == (
             model_stop_reason == "length"
         )

@@ -49,11 +49,27 @@ class OpenEnvSession:
 
     async def step(self, action: Any) -> StepResult:
         result = await self._client.step(action)
+        metadata = getattr(result, "metadata", None)
+        info = {} if metadata is None else dict(metadata)
+        raw_truncated = getattr(result, "truncated", None)
+        if raw_truncated is None:
+            raw_truncated = info.get("truncated")
+        if raw_truncated is not None and not isinstance(raw_truncated, bool):
+            raise TypeError(
+                f"OpenEnv truncated flag must be a bool, got {type(raw_truncated).__name__}"
+            )
+        truncated = bool(raw_truncated)
+        terminated = bool(result.done) and not truncated
+        stop_reason = getattr(result, "stop_reason", None)
+        if stop_reason is None:
+            stop_reason = info.get("stop_reason")
         return StepResult(
             observation=result.observation,
             reward=result.reward,
-            terminated=bool(result.done),
-            info=dict(result.metadata or {}),
+            terminated=terminated,
+            truncated=truncated,
+            stop_reason=stop_reason,
+            info=info,
         )
 
 
