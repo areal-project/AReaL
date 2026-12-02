@@ -21,7 +21,7 @@ from areal.utils import logging, stats_tracker
 from areal.utils.perf_tracer import session_context, trace_session
 from areal.utils.stats_tracker import DistributedStatsTracker, ReduceType
 
-from .client_session import OpenAIProxyClient, post_json
+from .client_session import OpenAIProxyClient, post_json, post_json_with_retry
 from .server import (
     DEFAULT_ADMIN_API_KEY,
     GRANT_CAPACITY_PATHNAME,
@@ -426,10 +426,16 @@ class OpenAIProxyWorkflow(RolloutWorkflow):
     def _processor_cache_group_id(
         self, context: workflow_context.WorkflowContext
     ) -> str | None:
-        if self.mode == "online" or context.group_size <= 1 or context.task_id is None:
+        if (
+            self.mode == "online"
+            or (context.group_size <= 1 and not context.attempt_id)
+            or context.task_id is None
+        ):
             return None
         scope = "eval" if context.is_eval else "train"
-        return f"{scope}:{context.task_id}"
+        suffix = f":{context.attempt_id}" if context.attempt_id else ""
+        prefix = "attempt:" if context.attempt_id else ""
+        return f"{prefix}{scope}:{context.task_id}{suffix}"
 
     async def _afinalize_processor_cache_group(
         self, context: workflow_context.WorkflowContext
@@ -441,10 +447,13 @@ class OpenAIProxyWorkflow(RolloutWorkflow):
 
         http_session = await workflow_context.get_aiohttp_session()
         try:
-            await post_json(
+            send = post_json_with_retry if context.attempt_id else post_json
+            await send(
                 http_session,
                 url=(f"{self.proxy_addr}/{RL_END_PROCESSOR_CACHE_GROUP_PATHNAME}"),
-                payload=ProcessorCacheGroupRequest(group_id=group_id),
+                payload=ProcessorCacheGroupRequest(
+                    group_id=group_id, retire_sessions=context.attempt_id is not None
+                ),
                 headers={"Authorization": f"Bearer {self._admin_api_key}"},
             )
         finally:
