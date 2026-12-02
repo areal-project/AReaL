@@ -1133,9 +1133,8 @@ class RolloutController:
                     http_timeout=min(self.config.request_timeout, 5.0),
                     max_retries=1,
                 )
-            except (WorkerFailedError, LauncherFailedError) as exc:
-                self.dispatcher.fail(exc)
-                return
+            except (WorkerFailedError, LauncherFailedError):
+                raise
             except (SchedulerError, TimeoutError) as exc:
                 logger.warning(
                     "Rollout completion probe failed on %s: %s", worker_id, exc
@@ -1158,17 +1157,45 @@ class RolloutController:
         key = (worker_id, engine_name)
         task_ids = self._callback_waiters.setdefault(key, set())
         task_ids.add(task_id)
-        if key not in self._callback_pollers:
-            self._callback_pollers[key] = asyncio.create_task(
-                self._poll_rollout_callbacks(worker_id, engine_name, task_ids)
-            )
         try:
-            await future
+            while True:
+                poller = self._callback_pollers.get(key)
+                if poller is None:
+                    poller = asyncio.create_task(
+                        self._poll_rollout_callbacks(worker_id, engine_name, task_ids)
+                    )
+                    self._callback_pollers[key] = poller
+                done, _ = await asyncio.wait(
+                    (future, poller), return_when=asyncio.FIRST_COMPLETED
+                )
+                if poller in done:
+                    is_current = self._callback_pollers.get(key) is poller
+                    if is_current:
+                        del self._callback_pollers[key]
+                    # During normal operation this loop runs until the last waiter
+                    # leaves. If it exits unexpectedly, existing waiters rearm it.
+                    if not poller.cancelled():
+                        try:
+                            poller.result()
+                        except (WorkerFailedError, LauncherFailedError):
+                            raise
+                        except Exception:
+                            if is_current:
+                                logger.exception(
+                                    "Rollout callback poller exited on %s", worker_id
+                                )
+                if future in done:
+                    await future
+                    return
         finally:
+            if not future.done():
+                future.cancel()
             task_ids.remove(task_id)
             if not task_ids:
                 del self._callback_waiters[key]
-                self._callback_pollers.pop(key).cancel()
+                poller = self._callback_pollers.pop(key, None)
+                if poller is not None:
+                    poller.cancel()
 
     def _collective_rpc(self, method: str, *args, **kwargs) -> list[Any]:
         return run_async_task(self._collective_rpc_async, method, *args, **kwargs)

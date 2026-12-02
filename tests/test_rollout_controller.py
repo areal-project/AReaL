@@ -712,7 +712,7 @@ class TestRolloutControllerSubmitAndWait:
 
 class TestRolloutControllerBatchOperations:
     @pytest.mark.parametrize(
-        "outcome", ["late_callback", "missing_callback", "guard_exit"]
+        "outcome", ["late_callback", "missing_callback", "poller_exit", "guard_exit"]
     )
     def test_last_callback_waits_for_result_or_confirmed_guard_exit(
         self, monkeypatch, outcome
@@ -747,6 +747,8 @@ class TestRolloutControllerBatchOperations:
                 if method == "ready_task_ids":
                     self.probe_count += 1
                     if self.probe_count == 1:
+                        if outcome == "poller_exit":
+                            raise RuntimeError("unexpected probe error")
                         raise EngineCallError(worker_id, method, "connection refused")
                     probed.set()
                     if result_ready.is_set():
@@ -794,7 +796,7 @@ class TestRolloutControllerBatchOperations:
                 with pytest.raises(RuntimeError, match="rollout/0.*exit code -9"):
                     batch.result(timeout=2)
             else:
-                if outcome == "missing_callback":
+                if outcome in {"missing_callback", "poller_exit"}:
                     result_ready.set()
                 else:
                     controller._resolve_task_future(submitted[-1])

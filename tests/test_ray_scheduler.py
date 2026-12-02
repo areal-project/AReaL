@@ -2,6 +2,7 @@
 
 import gc
 import sys
+import threading
 
 import pytest
 import ray
@@ -39,6 +40,7 @@ def _scheduler(tmp_path, n_gpus_per_node: int = 8) -> RayScheduler:
     scheduler.health_check_interval = 0.1
     scheduler.exp_config = None
     scheduler._worker_watches = {}
+    scheduler._worker_watches_lock = threading.Lock()
     scheduler._workers = {}
     scheduler._launchers = {}
     scheduler._placement_groups = {}
@@ -844,6 +846,128 @@ def test_worker_watch_evicts_failed_client_ref_and_reports_other_launcher(monkey
     assert failed_launcher.worker_statuses.remote.call_count == 2
 
 
+def test_worker_watch_checks_other_launcher_with_unresolved_client_ref(monkeypatch):
+    from concurrent.futures import Future
+    from unittest.mock import Mock
+
+    from ray.util.client.common import ClientObjectRef
+
+    scheduling_id = Future()
+    pending_ref = ClientObjectRef(scheduling_id)
+    delayed, dead = Mock(), Mock()
+    delayed.worker_statuses.remote.return_value = pending_ref
+    dead_ref = dead.worker_statuses.remote.return_value
+    watch = ray_scheduler._RayWorkerWatch(
+        [(delayed, ["rollout/0"]), (dead, ["rollout/1"])]
+    )
+    wait = Mock(return_value=([dead_ref], []))
+    monkeypatch.setattr(ray, "wait", wait)
+    monkeypatch.setattr(
+        ray, "get", lambda ref: {"rollout/1": {"exists": True, "returncode": -9}}
+    )
+
+    watchdog = threading.Timer(2, scheduling_id.cancel)
+    watchdog.start()
+    try:
+        with pytest.raises(ray_scheduler.WorkerFailedError, match="rollout/1"):
+            watch.poll()
+        wait.assert_called_once_with([dead_ref], num_returns=1, timeout=2)
+        assert watch.pending[0] is pending_ref
+        delayed.worker_statuses.remote.assert_called_once_with(["rollout/0"])
+        assert not scheduling_id.done()
+    finally:
+        watchdog.cancel()
+        scheduling_id.cancel()
+
+
+def test_worker_watch_reads_client_status_without_ray_wait(monkeypatch):
+    from concurrent.futures import Future
+    from unittest.mock import Mock
+
+    from ray.util.client.common import ClientObjectRef
+
+    client_result = Future()
+    client_ref = ClientObjectRef(Future())
+    client_ref._id_future.set_result(b"id")
+    monkeypatch.setattr(client_ref, "future", lambda: client_result)
+    wait = Mock()
+    monkeypatch.setattr(ray, "wait", wait)
+    launcher = Mock()
+    launcher.worker_statuses.remote.return_value = client_ref
+    watch = ray_scheduler._RayWorkerWatch([(launcher, ["rollout/0"])])
+
+    assert watch.poll() == {0}
+    client_result.set_result({"rollout/0": {"exists": True, "returncode": -9}})
+    with pytest.raises(ray_scheduler.WorkerFailedError, match="rollout/0"):
+        watch.poll()
+    wait.assert_not_called()
+    launcher.worker_statuses.remote.assert_called_once_with(["rollout/0"])
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Guard supervision requires Linux")
+@pytest.mark.parametrize("remove_alias", [None, "unsubscribe", "delete"])
+def test_colocated_watches_notify_subscribers_and_include_owner_logs(
+    monkeypatch, tmp_path, remove_alias
+):
+    from unittest.mock import Mock
+
+    scheduler = _scheduler(tmp_path)
+    launcher = Mock()
+    info = _worker_info("actor/0", role="actor")
+    info.launchers = [launcher]
+    scheduler._workers["actor"] = [info]
+    scheduler._launchers["actor"] = [launcher]
+    scheduler._colocated_roles["rollout"] = "actor"
+    log_tail = Mock(return_value="Guard crashed on rank 0")
+    monkeypatch.setattr(scheduler, "_read_log_tail", log_tail)
+    allow_exit = threading.Event()
+    ref = launcher.worker_statuses.remote.return_value
+    assert_started = threading.Event()
+
+    def wait(refs, **kwargs):
+        assert_started.set()
+        assert allow_exit.wait(2)
+        return [ref], []
+
+    monkeypatch.setattr(ray, "wait", wait)
+    monkeypatch.setattr(
+        ray, "get", lambda _: {"actor/0": {"exists": True, "returncode": -9}}
+    )
+    alias_failure, owner_failure = Mock(), Mock()
+    reported = threading.Event()
+
+    def on_owner_failure(exc):
+        owner_failure(exc)
+        reported.set()
+
+    stop_alias = scheduler.monitor_worker_failures("rollout", alias_failure)
+    stop_owner = scheduler.monitor_worker_failures("actor", on_owner_failure)
+    assert stop_alias is not None and stop_owner is not None
+    try:
+        assert assert_started.wait(2)
+        assert list(scheduler._worker_watches) == ["actor"]
+        scheduler._check_worker_process_status("actor")
+        if remove_alias == "unsubscribe":
+            stop_alias()
+        elif remove_alias == "delete":
+            scheduler.delete_workers("rollout")
+        allow_exit.set()
+        assert reported.wait(2)
+        if remove_alias:
+            alias_failure.assert_not_called()
+        else:
+            alias_failure.assert_called_once_with(owner_failure.call_args.args[0])
+        with pytest.raises(ray_scheduler.WorkerFailedError, match="Guard crashed"):
+            scheduler._check_worker_process_status("actor")
+        log_tail.assert_called_once_with("actor")
+        launcher.worker_statuses.remote.assert_called_once_with(["actor/0"])
+    finally:
+        allow_exit.set()
+        stop_owner()
+        stop_alias()
+    assert not scheduler._worker_watches
+
+
 @pytest.mark.skipif(sys.platform != "linux", reason="Guard supervision requires Linux")
 def test_worker_monitor_survives_transport_error_and_reports_launcher_death(
     monkeypatch, tmp_path
@@ -858,10 +982,10 @@ def test_worker_monitor_survives_transport_error_and_reports_launcher_death(
     info.launchers = [launcher]
     scheduler._workers["rollout"] = [info]
     scheduler._launchers["rollout"] = [launcher]
-    ref = launcher.worker_statuses.remote.return_value
-    monkeypatch.setattr(
-        ray, "wait", Mock(side_effect=[ConnectionError("reconnecting"), ([ref], [])])
-    )
+    first_ref, new_ref = Mock(), Mock()
+    launcher.worker_statuses.remote.side_effect = [first_ref, new_ref]
+    wait = Mock(side_effect=[ConnectionError("reconnecting"), ([new_ref], [])])
+    monkeypatch.setattr(ray, "wait", wait)
     monkeypatch.setattr(ray, "get", Mock(side_effect=ray.exceptions.ActorDiedError()))
     failures = []
     failed = threading.Event()
@@ -875,7 +999,9 @@ def test_worker_monitor_survives_transport_error_and_reports_launcher_death(
         assert failed.wait(2)
         assert len(failures) == 1
         assert isinstance(failures[0], ray_scheduler.LauncherFailedError)
-        launcher.worker_statuses.remote.assert_called_once_with(["rollout/0"])
+        assert launcher.worker_statuses.remote.call_count == 2
+        assert wait.call_args_list[0].args == ([first_ref],)
+        assert wait.call_args_list[1].args == ([new_ref],)
     finally:
         stop()
         scheduler._workers.clear()
