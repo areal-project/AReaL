@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 
+import json
 import os
 import subprocess
 import sys
@@ -35,6 +36,7 @@ from areal.infra.platforms import current_platform
 from areal.infra.utils.launcher import TRITON_CACHE_PATH
 from areal.infra.workflow_executor import WorkflowTaskResult
 from areal.utils import perf_tracer, stats_tracker
+from areal.utils.errors import ModelExecutionTimeoutError
 from areal.utils.logging import getLogger
 from areal.utils.network import find_free_ports, format_host_for_url
 from areal.utils.sglang_image import image_request_kwargs
@@ -106,6 +108,55 @@ class SGLangBackend:
 
     def __init__(self) -> None:
         self._readiness_endpoint = "/health"
+
+    @staticmethod
+    def generation_error(status: int, error_body: str) -> Exception | None:
+        """Recognize SGLang's running deadline, never generic HTTP 503 errors."""
+        if status != 503:
+            return None
+        try:
+            error = json.loads(error_body)
+        except (TypeError, ValueError):
+            return None
+        if (
+            isinstance(error, dict)
+            and error.get("object") == "error"
+            and error.get("message") == "Request running timeout reached."
+            and error.get("type") == "503"
+            and type(error.get("code")) is int
+            and error["code"] == 503
+        ):
+            return ModelExecutionTimeoutError()
+        return None
+
+    @staticmethod
+    def is_generation_rejection(status: int, error_body: str) -> bool:
+        """Recognize context validation before SGLang sends to its scheduler.
+
+        Other 400s can originate after scheduling and remain uncertain. A
+        truncated or malformed error body cannot establish terminal rejection.
+        """
+        if status != 400:
+            return False
+        try:
+            payload = json.loads(error_body)
+        except (ValueError, TypeError):
+            return False
+        error = payload.get("error") if isinstance(payload, dict) else None
+        message = error.get("message") if isinstance(error, dict) else None
+        return isinstance(message, str) and (
+            message.startswith(
+                "Requested token count exceeds the model's maximum context length"
+            )
+            or message.startswith(
+                "Multimodal prompt is too long after expanding multimodal tokens. "
+                "After expanding len(req.origin_input_ids_unpadded)="
+            )
+            or (
+                message.startswith("The input (")
+                and "is longer than the model's context length (" in message
+            )
+        )
 
     @staticmethod
     def build_server_env(env: Mapping[str, str]) -> dict[str, str]:
@@ -203,6 +254,12 @@ class SGLangBackend:
         finish_reason = meta_info["finish_reason"]
         stop_reason = finish_reason["type"]
         stop_message = finish_reason.get("message", "")
+        if (
+            stop_reason == "abort"
+            and finish_reason.get("status_code") == 503
+            and stop_message == "Request running timeout reached."
+        ):
+            raise ModelExecutionTimeoutError()
 
         # Extract routed_experts information if available
         routed_experts = meta_info.get("routed_experts", None)

@@ -283,3 +283,83 @@ def test_arena_permanently_filtered_stream_does_not_starve_healthy_stream():
         stopped.set()
         controller.dispatcher.destroy()
         pool.shutdown(wait=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("outcome", ["complete", "timeout", "stop"])
+async def test_recovery_preserves_reserved_prompt_across_deadline(tmp_path, outcome):
+    from examples.swe.arena_recovery import ArenaRecovery
+
+    from areal.infra.group_recovery import CALLBACK_CLOCK
+
+    controller = make_arena_stream_controller()
+    controller.config.request_timeout = 0.035
+    loader = make_arena_stream_loader()
+    data = loader.next_arena_rollout(1)
+    clock = ArenaRecovery(tmp_path, Mock())
+    clock.publish(1, 1)
+    calls = []
+    submitted = asyncio.Event()
+
+    async def call_engine(worker_id, method, **kwargs):
+        calls.append((method, kwargs["task_id"]))
+        if method == "submit":
+            submitted.set()
+            return 1
+        return {"trajectory": data, "metrics": None}
+
+    controller.scheduler.async_call_engine = call_engine
+    callback = controller._create_submit_callback(
+        _RemoteRolloutTaskInput(
+            task_id=1,
+            data=data,
+            workflow=None,
+            workflow_kwargs={CALLBACK_CLOCK: str(tmp_path / "state")},
+            should_accept_fn=None,
+            arena_stream_dataloader=loader,
+        )
+    )
+    controller.staleness_manager.on_rollout_enqueued()
+    controller.staleness_manager.on_rollout_submitted()
+    work = asyncio.create_task(callback())
+    await submitted.wait()
+    await asyncio.sleep(0.11)
+    assert not work.done() and 1 in controller._pending_futures
+    if outcome == "stop":
+        work.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await work
+    else:
+        if outcome == "complete":
+            from areal.infra import workflow_context
+            from areal.infra.workflow_context import WorkflowContext
+
+            workflow_context.set(WorkflowContext(task_id=1))
+
+            async def replay(attempt):
+                # Successful result reads renew only this replay's callback.
+                for _ in range(7):
+                    await asyncio.sleep(0.016)
+                    await clock.client.on_result_read()
+                return True
+
+            clock.interval = 0.005
+            worker = asyncio.create_task(clock.run_group({"stream_id": "s"}, replay))
+            await asyncio.sleep(0.01)
+            clock.publish(1, 0)
+            assert await worker
+            assert not work.done()
+
+            controller._pending_futures.pop(1).set_result(None)
+            assert (await work).trajectory is data
+        else:
+            clock.publish(1, 0)
+            assert await asyncio.wait_for(work, 1) is None
+    assert 1 not in controller._pending_futures
+    expected_calls = {
+        "complete": [("submit", 1), ("get_rollout_result", 1)],
+        # The controller stopped waiting, so the worker is told to drop the result.
+        "timeout": [("submit", 1), ("discard_rollout_result", 1)],
+        "stop": [("submit", 1)],
+    }
+    assert calls == expected_calls[outcome]

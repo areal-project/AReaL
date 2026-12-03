@@ -924,6 +924,30 @@ class FP8EngineConfig:
         },
     )
 
+    def apply_to(self, transformer_config: Any) -> None:
+        """Apply the same precision settings to MCore and Bridge providers."""
+        unprefixed = {
+            "tp_only_amax_red",
+            "first_last_layers_bf16",
+            "num_layers_at_start_in_bf16",
+            "num_layers_at_end_in_bf16",
+        }
+        for option in fields(self):
+            if option.name == "direct_convert":
+                # AReaL's export policy, not a TransformerEngine option.
+                continue
+            target = (
+                "fp8"
+                if option.name == "mode"
+                else option.name
+                if option.name in unprefixed
+                else f"fp8_{option.name}"
+            )
+            if hasattr(transformer_config, target):
+                setattr(transformer_config, target, getattr(self, option.name))
+            else:
+                logger.warning("Unknown FP8 field in TransformerConfig: %s", target)
+
 
 @dataclass
 class CPUStagedOffloadConfig:
@@ -1403,6 +1427,17 @@ class SchedulingSpec:
             "help": "Command to execute inside the container. Defaults to AReaL's RPC server."
         },
     )
+    ray_runtime_env: dict[str, Any] = field(
+        default_factory=dict,
+        metadata={
+            "help": "Native Ray runtime environment for this role's launchers. "
+            "Use image_uri or container.image for OCI images; container.run_options "
+            "supplies Podman GPU and volume options. All specs in a role must "
+            "use the same runtime environment and resources. Explicit env_vars "
+            "override runtime_env.env_vars. Images must contain compatible Ray "
+            "and Python versions and make AReaL importable."
+        },
+    )
     # Slurm specific options
     srun_additional_args: str = field(
         default="--unbuffered --mpi=pmi2 -K --chdir $PWD",
@@ -1734,6 +1769,9 @@ class RejectionSamplingConfig:
     - 'mask': zero out loss_mask (rejection, exclude from gradient)
     - 'clamp': clamp importance weight to bounds (truncation, bounded gradient)
 
+    With score centering, token-ratio 'mask' instead zeros the sampled importance
+    weight while retaining the centering correction and original normalization.
+
     Supports direct ratio bounds and KL divergence estimators (K1/K2/K3),
     at both token-level and sequence-level granularity.
 
@@ -1770,7 +1808,8 @@ class RejectionSamplingConfig:
         metadata={
             "help": "Action to take when metric exceeds threshold. "
             "'mask': zero out loss_mask for filtered tokens/sequences (rejection, "
-            "completely excludes from gradient computation). "
+            "completely excludes from gradient computation). With score centering, only the "
+            "sampled importance weight is zeroed; the centering correction remains active. "
             "'clamp': clamp importance weight to [lower, upper] bounds (truncation, "
             "tokens still participate in gradient but with bounded weight).",
             "choices": ["mask", "clamp"],
@@ -2000,7 +2039,7 @@ class PPOActorConfig(TrainEngineConfig):
     c_clip: float | None = field(
         default=None,
         metadata={
-            "help": "Dual clipping factor for policy ratio, must be > 1.0. None disables dual clipping."
+            "help": "Dual-Clip PPO factor for policy ratio (Ye et al., AAAI 2020, https://arxiv.org/abs/1912.09729), must be > 1.0. None disables dual clipping."
         },
     )
     # M2PO
@@ -2171,7 +2210,7 @@ class PPOActorConfig(TrainEngineConfig):
         metadata={
             "help": "Rejection sampling configuration for filtering stale samples. "
             "None disables filtering (equivalent to old behave_imp_weight_mode='disabled'). "
-            "Effective with use_decoupled_loss=True, or with score centering for token-wise ratio clamping (no lower bound)."
+            "Effective with use_decoupled_loss=True, or with score centering for token-wise ratio TIS clamping (no lower bound) or IcePop masking. Score centering retains its correction and original normalization when a sampled token is rejected."
         },
     )
     importance_sampling_level: str = field(
@@ -2454,11 +2493,11 @@ class PPOActorConfig(TrainEngineConfig):
                 or self.importance_sampling_level != "token"
             ):
                 raise ValueError(
-                    "Score centering selects token-wise REINFORCE with optional TIS; other policy surrogates are unsupported."
+                    "Score centering selects token-wise REINFORCE with optional TIS or IcePop; other policy surrogates are unsupported."
                 )
-            from areal.utils.score_centering import resolve_score_centering_tis_cap
+            from areal.utils.score_centering import resolve_score_centering_rejection
 
-            resolve_score_centering_tis_cap(self.rejection_sampling)
+            resolve_score_centering_rejection(self.rejection_sampling)
 
 
 @dataclass
@@ -2656,6 +2695,12 @@ class SGLangConfig:
     cuda_graph_max_bs: int | None = None
     cuda_graph_bs: list[int] | None = None
     torchao_config: str = ""
+    fp8_gemm_runner_backend: str | None = field(
+        default=None,
+        metadata={
+            "help": "SGLang FP8 GEMM backend. Qwen3.5 AWEX block-FP8 supports 'triton' or 'deep_gemm'; packed DeepGEMM scales are rebuilt after each weight update."
+        },
+    )
     enable_nan_detection: bool = False
     enable_p2p_check: bool = False
     triton_attention_reduce_in_fp32: bool = False
@@ -2666,8 +2711,31 @@ class SGLangConfig:
     allow_auto_truncate: bool = False
     attention_backend: str | None = "fa3"
     mm_attention_backend: str | None = None
+    linear_attn_decode_backend: str | None = field(
+        default=None,
+        kw_only=True,
+        metadata={
+            "help": "Linear attention kernel backend for decode. None lets SGLang select the backend."
+        },
+    )
+    linear_attn_prefill_backend: str | None = field(
+        default=None,
+        kw_only=True,
+        metadata={
+            "help": "Linear attention kernel backend for prefill. None lets SGLang select the backend."
+        },
+    )
     enable_deterministic_inference: bool = False
     enable_multimodal: bool = False
+    mm_process_config: dict[str, Any] | None = field(
+        default=None,
+        kw_only=True,
+        metadata={
+            "help": "SGLang multimodal preprocessing options keyed by modality "
+            "(image, video, or audio), such as min_pixels and max_pixels for "
+            "images. None uses SGLang defaults."
+        },
+    )
     limit_mm_data_per_request: dict[str, int] | None = field(
         default=None,
         metadata={
@@ -2793,6 +2861,11 @@ class SGLangConfig:
 
     @staticmethod
     def build_cmd_from_args(args: dict[str, Any]):
+        args = dict(args)
+        # SGLang's CLI spelling differs from its ServerArgs field name.
+        backend = args.pop("fp8_gemm_runner_backend", None)
+        if backend is not None:
+            args["fp8_gemm_backend"] = backend
         return get_py_cmd("areal.v2.inference_service.sglang.launch_server", args)
 
     @staticmethod
@@ -2822,12 +2895,19 @@ class SGLangConfig:
             )
         # Map "all-linear" to "all"
         args: dict = conf_as_dict(sglang_config)
+        if sglang_config.fp8_gemm_runner_backend is None:
+            args.pop("fp8_gemm_runner_backend")
         # build_args also accepts DictConfig, which bypasses __post_init__.
         limits = args.get("limit_mm_data_per_request")
         SGLangConfig._validate_mm_limits(limits)
         if limits is not None:
             args["limit_mm_data_per_request"] = json.dumps(
                 limits, separators=(",", ":")
+            )
+        mm_process_config = args.get("mm_process_config")
+        if mm_process_config is not None:
+            args["mm_process_config"] = json.dumps(
+                mm_process_config, separators=(",", ":")
             )
         if sglang_config.enable_multithread_load:
             model_loader_extra_config = dict(

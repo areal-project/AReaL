@@ -38,8 +38,19 @@ from areal.api.cli_args import (
 )
 from areal.dataset.mopd import MOPD_ROUTE_METADATA_KEY, DatasetRoute
 from areal.infra.backend_router import BackendRouterService
+from areal.infra.group_recovery import (
+    CALLBACK_CLOCK,
+    RecoveryClockError,
+    recovery_clock,
+    replay_progress_path,
+    wait_for_completion,
+)
 from areal.infra.rpc.rtensor import flatten_shard_ids
 from areal.infra.rpc.serialization import deserialize_value
+from areal.infra.scheduler.exceptions import (
+    LauncherFailedError,
+    WorkerFailedError,
+)
 from areal.infra.utils.concurrent import run_async_task
 from areal.infra.utils.exp_metadata import get_metadata_dir
 from areal.infra.utils.inference_targets import write_inference_targets
@@ -226,6 +237,7 @@ class RolloutController:
         # Task completion futures
         self._pending_futures: dict[int, asyncio.Future] = {}
         self._futures_lock = threading.Lock()
+        self._stop_worker_monitor: Callable[[], None] | None = None
 
         # Proxy worker management (for AgentWorkflow support)
         self.proxy_workers: list[Worker] = []
@@ -401,6 +413,9 @@ class RolloutController:
 
         # Start callback server for weight sync coordination
         self._start_callback_server()
+        monitor = getattr(self.scheduler, "monitor_worker_failures", None)
+        if monitor is not None:
+            self._stop_worker_monitor = monitor(role, self._dispatcher.fail)
 
     def _initialize_backend_router(self, server_args: dict) -> None:
         from areal.engine.sglang_remote import RemoteSGLangEngine
@@ -652,10 +667,20 @@ class RolloutController:
         errors: list[str] = []
 
         # Stop externally reachable/background work before deleting any role.
-        self._stop_proxy_gateway()
+        cleanup_steps = [("proxy gateway stop", self._stop_proxy_gateway)]
+        if self._stop_worker_monitor is not None:
+            cleanup_steps.insert(0, ("worker monitor stop", self._stop_worker_monitor))
+            self._stop_worker_monitor = None
         if self._dispatcher is not None:
-            self._dispatcher.destroy()
-        self._stop_callback_server()
+            cleanup_steps.append(("dispatcher destroy", self._dispatcher.destroy))
+        cleanup_steps.append(("callback server stop", self._stop_callback_server))
+        for name, cleanup in cleanup_steps:
+            try:
+                cleanup()
+            except Exception as exc:
+                # In particular, an OOM here must not skip destroy RPCs: those
+                # cancel pending workflows and their external Arena jobs.
+                errors.append(f"{name}: {exc}")
 
         # Proxy is a logical leaf of rollout. Destroy its engines and workers
         # while the rollout alias still resolves to the actual process owner.
@@ -1266,6 +1291,18 @@ class RolloutController:
                 proxy_addr = pending_task.proxy_addr
                 if self._proxy_started and proxy_addr is None:
                     proxy_addr = self.get_proxy_addr(rank)
+                worker_kwargs = pending_task.workflow_kwargs
+                clock_path = None
+                if worker_kwargs and CALLBACK_CLOCK in worker_kwargs:
+                    worker_kwargs = worker_kwargs.copy()
+                    clock_path = worker_kwargs.pop(CALLBACK_CLOCK)
+                initial = (0, False, 0)
+                if clock_path:
+                    initial = await asyncio.to_thread(
+                        recovery_clock,
+                        clock_path,
+                        replay_progress_path(clock_path, task_id, pending_task.is_eval),
+                    )
                 submitted_to = (worker, engine_name)
                 engine_task_id = await self.scheduler.async_call_engine(
                     worker.id,
@@ -1273,7 +1310,7 @@ class RolloutController:
                     engine_name=engine_name,
                     data=pending_task.data,
                     workflow=pending_task.workflow,
-                    workflow_kwargs=pending_task.workflow_kwargs,
+                    workflow_kwargs=worker_kwargs,
                     should_accept_fn=pending_task.should_accept_fn,
                     should_accept_kwargs=pending_task.should_accept_kwargs,
                     http_timeout=self.config.request_timeout,
@@ -1291,7 +1328,14 @@ class RolloutController:
                 assert task_id == engine_task_id, (task_id, engine_task_id)
 
                 # Wait for callback to resolve the future
-                await asyncio.wait_for(future, timeout=self.config.request_timeout)
+                await wait_for_completion(
+                    future,
+                    self.config.request_timeout,
+                    clock_path,
+                    task_id,
+                    pending_task.is_eval,
+                    initial,
+                )
 
                 # Fetch the result
                 result = await self.scheduler.async_call_engine(
@@ -1327,6 +1371,20 @@ class RolloutController:
                     task_id, None, result["metrics"] if result is not None else None
                 )
 
+            except (WorkerFailedError, LauncherFailedError) as exc:
+                with self._futures_lock:
+                    self._pending_futures.pop(task_id, None)
+                self.dispatcher.fail(exc)
+                return None
+            except asyncio.CancelledError:
+                with self._futures_lock:
+                    self._pending_futures.pop(task_id, None)
+                raise
+            except RecoveryClockError as exc:
+                with self._futures_lock:
+                    self._pending_futures.pop(task_id, None)
+                manager.on_rollout_rejected()
+                return WorkflowContractFailure(message=str(exc))
             except TimeoutError:
                 if task_id is not None:
                     with self._futures_lock:
