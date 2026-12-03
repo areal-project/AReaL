@@ -581,3 +581,50 @@ def test_workflow_scope_failure_preserves_primary_error_and_flushes_trace(
             raise ValueError(message)
     release.assert_called_once_with()
     save_trace.assert_called_once_with(force=True)
+
+
+@pytest.mark.parametrize(
+    "version,scheduler,enabled",
+    [("v1", "ray", True), ("v2", "ray", False), ("v1", "local", False)],
+)
+def test_training_scopes_match_rollout_backend(
+    tmp_path, monkeypatch, version, scheduler, enabled
+):
+    from contextlib import ExitStack
+    from pathlib import Path
+
+    from examples.swe.arena_agent import ArenaStreamAgentWorkflow
+
+    trainer = _build_ppo_trainer([])
+    trainer.config.rollout._version = version
+    trainer.config.scheduler.type = scheduler
+    trainer.config.cluster = SimpleNamespace(fileroot=str(tmp_path))
+    trainer._workflow_scopes = ExitStack()
+    captured = []
+
+    class Captured(Exception):
+        pass
+
+    def capture(workflow, kwargs):
+        captured.append(kwargs)
+        if len(captured) == 2:
+            raise Captured
+        return kwargs
+
+    monkeypatch.setattr(trainer, "_maybe_inject_r3_workflow_kwargs", capture)
+    try:
+        with pytest.raises(Captured):
+            trainer.train(
+                workflow=ArenaStreamAgentWorkflow,
+                eval_workflow="examples.swe.arena_agent.ArenaStreamAgentWorkflow",
+                workflow_kwargs={"timeout": 1},
+                eval_workflow_kwargs={"timeout": 2},
+            )
+        for i, kw in enumerate(captured, 1):
+            assert kw["timeout"] == i
+            assert ("recovery_directory" in kw) == enabled
+            if enabled:
+                assert Path(kw["recovery_directory"]).is_dir()
+    finally:
+        trainer._workflow_scopes.close()
+    assert not list(tmp_path.iterdir())
