@@ -49,7 +49,7 @@ from areal.utils import logging, perf_tracer, stats_tracker
 from areal.infra.utils.concurrent import get_executor
 from areal.utils.data import RolloutGroup, cycle_dataloader
 from areal.utils.perf_tracer import trace_perf, trace_session_event
-from areal.utils.rollout_phase_context import track_step_phase
+from areal.utils.rollout_timeperf import track_step_phase
 from logging import Logger
 
 if TYPE_CHECKING:
@@ -1398,7 +1398,6 @@ class WorkflowExecutor:
 
             # Set task_id in ContextVar before entering arun_episode
             perf_tracer.set_task_id(task_id)
-            perf_tracer.set_session_id(None)
 
             # Set workflow execution context
             workflow_context.set(

@@ -78,7 +78,6 @@ class StartSessionResponse(BaseModel):
 
     session_id: str
     api_key: str
-    session_uuid: str | None = None
 
 
 class ProcessorCacheGroupRequest(BaseModel):
@@ -128,7 +127,6 @@ class ExportTrajectoriesResponse(BaseModel):
 
     interactions: dict[str, Any]
     tensor_reference_group_id: str | None = None
-    session_uuid: str | None = None
 
 
 # =============================================================================

@@ -62,7 +62,7 @@ from areal.utils.dynamic_import import bind_filter_kwargs, import_from_string
 from areal.utils.network import find_free_ports, format_hostport, gethostip
 from areal.utils.perf_tracer import trace_perf
 from areal.utils.rollout_metrics import ConsumedMetrics
-from areal.utils.rollout_phase_context import track_step_phase
+from areal.utils.rollout_timeperf import track_step_phase
 from areal.utils.session_request_ids import SessionRequestIds
 
 from ..staleness_manager import StalenessManager

@@ -7,7 +7,6 @@ import asyncio
 import hmac
 import inspect
 import json
-import math
 import os
 import secrets
 import threading
@@ -82,7 +81,6 @@ from .server import (
 )
 from .session_trace import (
     RL_SESSION_TRACE_EVENTS_PATHNAME,
-    RL_SESSION_TRACE_PHASE_PATHNAME,
     ProxySessionTrace,
 )
 from .tensor_reference import GroupTensorStoreRegistry
@@ -683,11 +681,7 @@ def _cleanup_stale_sessions(background_tasks: BackgroundTasks) -> list[str]:
     return closed_backend_sessions
 
 
-@app.post(
-    f"/{RL_START_SESSION_PATHNAME}",
-    dependencies=[Depends(_require_admin_key)],
-    response_model_exclude_none=True,
-)
+@app.post(f"/{RL_START_SESSION_PATHNAME}", dependencies=[Depends(_require_admin_key)])
 async def start_session(
     request: StartSessionRequest, background_tasks: BackgroundTasks
 ) -> StartSessionResponse:
@@ -787,7 +781,6 @@ async def start_session(
         _session_invalid_tool_errors.pop(session_id, None)
         _api_key_to_session[session_api_key] = session_id
         _session_to_api_key[session_id] = session_api_key
-        session_uuid = None
         trace = _session_trace
         if trace is not None:
             session_uuid = trace.start_session(
@@ -813,7 +806,6 @@ async def start_session(
     return StartSessionResponse(
         session_id=session_id,
         api_key=session_api_key,
-        session_uuid=session_uuid,
     )
 
 
@@ -856,14 +848,6 @@ async def end_session(session_id: str = Depends(_require_session_key)):
     }
 
 
-class _SessionPhaseInterval(BaseModel):
-    phase: str
-    started_at: float
-    ended_at: float | None = None
-    source_id: str | None = None
-    session_uuid: str | None = None
-
-
 @app.get(
     f"/{RL_SESSION_TRACE_EVENTS_PATHNAME}",
     dependencies=[Depends(_require_admin_key)],
@@ -875,45 +859,6 @@ def session_trace_events(after: int = 0) -> dict[str, Any]:
     if after < 0:
         raise HTTPException(status_code=400, detail="after must be non-negative")
     return _session_trace.events_after(after)
-
-
-@app.post(f"/{RL_SESSION_TRACE_PHASE_PATHNAME}")
-def session_trace_phase(
-    request: _SessionPhaseInterval, session_id: str = Depends(_require_session_key)
-) -> dict[str, str]:
-    """Accept an explicitly timestamped phase reported for the active session."""
-    if _session_trace is None:
-        return {"status": "disabled"}
-    if request.phase not in {"reward", "pause_wait", "toolcall"}:
-        raise HTTPException(status_code=400, detail="unsupported phase")
-    if (
-        not math.isfinite(request.started_at)
-        or (request.ended_at is not None and not math.isfinite(request.ended_at))
-        or (request.ended_at is not None and request.ended_at < request.started_at)
-    ):
-        raise HTTPException(status_code=400, detail="invalid phase timestamps")
-    with _lock:
-        session_data = _session_cache.get(session_id)
-        if session_data is None:
-            raise HTTPException(
-                status_code=410, detail=f"Session {session_id} already ended or expired"
-            )
-        active_uuid = session_data.sglang_request_ids.session_uuid
-    if request.session_uuid is not None and request.session_uuid != active_uuid:
-        raise HTTPException(
-            status_code=409, detail="session_uuid does not match active session"
-        )
-    if not _session_trace.record_phase(
-        active_uuid,
-        request.phase,
-        request.started_at,
-        request.ended_at,
-        source_id=request.source_id,
-    ):
-        raise HTTPException(
-            status_code=410, detail=f"Session {session_id} already ended or expired"
-        )
-    return {"status": "ok"}
 
 
 @app.post(
@@ -2096,11 +2041,6 @@ async def export_trajectories(
     return ExportTrajectoriesResponse(
         interactions=serialized,
         tensor_reference_group_id=tensor_reference_group_id,
-        session_uuid=(
-            session_data.sglang_request_ids.session_uuid
-            if _session_trace is not None
-            else None
-        ),
     )
 
 

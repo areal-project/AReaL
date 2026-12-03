@@ -5,8 +5,11 @@
 from __future__ import annotations
 
 import threading
+import time
+from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -15,9 +18,25 @@ import httpx
 from areal.experimental.openai.proxy.session_trace import (
     RL_SESSION_TRACE_EVENTS_PATHNAME,
 )
-from areal.utils.rollout_phase_context import step_phase_recorder
 
 ROLLOUT_TRACE_COLLECT_INTERVAL_SECONDS = 60.0
+
+step_phase_recorder: ContextVar[Callable[[str, float, float], None] | None] = (
+    ContextVar("step_phase_recorder", default=None)
+)
+
+
+@contextmanager
+def track_step_phase(phase: str) -> Iterator[None]:
+    recorder = step_phase_recorder.get()
+    if recorder is None:
+        yield
+        return
+    started_at = time.time()
+    try:
+        yield
+    finally:
+        recorder(phase, started_at, time.time())
 
 
 @dataclass
@@ -94,9 +113,6 @@ class SessionTiming:
         for phase in (
             "pre_process",
             "post_process",
-            "pause_wait",
-            "reward",
-            "toolcall",
             "schedule_requests",
             "data_collect",
             "generate",
@@ -116,10 +132,7 @@ class RolloutTraceObserver:
         "generate",
         "generate_pending",
         "post_process",
-        "reward",
-        "pause_wait",
         "data_collect",
-        "toolcall",
         "other",
     )
 

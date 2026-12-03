@@ -801,7 +801,7 @@ async def test_auxiliary_call_records_parent_server_timing_with_isolated_cache(
         )
     started.raise_for_status()
     session = srv._session_cache[started.json()["session_id"]]
-    session_uuid = started.json()["session_uuid"]
+    session_uuid = session.sglang_request_ids.session_uuid
 
     async def create_fn(messages, areal_cache, **kwargs):
         ids = SessionRequestIds.current()
@@ -837,41 +837,6 @@ async def test_auxiliary_call_records_parent_server_timing_with_isolated_cache(
         1,
         "worker",
     )
-
-
-@pytest.mark.asyncio
-async def test_trace_phase_checks_session_uuid_and_active_session(monkeypatch):
-    trace = srv.ProxySessionTrace()
-    monkeypatch.setattr(srv, "_capacity", 1)
-    monkeypatch.setattr(srv, "_session_trace", trace)
-    async with _client() as client:
-        started = await client.post(
-            "/rl/start_session", headers=_admin_headers(), json={"task_id": "task"}
-        )
-        started.raise_for_status()
-        data = started.json()
-        headers = {"Authorization": f"Bearer {data['api_key']}"}
-        url = "/rl/session_trace/phase"
-        phase = {"phase": "reward", "started_at": 3, "ended_at": 4}
-        response = await client.post(
-            url, headers=headers, json={**phase, "session_uuid": "expired"}
-        )
-        assert response.status_code == 409
-        assert response.json()["detail"] == "session_uuid does not match active session"
-        for identity in ({}, {"session_uuid": data["session_uuid"]}):
-            response = await client.post(
-                url, headers=headers, json={**phase, **identity}
-            )
-            assert response.status_code == 200
-        assert [e["kind"] for e in trace.events_after(0)["events"]] == [
-            "session_start",
-            "phase_interval",
-        ]
-
-        # The session can be removed after its key was resolved.
-        srv._session_cache.pop(data["session_id"])
-        response = await client.post(url, headers=headers, json=phase)
-        assert response.status_code == 410
 
 
 @pytest.mark.asyncio

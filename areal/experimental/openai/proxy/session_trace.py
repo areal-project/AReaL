@@ -11,7 +11,6 @@ from threading import Lock
 from typing import Any
 
 RL_SESSION_TRACE_EVENTS_PATHNAME = "rl/session_trace/events"
-RL_SESSION_TRACE_PHASE_PATHNAME = "rl/session_trace/phase"
 
 
 class ProxySessionTrace:
@@ -105,11 +104,8 @@ class ProxySessionTrace:
         source_id: str | None = None,
         **metadata: int | str | None,
     ) -> bool:
-        """Record an explicit external phase interval or local proxy processing span."""
+        """Record a local proxy processing span or SGLang server generation interval."""
         if phase not in {
-            "reward",
-            "pause_wait",
-            "toolcall",
             "pre_process",
             "post_process",
             "server_generate",

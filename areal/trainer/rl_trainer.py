@@ -1409,11 +1409,8 @@ class PPOTrainer:
                         **{
                             f"timeperf/rollout/{phase}": seconds
                             for phase, seconds in attributed.items()
-                            if (phase != "toolcall" or seconds > 0)
-                            and (
-                                phase != "generate_pending"
-                                or trace_observer.use_sglang_server_timing
-                            )
+                            if phase != "generate_pending"
+                            or trace_observer.use_sglang_server_timing
                         }
                     )
                     trace_observer.prune_completed(rollout_ended_at)
