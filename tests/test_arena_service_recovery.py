@@ -122,7 +122,19 @@ async def test_slot_admission(build, successes, code):
 
 
 @pytest.mark.asyncio
-async def test_outage_replays_entire_prompt_and_drains_siblings(build):
+async def test_outage_replays_entire_prompt_and_drains_siblings(build, monkeypatch):
+    identities = {}
+
+    class RecordingSession(Session):
+        def __init__(self, *args, task_id, sampling_seed_identity, **kwargs):
+            super().__init__(*args, task_id=task_id, **kwargs)
+            ctx = workflow_context.get()
+            identities[ctx.attempt_id, ctx.sample_idx] = (
+                task_id,
+                sampling_seed_identity,
+            )
+
+    monkeypatch.setattr(proxy, "OpenAIProxyClient", RecordingSession)
     attempts = {}
     probes = 0
     cancelled = []
@@ -163,6 +175,11 @@ async def test_outage_replays_entire_prompt_and_drains_siblings(build):
         )
     assert list(attempts.values()) == [set(range(12))] * 2
     old, new = attempts
+    for slot in range(12):
+        first_session, first_seed_identity = identities[old, slot]
+        replay_session, replay_seed_identity = identities[new, slot]
+        assert first_session != replay_session
+        assert first_seed_identity == replay_seed_identity == f"12:{slot}"
     assert len(result) == 12 and all(new in key and old not in key for key in result)
     assert cancelled == [10] and len(completed) == 11 and probes == 3
     assert group.workflow._afinalize_processor_cache_group.await_count == 2

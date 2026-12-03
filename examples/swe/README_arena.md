@@ -625,9 +625,11 @@ admission.
 An isolated resource 404 has a three-request budget including the first request. A
 transient result read keeps the known task and polls it again while service probes are
 healthy. A confirmed outage invalidates the attempt, drains owned sessions, and replays
-all slots of the same reserved prompt after recovery. The controller suspends the
-callback deadline during the outage; successful result reads and slot completions can
-renew it during replay. An idle healthy replay still times out. Permission, probe
-configuration, and unrecoverable cleanup errors propagate to the trainer. Gateway
-deployments that mask routing errors as bare 404s must support read-only method
-discovery on the affected route or expose a readable reference result.
+all slots of the same reserved prompt after recovery. With deterministic sampling, each
+replay uses fresh proxy sessions and the same derived seeds for the same task, slot and
+request index. The controller suspends the callback deadline during the outage;
+successful result reads and slot completions can renew it during replay. An idle healthy
+replay still times out. Permission, probe configuration, and unrecoverable cleanup
+errors propagate to the trainer. Gateway deployments that mask routing errors as bare
+404s must support read-only method discovery on the affected route or expose a readable
+reference result.
