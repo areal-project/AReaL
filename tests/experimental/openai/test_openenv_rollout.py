@@ -4,14 +4,19 @@ import json
 import pickle
 import sys
 from concurrent.futures import ThreadPoolExecutor
+from enum import StrEnum
+from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, MagicMock
 
 import httpx
 import openai
 import pytest
 
-from areal.api import EnvBackend, EpisodeOutcome, ModelResponse
+from examples.openenv import train as openenv_train
+from examples.openenv.gridworld_agent import GridWorldAgent, parse_gridworld_move
+
+from areal.api import EnvBackend, EpisodeOutcome, ModelResponse, ProxyEndpoint, cli_args
 from areal.api.cli_args import AgentConfig, InferenceEngineConfig
 from areal.experimental.openai.proxy import workflow as workflow_module
 from areal.experimental.openai.proxy.server import SessionData
@@ -382,3 +387,291 @@ async def test_openenv_agent_exports_environment_metadata_through_proxy(
         assert interaction.to_tensor_dict()["is_truncated"].item() == (
             model_stop_reason == "length"
         )
+
+
+class MoveAction(StrEnum):
+    UP = "UP"
+    DOWN = "DOWN"
+    LEFT = "LEFT"
+    RIGHT = "RIGHT"
+
+
+@pytest.fixture
+def gridworld_sdk(monkeypatch):
+    monkeypatch.setitem(
+        sys.modules,
+        "grid_world_env.models",
+        SimpleNamespace(GridWorldAction=SimpleNamespace, MoveAction=MoveAction),
+    )
+
+
+@pytest.mark.parametrize(
+    "text, expected",
+    [
+        ("dOwN", MoveAction.DOWN),
+        ("UP or RIGHT? I choose left.", MoveAction.LEFT),
+        ("I might move upwards or downtown.", MoveAction.RIGHT),
+    ],
+)
+def test_parse_gridworld_move_uses_last_direction_word(gridworld_sdk, text, expected):
+    assert parse_gridworld_move(text).action is expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["inline", "subproc"])
+@pytest.mark.parametrize("goal", [True, False], ids=["goal", "turn-limit"])
+async def test_gridworld_agent_assigns_dense_rewards(
+    gridworld_sdk, monkeypatch, mode, goal
+):
+    """Run a pickled agent through OpenEnv and the OpenAI HTTP client."""
+    moves = (
+        [MoveAction.DOWN] * 4 + [MoveAction.RIGHT] * 4
+        if goal
+        else [MoveAction.RIGHT] * 10
+    )
+    requests = []
+    actions = []
+    closed = []
+    owned_clients = []
+
+    class GridWorldClient:
+        def __init__(self, *, base_url):
+            assert base_url == "http://env.invalid"
+            self.x = self.y = 0
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_exc):
+            closed.append(self)
+
+        async def reset(self):
+            observation = SimpleNamespace(x=self.x, y=self.y, message="Ready.")
+            return SimpleNamespace(observation=observation, done=False)
+
+        async def step(self, action):
+            actions.append(action.action)
+            if action.action is MoveAction.DOWN:
+                self.x = min(self.x + 1, 4)
+            if action.action is MoveAction.RIGHT:
+                self.y = min(self.y + 1, 4)
+            observation = SimpleNamespace(x=self.x, y=self.y, message="Moved.")
+            done = (self.x, self.y) == (4, 4)
+            return SimpleNamespace(
+                observation=observation, reward=1.0 if done else -0.1, done=done
+            )
+
+    def completion_endpoint(request):
+        assert request.url.path == "/chat/completions"
+        assert request.headers["authorization"] == "Bearer session-key"
+        body = json.loads(request.content)
+        requests.append(body)
+        turn = len(requests)
+        return httpx.Response(
+            200,
+            json={
+                "id": f"completion-{turn}",
+                "object": "chat.completion",
+                "created": 0,
+                "model": "default",
+                "choices": [
+                    {
+                        "index": 0,
+                        "message": {
+                            "role": "assistant",
+                            "content": f"Maybe LEFT. Choose {moves[turn - 1].lower()}.",
+                        },
+                        "finish_reason": "stop",
+                    }
+                ],
+            },
+        )
+
+    def create_owned_client():
+        client = httpx.AsyncClient(transport=httpx.MockTransport(completion_endpoint))
+        owned_clients.append(client)
+        return client
+
+    monkeypatch.setitem(
+        sys.modules, "grid_world_env", SimpleNamespace(GridWorldEnv=GridWorldClient)
+    )
+    monkeypatch.setattr(openai, "DefaultAsyncHttpxClient", create_owned_client)
+    if mode == "inline":
+        monkeypatch.setenv("OPENENV_BASE_URL", "http://unused.invalid")
+        agent = GridWorldAgent(env_url="http://env.invalid")
+    else:
+        monkeypatch.setenv("OPENENV_BASE_URL", "http://env.invalid")
+        agent = GridWorldAgent()
+    agent = pickle.loads(pickle.dumps(agent))
+    assert isinstance(agent, EnvBackend)
+    assert agent.name == "openenv_gridworld"
+    row = {"messages": [{"role": "system", "content": "Navigate to the goal."}]}
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(completion_endpoint)
+    ) as http:
+        proxy = ProxyEndpoint(
+            base_url="http://proxy.invalid",
+            api_key="session-key",
+            session_id="session-1",
+            http_client=http if mode == "inline" else None,
+            export_style="individual",
+        )
+        outcome = await agent.run_episode(row, proxy)
+        await agent.aclose()
+        assert not http.is_closed
+
+    assert len(owned_clients) == int(mode == "subproc")
+    assert all(client.is_closed for client in owned_clients)
+    assert len(closed) == 1
+    assert actions == moves
+    assert len(requests) == len(moves)
+    assert requests[0]["model"] == "default"
+    assert requests[0]["temperature"] == requests[0]["top_p"] == 1.0
+    assert requests[0]["max_completion_tokens"] == 16
+    assert requests[0]["messages"] == [
+        *row["messages"],
+        {
+            "role": "user",
+            "content": "Current position: (0, 0). Ready. Next move (UP/DOWN/LEFT/RIGHT)?",
+        },
+    ]
+    assert requests[1]["messages"] == [
+        *requests[0]["messages"],
+        {"role": "assistant", "content": f"Maybe LEFT. Choose {moves[0].lower()}."},
+        {
+            "role": "user",
+            "content": (
+                f"Current position: ({int(goal)}, {int(not goal)}). "
+                "Moved. Next move (UP/DOWN/LEFT/RIGHT)?"
+            ),
+        },
+    ]
+    assert outcome == EpisodeOutcome(
+        reward={
+            f"completion-{turn}": 1.0 if goal and turn == len(moves) else -0.1
+            for turn in range(1, len(moves) + 1)
+        },
+        reason=None if goal else "max_turns",
+        metrics={"env_truncated": float(not goal)},
+        metadata={
+            "env_terminated": goal,
+            "env_truncated": not goal,
+            "env_stop_reason": None if goal else "max_turns",
+        },
+    )
+
+
+def test_build_openenv_dataset_uses_experiment_prompts():
+    echo = openenv_train.build_openenv_dataset("echo", 2)
+    assert echo[:]["messages"] == [
+        [{"role": "user", "content": f"Reply with a short greeting #{i}."}]
+        for i in range(2)
+    ]
+    gridworld = openenv_train.build_openenv_dataset("gridworld", 2)
+    assert (
+        gridworld[:]["messages"]
+        == [
+            [
+                {
+                    "role": "system",
+                    "content": (
+                        "You are navigating a 5x5 grid from (0,0) to (4,4). "
+                        "DOWN increases x by 1; RIGHT increases y by 1. "
+                        "Reply with exactly one direction word: UP, DOWN, LEFT, or RIGHT."
+                    ),
+                }
+            ]
+        ]
+        * 2
+    )
+
+
+def test_build_openenv_dataset_rejects_unknown_task_kind():
+    with pytest.raises(ValueError, match="unknown_kind"):
+        openenv_train.build_openenv_dataset("unknown_kind", 1)
+
+
+@pytest.mark.parametrize("task_kind", ["echo", "gridworld"])
+def test_openenv_training_presets_load_and_dispatch(monkeypatch, tmp_path, task_kind):
+    monkeypatch.setenv("OPENENV_BASE_URL", "http://env.invalid")
+    monkeypatch.setenv("AREAL_PROXY_ADMIN_KEY", "test-admin-key")
+    # Create the real NFS directory without changing the suite's resolver globals.
+    monkeypatch.setattr(
+        cli_args.name_resolve, "reconfigure", cli_args.name_resolve.make_repository
+    )
+    trainer = MagicMock()
+    monkeypatch.setattr(openenv_train, "PPOTrainer", trainer)
+    config_path = (
+        Path(__file__).resolve().parents[3]
+        / "examples"
+        / "openenv"
+        / f"config_{task_kind}.yaml"
+    )
+
+    openenv_train.main(["--config", str(config_path), f"cluster.fileroot={tmp_path}"])
+
+    trainer.assert_called_once()
+    (config,) = trainer.call_args.args
+    dataset = trainer.call_args.kwargs["train_dataset"]
+    assert trainer.call_args.kwargs["valid_dataset"] is None
+    assert config.task_kind == task_kind
+    assert config.cluster.n_gpus_per_node == 1
+    assert Path(config.cluster.name_resolve.nfs_record_root).is_dir()
+    assert config.actor.path == "Qwen/Qwen2.5-0.5B-Instruct"
+    assert config.rollout.backend == "sglang:d1p1t1"
+    assert config.actor.backend == "fsdp:d1p1t1"
+    assert config.actor.attn_impl == "sdpa"
+    assert config.actor.mb_spec.max_tokens_per_mb == 1024
+    assert config.actor.weight_update_mode == "disk"
+    assert not config.enable_offload
+    assert config.sglang.disable_cuda_graph
+    assert config.sglang.attention_backend == "triton"
+    assert config.sglang.mem_fraction_static == 0.25
+    assert config.rollout.agent.export_style == "individual"
+    assert config.rollout.agent.reasoning_parser == ""
+    assert config.rollout.agent.tool_call_parser == "qwen"
+    assert config.rollout.agent.admin_api_key == "test-admin-key"
+    assert (
+        config.rollout.scheduling_spec[0].env_vars["OPENENV_BASE_URL"]
+        == "http://env.invalid"
+    )
+    if task_kind == "echo":
+        assert config.workflow == "examples.openenv.agent.EchoAgent"
+        assert len(dataset) == 16
+        assert config.max_turns == 2
+        assert config.reward_mode == "episode"
+        assert config.truncation_policy == "retain_zero"
+        assert config.rollout.agent.turn_discount == 1.0
+        assert config.train_dataset.batch_size == config.gconfig.n_samples == 2
+        assert config.gconfig.max_new_tokens == 24
+        assert config.total_train_steps == 2
+    else:
+        assert config.workflow == "examples.openenv.gridworld_agent.GridWorldAgent"
+        assert len(dataset) == 64
+        assert config.max_turns == 10
+        assert config.reward_mode == "dense"
+        assert config.truncation_policy == "retain_terminal"
+        assert config.rollout.agent.turn_discount == 0.95
+        assert config.train_dataset.batch_size == config.gconfig.n_samples == 4
+        assert config.gconfig.max_new_tokens == 16
+        assert config.total_train_steps == 10
+        assert (
+            config.actor.adv_norm.mean_level
+            == config.actor.adv_norm.std_level
+            == "batch"
+        )
+        assert config.actor.optimizer.lr == 1e-5
+    trainer.return_value.__enter__.return_value.train.assert_called_once_with(
+        workflow=config.workflow,
+        workflow_kwargs={
+            "temperature": 1.0,
+            "top_p": 1.0,
+            "max_tokens": config.gconfig.max_tokens,
+            "max_completion_tokens": config.gconfig.max_new_tokens,
+            "max_turns": config.max_turns,
+            "reward_mode": config.reward_mode,
+            "missing_reward_policy": "reject",
+            "truncation_policy": config.truncation_policy,
+        },
+    )
