@@ -448,15 +448,21 @@ def compute_binary_kl_divergence(
     Treats each element as a Bernoulli: P = [p, 1-p], Q = [q, 1-q].
     KL(P||Q) = p*log(p/q) + (1-p)*log((1-p)/(1-q))
     """
-    p = torch.clamp(torch.exp(log_p), eps, 1.0 - eps)
-    q = torch.clamp(torch.exp(log_q), eps, 1.0 - eps)
-    # The upper clamp can round to one; use the zero-mass convention 0*log(0)=0.
-    return (
+    dtype = torch.promote_types(log_p.dtype, log_q.dtype)
+    work_dtype = torch.promote_types(dtype, torch.float32)
+    log_p, log_q = log_p.to(work_dtype), log_q.to(work_dtype)
+    p = log_p.exp().clamp(eps, 1.0 - eps)
+    q = log_q.exp().clamp(eps, 1.0 - eps)
+    # Compute complementary masses directly since exp(log_p) can round to one.
+    p_other = (-log_p.expm1()).clamp(eps, 1.0 - eps)
+    q_other = (-log_q.expm1()).clamp(eps, 1.0 - eps)
+    divergence = (
         torch.special.xlogy(p, p)
         - torch.special.xlogy(p, q)
-        + torch.special.xlog1py(1 - p, -p)
-        - torch.special.xlog1py(1 - p, -q)
+        + torch.special.xlogy(p_other, p_other)
+        - torch.special.xlogy(p_other, q_other)
     )
+    return divergence.clamp_min(0).to(dtype)
 
 
 def ppo_actor_loss_fn(
