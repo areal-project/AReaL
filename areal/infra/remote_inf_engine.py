@@ -11,6 +11,7 @@ import time
 import uuid
 from collections.abc import Callable
 from concurrent.futures import Future
+from dataclasses import replace
 from datetime import datetime
 from logging import Logger
 from threading import Lock
@@ -42,6 +43,7 @@ from areal.api.io_struct import (
 )
 from areal.infra import workflow_context
 from areal.infra.platforms import current_platform
+from areal.infra.rollout_group import run_rollout_group
 from areal.infra.utils.concurrent import get_executor
 from areal.infra.utils.http import (
     _read_http_error_body,
@@ -130,69 +132,81 @@ class GroupedRolloutWorkflow(RolloutWorkflow):
             task_id=parent.task_id,
             group_size=self.group_size,
             processor_cache=shared_processor_cache,
+            attempt_id=parent.attempt_id,
+            group_execution_id=uuid.uuid4().hex,
         )
 
         completed_results: list[Any] = [None] * self.group_size
         group_error: Exception | None = None
 
-        async def run_sample(sample_idx: int) -> tuple[int, Any]:
-            workflow_context.set(
-                WorkflowContext(
-                    is_eval=group_context.is_eval,
-                    task_id=group_context.task_id,
-                    sample_idx=sample_idx,
-                    group_size=group_context.group_size,
-                    processor_cache=shared_processor_cache,
-                )
-            )
+        unscored_slots: set[int] = set()
+        pruned: set[int] = set()
+
+        async def run_sample(sample_idx: int) -> bool:
+            workflow_context.set(replace(group_context, sample_idx=sample_idx))
             async with backend_session(engine):
                 result = await self.workflow.arun_episode(engine, data)
             completed_results[sample_idx] = result
-            return sample_idx, result
+            if (
+                result
+                and self.reward_normalization
+                and self.group_size > 1
+                and isinstance(result, dict)
+                and all(
+                    isinstance(v, InteractionWithTokenLogpReward)
+                    for v in result.values()
+                )
+                and any(v.reward is None for v in result.values())
+            ):
+                unscored_slots.add(sample_idx)
+                self.logger.warning(
+                    f"reward_normalization: rejecting rollout sample_idx={sample_idx} "
+                    "with unscored interactions"
+                )
+                return False
+            return bool(result)
 
-        group_tasks = [
-            asyncio.create_task(run_sample(sample_idx))
-            for sample_idx in range(self.group_size)
-        ]
+        minimum = (
+            self.group_size
+            if self.drop_incomplete_group
+            else self.min_usable_group_size
+        )
+        # A zero pruning threshold waits for every member. The training
+        # eligibility checks below still use the configured minimum.
+        if not getattr(self.workflow, "supports_group_pruning", True):
+            minimum = 0
         try:
-            indexed_results = await asyncio.gather(*group_tasks)
-        except BaseException as exc:
-            # gather does not cancel siblings when a child fails or is cancelled.
-            for task in group_tasks:
-                if not task.done():
-                    task.cancel()
-            if not isinstance(exc, Exception):
-                raise
+            pruned = await run_rollout_group(
+                run_sample,
+                self.group_size,
+                minimum,
+            )
+        except Exception as exc:
             group_error = exc
         finally:
-            try:
-                # Drain cancellation handlers before releasing shared resources.
-                await asyncio.gather(*group_tasks, return_exceptions=True)
-            finally:
-                finalizer = getattr(
-                    self.workflow, "_afinalize_processor_cache_group", None
-                )
-                if finalizer is not None:
-                    try:
-                        await finalizer(group_context)
-                    except Exception as exc:
-                        self.logger.warning(
-                            "Failed to finalize rollout group resources (%s: %s).",
-                            type(exc).__name__,
-                            exc,
-                        )
-        if group_error is None:
-            indexed_results.sort(key=lambda item: item[0])
-            sample_indices = [sample_idx for sample_idx, _ in indexed_results]
-            if sample_indices != list(range(self.group_size)):
-                raise RuntimeError(
-                    "Grouped rollout returned invalid sample indices: "
-                    f"expected {list(range(self.group_size))}, got {sample_indices}"
-                )
-        results = [result if result else None for result in completed_results]
-        valid_results = [r for r in results if r is not None]
+            finalizer = getattr(self.workflow, "_afinalize_processor_cache_group", None)
+            if finalizer is not None:
+                try:
+                    await finalizer(group_context)
+                except Exception as exc:
+                    self.logger.warning(
+                        "Failed to finalize rollout group resources (%s: %s).",
+                        type(exc).__name__,
+                        exc,
+                    )
+        results = [
+            result if result and index not in pruned else None
+            for index, result in enumerate(completed_results)
+        ]
+        # Keep observed terminal rewards for episode metrics, even if another
+        # unscored interaction makes the logical sample unusable for training.
+        valid_results = [
+            result
+            for index, result in enumerate(results)
+            if result is not None and index not in unscored_slots
+        ]
         usable_slot_count = len(valid_results)
-        failed_slot_count = self.group_size - usable_slot_count
+        failed_slot_count = self.group_size - len(pruned) - usable_slot_count
         is_incomplete = failed_slot_count > 0
         if is_incomplete:
             self.logger.warning(
@@ -203,7 +217,7 @@ class GroupedRolloutWorkflow(RolloutWorkflow):
         # a conditional mean over incomplete groups only.
         stats_tracker.get(workflow_context.stat_scope()).scalar(
             incomplete_trajectories=failed_slot_count,
-            incomplete_group=float(is_incomplete),
+            incomplete_group=float(is_incomplete or bool(pruned)),
         )
 
         interaction_group = not valid_results or all(
@@ -213,7 +227,7 @@ class GroupedRolloutWorkflow(RolloutWorkflow):
             )
             for result in valid_results
         )
-        if interaction_group:
+        if interaction_group and not pruned:
             record_group_metrics = getattr(self.workflow, "record_group_metrics", None)
             if callable(record_group_metrics):
                 rewards = [
@@ -224,21 +238,13 @@ class GroupedRolloutWorkflow(RolloutWorkflow):
         if group_error is not None:
             raise group_error
 
-        if interaction_group and self.reward_normalization and self.group_size > 1:
-            # An unscored branch invalidates its logical rollout, not scored
-            # siblings. Keep episode metrics above independent of training
-            # eligibility, and apply the usual group-size checks below.
-            for sample_idx, result in enumerate(results):
-                if result and any(v.reward is None for v in result.values()):
-                    unscored = sum(v.reward is None for v in result.values())
-                    self.logger.warning(
-                        "reward_normalization: rejecting rollout "
-                        f"sample_idx={sample_idx} with {unscored}/{len(result)} "
-                        "unscored interactions"
-                    )
-                    results[sample_idx] = None
-            valid_results = [r for r in results if r is not None]
-            usable_slot_count = len(valid_results)
+        if pruned:
+            # Fixed-size group yields and pass@k require observing every member.
+            self.logger.warning(
+                f"Dropping rollout group below its required minimum: "
+                f"{usable_slot_count} usable, {len(pruned)} unfinished members cancelled"
+            )
+            return None
 
         if not valid_results:
             self._record_group_stats(usable_slot_count, trainable=False)
