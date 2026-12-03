@@ -40,6 +40,10 @@ from areal.dataset.mopd import MOPD_ROUTE_METADATA_KEY, DatasetRoute
 from areal.infra.backend_router import BackendRouterService
 from areal.infra.rpc.rtensor import flatten_shard_ids
 from areal.infra.rpc.serialization import deserialize_value
+from areal.infra.scheduler.exceptions import (
+    LauncherFailedError,
+    WorkerFailedError,
+)
 from areal.infra.utils.concurrent import run_async_task
 from areal.infra.utils.exp_metadata import get_metadata_dir
 from areal.infra.utils.inference_targets import write_inference_targets
@@ -223,6 +227,7 @@ class RolloutController:
         # Task completion futures
         self._pending_futures: dict[int, asyncio.Future] = {}
         self._futures_lock = threading.Lock()
+        self._stop_worker_monitor: Callable[[], None] | None = None
 
         # Proxy worker management (for AgentWorkflow support)
         self.proxy_workers: list[Worker] = []
@@ -398,6 +403,9 @@ class RolloutController:
 
         # Start callback server for weight sync coordination
         self._start_callback_server()
+        monitor = getattr(self.scheduler, "monitor_worker_failures", None)
+        if monitor is not None:
+            self._stop_worker_monitor = monitor(role, self._dispatcher.fail)
 
     def _initialize_backend_router(self, server_args: dict) -> None:
         from areal.engine.sglang_remote import RemoteSGLangEngine
@@ -650,6 +658,9 @@ class RolloutController:
 
         # Stop externally reachable/background work before deleting any role.
         cleanup_steps = [("proxy gateway stop", self._stop_proxy_gateway)]
+        if self._stop_worker_monitor is not None:
+            cleanup_steps.insert(0, ("worker monitor stop", self._stop_worker_monitor))
+            self._stop_worker_monitor = None
         if self._dispatcher is not None:
             cleanup_steps.append(("dispatcher destroy", self._dispatcher.destroy))
         cleanup_steps.append(("callback server stop", self._stop_callback_server))
@@ -1298,6 +1309,11 @@ class RolloutController:
                     task_id, None, result["metrics"] if result is not None else None
                 )
 
+            except (WorkerFailedError, LauncherFailedError) as exc:
+                with self._futures_lock:
+                    self._pending_futures.pop(task_id, None)
+                self.dispatcher.fail(exc)
+                return None
             except TimeoutError:
                 if task_id is not None:
                     with self._futures_lock:
