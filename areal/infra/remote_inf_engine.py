@@ -39,6 +39,7 @@ from areal.api.cli_args import InferenceEngineConfig
 from areal.api.io_struct import (
     HttpGenerationResult,
     HttpRequest,
+    SGLangServerTiming,
     WeightUpdateRequests,
 )
 from areal.infra import workflow_context
@@ -1245,17 +1246,27 @@ class RemoteInfEngine(InferenceEngine):
                 request_ids = SessionRequestIds(session_uuid)
                 call_index = supplied_call_index
         send_index = 0
-        server_timings: list[tuple[str, float, float]] = []
+        issued_rids: dict[str, tuple[int, int, str]] = {}
+        server_timings: list[SGLangServerTiming] = []
 
-        def with_request_id(payload: dict[str, Any]) -> dict[str, Any]:
+        def with_request_id(
+            payload: dict[str, Any], backend_addr: str
+        ) -> dict[str, Any]:
             nonlocal send_index
             if request_ids is None or request_id_field is None or call_index is None:
                 return payload
             send_index += 1
-            return {
-                **payload,
-                request_id_field: request_ids.request_rid(call_index, send_index),
-            }
+            rid = request_ids.request_rid(call_index, send_index)
+            issued_rids[rid] = (call_index, send_index, backend_addr)
+            logger.debug(
+                "SGLang dispatch rid=%s session_uuid=%s call_index=%d attempt=%d backend=%s",
+                rid,
+                request_ids.session_uuid,
+                call_index,
+                send_index,
+                backend_addr,
+            )
+            return {**payload, request_id_field: rid}
 
         def record_server_timing(result: dict[str, Any]) -> None:
             if request_ids is None or request_id_field is None:
@@ -1267,16 +1278,23 @@ class RemoteInfEngine(InferenceEngine):
             server_latency = meta_info.get("e2e_latency")
             if (
                 isinstance(response_rid, str)
-                and response_rid.startswith(f"{request_ids.session_uuid}:{call_index}.")
+                and response_rid in issued_rids
                 and isinstance(server_latency, (int, float))
                 and 0 <= server_latency < float("inf")
             ):
                 finished_at = time.time()
+                correlation = issued_rids[response_rid]
                 server_timings.append(
-                    (response_rid, float(server_latency), finished_at)
+                    (response_rid, float(server_latency), finished_at, *correlation)
                 )
+                index, attempt, backend = correlation
                 request_ids.record_server_timing(
-                    response_rid, float(server_latency), finished_at
+                    response_rid,
+                    float(server_latency),
+                    finished_at,
+                    call_index=index,
+                    attempt=attempt,
+                    backend=backend,
                 )
 
         # Deal with rollout interruption
@@ -1315,7 +1333,9 @@ class RemoteInfEngine(InferenceEngine):
                     async with session.request(
                         routed_request.method,
                         f"{base}/{routed_request.endpoint.lstrip('/')}",
-                        json=with_request_id(routed_request.payload),
+                        json=with_request_id(
+                            routed_request.payload, lease.backend_addr
+                        ),
                         timeout=aiohttp.ClientTimeout(
                             total=self.config.request_timeout
                         ),
@@ -1403,7 +1423,7 @@ class RemoteInfEngine(InferenceEngine):
                         ),
                         on_retry_error=generation_errors.append,
                         payload_factory=(
-                            (lambda: with_request_id(http_req.payload))
+                            (lambda: with_request_id(http_req.payload, server_addr))
                             if request_ids is not None and request_id_field is not None
                             else None
                         ),

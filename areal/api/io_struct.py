@@ -24,6 +24,10 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger("IOStruct")
 
+# Physical RID, server latency, worker receipt time, and (on newer workers)
+# logical call index, physical send index, and backend address.
+SGLangServerTiming = tuple[str, float, float] | tuple[str, float, float, int, int, str]
+
 
 @dataclass
 class ModelRequest:
@@ -90,9 +94,8 @@ class ModelResponse:
     sampler_head_logprobs: list[list[float]] | None = None
     input_videos: list[str | dict[str, Any]] | None = None
 
-    # Populated by SGLang workers for v1 session tracing. Each tuple contains
-    # the physical request ID, server-reported latency, and worker receipt time.
-    sglang_server_timings: list[tuple[str, float, float]] = field(default_factory=list)
+    # Populated by SGLang workers for v1 session tracing.
+    sglang_server_timings: list[SGLangServerTiming] = field(default_factory=list)
     sglang_worker_finished_at: float | None = None
 
     @property

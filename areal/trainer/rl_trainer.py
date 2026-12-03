@@ -1039,30 +1039,7 @@ class PPOTrainer:
                 tracker = stats_tracker.get()
                 with tracker.lock:
                     rollout_seconds = tracker.stats["timeperf/rollout"][-1]
-                try:
-                    if trace_observer.poll_once():
-                        attributed = trace_observer.attribute_step(
-                            rollout_started_at, rollout_ended_at, rollout_seconds
-                        )
-                    else:
-                        attributed = {
-                            name: rollout_seconds if name == "other" else 0.0
-                            for name in trace_observer.PHASES
-                        }
-                except Exception:
-                    logger.exception("Rollout trace attribution failed")
-                    attributed = {
-                        name: rollout_seconds if name == "other" else 0.0
-                        for name in trace_observer.PHASES
-                    }
-                tracker.scalar(
-                    **{
-                        f"timeperf/rollout/{phase}": seconds
-                        for phase, seconds in attributed.items()
-                        if phase != "toolcall" or seconds > 0
-                    }
-                )
-                trace_observer.prune_completed(rollout_ended_at)
+                trace_observer.request_poll()
             if self._should_offload_rollout:
                 self._offload_rollout()
             elif self._is_v1_awex_colocate(self.config):
@@ -1415,6 +1392,31 @@ class PPOTrainer:
                 category=Category.INSTR,
                 args={"global_step": global_step},
             ):
+                if trace_observer is not None:
+                    try:
+                        target_gen = trace_observer.request_poll()
+                        trace_observer.wait_for_poll(target_gen, timeout=0.5)
+                        attributed = trace_observer.attribute_step(
+                            rollout_started_at, rollout_ended_at, rollout_seconds
+                        )
+                    except Exception:
+                        logger.exception("Rollout trace attribution failed")
+                        attributed = {
+                            name: rollout_seconds if name == "other" else 0.0
+                            for name in trace_observer.PHASES
+                        }
+                    stats_tracker.get().scalar(
+                        **{
+                            f"timeperf/rollout/{phase}": seconds
+                            for phase, seconds in attributed.items()
+                            if (phase != "toolcall" or seconds > 0)
+                            and (
+                                phase != "generate_pending"
+                                or trace_observer.use_sglang_server_timing
+                            )
+                        }
+                    )
+                    trace_observer.prune_completed(rollout_ended_at)
                 self._export_stats_then_restore_awex_rollout(
                     epoch=epoch,
                     epoch_step=step,

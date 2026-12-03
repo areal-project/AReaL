@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import inspect
 import threading
 import uuid
 from collections.abc import Callable, Iterator
@@ -22,7 +23,7 @@ class SessionRequestIds:
         self.session_uuid = session_uuid or uuid.uuid4().hex
         self._next_call_index = 0
         self._lock = threading.Lock()
-        self._server_timing_callback: Callable[[str, float, float], None] | None = None
+        self._server_timing_callback: Callable[..., None] | None = None
 
     @classmethod
     def current(cls) -> SessionRequestIds | None:
@@ -42,20 +43,45 @@ class SessionRequestIds:
             return self._next_call_index
 
     def request_rid(self, call_index: int, send_index: int) -> str:
-        """Name one physical send within a session and logical generation call."""
+        """Allocate a fixed-length wire ID safe for SGLang's prefix-based abort."""
         if call_index < 1 or send_index < 1:
             raise ValueError("call_index and send_index must be positive")
-        return f"{self.session_uuid}:{call_index}.{send_index}"
+        return uuid.uuid4().hex
 
-    def set_server_timing_callback(
-        self, callback: Callable[[str, float, float], None]
-    ) -> None:
-        """Receive SGLang's reported latency for each completed physical request."""
-        self._server_timing_callback = callback
+    def set_server_timing_callback(self, callback: Callable[..., None]) -> None:
+        """Receive RID, latency and receipt time for each completed physical send.
+
+        Callbacks may also accept the call_index, attempt and backend keywords.
+        """
+        # Adapt legacy three-argument callbacks once, outside the send path.
+        try:
+            inspect.signature(callback).bind(
+                "", 0.0, 0.0, call_index=None, attempt=None, backend=None
+            )
+        except (TypeError, ValueError):
+            self._server_timing_callback = lambda rid, duration, at, **_: callback(
+                rid, duration, at
+            )
+        else:
+            self._server_timing_callback = callback
 
     def record_server_timing(
-        self, rid: str, duration_seconds: float, client_finished_at: float
+        self,
+        rid: str,
+        duration_seconds: float,
+        client_finished_at: float,
+        *,
+        call_index: int | None = None,
+        attempt: int | None = None,
+        backend: str | None = None,
     ) -> None:
         callback = self._server_timing_callback
         if callback is not None:
-            callback(rid, duration_seconds, client_finished_at)
+            callback(
+                rid,
+                duration_seconds,
+                client_finished_at,
+                call_index=call_index,
+                attempt=attempt,
+                backend=backend,
+            )

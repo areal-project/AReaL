@@ -95,31 +95,43 @@ set `QWEN_TRAIN_CONFIG=train_trace.yaml` in `site.env`, and add this block under
       enabled: true
 ```
 
-When enabled, the controller polls proxy session timing events every 60s and attributes
-each completed training step's `timeperf/rollout` wall time across phases. Each physical
-SGLang `/generate` request uses `rid=session_uuid:call_index.send_index`; retries
-increment the physical send index, while each new `engine.agenerate` call gets a new
-call index.
+With tracing enabled, each physical SGLang `POST /generate` send, including retries and
+resubmissions, uses a fresh 32-character hexadecimal UUID as its wire `rid`. The fixed
+length makes distinct RIDs safe for SGLang's prefix-based abort matching. The worker
+logs each dispatch at DEBUG with its RID, session UUID, logical call index, physical
+attempt number, and backend address. For a matching response, the proxy records the same
+metadata in a `server_generate` interval with the RID as its `source_id`.
 
-Each completed training step emits `timeperf/rollout/schedule_requests`, `pre_process`,
-`generate`, `post_process`, `reward`, `pause_wait`, `data_collect`, and `other`;
-`toolcall` appears only if an explicit tool interval is available. The child values add
-to the existing `timeperf/rollout` step wall time. Concurrent sessions share each
-wall-clock slice in proportion to active session counts. The controller measures request
-submission and result selection/assembly as `schedule_requests` and `data_collect`.
-Input normalization, tokenization and payload preparation inside the proxy client are
-`pre_process`; detokenization, reasoning/tool-call parsing and response construction are
-`post_process`. `generate` uses SGLang's reported end-to-end request latency, including
-its server queue, prefill, and decode. The server duration is placed on the AReaL
-timeline at client response receipt; transport and AReaL-side waiting remain in `other`.
-A timed-out request without a server response also remains in `other`. Arena reward
-includes waiting for the reward sandbox, creating it, and evaluating, using the Task
-event timestamps. Unobserved time, including tool execution, proxy request
-ingress/stream delivery, and pause without explicit timestamps, stays in `other`. The
-current Arena Task trace exposes no dedicated tool spans, so this recipe does not
-produce `toolcall`; it also has no session-level pause signal. Cross-node clocks must be
-synchronized for accurate attribution. `data_collect` does not include later lazy
-`RTensor.localize()` calls in training scopes.
+The background collector polls every 60 seconds and on request. The trainer wakes it
+after rollout and again just before committing step statistics, when it waits up to 0.5
+seconds for a fresh poll. Attribution uses the latest collected events clipped to the
+original rollout window.
+
+Each step emits `timeperf/rollout/schedule_requests`, `pre_process`, `generate`,
+`post_process`, `reward`, `pause_wait`, `data_collect`, and `other`. SGLang also emits
+`timeperf/rollout/generate_pending` on every step, including when it is zero. It
+measures proxy generation still in flight in the snapshot at commit, after crediting any
+measured generation and explicit phases. A later response can contribute measured
+generation to subsequent rollout windows. Committed steps keep their original
+attribution. `toolcall` appears only for positive attributed tool time. All child values
+are seconds and sum to `timeperf/rollout`.
+
+Concurrent sessions share each wall-clock slice in proportion to active session counts.
+The controller measures request submission and result selection/assembly as
+`schedule_requests` and `data_collect`. Input normalization, tokenization and payload
+preparation inside the proxy client are `pre_process`; detokenization,
+reasoning/tool-call parsing and response construction are `post_process`. `generate`
+uses SGLang's reported end-to-end request latency, including its server queue, prefill,
+and decode. The server duration is placed on the AReaL timeline at client response
+receipt. For completed proxy requests, uncovered transport and AReaL-side wait,
+including a timeout without server timing, remain in `other`. Arena reward includes
+waiting for the reward sandbox, creating it, and evaluating, using the Task event
+timestamps. Unobserved time, including tool execution, proxy request ingress/stream
+delivery, and pause without explicit timestamps, stays in `other`. The current Arena
+Task trace exposes no dedicated tool spans, so this recipe does not produce `toolcall`;
+it also has no session-level pause signal. Cross-node clocks must be synchronized for
+accurate attribution. `data_collect` does not include later lazy `RTensor.localize()`
+calls in training scopes.
 
 ## Recovery
 

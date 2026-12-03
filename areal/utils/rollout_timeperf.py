@@ -70,8 +70,9 @@ class SessionTiming:
         if not server_generate:
             for start, end in self.generate_intervals:
                 boundaries.extend(((start, "generate", 1), (end, "generate", -1)))
-            if self.generate_started_at is not None:
-                boundaries.append((self.generate_started_at, "generate", 1))
+        if self.generate_started_at is not None:
+            phase = "generate_pending" if server_generate else "generate"
+            boundaries.append((self.generate_started_at, phase, 1))
         for (phase, _, start), end in self.phase_intervals.items():
             if phase == "server_generate":
                 if not server_generate or end is None:
@@ -99,6 +100,7 @@ class SessionTiming:
             "schedule_requests",
             "data_collect",
             "generate",
+            "generate_pending",
         ):
             if values.get(phase, 0) > 0:
                 return phase
@@ -112,6 +114,7 @@ class RolloutTraceObserver:
         "schedule_requests",
         "pre_process",
         "generate",
+        "generate_pending",
         "post_process",
         "reward",
         "pause_wait",
@@ -136,7 +139,12 @@ class RolloutTraceObserver:
         self._controller_intervals: list[tuple[str, float, float]] = []
         self._lock = threading.Lock()
         self._poll_lock = threading.Lock()
-        self._stop = threading.Event()
+        self._poll_condition = threading.Condition()
+        self._stopped = False
+        self._poll_requested = False
+        self._started_generation = 0
+        self._completed_generation = 0
+        self._last_poll_succeeded = False
         self._thread: threading.Thread | None = None
         self._unreliable = False
 
@@ -167,18 +175,55 @@ class RolloutTraceObserver:
         self._thread.start()
 
     def close(self) -> None:
-        self._stop.set()
+        with self._poll_condition:
+            self._stopped = True
+            self._poll_condition.notify_all()
         if self._thread is not None:
             self._thread.join(timeout=10.0)
             self._thread = None
 
+    def request_poll(self) -> int:
+        """Wake the collector and target a cycle starting after this request."""
+        with self._poll_condition:
+            self._poll_requested = True
+            self._poll_condition.notify_all()
+            return self._started_generation + 1
+
+    def wait_for_poll(self, target_generation: int, timeout: float = 0.5) -> bool:
+        """Return whether a fresh, successful cycle finished within the budget."""
+        with self._poll_condition:
+            if self._thread is None:
+                return False
+            self._poll_condition.wait_for(
+                lambda: self._completed_generation >= target_generation
+                or self._stopped,
+                timeout=timeout,
+            )
+            return (
+                self._completed_generation >= target_generation
+                and self._last_poll_succeeded
+            )
+
     def _run(self) -> None:
-        while not self._stop.is_set():
+        while True:
+            with self._poll_condition:
+                if self._stopped:
+                    return
+                self._started_generation += 1
+                self._poll_requested = False
+            succeeded = False
             try:
-                self.poll_once()
+                succeeded = self.poll_once()
             except Exception:
                 self.logger.exception("Rollout trace observer failed; will retry")
-            self._stop.wait(ROLLOUT_TRACE_COLLECT_INTERVAL_SECONDS)
+            with self._poll_condition:
+                self._last_poll_succeeded = succeeded
+                self._completed_generation = self._started_generation
+                self._poll_condition.notify_all()
+                self._poll_condition.wait_for(
+                    lambda: self._poll_requested or self._stopped,
+                    timeout=ROLLOUT_TRACE_COLLECT_INTERVAL_SECONDS,
+                )
 
     def poll_once(self) -> bool:
         if not self.proxy_addrs:
@@ -209,21 +254,29 @@ class RolloutTraceObserver:
                     )
                     return False
                 if batch.get("lost"):
-                    self._unreliable = True
                     self.logger.warning(
                         "Rollout trace event buffer overflowed on proxy %s; "
                         "step attribution will remain in other",
                         addr,
                     )
                 with self._lock:
+                    if batch.get("lost"):
+                        self._unreliable = True
                     for event in events:
-                        key = (addr, str(event["session_id"]))
+                        session_id = str(event["session_id"])
+                        session_uuid = event.get("session_uuid")
+                        key = (
+                            addr,
+                            session_uuid
+                            if isinstance(session_uuid, str) and session_uuid
+                            else session_id,
+                        )
                         session = self._sessions.get(key)
                         if session is None or (
                             event["kind"] == "session_start"
                             and session.ended_at is not None
                         ):
-                            session = SessionTiming(session_id=key[1])
+                            session = SessionTiming(session_id=session_id)
                             self._sessions[key] = session
                         session.apply(event)
                 self._cursors[addr] = next_cursor
@@ -236,11 +289,12 @@ class RolloutTraceObserver:
         self, started_at: float, ended_at: float, parent_seconds: float
     ) -> dict[str, float]:
         """Divide each wall-clock slice equally among active session phases."""
-        if ended_at <= started_at or self._unreliable:
-            return {
-                name: parent_seconds if name == "other" else 0.0 for name in self.PHASES
-            }
         with self._lock:
+            if ended_at <= started_at or self._unreliable:
+                return {
+                    name: parent_seconds if name == "other" else 0.0
+                    for name in self.PHASES
+                }
             boundaries = [
                 (at, key, phase, delta)
                 for key, session in self._sessions.items()

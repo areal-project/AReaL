@@ -27,23 +27,24 @@ class ProxySessionTrace:
         self._events: deque[dict[str, Any]] = deque(maxlen=max_events)
         self._next_seq = 1
         self._generating: dict[str, int] = {}
-        self._active_sessions: set[str] = set()
+        self._active_sessions: dict[str, str] = {}
         self._phase_values: dict[tuple[str, str, str | None, float], float | None] = {}
 
     def _append(
         self,
-        session_id: str,
+        session_uuid: str,
         kind: str,
         *,
         at: float | None = None,
         **details: Any,
     ) -> None:
         event = {
+            **details,
             "seq": self._next_seq,
-            "session_id": session_id,
+            "session_id": self._active_sessions[session_uuid],
+            "session_uuid": session_uuid,
             "kind": kind,
             "at": time.time() if at is None else at,
-            **details,
         }
         self._events.append(event)
         self._next_seq += 1
@@ -55,55 +56,54 @@ class ProxySessionTrace:
         session_uuid: str | None = None,
     ) -> str:
         with self._lock:
-            self._active_sessions.add(session_id)
             session_uuid = session_uuid or uuid.uuid4().hex
-            self._append(
-                session_id,
-                "session_start",
-                session_uuid=session_uuid,
-            )
+            self._active_sessions[session_uuid] = session_id
+            self._append(session_uuid, "session_start")
             return session_uuid
 
-    def end_session(self, session_id: str) -> None:
+    def end_session(self, session_uuid: str) -> None:
         with self._lock:
-            if session_id not in self._active_sessions:
+            if session_uuid not in self._active_sessions:
                 return
             at = time.time()
-            if self._generating.pop(session_id, 0):
-                self._append(session_id, "generate_end", at=at)
-            self._append(session_id, "session_end", at=at)
-            self._active_sessions.remove(session_id)
+            if self._generating.pop(session_uuid, 0):
+                self._append(session_uuid, "generate_end", at=at)
+            self._append(session_uuid, "session_end", at=at)
+            del self._active_sessions[session_uuid]
             for key in tuple(self._phase_values):
-                if key[0] == session_id:
+                if key[0] == session_uuid:
                     del self._phase_values[key]
 
-    def begin_generate(self, session_id: str) -> None:
+    def begin_generate(self, session_uuid: str) -> None:
         with self._lock:
-            if session_id not in self._active_sessions:
+            if session_uuid not in self._active_sessions:
                 return
-            count = self._generating.get(session_id, 0)
-            self._generating[session_id] = count + 1
+            count = self._generating.get(session_uuid, 0)
+            self._generating[session_uuid] = count + 1
             if count == 0:
-                self._append(session_id, "generate_start")
+                self._append(session_uuid, "generate_start")
 
-    def end_generate(self, session_id: str) -> None:
+    def end_generate(self, session_uuid: str) -> None:
         with self._lock:
-            count = self._generating.get(session_id, 0)
+            if session_uuid not in self._active_sessions:
+                return
+            count = self._generating.get(session_uuid, 0)
             if count <= 0:
                 return
             if count == 1:
-                del self._generating[session_id]
-                self._append(session_id, "generate_end")
+                del self._generating[session_uuid]
+                self._append(session_uuid, "generate_end")
             else:
-                self._generating[session_id] = count - 1
+                self._generating[session_uuid] = count - 1
 
     def record_phase(
         self,
-        session_id: str,
+        session_uuid: str,
         phase: str,
         started_at: float,
         ended_at: float | None,
         source_id: str | None = None,
+        **metadata: int | str | None,
     ) -> bool:
         """Record an explicit external phase interval or local proxy processing span."""
         if phase not in {
@@ -116,20 +116,21 @@ class ProxySessionTrace:
         }:
             return False
         with self._lock:
-            if session_id not in self._active_sessions:
+            if session_uuid not in self._active_sessions:
                 return False
-            key = (session_id, phase, source_id, started_at)
+            key = (session_uuid, phase, source_id, started_at)
             if key in self._phase_values and self._phase_values[key] == ended_at:
                 return True
             self._phase_values[key] = ended_at
             self._append(
-                session_id,
+                session_uuid,
                 "phase_interval",
                 at=ended_at if ended_at is not None else started_at,
                 phase=phase,
                 started_at=started_at,
                 ended_at=ended_at,
                 source_id=source_id,
+                **{key: value for key, value in metadata.items() if value is not None},
             )
             return True
 

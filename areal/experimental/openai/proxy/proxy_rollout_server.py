@@ -638,10 +638,10 @@ def _cleanup_stale_sessions(background_tasks: BackgroundTasks) -> list[str]:
     for session_id in stale_sessions:
         logger.warning(f"Removing stale session: {session_id}")
         session_data = _session_cache.pop(session_id, None)
-        if _session_trace is not None:
-            _session_trace.end_session(session_id)
         _session_invalid_tool_errors.pop(session_id, None)
         if session_data is not None:
+            if _session_trace is not None:
+                _session_trace.end_session(session_data.sglang_request_ids.session_uuid)
             if getattr(_engine, "route_client", None) is not None:
                 _engine.route_client.close_local_session(
                     session_data.backend_session_id
@@ -788,22 +788,26 @@ async def start_session(
         _api_key_to_session[session_api_key] = session_id
         _session_to_api_key[session_id] = session_api_key
         session_uuid = None
-        if _session_trace is not None:
-            session_uuid = _session_trace.start_session(
-                session_id,
-                session_uuid=session_data.sglang_request_ids.session_uuid,
+        trace = _session_trace
+        if trace is not None:
+            session_uuid = trace.start_session(
+                session_id, session_uuid=session_data.sglang_request_ids.session_uuid
             )
-            session_data.sglang_request_ids.set_server_timing_callback(
-                lambda rid,
-                duration,
-                ended_at,
-                trace=_session_trace: trace.record_phase(
-                    session_id,
+
+            def record_server_timing(
+                rid: str, duration: float, ended_at: float, **metadata: int | str | None
+            ) -> None:
+                trace.record_phase(
+                    session_uuid,
                     "server_generate",
                     ended_at - duration,
                     ended_at,
                     source_id=rid,
+                    **metadata,
                 )
+
+            session_data.sglang_request_ids.set_server_timing_callback(
+                record_server_timing
             )
 
     return StartSessionResponse(
@@ -835,7 +839,7 @@ async def end_session(session_id: str = Depends(_require_session_key)):
     # finish() outside lock to avoid holding lock during potential I/O
     session.finish()
     if _session_trace is not None:
-        _session_trace.end_session(session_id)
+        _session_trace.end_session(session.sglang_request_ids.session_uuid)
     cache_group_id = session.take_processor_cache_group_id()
     if cache_group_id is not None:
         _processor_cache_registry.release(cache_group_id)
@@ -857,6 +861,7 @@ class _SessionPhaseInterval(BaseModel):
     started_at: float
     ended_at: float | None = None
     source_id: str | None = None
+    session_uuid: str | None = None
 
 
 @app.get(
@@ -887,14 +892,27 @@ def session_trace_phase(
         or (request.ended_at is not None and request.ended_at < request.started_at)
     ):
         raise HTTPException(status_code=400, detail="invalid phase timestamps")
+    with _lock:
+        session_data = _session_cache.get(session_id)
+        if session_data is None:
+            raise HTTPException(
+                status_code=410, detail=f"Session {session_id} already ended or expired"
+            )
+        active_uuid = session_data.sglang_request_ids.session_uuid
+    if request.session_uuid is not None and request.session_uuid != active_uuid:
+        raise HTTPException(
+            status_code=409, detail="session_uuid does not match active session"
+        )
     if not _session_trace.record_phase(
-        session_id,
+        active_uuid,
         request.phase,
         request.started_at,
         request.ended_at,
         source_id=request.source_id,
     ):
-        raise HTTPException(status_code=400, detail="unsupported or inactive phase")
+        raise HTTPException(
+            status_code=410, detail=f"Session {session_id} already ended or expired"
+        )
     return {"status": "ok"}
 
 
@@ -927,6 +945,8 @@ async def end_processor_cache_group(request: ProcessorCacheGroupRequest):
                 _engine.route_client.close_local_session(session.backend_session_id)
                 _pending_backend_closes[session.backend_session_id] = group_id
             session.finish()
+            if _session_trace is not None:
+                _session_trace.end_session(session.sglang_request_ids.session_uuid)
             session.take_processor_cache_group_id()
             del _session_cache[session.session_id]
             _session_invalid_tool_errors.pop(session.session_id, None)
@@ -1268,6 +1288,7 @@ async def _call_client_create(
             metadata=session_data.metadata,
         )
         auxiliary_session.backend_session_id = session_data.backend_session_id
+        auxiliary_session.sglang_request_ids = session_data.sglang_request_ids
         session_data = auxiliary_session
         logger.info(
             "Serving auxiliary request outside training cache: session=%s", session_id
@@ -1393,6 +1414,7 @@ async def _call_client_create(
         kwargs["stream"] = True
 
     trace = _session_trace
+    session_uuid = session_data.sglang_request_ids.session_uuid
     phase_token = None
     phase_name = "pre_process"
     phase_started_at = 0.0
@@ -1403,7 +1425,7 @@ async def _call_client_create(
             phase_started_at = time.time()
             phase_source_id = uuid.uuid4().hex
             trace.record_phase(
-                session_id,
+                session_uuid,
                 phase_name,
                 phase_started_at,
                 None,
@@ -1415,21 +1437,21 @@ async def _call_client_create(
                 now = time.time()
                 if phase_name in {"pre_process", "post_process"}:
                     trace.record_phase(
-                        session_id,
+                        session_uuid,
                         phase_name,
                         phase_started_at,
                         now,
                         source_id=phase_source_id,
                     )
                 elif phase_name == "generate":
-                    trace.end_generate(session_id)
+                    trace.end_generate(session_uuid)
                 phase_name = next_phase
                 phase_started_at = now
                 if next_phase == "generate":
-                    trace.begin_generate(session_id)
+                    trace.begin_generate(session_uuid)
                 elif next_phase == "post_process":
                     trace.record_phase(
-                        session_id,
+                        session_uuid,
                         next_phase,
                         now,
                         None,
@@ -1526,14 +1548,14 @@ async def _call_client_create(
             rollout_request_phase.reset(phase_token)
             if phase_name in {"pre_process", "post_process"}:
                 trace.record_phase(
-                    session_id,
+                    session_uuid,
                     phase_name,
                     phase_started_at,
                     time.time(),
                     source_id=phase_source_id,
                 )
             elif phase_name == "generate":
-                trace.end_generate(session_id)
+                trace.end_generate(session_uuid)
         session_data.end_model_request()
 
 

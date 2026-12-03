@@ -1691,11 +1691,18 @@ class RolloutController:
             worker_finished_at = getattr(response, "sglang_worker_finished_at", None)
             if isinstance(worker_finished_at, (int, float)):
                 clock_offset = time.time() - worker_finished_at
-                for rid, duration, worker_received_at in getattr(
-                    response, "sglang_server_timings", ()
-                ):
+                for timing in getattr(response, "sglang_server_timings", ()):
+                    rid, duration, worker_received_at = timing[:3]
+                    call_index, attempt, backend = (
+                        timing[3:] if len(timing) == 6 else (None, None, None)
+                    )
                     request_ids.record_server_timing(
-                        rid, duration, worker_received_at + clock_offset
+                        rid,
+                        duration,
+                        worker_received_at + clock_offset,
+                        call_index=call_index,
+                        attempt=attempt,
+                        backend=backend,
                     )
         return response
 
