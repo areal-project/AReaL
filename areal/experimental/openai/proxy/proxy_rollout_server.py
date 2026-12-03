@@ -786,9 +786,8 @@ async def start_session(
             def record_server_timing(
                 rid: str, duration: float, ended_at: float, **metadata: int | str | None
             ) -> None:
-                trace.record_phase(
+                trace.record_server_generate(
                     session_uuid,
-                    "server_generate",
                     ended_at - duration,
                     ended_at,
                     source_id=rid,

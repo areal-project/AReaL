@@ -26,36 +26,34 @@ class SessionTiming:
     ended_at: float | None = None
     generate_started_at: float | None = None
     generate_intervals: list[tuple[float, float]] = field(default_factory=list)
-    phase_intervals: dict[tuple[str, str | None, float], float | None] = field(
+    server_generate_intervals: dict[tuple[str | None, float], float] = field(
         default_factory=dict
     )
 
+    def _close_generate(self, at: float) -> None:
+        if self.generate_started_at is not None:
+            self.generate_intervals.append((self.generate_started_at, at))
+            self.generate_started_at = None
+
     def apply(self, event: dict[str, Any]) -> None:
-        kind = event["kind"]
         at = float(event["at"])
-        if kind == "session_start":
-            self.started_at = at
-            self.session_uuid = event.get("session_uuid")
-        elif kind == "session_end":
-            self.ended_at = at
-            if self.generate_started_at is not None:
-                self.generate_intervals.append((self.generate_started_at, at))
-                self.generate_started_at = None
-        elif kind == "generate_start":
-            if self.generate_started_at is None:
-                self.generate_started_at = at
-        elif kind == "generate_end":
-            if self.generate_started_at is not None:
-                self.generate_intervals.append((self.generate_started_at, at))
-                self.generate_started_at = None
-        elif kind == "phase_interval":
-            phase = str(event["phase"])
-            start = float(event["started_at"])
-            end_value = event.get("ended_at")
-            source_id = event.get("source_id")
-            self.phase_intervals[(phase, source_id, start)] = (
-                float(end_value) if end_value is not None else None
-            )
+        match event["kind"]:
+            case "session_start":
+                self.started_at = at
+                self.session_uuid = event.get("session_uuid")
+            case "session_end":
+                self.ended_at = at
+                self._close_generate(at)
+            case "generate_start":
+                if self.generate_started_at is None:
+                    self.generate_started_at = at
+            case "generate_end":
+                self._close_generate(at)
+            case "server_generate":
+                start = float(event["started_at"])
+                self.server_generate_intervals[(event.get("source_id"), start)] = float(
+                    event["ended_at"]
+                )
 
     def boundaries(
         self, *, server_generate: bool = False
@@ -65,17 +63,16 @@ class SessionTiming:
         boundaries = [(self.started_at, "session", 1)]
         if self.ended_at is not None:
             boundaries.append((self.ended_at, "session", -1))
-        if not server_generate:
-            for start, end in self.generate_intervals:
-                boundaries.extend(((start, "generate", 1), (end, "generate", -1)))
+        intervals = (
+            ((s, e) for (_, s), e in self.server_generate_intervals.items())
+            if server_generate
+            else self.generate_intervals
+        )
+        for start, end in intervals:
+            boundaries.extend(((start, "generate", 1), (end, "generate", -1)))
         if self.generate_started_at is not None:
             phase = "generate_pending" if server_generate else "generate"
             boundaries.append((self.generate_started_at, phase, 1))
-        for (phase, _, start), end in self.phase_intervals.items():
-            if phase != "server_generate" or not server_generate or end is None:
-                continue
-            boundaries.append((start, "generate", 1))
-            boundaries.append((end, "generate", -1))
         return boundaries
 
     @staticmethod

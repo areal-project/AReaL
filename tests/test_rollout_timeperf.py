@@ -52,9 +52,8 @@ def test_attribute_step_sglang_mode_uses_only_server_generate_intervals():
         {"kind": "generate_start", "at": 0.0},
         {"kind": "generate_end", "at": 50.0},
         {
-            "kind": "phase_interval",
+            "kind": "server_generate",
             "at": 50.0,
-            "phase": "server_generate",
             "started_at": 10.0,
             "ended_at": 40.0,
             "source_id": "session:1",
@@ -91,22 +90,17 @@ def test_attribute_step_clips_sessions_and_assigns_unobserved_time_to_other():
     assert sum(result.values()) == pytest.approx(61.0)
 
 
-def test_proxy_trace_deduplicates_phase_intervals():
+def test_proxy_trace_deduplicates_server_generate_intervals():
     """Repeated reporting of the same server_generate interval does not duplicate."""
     trace = ProxySessionTrace()
     session_uuid = trace.start_session("session")
     trace.begin_generate(session_uuid)
     trace.end_generate(session_uuid)
-    assert trace.record_phase(
-        session_uuid, "server_generate", 10.0, 20.0, source_id="1"
-    )
-    assert trace.record_phase(
-        session_uuid, "server_generate", 10.0, 20.0, source_id="1"
-    )
-    assert not trace.record_phase(session_uuid, "pre_process", 10.0, 20.0)
+    assert trace.record_server_generate(session_uuid, 10.0, 20.0, source_id="1")
+    assert trace.record_server_generate(session_uuid, 10.0, 20.0, source_id="1")
     events = trace.events_after(0)["events"]
 
-    assert sum(event["kind"] == "phase_interval" for event in events) == 1
+    assert sum(event["kind"] == "server_generate" for event in events) == 1
     assert events[-1]["ended_at"] == 20.0
 
 
@@ -150,12 +144,12 @@ def test_proxy_trace_rejects_late_events_for_ended_uuid():
     trace.begin_generate(new)
     cursor = trace.events_after(0)["next_cursor"]
 
-    assert not trace.record_phase(old, "server_generate", 1, 2)
+    assert not trace.record_server_generate(old, 1, 2)
     trace.begin_generate(old)
     trace.end_generate(old)
     trace.end_session(old)
     assert trace.events_after(cursor)["events"] == []
-    assert trace.record_phase(new, "server_generate", 1, 2, backend=None)
+    assert trace.record_server_generate(new, 1, 2, backend=None)
     trace.end_generate(new)
     trace.end_session(new)
     events = trace.events_after(0)["events"]
@@ -167,7 +161,7 @@ def test_proxy_trace_rejects_late_events_for_ended_uuid():
         (old, "session_end"),
         (new, "session_start"),
         (new, "generate_start"),
-        (new, "phase_interval"),
+        (new, "server_generate"),
         (new, "generate_end"),
         (new, "session_end"),
     ]
@@ -185,9 +179,8 @@ def test_sglang_generation_spans_two_rollout_windows(finished_before_commit):
         session.apply({"kind": "generate_end", "at": 20})
         session.apply(
             {
-                "kind": "phase_interval",
+                "kind": "server_generate",
                 "at": 20,
-                "phase": "server_generate",
                 "started_at": 0,
                 "ended_at": 20,
             }
@@ -292,8 +285,7 @@ def test_trainer_commits_deferred_rollout_breakdown(monkeypatch, awex, sglang):
         session.apply({"kind": "generate_end", "at": now})
         session.apply(
             {
-                "kind": "phase_interval",
-                "phase": "server_generate",
+                "kind": "server_generate",
                 "at": now,
                 "started_at": 0,
                 "ended_at": now,
@@ -322,7 +314,7 @@ def test_pending_generate_yields_to_measured_server_generate():
     observer = _observer()
     observer.use_sglang_server_timing = True
     session = SessionTiming("public", started_at=0, generate_started_at=0)
-    session.phase_intervals = {("server_generate", "rid", 5): 8}
+    session.server_generate_intervals = {("rid", 5): 8}
     observer._sessions[("proxy", "uuid")] = session
     result = observer.attribute_step(0, 10, 10)
     assert result["generate"] == 3

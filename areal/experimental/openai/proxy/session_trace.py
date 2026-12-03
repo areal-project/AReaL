@@ -27,7 +27,7 @@ class ProxySessionTrace:
         self._next_seq = 1
         self._generating: dict[str, int] = {}
         self._active_sessions: dict[str, str] = {}
-        self._phase_values: dict[tuple[str, str, str | None, float], float | None] = {}
+        self._server_generates: dict[tuple[str, str | None, float], float] = {}
 
     def _append(
         self,
@@ -69,9 +69,9 @@ class ProxySessionTrace:
                 self._append(session_uuid, "generate_end", at=at)
             self._append(session_uuid, "session_end", at=at)
             del self._active_sessions[session_uuid]
-            for key in tuple(self._phase_values):
+            for key in tuple(self._server_generates):
                 if key[0] == session_uuid:
-                    del self._phase_values[key]
+                    del self._server_generates[key]
 
     def begin_generate(self, session_uuid: str) -> None:
         with self._lock:
@@ -95,34 +95,31 @@ class ProxySessionTrace:
             else:
                 self._generating[session_uuid] = count - 1
 
-    def record_phase(
+    def record_server_generate(
         self,
         session_uuid: str,
-        phase: str,
         started_at: float,
-        ended_at: float | None,
+        ended_at: float,
+        *,
         source_id: str | None = None,
         **metadata: int | str | None,
     ) -> bool:
         """Record an SGLang server generation interval."""
-        if phase != "server_generate":
-            return False
         with self._lock:
             if session_uuid not in self._active_sessions:
                 return False
-            key = (session_uuid, phase, source_id, started_at)
-            if key in self._phase_values and self._phase_values[key] == ended_at:
+            key = (session_uuid, source_id, started_at)
+            if self._server_generates.get(key) == ended_at:
                 return True
-            self._phase_values[key] = ended_at
+            self._server_generates[key] = ended_at
             self._append(
                 session_uuid,
-                "phase_interval",
-                at=ended_at if ended_at is not None else started_at,
-                phase=phase,
+                "server_generate",
+                at=ended_at,
                 started_at=started_at,
                 ended_at=ended_at,
                 source_id=source_id,
-                **{key: value for key, value in metadata.items() if value is not None},
+                **{k: v for k, v in metadata.items() if v is not None},
             )
             return True
 

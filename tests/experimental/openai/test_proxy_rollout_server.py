@@ -825,13 +825,12 @@ async def test_auxiliary_call_records_parent_server_timing_with_isolated_cache(
         e["session_uuid"] == session_uuid and e["session_id"] == session.session_id
         for e in events
     )
-    (timing,) = [e for e in events if e.get("phase") == "server_generate"]
+    (timing,) = [e for e in events if e["kind"] == "server_generate"]
     assert (
-        timing["kind"],
         timing["source_id"],
         timing["started_at"],
         timing["ended_at"],
-    ) == ("phase_interval", rid, 8.0, 10.0)
+    ) == (rid, 8.0, 10.0)
     assert (timing["call_index"], timing["attempt"], timing["backend"]) == (
         1,
         1,
