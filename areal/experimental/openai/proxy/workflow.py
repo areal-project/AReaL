@@ -21,7 +21,7 @@ from areal.utils import logging, stats_tracker
 from areal.utils.perf_tracer import session_context, trace_session
 from areal.utils.stats_tracker import DistributedStatsTracker, ReduceType
 
-from .client_session import OpenAIProxyClient, post_json, post_json_with_retry
+from .client_session import OpenAIProxyClient, post_json_with_retry
 from .server import (
     DEFAULT_ADMIN_API_KEY,
     GRANT_CAPACITY_PATHNAME,
@@ -41,6 +41,8 @@ from ..types import configure_r3_interactions
 
 logger = logging.getLogger("OpenAIProxyWorkflow")
 
+
+_GROUP_FINALIZE_TIMEOUT_SECONDS = 15
 
 HARNESS_OUTCOME_METRIC_CODES = frozenset(
     {
@@ -194,6 +196,12 @@ class OpenAIProxyWorkflow(RolloutWorkflow):
         self._shared_tensor_resolver = SharedTensorResolver()
         self.r3_num_moe_layers = r3_num_moe_layers
         self.r3_topk = r3_topk
+
+    @property
+    def supports_group_pruning(self) -> bool:
+        # Online sessions belong to external callers. A running process-pool
+        # agent also outlives cancellation of its local waiter.
+        return self.mode == "inline"
 
     def _configure_r3_interactions(
         self,
@@ -426,16 +434,18 @@ class OpenAIProxyWorkflow(RolloutWorkflow):
     def _processor_cache_group_id(
         self, context: workflow_context.WorkflowContext
     ) -> str | None:
-        if (
-            self.mode == "online"
-            or (context.group_size <= 1 and not context.attempt_id)
-            or context.task_id is None
-        ):
+        if self.mode == "online":
             return None
         scope = "eval" if context.is_eval else "train"
-        suffix = f":{context.attempt_id}" if context.attempt_id else ""
-        prefix = "attempt:" if context.attempt_id else ""
-        return f"{prefix}{scope}:{context.task_id}{suffix}"
+        if context.attempt_id and context.task_id is not None:
+            return f"attempt:{scope}:{context.task_id}:{context.attempt_id}"
+        if context.group_size <= 1:
+            return None
+        if context.group_execution_id is not None:
+            return context.group_execution_id
+        if context.task_id is None:
+            return None
+        return f"{scope}:{context.task_id}"
 
     async def _afinalize_processor_cache_group(
         self, context: workflow_context.WorkflowContext
@@ -445,19 +455,41 @@ class OpenAIProxyWorkflow(RolloutWorkflow):
         if group_id is None:
             return
 
-        http_session = await workflow_context.get_aiohttp_session()
-        try:
-            send = post_json_with_retry if context.attempt_id else post_json
-            await send(
-                http_session,
-                url=(f"{self.proxy_addr}/{RL_END_PROCESSOR_CACHE_GROUP_PATHNAME}"),
-                payload=ProcessorCacheGroupRequest(
-                    group_id=group_id, retire_sessions=context.attempt_id is not None
-                ),
-                headers={"Authorization": f"Bearer {self._admin_api_key}"},
-            )
-        finally:
-            self._shared_tensor_resolver.discard(group_id)
+        async def finalize() -> None:
+            try:
+                async with asyncio.timeout(_GROUP_FINALIZE_TIMEOUT_SECONDS):
+                    http_session = await workflow_context.get_aiohttp_session()
+                    await post_json_with_retry(
+                        http_session,
+                        url=f"{self.proxy_addr}/{RL_END_PROCESSOR_CACHE_GROUP_PATHNAME}",
+                        payload=ProcessorCacheGroupRequest(
+                            group_id=group_id,
+                            discard_sessions=context.group_execution_id is not None,
+                            retire_sessions=context.attempt_id is not None,
+                        ),
+                        headers={"Authorization": f"Bearer {self._admin_api_key}"},
+                    )
+            finally:
+                self._shared_tensor_resolver.discard(group_id)
+
+        cleanup = asyncio.create_task(finalize())
+        interrupted = None
+        while not cleanup.done():
+            try:
+                # Wait for completion without forwarding cancellation or raising
+                # the cleanup error before we know the caller's disposition.
+                await asyncio.wait({cleanup})
+            except asyncio.CancelledError as exc:
+                interrupted = exc
+
+        if interrupted is not None:
+            error = None if cleanup.cancelled() else cleanup.exception()
+            if error is not None:
+                logger.warning(
+                    "Failed to finalize cancelled rollout group %s: %s", group_id, error
+                )
+            raise interrupted from error
+        cleanup.result()
 
     def _set_individual_rollout_reward(
         self, interactions: dict[str, InteractionWithTokenLogpReward]

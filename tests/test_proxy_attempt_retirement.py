@@ -8,7 +8,7 @@ import pytest
 async def test_retirement_revokes_only_attempt_and_rejects_late_start_and_export(
     monkeypatch,
 ):
-    from fastapi import HTTPException
+    from fastapi import BackgroundTasks, HTTPException
 
     from areal.experimental.openai.proxy import proxy_rollout_server as server
     from areal.experimental.openai.proxy.server import (
@@ -59,6 +59,7 @@ async def test_retirement_revokes_only_attempt_and_rejects_late_start_and_export
                 task_id="late",
                 processor_cache_group_id="attempt:a",
                 processor_cache_group_size=12,
-            )
+            ),
+            BackgroundTasks(),
         )
     assert err.value.status_code == 410

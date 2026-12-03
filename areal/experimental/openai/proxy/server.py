@@ -83,6 +83,7 @@ class ProcessorCacheGroupRequest(BaseModel):
 
     group_id: str
     retire_sessions: bool = False
+    discard_sessions: bool = False
 
 
 class FetchSharedTensorsRequest(BaseModel):

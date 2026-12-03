@@ -485,3 +485,133 @@ async def test_incomplete_group_metrics_include_complete_groups_in_denominator()
     assert stats["rollout/incomplete_trajectories"] == 0.5
     assert stats["rollout/incomplete_group"] == 0.5
     assert stats["rollout/incomplete_group__count"] == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fifth_usable", [True, False])
+async def test_group_prunes_on_unscored_member_only_below_minimum(fifth_usable):
+    """A zero reward is usable; a missing reward can make eight slots unreachable."""
+    last_seven_started = asyncio.Event()
+    release_seven = asyncio.Event()
+    started = []
+    cancelled = []
+
+    class Member(RolloutWorkflow):
+        async def arun_episode(self, engine, data):
+            index = workflow_context.get().sample_idx
+            if index < 4:
+                interaction = _interaction(0.0)
+                interaction.reward = None
+                return {str(index): interaction}
+            if index == 4:
+                await last_seven_started.wait()
+                interaction = _interaction(0.0)
+                if not fifth_usable:
+                    interaction.reward = None
+                return {str(index): interaction}
+            started.append(index)
+            if len(started) == 7:
+                last_seven_started.set()
+            try:
+                await release_seven.wait()
+            except asyncio.CancelledError:
+                cancelled.append(index)
+                raise
+            return {str(index): _interaction(1.0)}
+
+    group = GroupedRolloutWorkflow(
+        Member(), 12, _Logger(), min_usable_group_size=8, reward_normalization=True
+    )
+    tracker = stats_tracker.get("rollout")
+    tracker.export()
+    task = asyncio.create_task(group.arun_episode(None, {}))
+    try:
+        await asyncio.wait_for(last_seven_started.wait(), 2)
+        if fifth_usable:
+            release_seven.set()
+        result = await asyncio.wait_for(asyncio.shield(task), 2)
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+    stats = tracker.export()
+    assert stats["rollout/incomplete_trajectories"] == (4 if fifth_usable else 5)
+    assert stats["rollout/incomplete_group"] == 1
+    if fifth_usable:
+        assert list(result) == [str(i) for i in range(4, 12)]
+        assert cancelled == []
+    else:
+        assert result is None
+        assert sorted(cancelled) == list(range(5, 12))
+
+
+@pytest.mark.asyncio
+async def test_eight_successes_wait_for_remaining_trainable_members():
+    """A minimum of eight still admits all twelve successes in original order."""
+    first_eight = asyncio.Event()
+    release_tail = asyncio.Event()
+
+    class Member(RolloutWorkflow):
+        async def arun_episode(self, engine, data):
+            index = workflow_context.get().sample_idx
+            if index >= 8:
+                await release_tail.wait()
+            elif index == 7:
+                first_eight.set()
+            return {str(index): _interaction(0.0)}
+
+    group = GroupedRolloutWorkflow(Member(), 12, _Logger(), min_usable_group_size=8)
+    task = asyncio.create_task(group.arun_episode(None, {}))
+    try:
+        await asyncio.wait_for(first_eight.wait(), 2)
+        assert not task.done()
+        release_tail.set()
+        result = await asyncio.wait_for(task, 2)
+        assert list(result) == [str(i) for i in range(12)]
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["online", "subproc", "inline"])
+async def test_proxy_pruning_respects_member_lifetime(mode, monkeypatch):
+    from areal.experimental.openai.proxy.workflow import OpenAIProxyWorkflow
+
+    class Agent:
+        async def run(self, data):
+            return 0.0
+
+    proxy = OpenAIProxyWorkflow(
+        mode, agent=Agent(), proxy_gateway_addr="http://gateway.invalid"
+    )
+    group = GroupedRolloutWorkflow(proxy, 2, _Logger(), drop_incomplete_group=True)
+    finished = asyncio.Event()
+    first_result = asyncio.get_running_loop().create_future()
+    release = asyncio.Event()
+
+    async def episode(engine, data):
+        if workflow_context.get().sample_idx == 0:
+            first_result.set_result(asyncio.current_task())
+            return None
+        await release.wait()
+        finished.set()
+        return {"slow": _interaction(1.0)}
+
+    finalized = []
+
+    async def finalize(context):
+        finalized.append(finished.is_set())
+
+    monkeypatch.setattr(proxy, "arun_episode", episode)
+    monkeypatch.setattr(proxy, "_afinalize_processor_cache_group", finalize)
+    task = asyncio.create_task(group.arun_episode(None, {}))
+    try:
+        await (await first_result)
+        if mode != "inline":
+            # Schedule release after the group sees the first member finish.
+            asyncio.get_running_loop().call_soon(release.set)
+        assert await asyncio.wait_for(task, 2) is None
+        assert finalized == [mode != "inline"]
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
