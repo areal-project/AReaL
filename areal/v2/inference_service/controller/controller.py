@@ -1073,20 +1073,30 @@ class RolloutControllerV2:
     def _schedule_online_wake_locked(self) -> None:
         if not self._completed_online_results:
             return
+        closed_futures: set[asyncio.Future[None]] = set()
         for waiter in self._online_waiters:
+            loop = waiter.future.get_loop()
+            if loop.is_closed():
+                # Closing a loop also discards wake callbacks already queued on it.
+                closed_futures.add(waiter.future)
+                continue
             if waiter.wake_scheduled:
                 continue
-            loop = waiter.future.get_loop()
             try:
                 loop.call_soon_threadsafe(self._wake_online_waiter, waiter.future)
             except RuntimeError:
                 if not loop.is_closed():
                     raise
-                # A closed consumer loop cannot claim the buffered result.
-                waiter.wake_scheduled = True
+                closed_futures.add(waiter.future)
                 continue
             waiter.wake_scheduled = True
-            return
+            break
+        if closed_futures:
+            self._online_waiters = deque(
+                waiter
+                for waiter in self._online_waiters
+                if waiter.future not in closed_futures
+            )
 
     async def wait_for_online_trajectory(
         self, timeout: float | None = None
@@ -1103,18 +1113,30 @@ class RolloutControllerV2:
                         return self._completed_online_results.popleft()
                     waiter = _OnlineWaiter(future=loop.create_future())
                     self._online_waiters.append(waiter)
+                result = None
+                woke_normally = False
                 try:
                     await waiter.future
+                    woke_normally = True
                 finally:
                     with self._online_waiters_lock:
+                        if (
+                            woke_normally
+                            and not self._shutdown_requested.is_set()
+                            and self._completed_online_results
+                        ):
+                            # Claim before cleanup so normal handoff does not
+                            # wake a second waiter for the same result.
+                            result = self._completed_online_results.popleft()
                         self._online_waiters = deque(
                             other
                             for other in self._online_waiters
                             if other is not waiter
                         )
-                        # Cancellation before or after the wake leaves the item in
-                        # the queue. Another waiter must be able to claim it.
+                        # Hand off results left unclaimed, including on cancellation.
                         self._schedule_online_wake_locked()
+                if result is not None:
+                    return result
 
     async def _handle_online_ready_callback(
         self, payload: dict[str, Any]
