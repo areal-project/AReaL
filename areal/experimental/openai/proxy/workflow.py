@@ -618,13 +618,15 @@ class OpenAIProxyWorkflow(RolloutWorkflow):
         task_id = context.task_id
         # Qualify the proxy session with the group sample index so each group
         # member owns a distinct, run-stable session namespace.
-        proxy_task_id = (
+        sampling_seed_identity = (
             f"{task_id}:{context.sample_idx}"
             if context.sample_idx is not None
             else str(task_id)
         )
+        # Retries need fresh session IDs but must replay the same sampling stream.
+        proxy_task_id = sampling_seed_identity
         if context.attempt_id:
-            proxy_task_id = f"{proxy_task_id}:{context.attempt_id}"
+            proxy_task_id = f"{sampling_seed_identity}:{context.attempt_id}"
         processor_cache_group_id = self._processor_cache_group_id(context)
 
         http_session = await workflow_context.get_aiohttp_session()
@@ -693,6 +695,7 @@ class OpenAIProxyWorkflow(RolloutWorkflow):
             processor_cache_group_size=context.group_size,
             shared_tensor_resolver=self._shared_tensor_resolver,
             metadata=await self._get_agent_session_metadata(data),
+            sampling_seed_identity=sampling_seed_identity,
         )
         agent_error: Exception | None = None
         episode_outcome: EpisodeOutcome | None = None
