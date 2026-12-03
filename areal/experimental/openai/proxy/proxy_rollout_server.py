@@ -753,7 +753,7 @@ async def start_session(
         _session_cache[session_id] = SessionData(
             session_id=session_id,
             prefix_matcher=_prefix_matcher,
-            sampling_seed_identity=task_id,
+            sampling_seed_identity=request.sampling_seed_identity or task_id,
             processor_cache=processor_cache,
             processor_cache_group_id=request.processor_cache_group_id,
             metadata=request.metadata,
