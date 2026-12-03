@@ -2,8 +2,8 @@ name: Nightly CI
 
 on:
   schedule:
-    # 00:00 Beijing time (UTC+8) = 16:00 UTC
-    - cron: '0 16 * * *'
+    # 00:23 Beijing time (UTC+8) = 16:23 UTC (off-peak minute to avoid top-of-hour scheduler delays)
+    - cron: '23 16 * * *'
   workflow_dispatch:
     inputs:
       image_tag:
