@@ -688,3 +688,42 @@ async def test_external_cancel_drains_slots_and_survives_retirement_failure():
         await task
     assert drained.is_set()
     workflow._afinalize_processor_cache_group.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_recovery_pruning_propagates_cancelled_sibling_contract_error():
+    from unittest.mock import AsyncMock, Mock
+
+    from areal.infra.group_recovery import GroupRecoveryPolicy
+    from areal.infra.workflow_executor import WorkflowContractError
+
+    started = asyncio.Event()
+
+    async def run_group(data, run_attempt):
+        return await run_attempt("attempt-id")
+
+    async def run_slot(data, episode):
+        return await episode
+
+    async def episode(engine, data):
+        if workflow_context.get().sample_idx == 0:
+            await started.wait()
+            return None
+        started.set()
+        try:
+            await asyncio.Future()
+        except asyncio.CancelledError as exc:
+            raise WorkflowContractError("slot cleanup failed") from exc
+
+    policy = Mock(spec=GroupRecoveryPolicy)
+    policy.run_group.side_effect = run_group
+    policy.run_slot.side_effect = run_slot
+    workflow = _ListWorkflow([])
+    workflow.arun_episode = episode
+    workflow.group_recovery = policy
+    workflow._afinalize_processor_cache_group = AsyncMock()
+    group = GroupedRolloutWorkflow(workflow, 2, Mock(), drop_incomplete_group=True)
+
+    with pytest.raises(WorkflowContractError, match="slot cleanup failed"):
+        await asyncio.wait_for(group.arun_episode(None, {}), timeout=2)
+    workflow._afinalize_processor_cache_group.assert_awaited_once()

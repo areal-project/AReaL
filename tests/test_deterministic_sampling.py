@@ -484,6 +484,8 @@ def test_responses_and_completions_both_accept_seed():
 async def test_proxy_sampling_seed_stream_survives_new_recovery_attempts(monkeypatch):
     from unittest.mock import AsyncMock
 
+    from fastapi import BackgroundTasks
+
     from areal.experimental.openai.proxy import client_session
     from areal.experimental.openai.proxy.workflow import OpenAIProxyWorkflow
 
@@ -511,7 +513,9 @@ async def test_proxy_sampling_seed_stream_survives_new_recovery_attempts(monkeyp
         pass
 
     async def open_session(session, url, payload, headers):
-        response = await server.start_session(payload)
+        background_tasks = BackgroundTasks()
+        response = await server.start_session(payload, background_tasks)
+        await background_tasks()
         # Stop after allocation. Exercise the generation path below on this session.
         raise SessionOpened(response.session_id)
 
