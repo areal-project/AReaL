@@ -69,6 +69,7 @@ class StartSessionRequest(BaseModel):
     processor_cache_group_id: str | None = None
     processor_cache_group_size: int = 1
     metadata: dict[str, Any] | None = None
+    sampling_seed_identity: str | None = None
 
 
 class StartSessionResponse(BaseModel):
