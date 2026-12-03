@@ -106,9 +106,42 @@ def actor_config_and_gpus(
 
 
 class ModelAdvisor:
-    """Memoized read-only capacity queries over ``LoadedProfiles``."""
+    """Read-only capacity queries over ``LoadedProfiles``."""
 
-    _CACHE: dict[tuple, object] = {}
+    def rollout_slo_fraction(
+        self,
+        profiles: LoadedProfiles,
+        reps: int,
+        tp: int,
+        plen: int,
+        rlen: int,
+        rate: float,
+        ttft_slo: float,
+        tpot_slo: float,
+        pp: int = 1,
+        batch_size: int = 16,
+    ) -> float:
+        rc0 = single_replica_rollout_config(profiles, tp, pp)
+        rcfg = replace(rc0, replicas=reps)
+        if rcfg.kv_capacity_tokens < plen + rlen:
+            return 0.0
+        slo = ServingSLO(ttft_slo, tpot_slo, 0.9)
+        n_samples = max(16, 3 * batch_size)
+        eff_rate = max(0.05, rate)
+        samples = tuple(
+            EpisodeSample(f"p-{i}", "f", i / eff_rate, (Turn(plen, rlen),))
+            for i in range(n_samples)
+        )
+        return float(
+            offered_fraction(
+                Forecast(samples, n_samples / eff_rate + 120.0),
+                rcfg,
+                profiles.rollout_model,
+                SGLANG_SCHEDULER,
+                slo,
+                64 * reps,
+            )
+        )
 
     def rollout_rate_ok(
         self,
@@ -120,33 +153,42 @@ class ModelAdvisor:
         rate: float,
         ttft_slo: float,
         tpot_slo: float,
+        pp: int = 1,
+        batch_size: int = 16,
     ) -> bool:
-        key = (profiles, "r", reps, tp, plen, rlen, round(rate, 2), ttft_slo, tpot_slo)
-        if key in self._CACHE:
-            return bool(self._CACHE[key])
-        rc0 = single_replica_rollout_config(profiles, tp, 1)
-        rcfg = replace(rc0, replicas=reps)
-        if rcfg.kv_capacity_tokens < plen + rlen:
-            self._CACHE[key] = False
-            return False
-        slo = ServingSLO(ttft_slo, tpot_slo, 0.9)
-        samples = tuple(
-            EpisodeSample(f"p-{i}", "f", i / max(0.05, rate), (Turn(plen, rlen),))
-            for i in range(16)
-        )
-        ok = (
-            offered_fraction(
-                Forecast(samples, 16 / max(0.05, rate) + 90.0),
-                rcfg,
-                profiles.rollout_model,
-                SGLANG_SCHEDULER,
-                slo,
-                64 * reps,
+        return (
+            self.rollout_slo_fraction(
+                profiles,
+                reps,
+                tp,
+                plen,
+                rlen,
+                rate,
+                ttft_slo,
+                tpot_slo,
+                pp=pp,
+                batch_size=batch_size,
             )
             >= 0.92
         )
-        self._CACHE[key] = ok
-        return ok
+
+    def actor_capacity(
+        self,
+        profiles: LoadedProfiles,
+        actor_backend: str,
+        batch_size: int,
+        plen: int,
+        rlen: int,
+    ) -> tuple[float, int]:
+        cfg, gpus = actor_config_and_gpus(profiles, actor_backend)
+        batch = tuple((Turn(plen, rlen),) for _ in range(batch_size))
+        est = profiles.actor_model.estimate_batch(cfg, batch)
+        cap = (
+            0.0
+            if est.infeasible or not est.duration or est.duration <= 0
+            else batch_size / (est.duration + 1.0)
+        )
+        return cap, gpus
 
     def actor_rate_ok(
         self,
@@ -157,17 +199,8 @@ class ModelAdvisor:
         rlen: int,
         rate: float,
     ) -> tuple[bool, int]:
-        cfg, gpus = actor_config_and_gpus(profiles, actor_backend)
-        key = (profiles, "a", actor_backend, batch_size, plen, rlen)
-        if key not in self._CACHE:
-            batch = tuple((Turn(plen, rlen),) for _ in range(batch_size))
-            est = profiles.actor_model.estimate_batch(cfg, batch)
-            self._CACHE[key] = (
-                0.0
-                if est.infeasible or not est.duration or est.duration <= 0
-                else batch_size / (est.duration + 1.0)
-            )
-        return float(self._CACHE[key]) >= rate * 1.05, gpus
+        cap, gpus = self.actor_capacity(profiles, actor_backend, batch_size, plen, rlen)
+        return cap >= rate * 1.05, gpus
 
 
 @dataclass(frozen=True)

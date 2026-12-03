@@ -25,6 +25,7 @@ class RequestRoutingQuery:
     input_tokens: int
     remaining_output_tokens: int
     is_resumed_prefix: bool = False
+    preferred_instance_id: int | None = None
 
 
 @dataclass(frozen=True)

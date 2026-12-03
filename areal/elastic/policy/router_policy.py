@@ -26,8 +26,19 @@ def route(query: RequestRoutingQuery, s_inf: InferenceState) -> int | None:
             continue
 
         kv_util = inst.reserved_kv_tokens / max(1, inst.kv_capacity_tokens)
-        # Prefer wider TP (target instances during cross-TP transition) and lowest KV load
+        # Prefix/session affinity: prefer cached replica unless heavily loaded,
+        # otherwise prefer wider TP and lowest KV load.
+        affinity_rank = (
+            0
+            if (
+                query.preferred_instance_id is not None
+                and inst.instance_id == query.preferred_instance_id
+                and kv_util < 0.85
+            )
+            else 1
+        )
         key = (
+            float(affinity_rank),
             -float(inst.tp),
             kv_util,
             float(inst.active_requests),
