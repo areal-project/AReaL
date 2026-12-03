@@ -171,6 +171,13 @@ normal trainer shutdown destroys pending workflows, including while unwinding Py
 `MemoryError` or CUDA allocator OOM exceptions. Completed Arena results and their reward
 receipts are preserved. No additional cleanup job is launched.
 
+In V1, when the remaining group members cannot reach the configured minimum, AReaL
+discards the group and cancels outstanding members. With 12 samples and a minimum of 8,
+the fifth unusable result triggers cancellation. Four failures still allow the other
+eight to finish. Reaching eight successes leaves outstanding members running. If a
+launch POST is in flight, the client waits up to 10 seconds for its receipt and uses it
+to cancel the owned job.
+
 Cleanup uses the returned `job_id`, or resolves it from the exact `task_id` for older
 launch responses. It never scans or cancels by shared model name. Lookup and
 cancellation share a ten-second budget, capped by the client timeout; failures are
@@ -219,15 +226,19 @@ and can increase preprocessing memory use.
 
 ### Task failure metrics in W&B
 
+A pruned group counts as a rejected group. Its fixed-size pass@k and slot yields are
+omitted. Members that already reported a score retain that observation. Members
+cancelled while waiting for a score contribute no reward observation.
+
 Arena task outcomes are recorded once when each agent call finishes, before proxy
 export, zero-reward recovery, or group filtering. Rejected attempts are included when
 their rollout results are consumed to form a training batch; pending attempts belong to
 a later batch's metric window.
 
 - `rollout/task_attempt_count`: all finished agent calls, including local errors and
-  cancellation. `rollout/task_attempt/{success,error,cancelled}` are fractions of these
-  calls. Success here means the Arena call returned a reward, not that the trajectory
-  was accepted for training.
+  cancellations during group pruning. `rollout/task_attempt/{success,error,cancelled}`
+  are fractions of these calls. Success here means the Arena call returned a reward, not
+  that the trajectory was accepted for training.
 - `rollout/task_result_count`: calls with an observed Arena terminal status.
   `rollout/harness_success` counts `DONE`/`OK`; `rollout/harness_error` counts
   `HARNESS_FAILED`. `rollout/task_error` includes all failed terminal statuses, such as

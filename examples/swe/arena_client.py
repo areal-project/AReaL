@@ -7,7 +7,7 @@ import math
 import os
 import time
 import uuid
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Coroutine, Mapping
 from dataclasses import dataclass
 from numbers import Real
 from typing import Any, Literal
@@ -314,6 +314,21 @@ def _llm_registration_payload(
         "enabled": True,
         "metadata": {"deployment_id": deployment_id},
     }
+
+
+async def _run_cleanup(operation: Coroutine[Any, Any, None]) -> None:
+    """Finish one bounded cleanup before letting its caller release the HTTP client."""
+    cleanup = asyncio.create_task(operation)
+    interrupted = None
+    while not cleanup.done():
+        try:
+            # Cancellation of the waiter leaves the cleanup and its deadline intact.
+            await asyncio.wait({cleanup})
+        except asyncio.CancelledError as exc:
+            interrupted = exc
+    if interrupted is not None:
+        raise interrupted from (None if cleanup.cancelled() else cleanup.exception())
+    cleanup.result()
 
 
 class ArenaOpenAPIClient:
@@ -971,6 +986,48 @@ class ArenaOpenAPIClient:
                 request_client.close()
         raise AssertionError("unreachable")
 
+    async def _post_launch(
+        self,
+        client: httpx.AsyncClient,
+        url: str,
+        on_launch_success: Callable[[str | None], None] | None,
+        **kwargs: Any,
+    ) -> httpx.Response:
+        # Shield only the POST already in flight. Cancellation during retry backoff
+        # must never start another launch merely to recover an ID.
+        post = asyncio.create_task(client.request("POST", url, **kwargs))
+        try:
+            return await asyncio.shield(post)
+        except asyncio.CancelledError:
+            await _run_cleanup(
+                self._recover_cancelled_launch(client, post, on_launch_success)
+            )
+            raise
+
+    async def _recover_cancelled_launch(
+        self,
+        client: httpx.AsyncClient,
+        post: asyncio.Task[httpx.Response],
+        on_launch_success: Callable[[str | None], None] | None,
+    ) -> None:
+        try:
+            response = await asyncio.wait_for(post, timeout=min(self.timeout, 10.0))
+            payload = _response_json(response)
+            result = _parse_task_result(payload)
+            if result.status not in self.FAILED_TASK_STATUSES | {"DONE", "OK"}:
+                try:
+                    if on_launch_success is not None:
+                        on_launch_success(result.task_id)
+                finally:
+                    await self._request_job_cancellation(
+                        client, payload, result.task_id
+                    )
+        except Exception as exc:
+            logger.warning(
+                "Could not recover Arena launch receipt after cancellation (%s)",
+                type(exc).__name__,
+            )
+
     async def _async_request(
         self,
         client: httpx.AsyncClient,
@@ -978,12 +1035,20 @@ class ArenaOpenAPIClient:
         url: str,
         _retry_count: int | None = None,
         _retry_gateway_timeout: bool = False,
+        *,
+        _launch: bool = False,
+        _on_launch_success: Callable[[str | None], None] | None = None,
         **kwargs: Any,
     ) -> httpx.Response:
         retries = self.request_retries if _retry_count is None else _retry_count
         for attempt in range(retries + 1):
             try:
-                response = await client.request(method, url, **kwargs)
+                if _launch:
+                    response = await self._post_launch(
+                        client, url, _on_launch_success, **kwargs
+                    )
+                else:
+                    response = await client.request(method, url, **kwargs)
             except httpx.RequestError as exc:
                 if attempt == retries:
                     raise ArenaAPIError(
@@ -1128,6 +1193,8 @@ class ArenaOpenAPIClient:
             client,
             "POST",
             url,
+            _launch=True,
+            _on_launch_success=on_launch_success,
             json=request,
             headers=self._headers,
         )
@@ -1157,7 +1224,9 @@ class ArenaOpenAPIClient:
                     # Worker destruction cancels pending workflows before Ray
                     # stops the RPC processes. Finish remote cleanup while the
                     # workflow's HTTP client and proxy route are still alive.
-                    await self._cancel_launched_job(client, payload, task_id)
+                    await _run_cleanup(
+                        self._request_job_cancellation(client, payload, task_id)
+                    )
                     raise
             raise ArenaAPIError(
                 f"launch_one_task response has status {status} but no task_id to poll"
@@ -1171,7 +1240,7 @@ class ArenaOpenAPIClient:
             on_launch_success(task_id if has_task_id else None)
         return result
 
-    async def _cancel_launched_job(
+    async def _request_job_cancellation(
         self,
         client: httpx.AsyncClient,
         launch_payload: Any,
