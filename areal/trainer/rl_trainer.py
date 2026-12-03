@@ -6,7 +6,7 @@ import functools
 import os
 import time
 from collections.abc import Callable
-from contextlib import ExitStack, nullcontext
+from contextlib import ExitStack
 from copy import deepcopy
 from typing import TYPE_CHECKING, Any, cast
 
@@ -995,11 +995,6 @@ class PPOTrainer:
             trace_observer = getattr(self, "_rollout_trace_observer", None)
             with (
                 stats_tracker.record_timing("rollout"),
-                (
-                    trace_observer.active_step()
-                    if trace_observer is not None
-                    else nullcontext()
-                ),
                 perf_tracer.trace_scope(
                     "train.rollout",
                     category=Category.COMPUTE,

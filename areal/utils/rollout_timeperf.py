@@ -5,11 +5,7 @@
 from __future__ import annotations
 
 import threading
-import time
-from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
-from contextvars import ContextVar
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -20,23 +16,6 @@ from areal.experimental.openai.proxy.session_trace import (
 )
 
 ROLLOUT_TRACE_COLLECT_INTERVAL_SECONDS = 60.0
-
-step_phase_recorder: ContextVar[Callable[[str, float, float], None] | None] = (
-    ContextVar("step_phase_recorder", default=None)
-)
-
-
-@contextmanager
-def track_step_phase(phase: str) -> Iterator[None]:
-    recorder = step_phase_recorder.get()
-    if recorder is None:
-        yield
-        return
-    started_at = time.time()
-    try:
-        yield
-    finally:
-        recorder(phase, started_at, time.time())
 
 
 @dataclass
@@ -93,33 +72,20 @@ class SessionTiming:
             phase = "generate_pending" if server_generate else "generate"
             boundaries.append((self.generate_started_at, phase, 1))
         for (phase, _, start), end in self.phase_intervals.items():
-            if phase == "server_generate":
-                if not server_generate or end is None:
-                    continue
-                phase = "generate"
-            boundaries.append((start, phase, 1))
-            if end is not None:
-                boundaries.append((end, phase, -1))
+            if phase != "server_generate" or not server_generate or end is None:
+                continue
+            boundaries.append((start, "generate", 1))
+            boundaries.append((end, "generate", -1))
         return boundaries
 
     @staticmethod
-    def category(
-        values: dict[str, int], *, prefer_server_generate: bool = False
-    ) -> str | None:
+    def category(values: dict[str, int]) -> str | None:
         if values.get("session", 0) <= 0:
             return None
-        if prefer_server_generate and values.get("generate", 0) > 0:
+        if values.get("generate", 0) > 0:
             return "generate"
-        for phase in (
-            "pre_process",
-            "post_process",
-            "schedule_requests",
-            "data_collect",
-            "generate",
-            "generate_pending",
-        ):
-            if values.get(phase, 0) > 0:
-                return phase
+        if values.get("generate_pending", 0) > 0:
+            return "generate_pending"
         return "other"
 
 
@@ -127,12 +93,8 @@ class RolloutTraceObserver:
     """Poll proxy events and attribute step rollout wall time by phase."""
 
     PHASES = (
-        "schedule_requests",
-        "pre_process",
         "generate",
         "generate_pending",
-        "post_process",
-        "data_collect",
         "other",
     )
 
@@ -149,7 +111,6 @@ class RolloutTraceObserver:
         self.use_sglang_server_timing = use_sglang_server_timing
         self._cursors = dict.fromkeys(self.proxy_addrs, 0)
         self._sessions: dict[tuple[str, str], SessionTiming] = {}
-        self._controller_intervals: list[tuple[str, float, float]] = []
         self._lock = threading.Lock()
         self._poll_lock = threading.Lock()
         self._poll_condition = threading.Condition()
@@ -160,24 +121,6 @@ class RolloutTraceObserver:
         self._last_poll_succeeded = False
         self._thread: threading.Thread | None = None
         self._unreliable = False
-
-    @contextmanager
-    def active_step(self):
-        token = step_phase_recorder.set(self.record_controller_interval)
-        try:
-            yield
-        finally:
-            step_phase_recorder.reset(token)
-
-    def record_controller_interval(
-        self, phase: str, started_at: float, ended_at: float
-    ) -> None:
-        if phase not in {"schedule_requests", "data_collect"}:
-            raise ValueError(f"Unsupported controller rollout phase: {phase}")
-        if ended_at <= started_at:
-            return
-        with self._lock:
-            self._controller_intervals.append((phase, started_at, ended_at))
 
     def start(self) -> None:
         if self._thread is not None:
@@ -316,18 +259,6 @@ class RolloutTraceObserver:
                 )
                 if at <= ended_at
             ]
-            for index, (phase, start, end) in enumerate(self._controller_intervals):
-                if start >= ended_at or end <= started_at:
-                    continue
-                key = ("__rollout_controller__", str(index))
-                boundaries.extend(
-                    (
-                        (start, key, "session", 1),
-                        (start, key, phase, 1),
-                        (end, key, phase, -1),
-                        (end, key, "session", -1),
-                    )
-                )
         boundaries.sort(key=lambda item: item[0])
         state: dict[tuple[str, str], dict[str, int]] = {}
         counts = dict.fromkeys(self.PHASES, 0)
@@ -347,13 +278,9 @@ class RolloutTraceObserver:
             if not phase:
                 break
             values = state.setdefault(key, {})
-            before = SessionTiming.category(
-                values, prefer_server_generate=self.use_sglang_server_timing
-            )
+            before = SessionTiming.category(values)
             values[phase] = values.get(phase, 0) + delta
-            after = SessionTiming.category(
-                values, prefer_server_generate=self.use_sglang_server_timing
-            )
+            after = SessionTiming.category(values)
             if before is not None:
                 counts[before] -= 1
             if after is not None:
@@ -377,11 +304,6 @@ class RolloutTraceObserver:
     def prune_completed(self, before: float) -> None:
         """Drop sessions that cannot affect a future rollout window."""
         with self._lock:
-            self._controller_intervals = [
-                interval
-                for interval in self._controller_intervals
-                if interval[2] > before
-            ]
             for key, session in tuple(self._sessions.items()):
                 if session.ended_at is not None and session.ended_at <= before:
                     del self._sessions[key]

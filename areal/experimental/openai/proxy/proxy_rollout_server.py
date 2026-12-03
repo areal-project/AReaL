@@ -34,11 +34,7 @@ from areal.experimental.openai.anthropic import (
     translate_anthropic_response,
     translate_anthropic_stream,
 )
-from areal.experimental.openai.client import (
-    ArealOpenAI,
-    ContextLengthExceededError,
-    rollout_request_phase,
-)
+from areal.experimental.openai.client import ArealOpenAI, ContextLengthExceededError
 from areal.experimental.openai.tool_call_parser import InvalidToolCallError
 from areal.experimental.openai.types import InteractionWithTokenLogpReward
 from areal.infra.processor_cache import ProcessorCacheRegistry
@@ -1360,50 +1356,11 @@ async def _call_client_create(
 
     trace = _session_trace
     session_uuid = session_data.sglang_request_ids.session_uuid
-    phase_token = None
-    phase_name = "pre_process"
-    phase_started_at = 0.0
-    phase_source_id = ""
+    generating_transferred = False
     session_data.begin_model_request()
     try:
         if trace is not None:
-            phase_started_at = time.time()
-            phase_source_id = uuid.uuid4().hex
-            trace.record_phase(
-                session_uuid,
-                phase_name,
-                phase_started_at,
-                None,
-                source_id=phase_source_id,
-            )
-
-            def transition_phase(next_phase: str) -> None:
-                nonlocal phase_name, phase_started_at
-                now = time.time()
-                if phase_name in {"pre_process", "post_process"}:
-                    trace.record_phase(
-                        session_uuid,
-                        phase_name,
-                        phase_started_at,
-                        now,
-                        source_id=phase_source_id,
-                    )
-                elif phase_name == "generate":
-                    trace.end_generate(session_uuid)
-                phase_name = next_phase
-                phase_started_at = now
-                if next_phase == "generate":
-                    trace.begin_generate(session_uuid)
-                elif next_phase == "post_process":
-                    trace.record_phase(
-                        session_uuid,
-                        next_phase,
-                        now,
-                        None,
-                        source_id=phase_source_id,
-                    )
-
-            phase_token = rollout_request_phase.set(transition_phase)
+            trace.begin_generate(session_uuid)
         client_kwargs: dict[str, Any] = {
             "areal_cache": session_data.completions,
             **kwargs,
@@ -1419,15 +1376,22 @@ async def _call_client_create(
         if inspect.isasyncgen(result):
 
             async def traced_stream():
-                with (
-                    request_ids.activate() if request_ids is not None else nullcontext()
-                ):
-                    async with backend_session(
-                        _engine, session_data.backend_session_id, close=False
+                try:
+                    with (
+                        request_ids.activate()
+                        if request_ids is not None
+                        else nullcontext()
                     ):
-                        async for item in result:
-                            yield item
+                        async with backend_session(
+                            _engine, session_data.backend_session_id, close=False
+                        ):
+                            async for item in result:
+                                yield item
+                finally:
+                    if trace is not None:
+                        trace.end_generate(session_uuid)
 
+            generating_transferred = True
             return traced_stream()
         return result
     except asyncio.CancelledError:
@@ -1489,18 +1453,8 @@ async def _call_client_create(
         logger.exception("AReaL client request failed")
         raise HTTPException(status_code=500, detail=f"{type(e).__name__}: {e}")
     finally:
-        if phase_token is not None:
-            rollout_request_phase.reset(phase_token)
-            if phase_name in {"pre_process", "post_process"}:
-                trace.record_phase(
-                    session_uuid,
-                    phase_name,
-                    phase_started_at,
-                    time.time(),
-                    source_id=phase_source_id,
-                )
-            elif phase_name == "generate":
-                trace.end_generate(session_uuid)
+        if trace is not None and not generating_transferred:
+            trace.end_generate(session_uuid)
         session_data.end_model_request()
 
 

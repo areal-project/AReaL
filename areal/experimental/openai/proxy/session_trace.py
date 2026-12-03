@@ -104,12 +104,8 @@ class ProxySessionTrace:
         source_id: str | None = None,
         **metadata: int | str | None,
     ) -> bool:
-        """Record a local proxy processing span or SGLang server generation interval."""
-        if phase not in {
-            "pre_process",
-            "post_process",
-            "server_generate",
-        }:
+        """Record an SGLang server generation interval."""
+        if phase != "server_generate":
             return False
         with self._lock:
             if session_uuid not in self._active_sessions:

@@ -26,34 +26,19 @@ def _observer() -> RolloutTraceObserver:
 
 
 def test_attribute_step_concurrent_sessions_splits_wall_time_by_active_count():
-    """Two generating sessions and one post_process session split 60s as 40/20."""
+    """Two generating sessions and one non-generating session split 60s as 40/20."""
     observer = _observer()
-    for session_id, phase in (
-        ("a", "generate"),
-        ("b", "generate"),
-        ("c", "post_process"),
-    ):
+    for session_id, generating in (("a", True), ("b", True), ("c", False)):
         session = SessionTiming(session_id)
         session.apply({"kind": "session_start", "at": 0.0})
-        if phase == "generate":
+        if generating:
             session.apply({"kind": "generate_start", "at": 0.0})
-        else:
-            session.apply(
-                {
-                    "kind": "phase_interval",
-                    "at": 0.0,
-                    "phase": "post_process",
-                    "started_at": 0.0,
-                    "ended_at": 60.0,
-                }
-            )
         observer._sessions[("proxy", session_id)] = session
 
     result = observer.attribute_step(0.0, 60.0, 60.0)
 
     assert result["generate"] == pytest.approx(40.0)
-    assert result["post_process"] == pytest.approx(20.0)
-    assert result["other"] == pytest.approx(0.0)
+    assert result["other"] == pytest.approx(20.0)
     assert sum(result.values()) == pytest.approx(60.0)
 
 
@@ -86,40 +71,6 @@ def test_attribute_step_sglang_mode_uses_only_server_generate_intervals():
     assert sum(result.values()) == pytest.approx(60.0)
 
 
-def test_attribute_step_sglang_report_wins_over_overlapping_client_phase():
-    """A delayed proxy phase event cannot hide a completed server interval."""
-    observer = _observer()
-    observer.use_sglang_server_timing = True
-    session = SessionTiming("a")
-    session.apply({"kind": "session_start", "at": 0.0})
-    session.apply(
-        {
-            "kind": "phase_interval",
-            "at": 60.0,
-            "phase": "pre_process",
-            "started_at": 0.0,
-            "ended_at": 60.0,
-        }
-    )
-    session.apply(
-        {
-            "kind": "phase_interval",
-            "at": 40.0,
-            "phase": "server_generate",
-            "started_at": 10.0,
-            "ended_at": 40.0,
-            "source_id": "a:1.1",
-        }
-    )
-    session.apply({"kind": "session_end", "at": 60.0})
-    observer._sessions[("proxy", "a")] = session
-
-    result = observer.attribute_step(0.0, 60.0, 60.0)
-
-    assert result["generate"] == pytest.approx(30.0)
-    assert result["pre_process"] == pytest.approx(30.0)
-
-
 def test_attribute_step_clips_sessions_and_assigns_unobserved_time_to_other():
     """Only explicit intervals inside the trainer's rollout scope are counted."""
     observer = _observer()
@@ -128,13 +79,6 @@ def test_attribute_step_clips_sessions_and_assigns_unobserved_time_to_other():
         {"kind": "session_start", "at": -20.0},
         {"kind": "generate_start", "at": -10.0},
         {"kind": "generate_end", "at": 20.0},
-        {
-            "kind": "phase_interval",
-            "at": 20.0,
-            "phase": "post_process",
-            "started_at": 20.0,
-            "ended_at": 40.0,
-        },
         {"kind": "session_end", "at": 50.0},
     ):
         session.apply(event)
@@ -143,23 +87,26 @@ def test_attribute_step_clips_sessions_and_assigns_unobserved_time_to_other():
     result = observer.attribute_step(0.0, 60.0, 61.0)
 
     assert result["generate"] == pytest.approx(61.0 / 3.0)
-    assert result["post_process"] == pytest.approx(61.0 / 3.0)
-    assert result["other"] == pytest.approx(61.0 / 3.0)
+    assert result["other"] == pytest.approx(61.0 * 2.0 / 3.0)
     assert sum(result.values()) == pytest.approx(61.0)
 
 
 def test_proxy_trace_deduplicates_phase_intervals():
-    """Repeated reporting of the same phase interval does not create duplicates."""
+    """Repeated reporting of the same server_generate interval does not duplicate."""
     trace = ProxySessionTrace()
     session_uuid = trace.start_session("session")
     trace.begin_generate(session_uuid)
     trace.end_generate(session_uuid)
-    assert trace.record_phase(session_uuid, "pre_process", 10.0, None, source_id="1")
-    assert trace.record_phase(session_uuid, "pre_process", 10.0, None, source_id="1")
-    assert trace.record_phase(session_uuid, "pre_process", 10.0, 20.0, source_id="1")
+    assert trace.record_phase(
+        session_uuid, "server_generate", 10.0, 20.0, source_id="1"
+    )
+    assert trace.record_phase(
+        session_uuid, "server_generate", 10.0, 20.0, source_id="1"
+    )
+    assert not trace.record_phase(session_uuid, "pre_process", 10.0, 20.0)
     events = trace.events_after(0)["events"]
 
-    assert sum(event["kind"] == "phase_interval" for event in events) == 2
+    assert sum(event["kind"] == "phase_interval" for event in events) == 1
     assert events[-1]["ended_at"] == 20.0
 
 
@@ -178,14 +125,6 @@ def test_poll_keeps_reused_session_ids_until_pruned(monkeypatch):
         {"kind": "generate_start", "at": 0, "session_uuid": "old"},
         {"kind": "session_end", "at": 8, "session_uuid": "old"},
         {"kind": "session_start", "at": 8, "session_uuid": "new"},
-        {
-            "kind": "phase_interval",
-            "at": 10,
-            "session_uuid": "new",
-            "phase": "post_process",
-            "started_at": 8,
-            "ended_at": 10,
-        },
     ]
     batch = {
         "events": [dict(event, session_id="task") for event in events],
@@ -196,7 +135,7 @@ def test_poll_keeps_reused_session_ids_until_pruned(monkeypatch):
     observer = RolloutTraceObserver(["http://proxy"], "key", Mock())
     assert observer.poll_once()
     result = observer.attribute_step(0, 10, 10)
-    assert (result["generate"], result["post_process"]) == (8, 2)
+    assert (result["generate"], result["other"]) == (8, 2)
     assert {session.session_id for session in observer._sessions.values()} == {"task"}
     observer.prune_completed(8)
     assert list(observer._sessions) == [("http://proxy", "new")]
@@ -211,12 +150,12 @@ def test_proxy_trace_rejects_late_events_for_ended_uuid():
     trace.begin_generate(new)
     cursor = trace.events_after(0)["next_cursor"]
 
-    assert not trace.record_phase(old, "post_process", 1, 2)
+    assert not trace.record_phase(old, "server_generate", 1, 2)
     trace.begin_generate(old)
     trace.end_generate(old)
     trace.end_session(old)
     assert trace.events_after(cursor)["events"] == []
-    assert trace.record_phase(new, "post_process", 1, 2, backend=None)
+    assert trace.record_phase(new, "server_generate", 1, 2, backend=None)
     trace.end_generate(new)
     trace.end_session(new)
     events = trace.events_after(0)["events"]
@@ -379,19 +318,16 @@ def test_trainer_commits_deferred_rollout_breakdown(monkeypatch, awex, sglang):
         assert "timeperf/rollout/generate_pending" not in stats
 
 
-def test_pending_generate_yields_to_explicit_and_measured_intervals():
+def test_pending_generate_yields_to_measured_server_generate():
     observer = _observer()
     observer.use_sglang_server_timing = True
     session = SessionTiming("public", started_at=0, generate_started_at=0)
-    session.phase_intervals = {
-        ("pre_process", "sibling", 2): 7,
-        ("server_generate", "rid", 5): 8,
-    }
+    session.phase_intervals = {("server_generate", "rid", 5): 8}
     observer._sessions[("proxy", "uuid")] = session
     result = observer.attribute_step(0, 10, 10)
-    assert result["pre_process"] == 3
     assert result["generate"] == 3
-    assert result["generate_pending"] == 4
+    assert result["generate_pending"] == 7
+    assert result["other"] == 0
     assert sum(result.values()) == 10
 
 
