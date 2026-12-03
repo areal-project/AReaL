@@ -616,8 +616,9 @@ async def test_slow_job_cleanup_is_bounded_and_preserves_cancellation(monkeypatc
 @pytest.mark.parametrize(
     "cancel_again", [False, True], ids=["prune", "prune-and-timeout"]
 )
+@pytest.mark.parametrize("recovery_enabled", [False, True])
 async def test_cancel_during_launch_recovers_only_the_live_job(
-    late_status, cancel_again
+    late_status, cancel_again, recovery_enabled
 ):
     """A second cancellation must not lose an accepted launch's late receipt."""
     entered = asyncio.Event()
@@ -641,6 +642,7 @@ async def test_cancel_during_launch_recovers_only_the_live_job(
         )
 
     client = _client()
+    client.group_recovery_enabled = recovery_enabled
     client.timeout = 0.1
     client.request_retries = 3
     async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as http:
