@@ -56,6 +56,8 @@ def build(tmp_path, monkeypatch):
             econfig={"arena_streams": [{"name": "test", "stream_id": "s"}]},
             recovery_directory=str(tmp_path),
         )
+        # Bound the receipt wait for the simulated, unresponsive launch POST.
+        agent.client.timeout = 0.1
         agent.group_recovery.interval = 0.005
         agent.group_recovery.max_backoff = 0.01
         agent.persist_episode_result = AsyncMock()

@@ -1214,7 +1214,9 @@ class ArenaOpenAPIClient:
             for attempt in range(3):
                 try:
                     if _launch:
-                        response = await self._post_launch(client, url, _on_launch_success, **kwargs)
+                        response = await self._post_launch(
+                            client, url, _on_launch_success, **kwargs
+                        )
                     else:
                         response = await client.request(method, url, **kwargs)
                 except httpx.RequestError as exc:
