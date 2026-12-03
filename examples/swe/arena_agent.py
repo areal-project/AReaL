@@ -42,9 +42,6 @@ from areal.experimental.openai.finalization import (
     ResponseValidationPolicy,
     response_validator_for_policy,
 )
-from areal.experimental.openai.proxy.session_trace import (
-    RL_SESSION_TRACE_PHASE_PATHNAME,
-)
 from areal.experimental.openai.proxy.workflow import HARNESS_OUTCOME_METRIC_CODES
 from areal.experimental.openai.tool_call_parser import InvalidToolCallError
 from areal.infra import workflow_context
@@ -53,7 +50,6 @@ from areal.utils import logging, stats_tracker
 from areal.utils.dynamic_import import import_from_string
 from areal.utils.errors import ModelExecutionTimeoutError
 from areal.utils.rollout_metrics import get_arena_stream_name
-from areal.utils.rollout_timeperf import ROLLOUT_TRACE_COLLECT_INTERVAL_SECONDS
 
 logger = logging.getLogger("ArenaStreamAgent")
 
@@ -534,45 +530,6 @@ class ArenaStreamAgentWorkflow(ScopedRolloutWorkflow):
     """Launch an Arena online task and use its returned reward for RL."""
 
     training_kwargs = staticmethod(training_kwargs)
-
-    async def _publish_arena_trace(
-        self,
-        task_id: str,
-        proxy_base_url: str,
-        proxy_api_key: str,
-        client: httpx.AsyncClient,
-    ) -> None:
-        """Publish only Arena reward intervals with explicit event timestamps."""
-        try:
-            trace = await self.client.get_task_trace_async(task_id, client=client)
-            for interval in self.client.reward_phase_intervals(trace):
-                response = await client.post(
-                    f"{proxy_base_url.rstrip('/')}/{RL_SESSION_TRACE_PHASE_PATHNAME}",
-                    json=interval,
-                    headers={"Authorization": f"Bearer {proxy_api_key}"},
-                    timeout=5.0,
-                )
-                response.raise_for_status()
-        except Exception:
-            # Tracing must never change the task outcome. The unknown time is
-            # assigned to other by the controller.
-            logger.debug(
-                "Arena reward trace unavailable for task_id=%s", task_id, exc_info=True
-            )
-
-    async def _monitor_arena_trace(
-        self,
-        task_id: str,
-        proxy_base_url: str,
-        proxy_api_key: str,
-        client: httpx.AsyncClient,
-        interval_seconds: float,
-    ) -> None:
-        while True:
-            await self._publish_arena_trace(
-                task_id, proxy_base_url, proxy_api_key, client
-            )
-            await asyncio.sleep(interval_seconds)
 
     _SYSTEM_FAILURE_STATUSES = ArenaOpenAPIClient.FAILED_TASK_STATUSES - {
         "HARNESS_FAILED",
@@ -2107,11 +2064,6 @@ class ArenaStreamAgentWorkflow(ScopedRolloutWorkflow):
         ).strip()
         proxy_session_token = str(extra_kwargs.get("proxy_session_token") or "").strip()
         worker_runtime = extra_kwargs.get("worker_runtime")
-        agent_config = getattr(getattr(worker_runtime, "config", None), "agent", None)
-        rollout_trace_config = getattr(agent_config, "rollout_trace", None)
-        rollout_trace_enabled = bool(
-            rollout_trace_config is not None and rollout_trace_config.enabled
-        )
         get_version = getattr(worker_runtime, "get_version", None)
         # Snapshot the rollout weight version before asynchronous setup can advance
         # it. Arena's metadata values must be strings.
@@ -2162,24 +2114,13 @@ class ArenaStreamAgentWorkflow(ScopedRolloutWorkflow):
         client = arena_http_client or httpx.AsyncClient(timeout=self.timeout)
         launch_recorded = False
         launched_task_id: str | None = None
-        trace_monitor_task: asyncio.Task[None] | None = None
 
         def record_launch_success(task_id: str | None) -> None:
-            nonlocal launch_recorded, launched_task_id, trace_monitor_task
+            nonlocal launch_recorded, launched_task_id
             launched_task_id = task_id
             if not launch_recorded:
                 _record_arena_metrics(**{"arena/launch_success": 1.0})
                 launch_recorded = True
-            if rollout_trace_enabled and task_id and trace_monitor_task is None:
-                trace_monitor_task = asyncio.create_task(
-                    self._monitor_arena_trace(
-                        task_id,
-                        str(proxy_base_url),
-                        str(proxy_api_key),
-                        client,
-                        ROLLOUT_TRACE_COLLECT_INTERVAL_SECONDS,
-                    )
-                )
 
         async def audit_incomplete_task(status: str) -> None:
             if not launched_task_id:
@@ -2482,20 +2423,6 @@ class ArenaStreamAgentWorkflow(ScopedRolloutWorkflow):
             _record_arena_metrics(**{"arena/terminal_success": 1.0})
             _record_arena_metrics(**{"arena/call_success": 1.0})
         finally:
-            if trace_monitor_task is not None:
-                trace_monitor_task.cancel()
-                with suppress(asyncio.CancelledError):
-                    try:
-                        await trace_monitor_task
-                    except Exception:
-                        logger.debug("Arena trace monitor stopped", exc_info=True)
-            if rollout_trace_enabled and launched_task_id:
-                await self._publish_arena_trace(
-                    launched_task_id,
-                    str(proxy_base_url),
-                    str(proxy_api_key),
-                    client,
-                )
             if registration_keepalive is not None:
                 # Stop renewal/restoration before DELETE, including cancellation,
                 # so the background task cannot resurrect a finished route.
