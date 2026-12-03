@@ -411,6 +411,14 @@ class BatchTaskDispatcher(Generic[TInput, TResult]):
             if self._thread_exception is None:
                 self._thread_exception = exc
 
+    def fail(self, exc: Exception) -> None:
+        """Wake producers and consumers with the first infrastructure failure."""
+        self._set_thread_exception(exc)
+        with self._input_cv:
+            self._input_cv.notify_all()
+        with self._result_cv:
+            self._result_cv.notify_all()
+
     def _check_thread_exception(self):
         """Check if any background thread has failed and raise if so."""
         with self._thread_exception_lock:
@@ -683,9 +691,9 @@ class BatchTaskDispatcher(Generic[TInput, TResult]):
                     self.health_check()
                 if terminal_error is not None:
                     raise terminal_error
+                self._check_thread_exception()
                 if len(self._pending_results) >= count:
                     break
-                self._check_thread_exception()
 
                 elapsed = time.perf_counter() - start_time
                 remaining = timeout - elapsed
@@ -745,9 +753,9 @@ class BatchTaskDispatcher(Generic[TInput, TResult]):
                         raise terminal_error
                 if self.health_check is not None:
                     self.health_check()
+                self._check_thread_exception()
                 if task_id in self._pending_results:
                     break
-                self._check_thread_exception()
 
                 elapsed = time.perf_counter() - start_time
                 remaining = timeout - elapsed
