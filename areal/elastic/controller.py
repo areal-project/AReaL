@@ -39,6 +39,7 @@ from .primitives import (
     TransitionPlan,
     YieldMode,
     allocate_contiguous_slots,
+    validate_transition_plan,
 )
 
 logger = logging.getLogger("ElasticController")
@@ -677,8 +678,15 @@ class ElasticController:
     # -- ScheduleExecutor & Background Control Loop -------------------------
 
     def submit_plan(self, plan: TransitionPlan) -> bool:
+        if not plan.stages:
+            return False
+        validate_transition_plan(
+            plan,
+            gpu_pool=len(self.primitives.pool_slots),
+            gpus_per_node=self.primitives.gpus_per_node,
+        )
         with self.lock:
-            if self._running_schedule is not None or not plan.stages:
+            if self._running_schedule is not None:
                 return False
             self.rollout_target_backend = plan.target_rollout
             self._running_schedule = RunningSchedule(plan=plan)
@@ -808,8 +816,11 @@ class ElasticController:
             return None
         plan = self.policy.plan(s_t, self.profiles, signal)
         if plan is not None and plan.stages:
-            self.submit_plan(plan)
-            return plan
+            try:
+                if self.submit_plan(plan):
+                    return plan
+            except ValueError as exc:
+                logger.warning("Rejected invalid TransitionPlan: %s", exc)
         return None
 
     def _control_loop(self) -> None:

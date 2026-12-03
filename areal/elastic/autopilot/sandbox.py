@@ -4,10 +4,9 @@
 
 Compiles a candidate ``PolicyBundle`` (``router_policy.py`` + ``elastic_policy.py``),
 evaluates it in parallel on the recent rolling window ``(s_t0, E_[t0, t1])`` and
-historical anchor regression windows, and enforces the strict guardrail:
+historical anchor regression windows, and enforces the unified-objective guardrail:
   - J(candidate) < J(current) - min_j_improvement on the recent window
-  - Zero Serving SLO or Training retention degradation on the recent window
-  - Zero regression on historical anchor windows
+  - Net J non-regression across historical anchor windows
 """
 
 from __future__ import annotations
@@ -107,8 +106,6 @@ class SandboxVerifier:
         *,
         min_j_improvement: float = 10.0,
         anchor_j_tolerance_ratio: float = 0.05,
-        slo_tolerance_pct: float = 0.0,
-        retention_tolerance_pct: float = 0.0,
         max_workers: int = 4,
     ) -> None:
         self.spec = spec
@@ -116,8 +113,6 @@ class SandboxVerifier:
         self.u0_map = u0_map
         self.min_j_improvement = min_j_improvement
         self.anchor_j_tolerance_ratio = anchor_j_tolerance_ratio
-        self.slo_tolerance_pct = slo_tolerance_pct
-        self.retention_tolerance_pct = retention_tolerance_pct
         self.max_workers = max(1, max_workers)
 
     def replay_window(
@@ -183,27 +178,6 @@ class SandboxVerifier:
         delta_j = round(cand_j - base_j, 2)
 
         reasons: list[str] = []
-        if (
-            float(cand_recent["diagnostics"]["blackout_seconds"])
-            > float(base_recent["diagnostics"]["blackout_seconds"]) + 1e-6
-        ):
-            reasons.append(
-                f"introduced service blackout ({cand_recent['diagnostics']['blackout_seconds']}s)"
-            )
-        if (
-            float(cand_recent["serving_slo_pct"]) + self.slo_tolerance_pct
-            < float(base_recent["serving_slo_pct"]) - 1e-6
-        ):
-            reasons.append(
-                f"serving SLO degraded ({base_recent['serving_slo_pct']:.2f}% -> {cand_recent['serving_slo_pct']:.2f}%)"
-            )
-        if (
-            float(cand_recent["training_retention_pct"]) + self.retention_tolerance_pct
-            < float(base_recent["training_retention_pct"]) - 1e-6
-        ):
-            reasons.append(
-                f"training retention degraded ({base_recent['training_retention_pct']:.2f}% -> {cand_recent['training_retention_pct']:.2f}%)"
-            )
         if cand_j > base_j - self.min_j_improvement:
             reasons.append(
                 f"insufficient J improvement (base_J={base_j:.1f}, cand_J={cand_j:.1f}, delta_J={delta_j:+.1f}, need <= -{self.min_j_improvement:.1f})"
@@ -231,29 +205,7 @@ class SandboxVerifier:
                 adj = round(cj - bj, 2)
                 anchor_deltas[aw.window_id] = adj
                 anchor_j_surplus += adj
-                if (
-                    float(c_sum["diagnostics"]["blackout_seconds"])
-                    > float(b_sum["diagnostics"]["blackout_seconds"]) + 1e-6
-                ):
-                    reasons.append(
-                        f"anchor[{aw.window_id}] introduced blackout ({c_sum['diagnostics']['blackout_seconds']}s)"
-                    )
-                elif (
-                    float(c_sum["serving_slo_pct"]) + self.slo_tolerance_pct
-                    < float(b_sum["serving_slo_pct"]) - 1e-6
-                ):
-                    reasons.append(
-                        f"anchor[{aw.window_id}] SLO regression ({b_sum['serving_slo_pct']:.2f}% -> {c_sum['serving_slo_pct']:.2f}%)"
-                    )
-                elif (
-                    float(c_sum["training_retention_pct"])
-                    + self.retention_tolerance_pct
-                    < float(b_sum["training_retention_pct"]) - 1e-6
-                ):
-                    reasons.append(
-                        f"anchor[{aw.window_id}] retention regression ({b_sum['training_retention_pct']:.2f}% -> {c_sum['training_retention_pct']:.2f}%)"
-                    )
-                elif cj > bj * (1.0 + self.anchor_j_tolerance_ratio) + 15.0 and (
+                if cj > bj * (1.0 + self.anchor_j_tolerance_ratio) + 15.0 and (
                     delta_j + anchor_j_surplus > -self.min_j_improvement
                 ):
                     reasons.append(

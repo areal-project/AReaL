@@ -46,6 +46,7 @@ from areal.elastic.primitives import (
     TransitionPlan,
     YieldMode,
     allocate_contiguous_slots,
+    validate_transition_plan,
 )
 
 from .objective import EpisodeRecord, TraceLedger
@@ -63,6 +64,7 @@ class ReplicaRuntime:
     inner: ReplicaSimState
     generation: int = 0
     paused_until: float = 0.0
+    health_ready: bool = True
 
     @property
     def gpus(self) -> int:
@@ -515,16 +517,16 @@ class ReplaySimulator:
             pp,
             chosen,
             rc,
-            self.actor_version,
+            0,
             "WARMING",
             ReplicaSimState.for_config(rc),
+            health_ready=False,
         )
         self._assert_slot_invariants()
         self._sync_ledger()
         warm_s = (
             self.timings["rollout_warm_base_s"]
             + math.log2(max(1, needed)) * self.timings["rollout_group_doubling_s"]
-            + self._pub_seconds((rc,))
         )
         self._push(self.now + warm_s, "replica_warmed", rid)
         return rid
@@ -551,17 +553,36 @@ class ReplaySimulator:
         return self._try_complete_rebind()
 
     def _try_complete_rebind(self) -> bool:
-        active_reps = [r for r in self.replicas.values() if r.state == "ACTIVE"]
-        if active_reps:
-            if len({(r.tp, r.pp) for r in active_reps}) > 1:
+        if any(
+            r.state in {"DRAINING", "RELEASING"} or not r.health_ready
+            for r in self.replicas.values()
+        ):
+            self._pending_rebind_awex = True
+            return False
+        ready_reps = [
+            r
+            for r in self.replicas.values()
+            if r.health_ready and r.state in {"ACTIVE", "WARMING"}
+        ]
+        if ready_reps:
+            if len({(r.tp, r.pp) for r in ready_reps}) > 1:
                 self._pending_rebind_awex = True
                 return False
-            if any(r.version != self.actor_version for r in active_reps):
-                pub = self._pub_seconds((active_reps[0].rc,))
-                for r in active_reps:
+            if any(
+                r.state == "WARMING" or r.version != self.actor_version
+                for r in ready_reps
+            ):
+                pub = self._pub_seconds((ready_reps[0].rc,))
+                for r in ready_reps:
+                    r.state = "ACTIVE"
                     r.paused_until = max(r.paused_until, self.now + pub)
                     r.version = self.actor_version
                     self._push(r.paused_until, "replica_unpaused", r.rid)
+                self._sync_ledger()
+            else:
+                for r in ready_reps:
+                    r.state = "ACTIVE"
+                self.routing_dirty = True
         self.awex_state = "BOUND"
         self._pending_rebind_awex = False
         return True
@@ -628,7 +649,12 @@ class ReplaySimulator:
     # -- TransitionPlan Executor & Event Loop -------------------------------
 
     def submit_plan(self, plan: TransitionPlan) -> bool:
-        if self._running_schedule is not None or not plan.stages:
+        if not plan.stages:
+            return False
+        validate_transition_plan(
+            plan, gpu_pool=self.gpu_pool, gpus_per_node=self.gpus_per_node
+        )
+        if self._running_schedule is not None:
             return False
         self.rollout_target_str = plan.target_rollout
         self._running_schedule = RunningSchedule(plan=plan)
@@ -940,8 +966,7 @@ class ReplaySimulator:
                 elif kind == "replica_warmed":
                     rep = self.replicas.get(payload)
                     if rep is not None and rep.state == "WARMING":
-                        rep.state = "ACTIVE"
-                        self.routing_dirty = True
+                        rep.health_ready = True
                         if self._running_schedule is not None:
                             self._running_schedule.pending_warm_rids.discard(payload)
                         self._check_pending_rebind()

@@ -161,17 +161,30 @@ class ElasticPolicy:
             best_g, _, best_a, best_r = min(feasible)
         else:
             half = s_t.gpu_pool // 2
-            best_a = (
-                "megatron:d2t2p1c2"
-                if (half == 8 and plen >= 16384)
-                else ("megatron:d4t2p1c1" if half == 8 else "megatron:d4t2p1c2")
-            )
-            best_r = (
-                f"sglang:d{half // 4}t4p1"
-                if plen >= 16384
-                else f"sglang:d{half // 2}t2p1"
-            )
-            best_g = s_t.gpu_pool
+            if half >= 16:
+                best_a = (
+                    "megatron:d4t2p1c2"
+                    if (plen >= 16384 or s_t.batch_size < 8)
+                    else "megatron:d8t2p1c1"
+                )
+            elif half >= 8:
+                best_a = (
+                    "megatron:d2t2p1c2"
+                    if (plen >= 16384 or s_t.batch_size < 4)
+                    else "megatron:d4t2p1c1"
+                )
+            elif half >= 4 and s_t.batch_size >= 2:
+                best_a = "megatron:d2t2p1c1"
+            else:
+                best_a = s_t.actor_backend
+            a_gpus = ExecutionConfig(best_a, "sglang:d1t1p1").actor_gpus
+            rem = s_t.gpu_pool - a_gpus
+            r_tp = 4 if (plen >= 16384 and rem >= 4) else (2 if rem >= 2 else 1)
+            r_reps = rem // r_tp
+            if r_reps < 1:
+                return None
+            best_r = f"sglang:d{r_reps}t{r_tp}p1"
+            best_g = a_gpus + r_reps * r_tp
 
         if (best_a, best_r) == (s_t.actor_backend, s_t.rollout_target_backend):
             self._shrink_candidate = self._shrink_since = None

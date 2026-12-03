@@ -452,7 +452,7 @@ def build_prewarm_or_rolling_schedule(
         if batch_ret:
             stages.append(_remove_step(tuple(batch_ret), tau, barrier=True))
             sim_free += freed
-        add_n = max(1, min(batch_n, sim_free // rep_gpus))
+        add_n = max(1, min(needed_new, sim_free // rep_gpus))
         stages.append(_add_step(add_n, t_tp, t_pp))
         needed_new -= add_n
         sim_free = max(0, sim_free - add_n * rep_gpus)
@@ -621,11 +621,51 @@ def build_stop_the_world_schedule(
                 "rebind_awex",
                 lambda p: None if p.rebind_awex() else (),
                 waits_rebind=True,
-                barrier=False,
+                barrier=True,
             ),
         ),
         reason="stop_the_world",
     )
+
+
+def validate_transition_plan(
+    plan: TransitionPlan, gpu_pool: int, gpus_per_node: int
+) -> None:
+    """Reject over-capacity or node-infeasible plans before mutating live/replay state."""
+    from .modeling.workload import ExecutionConfig
+
+    t_exec = ExecutionConfig(plan.target_actor, plan.target_rollout)
+    total_target = t_exec.actor_gpus + t_exec.rollout_gpus
+    if total_target > gpu_pool:
+        raise ValueError(
+            f"TransitionPlan ({plan.target_actor}, {plan.target_rollout}) requires "
+            f"{total_target} GPUs > gpu_pool={gpu_pool}"
+        )
+    _, a_tp, _, a_cp = t_exec.actor_parallel
+    if a_tp * a_cp > gpus_per_node:
+        raise ValueError(
+            f"Target Actor {plan.target_actor} intra-node width {a_tp * a_cp} > gpus_per_node={gpus_per_node}"
+        )
+    if t_exec.rollout_pp == 1 and t_exec.rollout_tp > gpus_per_node:
+        raise ValueError(
+            f"Target Rollout {plan.target_rollout} TP={t_exec.rollout_tp} > gpus_per_node={gpus_per_node}"
+        )
+    full_pool = set(range(gpu_pool))
+    for stg in plan.stages:
+        if stg.required_free_gpus > gpu_pool or stg.intra_node_width > gpus_per_node:
+            raise ValueError(
+                f"Stage {stg.name!r} requires {stg.required_free_gpus} GPUs "
+                f"(intra={stg.intra_node_width}) exceeding pool={gpu_pool} / node={gpus_per_node}"
+            )
+        if stg.required_free_gpus > 0 and (
+            allocate_contiguous_slots(
+                full_pool, stg.required_free_gpus, gpus_per_node, stg.intra_node_width
+            )
+            is None
+        ):
+            raise ValueError(
+                f"Stage {stg.name!r} cannot pack {stg.required_free_gpus} contiguous slots on pool={gpu_pool}"
+            )
 
 
 class LivePrimitives:
@@ -702,7 +742,7 @@ class LivePrimitives:
             tp=tp,
             pp=pp,
             gpu_slots=list(chosen),
-            activate=(self.awex_state != "BOUND"),
+            activate=False,
         )
         self.replica_slots[instance_id] = chosen
         self._notify()
