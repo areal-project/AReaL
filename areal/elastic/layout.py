@@ -110,3 +110,58 @@ class ExecutionConfig:
     @property
     def rollout_gpus(self) -> int:
         return math.prod(self.rollout_parallel)
+
+
+def _tp_sizes(model, node: int) -> list[int]:
+    return [
+        tp
+        for tp in range(1, min(node, model.attention_heads) + 1)
+        if model.attention_heads % tp == 0
+        and (model.kv_heads % tp == 0 or tp % model.kv_heads == 0)
+    ]
+
+
+def legal_actor_candidates(s_t, profiles) -> list[str]:
+    from areal.elastic.modeling.profiles import actor_config_and_gpus
+
+    model = profiles.actor_model.model
+    current = parse_actor_parallel(s_t.actor_backend)
+    out = [s_t.actor_backend]
+    budget, node = s_t.gpu_pool - 1, s_t.gpus_per_node
+    tps = _tp_sizes(model, node)
+    for pp in range(1, min(budget, model.layers) + 1):
+        cfg, _ = actor_config_and_gpus(profiles, f"megatron:p{pp}")
+        max_dp = s_t.batch_size // (cfg.ppo_n_minibatches * cfg.minimum_microbatches)
+        for tp in tps:
+            if model.intermediate_size % tp or model.vocab_size % tp:
+                continue
+            for cp in range(1, node // tp + 1):
+                if node % (tp * cp):
+                    continue
+                for dp in range(1, min(budget // (tp * cp * pp), max_dp) + 1):
+                    if (dp, tp, pp, cp) != current:
+                        out.append(f"megatron:d{dp}t{tp}p{pp}c{cp}")
+    return out
+
+
+def legal_rollout_candidates(
+    s_t, profiles, cur_exec: ExecutionConfig
+) -> list[tuple[int, int, int]]:
+    model = profiles.rollout_model.model
+    cur_r = cur_exec.rollout_parallel
+    out = [cur_r]
+    budget, node = s_t.gpu_pool - 1, s_t.gpus_per_node
+    for tp in _tp_sizes(model, node):
+        for pp in range(1, min(budget // tp, model.layers) + 1):
+            if pp == 1 and node % tp:
+                continue
+            if not any(
+                pp % n == 0 and tp * (pp // n) <= min(node, s_t.gpu_pool - start)
+                for n, start in enumerate(range(0, s_t.gpu_pool, node), 1)
+            ):
+                continue
+            for reps in range(1, budget // (tp * pp) + 1):
+                cand = (reps, tp, pp)
+                if cand != cur_r:
+                    out.append(cand)
+    return out

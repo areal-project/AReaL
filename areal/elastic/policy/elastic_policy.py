@@ -9,8 +9,11 @@ from dataclasses import dataclass, field
 from itertools import count, cycle, islice
 from math import ceil
 
-from areal.elastic.layout import ExecutionConfig, parse_actor_parallel
-from areal.elastic.modeling.architecture import ModelShape
+from areal.elastic.layout import (
+    ExecutionConfig,
+    legal_actor_candidates,
+    legal_rollout_candidates,
+)
 from areal.elastic.modeling.profiles import LoadedProfiles, actor_config_and_gpus
 from areal.elastic.primitives import (
     ArrivalEvent,
@@ -23,64 +26,9 @@ from areal.elastic.primitives import (
     attach_awex_step,
     detach_awex_step,
     partition_rollout_delta,
-    validate_transition_plan,
 )
 from areal.elastic.replay.inputs import Turn
-
-
-def _tp_sizes(model: ModelShape, node: int) -> list[int]:
-    return [
-        tp
-        for tp in range(1, min(node, model.attention_heads) + 1)
-        if model.attention_heads % tp == 0
-        and (model.kv_heads % tp == 0 or tp % model.kv_heads == 0)
-    ]
-
-
-def _legal_actor_candidates(s_t: ClusterState, profiles: LoadedProfiles) -> list[str]:
-    model = profiles.actor_model.model
-    current = parse_actor_parallel(s_t.actor_backend)
-    out = [s_t.actor_backend]
-    budget, node = s_t.gpu_pool - 1, s_t.gpus_per_node
-    tps = _tp_sizes(model, node)
-    for pp in range(1, min(budget, model.layers) + 1):
-        cfg, _ = actor_config_and_gpus(profiles, f"megatron:p{pp}")
-        # DP shards may differ in size; each must supply its pipeline microbatches.
-        max_dp = s_t.batch_size // (cfg.ppo_n_minibatches * cfg.minimum_microbatches)
-        for tp in tps:
-            if model.intermediate_size % tp or model.vocab_size % tp:
-                continue
-            for cp in range(1, node // tp + 1):
-                if node % (tp * cp):
-                    continue
-                for dp in range(1, min(budget // (tp * cp * pp), max_dp) + 1):
-                    if (dp, tp, pp, cp) != current:
-                        out.append(f"megatron:d{dp}t{tp}p{pp}c{cp}")
-    return out
-
-
-def _legal_rollout_candidates(
-    s_t: ClusterState, profiles: LoadedProfiles, cur_exec: ExecutionConfig
-) -> list[tuple[int, int, int]]:
-    model = profiles.rollout_model.model
-    cur_r = cur_exec.rollout_parallel
-    out = [cur_r]
-    budget, node = s_t.gpu_pool - 1, s_t.gpus_per_node
-    for tp in _tp_sizes(model, node):
-        for pp in range(1, min(budget // tp, model.layers) + 1):
-            if pp == 1 and node % tp:
-                continue
-            # Each participating SGLang node hosts the same number of complete TP stages.
-            if not any(
-                pp % n == 0 and tp * (pp // n) <= min(node, s_t.gpu_pool - start)
-                for n, start in enumerate(range(0, s_t.gpu_pool, node), 1)
-            ):
-                continue
-            for reps in range(1, budget // (tp * pp) + 1):
-                cand = (reps, tp, pp)
-                if cand != cur_r:
-                    out.append(cand)
-    return out
+from areal.elastic.replay.simulator import simulate_candidate_plan
 
 
 def _arrivals_in_window(s_t: ClusterState, window_start: float) -> list[ArrivalEvent]:
@@ -200,17 +148,15 @@ class ElasticPolicy:
     sim_horizon_s: float = 300.0
     sim_budget: int = 16
     drain_tau_s: float = 0.0
-    mode: str = "adaptive"
     trigger_gate: WorkloadTrigger = field(default_factory=WorkloadTrigger)
 
     def trigger(self, s_t: ClusterState) -> TriggerSignal | None:
         return self.trigger_gate.observe(s_t)
 
     def _build_plan_for_target(
-        self, s_t: ClusterState, t_actor: str, t_rollout: str, arrival_rate: float
+        self, s_t: ClusterState, t_actor: str, t_rollout: str
     ) -> TransitionPlan:
         """Release or launch workers, then attach AWEX to the target layout."""
-        del arrival_rate
         t_exec = ExecutionConfig(t_actor, t_rollout)
         t_reps, t_tp, t_pp = t_exec.rollout_parallel
         _, a_tp, _, a_cp = t_exec.actor_parallel
@@ -276,35 +222,10 @@ class ElasticPolicy:
             t_actor, t_rollout, tuple(stages), reason="translate_primitives"
         )
 
-    def _simulate_plan(
-        self,
-        s_t: ClusterState,
-        profiles: LoadedProfiles,
-        episodes: list[dict],
-        spec: dict,
-        snapshot: BoundarySnapshot,
-        plan: TransitionPlan | None,
-    ) -> float:
-        from areal.elastic.policy.router_policy import route
-        from areal.elastic.replay.simulator import ReplaySimulator
-
-        sim = ReplaySimulator(
-            spec=spec,
-            episodes=episodes,
-            profiles=profiles,
-            router_fn=route,
-            snapshot=snapshot,
-        )
-        if plan is not None:
-            validate_transition_plan(plan, s_t.gpu_pool, s_t.gpus_per_node)
-            sim.submit_plan(plan)
-        summary = sim.run(until_time=s_t.now + self.sim_horizon_s)
-        return float(summary["goodput_per_gpu_h"])
-
     def plan(
         self, s_t: ClusterState, profiles: LoadedProfiles, signal: TriggerSignal
     ) -> TransitionPlan | None:
-        rate = signal.arrival_rate
+        del signal
         cur_exec = ExecutionConfig(s_t.actor_backend, s_t.rollout_target_backend)
 
         observed = sorted(
@@ -320,7 +241,7 @@ class ElasticPolicy:
             for ev in islice(cycle(observed), s_t.batch_size)
         )
         actors = []
-        for a_str in _legal_actor_candidates(s_t, profiles):
+        for a_str in legal_actor_candidates(s_t, profiles):
             cfg, gpus = actor_config_and_gpus(profiles, a_str)
             if not profiles.actor_model.estimate_batch(cfg, batch).infeasible:
                 actors.append((a_str, gpus))
@@ -334,7 +255,7 @@ class ElasticPolicy:
                 else f"sglang:d{reps}t{tp}p{pp}",
                 reps * tp * pp,
             )
-            for reps, tp, pp in _legal_rollout_candidates(s_t, profiles, cur_exec)
+            for reps, tp, pp in legal_rollout_candidates(s_t, profiles, cur_exec)
         ]
         for a_str, a_gpus in actors:
             for r_str, r_gpus in rollouts:
@@ -376,25 +297,10 @@ class ElasticPolicy:
                         "output_tokens": ev.output_tokens,
                     }
                 )
-        spec = {
-            "cluster": {
-                "gpu_pool": s_t.gpu_pool,
-                "gpus_per_node": s_t.gpus_per_node,
-            },
-            "runtime": {
-                "batch_size": s_t.batch_size,
-                "max_staleness": s_t.max_staleness,
-                "stage_timings": dict(s_t.stage_timings),
-            },
-            "objective": {
-                "ttft_seconds": s_t.ttft_slo,
-                "tpot_seconds": s_t.tpot_slo,
-                "k_serve": 0.0,
-                "k_train": 0.0,
-            },
-        }
         # Budget 1: evaluate current layout (stay) as baseline
-        best_score = self._simulate_plan(s_t, profiles, episodes, spec, snapshot, None)
+        best_score = simulate_candidate_plan(
+            s_t, profiles, episodes, snapshot, None, horizon_s=self.sim_horizon_s
+        )
         best_plan: TransitionPlan | None = None
         budget_left = max(0, self.sim_budget - 1)
         rng = random.Random(0)
@@ -409,9 +315,14 @@ class ElasticPolicy:
             tried.add((a_str, r_str))
             budget_left -= 1
             try:
-                cand_plan = self._build_plan_for_target(s_t, a_str, r_str, rate)
-                score = self._simulate_plan(
-                    s_t, profiles, episodes, spec, snapshot, cand_plan
+                cand_plan = self._build_plan_for_target(s_t, a_str, r_str)
+                score = simulate_candidate_plan(
+                    s_t,
+                    profiles,
+                    episodes,
+                    snapshot,
+                    cand_plan,
+                    horizon_s=self.sim_horizon_s,
                 )
             except ValueError:
                 return -1.0

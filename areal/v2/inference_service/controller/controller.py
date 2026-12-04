@@ -2611,10 +2611,8 @@ class RolloutControllerV2:
             online_kwargs.setdefault(
                 "drop_retry_orphans", self._agent_config.drop_retry_orphans
             )
+            online_kwargs.setdefault("export_style", self._agent_config.export_style)
             if self._agent_config.prm.enabled and self._agent_config.prm.scorers:
-                online_kwargs.setdefault(
-                    "export_style", self._agent_config.export_style
-                )
                 online_kwargs.setdefault("discount", self._agent_config.turn_discount)
             return InferenceServiceWorkflow(
                 controller=self,

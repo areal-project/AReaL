@@ -17,7 +17,7 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
-from .telemetry import ReplayWindow, WorkloadSignature
+from .trigger import ReplayWindow, WorkloadSignature
 
 
 @dataclass(frozen=True)

@@ -20,7 +20,7 @@ from typing import Any, Protocol, runtime_checkable
 from urllib.parse import urlsplit
 
 from .experience_pool import ExperienceEntry, PolicyBundle
-from .telemetry import BottleneckReport
+from .trigger import BottleneckReport
 
 SYSTEM_PROMPT = """You are AutoPilot, an expert systems policy synthesizer for Online Serving RL.
 Maximize completed episodes meeting both serving SLOs and retained by training per GPU-hour,

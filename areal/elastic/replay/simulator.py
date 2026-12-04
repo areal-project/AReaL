@@ -1124,3 +1124,46 @@ class ReplaySimulator:
             self.now = until_time
             self._sync_ledger()
         return self.ledger.summary(eval_horizon=until_time)
+
+
+def simulate_candidate_plan(
+    s_t: ClusterState,
+    profiles: LoadedProfiles,
+    episodes: list[dict],
+    snapshot: BoundarySnapshot,
+    plan: TransitionPlan | None,
+    *,
+    horizon_s: float,
+) -> float:
+    """Replay *plan* (or stay if ``None``) over *episodes* and return ``goodput_per_gpu_h``."""
+    from areal.elastic.policy.router_policy import route
+
+    spec = {
+        "cluster": {
+            "gpu_pool": s_t.gpu_pool,
+            "gpus_per_node": s_t.gpus_per_node,
+        },
+        "runtime": {
+            "batch_size": s_t.batch_size,
+            "max_staleness": s_t.max_staleness,
+            "stage_timings": dict(s_t.stage_timings),
+        },
+        "objective": {
+            "ttft_seconds": s_t.ttft_slo,
+            "tpot_seconds": s_t.tpot_slo,
+            "k_serve": 0.0,
+            "k_train": 0.0,
+        },
+    }
+    sim = ReplaySimulator(
+        spec=spec,
+        episodes=episodes,
+        profiles=profiles,
+        router_fn=route,
+        snapshot=snapshot,
+    )
+    if plan is not None:
+        validate_transition_plan(plan, s_t.gpu_pool, s_t.gpus_per_node)
+        sim.submit_plan(plan)
+    summary = sim.run(until_time=s_t.now + horizon_s)
+    return float(summary["goodput_per_gpu_h"])

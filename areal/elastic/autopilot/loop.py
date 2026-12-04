@@ -9,14 +9,14 @@ from time import perf_counter
 from typing import Any
 
 from .experience_pool import ExperiencePool, PolicyBundle
-from .sandbox import (
+from .proposer import BestOfNSynthesizer
+from .trigger import BottleneckReport, ReplayWindow, analyze_window_telemetry
+from .verifier import (
     CompiledPolicyBundle,
     GuardrailVerdict,
     SandboxVerifier,
     compile_policy_bundle,
 )
-from .synthesizer import BestOfNSynthesizer
-from .telemetry import BottleneckReport, ReplayWindow, analyze_window_telemetry
 
 
 @dataclass(frozen=True)

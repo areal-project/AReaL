@@ -4,24 +4,24 @@
 
 from .experience_pool import ExperienceEntry, ExperiencePool, PolicyBundle
 from .loop import AutoPilotLoop, EvolutionOutcome
-from .sandbox import (
-    CompiledPolicyBundle,
-    GuardrailVerdict,
-    SandboxVerifier,
-    compile_policy_bundle,
-)
-from .synthesizer import (
+from .proposer import (
     BestOfNSynthesizer,
     CandidateProposal,
     LLMClient,
     OpenAICompatibleClient,
     apply_policy_edits,
 )
-from .telemetry import (
+from .trigger import (
     BottleneckReport,
     ReplayWindow,
     WorkloadSignature,
     analyze_window_telemetry,
+)
+from .verifier import (
+    CompiledPolicyBundle,
+    GuardrailVerdict,
+    SandboxVerifier,
+    compile_policy_bundle,
 )
 
 __all__ = [

@@ -328,20 +328,9 @@ def run_benchmark(
     if not only_autopilot:
         methods = [
             ("fixed_initial", lambda: None),
-            ("stop_the_world", lambda: ElasticPolicy(mode="stop_the_world")),
-            (
-                "rolling_hard_abort_tau0",
-                lambda: ElasticPolicy(mode="fixed_tau", fixed_tau=0.0, wave_size=1),
-            ),
-            (
-                "rolling_pure_soft_tau_inf",
-                lambda: ElasticPolicy(mode="fixed_tau", fixed_tau=999.0, wave_size=1),
-            ),
-            (
-                "rolling_fixed_tau3s",
-                lambda: ElasticPolicy(mode="fixed_tau", fixed_tau=3.0, wave_size=1),
-            ),
-            ("adaptive_6prim", lambda: ElasticPolicy(mode="adaptive")),
+            ("elastic_tau0", lambda: ElasticPolicy(drain_tau_s=0.0)),
+            ("elastic_tau3", lambda: ElasticPolicy(drain_tau_s=3.0)),
+            ("elastic_soft", lambda: ElasticPolicy(drain_tau_s=999.0)),
         ]
         for name, factory in methods:
             sim = ReplaySimulator(

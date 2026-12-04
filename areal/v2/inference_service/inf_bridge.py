@@ -304,8 +304,8 @@ class InfBridge:
             while await self.pause_state.is_paused():
                 await asyncio.sleep(self.resubmit_wait)
 
-            await self._begin_segment()
             lease_id: str | None = None
+            segment_started = False
             try:
                 # Adjust max_new_tokens for already-generated tokens
                 remaining = ori_max_new_tokens - len(accumulated_tokens)
@@ -327,6 +327,8 @@ class InfBridge:
                     remaining_tokens=remaining,
                     resumed=bool(accumulated_tokens),
                 )
+                await self._begin_segment()
+                segment_started = True
                 request_version = seg_version if self.router_addr else self._version
                 sent = time.monotonic() - t0
                 data = await self._send_request(http_req, target_addr=seg_addr)
@@ -406,7 +408,8 @@ class InfBridge:
                 )
             finally:
                 await self._release_router_segment(lease_id)
-                await self._end_segment()
+                if segment_started:
+                    await self._end_segment()
 
         # Final abort at max retries → treat as length
         if stop_reason == "abort" or stop_reason is None:

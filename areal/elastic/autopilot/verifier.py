@@ -24,7 +24,7 @@ from areal.elastic.primitives import InferenceState, RequestRoutingQuery
 from areal.elastic.replay.simulator import ReplaySimulator
 
 from .experience_pool import PolicyBundle
-from .telemetry import ReplayWindow
+from .trigger import ReplayWindow
 
 
 @dataclass(frozen=True)
