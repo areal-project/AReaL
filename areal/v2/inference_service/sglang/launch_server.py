@@ -16,6 +16,35 @@ import sys
 from areal.engine.awex.utils import validate_memory_saver_allocator
 
 
+# ---- BEGIN AREAL ----
+def normalize_rocm_attention_backend(server_args) -> bool:
+    """Replace fa3, which sgl_kernel does not ship on ROCm, with a ROCm backend."""
+    import torch
+
+    from areal.utils import logging
+
+    if (
+        torch.version.hip is None
+        or getattr(server_args, "attention_backend", None) != "fa3"
+    ):
+        return False
+    # aiter is SGLang's own ROCm default, but deterministic inference only
+    # accepts flashinfer, fa3 and triton.
+    backend = (
+        "triton"
+        if getattr(server_args, "enable_deterministic_inference", False)
+        else "aiter"
+    )
+    server_args.attention_backend = backend
+    logging.getLogger("SGLangLaunchServer").info(
+        "attention_backend='fa3' is unavailable on ROCm; using %r instead.", backend
+    )
+    return True
+
+
+# ---- END AREAL ----
+
+
 def physical_base_from_cvd(cvd: str) -> int:
     entries = [e.strip() for e in cvd.split(",") if e.strip()]
     if not entries:
@@ -53,6 +82,7 @@ def areal_launch_server(server_args) -> None:
 
     # ---- BEGIN AREAL ----
     normalize_routed_experts_server_args(server_args)
+    normalize_rocm_attention_backend(server_args)
     # ---- END AREAL ----
 
     from sglang.srt.entrypoints.engine import Engine, init_tokenizer_manager

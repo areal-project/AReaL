@@ -428,7 +428,7 @@ class RecoverHandler:
             )
             return None
         logger.info(f"Loading recover info from {source.manifest}")
-        colocate_restore_started = False
+        inference_restore_started = False
         try:
             recover_info: RecoverInfo = RecoverInfo.load(source.manifest)
             logger.info(
@@ -481,7 +481,7 @@ class RecoverHandler:
                 if is_awex_colocate and isinstance(
                     update_engine, GatewayTrainController
                 ):
-                    colocate_restore_started = True
+                    inference_restore_started = True
                     with update_engine.train_phase():
                         for name, engine_ in normalized_engine.items():
                             self._load_checkpoint(
@@ -495,8 +495,8 @@ class RecoverHandler:
                     if is_awex_colocate:
                         self._require_colocate_rollout_protocol(inference_engine)
                     inference_engine.pause()
-                    colocate_restore_started = is_awex_colocate
-                    can_resume_inference = not is_awex_colocate
+                    inference_restore_started = True
+                    can_resume_inference = False
                     try:
                         # AWEX colocate transfer requires the full engine-level
                         # pause/offload protocol, not just the controller pause. The
@@ -529,7 +529,7 @@ class RecoverHandler:
                             inference_engine.onload(tags=["cuda_graph"])
                             inference_engine.onload(tags=["kv_cache"])
                             call_maybe_async(inference_engine.continue_generation)
-                            can_resume_inference = True
+                        can_resume_inference = True
                     finally:
                         # Do not admit work to partially restored colocated workers.
                         if can_resume_inference:
@@ -540,7 +540,7 @@ class RecoverHandler:
                 raise checkpoint_pointer.CheckpointConsistencyError(
                     f"Published checkpoint {source.label} is not loadable: {e}"
                 ) from e
-            if colocate_restore_started:
+            if inference_restore_started:
                 # A failed restore must not fall back to training while paused.
                 raise
             logger.warning(
