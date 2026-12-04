@@ -99,8 +99,6 @@ class ReplayTimeline:
             "ppo_updates": self.ppo_updates,
         }
         control = {"polls": self.polls, "searches": self.searches}
-        if "autopilot_events" in summary:
-            control["autopilot_events"] = summary["autopilot_events"]
         for name, data in (
             ("result", result),
             ("timeline", timeline),
