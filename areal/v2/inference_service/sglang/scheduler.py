@@ -12,6 +12,7 @@ import torch.distributed as dist
 import zmq
 from sglang.srt.server_args import PortArgs, ServerArgs
 
+from areal.engine.awex.parallel import resolve_scheduler_parallel_attr
 from areal.infra.rpc.serialization import serialize_value
 
 RESULT_IPC_ENV = "AREAL_AWEX_RESULT_IPC"
@@ -41,8 +42,8 @@ class AwexSchedulerBridge:
         # duplicate/corrupted messages on the single PULL socket.
         if (
             result_ipc
-            and scheduler.tp_rank == 0
-            and (getattr(scheduler, "dp_rank", None) is None or scheduler.dp_rank == 0)
+            and resolve_scheduler_parallel_attr(scheduler, "tp_rank") == 0
+            and resolve_scheduler_parallel_attr(scheduler, "dp_rank") in (None, 0)
         ):
             ctx = zmq.Context(1)
             self._result_push = ctx.socket(zmq.PUSH)
@@ -101,8 +102,11 @@ class AwexSchedulerBridge:
         s = self._scheduler
 
         # All-gather across TP ranks so rank 0 returns aggregated metadata
-        if s.tp_size > 1:
-            gathered: list[list] = [[] for _ in range(s.tp_size)]
+        tp_size = resolve_scheduler_parallel_attr(s, "tp_size")
+        if tp_size is None:
+            raise RuntimeError("Cannot resolve AWEX inference TP size")
+        if tp_size > 1:
+            gathered: list[list] = [[] for _ in range(tp_size)]
             dist.all_gather_object(gathered, local_meta, group=s.tp_cpu_group)
             all_meta: list = []
             for rank_meta in gathered:
@@ -134,7 +138,7 @@ class AwexSchedulerBridge:
         self, save_path: str, names: list[str] | None = None
     ) -> None:
         adapter = self._require_adapter()
-        if self._scheduler.tp_rank == 0:
+        if resolve_scheduler_parallel_attr(self._scheduler, "tp_rank") == 0:
             adapter.save_parameters(save_path, names)
 
     def awex_randomize_parameters(self) -> None:
@@ -176,6 +180,8 @@ def areal_run_scheduler_process(
     pp_rank: int,
     dp_rank: int | None,
     pipe_writer,
+    *extra,
+    **kwargs,
 ) -> None:
     """Drop-in for ``sglang.srt.managers.scheduler.run_scheduler_process``.
 
@@ -190,6 +196,53 @@ def areal_run_scheduler_process(
          ``PPSchedulerBridge(scheduler, server_args).bind()``
     """
     import signal
+
+    from sglang.srt.managers import scheduler as native
+
+    if hasattr(native, "configure_scheduler_process"):
+        # New SGLang publishes process-local configuration before constructing
+        # Scheduler. Let its own runner handle setup, optional ranks and teardown.
+        # get_init_info is the readiness handshake, before the parent can send RPCs.
+        from areal.v2.inference_service.sglang.mtp_weight_update_bridge import (
+            MTPDistributedWeightUpdateBridge,
+        )
+        from areal.v2.inference_service.sglang.pp_bridge import PPSchedulerBridge
+
+        if server_args.enable_return_routed_experts:
+            from areal.v2.inference_service.sglang.routed_experts_compat import (
+                apply_sglang_routed_experts_token_cache_patch,
+            )
+
+            apply_sglang_routed_experts_token_cache_patch()
+
+        cls = native.Scheduler
+        original = cls.get_init_info
+
+        def bind_before_ready(scheduler, *args, **kw):
+            cls.get_init_info = original
+            AwexSchedulerBridge(scheduler).bind()
+            MTPDistributedWeightUpdateBridge(scheduler, server_args).bind()
+            PPSchedulerBridge(scheduler, server_args).bind()
+            return original(scheduler, *args, **kw)
+
+        cls.get_init_info = bind_before_ready
+        try:
+            return native.run_scheduler_process(
+                server_args,
+                port_args,
+                gpu_id,
+                tp_rank,
+                attn_cp_rank,
+                moe_dp_rank,
+                moe_ep_rank,
+                pp_rank,
+                dp_rank,
+                pipe_writer,
+                *extra,
+                **kwargs,
+            )
+        finally:
+            cls.get_init_info = original
 
     import psutil
     from sglang.srt.environ import envs

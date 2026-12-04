@@ -114,6 +114,9 @@ def areal_launch_server(server_args) -> None:
         port_args,
         scheduler_init_result,
         subprocess_watchdog,
+        # Recent SGLang also returns weight-cache daemon handles. Keep them
+        # alive through HTTP shutdown, as the native launcher does.
+        *_extra_process_handles,
     ) = Engine._launch_subprocesses(
         server_args=server_args,
         init_tokenizer_manager_func=init_tokenizer_manager,

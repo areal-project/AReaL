@@ -1476,7 +1476,9 @@ class AwexSGLangAdapter(AwexInferenceAdapter):
                 transfer_rank=actual_rank,
                 infer_world_size=infer_world_size,
                 train_world_size=train_world_size,
-                local_gpu_id=resolve_physical_gpu_id(self._scheduler.gpu_id),
+                local_gpu_id=resolve_physical_gpu_id(
+                    resolve_scheduler_parallel_attr(self._scheduler, "gpu_id")
+                ),
                 timeout_s=timeout_s,
             )
             if actual_rank == 0:
@@ -1510,7 +1512,8 @@ class AwexSGLangAdapter(AwexInferenceAdapter):
         tags_to_release = [tag for tag in tags if tag not in self._released_tags]
         if tags_to_release:
             req = ReleaseMemoryOccupationReqInput(tags=tags_to_release)
-            self._scheduler.release_memory_occupation(req)
+            owner = getattr(self._scheduler, "weight_updater", self._scheduler)
+            owner.release_memory_occupation(req)
             self._released_tags.update(tags_to_release)
         logger.info("release_memory: tags=%s", tags)
 
@@ -1529,7 +1532,8 @@ class AwexSGLangAdapter(AwexInferenceAdapter):
             tags_to_resume = [tag for tag in tags if tag in self._released_tags]
         if tags_to_resume:
             req = ResumeMemoryOccupationReqInput(tags=tags_to_resume)
-            self._scheduler.resume_memory_occupation(req)
+            owner = getattr(self._scheduler, "weight_updater", self._scheduler)
+            owner.resume_memory_occupation(req)
             self._released_tags.difference_update(tags_to_resume)
         logger.info("resume_memory: tags=%s", tags)
 

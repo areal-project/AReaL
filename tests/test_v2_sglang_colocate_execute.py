@@ -58,7 +58,9 @@ class TestResumeMemoryIgnoresLocallyTrackedTags:
     def _adapter():
         adapter = AwexSGLangAdapter(SimpleNamespace())
         adapter._colocate_init_fingerprint = ("pair",)
-        adapter._scheduler = mock.Mock()
+        adapter._scheduler = mock.Mock(
+            spec_set=["release_memory_occupation", "resume_memory_occupation"]
+        )
         return adapter
 
     @staticmethod
@@ -99,6 +101,30 @@ class TestResumeMemoryIgnoresLocallyTrackedTags:
         with mock.patch.dict(sys.modules, {"sglang.srt.managers.io_struct": io_struct}):
             adapter.release_memory(["optimizer"])
         adapter._scheduler.release_memory_occupation.assert_not_called()
+
+
+@pytest.mark.parametrize("nested", [False, True], ids=["scheduler", "weight-updater"])
+def test_colocate_memory_rpc_owner_and_tags(nested):
+    owner = mock.Mock(
+        spec_set=["release_memory_occupation", "resume_memory_occupation"]
+    )
+    scheduler = SimpleNamespace(weight_updater=owner) if nested else owner
+    adapter = AwexSGLangAdapter(scheduler)
+    adapter._colocate_init_fingerprint = ("pair",)
+    io_struct = ModuleType("sglang.srt.managers.io_struct")
+    io_struct.ReleaseMemoryOccupationReqInput = SimpleNamespace
+    io_struct.ResumeMemoryOccupationReqInput = SimpleNamespace
+    with mock.patch.dict(sys.modules, {"sglang.srt.managers.io_struct": io_struct}):
+        adapter.release_memory(["kv_cache", "optimizer"])
+        adapter.release_memory(["kv_cache"])
+        adapter.resume_memory(["weights", "kv_cache", "optimizer"])
+    owner.release_memory_occupation.assert_called_once_with(
+        SimpleNamespace(tags=["kv_cache"])
+    )
+    owner.resume_memory_occupation.assert_called_once_with(
+        SimpleNamespace(tags=["weights", "kv_cache"])
+    )
+    assert not adapter._released_tags
 
 
 def test_partial_offload_preserves_tags_or_rejects_unsupported_backend():
