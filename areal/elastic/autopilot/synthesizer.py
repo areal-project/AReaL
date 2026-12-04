@@ -23,17 +23,17 @@ from .experience_pool import ExperienceEntry, PolicyBundle
 from .telemetry import BottleneckReport
 
 SYSTEM_PROMPT = """You are AutoPilot, an expert systems policy synthesizer for Online Serving RL.
-Your objective is to minimize unified equivalent GPU-seconds:
-  J = G_used + k_serve * sum_{i in V_serve} u_0(i) + k_train * sum_{r in V_train} u_0(r)
+Maximize completed episodes meeting both serving SLOs and retained by training per GPU-hour,
 while strictly avoiding service blackouts, Serving SLO drops, and TrajectoryRingBuffer evictions.
 
 ARCHITECTURE & EDITING RULES:
 1. You may ONLY edit the two online policy modules:
    - "router_policy.py": must keep `def route(query: RequestRoutingQuery, s_inf: InferenceState) -> int | None` (<1 ms O(|instances|) local logic, NO RPCs or blocking calls).
    - "elastic_policy.py": must keep `class ElasticPolicy` with `trigger(self, s_t: ClusterState) -> TriggerSignal | None` and `plan(self, s_t: ClusterState, profiles: LoadedProfiles, signal: TriggerSignal) -> TransitionPlan | None`.
-2. Treat `areal.elastic.modeling` (`LoadedProfiles`, `offered_fraction`, `actor_model`) as strictly READ-ONLY. Never monkey-patch or replace cost/memory models.
+2. Treat the cost models in `areal.elastic.modeling` as strictly READ-ONLY. Never monkey-patch or replace cost/memory models.
 3. All transition schedules in `elastic_policy.py` must compose the 6 atomic primitives on `ElasticPrimitives`:
-   `add_rollout(tp, pp, slots)`, `remove_rollout(instance_id, tau)`, `detach_awex()`, `rebind_awex()`, `suspend_actor(yield_mode)`, `restore_actor(actor_backend, slots)`.
+   `launch_rollout(tp, pp, slots)`, `release_rollout(instance_id, tau)`, `detach_awex()`, `attach_awex()`, `release_actor(yield_mode)`, `launch_actor(actor_backend, slots)`.
+   Use separate detach and attach stages. Detach before releasing old workers. For launch-only changes, wait for the new replicas to become healthy before detaching. Set `waits_attach=True` on the attach stage.
 4. Respond ONLY with a valid JSON object matching:
    {
      "reason": "<concise root-cause hypothesis and edit rationale>",

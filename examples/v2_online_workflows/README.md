@@ -1,6 +1,6 @@
 # v2 online workflows
 
-两个示例通过外部 client 向 Agent Service 发送 GSM8K／DAPO 任务，评分后提交 reward。 AReaL 的原生 Trainer
+示例通过外部 client 向 Agent Service 发送 GSM8K、DAPO 或 Boba 任务，评分后提交 reward。 AReaL 的原生 Trainer
 负责轨迹入批、训练和权重发布。
 
 ```text
@@ -16,8 +16,10 @@ examples/v2_online_workflows/
 ├── benchmarks/
 │   ├── __init__.py
 │   ├── gsm8k.py
+│   ├── boba.py
 │   └── dapo.py
 └── configs/
+    ├── hermes_boba_ppo.yaml
     ├── hermes_gsm8k_ppo.yaml
     └── hermes_dapo_ppo.yaml
 ```
@@ -37,7 +39,7 @@ examples/v2_online_workflows/
 
 准备本次运行的模型、数据、采样参数、训练结束条件和 YAML 中要求的环境变量。 Agent Service 的解释器需要能导入 `areal` 和
 `hermes-agent` 提供的 `run_agent`。 Hermes 的工具集、轮数和 SDK 参数按本次运行明确配置。官方实现默认
-`HERMES_MAX_TURNS=10`， 该值属于待核对的运行设置。两份训练模板要求显式提供输出长度、上下文、epoch 和更新数。
+`HERMES_MAX_TURNS=10`， 该值属于待核对的运行设置。训练模板要求显式提供输出长度、上下文、epoch 和更新数。
 
 ```bash
 python -m examples.v2_online_workflows.train --config "$TRAIN_CONFIG"
@@ -54,7 +56,11 @@ python -m examples.v2_online_workflows.client \
   --model "$MODEL" --concurrency "$TASK_CONCURRENCY"
 ```
 
-`BENCHMARK` 为 `gsm8k` 或 `dapo`。两个 gateway 地址使用 origin，认证从 `AREAL_AGENT_ADMIN_KEY` 和
+`BENCHMARK` 可取 `gsm8k`、`dapo` 或 `boba`。Boba 使用 `configs/hermes_boba_ppo.yaml`，将 `TASKS`
+和 `AREAL_BOBA_TRAIN_TASKS` 指向同一份含 `query_id`、`prompt`、`solutions` 的 Boba 训练 JSONL。
+Hermes 接收去掉原始对话标记的题面，客户端使用 Boba 的 MathVerify 逐个核对参考答案。模板使用 8 台 × 4 卡、全局 batch 128。 按模型设置
+`AREAL_BOBA_CONTEXT_LENGTH` 和 `AREAL_BOBA_MAX_NEW_TOKENS`，用 `AREAL_BOBA_EPOCHS` 和
+`AREAL_BOBA_TOTAL_STEPS` 设置训练结束条件。 两个 gateway 地址使用 origin，认证从 `AREAL_AGENT_ADMIN_KEY` 和
 `AREAL_INFERENCE_ADMIN_KEY` 环境变量读取。 Task 并发、Agent Service worker 容量和 rollout
 模型请求容量需要分别配置。新 session 创建受原生 rollout 额度控制，额度耗尽时 client 等待后继续申请。
 
@@ -65,3 +71,4 @@ python -m examples.v2_online_workflows.client \
 ## 当前验证范围
 
 已在本地完成 GSM8K 和 DAPO 训练验收，覆盖原生 PPO 更新、rollout 版本发布、HF 权重保存和退出清理。 执行失败单独记录，通过失败回执归还额度。
+Boba 已用 Qwen3.8-27B 在 B300 上验证 Hermes 首次模型调用，并分别测量 SGLang 推理与 Megatron 训练步。

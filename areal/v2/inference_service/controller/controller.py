@@ -2120,7 +2120,7 @@ class RolloutControllerV2:
         """Check if non-retiring replicas are healthy and share a single (tp, pp) shape.
 
         Healthy ``WARMING`` replicas awaiting AWEX weight sync are included so
-        ``rebind_awex`` can push Actor weights into them before marking ``ACTIVE``.
+        ``attach_awex`` can push Actor weights into them before marking ``ACTIVE``.
         """
         if not self._replicas:
             return True, list(self._inf_addrs), self.inference_guard_addrs
@@ -2173,7 +2173,7 @@ class RolloutControllerV2:
     def set_latest_weight_path(
         self, path: str | None, version: int | None = None
     ) -> None:
-        """Record latest published model checkpoint path and version for ``add_rollout``."""
+        """Record latest published model checkpoint path and version for ``launch_rollout``."""
         self._latest_weight_path = path
         if version is not None:
             self._latest_weight_version = int(version)
@@ -2207,7 +2207,7 @@ class RolloutControllerV2:
         weight_path: str | None = None,
         activate: bool = True,
     ) -> int:
-        """Primitive helper for ``add_rollout``: launch 1 instance and wait for /health."""
+        """Primitive helper for ``launch_rollout``: launch 1 instance and wait for /health."""
         from areal.api.alloc_mode import ModelAllocation
         from areal.infra.utils.concurrent import run_async_task
 
@@ -2338,10 +2338,10 @@ class RolloutControllerV2:
     def drain_and_remove_replica(
         self,
         instance_id: int,
-        tau: float = 2.5,
+        tau: float = 0.0,
         on_released: Callable[[], None] | None = None,
     ) -> None:
-        """Primitive helper for ``remove_rollout(id, tau)``: drain <= tau, abort stragglers, kill & free."""
+        """Primitive helper for ``release_rollout(id, tau)``: drain <= tau, abort stragglers, kill & free."""
         from areal.infra.utils.concurrent import run_async_task
 
         self._ensure_initialized()

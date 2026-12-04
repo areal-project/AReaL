@@ -144,7 +144,7 @@ def analyze_window_telemetry(
     if reprefill_pct >= 4.0 and aborts > 0:
         tags.append("straggler_abort_waste")
         causes.append(
-            f"{aborts} requests aborted during remove_rollout causing {reprefill_pct:.2f}% re-prefill token waste; increase drain timeout tau or isolate long generations via Router."
+            f"{aborts} requests aborted during release_rollout causing {reprefill_pct:.2f}% re-prefill token waste; increase drain timeout tau or isolate long generations via Router."
         )
     if transitions >= 3 and duration <= 120.0:
         tags.append("transition_thrashing")

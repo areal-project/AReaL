@@ -11,6 +11,7 @@ historical anchor regression windows, and enforces the unified-objective guardra
 
 from __future__ import annotations
 
+import ast
 import sys
 import types
 from collections.abc import Callable
@@ -59,9 +60,30 @@ def compile_policy_bundle(bundle: PolicyBundle) -> CompiledPolicyBundle:
                 "router_policy.py must define a callable route(query, s_inf)"
             )
 
-        elastic_code = compile(
-            bundle.elastic_source, f"elastic_policy[{bundle.bundle_id}].py", "exec"
-        )
+        filename = f"elastic_policy[{bundle.bundle_id}].py"
+        elastic_tree = ast.parse(bundle.elastic_source, filename=filename)
+        for node in ast.walk(elastic_tree):
+            if (
+                isinstance(node, ast.Attribute)
+                and node.attr
+                in {
+                    "add_rollout",
+                    "remove_rollout",
+                    "suspend_actor",
+                    "restore_actor",
+                    "bind_awex",
+                    "rebind_awex",
+                }
+            ) or (
+                isinstance(node, ast.keyword)
+                and node.arg in {"waits_bind", "waits_rebind"}
+            ):
+                raise ValueError(
+                    "Policy uses the old ElasticPrimitives API. Use launch/release "
+                    "for Actor and Rollout, and explicit detach_awex/attach_awex "
+                    "stages with waits_attach=True on the attach stage."
+                )
+        elastic_code = compile(elastic_tree, filename, "exec")
         exec(elastic_code, elastic_mod.__dict__)
         policy_cls = getattr(elastic_mod, "ElasticPolicy", None)
         if not isinstance(policy_cls, type):
@@ -102,7 +124,6 @@ class SandboxVerifier:
         self,
         spec: dict[str, Any],
         profiles: LoadedProfiles,
-        u0_map: dict[tuple[int, int], float],
         *,
         min_j_improvement: float = 10.0,
         anchor_j_tolerance_ratio: float = 0.05,
@@ -110,7 +131,6 @@ class SandboxVerifier:
     ) -> None:
         self.spec = spec
         self.profiles = profiles
-        self.u0_map = u0_map
         self.min_j_improvement = min_j_improvement
         self.anchor_j_tolerance_ratio = anchor_j_tolerance_ratio
         self.max_workers = max(1, max_workers)
@@ -123,7 +143,6 @@ class SandboxVerifier:
             spec=self.spec,
             episodes=list(window.episodes),
             profiles=self.profiles,
-            u0_map=self.u0_map,
             router_fn=router_fn,
             elastic_policy=elastic_policy,
             snapshot=window.snapshot,

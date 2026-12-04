@@ -1,27 +1,17 @@
 # SPDX-License-Identifier: Apache-2.0
 
-"""SGLang Rollout iteration roofline, KV memory budget, and SLO capacity probing."""
+"""SGLang Rollout iteration roofline and KV memory budget."""
 
 from __future__ import annotations
 
 import math
-from collections import deque
 from dataclasses import dataclass, replace
 from functools import lru_cache
-from heapq import heapify, heappop, heappush
-from itertools import count
 
-from .contracts import Hardware, InferenceRates, ModelShape, RolloutConfig, ServiceSlice
-from .sglang_sim import (
-    SGLANG_SCHEDULER,
-    ReplicaSimState,
-    SGLangScheduler,
-    SimCall,
-    schedule_replica_step,
-)
-from .workload import ExecutionConfig, Request
+from areal.elastic.layout import ExecutionConfig
 
-_SGLANG = SGLANG_SCHEDULER
+from ..architecture import ModelShape
+from ..contracts import Hardware, InferenceRates, RolloutConfig, ServiceSlice
 
 
 def supports_layout(model: ModelShape, config: RolloutConfig) -> bool:
@@ -229,158 +219,17 @@ def rollout_config(
     return replace(config, kv_capacity_tokens=cap)
 
 
-def offered_fraction(
-    forecast,
-    rc: RolloutConfig,
-    rollout_model: ExpertRolloutModel,
-    scheduler: SGLangScheduler,
-    slo,
-    concurrency: int,
-) -> float:
-    shapes = {e.episode_id: e.turns for e in forecast.episodes}
-    offered = {e.episode_id: e.available_at for e in forecast.episodes}
-    end = forecast.input_closes_at
-    arrivals, waiting, active = deque(), {}, set()
-    replicas = {i: ReplicaSimState.for_config(rc) for i in range(rc.replicas)}
-    events, serial = [], count(len(offered))
-    passed = 0
-    routing_dirty = True
+def __getattr__(name: str):
+    """Resolve historical scheduler imports on demand."""
+    if name in {
+        "_SGLANG",
+        "SGLANG_SCHEDULER",
+        "ReplicaSimState",
+        "SGLangScheduler",
+        "SimCall",
+        "schedule_replica_step",
+    }:
+        from areal.elastic.replay import sglang_sim
 
-    def push(at, kind, payload=None):
-        heappush(events, (at, next(serial), kind, payload))
-
-    offers = enumerate(sorted(offered.items(), key=lambda item: item[1]))
-
-    def push_next_offer():
-        item = next(offers, None)
-        if item is not None:
-            idx, (key, at) = item
-            heappush(events, (at, idx, "arrival", (key, at)))
-
-    push_next_offer()
-    push(end, "end")
-
-    while events:
-        now = events[0][0]
-        while events and events[0][0] == now:
-            _, _, kind, payload = heappop(events)
-            if kind == "arrival":
-                arrivals.append(payload)
-                push_next_offer()
-            elif kind == "tool":
-                key, idx = payload
-                routing_dirty = True
-                turn = shapes[key][idx]
-                waiting[key] = SimCall(
-                    key,
-                    idx,
-                    next(serial),
-                    now,
-                    Request(f"turn-{idx}", turn.input_tokens, turn.output_tokens),
-                )
-            elif kind in ("tokens", "pp_tick"):
-                if kind == "pp_tick":
-                    rid = payload
-                    items = replicas[rid].pipeline.finish_tick()  # type: ignore[union-attr]
-                else:
-                    rid, items = payload
-                rep = replicas[rid]
-                rep.busy = False
-                for (key, _), item in items:
-                    call = rep.rows[key]
-                    rep.tracked_kv += item.query_tokens
-                    if item.kind == "prefill":
-                        call.prefilled += item.query_tokens
-                        if not item.emit_token:
-                            call.slot = None
-                            if rep.pipeline is not None:
-                                rep.pipeline.pending_chunks += 1
-                    if not item.emit_token:
-                        continue
-                    if call.generated == 0:
-                        call.first = now
-                    call.generated += 1
-                    if call.generated != call.request.output_tokens:
-                        continue
-                    rep.tracked_reserved -= (
-                        call.request.input_tokens + call.request.output_tokens - 1
-                    )
-                    rep.tracked_kv -= call.kv_tokens
-                    del rep.rows[key]
-                    routing_dirty = True
-                    if call.index == 0:
-                        ttft = call.first - offered[key]  # type: ignore[operator]
-                        tpot = (now - call.first) / max(1, call.generated - 1)  # type: ignore[operator]
-                        passed += ttft <= slo.ttft_seconds and tpot <= slo.tpot_seconds
-                    turn = shapes[key][call.index]
-                    if turn.tool_seconds is None:
-                        active.remove(key)
-                    else:
-                        push(now + turn.tool_seconds, "tool", (key, call.index + 1))
-        if now >= end or not (events or arrivals or active):
-            break
-        while arrivals and len(active) < concurrency:
-            key, at = arrivals.popleft()
-            active.add(key)
-            routing_dirty = True
-            t0 = shapes[key][0]
-            waiting[key] = SimCall(
-                key,
-                0,
-                next(serial),
-                at,
-                Request("turn-0", t0.input_tokens, t0.output_tokens),
-            )
-        if routing_dirty:
-            for key, call in tuple(waiting.items()):
-                rid = scheduler.choose_replica(rc, call, replicas)
-                if rid is not None:
-                    replicas[rid].rows[key] = waiting.pop(key)
-                    if replicas[rid].pipeline is not None:
-                        replicas[rid].pipeline.pending_fresh += 1  # type: ignore[operator]
-                    replicas[rid].tracked_reserved += (
-                        call.request.input_tokens + call.request.output_tokens - 1
-                    )
-            routing_dirty = False
-        for rid, rep in replicas.items():
-            step_evt = schedule_replica_step(
-                rep, rc, rollout_model, scheduler, now, strict_batch=True
-            )
-            if step_evt is not None:
-                ev_kind, fire_at, items = step_evt
-                push(fire_at, ev_kind, rid if ev_kind == "pp_tick" else (rid, items))
-        if rc.pp == 1:
-            boundary = end
-            spans = []
-            for idx, (when, _, kind, payload) in enumerate(events):
-                if kind == "tokens":
-                    rid, items = payload
-                    span = replicas[rid].decode_span
-                    if span is not None and span.resident_count == len(
-                        replicas[rid].rows
-                    ):
-                        spans.append((idx, rid, span, items))
-                        boundary = min(boundary, span.end(span.limit))
-                        continue
-                boundary = min(boundary, when)
-            moved = []
-            for idx, rid, span, items in spans:
-                steps = span.steps_before(boundary)
-                if steps:
-                    replicas[rid].tracked_kv += steps * len(items)
-                    for (key, _), _ in items:
-                        replicas[rid].rows[key].generated += steps
-                    moved.append((span.end(steps), rid, idx))
-                    span.first_end = span.end(steps + 1)
-                    span.first_seconds += steps * span.increment
-                    span.limit -= steps
-            if moved:
-                for _, rid, idx in sorted(moved):
-                    events[idx] = (
-                        replicas[rid].decode_span.first_end,  # type: ignore[union-attr]
-                        next(serial),
-                        "tokens",
-                        events[idx][3],
-                    )
-                heapify(events)
-    return passed / len(offered)
+        return getattr(sglang_sim, "SGLANG_SCHEDULER" if name == "_SGLANG" else name)
+    raise AttributeError(name)

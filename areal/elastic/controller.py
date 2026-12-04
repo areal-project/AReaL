@@ -7,7 +7,7 @@ from __future__ import annotations
 import json
 import math
 from collections import defaultdict
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from functools import cache
 from itertools import combinations
 from pathlib import Path
@@ -22,8 +22,8 @@ from areal.v2.reconfiguration import (
     sglang_gpus_per_node,
 )
 
+from .layout import ExecutionConfig
 from .modeling.profiles import Catalog, LoadedProfiles, load_evaluator_settings
-from .modeling.workload import ExecutionConfig
 from .observation import LiveObservation
 from .policy import ElasticPolicy
 from .primitives import (
@@ -34,8 +34,6 @@ from .primitives import (
     InstanceRoutingView,
     LivePrimitives,
     RunningSchedule,
-    SnapshotInflightCall,
-    SnapshotReplica,
     TransitionPlan,
     YieldMode,
     allocate_contiguous_slots,
@@ -45,12 +43,8 @@ from .primitives import (
 logger = logging.getLogger("ElasticController")
 
 _DEFAULT_STAGE_TIMINGS: dict[str, float] = {
-    "actor_save_s": 5.0,
     "actor_release_s": 1.0,
-    "actor_load_s": 7.0,
     "rollout_release_s": 1.0,
-    "rollout_warm_base_s": 10.0,
-    "rollout_group_doubling_s": 1.5,
 }
 
 
@@ -184,27 +178,28 @@ class _ControllerPrimitivesProxy:
     def __init__(self, controller: ElasticController) -> None:
         self._ctrl = controller
 
-    def add_rollout(
+    def launch_rollout(
         self, tp: int, pp: int = 1, slots: tuple[int, ...] | None = None
     ) -> int:
         return self._ctrl._spawn_rollout_async(tp=tp, pp=pp, slots=slots)
 
-    def remove_rollout(self, instance_id: int, tau: float = 2.5) -> None:
-        self._ctrl._remove_rollout_async(instance_id=instance_id, tau=tau)
+    def release_rollout(self, instance_id: int, tau: float = 0.0) -> None:
+        self._ctrl._release_rollout_async(instance_id=instance_id, tau=tau)
 
     def detach_awex(self) -> None:
-        self._ctrl.primitives.detach_awex()
+        with self._ctrl._step_lock:
+            self._ctrl.primitives.detach_awex()
 
-    def rebind_awex(self) -> bool:
-        return self._ctrl._try_rebind_awex_locked()
+    def attach_awex(self) -> bool:
+        return self._ctrl._try_attach_awex_locked()
 
-    def suspend_actor(self, yield_mode: YieldMode = "step_boundary") -> None:
+    def release_actor(self, yield_mode: YieldMode = "step_boundary") -> None:
         self._ctrl._request_actor_suspend(yield_mode=yield_mode)
 
-    def restore_actor(
+    def launch_actor(
         self, actor_backend: str, slots: tuple[int, ...] | None = None
     ) -> None:
-        self._ctrl._restore_actor_locked(actor_backend=actor_backend, slots=slots)
+        self._ctrl._launch_actor_locked(actor_backend=actor_backend, slots=slots)
 
 
 class ElasticController:
@@ -281,7 +276,7 @@ class ElasticController:
         self._proxy = _ControllerPrimitivesProxy(self)
 
         self._pending_suspend_actor: bool = False
-        self._pending_rebind_awex: bool = False
+        self._pending_attach_awex: bool = False
         self._running_schedule: RunningSchedule | None = None
         self._virtual_spawns: dict[int, tuple[int, int, tuple[int, ...]]] = {}
         self._next_virtual_id: int = -1
@@ -425,8 +420,9 @@ class ElasticController:
                         if item.get("instance_id") is None
                         else int(item["instance_id"]),
                         max(1, int(item.get("input_tokens", 1024))),
-                        0,
-                        max(1, int(item.get("remaining_output_tokens", 512))),
+                        max(0, int(item.get("generated_tokens", 0))),
+                        max(0, int(item.get("remaining_output_tokens", 512))),
+                        now - float(item.get("age_seconds", 0.0)),
                     )
                 )
         else:
@@ -485,60 +481,18 @@ class ElasticController:
         )
 
     def export_boundary_snapshot(self, s_t: ClusterState) -> BoundarySnapshot:
-        replicas = tuple(
-            SnapshotReplica(
-                inst.instance_id,
-                inst.tp,
-                inst.pp,
-                inst.slots,
-                self._instance_versions.get(inst.instance_id, s_t.actor_version),
-                inst.state,
-            )
-            for inst in s_t.instances
-            if inst.instance_id >= 0
-        )
-        inflight_calls = tuple(
-            SnapshotInflightCall(
-                req.episode_id,
-                "live",
-                s_t.now,
-                req.input_tokens,
-                req.generated_tokens + req.remaining_output_tokens,
-                10.0,
-                req.input_tokens,
-                req.remaining_output_tokens,
-                0,
-                0,
-                req.generated_tokens,
-                None,
-                0,
-                0,
-                req.instance_id,
-            )
-            for req in s_t.inflight_requests
-        )
-        return BoundarySnapshot(
-            s_t.now,
-            s_t.actor_backend,
-            s_t.actor_state,
-            s_t.actor_version,
-            s_t.actor_slots,
-            s_t.awex_state,
-            s_t.rollout_target_backend,
-            replicas,
-            inflight_calls,
-            s_t.ready_buffer,
-        )
+        return BoundarySnapshot.from_cluster_state(s_t, self._instance_versions)
 
-    def _maybe_record_boundary_snapshot(self, s_t: ClusterState) -> None:
+    def _maybe_record_boundary_snapshot(
+        self, s_t: ClusterState
+    ) -> BoundarySnapshot | None:
         if s_t.now - self._last_snapshot_at < self._snapshot_interval_s:
-            return
+            return None
         self._last_snapshot_at = s_t.now
+        snapshot = self.export_boundary_snapshot(s_t)
         with self._snapshots_path.open("a", encoding="utf-8") as stream:
-            stream.write(
-                json.dumps(asdict(self.export_boundary_snapshot(s_t)), allow_nan=False)
-                + "\n"
-            )
+            stream.write(json.dumps(asdict(snapshot), allow_nan=False) + "\n")
+        return snapshot
 
     # -- Asynchronous Primitive Execution Helpers ---------------------------
 
@@ -571,7 +525,7 @@ class ElasticController:
                 or not set(chosen).issubset(free)
             ):
                 raise RuntimeError(
-                    f"Insufficient free GPU slots for async add_rollout(tp={tp}, pp={pp})"
+                    f"Insufficient free GPU slots for async launch_rollout(tp={tp}, pp={pp})"
                 )
             vid = self._next_virtual_id
             self._next_virtual_id -= 1
@@ -579,7 +533,7 @@ class ElasticController:
 
         def _worker() -> None:
             try:
-                real_iid = self.primitives.add_rollout(tp=tp, pp=pp, slots=chosen)
+                real_iid = self.primitives.launch_rollout(tp=tp, pp=pp, slots=chosen)
                 with self.lock:
                     self._virtual_spawns.pop(vid, None)
                     if self._running_schedule is not None:
@@ -599,13 +553,13 @@ class ElasticController:
             finally:
                 self.wake.set()
 
-        self._start_bg(f"AddRollout-{vid}", _worker)
+        self._start_bg(f"LaunchRollout-{vid}", _worker)
         return vid
 
-    def _remove_rollout_async(self, instance_id: int, tau: float = 2.5) -> None:
+    def _release_rollout_async(self, instance_id: int, tau: float = 0.0) -> None:
         def _worker() -> None:
             try:
-                self.primitives.remove_rollout(instance_id=instance_id, tau=tau)
+                self.primitives.release_rollout(instance_id=instance_id, tau=tau)
                 with self.lock:
                     if self._running_schedule is not None:
                         self._running_schedule.pending_release_rids.discard(instance_id)
@@ -616,7 +570,7 @@ class ElasticController:
             finally:
                 self.wake.set()
 
-        self._start_bg(f"RemoveRollout-{instance_id}", _worker)
+        self._start_bg(f"ReleaseRollout-{instance_id}", _worker)
 
     def _request_actor_suspend(self, yield_mode: YieldMode = "step_boundary") -> None:
         with self.lock:
@@ -625,53 +579,53 @@ class ElasticController:
             self._pending_suspend_actor = True
         self._try_execute_pending_step_primitives()
 
-    def _restore_actor_locked(
+    def _launch_actor_locked(
         self, actor_backend: str, slots: tuple[int, ...] | None = None
     ) -> None:
         with self._step_lock:
-            self.primitives.restore_actor(actor_backend=actor_backend, slots=slots)
+            self.primitives.launch_actor(actor_backend=actor_backend, slots=slots)
             with self._actor_cond:
                 if self._running_schedule is not None:
                     self._running_schedule.waiting_actor_ready = False
                 self._actor_cond.notify_all()
         self.wake.set()
 
-    def _try_rebind_awex_locked(self) -> bool:
+    def _try_attach_awex_locked(self) -> bool:
         if not self._step_lock.acquire(blocking=False):
             with self.lock:
-                self._pending_rebind_awex = True
+                self._pending_attach_awex = True
             return False
         try:
-            ok = self.primitives.rebind_awex()
+            ok = self.primitives.attach_awex()
             with self.lock:
-                self._pending_rebind_awex = not ok
+                self._pending_attach_awex = not ok
                 if ok and self._running_schedule is not None:
-                    self._running_schedule.waiting_rebind = False
+                    self._running_schedule.waiting_attach = False
             return ok
         finally:
             self._step_lock.release()
 
     def _try_execute_pending_step_primitives(self) -> None:
-        if not (self._pending_suspend_actor or self._pending_rebind_awex):
+        if not (self._pending_suspend_actor or self._pending_attach_awex):
             return
         if not self._step_lock.acquire(blocking=False):
             return
         try:
             if self._pending_suspend_actor:
                 if self.primitives.actor_state != "OFFLINE":
-                    self.primitives.suspend_actor()
+                    self.primitives.release_actor()
                 with self._actor_cond:
                     self._pending_suspend_actor = False
                     if self._running_schedule is not None:
                         self._running_schedule.waiting_actor_offline = False
                     self._actor_cond.notify_all()
-            if self._pending_rebind_awex and self.primitives.actor_state == "IDLE":
-                ok = self.primitives.rebind_awex()
+            if self._pending_attach_awex and self.primitives.actor_state == "IDLE":
+                ok = self.primitives.attach_awex()
                 with self.lock:
                     if ok:
-                        self._pending_rebind_awex = False
+                        self._pending_attach_awex = False
                         if self._running_schedule is not None:
-                            self._running_schedule.waiting_rebind = False
+                            self._running_schedule.waiting_attach = False
         finally:
             self._step_lock.release()
 
@@ -724,11 +678,11 @@ class ElasticController:
             }:
                 rs.waiting_actor_ready = False
             if (
-                rs.waiting_rebind
-                and not self._pending_rebind_awex
+                rs.waiting_attach
+                and not self._pending_attach_awex
                 and self.primitives.awex_state == "BOUND"
             ):
-                rs.waiting_rebind = False
+                rs.waiting_attach = False
 
     def _advance_schedule(self) -> None:
         self._try_execute_pending_step_primitives()
@@ -792,8 +746,8 @@ class ElasticController:
                                 )
                             ):
                                 rs.pending_warm_rids.add(sid)
-                    if stage.waits_rebind and self._pending_rebind_awex:
-                        rs.waiting_rebind = True
+                    if stage.waits_attach and self._pending_attach_awex:
+                        rs.waiting_attach = True
 
             self._try_execute_pending_step_primitives()
             self._refresh_schedule_barriers()
@@ -808,12 +762,15 @@ class ElasticController:
     def step_once(self, *, at: float | None = None) -> TransitionPlan | None:
         self._advance_schedule()
         s_t = self.build_cluster_state(at=at)
-        self._maybe_record_boundary_snapshot(s_t)
+        snapshot = self._maybe_record_boundary_snapshot(s_t)
         if s_t.transition_active or self.profiles is None:
             return None
         signal = self.policy.trigger(s_t)
         if signal is None:
             return None
+        s_t = replace(
+            s_t, replay_snapshot=snapshot or self.export_boundary_snapshot(s_t)
+        )
         plan = self.policy.plan(s_t, self.profiles, signal)
         if plan is not None and plan.stages:
             try:

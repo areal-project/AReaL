@@ -7,10 +7,16 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass, field, fields, replace
 
-from .contracts import ActorConfig, Hardware, ModelShape, ParallelLayout, positive
-from .packing import Microbatch, plan_workload
+from areal.elastic.layout import ExecutionConfig, ParallelLayout
+
+from ..architecture import ModelShape
+from ..contracts import ActorConfig, Hardware, positive
+from .packing import Microbatch, WorkloadStats, plan_workload
 from .rollout import memory_per_rank
-from .workload import ActorMemoryRejected, ExecutionConfig, WorkloadStats
+
+
+class ActorMemoryRejected(ValueError):
+    """The declared Actor recipe cannot safely train this completed batch."""
 
 
 @dataclass(frozen=True)
@@ -180,6 +186,17 @@ class ExpertActorModel:
             )
             + heads * m.head_parameters / tp
             + (m.hidden_size if last else 0)
+        )
+
+    def parameters_per_stage_rank(self, parallel: ParallelLayout) -> tuple[float, ...]:
+        """Parameter count on one rank of each pipeline stage."""
+        return tuple(
+            self._owned_params(
+                layers, parallel.tp, stage == 0, stage == parallel.pp - 1
+            )
+            for stage, layers in enumerate(
+                _partition_layers(self.model.layers, parallel.pp)
+            )
         )
 
     def _mb_forward_and_comm(

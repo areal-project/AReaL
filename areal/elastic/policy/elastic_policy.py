@@ -6,49 +6,56 @@ from __future__ import annotations
 
 import random
 from dataclasses import dataclass, field
+from itertools import count, cycle, islice
+from math import ceil
 
-from areal.elastic.modeling.profiles import LoadedProfiles
-from areal.elastic.modeling.workload import ExecutionConfig
+from areal.elastic.layout import ExecutionConfig, parse_actor_parallel
+from areal.elastic.modeling.architecture import ModelShape
+from areal.elastic.modeling.profiles import LoadedProfiles, actor_config_and_gpus
 from areal.elastic.primitives import (
+    ArrivalEvent,
     BoundarySnapshot,
     ClusterState,
-    SnapshotReplica,
+    CompletionEvent,
     StageStep,
     TransitionPlan,
     TriggerSignal,
+    attach_awex_step,
+    detach_awex_step,
     partition_rollout_delta,
     validate_transition_plan,
 )
+from areal.elastic.replay.inputs import Turn
 
 
-def _pow2_up_to(limit: int) -> tuple[int, ...]:
-    vals: list[int] = []
-    v = 1
-    while v <= limit:
-        vals.append(v)
-        v *= 2
-    return tuple(vals)
+def _tp_sizes(model: ModelShape, node: int) -> list[int]:
+    return [
+        tp
+        for tp in range(1, min(node, model.attention_heads) + 1)
+        if model.attention_heads % tp == 0
+        and (model.kv_heads % tp == 0 or tp % model.kv_heads == 0)
+    ]
 
 
 def _legal_actor_candidates(s_t: ClusterState, profiles: LoadedProfiles) -> list[str]:
     model = profiles.actor_model.model
-    out: list[str] = [s_t.actor_backend]
-    seen = {s_t.actor_backend}
-    max_a = max(1, s_t.gpu_pool - 1)
-    for tp in _pow2_up_to(min(s_t.gpus_per_node, model.kv_heads)):
-        if model.kv_heads % tp:
-            continue
-        for cp in _pow2_up_to(s_t.gpus_per_node // tp):
-            for pp in _pow2_up_to(min(max_a // (tp * cp), model.layers)):
-                if model.layers % pp:
+    current = parse_actor_parallel(s_t.actor_backend)
+    out = [s_t.actor_backend]
+    budget, node = s_t.gpu_pool - 1, s_t.gpus_per_node
+    tps = _tp_sizes(model, node)
+    for pp in range(1, min(budget, model.layers) + 1):
+        cfg, _ = actor_config_and_gpus(profiles, f"megatron:p{pp}")
+        # DP shards may differ in size; each must supply its pipeline microbatches.
+        max_dp = s_t.batch_size // (cfg.ppo_n_minibatches * cfg.minimum_microbatches)
+        for tp in tps:
+            if model.intermediate_size % tp or model.vocab_size % tp:
+                continue
+            for cp in range(1, node // tp + 1):
+                if node % (tp * cp):
                     continue
-                for dp in _pow2_up_to(min(max_a // (tp * cp * pp), s_t.batch_size)):
-                    if s_t.batch_size % dp:
-                        continue
-                    spec = f"megatron:d{dp}t{tp}p{pp}c{cp}"
-                    if spec not in seen:
-                        seen.add(spec)
-                        out.append(spec)
+                for dp in range(1, min(budget // (tp * cp * pp), max_dp) + 1):
+                    if (dp, tp, pp, cp) != current:
+                        out.append(f"megatron:d{dp}t{tp}p{pp}c{cp}")
     return out
 
 
@@ -56,102 +63,145 @@ def _legal_rollout_candidates(
     s_t: ClusterState, profiles: LoadedProfiles, cur_exec: ExecutionConfig
 ) -> list[tuple[int, int, int]]:
     model = profiles.rollout_model.model
-    cur_r = (cur_exec.rollout_replicas, cur_exec.rollout_tp, cur_exec.rollout_pp)
-    out: list[tuple[int, int, int]] = [cur_r]
-    seen = {cur_r}
-    max_r = max(1, s_t.gpu_pool - 1)
-    for tp in _pow2_up_to(min(s_t.gpus_per_node, model.kv_heads)):
-        if model.kv_heads % tp:
-            continue
-        for pp in _pow2_up_to(min(max_r // tp, model.layers)):
-            if model.layers % pp:
+    cur_r = cur_exec.rollout_parallel
+    out = [cur_r]
+    budget, node = s_t.gpu_pool - 1, s_t.gpus_per_node
+    for tp in _tp_sizes(model, node):
+        for pp in range(1, min(budget // tp, model.layers) + 1):
+            if pp == 1 and node % tp:
                 continue
-            for reps in range(1, max_r // (tp * pp) + 1):
+            # Each participating SGLang node hosts the same number of complete TP stages.
+            if not any(
+                pp % n == 0 and tp * (pp // n) <= min(node, s_t.gpu_pool - start)
+                for n, start in enumerate(range(0, s_t.gpu_pool, node), 1)
+            ):
+                continue
+            for reps in range(1, budget // (tp * pp) + 1):
                 cand = (reps, tp, pp)
-                if cand not in seen:
-                    seen.add(cand)
+                if cand != cur_r:
                     out.append(cand)
     return out
 
 
+def _arrivals_in_window(s_t: ClusterState, window_start: float) -> list[ArrivalEvent]:
+    return [
+        ev
+        for ev in s_t.recent_arrivals
+        if window_start <= ev.offered_at <= s_t.now + 1e-9
+    ]
+
+
+def _completed_in_window(
+    s_t: ClusterState, window_start: float
+) -> list[CompletionEvent]:
+    return [
+        ev
+        for ev in s_t.recent_completions
+        if window_start <= ev.completed_at <= s_t.now + 1e-9
+        and ev.offered_at <= ev.completed_at
+        and ev.input_tokens > 0
+        and ev.output_tokens > 0
+    ]
+
+
 @dataclass
 class WorkloadTrigger:
-    """O(1) gate filtering short spikes and detecting rate/shape shifts or backlog."""
+    """Detect workload shifts once rate and token lengths are observed."""
 
-    lookback_s: float = 10.0
+    lookback_s: float = 30.0
     completion_lookback_s: float = 30.0
     change_threshold: float = 0.15
     last_bound_signature: tuple[float, int, int] | None = None
 
+    def _stable_change(
+        self, recent: float, earlier: float, reference: float, *, floor: float
+    ) -> bool:
+        threshold = self.change_threshold
+        scale = max(floor, reference)
+        recent_change = (recent - reference) / scale
+        earlier_change = (earlier - reference) / scale
+        return (
+            min(recent_change, earlier_change) >= threshold
+            or max(recent_change, earlier_change) <= -threshold
+        ) and abs(recent - earlier) / max(floor, earlier) <= threshold
+
     def observe(self, s_t: ClusterState) -> TriggerSignal | None:
         if s_t.transition_active:
             return None
-        recent_in = [
-            ev
-            for ev in s_t.recent_arrivals
-            if s_t.now - self.lookback_s <= ev.offered_at <= s_t.now + 1e-9
-        ]
+        window_start = s_t.now - self.lookback_s
+        recent_in = _arrivals_in_window(s_t, window_start)
         if len(recent_in) < 3:
             return None
+        completion_start = s_t.now - self.completion_lookback_s
+        completed = _completed_in_window(s_t, completion_start)
+        if not completed:
+            return None
+
+        inputs = [ev.input_tokens for ev in recent_in if ev.input_tokens > 0]
+        if not inputs:
+            inputs = [ev.input_tokens for ev in completed]
         rate = len(recent_in) / self.lookback_s
-        rep_in = max(
-            1, int(round(sum(ev.input_tokens for ev in recent_in) / len(recent_in)))
-        )
+        rep_in = round(sum(inputs) / len(inputs))
+        rep_out = round(sum(ev.output_tokens for ev in completed) / len(completed))
 
-        recent_out = [
-            ev
-            for ev in s_t.recent_completions
-            if s_t.now - self.completion_lookback_s <= ev.completed_at <= s_t.now + 1e-9
-        ]
-        rep_out = (
-            max(
-                1,
-                int(
-                    round(sum(ev.output_tokens for ev in recent_out) / len(recent_out))
-                ),
+        reason = "initial_workload"
+        if self.last_bound_signature is None:
+            self.last_bound_signature = (rate, rep_in, rep_out)
+        else:
+            base_rate, base_in, base_out = self.last_bound_signature
+            earlier_start = window_start - self.lookback_s
+            earlier_rate = (
+                sum(
+                    earlier_start <= ev.offered_at < window_start
+                    for ev in s_t.recent_arrivals
+                )
+                / self.lookback_s
             )
-            if recent_out
-            else 768
-        )
+            rate_changed = earlier_start >= 0 and self._stable_change(
+                rate, earlier_rate, base_rate, floor=0.05
+            )
+            input_changed = (
+                abs(rep_in - base_in) / max(1, base_in) >= self.change_threshold
+            )
+            earlier_completion_start = completion_start - self.completion_lookback_s
+            earlier_outputs = [
+                ev.output_tokens
+                for ev in _completed_in_window(s_t, earlier_completion_start)
+                if ev.completed_at < completion_start
+            ]
+            output_changed = (
+                earlier_completion_start >= 0
+                and bool(earlier_outputs)
+                and self._stable_change(
+                    rep_out,
+                    round(sum(earlier_outputs) / len(earlier_outputs)),
+                    base_out,
+                    floor=1.0,
+                )
+            )
+            if not (rate_changed or input_changed or output_changed):
+                return None
+            reason = "workload_shift"
+            self.last_bound_signature = (
+                (earlier_rate + rate) / 2 if rate_changed else base_rate,
+                rep_in if input_changed else base_in,
+                rep_out if output_changed else base_out,
+            )
 
-        if s_t.waiting_count > 0 or self.last_bound_signature is None:
-            return TriggerSignal(
-                "backlog_or_init",
-                rate,
-                rep_in,
-                rep_out,
-                s_t.waiting_count,
-                len(s_t.ready_buffer),
-            )
-        base_rate, base_in, base_out = self.last_bound_signature
-        if (
-            abs(rate - base_rate) / max(0.05, base_rate) >= self.change_threshold
-            or abs(rep_in - base_in) / max(1, base_in) >= self.change_threshold
-            or abs(rep_out - base_out) / max(1, base_out) >= self.change_threshold
-        ):
-            return TriggerSignal(
-                "workload_shift",
-                rate,
-                rep_in,
-                rep_out,
-                s_t.waiting_count,
-                len(s_t.ready_buffer),
-            )
-        return None
+        return TriggerSignal(
+            reason, rate, rep_in, rep_out, s_t.waiting_count, len(s_t.ready_buffer)
+        )
 
 
 @dataclass
 class ElasticPolicy:
     """Paired Trigger + Planner policy using budgeted 300s ReplaySimulator binary search."""
 
-    shrink_confirm_s: float = 25.0
     sim_horizon_s: float = 300.0
     sim_budget: int = 16
-    drain_tau_s: float = 2.5
+    drain_tau_s: float = 0.0
     mode: str = "adaptive"
     trigger_gate: WorkloadTrigger = field(default_factory=WorkloadTrigger)
-    _shrink_candidate: tuple[str, str] | None = None
-    _shrink_since: float | None = None
 
     def trigger(self, s_t: ClusterState) -> TriggerSignal | None:
         return self.trigger_gate.observe(s_t)
@@ -159,27 +209,24 @@ class ElasticPolicy:
     def _build_plan_for_target(
         self, s_t: ClusterState, t_actor: str, t_rollout: str, arrival_rate: float
     ) -> TransitionPlan:
-        """Translate (cur -> target) into 4 steps: Detach -> Release -> Allocate -> Rebind."""
+        """Release or launch workers, then attach AWEX to the target layout."""
         del arrival_rate
         t_exec = ExecutionConfig(t_actor, t_rollout)
         t_reps, t_tp, t_pp = t_exec.rollout_parallel
         _, a_tp, _, a_cp = t_exec.actor_parallel
         retire_ids, needed_new = partition_rollout_delta(s_t, t_reps, t_tp, t_pp)
         actor_changed = t_actor != s_t.actor_backend or s_t.actor_state == "OFFLINE"
+        detach_first = s_t.awex_state == "BOUND" and (actor_changed or bool(retire_ids))
         tau = self.drain_tau_s
 
         stages: list[StageStep] = []
-        if actor_changed or retire_ids:
-            stages.append(
-                StageStep(
-                    "detach_awex", lambda p: (p.detach_awex(), None)[1], barrier=False
-                )
-            )
+        if detach_first:
+            stages.append(detach_awex_step())
         if actor_changed and s_t.actor_state != "OFFLINE":
             stages.append(
                 StageStep(
-                    "suspend_actor",
-                    lambda p: (p.suspend_actor("step_boundary"), None)[1],
+                    "release_actor",
+                    lambda p: (p.release_actor("step_boundary"), None)[1],
                     waits_actor_offline=True,
                     barrier=True,
                 )
@@ -188,9 +235,9 @@ class ElasticPolicy:
             rids = tuple(retire_ids)
             stages.append(
                 StageStep(
-                    f"remove_rollout {list(rids)}",
+                    f"release_rollout {list(rids)}",
                     lambda p, ids=rids: (
-                        [p.remove_rollout(rid, tau=tau) for rid in ids],
+                        [p.release_rollout(rid, tau=tau) for rid in ids],
                         None,
                     )[1],
                     waits_retire_ids=rids,
@@ -200,35 +247,30 @@ class ElasticPolicy:
         if actor_changed:
             stages.append(
                 StageStep(
-                    f"restore_actor({t_actor})",
-                    lambda p, ab=t_actor: (p.restore_actor(ab), None)[1],
+                    f"launch_actor({t_actor})",
+                    lambda p, ab=t_actor: (p.launch_actor(ab), None)[1],
                     required_free_gpus=t_exec.actor_gpus,
                     intra_node_width=a_tp * a_cp,
                     requires_actor_offline=True,
                     waits_actor_ready=True,
-                    barrier=False,
+                    barrier=needed_new == 0,
                 )
             )
         if needed_new > 0:
             stages.append(
                 StageStep(
-                    f"add_rollout x{needed_new} (tp={t_tp}, pp={t_pp})",
+                    f"launch_rollout x{needed_new} (tp={t_tp}, pp={t_pp})",
                     lambda p, c=needed_new: tuple(
-                        p.add_rollout(t_tp, t_pp) for _ in range(c)
+                        p.launch_rollout(t_tp, t_pp) for _ in range(c)
                     ),
                     required_free_gpus=needed_new * t_tp * t_pp,
                     intra_node_width=t_tp,
-                    barrier=False,
                 )
             )
-        stages.append(
-            StageStep(
-                "rebind_awex",
-                lambda p: (p.rebind_awex(), None)[1],
-                waits_rebind=True,
-                barrier=True,
-            )
-        )
+        if actor_changed or retire_ids or needed_new:
+            if s_t.awex_state == "BOUND" and not detach_first:
+                stages.append(detach_awex_step())
+            stages.append(attach_awex_step())
 
         return TransitionPlan(
             t_actor, t_rollout, tuple(stages), reason="translate_primitives"
@@ -239,7 +281,6 @@ class ElasticPolicy:
         s_t: ClusterState,
         profiles: LoadedProfiles,
         episodes: list[dict],
-        u0_map: dict[tuple[int, int], float],
         spec: dict,
         snapshot: BoundarySnapshot,
         plan: TransitionPlan | None,
@@ -251,7 +292,6 @@ class ElasticPolicy:
             spec=spec,
             episodes=episodes,
             profiles=profiles,
-            u0_map=u0_map,
             router_fn=route,
             snapshot=snapshot,
         )
@@ -264,22 +304,36 @@ class ElasticPolicy:
     def plan(
         self, s_t: ClusterState, profiles: LoadedProfiles, signal: TriggerSignal
     ) -> TransitionPlan | None:
-        rate, plen, rlen = (
-            signal.arrival_rate,
-            signal.rep_input_tokens,
-            signal.rep_output_tokens,
-        )
+        rate = signal.arrival_rate
         cur_exec = ExecutionConfig(s_t.actor_backend, s_t.rollout_target_backend)
-        cur_gpus = cur_exec.actor_gpus + cur_exec.rollout_gpus
 
-        # Group all legal (actor, rollout) candidates by total GPU count
+        observed = sorted(
+            _completed_in_window(
+                s_t, s_t.now - self.trigger_gate.completion_lookback_s
+            ),
+            key=lambda ev: ev.offered_at,
+        )
+        if not observed:
+            raise ValueError("Planner replay requires observed completed requests")
+        batch = tuple(
+            (Turn(ev.input_tokens, ev.output_tokens),)
+            for ev in islice(cycle(observed), s_t.batch_size)
+        )
+        actors = []
+        for a_str in _legal_actor_candidates(s_t, profiles):
+            cfg, gpus = actor_config_and_gpus(profiles, a_str)
+            if not profiles.actor_model.estimate_batch(cfg, batch).infeasible:
+                actors.append((a_str, gpus))
+
+        # Group feasible (actor, rollout) candidates by total GPU count.
         by_gpus: dict[int, list[tuple[str, str]]] = {}
-        actors = [
-            (a_str, ExecutionConfig(a_str, "sglang:d1t1p1").actor_gpus)
-            for a_str in _legal_actor_candidates(s_t, profiles)
-        ]
         rollouts = [
-            (f"sglang:d{reps}t{tp}p{pp}", reps * tp * pp)
+            (
+                s_t.rollout_target_backend
+                if (reps, tp, pp) == cur_exec.rollout_parallel
+                else f"sglang:d{reps}t{tp}p{pp}",
+                reps * tp * pp,
+            )
             for reps, tp, pp in _legal_rollout_candidates(s_t, profiles, cur_exec)
         ]
         for a_str, a_gpus in actors:
@@ -290,21 +344,38 @@ class ElasticPolicy:
         if not by_gpus:
             return None
 
-        # Build shared 300s synthetic arrival stream & starting snapshot
-        eff_rate = max(0.05, rate)
-        n_eps = max(16, min(600, int(round(eff_rate * self.sim_horizon_s))))
-        dt = self.sim_horizon_s / n_eps
-        episodes = [
-            {
-                "episode_id": f"plan-{i}",
-                "phase": "plan",
-                "available_at": s_t.now + (i + 0.5) * dt,
-                "input_tokens": plen,
-                "output_tokens": rlen,
-            }
-            for i in range(n_eps)
-        ]
-        u0_map = {(plen, rlen): 1.0}
+        snapshot = BoundarySnapshot.from_cluster_state(s_t)
+        occupied = {c.episode_id for c in snapshot.inflight_calls} | {
+            b.episode_id for b in snapshot.ready_buffer
+        }
+        ids = (f"plan-{i}" for i in count())
+        fresh_ids = (eid for eid in ids if eid not in occupied)
+        period = self.trigger_gate.lookback_s
+        window_start = s_t.now - period
+        arrivals = _arrivals_in_window(s_t, window_start)
+        if not arrivals:
+            raise ValueError("Planner replay requires observed arrivals")
+        arrival_offsets = sorted(
+            (ev.offered_at - window_start) % period for ev in arrivals
+        )
+        length_samples = cycle(observed)
+
+        episodes = []
+        for repeat in range(ceil(self.sim_horizon_s / period)):
+            for arrival_offset in arrival_offsets:
+                offset = repeat * period + arrival_offset
+                if offset >= self.sim_horizon_s:
+                    break
+                ev = next(length_samples)
+                episodes.append(
+                    {
+                        "episode_id": next(fresh_ids),
+                        "phase": "plan",
+                        "available_at": s_t.now + offset,
+                        "input_tokens": ev.input_tokens,
+                        "output_tokens": ev.output_tokens,
+                    }
+                )
         spec = {
             "cluster": {
                 "gpu_pool": s_t.gpu_pool,
@@ -322,53 +393,30 @@ class ElasticPolicy:
                 "k_train": 0.0,
             },
         }
-        snapshot = BoundarySnapshot(
-            t0=s_t.now,
-            actor_backend=s_t.actor_backend,
-            actor_state="IDLE",
-            actor_version=s_t.actor_version,
-            actor_slots=s_t.actor_slots,
-            awex_state=s_t.awex_state,
-            rollout_target_backend=s_t.rollout_target_backend,
-            replicas=tuple(
-                SnapshotReplica(
-                    i.instance_id, i.tp, i.pp, i.slots, s_t.actor_version, i.state
-                )
-                for i in s_t.instances
-            ),
-            ready_buffer=s_t.ready_buffer,
-        )
-
         # Budget 1: evaluate current layout (stay) as baseline
-        best_score = self._simulate_plan(
-            s_t, profiles, episodes, u0_map, spec, snapshot, None
-        )
-        best_target = (s_t.actor_backend, s_t.rollout_target_backend)
-        best_g = cur_gpus
+        best_score = self._simulate_plan(s_t, profiles, episodes, spec, snapshot, None)
         best_plan: TransitionPlan | None = None
         budget_left = max(0, self.sim_budget - 1)
-        rng = random.Random(int(s_t.now * 100))
-        tried: set[tuple[str, str]] = {best_target}
+        rng = random.Random(0)
+        tried = {(s_t.actor_backend, s_t.rollout_target_backend)}
 
-        def eval_level(g: int) -> float:
-            nonlocal best_score, best_target, best_g, best_plan, budget_left
+        def eval_level(g: int) -> float | None:
+            nonlocal best_score, best_plan, budget_left
             pool = [c for c in by_gpus[g] if c not in tried]
             if not pool or budget_left <= 0:
-                return -1.0
+                return None
             a_str, r_str = rng.choice(pool)
             tried.add((a_str, r_str))
             budget_left -= 1
             try:
                 cand_plan = self._build_plan_for_target(s_t, a_str, r_str, rate)
                 score = self._simulate_plan(
-                    s_t, profiles, episodes, u0_map, spec, snapshot, cand_plan
+                    s_t, profiles, episodes, spec, snapshot, cand_plan
                 )
             except ValueError:
                 return -1.0
             if score > best_score:
                 best_score = score
-                best_target = (a_str, r_str)
-                best_g = g
                 best_plan = cand_plan
             return score
 
@@ -377,10 +425,10 @@ class ElasticPolicy:
         n_lvl = len(gpu_levels)
         level_best: dict[int, float] = {}
 
-        def probe_idx(idx: int) -> float:
+        def probe_idx(idx: int) -> float | None:
             g = gpu_levels[idx]
             sc = eval_level(g)
-            if sc >= 0.0:
+            if sc is not None and sc >= 0.0:
                 level_best[idx] = max(level_best.get(idx, -1.0), sc)
             return sc
 
@@ -412,7 +460,10 @@ class ElasticPolicy:
                     break
                 probe_idx(idx)
             for _ in range(2):
-                if budget_left <= 0 or probe_idx(peak_idx) < 0.0:
+                if budget_left <= 0:
+                    break
+                sc = probe_idx(peak_idx)
+                if sc is None or sc < 0.0:
                     break
 
         # Stage 3 (local): spend remaining budget sampling at best GPU count and its neighbors
@@ -422,30 +473,13 @@ class ElasticPolicy:
                 i for i in (best_idx, best_idx - 1, best_idx + 1) if 0 <= i < n_lvl
             ]
             cursor = 0
-            stalled = 0
-            while budget_left > 0 and stalled < len(local_ring):
+            empty_levels = 0
+            while budget_left > 0 and empty_levels < len(local_ring):
                 idx = local_ring[cursor % len(local_ring)]
                 cursor += 1
-                if probe_idx(idx) < 0.0:
-                    stalled += 1
+                if probe_idx(idx) is None:
+                    empty_levels += 1
                 else:
-                    stalled = 0
+                    empty_levels = 0
 
-        if best_plan is None or best_target == (
-            s_t.actor_backend,
-            s_t.rollout_target_backend,
-        ):
-            self._shrink_candidate = self._shrink_since = None
-            self.trigger_gate.last_bound_signature = (rate, plen, rlen)
-            return None
-
-        if best_g < cur_gpus and s_t.waiting_count == 0:
-            if self._shrink_candidate != best_target:
-                self._shrink_candidate, self._shrink_since = best_target, s_t.now
-                return None
-            if s_t.now - (self._shrink_since or s_t.now) < self.shrink_confirm_s:
-                return None
-
-        self._shrink_candidate = self._shrink_since = None
-        self.trigger_gate.last_bound_signature = (rate, plen, rlen)
         return best_plan

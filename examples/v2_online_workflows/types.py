@@ -48,6 +48,10 @@ class Harness(Protocol):
 
 
 def get_benchmark(name: str):
+    if name == "boba":
+        from examples.v2_online_workflows.benchmarks.boba import BobaBenchmark
+
+        return BobaBenchmark()
     if name == "gsm8k":
         from examples.v2_online_workflows.benchmarks.gsm8k import GSM8KBenchmark
 

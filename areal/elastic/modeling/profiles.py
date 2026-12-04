@@ -8,19 +8,19 @@ import json
 from dataclasses import dataclass, replace
 from pathlib import Path
 
-from .actor import Efficiency, ExpertActorModel, actor_config
+from areal.elastic.layout import ExecutionConfig, ParallelLayout
+
+from .architecture import ModelShape
 from .contracts import (
     ActorConfig,
     Hardware,
     InferenceRates,
-    ModelShape,
-    ParallelLayout,
     RolloutConfig,
     positive,
 )
-from .rollout import ExpertRolloutModel, offered_fraction, rollout_config
-from .sglang_sim import SGLANG_SCHEDULER
-from .workload import EpisodeSample, ExecutionConfig, Forecast, ServingSLO, Turn
+from .cost.actor import Efficiency, ExpertActorModel, actor_config
+from .cost.cutover import CutoverCosts
+from .cost.rollout import ExpertRolloutModel, rollout_config
 
 
 @dataclass(frozen=True)
@@ -30,6 +30,7 @@ class LoadedProfiles:
     rollout_model: ExpertRolloutModel
     rollout_template: RolloutConfig
     publication_GBps: float
+    cutover: CutoverCosts = CutoverCosts()
 
 
 def build_loaded_profiles(spec: dict) -> LoadedProfiles:
@@ -77,6 +78,7 @@ def build_loaded_profiles(spec: dict) -> LoadedProfiles:
         rollout_model=rollout_model,
         rollout_template=rollout_template,
         publication_GBps=spec["cluster"]["publication_gbps"],
+        cutover=CutoverCosts.from_settings(spec),
     )
 
 
@@ -103,104 +105,6 @@ def actor_config_and_gpus(
         actor_n_mbs=1,
     )
     return actor_config(profiles.actor_template, exec_cfg), exec_cfg.actor_gpus
-
-
-class ModelAdvisor:
-    """Read-only capacity queries over ``LoadedProfiles``."""
-
-    def rollout_slo_fraction(
-        self,
-        profiles: LoadedProfiles,
-        reps: int,
-        tp: int,
-        plen: int,
-        rlen: int,
-        rate: float,
-        ttft_slo: float,
-        tpot_slo: float,
-        pp: int = 1,
-        batch_size: int = 16,
-    ) -> float:
-        rc0 = single_replica_rollout_config(profiles, tp, pp)
-        rcfg = replace(rc0, replicas=reps)
-        if rcfg.kv_capacity_tokens < plen + rlen:
-            return 0.0
-        slo = ServingSLO(ttft_slo, tpot_slo, 0.9)
-        n_samples = max(16, 3 * batch_size)
-        eff_rate = max(0.05, rate)
-        samples = tuple(
-            EpisodeSample(f"p-{i}", "f", i / eff_rate, (Turn(plen, rlen),))
-            for i in range(n_samples)
-        )
-        return float(
-            offered_fraction(
-                Forecast(samples, n_samples / eff_rate + 120.0),
-                rcfg,
-                profiles.rollout_model,
-                SGLANG_SCHEDULER,
-                slo,
-                64 * reps,
-            )
-        )
-
-    def rollout_rate_ok(
-        self,
-        profiles: LoadedProfiles,
-        reps: int,
-        tp: int,
-        plen: int,
-        rlen: int,
-        rate: float,
-        ttft_slo: float,
-        tpot_slo: float,
-        pp: int = 1,
-        batch_size: int = 16,
-    ) -> bool:
-        return (
-            self.rollout_slo_fraction(
-                profiles,
-                reps,
-                tp,
-                plen,
-                rlen,
-                rate,
-                ttft_slo,
-                tpot_slo,
-                pp=pp,
-                batch_size=batch_size,
-            )
-            >= 0.92
-        )
-
-    def actor_capacity(
-        self,
-        profiles: LoadedProfiles,
-        actor_backend: str,
-        batch_size: int,
-        plen: int,
-        rlen: int,
-    ) -> tuple[float, int]:
-        cfg, gpus = actor_config_and_gpus(profiles, actor_backend)
-        batch = tuple((Turn(plen, rlen),) for _ in range(batch_size))
-        est = profiles.actor_model.estimate_batch(cfg, batch)
-        cap = (
-            0.0
-            if est.infeasible or not est.duration or est.duration <= 0
-            else batch_size / (est.duration + 1.0)
-        )
-        return cap, gpus
-
-    def actor_rate_ok(
-        self,
-        profiles: LoadedProfiles,
-        actor_backend: str,
-        batch_size: int,
-        plen: int,
-        rlen: int,
-        rate: float,
-    ) -> tuple[bool, int]:
-        cap, gpus = self.actor_capacity(profiles, actor_backend, batch_size, plen, rlen)
-        return cap >= rate * 1.05, gpus
 
 
 @dataclass(frozen=True)
@@ -294,4 +198,4 @@ def load_evaluator_settings(path: Path, catalog: Catalog, *, actor_runtime=None)
         catalog=catalog,
         actor_runtime=actor_runtime,
     )
-    return settings, models
+    return settings, replace(models, cutover=CutoverCosts.from_settings(settings))

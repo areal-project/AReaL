@@ -4,7 +4,6 @@
 
 from __future__ import annotations
 
-import math
 from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -12,20 +11,14 @@ from heapq import heapify, heappop, heappush
 from itertools import count
 from typing import Any, Literal
 
-from areal.elastic.modeling.actor import publication_seconds
+from areal.elastic.layout import ExecutionConfig
 from areal.elastic.modeling.contracts import RolloutConfig
+from areal.elastic.modeling.cost.actor import publication_seconds
 from areal.elastic.modeling.profiles import (
     LoadedProfiles,
     actor_config_and_gpus,
     single_replica_rollout_config,
 )
-from areal.elastic.modeling.sglang_sim import (
-    SGLANG_SCHEDULER,
-    ReplicaSimState,
-    SimCall,
-    schedule_replica_step,
-)
-from areal.elastic.modeling.workload import ExecutionConfig, Request, Turn
 from areal.elastic.policy.router_policy import route as default_route
 from areal.elastic.primitives import (
     ActorRunState,
@@ -49,7 +42,14 @@ from areal.elastic.primitives import (
     validate_transition_plan,
 )
 
+from .inputs import Request, Turn
 from .objective import EpisodeRecord, TraceLedger
+from .sglang_sim import (
+    SGLANG_SCHEDULER,
+    ReplicaSimState,
+    SimCall,
+    schedule_replica_step,
+)
 
 
 @dataclass
@@ -79,17 +79,15 @@ class ReplaySimulator:
         spec: dict,
         episodes: list[dict],
         profiles: LoadedProfiles,
-        u0_map: dict[tuple[int, int], float],
         *,
         router_fn: Callable[[RequestRoutingQuery, InferenceState], int | None]
         | None = None,
         elastic_policy: Any | None = None,
-        poll_interval_s: float = 5.0,
+        poll_interval_s: float = 10.0,
         snapshot: BoundarySnapshot | None = None,
     ) -> None:
         self.spec = spec
         self.profiles = profiles
-        self.u0_map = u0_map
         self.router_fn = router_fn
         self.elastic_policy = elastic_policy
         self.poll_interval_s = poll_interval_s
@@ -116,6 +114,7 @@ class ReplaySimulator:
         self._serial = count()
         self.events: list[tuple[float, int, str, object]] = []
         self._next_rid = count()
+        self._starting_rollouts: list[int] = []
 
         self.shapes: dict[str, tuple[Turn, ...]] = {}
         self.waiting: dict[str, SimCall] = {}
@@ -128,7 +127,7 @@ class ReplaySimulator:
         self._pending_actor_suspend: Literal[
             "none", "immediate_mb", "step_boundary"
         ] = "none"
-        self._pending_rebind_awex: bool = False
+        self._pending_attach_awex: bool = False
         self._running_schedule: RunningSchedule | None = None
 
         if snapshot is None:
@@ -170,6 +169,8 @@ class ReplaySimulator:
                 )
         else:
             self._restore_from_snapshot(snapshot)
+            if snapshot.inflight_calls or snapshot.ready_buffer:
+                self._push(start_t, "snapshot_ready", None)
 
         future_eps = [
             ep
@@ -178,6 +179,7 @@ class ReplaySimulator:
             and ep["episode_id"] not in self.ledger.episodes
         ]
         self.arrivals_remaining: int = len(future_eps)
+        arrivals = []
         for ep in future_eps:
             eid = ep["episode_id"]
             plen, rlen = int(ep["input_tokens"]), int(ep["output_tokens"])
@@ -189,10 +191,13 @@ class ReplaySimulator:
                 plen,
                 rlen,
                 float(ep["available_at"]),
-                u0_map.get((plen, rlen), 10.0),
             )
-            self._push(at, "arrival", (eid, at))
+            arrivals.append((at, next(self._serial), "arrival", (eid, at)))
 
+        # Decode fast-forward only needs the first pending arrival in the heap.
+        self._pending_arrivals = deque(sorted(arrivals))
+        if self._pending_arrivals:
+            heappush(self.events, self._pending_arrivals.popleft())
         if self.elastic_policy is not None:
             self._push(start_t + self.poll_interval_s, "poll", None)
         self._assert_slot_invariants()
@@ -238,7 +243,6 @@ class ReplaySimulator:
                 scall.orig_input_tokens,
                 scall.orig_output_tokens,
                 scall.offered_at,
-                scall.u0,
                 first_token_at=scall.first_token_at,
                 aborts=scall.aborts,
                 reprefill_tokens=scall.reprefill_tokens,
@@ -267,14 +271,13 @@ class ReplaySimulator:
                 eid, (Turn(bitem.input_tokens, bitem.output_tokens),)
             )
             if eid not in self.ledger.episodes:
+                self.ledger.initial_buffer_ids.add(eid)
                 self.ledger.episodes[eid] = EpisodeRecord(
                     eid,
                     "buffered",
                     bitem.input_tokens,
                     bitem.output_tokens,
                     snap.t0,
-                    self.u0_map.get((bitem.input_tokens, bitem.output_tokens), 10.0),
-                    first_token_at=snap.t0,
                     completed_at=snap.t0,
                 )
             self.ready_buffer.append((eid, bitem.version))
@@ -289,7 +292,6 @@ class ReplaySimulator:
             rec.offered_at,
             rec.input_tokens,
             rec.output_tokens,
-            rec.u0,
             call.request.input_tokens,
             call.request.output_tokens,
             call.prefilled,
@@ -398,41 +400,28 @@ class ReplaySimulator:
             ),
         )
 
-    def cluster_state(self, lookback_s: float = 45.0) -> ClusterState:
+    def cluster_state(self, lookback_s: float = 60.0) -> ClusterState:
         inf = self.inference_state()
-        inflight = [
+        snapshot = self.export_snapshot()
+        inflight = tuple(
             InflightRequestSummary(
-                eid,
-                None,
-                c.request.input_tokens,
+                c.episode_id,
+                c.assigned_instance_id,
+                c.cur_input_tokens,
                 c.retained + c.generated,
-                max(0, c.request.output_tokens - c.generated),
+                max(0, c.cur_output_tokens - c.generated),
+                c.offered_at,
             )
-            for eid, c in self.waiting.items()
-        ]
-        for rid, rep in sorted(self.replicas.items()):
-            for eid, c in rep.inner.rows.items():
-                inflight.append(
-                    InflightRequestSummary(
-                        eid,
-                        rid,
-                        c.request.input_tokens,
-                        c.retained + c.generated,
-                        max(0, c.request.output_tokens - c.generated),
-                    )
-                )
-        buf = tuple(
-            BufferedTrajectorySummary(
-                eid,
-                ver,
-                self.shapes[eid][0].input_tokens,
-                self.shapes[eid][0].output_tokens,
-            )
-            for eid, ver in self.ready_buffer
+            for c in snapshot.inflight_calls
         )
+        observed = [
+            rec
+            for rec in self.ledger.episodes.values()
+            if rec.episode_id not in self.ledger.initial_buffer_ids
+        ]
         arrivals = tuple(
             ArrivalEvent(rec.episode_id, rec.offered_at, rec.input_tokens)
-            for rec in self.ledger.episodes.values()
+            for rec in observed
             if self.now - lookback_s <= rec.offered_at <= self.now + 1e-9
         )
         completions = tuple(
@@ -446,7 +435,7 @@ class ReplaySimulator:
                 rec.tpot or 0.0,
                 rec.aborts,
             )
-            for rec in self.ledger.episodes.values()
+            for rec in observed
             if rec.completed_at is not None
             and self.now - lookback_s <= rec.completed_at <= self.now + 1e-9
         )
@@ -470,10 +459,11 @@ class ReplaySimulator:
             self._running_schedule is not None,
             inf.instances,
             len(self.waiting),
-            tuple(inflight),
-            buf,
+            inflight,
+            snapshot.ready_buffer,
             arrivals,
             completions,
+            snapshot,
         )
 
     # -- 6 Atomic Primitives ------------------------------------------------
@@ -490,7 +480,7 @@ class ReplaySimulator:
             bandwidth=self.profiles.publication_GBps,
         )
 
-    def add_rollout(
+    def launch_rollout(
         self, tp: int, pp: int = 1, slots: tuple[int, ...] | None = None
     ) -> int:
         free = self._free_slot_set()
@@ -507,7 +497,7 @@ class ReplaySimulator:
         )
         if chosen is None or len(chosen) != needed or not set(chosen).issubset(free):
             raise RuntimeError(
-                f"add_rollout(tp={tp}, pp={pp}) cannot allocate {needed} free slots"
+                f"launch_rollout(tp={tp}, pp={pp}) cannot allocate {needed} free slots"
             )
         rc = single_replica_rollout_config(self.profiles, tp, pp)
         rid = next(self._next_rid)
@@ -524,14 +514,26 @@ class ReplaySimulator:
         )
         self._assert_slot_invariants()
         self._sync_ledger()
-        warm_s = (
-            self.timings["rollout_warm_base_s"]
-            + math.log2(max(1, needed)) * self.timings["rollout_group_doubling_s"]
-        )
-        self._push(self.now + warm_s, "replica_warmed", rid)
+        if not self._starting_rollouts:
+            self._push(self.now, "rollouts_starting", None)
+        self._starting_rollouts.append(rid)
         return rid
 
-    def remove_rollout(self, instance_id: int, tau: float = 2.5) -> None:
+    def _schedule_rollout_ready(self) -> None:
+        replicas = [
+            self.replicas[rid]
+            for rid in self._starting_rollouts
+            if rid in self.replicas and self.replicas[rid].state == "WARMING"
+        ]
+        self._starting_rollouts.clear()
+        model = self.profiles.rollout_model
+        ready_seconds = self.profiles.cutover.rollout_ready_seconds(
+            model.model, [(rep.rc, rep.slots) for rep in replicas], self.gpus_per_node
+        )
+        for rep, seconds in zip(replicas, ready_seconds):
+            self._push(self.now + seconds, "replica_warmed", rep.rid)
+
+    def release_rollout(self, instance_id: int, tau: float = 0.0) -> None:
         rep = self.replicas.get(instance_id)
         if rep is None or rep.state in {"DRAINING", "RELEASING"}:
             return
@@ -544,57 +546,37 @@ class ReplaySimulator:
 
     def detach_awex(self) -> None:
         self.awex_state = "DETACHED"
-        self._pending_rebind_awex = False
+        self._pending_attach_awex = False
 
-    def rebind_awex(self) -> bool:
-        if self.actor_state != "IDLE":
-            self._pending_rebind_awex = True
-            return False
-        return self._try_complete_rebind()
+    def attach_awex(self) -> bool:
+        if self.awex_state != "DETACHED":
+            raise ValueError("attach_awex requires detach_awex first")
+        self._pending_attach_awex = True
+        self._try_start_attach()
+        return False
 
-    def _try_complete_rebind(self) -> bool:
-        if any(
-            r.state in {"DRAINING", "RELEASING"} or not r.health_ready
-            for r in self.replicas.values()
+    def _try_start_attach(self) -> None:
+        if not self._pending_attach_awex or self.actor_state != "IDLE":
+            return
+        replicas = tuple(self.replicas.values())
+        if not replicas or any(
+            r.state in {"DRAINING", "RELEASING"} or not r.health_ready for r in replicas
         ):
-            self._pending_rebind_awex = True
-            return False
-        ready_reps = [
-            r
-            for r in self.replicas.values()
-            if r.health_ready and r.state in {"ACTIVE", "WARMING"}
-        ]
-        if ready_reps:
-            if len({(r.tp, r.pp) for r in ready_reps}) > 1:
-                self._pending_rebind_awex = True
-                return False
-            if any(
-                r.state == "WARMING" or r.version != self.actor_version
-                for r in ready_reps
-            ):
-                pub = self._pub_seconds((ready_reps[0].rc,))
-                for r in ready_reps:
-                    r.state = "ACTIVE"
-                    r.paused_until = max(r.paused_until, self.now + pub)
-                    r.version = self.actor_version
-                    self._push(r.paused_until, "replica_unpaused", r.rid)
-                self._sync_ledger()
-            else:
-                for r in ready_reps:
-                    r.state = "ACTIVE"
-                self.routing_dirty = True
-        self.awex_state = "BOUND"
-        self._pending_rebind_awex = False
-        return True
+            return
+        if len({(r.tp, r.pp) for r in replicas}) > 1:
+            return
+        published_at = self.now + self._pub_seconds((replicas[0].rc,))
+        self._pending_attach_awex = False
+        self.actor_state = "PUBLISHING"
+        for rep in replicas:
+            rep.paused_until = max(rep.paused_until, published_at)
+        self._push(published_at, "awex_attached", None)
 
-    def _check_pending_rebind(self) -> None:
-        if self._pending_rebind_awex and self.actor_state == "IDLE":
-            if self._try_complete_rebind() and self._running_schedule is not None:
-                self._running_schedule.waiting_rebind = False
-
-    def suspend_actor(self, yield_mode: YieldMode = "step_boundary") -> None:
+    def release_actor(self, yield_mode: YieldMode = "step_boundary") -> None:
         if self.actor_state in {"OFFLINE", "SAVING"}:
             return
+        if self.awex_state != "DETACHED":
+            raise ValueError("release_actor requires detach_awex first")
         if self.actor_state == "IDLE" or yield_mode == "immediate_mb":
             self._suspend_actor_now()
         else:
@@ -609,18 +591,24 @@ class ReplaySimulator:
             self._inflight_actor_batch = []
         self._actor_step_token += 1
         self.actor_state = "SAVING"
+        save_s = self.profiles.cutover.actor_save_seconds(
+            self.profiles.actor_model,
+            self.actor_cfg.parallel,
+            self.actor_slots,
+            self.gpus_per_node,
+        )
         self._push(
-            self.now + self.timings["actor_save_s"] + self.timings["actor_release_s"],
+            self.now + save_s + self.timings["actor_release_s"],
             "actor_offline",
             None,
         )
 
-    def restore_actor(
+    def launch_actor(
         self, actor_backend: str, slots: tuple[int, ...] | None = None
     ) -> None:
         if self.actor_state != "OFFLINE":
             raise RuntimeError(
-                f"restore_actor requires Actor OFFLINE, got {self.actor_state}"
+                f"launch_actor requires Actor OFFLINE, got {self.actor_state}"
             )
         target_cfg, needed = actor_config_and_gpus(self.profiles, actor_backend)
         free = self._free_slot_set()
@@ -636,15 +624,22 @@ class ReplaySimulator:
         )
         if chosen is None or len(chosen) != needed or not set(chosen).issubset(free):
             raise RuntimeError(
-                f"restore_actor({actor_backend}) cannot allocate {needed} slots"
+                f"launch_actor({actor_backend}) cannot allocate {needed} slots"
             )
+        restore_s = self.profiles.cutover.actor_restore_seconds(
+            self.profiles.actor_model,
+            self.actor_cfg.parallel,
+            target_cfg.parallel,
+            chosen,
+            self.gpus_per_node,
+        )
         self.actor_cfg = target_cfg
         self.actor_str = actor_backend
         self.actor_slots = chosen
         self.actor_state = "STARTING"
         self._assert_slot_invariants()
         self._sync_ledger()
-        self._push(self.now + self.timings["actor_load_s"], "actor_started", None)
+        self._push(self.now + restore_s, "actor_started", None)
 
     # -- TransitionPlan Executor & Event Loop -------------------------------
 
@@ -688,8 +683,8 @@ class ReplaySimulator:
                 spawned = stage.run(self)
                 if spawned:
                     rs.pending_warm_rids.update(spawned)
-                if stage.waits_rebind and self._pending_rebind_awex:
-                    rs.waiting_rebind = True
+                if stage.waits_attach and self.awex_state != "BOUND":
+                    rs.waiting_attach = True
                 rs.stage_issued = True
             if stage.barrier and rs.has_pending_barriers:
                 return
@@ -790,12 +785,39 @@ class ReplaySimulator:
             (self._actor_step_token, [eid for eid, _ in batch_items]),
         )
 
+    def _max_available_kv(self) -> int:
+        return max(
+            (
+                rep.rc.kv_capacity_tokens - rep.inner.reserved_tokens
+                for rep in self.replicas.values()
+                if rep.state == "ACTIVE"
+                and rep.paused_until <= self.now + 1e-9
+                and len(rep.inner.rows) < rep.rc.max_batch_sequences
+            ),
+            default=-1,
+        )
+
     def _step_rollout(self) -> None:
         if self.routing_dirty and self.waiting:
-            for key in list(self.waiting.keys()):
-                rid = self._choose_active_replica(self.waiting[key])
+            use_default_router = (
+                self.router_fn is None or self.router_fn is default_route
+            )
+            capacity = self._max_available_kv() if use_default_router else None
+            for key in list(self.waiting):
+                call = self.waiting[key]
+                if capacity is not None:
+                    if capacity < 0:
+                        break
+                    need = call.request.input_tokens + max(
+                        call.generated, call.request.output_tokens - 1
+                    )
+                    if need > capacity:
+                        continue
+                rid = self._choose_active_replica(call)
                 if rid is not None:
                     self._admit_to_replica(key, rid)
+                    if use_default_router:
+                        capacity = self._max_available_kv()
             self.routing_dirty = False
 
         for rid, rep in self.replicas.items():
@@ -821,10 +843,11 @@ class ReplaySimulator:
                     else (rep.generation, rid, items),
                 )
 
-    def _advance_decode_fast(self) -> None:
+    def _advance_decode_fast(self, limit: float) -> None:
         if not self.events:
             return
-        boundary = self.events[0][0]
+        # A decode event in a stable span does not bound its own fast-forward.
+        boundary = limit
         spans = []
         for idx, (when, _, kind, payload) in enumerate(self.events):
             if kind == "tokens":
@@ -835,7 +858,11 @@ class ReplaySimulator:
                     if rep is not None and gen == rep.generation
                     else None
                 )
-                if span is not None and span.resident_count == len(rep.inner.rows):
+                if (
+                    span is not None
+                    and span.resident_count == len(rep.inner.rows)
+                    and rep.paused_until <= self.now + 1e-9
+                ):
                     spans.append((idx, rid, rep, span, items))
                     boundary = min(boundary, span.end(span.limit))
                     continue
@@ -884,8 +911,6 @@ class ReplaySimulator:
         limit = max_sim_seconds if until_time is None else until_time
         while self.events and self.now < limit:
             if until_time is not None and self.events[0][0] > until_time:
-                self.now = until_time
-                self._sync_ledger()
                 break
             self.now = self.events[0][0]
             self._sync_ledger()
@@ -893,7 +918,11 @@ class ReplaySimulator:
             while self.events and self.events[0][0] <= self.now + 1e-12:
                 _, _, kind, payload = heappop(self.events)
 
+                if kind == "snapshot_ready":
+                    continue  # Schedule restored work below, alongside any arrivals at t0.
                 if kind == "arrival":
+                    if self._pending_arrivals:
+                        heappush(self.events, self._pending_arrivals.popleft())
                     eid, at = payload
                     self.arrivals_remaining -= 1
                     self.active_episodes.add(eid)
@@ -958,10 +987,13 @@ class ReplaySimulator:
                     self.replicas.pop(payload, None)
                     if self._running_schedule is not None:
                         self._running_schedule.pending_release_rids.discard(payload)
-                    self._check_pending_rebind()
+                    self._try_start_attach()
                     self._assert_slot_invariants()
                     self._sync_ledger()
                     self._advance_schedule()
+
+                elif kind == "rollouts_starting":
+                    self._schedule_rollout_ready()
 
                 elif kind == "replica_warmed":
                     rep = self.replicas.get(payload)
@@ -969,7 +1001,7 @@ class ReplaySimulator:
                         rep.health_ready = True
                         if self._running_schedule is not None:
                             self._running_schedule.pending_warm_rids.discard(payload)
-                        self._check_pending_rebind()
+                        self._try_start_attach()
                         self._sync_ledger()
                         self._advance_schedule()
 
@@ -1004,7 +1036,7 @@ class ReplaySimulator:
                             self._push(self.now + pub, "actor_published", None)
                         else:
                             self.actor_state = "IDLE"
-                            self._check_pending_rebind()
+                            self._try_start_attach()
                             self._advance_schedule()
 
                 elif kind == "actor_published":
@@ -1014,11 +1046,25 @@ class ReplaySimulator:
                             self._pending_actor_suspend = "none"
                             self._suspend_actor_now()
                         else:
-                            self._check_pending_rebind()
+                            self._try_start_attach()
                             self._advance_schedule()
 
                 elif kind == "replica_unpaused":
                     self.routing_dirty = True
+
+                elif kind == "awex_attached":
+                    for rep in self.replicas.values():
+                        if rep.health_ready and rep.state in {"ACTIVE", "WARMING"}:
+                            rep.state = "ACTIVE"
+                            rep.version = self.actor_version
+                    self.actor_state = "IDLE"
+                    self.awex_state = "BOUND"
+                    self._pending_attach_awex = False
+                    self.routing_dirty = True
+                    if self._running_schedule is not None:
+                        self._running_schedule.waiting_attach = False
+                    self._sync_ledger()
+                    self._advance_schedule()
 
                 elif kind == "actor_offline":
                     if self.actor_state == "SAVING":
@@ -1036,7 +1082,7 @@ class ReplaySimulator:
                         self.actor_state = "IDLE"
                         if self._running_schedule is not None:
                             self._running_schedule.waiting_actor_ready = False
-                        self._check_pending_rebind()
+                        self._try_start_attach()
                         self._sync_ledger()
                         self._advance_schedule()
 
@@ -1072,6 +1118,9 @@ class ReplaySimulator:
                     self.ledger.episodes[eid].stale_dropped = True
                 break
 
-            self._advance_decode_fast()
+            self._advance_decode_fast(limit)
 
+        if until_time is not None and self.now < until_time:
+            self.now = until_time
+            self._sync_ledger()
         return self.ledger.summary(eval_horizon=until_time)

@@ -9,8 +9,9 @@ from dataclasses import dataclass, field, replace
 from itertools import islice
 from typing import ClassVar
 
-from .contracts import RolloutConfig, ServiceSlice
-from .workload import Request
+from areal.elastic.modeling.contracts import RolloutConfig, ServiceSlice
+
+from .inputs import Request
 
 
 @dataclass(frozen=True)

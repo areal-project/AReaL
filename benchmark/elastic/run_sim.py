@@ -38,7 +38,6 @@ from areal.elastic.policy import ElasticPolicy, route  # noqa: E402
 from areal.elastic.replay import (  # noqa: E402
     ReplaySimulator,
     build_loaded_profiles,
-    compute_baseline_u0,
 )
 from areal.elastic.replay.objective import LedgerCursor  # noqa: E402
 
@@ -85,12 +84,8 @@ DEFAULT_SPEC: dict[str, Any] = {
         "mem_fraction_static": 0.85,
         "actor_max_tokens_per_mb": 40960,
         "stage_timings": {
-            "actor_save_s": 5.0,
             "actor_release_s": 1.0,
-            "actor_load_s": 7.0,
             "rollout_release_s": 1.0,
-            "rollout_warm_base_s": 10.0,
-            "rollout_group_doubling_s": 1.5,
             "pause_disconnect_s": 0.8,
             "reconnect_resume_s": 0.8,
         },
@@ -208,7 +203,6 @@ def run_closed_loop_with_autopilot(
     spec: dict[str, Any],
     episodes: list[dict[str, Any]],
     profiles: LoadedProfiles,
-    u0_map: dict[tuple[int, int], float],
     autopilot: AutoPilotLoop,
     window_seconds: float = 90.0,
     tier1_apply_delay_s: float = 1.0,
@@ -220,7 +214,6 @@ def run_closed_loop_with_autopilot(
         spec=spec,
         episodes=episodes,
         profiles=profiles,
-        u0_map=u0_map,
         router_fn=init_router,
         elastic_policy=init_policy,
     )
@@ -331,18 +324,6 @@ def run_benchmark(
 ) -> dict[str, Any]:
     spec, episodes = load_workload(workload_path)
     profiles = build_loaded_profiles(spec)
-    unique_shapes = {
-        (int(ep["input_tokens"]), int(ep["output_tokens"])) for ep in episodes
-    }
-    obj = spec["objective"]
-    u0_map = compute_baseline_u0(
-        profiles,
-        batch_size=int(spec["runtime"]["batch_size"]),
-        ttft_slo=float(obj["ttft_seconds"]),
-        tpot_slo=float(obj["tpot_seconds"]),
-        shapes=unique_shapes,
-    )
-
     results: dict[str, Any] = {}
     if not only_autopilot:
         methods = [
@@ -367,7 +348,6 @@ def run_benchmark(
                 spec=spec,
                 episodes=episodes,
                 profiles=profiles,
-                u0_map=u0_map,
                 router_fn=route,
                 elastic_policy=factory(),
             )
@@ -379,7 +359,7 @@ def run_benchmark(
             results[name] = summary
 
     if with_autopilot_llm or only_autopilot:
-        verifier = SandboxVerifier(spec, profiles, u0_map, max_workers=4)
+        verifier = SandboxVerifier(spec, profiles, max_workers=4)
         exp_pool = ExperiencePool(output_dir / "autopilot_experience_pool")
         synth = BestOfNSynthesizer(OpenAICompatibleClient(), n_candidates=4)
         ap_loop = AutoPilotLoop(
@@ -392,16 +372,12 @@ def run_benchmark(
             spec=spec,
             episodes=episodes,
             profiles=profiles,
-            u0_map=u0_map,
             autopilot=ap_loop,
         )
 
     payload = {
         "workload_id": spec["workload_id"],
         "episode_count": len(episodes),
-        "u0_gpu_seconds_by_shape": {
-            f"{k[0]}->{k[1]}": round(v, 3) for k, v in sorted(u0_map.items())
-        },
         "results": results,
     }
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -413,7 +389,6 @@ def run_benchmark(
 
 def print_table(payload: dict[str, Any]) -> None:
     print(f"Workload: {payload['workload_id']} ({payload['episode_count']} episodes)")
-    print("Baseline u0 (GPU*s/ep):", payload["u0_gpu_seconds_by_shape"])
     print(
         f"{'Method':<28} | {'Serve SLO%':>10} | {'Train Ret%':>10} | {'Updates':>7} | "
         f"{'GPU*h':>7} | {'J (GPU*s)':>10} | {'Blackout(s)':>11} | {'RePrefill%':>10}"

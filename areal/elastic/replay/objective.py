@@ -4,120 +4,7 @@
 
 from __future__ import annotations
 
-import math
 from dataclasses import dataclass, field
-
-from areal.elastic.modeling.contracts import ActorConfig, ParallelLayout
-from areal.elastic.modeling.profiles import LoadedProfiles
-from areal.elastic.modeling.rollout import offered_fraction, rollout_config
-from areal.elastic.modeling.sglang_sim import SGLANG_SCHEDULER
-from areal.elastic.modeling.workload import (
-    EpisodeSample,
-    ExecutionConfig,
-    Forecast,
-    ServingSLO,
-    Turn,
-)
-
-
-def compute_baseline_u0(
-    profiles: LoadedProfiles,
-    batch_size: int,
-    ttft_slo: float,
-    tpot_slo: float,
-    shapes: set[tuple[int, int]],
-) -> dict[tuple[int, int], float]:
-    """Compute policy-independent theoretical min GPU*s per episode shape (in, out)."""
-    m = profiles.actor_model.model
-    slo = ServingSLO(ttft_slo, tpot_slo, 0.8)
-    u0_map: dict[tuple[int, int], float] = {}
-
-    for plen, rlen in sorted(shapes):
-        batch = tuple((Turn(plen, rlen),) for _ in range(batch_size))
-        best_actor_gpus_per_ep = math.inf
-        for dp, tp, pp, cp in (
-            (8, 1, 1, 1),
-            (4, 2, 1, 1),
-            (2, 4, 1, 1),
-            (4, 1, 2, 1),
-            (2, 2, 1, 2),
-            (4, 1, 1, 2),
-        ):
-            if batch_size % dp or m.layers % pp or m.kv_heads % tp:
-                continue
-            cfg = ActorConfig(
-                backend="megatron",
-                parallel=ParallelLayout(dp=dp, tp=tp, pp=pp, cp=cp),
-                max_tokens_per_mb=max(
-                    profiles.actor_template.max_tokens_per_mb, plen + rlen
-                ),
-                n_mbs=1,
-                gradient_checkpointing=True,
-                distributed_optimizer=True,
-                entropy_requires_grad=True,
-            )
-            est = profiles.actor_model.estimate_batch(cfg, batch)
-            if not est.infeasible and est.duration and est.duration > 0:
-                gpus_per_ep = (8.0 * est.duration) / batch_size
-                best_actor_gpus_per_ep = min(best_actor_gpus_per_ep, gpus_per_ep)
-
-        best_rollout_gpus_per_ep = math.inf
-        for tp in (1, 2, 4, 8):
-            if m.kv_heads % tp:
-                continue
-            reps = 8 // tp
-            exec_cfg = ExecutionConfig(
-                actor_backend="megatron:d1t1p1c1",
-                rollout_backend=f"sglang:d{reps}t{tp}p1",
-                sglang_max_running_requests=profiles.rollout_template.max_batch_sequences,
-                sglang_mem_fraction_static=profiles.rollout_template.mem_fraction_static,
-            )
-            try:
-                rcfg = rollout_config(
-                    profiles.rollout_template, profiles.rollout_model, exec_cfg
-                )
-            except ValueError:
-                continue
-            if rcfg.kv_capacity_tokens < plen + rlen:
-                continue
-
-            def ok(rate: float) -> bool:
-                n = 20
-                samples = tuple(
-                    EpisodeSample(f"u0-{i}", "f", i / rate, (Turn(plen, rlen),))
-                    for i in range(n)
-                )
-                fc = Forecast(samples, n / rate + 120.0)
-                return (
-                    offered_fraction(
-                        fc,
-                        rcfg,
-                        profiles.rollout_model,
-                        SGLANG_SCHEDULER,
-                        slo,
-                        64 * reps,
-                    )
-                    >= 0.9
-                )
-
-            if not ok(0.05):
-                continue
-            lo, hi = 0.05, 40.0
-            for _ in range(9):
-                mid = 0.5 * (lo + hi)
-                if ok(mid):
-                    lo = mid
-                else:
-                    hi = mid
-            best_rollout_gpus_per_ep = min(best_rollout_gpus_per_ep, 8.0 / lo)
-
-        if not math.isfinite(best_actor_gpus_per_ep):
-            best_actor_gpus_per_ep = 5.0
-        if not math.isfinite(best_rollout_gpus_per_ep):
-            best_rollout_gpus_per_ep = 10.0
-        u0_map[(plen, rlen)] = best_actor_gpus_per_ep + best_rollout_gpus_per_ep
-
-    return u0_map
 
 
 @dataclass
@@ -127,7 +14,6 @@ class EpisodeRecord:
     input_tokens: int
     output_tokens: int
     offered_at: float
-    u0: float
     first_token_at: float | None = None
     completed_at: float | None = None
     aborts: int = 0
@@ -175,6 +61,7 @@ class TraceLedger:
     k_train: float
     start_time: float = 0.0
     episodes: dict[str, EpisodeRecord] = field(default_factory=dict)
+    initial_buffer_ids: set[str] = field(default_factory=set, init=False)
     g_used_gpu_seconds: float = 0.0
     blackout_seconds: float = 0.0
     peak_gpus_used: int = 0
@@ -221,28 +108,34 @@ class TraceLedger:
         eval_horizon: float | None = None,
     ) -> dict:
         del k_serve, k_train
-        all_eps = list(self.episodes.values())
+        serving_eps = [
+            ep
+            for eid, ep in self.episodes.items()
+            if eid not in self.initial_buffer_ids
+        ]
         if eval_horizon is not None:
             eval_serve_eps = [
                 ep
-                for ep in all_eps
+                for ep in serving_eps
                 if ep.completed_at is not None
                 or (eval_horizon - ep.offered_at) > self.ttft_slo
             ]
         else:
-            eval_serve_eps = all_eps
+            eval_serve_eps = serving_eps
         total = len(eval_serve_eps)
         v_serve = [
             ep
             for ep in eval_serve_eps
             if not ep.passed_serving(self.ttft_slo, self.tpot_slo)
         ]
-        v_train = [ep for ep in all_eps if ep.stale_dropped]
-        completed = sum(ep.completed_at is not None for ep in all_eps)
+        v_train = sum(ep.stale_dropped for ep in self.episodes.values())
+        completed = sum(ep.completed_at is not None for ep in serving_eps)
+        train_completed = completed + len(self.initial_buffer_ids)
         total_processed_tokens = sum(
-            ep.input_tokens + ep.output_tokens + ep.reprefill_tokens for ep in all_eps
+            ep.input_tokens + ep.output_tokens + ep.reprefill_tokens
+            for ep in serving_eps
         )
-        reprefill_tokens = sum(ep.reprefill_tokens for ep in all_eps)
+        reprefill_tokens = sum(ep.reprefill_tokens for ep in serving_eps)
 
         n_good = sum(
             ep.passed_serving(self.ttft_slo, self.tpot_slo) and not ep.stale_dropped
@@ -264,11 +157,11 @@ class TraceLedger:
             "episodes_completed": completed,
             "serving_slo_pct": round(100.0 * (total - len(v_serve)) / max(1, total), 2),
             "training_retention_pct": round(
-                100.0 * (completed - len(v_train)) / max(1, completed), 2
+                100.0 * (train_completed - v_train) / max(1, train_completed), 2
             ),
             "valid_ppo_updates": self.valid_ppo_updates,
             "v_serve_count": len(v_serve),
-            "v_train_count": len(v_train),
+            "v_train_count": v_train,
             "g_used_gpu_s": round(self.g_used_gpu_seconds, 1),
             "gpu_hours": round(gpu_hours, 4),
             "goodput_per_gpu_h": round(goodput_per_gpu_h, 2),
@@ -283,7 +176,7 @@ class TraceLedger:
                 "reprefill_waste_pct": round(
                     100.0 * reprefill_tokens / max(1, total_processed_tokens), 2
                 ),
-                "aborted_requests": sum(ep.aborts > 0 for ep in self.episodes.values()),
+                "aborted_requests": sum(ep.aborts > 0 for ep in serving_eps),
             },
         }
 
@@ -291,10 +184,15 @@ class TraceLedger:
         self, cursor: LedgerCursor, *, eval_horizon: float
     ) -> tuple[dict, int, int, int]:
         """Compute incremental window summary over ``[prev_cursor, eval_horizon]`` and advance ``cursor``."""
-        newly_completed = [
+        training_completions = [
             ep
             for eid, ep in self.episodes.items()
             if ep.completed_at is not None and eid not in cursor.completed_ids
+        ]
+        newly_completed = [
+            ep
+            for ep in training_completions
+            if ep.episode_id not in self.initial_buffer_ids
         ]
         overdue_inflight = [
             ep
@@ -309,7 +207,7 @@ class TraceLedger:
             for eid, ep in self.episodes.items()
             if ep.stale_dropped and eid not in cursor.dropped_ids
         ]
-        for ep in newly_completed:
+        for ep in training_completions:
             cursor.completed_ids.add(ep.episode_id)
         for ep in newly_dropped:
             cursor.dropped_ids.add(ep.episode_id)
@@ -358,11 +256,11 @@ class TraceLedger:
             "training_retention_pct": (
                 round(
                     100.0
-                    * (len(newly_completed) - len(newly_dropped))
-                    / len(newly_completed),
+                    * (len(training_completions) - len(newly_dropped))
+                    / len(training_completions),
                     2,
                 )
-                if newly_completed
+                if training_completions
                 else 100.0
             ),
             "v_serve_count": len(v_serve_eps),

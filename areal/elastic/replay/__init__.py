@@ -8,8 +8,7 @@ from areal.elastic.modeling.profiles import (
     single_replica_rollout_config,
 )
 
-from .objective import EpisodeRecord, TraceLedger, compute_baseline_u0
-from .simulator import ReplaySimulator
+from .objective import EpisodeRecord, TraceLedger
 
 __all__ = [
     "EpisodeRecord",
@@ -17,6 +16,14 @@ __all__ = [
     "TraceLedger",
     "actor_config_and_gpus",
     "build_loaded_profiles",
-    "compute_baseline_u0",
     "single_replica_rollout_config",
 ]
+
+
+def __getattr__(name: str):
+    # Policy modules also consume replay inputs without running an event loop.
+    if name == "ReplaySimulator":
+        from .simulator import ReplaySimulator
+
+        return ReplaySimulator
+    raise AttributeError(name)

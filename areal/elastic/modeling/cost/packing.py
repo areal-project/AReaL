@@ -7,9 +7,54 @@ from __future__ import annotations
 import bisect
 import math
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
-from .contracts import ActorConfig
-from .workload import WorkloadStats
+from areal.elastic._validation import integer, nonnegative
+
+from ..contracts import ActorConfig
+
+if TYPE_CHECKING:
+    from areal.elastic.replay.inputs import Turn
+
+
+@dataclass(frozen=True)
+class WorkloadStats:
+    """One accepted Actor batch before PPO microbatch splitting."""
+
+    n_seqs: int
+    sequence_tokens: float
+    loss_tokens: float | None = None
+    sequence_lengths: tuple[int, ...] | None = None
+
+    def __post_init__(self) -> None:
+        if self.sequence_lengths is not None:
+            object.__setattr__(self, "sequence_lengths", tuple(self.sequence_lengths))
+        integer("n_seqs", self.n_seqs, minimum=1)
+        nonnegative("sequence_tokens", self.sequence_tokens, positive=True)
+        if (
+            self.sequence_lengths is not None
+            and len(self.sequence_lengths) != self.n_seqs
+        ):
+            raise ValueError("sequence_lengths must have n_seqs entries")
+
+    @classmethod
+    def from_batch(cls, batch: tuple[tuple[Turn, ...], ...]) -> WorkloadStats:
+        lengths = tuple(
+            turn.input_tokens + turn.output_tokens
+            for episode in batch
+            for turn in episode
+        )
+        return cls(
+            len(lengths),
+            sum(lengths),
+            loss_tokens=sum(turn.output_tokens for ep in batch for turn in ep),
+            sequence_lengths=lengths,
+        )
+
+    def lengths(self) -> list[int]:
+        if self.sequence_lengths is None:
+            raise ValueError("Actor packing requires per-sequence lengths")
+        return list(self.sequence_lengths)
 
 
 def _align(value: int, multiple: int) -> int:

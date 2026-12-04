@@ -281,7 +281,7 @@ async def _main(args):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--benchmark", choices=("gsm8k", "dapo"), required=True)
+    parser.add_argument("--benchmark", choices=("gsm8k", "dapo", "boba"), required=True)
     parser.add_argument("--tasks", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--agent-url", required=True)

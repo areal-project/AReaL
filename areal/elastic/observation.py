@@ -52,7 +52,7 @@ class LiveObservation:
                             key,
                             (
                                 float(row["at"]),
-                                int(row.get("input_tokens") or 1024),
+                                int(row.get("input_tokens") or 0),
                             ),
                         )
                     elif kind == "session" and key is not None:
@@ -131,7 +131,9 @@ class LiveObservation:
             k = sid_to_key.get(sid)
             if k and cmap:
                 first_call = min(cmap.values(), key=lambda c: c.get("ready_at", 0.0))
-                first_input_by_key[k] = int(first_call.get("input_tokens") or 1024)
+                input_tokens = int(first_call.get("input_tokens") or 0)
+                if input_tokens > 0:
+                    first_input_by_key[k] = input_tokens
 
         arrivals: list[ArrivalEvent] = []
         for key, (offered_ts, default_in) in self.arrivals.items():
@@ -155,7 +157,7 @@ class LiveObservation:
                             ArrivalEvent(
                                 episode_id=str(rid),
                                 offered_at=rel_t,
-                                input_tokens=int(c.get("input_tokens") or 1024),
+                                input_tokens=int(c.get("input_tokens") or 0),
                             )
                         )
 
@@ -175,8 +177,8 @@ class LiveObservation:
                             episode_id=str(rid),
                             offered_at=rel_off,
                             completed_at=rel_comp,
-                            input_tokens=int(c.get("input_tokens") or 1024),
-                            output_tokens=max(1, int(c.get("output_tokens") or 1)),
+                            input_tokens=int(c.get("input_tokens") or 0),
+                            output_tokens=int(c.get("output_tokens") or 0),
                             ttft_seconds=float(ttft) if ttft is not None else 0.0,
                             tpot_seconds=float(tpot) if tpot is not None else 0.0,
                         )

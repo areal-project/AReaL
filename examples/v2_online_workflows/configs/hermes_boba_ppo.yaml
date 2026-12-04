@@ -1,0 +1,41 @@
+# Qwen3.8-27B text training on eight four-GPU nodes.
+defaults:
+  - hermes_dapo_ppo
+  - _self_
+
+experiment_name: hermes-boba-ppo
+total_train_epochs: ${oc.env:AREAL_BOBA_EPOCHS}
+total_train_steps: ${oc.env:AREAL_BOBA_TOTAL_STEPS}
+cluster:
+  n_nodes: 8
+  n_gpus_per_node: 4
+scheduler:
+  type: ray
+rollout:
+  backend: sglang:d4p1t4
+  agent:
+    reasoning_parser: qwen3
+    tool_call_parser: qwen3_coder
+gconfig:
+  max_new_tokens: ${oc.env:AREAL_BOBA_MAX_NEW_TOKENS}
+actor:
+  backend: megatron:d4p1t4
+  scheduling_spec:
+    - task_type: worker
+      gpu: 1
+      mem: 32
+      port_count: 2
+      cmd: python3 -m areal.infra.rpc.rpc_server
+      env_vars:
+        # Blackwell FA4 cannot run this model's head_dim=256 backward in the sampled image.
+        NVTE_FLASH_ATTN_V4: "0"
+  megatron:
+    bridge_type: megatron-bridge
+    enable_mtp: false
+    use_precision_aware_optimizer: false
+ref: null
+sglang:
+  context_length: ${oc.env:AREAL_BOBA_CONTEXT_LENGTH}
+  attention_backend: triton
+train_dataset:
+  path: ${oc.env:AREAL_BOBA_TRAIN_TASKS}

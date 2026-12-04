@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 
-"""Evaluation configuration and hardware/model shape contracts."""
+"""Hardware and per-backend inputs to performance estimates."""
 
 from __future__ import annotations
 
@@ -8,42 +8,10 @@ import math
 from dataclasses import dataclass, fields
 from typing import Literal
 
+from areal.elastic._validation import integer, nonnegative, positive
+from areal.elastic.layout import ParallelLayout
 
-def nonnegative(name: str, value: float, *, positive: bool = False) -> None:
-    if (
-        isinstance(value, bool)
-        or not math.isfinite(value)
-        or value < 0
-        or (positive and value == 0)
-    ):
-        raise ValueError(
-            f"{name} must be finite and {'positive' if positive else 'nonnegative'}"
-        )
-
-
-def positive(name: str, value: float) -> None:
-    nonnegative(name, value, positive=True)
-
-
-def integer(name: str, value: int, *, minimum: int = 0) -> None:
-    if type(value) is not int or value < minimum:
-        raise ValueError(f"{name} must be an integer >= {minimum}")
-
-
-@dataclass(frozen=True)
-class ParallelLayout:
-    dp: int = 1
-    tp: int = 1
-    pp: int = 1
-    cp: int = 1
-
-    def __post_init__(self) -> None:
-        for item in fields(self):
-            integer(item.name, getattr(self, item.name), minimum=1)
-
-    @property
-    def world_size(self) -> int:
-        return self.dp * self.tp * self.pp * self.cp
+from .architecture import ModelShape as ModelShape
 
 
 @dataclass(frozen=True)
@@ -178,69 +146,3 @@ class InferenceRates:
                 raise ValueError("Effective rate cannot exceed specified peak")
         nonnegative("launch_seconds", self.launch_seconds)
         integer("collectives_per_layer", self.collectives_per_layer)
-
-
-@dataclass(frozen=True)
-class ModelShape:
-    hidden_size: int
-    intermediate_size: int
-    layers: int
-    attention_heads: int
-    kv_heads: int
-    head_dim: int
-    experts: int = 1
-    top_k: int = 1
-    vocab_size: int = 151936
-    tied_embeddings: bool = False
-    mlp_type: str = "dense"
-
-    def __post_init__(self) -> None:
-        for item in fields(self):
-            if item.name not in {"tied_embeddings", "mlp_type"}:
-                integer(item.name, getattr(self, item.name), minimum=1)
-        if self.attention_heads % self.kv_heads:
-            raise ValueError("Invalid grouped-query attention dimensions")
-        if self.mlp_type != "dense" or (self.experts, self.top_k) != (1, 1):
-            raise ValueError("Model evaluator targets dense GQA Transformers")
-
-    @property
-    def attention_parameters_per_layer(self) -> int:
-        return (
-            2
-            * self.hidden_size
-            * self.head_dim
-            * (self.attention_heads + self.kv_heads)
-        )
-
-    def attention_parameters_per_rank(self, tp: int) -> float:
-        return (
-            2
-            * self.hidden_size
-            * self.head_dim
-            * (self.attention_heads / tp + max(1.0, self.kv_heads / tp))
-        )
-
-    def attention_flops_per_pair(self, layers: int) -> int:
-        return 4 * layers * self.attention_heads * self.head_dim
-
-    @property
-    def mlp_parameters_per_layer(self) -> int:
-        return 3 * self.hidden_size * self.intermediate_size
-
-    @property
-    def head_parameters(self) -> int:
-        return self.hidden_size * self.vocab_size
-
-    @property
-    def total_parameters(self) -> int:
-        norms = 2 * self.hidden_size + 2 * self.head_dim
-        return (
-            self.layers
-            * (
-                self.attention_parameters_per_layer
-                + self.mlp_parameters_per_layer
-                + norms
-            )
-            + (1 if self.tied_embeddings else 2) * self.head_parameters
-            + self.hidden_size
-        )

@@ -732,7 +732,7 @@ class PPOTrainer:
         """Update weights, publish their version, and discard stale AWEX requests."""
         if self._is_awex_detached():
             # Decoupled transition mode: advance Actor version without pausing
-            # serving or broadcasting over AWEX until rebind_awex() reconnects.
+            # serving or broadcasting over AWEX until attach_awex() reconnects.
             self.actor.set_version(new_version)
             if self.critic is not None:
                 self.critic.set_version(new_version)

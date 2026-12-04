@@ -1,55 +1,31 @@
 # SPDX-License-Identifier: Apache-2.0
 
-"""Workload batch statistics, layout string parsing, and serving SLO contracts."""
+"""Shared Actor and Rollout layout types and native backend notation."""
 
 from __future__ import annotations
 
 import math
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, fields
 from functools import cached_property
 
-from .contracts import integer, nonnegative
+from ._validation import integer
 
 
 @dataclass(frozen=True)
-class WorkloadStats:
-    """One accepted Actor batch before PPO microbatch splitting."""
-
-    n_seqs: int
-    sequence_tokens: float
-    loss_tokens: float | None = None
-    sequence_lengths: tuple[int, ...] | None = None
+class ParallelLayout:
+    dp: int = 1
+    tp: int = 1
+    pp: int = 1
+    cp: int = 1
 
     def __post_init__(self) -> None:
-        if self.sequence_lengths is not None:
-            object.__setattr__(self, "sequence_lengths", tuple(self.sequence_lengths))
-        integer("n_seqs", self.n_seqs, minimum=1)
-        nonnegative("sequence_tokens", self.sequence_tokens, positive=True)
-        if (
-            self.sequence_lengths is not None
-            and len(self.sequence_lengths) != self.n_seqs
-        ):
-            raise ValueError("sequence_lengths must have n_seqs entries")
+        for item in fields(self):
+            integer(item.name, getattr(self, item.name), minimum=1)
 
-    @classmethod
-    def from_batch(cls, batch: tuple[tuple[Turn, ...], ...]) -> WorkloadStats:
-        lengths = tuple(
-            turn.input_tokens + turn.output_tokens
-            for episode in batch
-            for turn in episode
-        )
-        return cls(
-            len(lengths),
-            sum(lengths),
-            loss_tokens=sum(turn.output_tokens for ep in batch for turn in ep),
-            sequence_lengths=lengths,
-        )
-
-    def lengths(self) -> list[int]:
-        if self.sequence_lengths is None:
-            raise ValueError("Actor packing requires per-sequence lengths")
-        return list(self.sequence_lengths)
+    @property
+    def world_size(self) -> int:
+        return self.dp * self.tp * self.pp * self.cp
 
 
 def _dimensions(text: str, allowed: str) -> dict[str, int]:
@@ -134,66 +110,3 @@ class ExecutionConfig:
     @property
     def rollout_gpus(self) -> int:
         return math.prod(self.rollout_parallel)
-
-
-@dataclass(frozen=True)
-class Turn:
-    input_tokens: int
-    output_tokens: int
-    tool_seconds: float | None = None
-
-    def __post_init__(self) -> None:
-        integer("input_tokens", self.input_tokens, minimum=1)
-        integer("output_tokens", self.output_tokens, minimum=1)
-        if self.tool_seconds is not None:
-            nonnegative("tool_seconds", self.tool_seconds)
-
-
-@dataclass(frozen=True)
-class EpisodeSample:
-    episode_id: str
-    family: str
-    available_at: float
-    turns: tuple[Turn, ...]
-
-    def __post_init__(self) -> None:
-        if (
-            not self.episode_id
-            or not self.turns
-            or self.turns[-1].tool_seconds is not None
-        ):
-            raise ValueError("An episode needs an identity and a terminal response")
-        nonnegative("available_at", self.available_at)
-
-
-@dataclass(frozen=True)
-class Forecast:
-    episodes: tuple[EpisodeSample, ...]
-    input_closes_at: float
-
-
-class ActorMemoryRejected(ValueError):
-    """The declared Actor recipe cannot safely train this completed batch."""
-
-
-@dataclass(frozen=True)
-class ServingSLO:
-    ttft_seconds: float
-    tpot_seconds: float
-    minimum_request_fraction: float
-
-    def __post_init__(self) -> None:
-        nonnegative("ttft_seconds", self.ttft_seconds, positive=True)
-        nonnegative("tpot_seconds", self.tpot_seconds, positive=True)
-        nonnegative(
-            "minimum_request_fraction", self.minimum_request_fraction, positive=True
-        )
-        if self.minimum_request_fraction > 1:
-            raise ValueError("minimum_request_fraction must be at most one")
-
-
-@dataclass(frozen=True)
-class Request:
-    name: str
-    input_tokens: int
-    output_tokens: int

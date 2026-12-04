@@ -11,6 +11,8 @@ from pathlib import Path
 from typing import Any, Literal, Protocol, runtime_checkable
 from uuid import uuid4
 
+from .layout import ExecutionConfig
+
 ReplicaState = Literal["WARMING", "ACTIVE", "DRAINING", "RELEASING"]
 AwexState = Literal["BOUND", "DETACHED"]
 ActorRunState = Literal[
@@ -25,7 +27,6 @@ class RequestRoutingQuery:
     input_tokens: int
     remaining_output_tokens: int
     is_resumed_prefix: bool = False
-    preferred_instance_id: int | None = None
 
 
 @dataclass(frozen=True)
@@ -74,6 +75,7 @@ class InflightRequestSummary:
     input_tokens: int
     generated_tokens: int
     remaining_output_tokens: int
+    offered_at: float | None = None
 
 
 @dataclass(frozen=True)
@@ -119,6 +121,9 @@ class ClusterState:
     ready_buffer: tuple[BufferedTrajectorySummary, ...]
     recent_arrivals: tuple[ArrivalEvent, ...]
     recent_completions: tuple[CompletionEvent, ...]
+    replay_snapshot: BoundarySnapshot | None = field(
+        default=None, repr=False, compare=False
+    )
 
 
 @dataclass(frozen=True)
@@ -128,7 +133,6 @@ class SnapshotInflightCall:
     offered_at: float
     orig_input_tokens: int
     orig_output_tokens: int
-    u0: float
     cur_input_tokens: int
     cur_output_tokens: int
     prefilled: int
@@ -166,6 +170,69 @@ class BoundarySnapshot:
     ready_buffer: tuple[BufferedTrajectorySummary, ...] = field(default_factory=tuple)
 
     @classmethod
+    def from_cluster_state(
+        cls, state: ClusterState, versions: dict[int, int] | None = None
+    ) -> BoundarySnapshot:
+        """Build a replay boundary from the per-request and per-replica observations."""
+        if state.replay_snapshot is not None:
+            return state.replay_snapshot
+        versions = versions or {}
+        arrivals = {e.episode_id: e.offered_at for e in state.recent_arrivals}
+        replicas = tuple(
+            SnapshotReplica(
+                i.instance_id,
+                i.tp,
+                i.pp,
+                i.slots,
+                versions.get(i.instance_id, state.actor_version),
+                i.state,
+            )
+            for i in state.instances
+            if i.instance_id >= 0
+        )
+        calls = []
+        for req in state.inflight_requests:
+            if req.remaining_output_tokens <= 0:
+                continue
+            total_output = req.generated_tokens + req.remaining_output_tokens
+            resident = req.instance_id is not None and req.generated_tokens > 0
+            observed_at = req.offered_at if req.offered_at is not None else state.now
+            calls.append(
+                SnapshotInflightCall(
+                    episode_id=req.episode_id,
+                    phase="live",
+                    offered_at=arrivals.get(req.episode_id, observed_at),
+                    orig_input_tokens=req.input_tokens,
+                    orig_output_tokens=total_output,
+                    cur_input_tokens=req.input_tokens
+                    if resident
+                    else req.input_tokens + req.generated_tokens,
+                    cur_output_tokens=total_output
+                    if resident
+                    else req.remaining_output_tokens,
+                    prefilled=req.input_tokens if resident else 0,
+                    generated=req.generated_tokens if resident else 0,
+                    retained=0 if resident else req.generated_tokens,
+                    first_token_at=state.now if req.generated_tokens else None,
+                    aborts=0,
+                    reprefill_tokens=0,
+                    assigned_instance_id=req.instance_id,
+                )
+            )
+        return cls(
+            state.now,
+            state.actor_backend,
+            state.actor_state,
+            state.actor_version,
+            state.actor_slots,
+            state.awex_state,
+            state.rollout_target_backend,
+            replicas,
+            tuple(calls),
+            state.ready_buffer,
+        )
+
+    @classmethod
     def from_dict(cls, s: dict[str, Any]) -> BoundarySnapshot:
         return cls(
             t0=float(s["t0"]),
@@ -193,7 +260,6 @@ class BoundarySnapshot:
                     float(c["offered_at"]),
                     int(c["orig_input_tokens"]),
                     int(c["orig_output_tokens"]),
-                    float(c["u0"]),
                     int(c["cur_input_tokens"]),
                     int(c["cur_output_tokens"]),
                     int(c["prefilled"]),
@@ -224,14 +290,14 @@ class BoundarySnapshot:
 
 @runtime_checkable
 class ElasticPrimitives(Protocol):
-    def add_rollout(
+    def launch_rollout(
         self, tp: int, pp: int = 1, slots: tuple[int, ...] | None = None
     ) -> int: ...
-    def remove_rollout(self, instance_id: int, tau: float = 2.5) -> None: ...
+    def release_rollout(self, instance_id: int, tau: float = 0.0) -> None: ...
     def detach_awex(self) -> None: ...
-    def rebind_awex(self) -> bool: ...
-    def suspend_actor(self, yield_mode: YieldMode = "step_boundary") -> None: ...
-    def restore_actor(
+    def attach_awex(self) -> bool: ...
+    def release_actor(self, yield_mode: YieldMode = "step_boundary") -> None: ...
+    def launch_actor(
         self, actor_backend: str, slots: tuple[int, ...] | None = None
     ) -> None: ...
 
@@ -246,8 +312,9 @@ class StageStep:
     waits_retire_ids: tuple[int, ...] = ()
     waits_actor_offline: bool = False
     waits_actor_ready: bool = False
-    waits_rebind: bool = False
+    waits_attach: bool = False
     barrier: bool = True
+    requires_actor_step_boundary: bool = False
 
 
 @dataclass(frozen=True)
@@ -267,7 +334,7 @@ class RunningSchedule:
     pending_release_rids: set[int] = field(default_factory=set)
     waiting_actor_offline: bool = False
     waiting_actor_ready: bool = False
-    waiting_rebind: bool = False
+    waiting_attach: bool = False
 
     @property
     def has_pending_barriers(self) -> bool:
@@ -276,7 +343,7 @@ class RunningSchedule:
             or self.pending_release_rids
             or self.waiting_actor_offline
             or self.waiting_actor_ready
-            or self.waiting_rebind
+            or self.waiting_attach
         )
 
     def stage_ready(
@@ -288,6 +355,11 @@ class RunningSchedule:
         gpus_per_node: int,
     ) -> bool:
         if stage.requires_actor_offline and actor_state != "OFFLINE":
+            return False
+        if stage.requires_actor_step_boundary and actor_state not in {
+            "IDLE",
+            "OFFLINE",
+        }:
             return False
         if stage.required_free_gpus > 0:
             return (
@@ -349,8 +421,10 @@ def partition_rollout_delta(
 
 def _add_step(n: int, tp: int, pp: int) -> StageStep:
     return StageStep(
-        f"add_rollout x{n} (tp={tp}, pp={pp})",
-        lambda p, c=n, t=tp, q=pp: tuple(p.add_rollout(tp=t, pp=q) for _ in range(c)),
+        f"launch_rollout x{n} (tp={tp}, pp={pp})",
+        lambda p, c=n, t=tp, q=pp: tuple(
+            p.launch_rollout(tp=t, pp=q) for _ in range(c)
+        ),
         required_free_gpus=n * tp * pp,
         intra_node_width=tp if pp == 1 else max(1, (tp * pp) // pp),
         barrier=True,
@@ -362,10 +436,28 @@ def _remove_step(
 ) -> StageStep:
     def _run(p: ElasticPrimitives, rids=ids, t=tau) -> None:
         for rid in rids:
-            p.remove_rollout(instance_id=rid, tau=t)
+            p.release_rollout(instance_id=rid, tau=t)
 
     return StageStep(
-        f"remove_rollout {ids} (tau={tau})", _run, waits_retire_ids=ids, barrier=barrier
+        f"release_rollout {ids} (tau={tau})",
+        _run,
+        waits_retire_ids=ids,
+        barrier=barrier,
+    )
+
+
+def detach_awex_step() -> StageStep:
+    return StageStep(
+        "detach_awex",
+        lambda p: p.detach_awex(),
+        barrier=False,
+        requires_actor_step_boundary=True,
+    )
+
+
+def attach_awex_step() -> StageStep:
+    return StageStep(
+        "attach_awex", lambda p: (p.attach_awex(), None)[1], waits_attach=True
     )
 
 
@@ -379,8 +471,6 @@ def build_prewarm_or_rolling_schedule(
     yield_mode: YieldMode = "step_boundary",
     reason: str = "",
 ) -> TransitionPlan:
-    from .modeling.workload import ExecutionConfig
-
     t_exec = ExecutionConfig(target_actor, target_rollout)
     cur_exec = ExecutionConfig(s_t.actor_backend, s_t.rollout_target_backend)
     t_reps, t_tp, t_pp = t_exec.rollout_parallel
@@ -395,31 +485,27 @@ def build_prewarm_or_rolling_schedule(
         cur_exec.rollout_pp,
     )
     need_detach = shape_or_actor_changed or bool(retire_ids)
-    need_rebind = need_detach or needed_new > 0 or s_t.awex_state == "DETACHED"
+    need_attach = need_detach or needed_new > 0
 
     stages: list[StageStep] = []
-    if need_detach:
-        stages.append(
-            StageStep(
-                "detach_awex", lambda p: (p.detach_awex(), None)[1], barrier=False
-            )
-        )
+    if need_detach and s_t.awex_state == "BOUND":
+        stages.append(detach_awex_step())
 
     actor_handled = not actor_changed
     if actor_changed and t_a_gpus <= cur_a_gpus:
         if s_t.actor_state != "OFFLINE":
             stages.append(
                 StageStep(
-                    "suspend_actor",
-                    lambda p, ym=yield_mode: (p.suspend_actor(ym), None)[1],
+                    "release_actor",
+                    lambda p, ym=yield_mode: (p.release_actor(ym), None)[1],
                     waits_actor_offline=True,
                     barrier=True,
                 )
             )
         stages.append(
             StageStep(
-                f"restore_actor({target_actor})",
-                lambda p, ab=target_actor: (p.restore_actor(ab), None)[1],
+                f"launch_actor({target_actor})",
+                lambda p, ab=target_actor: (p.launch_actor(ab), None)[1],
                 required_free_gpus=t_a_gpus,
                 intra_node_width=t_a_intra,
                 requires_actor_offline=True,
@@ -463,7 +549,7 @@ def build_prewarm_or_rolling_schedule(
             _remove_step(
                 tuple(retire_ids[cur:]),
                 tau,
-                barrier=not actor_handled or need_rebind,
+                barrier=not actor_handled or need_attach,
             )
         )
 
@@ -471,16 +557,16 @@ def build_prewarm_or_rolling_schedule(
         if s_t.actor_state != "OFFLINE":
             stages.append(
                 StageStep(
-                    "suspend_actor",
-                    lambda p, ym=yield_mode: (p.suspend_actor(ym), None)[1],
+                    "release_actor",
+                    lambda p, ym=yield_mode: (p.release_actor(ym), None)[1],
                     waits_actor_offline=True,
                     barrier=True,
                 )
             )
         stages.append(
             StageStep(
-                f"restore_actor({target_actor})",
-                lambda p, ab=target_actor: (p.restore_actor(ab), None)[1],
+                f"launch_actor({target_actor})",
+                lambda p, ab=target_actor: (p.launch_actor(ab), None)[1],
                 required_free_gpus=t_a_gpus,
                 intra_node_width=t_a_intra,
                 requires_actor_offline=True,
@@ -489,15 +575,10 @@ def build_prewarm_or_rolling_schedule(
             )
         )
 
-    if need_rebind:
-        stages.append(
-            StageStep(
-                "rebind_awex",
-                lambda p: None if p.rebind_awex() else (),
-                waits_rebind=True,
-                barrier=True,
-            )
-        )
+    if need_attach:
+        if not need_detach and s_t.awex_state == "BOUND":
+            stages.append(detach_awex_step())
+        stages.append(attach_awex_step())
     return TransitionPlan(target_actor, target_rollout, tuple(stages), reason=reason)
 
 
@@ -510,22 +591,23 @@ def build_actor_lending_schedule(
     yield_mode: YieldMode = "step_boundary",
     reason: str = "actor_lending",
 ) -> TransitionPlan:
-    from .modeling.workload import ExecutionConfig
-
     t_exec = ExecutionConfig(target_actor, target_rollout)
     t_reps, t_tp, t_pp = t_exec.rollout_parallel
     rep_gpus = t_tp * t_pp
     _, a_tp, _, a_cp = t_exec.actor_parallel
     retire_ids, needed_new = partition_rollout_delta(s_t, t_reps, t_tp, t_pp)
 
-    stages: list[StageStep] = [
-        StageStep(
-            "detach_awex + suspend_actor",
-            lambda p, ym=yield_mode: (p.detach_awex(), p.suspend_actor(ym), None)[2],
-            waits_actor_offline=(s_t.actor_state != "OFFLINE"),
-            barrier=True,
+    stages: list[StageStep] = []
+    if s_t.awex_state == "BOUND":
+        stages.append(detach_awex_step())
+    if s_t.actor_state != "OFFLINE":
+        stages.append(
+            StageStep(
+                "release_actor",
+                lambda p, ym=yield_mode: p.release_actor(ym),
+                waits_actor_offline=True,
+            )
         )
-    ]
     avail = len(s_t.free_slots) + len(s_t.actor_slots)
     cur = 0
     if avail < needed_new * rep_gpus:
@@ -546,27 +628,22 @@ def build_actor_lending_schedule(
 
     stages.append(
         StageStep(
-            f"restore_actor({target_actor}) + rebind_awex",
-            lambda p, ab=target_actor: (
-                p.restore_actor(ab),
-                None if p.rebind_awex() else (),
-            )[1],
+            f"launch_actor({target_actor})",
+            lambda p, ab=target_actor: p.launch_actor(ab),
             required_free_gpus=t_exec.actor_gpus,
             intra_node_width=a_tp * a_cp,
             requires_actor_offline=True,
             waits_actor_ready=True,
-            waits_rebind=True,
             barrier=True,
         )
     )
+    stages.append(attach_awex_step())
     return TransitionPlan(target_actor, target_rollout, tuple(stages), reason=reason)
 
 
 def build_stop_the_world_schedule(
     s_t: ClusterState, target_actor: str, target_rollout: str
 ) -> TransitionPlan:
-    from .modeling.workload import ExecutionConfig
-
     t_exec = ExecutionConfig(target_actor, target_rollout)
     t_reps, t_tp, t_pp = t_exec.rollout_parallel
     _, a_tp, _, a_cp = t_exec.actor_parallel
@@ -579,11 +656,10 @@ def build_stop_the_world_schedule(
     need_susp = actor_changed and s_t.actor_state != "OFFLINE"
 
     def _teardown(p: ElasticPrimitives, rids=all_ids, susp=need_susp) -> None:
-        p.detach_awex()
         if susp:
-            p.suspend_actor("step_boundary")
+            p.release_actor("step_boundary")
         for rid in rids:
-            p.remove_rollout(rid, tau=0.0)
+            p.release_rollout(rid, tau=0.0)
 
     def _bringup(
         p: ElasticPrimitives,
@@ -594,13 +670,14 @@ def build_stop_the_world_schedule(
         pp=t_pp,
     ):
         if chg:
-            p.restore_actor(ab)
-        return tuple(p.add_rollout(tp=tp, pp=pp) for _ in range(r))
+            p.launch_actor(ab)
+        return tuple(p.launch_rollout(tp=tp, pp=pp) for _ in range(r))
 
     return TransitionPlan(
         target_actor,
         target_rollout,
         (
+            *((detach_awex_step(),) if s_t.awex_state == "BOUND" else ()),
             StageStep(
                 "stw_teardown",
                 _teardown,
@@ -618,12 +695,7 @@ def build_stop_the_world_schedule(
                 waits_actor_ready=actor_changed,
                 barrier=True,
             ),
-            StageStep(
-                "rebind_awex",
-                lambda p: None if p.rebind_awex() else (),
-                waits_rebind=True,
-                barrier=True,
-            ),
+            attach_awex_step(),
         ),
         reason="stop_the_world",
     )
@@ -633,8 +705,6 @@ def validate_transition_plan(
     plan: TransitionPlan, gpu_pool: int, gpus_per_node: int
 ) -> None:
     """Reject over-capacity or node-infeasible plans before mutating live/replay state."""
-    from .modeling.workload import ExecutionConfig
-
     t_exec = ExecutionConfig(plan.target_actor, plan.target_rollout)
     total_target = t_exec.actor_gpus + t_exec.rollout_gpus
     if total_target > gpu_pool:
@@ -720,7 +790,7 @@ class LivePrimitives:
             used.update(s)
         return set(self.pool_slots) - used
 
-    def add_rollout(
+    def launch_rollout(
         self, tp: int, pp: int = 1, slots: tuple[int, ...] | None = None
     ) -> int:
         needed = tp * pp
@@ -737,7 +807,7 @@ class LivePrimitives:
         )
         if chosen is None or len(chosen) != needed or not set(chosen).issubset(free):
             raise RuntimeError(
-                f"Insufficient free GPU slots for add_rollout(tp={tp}, pp={pp})"
+                f"Insufficient free GPU slots for launch_rollout(tp={tp}, pp={pp})"
             )
         instance_id = self.rollout.spawn_replica(
             tp=tp,
@@ -749,7 +819,7 @@ class LivePrimitives:
         self._notify()
         return instance_id
 
-    def remove_rollout(self, instance_id: int, tau: float = 2.5) -> None:
+    def release_rollout(self, instance_id: int, tau: float = 0.0) -> None:
         def _released() -> None:
             self.replica_slots.pop(instance_id, None)
             self._notify()
@@ -759,14 +829,14 @@ class LivePrimitives:
         )
 
     def detach_awex(self) -> None:
-        if self.awex_state == "DETACHED":
-            return
         if self._actor_connected():
             self.actor.disconnect_engine()
         self.awex_state = "DETACHED"
         self._notify()
 
-    def rebind_awex(self) -> bool:
+    def attach_awex(self) -> bool:
+        if self.awex_state != "DETACHED" or self._actor_connected():
+            raise ValueError("attach_awex requires detach_awex first")
         if self.actor_state != "IDLE":
             return False
         ready, target_urls, guard_addrs = self.rollout.active_homogeneous_replicas()
@@ -775,8 +845,6 @@ class LivePrimitives:
         actor_ver = int(self.actor.get_version())
         meta = getattr(self.actor, "_weight_update_meta", None)
         if meta is not None and target_urls:
-            if self._actor_connected():
-                self.actor.disconnect_engine()
             meta = meta.with_version(actor_ver)
             self.actor.connect_engine(
                 self.rollout,
@@ -791,7 +859,7 @@ class LivePrimitives:
         self._notify()
         return True
 
-    def suspend_actor(self, yield_mode: YieldMode = "step_boundary") -> None:
+    def release_actor(self, yield_mode: YieldMode = "step_boundary") -> None:
         if self.actor_state == "OFFLINE":
             return
         import shutil
@@ -799,8 +867,8 @@ class LivePrimitives:
         from areal.api.io_struct import SaveLoadMeta
         from areal.infra.utils.concurrent import run_async_task
 
-        if self._actor_connected():
-            self.detach_awex()
+        if self.awex_state != "DETACHED" or self._actor_connected():
+            raise ValueError("release_actor requires detach_awex first")
         snap_dir = (
             self.run_dir / f"actor-state-{self.actor.get_version()}-{uuid4().hex}"
         )
@@ -818,11 +886,11 @@ class LivePrimitives:
         self.actor_state = "OFFLINE"
         self._notify()
 
-    def restore_actor(
+    def launch_actor(
         self, actor_backend: str, slots: tuple[int, ...] | None = None
     ) -> None:
         if self.actor_state != "OFFLINE" or self._saved_actor_snapshot is None:
-            raise RuntimeError("restore_actor requires a prior suspend_actor snapshot")
+            raise RuntimeError("launch_actor requires a prior release_actor snapshot")
         import shutil
 
         from areal.api.alloc_mode import ModelAllocation
@@ -844,7 +912,7 @@ class LivePrimitives:
         )
         if chosen is None or len(chosen) != needed or not set(chosen).issubset(free):
             raise RuntimeError(
-                f"Insufficient free GPU slots for restore_actor({actor_backend})"
+                f"Insufficient free GPU slots for launch_actor({actor_backend})"
             )
 
         validated = self.actor._validate_engine_rebuild(actor_backend, list(chosen))

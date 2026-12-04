@@ -2,7 +2,6 @@
 
 """Versioned online policy bundle: decoupled Router and Trigger + Planner."""
 
-from areal.elastic.modeling.profiles import ModelAdvisor
 from areal.elastic.primitives import (
     build_actor_lending_schedule,
     build_prewarm_or_rolling_schedule,
@@ -14,7 +13,6 @@ from .router_policy import route
 
 __all__ = [
     "ElasticPolicy",
-    "ModelAdvisor",
     "WorkloadTrigger",
     "build_actor_lending_schedule",
     "build_prewarm_or_rolling_schedule",
