@@ -69,6 +69,7 @@ class StartSessionRequest(BaseModel):
     processor_cache_group_id: str | None = None
     processor_cache_group_size: int = 1
     metadata: dict[str, Any] | None = None
+    sampling_seed_identity: str | None = None
 
 
 class StartSessionResponse(BaseModel):
@@ -82,6 +83,8 @@ class ProcessorCacheGroupRequest(BaseModel):
     """Request to discard one completed or aborted processor-cache group."""
 
     group_id: str
+    retire_sessions: bool = False
+    discard_sessions: bool = False
 
 
 class FetchSharedTensorsRequest(BaseModel):

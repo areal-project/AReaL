@@ -5,9 +5,10 @@ from __future__ import annotations
 import asyncio
 import math
 import os
+import ssl
 import time
 import uuid
-from collections.abc import Callable, Mapping
+from collections.abc import Awaitable, Callable, Coroutine, Mapping
 from dataclasses import dataclass
 from numbers import Real
 from typing import Any, Literal
@@ -24,6 +25,51 @@ LLMProtocol = Literal["anthropic", "responses", "chat_completions"]
 
 class ArenaAPIError(RuntimeError):
     """Raised when the Arena OpenAPI returns an invalid or failed response."""
+
+
+class ArenaNotFound(ArenaAPIError):
+    """The operation exhausted its 404 budget; its origin still needs diagnosis."""
+
+    def route_probe(self) -> str:
+        cause = self.__cause__
+        if not isinstance(cause, httpx.HTTPStatusError):
+            return ""
+        raw_path = cause.request.url.raw_path.decode("ascii").split("?", 1)[0]
+        _, separator, relative = raw_path.partition("/openapi/v1/")
+        path = separator + relative
+        if not path.startswith("/openapi/v1/") or not path.endswith(
+            ("/launch_one_task", "/result")
+        ):
+            return ""
+        # A typed application error identifies a resource. A bare gateway 404
+        # cannot establish that either the Stream item or the Task is missing.
+        try:
+            body = cause.response.json()
+        except ValueError:
+            body = None
+        if isinstance(body, dict):
+            detail = " ".join(
+                str(body.get(key, ""))
+                for key in ("error", "error_code", "code", "message")
+            ).lower()
+            if any(
+                resource in detail
+                for resource in (
+                    "task",
+                    "stream",
+                    "data_id",
+                    "model",
+                    "harness",
+                    "reward",
+                    "dataset",
+                )
+            ):
+                return ""
+        return path
+
+
+class ArenaConfigurationError(ArenaAPIError):
+    """Incompatible configured stream or reward reference."""
 
 
 @dataclass(frozen=True)
@@ -132,7 +178,8 @@ def _response_json(response: httpx.Response) -> Any:
         response.raise_for_status()
     except httpx.HTTPStatusError as exc:
         body = response.text[:500]
-        raise ArenaAPIError(
+        error = ArenaNotFound if response.status_code == 404 else ArenaAPIError
+        raise error(
             f"Arena OpenAPI returned HTTP {response.status_code}: {body}"
         ) from exc
     try:
@@ -316,6 +363,21 @@ def _llm_registration_payload(
     }
 
 
+async def _run_cleanup(operation: Coroutine[Any, Any, None]) -> None:
+    """Finish one bounded cleanup before letting its caller release the HTTP client."""
+    cleanup = asyncio.create_task(operation)
+    interrupted = None
+    while not cleanup.done():
+        try:
+            # Cancellation of the waiter leaves the cleanup and its deadline intact.
+            await asyncio.wait({cleanup})
+        except asyncio.CancelledError as exc:
+            interrupted = exc
+    if interrupted is not None:
+        raise interrupted from (None if cleanup.cancelled() else cleanup.exception())
+    cleanup.result()
+
+
 class ArenaOpenAPIClient:
     """Small sync/async client for Stream discovery, datasets, and task launch."""
 
@@ -396,7 +458,12 @@ class ArenaOpenAPIClient:
         timeout: float = 60.0,
         poll_interval: float = 5.0,
         request_retries: int = 3,
+        group_recovery_enabled: bool = False,
     ) -> None:
+        self.group_recovery_enabled = group_recovery_enabled
+        self.check_result_service: Callable[[], Awaitable[None]] | None = None
+        self.last_readable_result: str | None = None
+        self.on_result_read: Callable[[], Awaitable[None]] | None = None
         self.base_url, self.api_token = resolve_arena_credentials(
             base_url=base_url,
             api_token=api_token,
@@ -882,6 +949,8 @@ class ArenaOpenAPIClient:
             timeout=timeout,
         )
         if response.status_code == 404:
+            if self.group_recovery_enabled:
+                _response_json(response)
             return False
         payload = _response_json(response)
         if not isinstance(payload, Mapping):
@@ -971,6 +1040,164 @@ class ArenaOpenAPIClient:
                 request_client.close()
         raise AssertionError("unreachable")
 
+    async def _post_launch(
+        self,
+        client: httpx.AsyncClient,
+        url: str,
+        on_launch_success: Callable[[str | None], None] | None,
+        **kwargs: Any,
+    ) -> httpx.Response:
+        # Shield only the POST already in flight. Cancellation during retry backoff
+        # must never start another launch merely to recover an ID.
+        post = asyncio.create_task(client.request("POST", url, **kwargs))
+        try:
+            return await asyncio.shield(post)
+        except asyncio.CancelledError:
+            await _run_cleanup(
+                self._recover_cancelled_launch(client, post, on_launch_success)
+            )
+            raise
+
+    async def _recover_cancelled_launch(
+        self,
+        client: httpx.AsyncClient,
+        post: asyncio.Task[httpx.Response],
+        on_launch_success: Callable[[str | None], None] | None,
+    ) -> None:
+        try:
+            response = await asyncio.wait_for(post, timeout=min(self.timeout, 10.0))
+            payload = _response_json(response)
+            result = _parse_task_result(payload)
+            if result.status not in self.FAILED_TASK_STATUSES | {"DONE", "OK"}:
+                try:
+                    if on_launch_success is not None:
+                        on_launch_success(result.task_id)
+                finally:
+                    await self._request_job_cancellation(
+                        client, payload, result.task_id
+                    )
+        except Exception as exc:
+            logger.warning(
+                "Could not recover Arena launch receipt after cancellation (%s)",
+                type(exc).__name__,
+            )
+
+    async def probe_stream(self, stream_id: str) -> bool:
+        from areal.infra.workflow_context import get_httpx_client
+        from areal.infra.workflow_executor import WorkflowContractError
+
+        client = await get_httpx_client()
+        if not stream_id:
+            raise WorkflowContractError(
+                "Arena recovery requires the configured stream ID"
+            )
+        url = f"{self.base_url}/openapi/v1/streams/{quote(stream_id, safe='')}"
+        try:
+            async with asyncio.timeout(5.0):
+                response = await client.get(url, headers=self._headers, timeout=5.0)
+        except TimeoutError:
+            return False
+        except (httpx.InvalidURL, httpx.UnsupportedProtocol) as exc:
+            raise WorkflowContractError("Invalid Arena probe URL") from exc
+        except httpx.TransportError as exc:
+            cause = exc
+            while cause is not None:
+                if isinstance(cause, ssl.SSLCertVerificationError):
+                    raise WorkflowContractError(
+                        "Arena probe TLS verification failed"
+                    ) from exc
+                cause = cause.__cause__ or cause.__context__
+            return False
+        if response.status_code == 404:
+            try:
+                control = await client.get(
+                    f"{self.base_url}/openapi/v1/streams",
+                    params={"limit": 1},
+                    headers=self._headers,
+                    timeout=5.0,
+                )
+            except httpx.TransportError:
+                return False
+            if control.status_code == 404 or _is_retryable_response(control, "GET"):
+                return False
+            raise WorkflowContractError(
+                f"Arena stream probe returned HTTP 404 (stream list HTTP {control.status_code}); check routing and credentials"
+            )
+        if response.status_code in (
+            408,
+            429,
+            500,
+            502,
+            503,
+            504,
+        ) or _is_retryable_response(response, "GET"):
+            return False
+        if response.status_code != 200:
+            raise WorkflowContractError(
+                f"Arena stream probe returned HTTP {response.status_code}; check routing and credentials"
+            )
+        try:
+            stream = _stream_from_payload(response.json())
+        except (ValueError, ArenaAPIError) as exc:
+            raise WorkflowContractError("Invalid Arena stream probe payload") from exc
+        if (
+            stream.get("stream_id") != stream_id
+            or stream.get("status", "ACTIVE") != "ACTIVE"
+        ):
+            raise WorkflowContractError("Arena stream identity or status mismatch")
+        return True
+
+    async def probe_route(self, path: str) -> bool:
+        """Check method registration without launching a second task or reading its result again."""
+        from areal.infra.workflow_context import get_httpx_client
+        from areal.infra.workflow_executor import WorkflowContractError
+
+        expected = "POST" if path.endswith("/launch_one_task") else "GET"
+        client = await get_httpx_client()
+        try:
+            response = await client.request(
+                "OPTIONS", self.base_url + path, headers=self._headers, timeout=5
+            )
+        except httpx.TransportError:
+            return False
+        if response.status_code == 404 or _is_retryable_response(response, "OPTIONS"):
+            return False
+        allowed = response.headers.get("allow") or response.headers.get(
+            "access-control-allow-methods", ""
+        )
+        if response.status_code in (200, 204, 405) and expected in {
+            m.strip().upper() for m in allowed.split(",")
+        }:
+            return True
+        raise WorkflowContractError(
+            f"Cannot verify Arena {expected} route: OPTIONS HTTP {response.status_code} without its expected Allow; check gateway routing and probe permissions"
+        )
+
+    async def probe_known_result(self, task_id: str) -> bool:
+        """Verify the failing result route using a previously readable terminal task."""
+        from areal.infra.workflow_context import get_httpx_client
+        from areal.infra.workflow_executor import WorkflowContractError
+
+        client = await get_httpx_client()
+        url = f"{self.base_url}/openapi/v1/tasks/{quote(task_id, safe='')}/result"
+        try:
+            response = await client.get(url, headers=self._headers, timeout=5.0)
+        except httpx.TransportError:
+            return False
+        if response.status_code == 404 or _is_retryable_response(response, "GET"):
+            return False
+        if response.status_code != 200:
+            raise WorkflowContractError(
+                f"Arena result probe returned HTTP {response.status_code}"
+            )
+        try:
+            result = _parse_task_result(response.json(), fallback_task_id="")
+        except (ValueError, ArenaAPIError) as exc:
+            raise WorkflowContractError("Invalid Arena result probe payload") from exc
+        if result.task_id != task_id:
+            raise WorkflowContractError("Arena result probe identity mismatch")
+        return True
+
     async def _async_request(
         self,
         client: httpx.AsyncClient,
@@ -978,12 +1205,43 @@ class ArenaOpenAPIClient:
         url: str,
         _retry_count: int | None = None,
         _retry_gateway_timeout: bool = False,
+        *,
+        _launch: bool = False,
+        _on_launch_success: Callable[[str | None], None] | None = None,
         **kwargs: Any,
     ) -> httpx.Response:
+        if self.group_recovery_enabled:
+            for attempt in range(3):
+                try:
+                    if _launch:
+                        response = await self._post_launch(
+                            client, url, _on_launch_success, **kwargs
+                        )
+                    else:
+                        response = await client.request(method, url, **kwargs)
+                except httpx.RequestError as exc:
+                    raise ArenaAPIError("Arena transport failure") from exc
+                if response.status_code != 404 or attempt == 2:
+                    if response.status_code in (
+                        401,
+                        403,
+                    ) and not _is_retryable_response(response, method):
+                        raise ArenaConfigurationError(
+                            f"Arena {method} permission denied (HTTP {response.status_code})"
+                        )
+                    return response
+                await response.aclose()
+                await asyncio.sleep(0.25 * (attempt + 1))
+
         retries = self.request_retries if _retry_count is None else _retry_count
         for attempt in range(retries + 1):
             try:
-                response = await client.request(method, url, **kwargs)
+                if _launch:
+                    response = await self._post_launch(
+                        client, url, _on_launch_success, **kwargs
+                    )
+                else:
+                    response = await client.request(method, url, **kwargs)
             except httpx.RequestError as exc:
                 if attempt == retries:
                     raise ArenaAPIError(
@@ -1128,6 +1386,8 @@ class ArenaOpenAPIClient:
             client,
             "POST",
             url,
+            _launch=True,
+            _on_launch_success=on_launch_success,
             json=request,
             headers=self._headers,
         )
@@ -1157,7 +1417,9 @@ class ArenaOpenAPIClient:
                     # Worker destruction cancels pending workflows before Ray
                     # stops the RPC processes. Finish remote cleanup while the
                     # workflow's HTTP client and proxy route are still alive.
-                    await self._cancel_launched_job(client, payload, task_id)
+                    await _run_cleanup(
+                        self._request_job_cancellation(client, payload, task_id)
+                    )
                     raise
             raise ArenaAPIError(
                 f"launch_one_task response has status {status} but no task_id to poll"
@@ -1171,7 +1433,7 @@ class ArenaOpenAPIClient:
             on_launch_success(task_id if has_task_id else None)
         return result
 
-    async def _cancel_launched_job(
+    async def _request_job_cancellation(
         self,
         client: httpx.AsyncClient,
         launch_payload: Any,
@@ -1272,6 +1534,8 @@ class ArenaOpenAPIClient:
                     ),
                 ):
                     raise
+                if self.check_result_service:
+                    await self.check_result_service()
                 failed_reads += 1
                 if failed_reads & (failed_reads - 1) == 0:
                     logger.warning(
@@ -1286,6 +1550,8 @@ class ArenaOpenAPIClient:
                 await asyncio.sleep(self.poll_interval)
                 continue
             if _is_retryable_result_response(response):
+                if self.check_result_service:
+                    await self.check_result_service()
                 failed_reads += 1
                 if failed_reads & (failed_reads - 1) == 0:
                     logger.warning(
@@ -1312,6 +1578,8 @@ class ArenaOpenAPIClient:
                     "Arena task result returned an unexpected task_id: "
                     f"{result.task_id!r}"
                 )
+            if self.on_result_read is not None:
+                await self.on_result_read()
             if result.status in self.FAILED_TASK_STATUSES:
                 raise ArenaTaskFailedError(
                     task_id,
@@ -1320,6 +1588,7 @@ class ArenaOpenAPIClient:
                     result,
                 )
             if result.status in {"DONE", "OK"}:
+                self.last_readable_result = task_id
                 if result.score is None:
                     raise ArenaAPIError(
                         "Arena terminal task result is missing top-level 'score'"

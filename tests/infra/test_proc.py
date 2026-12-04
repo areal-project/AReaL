@@ -2,10 +2,16 @@ from __future__ import annotations
 
 import os
 import shutil
+import signal
+import struct
 import subprocess
 import sys
+import tempfile
+import time
 from pathlib import Path
 from unittest.mock import Mock, patch
+
+import pytest
 
 from areal.infra.utils.proc import (
     build_streaming_log_cmd,
@@ -239,3 +245,48 @@ def test_streaming_logs_preserves_worker_failure_exit_code(tmp_path):
             stdout=output,
         )
         assert process.wait(timeout=5) == 7
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux process supervision")
+def test_guard_exit_reported_while_descendant_holds_log_pipe(tmp_path):
+    target = tmp_path / "pid"
+    cmd = [
+        sys.executable,
+        "-c",
+        """
+import os, signal, subprocess, sys, time
+from pathlib import Path
+subprocess.Popen([sys.executable, "-c", "import signal,time; signal.signal(signal.SIGTERM, signal.SIG_IGN); print('ready', flush=True); time.sleep(30)"])
+Path(sys.argv[1]).write_text(str(os.getpid()))
+time.sleep(30)
+""",
+        str(target),
+    ]
+    role_log = tmp_path / "role.log"
+    with tempfile.TemporaryFile() as status, tempfile.TemporaryFile() as output:
+        process = run_with_streaming_logs(
+            cmd,
+            role_log,
+            tmp_path / "merged.log",
+            "rollout",
+            stdout=output,
+            status_fd=status.fileno(),
+        )
+        try:
+            deadline = time.monotonic() + 10
+            while not (
+                target.exists()
+                and role_log.exists()
+                and "ready" in role_log.read_text()
+            ):
+                assert process.poll() is None and time.monotonic() < deadline
+                time.sleep(0.01)
+            pid = int(target.read_text())
+            os.kill(pid, signal.SIGKILL)
+            while not (record := os.pread(status.fileno(), 8, 0)):
+                assert time.monotonic() < deadline
+                time.sleep(0.01)
+            assert struct.unpack("=ii", record) == (pid, -signal.SIGKILL)
+            assert process.poll() is None
+        finally:
+            assert process.wait(timeout=10) == 128 + signal.SIGKILL

@@ -2047,7 +2047,7 @@ class PPOActorConfig(TrainEngineConfig):
     c_clip: float | None = field(
         default=None,
         metadata={
-            "help": "Dual clipping factor for policy ratio, must be > 1.0. None disables dual clipping."
+            "help": "Dual-Clip PPO factor for policy ratio (Ye et al., AAAI 2020, https://arxiv.org/abs/1912.09729), must be > 1.0. None disables dual clipping."
         },
     )
     # M2PO
