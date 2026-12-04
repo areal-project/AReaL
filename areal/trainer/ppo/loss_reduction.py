@@ -11,7 +11,7 @@ from typing import Any, Protocol
 import torch
 import torch.distributed as dist
 
-from areal.trainer.ppo.turn_utils import count_active_turns, inverse_turn_lengths
+from areal.trainer.ppo.turn_utils import align_turn_ids, prepare_turn_weights
 from areal.utils.data import TRANSPORT_DUMMY_KEY, get_batch_size
 from areal.utils.functional.loss_aggregation import (
     ConstantLength,
@@ -25,7 +25,7 @@ from areal.utils.functional.loss_aggregation import (
 )
 
 PG_TOKEN_WEIGHTS = "_pg_token_weights"
-PG_TURN_COUNTS = "_pg_turn_counts"
+PG_TURN_STARTS = "_pg_turn_starts"
 _MODES = ("token_mean", "seq_mean", "prompt_mean", "constant", "turn_mean")
 
 
@@ -159,10 +159,8 @@ def prepare_policy_gradient_batch(
     if mode == "turn_mean":
         if "turn_ids" not in data:
             raise ValueError("turn_mean requires token-aligned rollout turn_ids")
-        ids = torch.roll(data["turn_ids"], shifts=-1, dims=-1)
-        ids[..., -1] = -1
-        data[PG_TOKEN_WEIGHTS] = inverse_turn_lengths(mask, ids)
-        data[PG_TURN_COUNTS] = count_active_turns(mask, ids, require_nonempty=False)
+        ids = align_turn_ids(data["turn_ids"])
+        data[PG_TOKEN_WEIGHTS], data[PG_TURN_STARTS] = prepare_turn_weights(mask, ids)
         return _IndependentSteps(PreparedLossStep(_bind_turn_mean))
     if mask.ndim != 2:
         raise ValueError("Preparing prompt mean requires a 2D loss_mask.")
@@ -215,4 +213,4 @@ def _bind_prompt_mean(
 
 
 def _bind_turn_mean(data: dict[str, Any]) -> TurnMean:
-    return TurnMean(data[PG_TOKEN_WEIGHTS], data[PG_TURN_COUNTS])
+    return TurnMean(data[PG_TOKEN_WEIGHTS], data[PG_TURN_STARTS])

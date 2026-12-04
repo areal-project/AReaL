@@ -74,7 +74,7 @@ python3 examples/math/gsm8k_rl.py \
 ### 策略梯度损失聚合（`actor.loss_aggregation`）
 
 `token_mean` 对有效 token 求平均，`seq_mean` 对每条响应的 token 均值求平均，
-`prompt_mean` 对每个提示组的 token 均值求平均，`constant` 则将 token 损失总和除以有效响应数与
+`prompt_mean` 对每个提示组的 token 均值求平均，`turn_mean` 根据 rollout 的 `turn_ids` 计算每轮 token 均值后再对轮次取平均，`constant` 则将 token 损失总和除以有效响应数与
 `actor.loss_aggregation_divisor` 的乘积。
 
 `prompt_mean` 与其他模式使用相同的响应级优化器调度。同一物理提示组可以跨优化器步骤和引擎微批次。

@@ -25,9 +25,8 @@ actor:
 每项支持 `implementation`、`enabled`、`coefficient`、`reduction`、`mask_key` 和
 `kwargs`。系数必须有限且非负。禁用或零系数项不导入、不执行；至少需要一个有效项。 kwargs 必须可 JSON 序列化，不得覆盖运行时参数。
 
-未指定 `reduction` 时继承 `actor.loss_aggregation`，这是唯一的默认入口。 源分支的 `default_loss_reduction`
-应迁移为 `loss_aggregation`。 显式内置 kwargs 覆盖 actor 默认值，但影响预处理的 `prox_logp_method` 与
-`use_decoupled_loss` 必须与 actor 一致。
+未指定 `reduction` 时继承 `actor.loss_aggregation`。显式内置 kwargs 覆盖 actor 默认值，但影响预处理的
+`prox_logp_method` 与 `use_decoupled_loss` 必须与 actor 一致。
 
 `mask_key` 默认是 `loss_mask`，指定与其同形状的二值 token mask。两者的交集在 optimizer 拆分前确定 support
 和归一化分母；后续 rejection filtering 仅改变分子。零奖励不代表缺少 support。自定义 mask 必须已经对齐预测位置（next-token
@@ -75,12 +74,13 @@ mapping 均只读，也不要原地修改其中的 tensor。 返回与 mask 同�
 - 未启用命名 loss 时，原目标与诊断行为保持不变。
 - 每个命名项记录独立的加权 loss 均值；policy 还记录 clipping、importance weight、KL 和 rejection
   指标，但不会为每个项完整复制原有 proximal approximation 诊断集合。
-- 命名 MOPD 使用不可变的 `mopd_behavior_logprobs`，不使用重算后的 PPO logprobs。 命名项的 coefficient 和
-  `importance_ratio_cap` kwarg 决定实际目标。 `mopd.loss` 仍决定是否准备教师目标和 RL advantage，但不额外叠加隐式
-  loss，也不覆盖命名系数。 使用命名 MOPD 必须启用教师目标；policy 项不能配合纯蒸馏预处理。
+- 命名 MOPD 使用不可变的 `mopd_behavior_logprobs`，不使用重算后的 PPO logprobs。 命名项的 coefficient
+  决定该项权重。若未通过 `importance_ratio_cap` kwarg 覆盖，该项继承 `mopd.loss.importance_ratio_cap`。
+  `mopd.loss` 仍决定是否准备教师目标和 RL advantage，但不额外叠加隐式 loss，也不覆盖命名系数。 使用命名 MOPD
+  必须启用教师目标；policy 项不能配合纯蒸馏预处理。
 - `actor.use_score_centering: true` 时，内置 `policy` 项沿用未命名 policy 的 score-centered
   REINFORCE 目标，各项仍可独立配置 support、归一化和系数。使用 actor 的 `rejection_sampling` 设置，以便采样项和共享
-  correction 使用相同的权重规则。Score centering 原有的后端和蒸馏限制继续适用。
+  correction 使用相同的权重规则。Score centering 原有的后端和蒸馏限制继续适用。该路径的熵只用于诊断，因此不支持启用 entropy 项。
 - 显式命名 loss 不支持旧式 `teacher_logp` 和依赖 forward 的 M2PO 选择；原有未命名路径继续支持。
 - tree-packed 训练仅支持 `token_mean`。
 - 独立 process reward loss 路由、efficiency presets 和 turn reward 数据接入不属于本接口。 现有 PRM

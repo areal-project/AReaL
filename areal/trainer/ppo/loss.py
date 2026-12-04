@@ -4,7 +4,7 @@
 
 import math
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import partial
 from inspect import Parameter, signature
 from types import MappingProxyType
@@ -15,16 +15,23 @@ from omegaconf import DictConfig, OmegaConf
 
 from areal.api.cli_args import LossTermConfig, PPOActorConfig, RejectionSamplingConfig
 from areal.api.loss import named_loss_normalizer
-from areal.trainer.ppo.loss_functions import LOSS_FUNCTIONS, mopd_loss, policy_loss
+from areal.trainer.mopd.loss import validate_importance_ratio_cap
+from areal.trainer.ppo.loss_functions import (
+    LOSS_FUNCTIONS,
+    entropy_loss,
+    mopd_loss,
+    policy_loss,
+)
 from areal.trainer.ppo.loss_reduction import (
     PG_TOKEN_WEIGHTS,
-    PG_TURN_COUNTS,
+    PG_TURN_STARTS,
     PreparedLossBatch,
     PreparedLossStep,
     prepare_policy_gradient_batch,
 )
 from areal.utils import stats_tracker
 from areal.utils.constants import ProxLogpMethod
+from areal.utils.data import is_multi_modal_key
 from areal.utils.dynamic_import import import_from_string
 from areal.utils.score_centering import resolve_score_centering_rejection
 
@@ -88,13 +95,32 @@ def _bind_loss_function(
             fields = dict(rejection)
             # RPC DictConfig can contain the constructor's normalized clamp
             # default (lower=0). Rehydrate via its equivalent input lower=None.
-            if fields.get("action") == "clamp" and fields.get("lower") == 0:
+            lower = fields.get("lower")
+            if isinstance(lower, bool):
+                raise ValueError(
+                    "Loss rejection_sampling lower must be a number, not boolean"
+                )
+            if fields.get("action") == "clamp" and lower == 0:
                 fields["lower"] = None
             options["rejection_sampling"] = RejectionSamplingConfig(**fields)
         elif rejection is not None and not isinstance(
             rejection, RejectionSamplingConfig
         ):
             raise ValueError("Loss rejection_sampling must be a config mapping or None")
+    if function is mopd_loss:
+        if "importance_ratio_cap" in options:
+            validate_importance_ratio_cap(options["importance_ratio_cap"])
+        if (
+            options["rejection_sampling"] is not None
+            and not config.use_decoupled_loss
+            and not config.recompute_logprob
+        ):
+            raise ValueError(
+                "Named MOPD rejection_sampling requires actor.use_decoupled_loss "
+                "or actor.recompute_logprob"
+            )
+    if function is entropy_loss and config.use_score_centering:
+        raise ValueError("Score centering does not provide gradients for entropy loss")
     if function is policy_loss:
         if "advantages" in kwargs:
             raise ValueError(
@@ -197,7 +223,7 @@ def _validate_policy_options(options: dict[str, Any]) -> None:
 @dataclass(frozen=True)
 class ResolvedLoss:
     name: str
-    function: Callable[..., torch.Tensor]
+    function: partial[torch.Tensor]
     coefficient: float
     reduction: str
     mask_key: str
@@ -208,7 +234,7 @@ class ResolvedLoss:
     def view(self, data: dict[str, Any]) -> dict[str, Any]:
         view = dict(data)
         view["loss_mask"] = data[self.key("support")]
-        for key in (PG_TOKEN_WEIGHTS, PG_TURN_COUNTS):
+        for key in (PG_TOKEN_WEIGHTS, PG_TURN_STARTS):
             if self.key(key) in data:
                 view[key] = data[self.key(key)]
         return view
@@ -290,7 +316,12 @@ class ActorLossStep:
             )
             reduction = step.bind(view)
             mass = reduction.normalizer()
-            mean = reduction.aggregate(values, mask)
+            mean = reduction.aggregate(
+                values.float()
+                if values.dtype in (torch.float16, torch.bfloat16)
+                else values,
+                mask,
+            )
             result[term.name] = mean * mass * term.coefficient
             with stats_tracker.scope(term.name):
                 stats_tracker.weighted_mean(
@@ -366,6 +397,49 @@ class ActorLoss:
         ):
             raise ValueError("Score centering requires an active named policy term")
         self.terms = tuple(terms)
+        loss_input_keys = {term.mask_key for term in terms}
+        loss_input_keys.update(
+            key
+            for term in terms
+            if isinstance(key := term.function.keywords.get("advantages_key"), str)
+        )
+        reserved = {
+            "input_ids",
+            "position_ids",
+            "attention_mask",
+            "rolled_input_ids",
+            "cu_seqlens",
+            "cu_seqlens_q",
+            "cu_seqlens_k",
+            "max_seqlen",
+            "max_seqlen_q",
+            "max_seqlen_k",
+            "mm_token_type_ids",
+            "pixel_values",
+            "pixel_values_videos",
+            "image_grid_thw",
+            "video_grid_thw",
+            "tree_attn_meta",
+        }
+        conflicts = {
+            key for key in loss_input_keys if key in reserved or is_multi_modal_key(key)
+        }
+        if conflicts:
+            raise ValueError(
+                f"Actor loss fields cannot use reserved model keys {sorted(conflicts)}. "
+                "Use separate batch fields for masks and advantages."
+            )
+        self.loss_input_keys = frozenset(loss_input_keys)
+
+    def bind_mopd_importance_cap(self, cap: float) -> None:
+        """Use the actor's MOPD cap for terms without an explicit override."""
+        self.terms = tuple(
+            replace(term, function=partial(term.function, importance_ratio_cap=cap))
+            if term.function.func is mopd_loss
+            and "importance_ratio_cap" not in term.function.keywords
+            else term
+            for term in self.terms
+        )
 
     def prepare(self, data: dict[str, Any], group_sizes=None) -> PreparedActorLoss:
         if data.get("teacher_logp") is not None:
@@ -401,7 +475,7 @@ class ActorLoss:
                     allow_empty_groups=True,
                 )
             )
-            for key in (PG_TOKEN_WEIGHTS, PG_TURN_COUNTS):
+            for key in (PG_TOKEN_WEIGHTS, PG_TURN_STARTS):
                 if key in view:
                     data[term.key(key)] = view[key]
         return PreparedActorLoss(self.terms, tuple(prepared))

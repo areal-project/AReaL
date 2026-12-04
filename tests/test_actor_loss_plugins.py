@@ -6,14 +6,25 @@ from unittest.mock import patch
 import pytest
 import torch
 
-from areal.api.cli_args import LossTermConfig, PPOActorConfig, RejectionSamplingConfig
+from areal.api.cli_args import (
+    LossTermConfig,
+    MicroBatchSpec,
+    PPOActorConfig,
+    RejectionSamplingConfig,
+)
 from areal.api.loss import get_named_loss_names
 from areal.trainer.mopd.loss import mopd_loss_fn
 from areal.trainer.ppo.actor import grpo_loss_fn
 from areal.trainer.ppo.loss import ActorLoss
 from areal.trainer.ppo.loss_functions import mopd_loss
 from areal.trainer.ppo.loss_reduction import prepare_policy_gradient_batch
-from areal.utils.data import pack_tensor_dict
+from areal.utils.data import (
+    TRANSPORT_DUMMY_KEY,
+    pack_tensor_dict,
+    pad_packed_tensor_dict,
+    split_padded_tensor_dict_into_mb_list,
+    split_training_batch_into_microbatches,
+)
 
 
 @pytest.fixture(autouse=True)
@@ -334,7 +345,14 @@ def test_actor_named_update_preserves_schedule_and_r3(r3_enabled, fail_training)
             raise RuntimeError("injected training failure")
         x = torch.ones_like(batch["advantages"], requires_grad=True)
         numerator = loss_fn(x, x * 0, batch)["objective"]
-        (numerator / loss_weight_fn(batch)["objective"].clamp_min(1)).backward()
+        mass = loss_weight_fn(batch)["objective"]
+        rows = batch["input_ids"][:, 0] // 5
+        expected_mass = torch.tensor([2, 1, 2, 0])[rows].sum()
+        torch.testing.assert_close(mass, expected_mass, rtol=0, atol=0)
+        torch.testing.assert_close(numerator, expected_mass.float(), rtol=0, atol=0)
+        loss = numerator / mass.clamp_min(1)
+        torch.testing.assert_close(loss, (expected_mass > 0).float(), rtol=0, atol=0)
+        loss.backward()
         assert torch.isfinite(x.grad).all()
         visits.extend(batch["input_ids"][:, 0].tolist())
         return {}
@@ -374,8 +392,6 @@ def test_actor_named_update_preserves_schedule_and_r3(r3_enabled, fail_training)
     assert engine._r3_pending_valid is None
     if fail_training:
         return
-    from areal.utils.data import split_training_batch_into_microbatches
-
     expected = [
         row
         for mb in split_training_batch_into_microbatches(_data(), n_mbs=2)
@@ -472,14 +488,21 @@ def test_turn_reduction_rejects_invalid_ids(case):
         ActorLoss(_config("turn_mean")).prepare(data, [2, 2])
 
 
-def test_named_mopd_replaces_implicit_composition_and_checks_preparation():
+@pytest.mark.parametrize("term_cap", [None, 2.0])
+def test_named_mopd_replaces_implicit_composition_and_checks_preparation(term_cap):
     from types import SimpleNamespace
 
     from areal.api.cli_args import MOPDLossConfig
     from areal.trainer.ppo.actor import PPOActor
 
     config = PPOActorConfig(
-        losses={"distillation": LossTermConfig(implementation="mopd", coefficient=0.7)}
+        losses={
+            "distillation": LossTermConfig(
+                implementation="mopd",
+                coefficient=0.7,
+                kwargs={} if term_cap is None else {"importance_ratio_cap": term_cap},
+            )
+        }
     )
     actor = PPOActor(config, SimpleNamespace())
     actor.configure_mopd_loss(
@@ -489,7 +512,7 @@ def test_named_mopd_replaces_implicit_composition_and_checks_preparation():
     )
     data = _data()
     data.update(
-        mopd_behavior_logprobs=torch.full((4, 5), -0.2),
+        mopd_behavior_logprobs=torch.full((4, 5), -4.0),
         mopd_teacher_logp_sum=torch.full((4, 5), -0.4),
         mopd_teacher_weight_sum=torch.ones(4, 5),
     )
@@ -501,9 +524,16 @@ def test_named_mopd_replaces_implicit_composition_and_checks_preparation():
         data["mopd_teacher_logp_sum"],
         data["mopd_teacher_weight_sum"],
         data["loss_mask"],
+        importance_ratio_cap=3.0 if term_cap is None else term_cap,
     )
     actual = _evaluate(step, data, x)["distillation"]
     torch.testing.assert_close(actual, 0.7 * expected, rtol=1e-6, atol=1e-7)
+    torch.testing.assert_close(
+        torch.autograd.grad(actual, x)[0],
+        torch.autograd.grad(0.7 * expected, x)[0],
+        rtol=1e-6,
+        atol=1e-7,
+    )
     bad = PPOActor(_config(implementation="policy"), SimpleNamespace())
     with pytest.raises(ValueError, match="teacher targets"):
         bad.configure_mopd_loss(
@@ -581,14 +611,21 @@ def test_named_score_centering_rejects_incompatible_term_options(kwargs, match):
 
 @pytest.mark.parametrize(
     "implementation,match",
-    [("entropy", "active named policy"), ("mopd", "distillation")],
+    [
+        ("entropy", "does not provide gradients for entropy"),
+        ("mopd", "distillation"),
+        ("tests.test_actor_loss_plugins.quadratic_loss", "active named policy"),
+    ],
 )
 def test_named_score_centering_requires_supported_policy(implementation, match):
     config = PPOActorConfig(
         backend="fsdp:d1",
         use_score_centering=True,
         recompute_logprob=False,
-        losses={"objective": LossTermConfig(implementation=implementation)},
+        losses={
+            "objective": LossTermConfig(implementation=implementation),
+            **({"policy": LossTermConfig()} if implementation == "entropy" else {}),
+        },
     )
     with pytest.raises(ValueError, match=match):
         ActorLoss(config)
@@ -689,3 +726,158 @@ def test_named_version_mask_preserves_normalizer(implementation):
     torch.testing.assert_close(
         step.loss_weight(data)["objective"], normalizer, rtol=0, atol=0
     )
+
+
+@pytest.mark.parametrize("named", [False, True])
+def test_turn_mean_real_minibatch_split_and_packing_preserve_gradients(named):
+    from areal.engine.core import normalize_loss
+
+    data = _data()
+    data["input_ids"] = data["input_ids"] + 10  # Transport rows use ID zero.
+    data["attention_mask"] = torch.arange(5) < torch.tensor([[5], [3], [4], [2]])
+    x = torch.linspace(0.5, 2.0, 20).reshape(4, 5).requires_grad_()
+    reference_weights = x.new_tensor(
+        [
+            [0.5, 0.5, 0.5, 0.5, 0],
+            [0.5, 0.5, 0, 0, 0],
+            [0.5, 0.5, 1, 0, 0],
+            [0, 0, 0, 0, 0],
+        ]
+    )
+    counts = torch.tensor([2, 1, 2, 0])
+    prepared = (
+        ActorLoss(_config("turn_mean")).prepare(data)
+        if named
+        else prepare_policy_gradient_batch(data, mode="turn_mean")
+    )
+    steps = split_training_batch_into_microbatches(data, n_mbs=2)
+    observed_masses = []
+    for step, mb in zip(prepared.for_steps(steps), steps, strict=True):
+        rows = (mb["input_ids"][:, 0] - 10) // 5
+        total = counts[rows].sum()
+        total_weight = {"objective": total} if named else total
+        projected = []
+        with patch("areal.trainer.ppo.loss.stats_tracker"):
+            microbatches = split_padded_tensor_dict_into_mb_list(
+                mb,
+                MicroBatchSpec(n_mbs=3),
+                allow_transport_padding=True,
+            )
+            assert len(microbatches.mbs) == 3
+            for microbatch in microbatches.mbs:
+                packed = pack_tensor_dict(microbatch)
+                packed, _, _, _ = pad_packed_tensor_dict(packed, 12, seq_align_to=2)
+                ids = packed["input_ids"]
+                values = torch.where(
+                    ids >= 10, x.flatten()[(ids - 10).clamp_min(0)], 0.0
+                )
+                is_dummy = packed.get(TRANSPORT_DUMMY_KEY, False)
+                micro_rows = (microbatch["input_ids"][:, 0] - 10) // 5
+                expected_mass = (
+                    counts[micro_rows].sum() if not is_dummy else counts.new_zeros(())
+                )
+                weight = step.loss_weight(packed)
+                mass = weight["objective"] if named else weight
+                torch.testing.assert_close(mass, expected_mass, rtol=0, atol=0)
+                observed_masses.append(int(mass))
+                if named:
+                    loss = step(values, torch.zeros_like(values), packed)
+                else:
+                    loss = step.bind(packed).aggregate(
+                        values.square(), packed["loss_mask"]
+                    )
+                projected.append(normalize_loss(loss, weight, total_weight))
+        expected = (x[rows].square() * reference_weights[rows]).sum() / total
+        actual = sum(projected)
+        torch.testing.assert_close(actual, expected, rtol=1e-6, atol=1e-7)
+        torch.testing.assert_close(
+            torch.autograd.grad(actual, x)[0],
+            torch.autograd.grad(expected, x)[0],
+            rtol=1e-6,
+            atol=1e-7,
+        )
+    assert sorted(observed_masses) == [0, 0, 0, 1, 2, 2]
+
+
+@pytest.mark.parametrize("width", [0, 3])
+def test_turn_mean_handles_empty_sequences_and_unsigned_rollout_ids(width):
+    from areal.trainer.ppo.turn_utils import align_turn_ids
+
+    ids = torch.tensor([[255, 0, 0]], dtype=torch.uint8)[:, :width]
+    mask = torch.tensor([[True, True, False]])[:, :width]
+    aligned = align_turn_ids(ids)
+    assert aligned.tolist() == ([[0, 0, -1]] if width else [[]])
+    data = {"turn_ids": ids, "loss_mask": mask}
+    (step,) = prepare_policy_gradient_batch(data, mode="turn_mean").for_steps([data])
+    weight = step.loss_weight(data)
+    assert weight == int(width != 0)
+    x = torch.full_like(mask, 2.0, dtype=torch.float32, requires_grad=True)
+    actual = step.bind(data).aggregate(x, mask)
+    torch.testing.assert_close(
+        actual, x.new_tensor(2.0 if width else 0.0), rtol=0, atol=0
+    )
+
+
+def test_named_mopd_rejection_ignores_non_finite_values_outside_support():
+    x = torch.tensor([[-1.0, float("-inf"), float("nan")]], requires_grad=True)
+    mask = torch.tensor([[True, False, False]])
+    batch = dict(
+        logprobs=x.detach(),
+        prox_logp=x.detach().clone(),
+        mopd_behavior_logprobs=x.detach(),
+        mopd_teacher_logp_sum=torch.zeros_like(x),
+        mopd_teacher_weight_sum=torch.ones_like(x),
+    )
+    loss = mopd_loss(
+        outputs={"logprobs": x},
+        batch=batch,
+        mask=mask,
+        rejection_sampling=RejectionSamplingConfig(action="mask", upper=2.0),
+    )
+    torch.testing.assert_close(loss, torch.tensor([[-1.0, 0.0, 0.0]]), rtol=0, atol=0)
+    torch.testing.assert_close(
+        torch.autograd.grad(loss.sum(), x)[0],
+        torch.tensor([[-1.0, 0.0, 0.0]]),
+        rtol=0,
+        atol=0,
+    )
+
+
+@pytest.mark.parametrize("cap", [False, 0.0, "5"])
+def test_named_mopd_validates_importance_ratio_cap_before_training(cap):
+    with pytest.raises(ValueError, match="importance_ratio_cap"):
+        ActorLoss(_config(implementation="mopd", kwargs={"importance_ratio_cap": cap}))
+
+
+def test_named_policy_rejects_boolean_clamp_lower():
+    with pytest.raises(ValueError, match="lower.*boolean"):
+        ActorLoss(
+            _config(
+                implementation="policy",
+                kwargs={"rejection_sampling": {"action": "clamp", "lower": False}},
+            )
+        )
+
+
+@pytest.mark.parametrize(
+    "options,match",
+    [
+        ({"losses": {"policy": "token_mean"}}, "configuration mapping"),
+        ({"losses": {"policy": {}}, "m2_threshold": 0.1}, "M2PO"),
+        ({"losses": {"policy": {"reduction": "seq_mean"}}}, "seq_mean"),
+    ],
+)
+def test_actor_config_validates_invalid_named_losses_early(options, match):
+    with pytest.raises(ValueError, match=match):
+        PPOActorConfig(enable_tree_training="seq_mean" in match, **options)
+
+
+def test_named_token_loss_uses_fp32_reduction_for_low_precision_plugin():
+    data = _data()
+    config = _config(coefficient=0.3)
+    (step,) = ActorLoss(config).prepare(data).for_steps([data])
+    x = torch.linspace(1, 2, 20, dtype=torch.bfloat16).reshape(4, 5).requires_grad_()
+    with patch("areal.trainer.ppo.loss.stats_tracker"):
+        actual = step(x, x * 0, data)["objective"]
+    expected = x.square()[data["loss_mask"]].float().sum() * 0.3
+    torch.testing.assert_close(actual, expected, rtol=1e-6, atol=1e-7)
