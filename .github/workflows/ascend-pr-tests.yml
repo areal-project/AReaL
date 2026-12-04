@@ -464,65 +464,10 @@ jobs:
           resolve_model AREAL_TEST_QWEN35_PATH Qwen3.5-0.8B || failed=1
           exit "${failed}"
 
-      - name: Run NPU-image dependency tests
-        env:
-          AREAL_TEST_REPORT_DIR: /tmp/current-npu-test-reports
-          HF_HUB_OFFLINE: "1"
-          TRANSFORMERS_OFFLINE: "1"
-        run: |
-          pytest -q -p scripts.ci_test_report \
-            --deselect tests/test_megatron_engine_vlm.py::TestVisionModelDetection \
-            tests/test_megatron_engine_vlm.py
-          pytest -q -p scripts.ci_test_report \
-            tests/test_model_packed_seq_cp.py
-          pytest -q -p scripts.ci_test_report \
-            -m skipif tests/test_reassemble_cp_logprobs.py
-          pytest -q -p scripts.ci_test_report \
-            tests/test_npu_weight_reload_native.py
-          pytest -q -p scripts.ci_test_report \
-            tests/test_vllm_mtp_weights.py
-
-      - name: Run AscendC GDN operator and context-parallel tests
-        timeout-minutes: 15
-        env:
-          AREAL_TEST_REPORT_DIR: /tmp/current-npu-test-reports
-          ASCEND_RT_VISIBLE_DEVICES: "0,1,2,3"
-          HF_HUB_OFFLINE: "1"
-          TRANSFORMERS_OFFLINE: "1"
-        run: |
-          pytest -q -p scripts.ci_test_report \
-            tests/test_mindspeed_gdn_native_npu.py \
-            tests/test_mindspeed_gdn_native_cp.py
-
-      - name: Run chunked LM-head single-device tests
-        env:
-          AREAL_TEST_REPORT_DIR: /tmp/current-npu-test-reports
-          ASCEND_RT_VISIBLE_DEVICES: "0"
-          HF_HUB_OFFLINE: "1"
-          TRANSFORMERS_OFFLINE: "1"
-        run: |
-          pytest -q -p scripts.ci_test_report -m npu \
-            tests/test_megatron_lm_head.py \
-            tests/test_mcore_fp32_lm_head.py \
-            tests/test_megatron_optimizer_config.py \
-            tests/test_all_gather_param.py
-
-      - name: Run NPU weight-reload graph regression
-        timeout-minutes: 5
-        env:
-          AREAL_TEST_REPORT_DIR: /tmp/current-npu-test-reports
-          ASCEND_RT_VISIBLE_DEVICES: "0"
-          HF_HUB_OFFLINE: "1"
-          TRANSFORMERS_OFFLINE: "1"
-        run: |
-          pytest -q -p scripts.ci_test_report \
-            tests/test_npu_weight_reload_graph.py
-
       - name: Run NPU test suites
         env:
           AREAL_TEST_REPORT_DIR: /tmp/current-npu-test-reports
           HF_HUB_OFFLINE: "1"
-          PYTHONWARNINGS: "ignore"
           TRANSFORMERS_OFFLINE: "1"
         run: |
           set -euo pipefail
@@ -545,12 +490,6 @@ jobs:
               "${compute_tmpdir}"
           }
           trap cleanup EXIT
-
-          python -m tests.moe_checkpoint_fixtures \
-            --output-dir "${compute_tmpdir}/models"
-          export AREAL_TEST_QWEN3_MOE_PATH="${compute_tmpdir}/models/qwen3moe"
-          export AREAL_TEST_QWEN35_MOE_PATH="${compute_tmpdir}/models/qwen3_5_moe"
-          du -sh "${AREAL_TEST_QWEN3_MOE_PATH}" "${AREAL_TEST_QWEN35_MOE_PATH}"
 
           finish_log() {
             local name="$1"
@@ -620,46 +559,84 @@ jobs:
             return "${status}"
           }
 
-          start_normal_test() {
+          run_group() {
             local name="$1"
             local devices="$2"
+            local status=0
             shift 2
 
             echo "START: ${name} devices=${devices}"
             (
               export ASCEND_RT_VISIBLE_DEVICES="${devices}"
               export TMPDIR="${wave_tmpdir}"
-              timeout --kill-after=60s 900s \
-                pytest -q -p scripts.ci_test_report "$@"
-            ) >"npu-test-logs/${name}.log" 2>&1 &
+              "$@"
+            ) >"npu-test-logs/${name}.log" 2>&1 || status=$?
+
+            if [[ "${status}" -eq 0 ]]; then
+              echo "PASS: ${name}"
+            else
+              echo "FAIL: ${name} status=${status}"
+            fi
+            finish_log "${name}" "${status}"
+            return "${status}"
+          }
+
+          start_group() {
+            run_group "$@" &
             pids+=("$!")
-            names+=("${name}")
+          }
+
+          start_normal_test() {
+            local name="$1"
+            local devices="$2"
+            shift 2
+            start_group "${name}" "${devices}" timeout --kill-after=60s 900s \
+              pytest -q -p scripts.ci_test_report "$@"
           }
 
           wait_for_normal_wave() {
-            local index
-            local status
-
-            for index in "${!pids[@]}"; do
-              if wait "${pids[$index]}"; then
-                status=0
-                echo "PASS: ${names[$index]}"
-              else
-                status=$?
-                echo "FAIL: ${names[$index]} status=${status}"
-                failed=1
-              fi
-              finish_log "${names[$index]}" "${status}"
+            local pid
+            for pid in "${pids[@]}"; do
+              wait "${pid}" || failed=1
             done
-
             pids=()
-            names=()
+          }
+
+          run_image_dependency_tests() {
+            local -a cmd=(pytest -q -p scripts.ci_test_report)
+            "${cmd[@]}" --deselect tests/test_megatron_engine_vlm.py::TestVisionModelDetection \
+              tests/test_megatron_engine_vlm.py || return $?
+            "${cmd[@]}" tests/test_model_packed_seq_cp.py || return $?
+            "${cmd[@]}" -m skipif tests/test_reassemble_cp_logprobs.py || return $?
+            "${cmd[@]}" tests/test_npu_weight_reload_native.py || return $?
+            "${cmd[@]}" tests/test_vllm_mtp_weights.py
+          }
+
+          run_initial_tests() {
+            local failed=0
+            local wave_tmpdir="${compute_tmpdir}"
+            local -a pids=()
+            local -a cmd=(pytest -q -p scripts.ci_test_report)
+
+            start_normal_test ascendc-gdn 0,1,2,3 \
+              tests/test_mindspeed_gdn_native_npu.py tests/test_mindspeed_gdn_native_cp.py
+            start_group npu-image-dependencies 4 run_image_dependency_tests
+            start_normal_test mtp-loss-distributed 6,7 tests/test_mtp_loss_distributed.py
+
+            # Reuse device 5 as soon as the LM-head process exits.
+            run_group chunked-lm-head 5 "${cmd[@]}" -m npu \
+              tests/test_megatron_lm_head.py tests/test_mcore_fp32_lm_head.py \
+              tests/test_megatron_optimizer_config.py tests/test_all_gather_param.py || failed=1
+            run_group weight-reload-graph 5 timeout --kill-after=60s 300s \
+              "${cmd[@]}" tests/test_npu_weight_reload_graph.py || failed=1
+
+            wait_for_normal_wave
+            return "${failed}"
           }
 
           run_qwen35_tests() {
             local failed=0
             local wave_tmpdir="${qwen35_tmpdir}"
-            local -a names=()
             local -a pids=()
 
             start_normal_test \
@@ -697,7 +674,6 @@ jobs:
           run_compute_tests() {
             local failed=0
             local wave_tmpdir="${compute_tmpdir}"
-            local -a names=()
             local -a pids=()
 
             run_test \
@@ -844,14 +820,17 @@ jobs:
               tests/megatron/test_grad_norm_tp_invariance.py::test_grad_norm_is_tp_invariant
             wait_for_normal_wave
 
-            start_normal_test \
-              mtp-loss-distributed \
-              5,6 \
-              tests/test_mtp_loss_distributed.py
-            wait_for_normal_wave
-
             return "${failed}"
           }
+
+          run_initial_tests
+
+          export PYTHONWARNINGS=ignore
+          python -m tests.moe_checkpoint_fixtures \
+            --output-dir "${compute_tmpdir}/models"
+          export AREAL_TEST_QWEN3_MOE_PATH="${compute_tmpdir}/models/qwen3moe"
+          export AREAL_TEST_QWEN35_MOE_PATH="${compute_tmpdir}/models/qwen3_5_moe"
+          du -sh "${AREAL_TEST_QWEN3_MOE_PATH}" "${AREAL_TEST_QWEN35_MOE_PATH}"
 
           failed=0
           if run_qwen35_tests; then
