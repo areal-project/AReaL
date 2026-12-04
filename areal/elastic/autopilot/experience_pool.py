@@ -61,7 +61,7 @@ class ExperienceEntry:
     accepted: bool
     signature: WorkloadSignature
     bundle: PolicyBundle
-    delta_j: float
+    delta_goodput: float
     reason: str
     rejection_diagnostics: str = ""
 
@@ -113,7 +113,9 @@ class ExperiencePool:
                             elastic_source=str(b["elastic_source"]),
                             description=str(b.get("description", "")),
                         ),
-                        delta_j=float(row["delta_j"]),
+                        delta_goodput=float(
+                            row.get("delta_goodput", row.get("delta_j", 0.0))
+                        ),
                         reason=str(row.get("reason", "")),
                         rejection_diagnostics=str(row.get("rejection_diagnostics", "")),
                     )
@@ -139,7 +141,7 @@ class ExperiencePool:
         accepted: bool,
         signature: WorkloadSignature,
         bundle: PolicyBundle,
-        delta_j: float,
+        delta_goodput: float,
         reason: str,
         rejection_diagnostics: str = "",
     ) -> ExperienceEntry:
@@ -148,7 +150,7 @@ class ExperiencePool:
             accepted=accepted,
             signature=signature,
             bundle=bundle,
-            delta_j=round(float(delta_j), 2),
+            delta_goodput=round(float(delta_goodput), 2),
             reason=reason,
             rejection_diagnostics=rejection_diagnostics,
         )
@@ -160,7 +162,7 @@ class ExperiencePool:
                 "accepted": entry.accepted,
                 "signature": asdict(entry.signature),
                 "bundle": asdict(entry.bundle),
-                "delta_j": entry.delta_j,
+                "delta_goodput": entry.delta_goodput,
                 "reason": entry.reason,
                 "rejection_diagnostics": entry.rejection_diagnostics,
             }
@@ -198,8 +200,8 @@ class ExperiencePool:
             if not entry.accepted or entry.bundle.bundle_id in seen_bundles:
                 continue
             dist = signature.distance(entry.signature)
-            # delta_j is J(candidate) - J(baseline), so more negative is better
-            cand = (dist, entry.delta_j, entry)
+            # delta_goodput is Goodput(candidate) - Goodput(baseline), so larger is better
+            cand = (dist, -entry.delta_goodput, entry)
             prev = best_by_bundle.get(entry.bundle.bundle_id)
             if prev is None or cand[:2] < prev[:2]:
                 best_by_bundle[entry.bundle.bundle_id] = cand

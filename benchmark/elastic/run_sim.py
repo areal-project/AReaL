@@ -292,7 +292,7 @@ def run_closed_loop_with_autopilot(
             "tier_hit": o.tier_hit,
             "promoted": o.promoted,
             "active_bundle_id": o.active_bundle_id,
-            "delta_j": o.delta_j,
+            "delta_goodput": o.delta_goodput,
             "rounds_run": o.rounds_run,
             "candidates_evaluated": o.candidates_evaluated,
             "reason": o.reason,
@@ -341,10 +341,6 @@ def run_benchmark(
                 elastic_policy=factory(),
             )
             summary = sim.run()
-            summary["j_pareto_by_ks"] = {
-                str(ks): sim.ledger.summary(k_serve=float(ks))["j_total_gpu_s"]
-                for ks in (3, 6, 10, 20)
-            }
             results[name] = summary
 
     if with_autopilot_llm or only_autopilot:
@@ -387,14 +383,14 @@ def print_table(payload: dict[str, Any]) -> None:
         d = r["diagnostics"]
         print(
             f"{name:<28} | {r['serving_slo_pct']:>9.2f}% | {r['training_retention_pct']:>9.2f}% | "
-            f"{r['valid_ppo_updates']:>7d} | {r['gpu_hours']:>7.4f} | {r['j_total_gpu_s']:>10.1f} | "
+            f"{r['valid_ppo_updates']:>7d} | {r['gpu_hours']:>7.4f} | {r['goodput_per_gpu_h']:>10.2f} | "
             f"{d['blackout_seconds']:>11.2f} | {d['reprefill_waste_pct']:>9.2f}%"
         )
         for ev in r.get("autopilot_events", ()):
             if ev["triggered"]:
                 print(
                     f"  -> [{ev['window_id']}] {ev['trigger_kind']} | tier={ev['tier_hit']} "
-                    f"| promoted={ev['promoted']} | dJ={ev['delta_j']:+.1f} | {ev['reason']}"
+                    f"| promoted={ev['promoted']} | dGP={ev['delta_goodput']:+.2f} | {ev['reason']}"
                 )
 
 

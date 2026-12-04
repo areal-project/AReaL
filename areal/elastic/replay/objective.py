@@ -143,14 +143,6 @@ class TraceLedger:
         )
         gpu_hours = self.g_used_gpu_seconds / 3600.0
         goodput_per_gpu_h = n_good / max(1e-6, gpu_hours)
-        # Minimizing j_total_gpu_s is strictly equivalent to maximizing goodput_per_gpu_h
-        j_total = (
-            self.g_used_gpu_seconds * max(1, total) / n_good
-            if n_good > 0
-            else self.g_used_gpu_seconds * (max(1, total) + 1)
-        )
-        serve_penalty = 0.0
-        train_penalty = 0.0
 
         return {
             "episodes_total": total,
@@ -165,9 +157,6 @@ class TraceLedger:
             "g_used_gpu_s": round(self.g_used_gpu_seconds, 1),
             "gpu_hours": round(gpu_hours, 4),
             "goodput_per_gpu_h": round(goodput_per_gpu_h, 2),
-            "j_total_gpu_s": round(j_total, 1),
-            "serve_penalty_gpu_s": round(serve_penalty, 1),
-            "train_penalty_gpu_s": round(train_penalty, 1),
             "peak_gpus": self.peak_gpus_used,
             "transitions": self.transitions_triggered,
             "diagnostics": {
@@ -234,11 +223,6 @@ class TraceLedger:
         )
         win_gpu_h = win_g_used / 3600.0
         win_goodput_per_gpu_h = win_n_good / max(1e-6, win_gpu_h)
-        win_j_total = (
-            win_g_used * max(1, len(eval_eps)) / win_n_good
-            if win_n_good > 0
-            else win_g_used * (max(1, len(eval_eps)) + 1)
-        )
         total_toks = sum(
             ep.input_tokens + ep.output_tokens + ep.reprefill_tokens
             for ep in newly_completed
@@ -267,7 +251,6 @@ class TraceLedger:
             "v_train_count": len(newly_dropped),
             "g_used_gpu_s": round(win_g_used, 1),
             "goodput_per_gpu_h": round(win_goodput_per_gpu_h, 2),
-            "j_total_gpu_s": round(win_j_total, 1),
             "transitions": win_trans,
             "diagnostics": {
                 "blackout_seconds": round(win_blackout, 2),

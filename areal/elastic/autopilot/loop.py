@@ -29,7 +29,7 @@ class EvolutionOutcome:
     tier_hit: str  # "none" | "tier1_experience" | "tier2_synthesis"
     promoted: bool
     active_bundle_id: str
-    delta_j: float
+    delta_goodput: float
     elapsed_wall_s: float
     rounds_run: int
     candidates_evaluated: int
@@ -92,7 +92,7 @@ class AutoPilotLoop:
                 tier_hit="none",
                 promoted=False,
                 active_bundle_id=self.active_bundle.bundle_id,
-                delta_j=0.0,
+                delta_goodput=0.0,
                 elapsed_wall_s=round(perf_counter() - t_start, 4),
                 rounds_run=0,
                 candidates_evaluated=0,
@@ -113,7 +113,7 @@ class AutoPilotLoop:
         passing = [v for v in verdicts if v.passed and v.compiled is not None]
         if not passing:
             return None
-        passing.sort(key=lambda v: v.delta_j)
+        passing.sort(key=lambda v: -v.delta_goodput)
         return passing[0]
 
     def _evolve_on_report(
@@ -149,7 +149,7 @@ class AutoPilotLoop:
                     accepted=True,
                     signature=report.signature,
                     bundle=best_t1.bundle,
-                    delta_j=best_t1.delta_j,
+                    delta_goodput=best_t1.delta_goodput,
                     reason=f"tier1_reuse:{best_t1.bundle.description}",
                 )
                 return EvolutionOutcome(
@@ -159,11 +159,11 @@ class AutoPilotLoop:
                     tier_hit="tier1_experience",
                     promoted=True,
                     active_bundle_id=self.active_bundle.bundle_id,
-                    delta_j=best_t1.delta_j,
+                    delta_goodput=best_t1.delta_goodput,
                     elapsed_wall_s=round(perf_counter() - t_start, 4),
                     rounds_run=0,
                     candidates_evaluated=evaluated_cnt,
-                    reason=f"Tier-1 Experience Pool hit ({best_t1.bundle.bundle_id}, delta_J={best_t1.delta_j:+.1f})",
+                    reason=f"Tier-1 Experience Pool hit ({best_t1.bundle.bundle_id}, delta_goodput={best_t1.delta_goodput:+.2f})",
                 )
 
         # ---------------------------------------------------------------------
@@ -177,7 +177,7 @@ class AutoPilotLoop:
                 tier_hit="none",
                 promoted=False,
                 active_bundle_id=self.active_bundle.bundle_id,
-                delta_j=0.0,
+                delta_goodput=0.0,
                 elapsed_wall_s=round(perf_counter() - t_start, 4),
                 rounds_run=0,
                 candidates_evaluated=evaluated_cnt,
@@ -220,7 +220,7 @@ class AutoPilotLoop:
                         accepted=False,
                         signature=report.signature,
                         bundle=v.bundle,
-                        delta_j=v.delta_j,
+                        delta_goodput=v.delta_goodput,
                         reason=prop_reason,
                         rejection_diagnostics=v.rejection_reason,
                     )
@@ -236,7 +236,7 @@ class AutoPilotLoop:
                     accepted=True,
                     signature=report.signature,
                     bundle=best.bundle,
-                    delta_j=best.delta_j,
+                    delta_goodput=best.delta_goodput,
                     reason=prop_reason,
                 )
                 return EvolutionOutcome(
@@ -246,11 +246,11 @@ class AutoPilotLoop:
                     tier_hit="tier2_synthesis",
                     promoted=True,
                     active_bundle_id=self.active_bundle.bundle_id,
-                    delta_j=best.delta_j,
+                    delta_goodput=best.delta_goodput,
                     elapsed_wall_s=round(perf_counter() - t_start, 4),
                     rounds_run=rounds_run,
                     candidates_evaluated=evaluated_cnt,
-                    reason=f"Tier-2 Best-of-N promoted in round {r_idx}: {prop_reason} (delta_J={best.delta_j:+.1f})",
+                    reason=f"Tier-2 Best-of-N promoted in round {r_idx}: {prop_reason} (delta_goodput={best.delta_goodput:+.2f})",
                 )
             # Refresh anti-patterns with newly rejected candidates for Round 2
             anti_patterns = self.pool.retrieve_anti_patterns(report.signature, top_k=4)
@@ -262,7 +262,7 @@ class AutoPilotLoop:
             tier_hit="none",
             promoted=False,
             active_bundle_id=self.active_bundle.bundle_id,
-            delta_j=0.0,
+            delta_goodput=0.0,
             elapsed_wall_s=round(perf_counter() - t_start, 4),
             rounds_run=rounds_run,
             candidates_evaluated=evaluated_cnt,

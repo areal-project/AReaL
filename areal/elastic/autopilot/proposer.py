@@ -254,7 +254,7 @@ def build_synthesis_messages(
             {
                 "entry_id": e.entry_id,
                 "signature": asdict(e.signature),
-                "delta_j": e.delta_j,
+                "delta_goodput": e.delta_goodput,
                 "reason": e.reason,
             }
             for e in positive_priors

@@ -109,7 +109,7 @@ class GuardrailVerdict:
 
     bundle: PolicyBundle
     passed: bool
-    delta_j: float
+    delta_goodput: float
     recent_summary: dict[str, Any]
     baseline_summary: dict[str, Any]
     anchor_deltas: dict[str, float]
@@ -125,14 +125,14 @@ class SandboxVerifier:
         spec: dict[str, Any],
         profiles: LoadedProfiles,
         *,
-        min_j_improvement: float = 10.0,
-        anchor_j_tolerance_ratio: float = 0.05,
+        min_goodput_improvement: float = 0.5,
+        anchor_tolerance_ratio: float = 0.05,
         max_workers: int = 4,
     ) -> None:
         self.spec = spec
         self.profiles = profiles
-        self.min_j_improvement = min_j_improvement
-        self.anchor_j_tolerance_ratio = anchor_j_tolerance_ratio
+        self.min_goodput_improvement = min_goodput_improvement
+        self.anchor_tolerance_ratio = anchor_tolerance_ratio
         self.max_workers = max(1, max_workers)
 
     def replay_window(
@@ -167,7 +167,7 @@ class SandboxVerifier:
             return GuardrailVerdict(
                 bundle=candidate_bundle,
                 passed=False,
-                delta_j=0.0,
+                delta_goodput=0.0,
                 recent_summary={},
                 baseline_summary=baseline_recent_summary or {},
                 anchor_deltas={},
@@ -185,25 +185,25 @@ class SandboxVerifier:
             return GuardrailVerdict(
                 bundle=candidate_bundle,
                 passed=False,
-                delta_j=0.0,
+                delta_goodput=0.0,
                 recent_summary={},
                 baseline_summary=base_recent,
                 anchor_deltas={},
                 rejection_reason=f"runtime_replay_error: {type(exc).__name__}: {exc}",
             )
 
-        base_j = float(base_recent["j_total_gpu_s"])
-        cand_j = float(cand_recent["j_total_gpu_s"])
-        delta_j = round(cand_j - base_j, 2)
+        base_gp = float(base_recent["goodput_per_gpu_h"])
+        cand_gp = float(cand_recent["goodput_per_gpu_h"])
+        delta_gp = round(cand_gp - base_gp, 2)
 
         reasons: list[str] = []
-        if cand_j > base_j - self.min_j_improvement:
+        if cand_gp < base_gp + self.min_goodput_improvement:
             reasons.append(
-                f"insufficient J improvement (base_J={base_j:.1f}, cand_J={cand_j:.1f}, delta_J={delta_j:+.1f}, need <= -{self.min_j_improvement:.1f})"
+                f"insufficient Goodput/GPU·h improvement (base={base_gp:.2f}, cand={cand_gp:.2f}, delta={delta_gp:+.2f}, need >= +{self.min_goodput_improvement:.2f})"
             )
 
         anchor_deltas: dict[str, float] = {}
-        anchor_j_surplus = 0.0
+        anchor_gp_surplus = 0.0
         if not reasons and anchors:
             for aw in anchors:
                 b_sum = (
@@ -219,23 +219,23 @@ class SandboxVerifier:
                         f"anchor[{aw.window_id}] runtime_error: {type(exc).__name__}: {exc}"
                     )
                     break
-                bj = float(b_sum["j_total_gpu_s"])
-                cj = float(c_sum["j_total_gpu_s"])
-                adj = round(cj - bj, 2)
-                anchor_deltas[aw.window_id] = adj
-                anchor_j_surplus += adj
-                if cj > bj * (1.0 + self.anchor_j_tolerance_ratio) + 15.0 and (
-                    delta_j + anchor_j_surplus > -self.min_j_improvement
+                bgp = float(b_sum["goodput_per_gpu_h"])
+                cgp = float(c_sum["goodput_per_gpu_h"])
+                adgp = round(cgp - bgp, 2)
+                anchor_deltas[aw.window_id] = adgp
+                anchor_gp_surplus += adgp
+                if cgp < bgp * (1.0 - self.anchor_tolerance_ratio) and (
+                    delta_gp + anchor_gp_surplus < self.min_goodput_improvement
                 ):
                     reasons.append(
-                        f"anchor[{aw.window_id}] J regression (base={bj:.1f} -> cand={cj:.1f}) outweighs recent gain"
+                        f"anchor[{aw.window_id}] Goodput/GPU·h regression (base={bgp:.2f} -> cand={cgp:.2f}) outweighs recent gain"
                     )
 
         passed = len(reasons) == 0
         return GuardrailVerdict(
             bundle=candidate_bundle,
             passed=passed,
-            delta_j=delta_j,
+            delta_goodput=delta_gp,
             recent_summary=cand_recent,
             baseline_summary=base_recent,
             anchor_deltas=anchor_deltas,
