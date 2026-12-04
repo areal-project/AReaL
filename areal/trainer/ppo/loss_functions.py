@@ -144,20 +144,24 @@ def mopd_loss(
         raise ValueError("Named MOPD requires immutable mopd_behavior_logprobs")
     normalization_mask = mask
     if rejection_sampling is not None:
+        logprobs = torch.where(mask, outputs["logprobs"].detach(), 0.0)
+        old_logp = torch.where(mask, batch["logprobs"].detach(), 0.0)
         prox = batch.get("prox_logp")
         if ProxLogpMethod(prox_logp_method) == ProxLogpMethod.REUSE_TRAIN_LOGP:
-            prox = outputs["logprobs"].detach()
+            prox = logprobs
+        elif prox is not None:
+            prox = torch.where(mask, prox.detach(), 0.0)
         prox = _resolve_proximal_logp(
             prox_logp_gt=prox,
             prox_logp_method=prox_logp_method,
-            old_logp=batch["logprobs"],
-            logprobs=outputs["logprobs"].detach(),
+            old_logp=old_logp,
+            logprobs=logprobs,
             versions=batch.get("versions"),
             current_version=batch.get("current_version"),
         )
         mask = apply_rejection_sampling(
             proximal_logprobs=prox,
-            old_logprobs=batch["logprobs"],
+            old_logprobs=old_logp,
             loss_mask=mask,
             cu_seqlens=batch.get("cu_seqlens"),
             config=rejection_sampling,

@@ -59,6 +59,7 @@ from areal.trainer.ppo.stats import (
     infer_token_denominator,
     log_arena_stream_training_counts,
 )
+from areal.trainer.ppo.turn_utils import align_turn_ids, turn_start_mask
 from areal.utils import logging, stats_tracker
 from areal.utils.constants import (
     PROX_APPROX_METHOD_LOGLINEAR,
@@ -95,6 +96,8 @@ def _group_training_metrics(
     group_sizes: list[int],
     logical_group_sizes: list[int] | None = None,
     loss_aggregation: LossAggregationMode = "token_mean",
+    *,
+    turn_ids: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     batch_size = loss_mask.shape[0]
     if any(size < 1 for size in group_sizes) or sum(group_sizes) != batch_size:
@@ -112,9 +115,18 @@ def _group_training_metrics(
     ends = sizes.cumsum(0)
     starts = ends - sizes
     token_counts = loss_mask.reshape(batch_size, -1).sum(1, dtype=torch.float32)
-    unit_counts = (
-        token_counts if loss_aggregation == "token_mean" else (token_counts > 0).float()
-    )
+    if loss_aggregation == "turn_mean":
+        if turn_ids is None:
+            raise ValueError("turn_mean requires token-aligned rollout turn_ids")
+        unit_counts = turn_start_mask(loss_mask, align_turn_ids(turn_ids)).sum(
+            1, dtype=torch.float32
+        )
+    else:
+        unit_counts = (
+            token_counts
+            if loss_aggregation == "token_mean"
+            else (token_counts > 0).float()
+        )
     cumulative_units = torch.nn.functional.pad(unit_counts.cumsum(0), (1, 0))
 
     group_starts[starts] = True
@@ -188,6 +200,8 @@ class PPOActor:
                 )
         if self._mopd_loss_config is not None and self._mopd_loss_config != config:
             raise RuntimeError("MOPD loss configuration is already bound")
+        if self.config.losses:
+            self.actor_loss.bind_mopd_importance_cap(config.importance_ratio_cap)
         self._mopd_loss_config = config
 
     def _log_configuration(self):
@@ -538,7 +552,12 @@ class PPOActor:
                 loss_mask,
                 meta.traj_group_sizes,
                 meta.logical_group_sizes,
-                self.config.loss_aggregation,
+                "token_mean"
+                if self.config.losses
+                and self.config.loss_aggregation == "turn_mean"
+                and "turn_ids" not in data
+                else self.config.loss_aggregation,
+                turn_ids=data.get("turn_ids"),
             )
             global_denominators["n_groups"] = group_metrics[0]
         stats_tracker.denominator(**global_denominators)

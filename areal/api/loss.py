@@ -8,7 +8,7 @@ transport-only ranks. Each mass is a batch-derived nonnegative scalar without
 gradients. Empty terms retain their name and a graph-connected zero numerator.
 """
 
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from functools import partial
 from typing import Any, Protocol, TypeVar
 
@@ -18,6 +18,19 @@ LossValue = torch.Tensor | dict[str, torch.Tensor]
 LossFunction = Callable[..., LossValue]
 LossNormalizer = Callable[[dict[str, Any]], LossValue]
 _F = TypeVar("_F", bound=Callable[..., Any])
+
+
+def strip_actor_loss_inputs(
+    inputs: dict[str, Any], loss_input_keys: Collection[str] = ()
+) -> None:
+    """Remove loss-only fields from a model input copy, leaving the batch intact."""
+    for key in tuple(inputs):
+        if (
+            key == "_pg_token_weights"
+            or key.startswith(("_actor_loss_", "_pg_turn_"))
+            or key in loss_input_keys
+        ):
+            inputs.pop(key)
 
 
 def named_loss_normalizer(*, names: Sequence[str]) -> Callable[[_F], _F]:

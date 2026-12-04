@@ -6,6 +6,7 @@ import math
 import os
 import re
 import warnings
+from collections.abc import Mapping
 from dataclasses import MISSING as dataclass_missing
 from dataclasses import asdict, dataclass, field, fields
 from enum import Enum
@@ -2410,15 +2411,23 @@ class PPOActorConfig(TrainEngineConfig):
         """Validate PPO actor configuration."""
         if not isinstance(self.losses, (dict, DictConfig)):
             raise ValueError("actor.losses must be a mapping")
-        self.losses = {
-            name: spec
-            if isinstance(spec, LossTermConfig)
-            else LossTermConfig(**dict(spec))
-            for name, spec in self.losses.items()
-        }
-        for name in self.losses:
+        losses = {}
+        for name, spec in self.losses.items():
             if not isinstance(name, str) or not name.isidentifier():
                 raise ValueError("loss term names must be Python identifiers")
+            if isinstance(spec, LossTermConfig):
+                losses[name] = spec
+            elif isinstance(spec, Mapping):
+                losses[name] = LossTermConfig(**dict(spec))
+            else:
+                raise ValueError(
+                    f"actor.losses.{name} must be a loss configuration mapping"
+                )
+        self.losses = losses
+        if self.losses and self.m2_threshold is not None:
+            raise ValueError(
+                "Named losses do not support forward-dependent M2PO selection"
+            )
         if self.losses and not any(
             s.enabled and s.coefficient > 0 for s in self.losses.values()
         ):
@@ -2575,7 +2584,7 @@ class PPOActorConfig(TrainEngineConfig):
             )
         if self.enable_tree_training and effective_reductions != {"token_mean"}:
             raise ValueError(
-                f"loss_aggregation={self.loss_aggregation!r} needs per-sequence "
+                f"Loss reductions {sorted(effective_reductions)} need per-sequence "
                 "boundaries, which tree-packed batches do not carry; tree "
                 "training supports only 'token_mean'."
             )

@@ -236,10 +236,10 @@ class TurnMean:
     """Average supported-token means over original active turns."""
 
     token_weights: torch.Tensor
-    turn_counts: torch.Tensor
+    turn_starts: torch.Tensor
 
     def normalizer(self) -> torch.Tensor:
-        return self.turn_counts.sum()
+        return self.turn_starts.count_nonzero()
 
     def aggregate(
         self, loss: torch.Tensor, numerator_mask: torch.Tensor

@@ -31,6 +31,16 @@ def _validate_mopd_tensor_shapes(
             )
 
 
+def validate_importance_ratio_cap(importance_ratio_cap: float) -> None:
+    if (
+        not isinstance(importance_ratio_cap, (int, float))
+        or isinstance(importance_ratio_cap, bool)
+        or not math.isfinite(importance_ratio_cap)
+        or importance_ratio_cap <= 0
+    ):
+        raise ValueError("importance_ratio_cap must be a finite positive number")
+
+
 def mopd_loss_fn(
     logprobs: torch.Tensor,
     old_logprobs: torch.Tensor,
@@ -52,13 +62,7 @@ def mopd_loss_fn(
     """
     if reduction not in {"mean", "none"}:
         raise ValueError("MOPD reduction must be mean or none")
-    if (
-        not isinstance(importance_ratio_cap, (int, float))
-        or isinstance(importance_ratio_cap, bool)
-        or not math.isfinite(importance_ratio_cap)
-        or importance_ratio_cap <= 0
-    ):
-        raise ValueError("importance_ratio_cap must be a finite positive number")
+    validate_importance_ratio_cap(importance_ratio_cap)
     _validate_mopd_tensor_shapes(
         logprobs,
         old_logprobs,
