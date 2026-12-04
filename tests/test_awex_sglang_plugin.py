@@ -277,7 +277,8 @@ def test_successful_flush_accepts_uninitialized_image_cache(monkeypatch):
     assert scheduler.flush_cache() is True
 
 
-def test_tms_hook_mode_stays_preload_after_initialization(monkeypatch):
+@pytest.mark.parametrize("weftmoe,graphs", [("0", "1"), ("1", "0")])
+def test_tms_hook_mode_stays_preload_after_initialization(monkeypatch, weftmoe, graphs):
     import sys
 
     class Saver:
@@ -296,7 +297,8 @@ def test_tms_hook_mode_stays_preload_after_initialization(monkeypatch):
     monkeypatch.setitem(
         sys.modules, "torch_memory_saver", SimpleNamespace(torch_memory_saver=saver)
     )
-    monkeypatch.setenv("SGLANG_MEMORY_SAVER_CUDA_GRAPH", "1")
+    monkeypatch.setenv("SGLANG_MEMORY_SAVER_CUDA_GRAPH", graphs)
+    monkeypatch.setenv("AREAL_USE_WEFTMOE", weftmoe)
 
     patch_tms_hook_mode()
     saver.hook_mode = "torch"
@@ -344,7 +346,8 @@ def test_awex_weight_update_runs_without_grad_tracking():
 
     grad_modes = []
     reader = SimpleNamespace(
-        update_weights=lambda step_id: grad_modes.append(torch.is_grad_enabled())
+        wire_parameter_provider=None,
+        update_weights=lambda step_id: grad_modes.append(torch.is_grad_enabled()),
     )
     instance = object.__new__(AwexSGLangAdapter)
     instance._initialized = True
@@ -388,7 +391,8 @@ def test_awex_update_refreshes_gemma_buffer_in_place(monkeypatch, has_post_load,
     instance._qwen35_fp8_receiver = None
     instance._get_model = lambda: model
     instance._ensure_reader = lambda: SimpleNamespace(
-        update_weights=lambda step_id: model[0].weight.fill_(step_id / 4)
+        wire_parameter_provider=None,
+        update_weights=lambda step_id: model[0].weight.fill_(step_id / 4),
     )
 
     for version in (1, 2):
@@ -846,9 +850,43 @@ def test_qwen_frozen_verification_precedes_worker_start(monkeypatch, invalid):
         assert calls == ["verify", "start", "loop"]
 
 
+@pytest.mark.parametrize("fp8", [False, True])
+@pytest.mark.parametrize("tags", [["weights"], ["kv_cache"], None])
+def test_weftmoe_release_discards_only_fp8_receive_buffers(monkeypatch, fp8, tags):
+    import sys
+
+    calls = []
+    runner = object()
+    monkeypatch.setenv("AREAL_USE_WEFTMOE", "1")
+    monkeypatch.setenv("WEFTMOE_FP8", "1" if fp8 else "0")
+    monkeypatch.setitem(
+        sys.modules,
+        "weftmoe.sglang",
+        SimpleNamespace(
+            suspend=lambda model, **kwargs: calls.append((model, kwargs)),
+        ),
+    )
+    scheduler = SimpleNamespace(
+        tp_worker=SimpleNamespace(model_runner=runner),
+        release_memory_occupation=lambda request: calls.append("release"),
+        resume_memory_occupation=lambda request: None,
+    )
+    plugin = AwexSchedulerPlugin(scheduler)
+    plugin._receiver = SimpleNamespace(
+        release_fp8_bindings=lambda: calls.append("unbind"),
+    )
+    plugin._patch_memory_transitions()
+    scheduler.release_memory_occupation(SimpleNamespace(tags=tags))
+    discard = fp8 and (tags is None or "weights" in tags)
+    assert calls == ["unbind", (runner, {"discard_fp8": discard}), "release"]
+
+
 @pytest.mark.parametrize("separate_updater", [False, True])
 @pytest.mark.parametrize("tags", [["weights"], None, []])
-def test_native_memory_dispatch_restores_frozen_draft(separate_updater, tags):
+@pytest.mark.parametrize("weftmoe", [False, True])
+def test_native_memory_dispatch_restores_frozen_draft(
+    monkeypatch, separate_updater, tags, weftmoe
+):
     """Native dispatch restores private buffers without reverting shared updates."""
     target = torch.nn.Linear(4, 4, bias=False)
     draft = torch.nn.Linear(4, 4, bias=False)
@@ -857,6 +895,20 @@ def test_native_memory_dispatch_restores_frozen_draft(separate_updater, tags):
     expected = draft.weight.detach().clone()
     derived = draft.derived.clone()
     pointers = draft.weight.data_ptr(), draft.derived.data_ptr()
+
+    captured = []
+
+    def resume(runner):
+        torch.testing.assert_close(draft.weight, expected, rtol=0, atol=0)
+        torch.testing.assert_close(draft.derived, derived, rtol=0, atol=0)
+        captured.append(runner)
+
+    monkeypatch.setenv("AREAL_USE_WEFTMOE", "1" if weftmoe else "0")
+    monkeypatch.setitem(
+        sys.modules,
+        "weftmoe.sglang",
+        SimpleNamespace(suspend=lambda runner, **kwargs: None, resume=resume),
+    )
 
     class Request:
         def __init__(self, tags):
@@ -889,10 +941,53 @@ def test_native_memory_dispatch_restores_frozen_draft(separate_updater, tags):
     plugin = AwexSchedulerPlugin(scheduler)
     plugin._patch_memory_transitions()
     plugin._patch_memory_transitions()
-    for _ in range(3):
+    plugin._receiver = SimpleNamespace(
+        release_fp8_bindings=lambda: None, update_weights=lambda version: None
+    )
+    for version in range(3):
         scheduler._request_dispatcher._mapping[Request](Request(tags))
         scheduler.resume_memory_occupation(Request(tags))
+        assert len(captured) == (version if weftmoe else 0)
+        plugin.awex_receive_weights(version)
         torch.testing.assert_close(draft.weight, expected, rtol=0, atol=0)
         torch.testing.assert_close(draft.derived, derived, rtol=0, atol=0)
         torch.testing.assert_close(draft.shared, target.weight, rtol=0, atol=0)
         assert pointers == (draft.weight.data_ptr(), draft.derived.data_ptr())
+    assert captured == ([scheduler.tp_worker.model_runner] * 3 if weftmoe else [])
+
+
+def test_weftmoe_graph_waits_for_update_and_kv_without_native_tag_tracking(monkeypatch):
+    monkeypatch.setenv("AREAL_USE_WEFTMOE", "1")
+    events = []
+    monkeypatch.setitem(
+        sys.modules,
+        "weftmoe.sglang",
+        SimpleNamespace(
+            suspend=lambda *a, **kw: None,
+            resume=lambda runner: events.append("capture"),
+        ),
+    )
+    scheduler = SimpleNamespace(
+        tp_worker=SimpleNamespace(model_runner=object()),
+        release_memory_occupation=lambda req: None,
+        resume_memory_occupation=lambda req: None,
+    )
+    plugin = AwexSchedulerPlugin(scheduler)
+    plugin._patch_memory_transitions()
+    plugin._receiver = SimpleNamespace(release_fp8_bindings=lambda: None)
+
+    def receive(version):
+        if version == 1:
+            raise RuntimeError("failed receive")
+        events.append("updated")
+
+    plugin._receiver.update_weights = receive
+    scheduler.release_memory_occupation(SimpleNamespace(tags=["weights", "kv_cache"]))
+    scheduler.resume_memory_occupation(SimpleNamespace(tags=["weights"]))
+    with pytest.raises(RuntimeError, match="failed receive"):
+        plugin.awex_receive_weights(1)
+    assert not events
+    plugin.awex_receive_weights(2)
+    assert events == ["updated"]
+    scheduler.resume_memory_occupation(SimpleNamespace(tags=["kv_cache"]))
+    assert events == ["updated", "capture"]
