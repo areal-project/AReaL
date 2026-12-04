@@ -50,6 +50,7 @@ class LedgerCursor:
     transitions_triggered: int = 0
     completed_ids: set[str] = field(default_factory=set)
     dropped_ids: set[str] = field(default_factory=set)
+    reported_inflight_misses: set[str] = field(default_factory=set)
 
 
 @dataclass
@@ -188,9 +189,19 @@ class TraceLedger:
             for eid, ep in self.episodes.items()
             if ep.completed_at is None
             and (eval_horizon - ep.offered_at) > self.ttft_slo
-            and eid not in cursor.completed_ids
+            and (ep.ttft is None or ep.ttft > self.ttft_slo)
+            and eid not in cursor.reported_inflight_misses
         ]
-        eval_eps = newly_completed + overdue_inflight
+        # A TTFT timeout settles serving SLO once, even if PPO sees completion later.
+        eval_eps = [
+            ep
+            for ep in newly_completed
+            if ep.episode_id not in cursor.reported_inflight_misses
+        ] + overdue_inflight
+        cursor.reported_inflight_misses.difference_update(
+            ep.episode_id for ep in newly_completed
+        )
+        cursor.reported_inflight_misses.update(ep.episode_id for ep in overdue_inflight)
         newly_dropped = [
             ep
             for eid, ep in self.episodes.items()

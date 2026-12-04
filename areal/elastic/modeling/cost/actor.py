@@ -181,8 +181,7 @@ class ExpertActorModel:
             * (
                 m.attention_parameters_per_rank(tp)
                 + m.mlp_parameters_per_layer / tp
-                + 2 * m.hidden_size
-                + 2 * m.head_dim
+                + m.layer_norm_parameters
             )
             + heads * m.head_parameters / tp
             + (m.hidden_size if last else 0)
@@ -227,6 +226,12 @@ class ExpertActorModel:
             8 * t_local * layers * m.attention_heads * m.head_dim,
             "attention",
         )
+        if m.recurrent_flops_per_token:
+            attn_s += op.roofline(
+                m.recurrent_flops_per_token * layers / m.layers * t_local,
+                0,
+                "attention",
+            )
         pw_s = op.memory(
             t_local * layers * m.hidden_size * 48
             + (t_local * m.vocab_size * 4 if last else 0)

@@ -28,7 +28,7 @@ def memory_per_rank(model: ModelShape, config: RolloutConfig) -> tuple[float, fl
     layers = math.ceil(model.layers / config.pp)
     attn = model.attention_parameters_per_rank(config.tp)
     mlp = model.mlp_parameters_per_layer / config.tp
-    norms = 2 * model.hidden_size + 2 * model.head_dim
+    norms = model.layer_norm_parameters
     heads = 1 if config.pp > 1 or model.tied_embeddings else 2
     weights = (
         layers * (attn + mlp + norms) + heads * model.head_parameters / config.tp
@@ -36,6 +36,7 @@ def memory_per_rank(model: ModelShape, config: RolloutConfig) -> tuple[float, fl
     kv = (
         2
         * layers
+        * model.full_attention_fraction
         * max(1.0, model.kv_heads / config.tp)
         * model.head_dim
         * config.kv_bytes
@@ -65,7 +66,7 @@ def iteration_cost(
         * (m.attention_parameters_per_layer + m.mlp_parameters_per_layer)
         + 2 * emitted * m.head_parameters
     ) / tp
-    attn_flops = pair_flops * pairs / tp
+    attn_flops = (pair_flops * pairs + m.recurrent_flops_per_token * tokens) / tp
     compute = linear_flops / (h.bf16_tflops * 1e12 * r.dense) + attn_flops / (
         h.bf16_tflops * 1e12 * r.attention
     )
@@ -77,6 +78,8 @@ def iteration_cost(
         else weights * pp
     )
     kv_traffic = (sum(s.context_tokens for s in slices) + tokens) * kv_width * pp
+    state_bytes = m.state_bytes_per_sequence(tp, pp)
+    kv_traffic += 2 * state_bytes * pp * len(slices)
     act_bytes = tokens * m.layers * m.hidden_size * config.weight_bytes * 24 / tp
     memory = (w_bytes + kv_traffic + act_bytes) / (h.hbm_gbps * 1e9 * r.hbm)
 
@@ -121,7 +124,7 @@ def iteration_cost(
         if pp == 1 and tp <= m.kv_heads
         else weights + kv_after * kv_width
     )
-    return seconds, lower_bound
+    return seconds, lower_bound + config.max_batch_sequences * state_bytes
 
 
 @dataclass(frozen=True)
@@ -212,6 +215,9 @@ def rollout_config(
     weights, kv_bytes = memory_per_rank(rollout_model.model, config)
     avail = (
         rollout_model.hardware.memory_gb * 1e9 * config.mem_fraction_static - weights
+    )
+    avail -= config.max_batch_sequences * rollout_model.model.state_bytes_per_sequence(
+        config.tp, config.pp
     )
     cap = math.floor(avail / kv_bytes)
     if cap <= 0:

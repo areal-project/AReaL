@@ -9,7 +9,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from heapq import heapify, heappop, heappush
 from itertools import count
-from typing import Any, Literal
+from typing import Any, Literal, Protocol
 
 from areal.elastic.layout import ExecutionConfig
 from areal.elastic.modeling.contracts import RolloutConfig
@@ -37,6 +37,7 @@ from areal.elastic.primitives import (
     SnapshotInflightCall,
     SnapshotReplica,
     TransitionPlan,
+    TriggerSignal,
     YieldMode,
     allocate_contiguous_slots,
     validate_transition_plan,
@@ -50,6 +51,19 @@ from .sglang_sim import (
     SimCall,
     schedule_replica_step,
 )
+
+
+class ReplayRecorder(Protocol):
+    def record_layout(
+        self, now: float, actor_gpus: int, rollout_gpus: int, actor: str, rollout: str
+    ) -> None: ...
+    def record_switch_start(
+        self, now: float, actor: str, rollout: str, plan: TransitionPlan
+    ) -> None: ...
+    def record_switch_end(self, now: float) -> None: ...
+    def record_ppo_update(self, now: float) -> None: ...
+    def record_poll(self, now: float, signal: TriggerSignal | None) -> None: ...
+    def record_search(self, now: float, plan: TransitionPlan | None) -> None: ...
 
 
 @dataclass
@@ -85,7 +99,9 @@ class ReplaySimulator:
         elastic_policy: Any | None = None,
         poll_interval_s: float = 10.0,
         snapshot: BoundarySnapshot | None = None,
+        timeline: ReplayRecorder | None = None,
     ) -> None:
+        self.timeline = timeline
         self.spec = spec
         self.profiles = profiles
         self.router_fn = router_fn
@@ -378,7 +394,17 @@ class ReplaySimulator:
             or bool(self.waiting)
             or any(r.inner.rows for r in self.replicas.values())
         )
-        self.ledger.advance_clock(self.now, self.occupied_gpus, has_active, demand_open)
+        occupied = self.occupied_gpus
+        self.ledger.advance_clock(self.now, occupied, has_active, demand_open)
+        if self.timeline is not None:
+            actor_gpus = len(self.actor_slots)
+            self.timeline.record_layout(
+                self.now,
+                actor_gpus,
+                occupied - actor_gpus,
+                self.actor_str,
+                self.rollout_target_str,
+            )
 
     def inference_state(self) -> InferenceState:
         return InferenceState(
@@ -651,6 +677,10 @@ class ReplaySimulator:
         )
         if self._running_schedule is not None:
             return False
+        if self.timeline is not None:
+            self.timeline.record_switch_start(
+                self.now, self.actor_str, self.rollout_target_str, plan
+            )
         self.rollout_target_str = plan.target_rollout
         self._running_schedule = RunningSchedule(plan=plan)
         self.ledger.transitions_triggered += 1
@@ -691,6 +721,8 @@ class ReplaySimulator:
             rs.stage_idx += 1
             rs.stage_issued = False
         if not rs.has_pending_barriers:
+            if self.timeline is not None:
+                self.timeline.record_switch_end(self.now)
             self._running_schedule = None
 
     def _choose_active_replica(self, call: SimCall) -> int | None:
@@ -1012,6 +1044,8 @@ class ReplaySimulator:
                     self._inflight_actor_batch = []
                     self.actor_version += 1
                     self.ledger.valid_ppo_updates += 1
+                    if self.timeline is not None:
+                        self.timeline.record_ppo_update(self.now)
                     for eid in batch_eids:
                         self.ledger.episodes[eid].trained = True
 
@@ -1093,8 +1127,12 @@ class ReplaySimulator:
                     ):
                         s_t = self.cluster_state()
                         signal = self.elastic_policy.trigger(s_t)
+                        if self.timeline is not None:
+                            self.timeline.record_poll(self.now, signal)
                         if signal is not None:
                             plan = self.elastic_policy.plan(s_t, self.profiles, signal)
+                            if self.timeline is not None:
+                                self.timeline.record_search(self.now, plan)
                             if plan is not None:
                                 self.submit_plan(plan)
                     if self.arrivals_remaining > 0 or self.active_episodes:

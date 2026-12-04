@@ -10,14 +10,17 @@ or any callable ``LLMClient`` protocol implementation.
 from __future__ import annotations
 
 import http.client
+import inspect
 import json
 import os
 import re
 import ssl
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, fields
 from typing import Any, Protocol, runtime_checkable
 from urllib.parse import urlsplit
+
+from areal.elastic import primitives
 
 from .experience_pool import ExperienceEntry, PolicyBundle
 from .trigger import BottleneckReport
@@ -31,9 +34,11 @@ ARCHITECTURE & EDITING RULES:
    - "router_policy.py": must keep `def route(query: RequestRoutingQuery, s_inf: InferenceState) -> int | None` (<1 ms O(|instances|) local logic, NO RPCs or blocking calls).
    - "elastic_policy.py": must keep `class ElasticPolicy` with `trigger(self, s_t: ClusterState) -> TriggerSignal | None` and `plan(self, s_t: ClusterState, profiles: LoadedProfiles, signal: TriggerSignal) -> TransitionPlan | None`.
 2. Treat the cost models in `areal.elastic.modeling` as strictly READ-ONLY. Never monkey-patch or replace cost/memory models.
-3. All transition schedules in `elastic_policy.py` must compose the 6 atomic primitives on `ElasticPrimitives`:
-   `launch_rollout(tp, pp, slots)`, `release_rollout(instance_id, tau)`, `detach_awex()`, `attach_awex()`, `release_actor(yield_mode)`, `launch_actor(actor_backend, slots)`.
-   Use separate detach and attach stages. Detach before releasing old workers. For launch-only changes, wait for the new replicas to become healthy before detaching. Set `waits_attach=True` on the attach stage.
+3. Use the fields and call signatures in policy_api when editing online policies. window_metrics are observations for this review.
+   For example, trigger() can compare ev.ttft_seconds with s_t.ttft_slo for ev in s_t.recent_completions.
+   Build transitions from the six ElasticPrimitives methods. Detach before releasing old workers. For launch-only changes,
+   wait for the new replicas to become healthy before detaching. Use detach_awex_step() and attach_awex_step() as separate stages.
+   attach_awex_step() already sets waits_attach=True. A rollout launch returns one instance ID; StageStep.run returns a tuple of IDs or None.
 4. Respond ONLY with a valid JSON object matching:
    {
      "reason": "<concise root-cause hypothesis and edit rationale>",
@@ -246,6 +251,40 @@ def build_synthesis_messages(
     round_feedback: list[str] | None = None,
 ) -> list[dict[str, str]]:
     context: dict[str, Any] = {
+        "policy_api": {
+            "fields": {
+                cls.__name__: {f.name: str(f.type) for f in fields(cls)}
+                for cls in (
+                    primitives.RequestRoutingQuery,
+                    primitives.InferenceState,
+                    primitives.InstanceRoutingView,
+                    primitives.ClusterState,
+                    primitives.ArrivalEvent,
+                    primitives.CompletionEvent,
+                    primitives.InflightRequestSummary,
+                    primitives.BufferedTrajectorySummary,
+                    primitives.TriggerSignal,
+                    primitives.StageStep,
+                    primitives.TransitionPlan,
+                )
+            },
+            "signatures": {
+                fn.__qualname__: str(inspect.signature(fn))
+                for fn in (
+                    primitives.ElasticPrimitives.launch_rollout,
+                    primitives.ElasticPrimitives.release_rollout,
+                    primitives.ElasticPrimitives.launch_actor,
+                    primitives.ElasticPrimitives.release_actor,
+                    primitives.ElasticPrimitives.detach_awex,
+                    primitives.ElasticPrimitives.attach_awex,
+                    primitives.partition_rollout_delta,
+                    primitives.detach_awex_step,
+                    primitives.attach_awex_step,
+                    primitives.StageStep,
+                    primitives.TransitionPlan,
+                )
+            },
+        },
         "trigger_kind": report.trigger_kind,
         "workload_signature": asdict(report.signature),
         "window_metrics": report.summary,

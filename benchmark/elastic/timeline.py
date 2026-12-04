@@ -1,0 +1,111 @@
+# SPDX-License-Identifier: Apache-2.0
+
+"""Event records for plotting a benchmark run, separate from candidate replays."""
+
+from __future__ import annotations
+
+import gzip
+import json
+from collections import defaultdict
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+
+from areal.elastic.replay.objective import EpisodeRecord, TraceLedger
+
+
+@dataclass
+class ReplayTimeline:
+    layouts: list[tuple] = field(default_factory=list)
+    switches: list[dict] = field(default_factory=list)
+    ppo_updates: list[float] = field(default_factory=list)
+    polls: list[dict] = field(default_factory=list)
+    searches: list[dict] = field(default_factory=list)
+
+    def record_layout(self, now, actor_gpus, rollout_gpus, actor, rollout):
+        layout = (actor_gpus, rollout_gpus, actor, rollout)
+        if not self.layouts or self.layouts[-1][1:] != layout:
+            self.layouts.append((now, *layout))
+
+    def record_switch_start(self, now, actor, rollout, plan):
+        self.switches.append(
+            {
+                "start": now,
+                "end": None,
+                "source_actor": actor,
+                "source_rollout": rollout,
+                "target_actor": plan.target_actor,
+                "target_rollout": plan.target_rollout,
+                "stages": [stage.name for stage in plan.stages],
+            }
+        )
+
+    def record_switch_end(self, now):
+        self.switches[-1]["end"] = now
+
+    def record_ppo_update(self, now):
+        self.ppo_updates.append(now)
+
+    def record_poll(self, now, signal):
+        self.polls.append({"time": now, "signal": asdict(signal) if signal else None})
+
+    def record_search(self, now, plan):
+        target = [plan.target_actor, plan.target_rollout] if plan else None
+        self.searches.append({"time": now, "target": target})
+
+    def write(self, directory: Path, spec, ledger: TraceLedger, summary, method, end):
+        directory.mkdir(parents=True, exist_ok=True)
+        records = [ep for ep in ledger.episodes.values() if ep.offered_at <= end]
+        cohorts = defaultdict(list)
+        with gzip.open(directory / "episodes.jsonl.gz", "wt", encoding="utf-8") as out:
+            for ep in records:
+                cohorts[ep.phase].append(ep)
+                out.write(json.dumps(asdict(ep), separators=(",", ":")) + "\n")
+
+        def metrics(episodes: list[EpisodeRecord]):
+            offered = len(episodes)
+            served = sum(ep.completed_at is not None for ep in episodes)
+            trained = sum(ep.trained for ep in episodes)
+            passed = good = 0
+            for ep in episodes:
+                if ep.passed_serving(ledger.ttft_slo, ledger.tpot_slo):
+                    passed += 1
+                    good += not ep.stale_dropped
+            return {
+                "offered": offered,
+                "served": served,
+                "trained": trained,
+                "slo_pct": round(100 * passed / offered, 3) if offered else None,
+                "actor_utilization_pct": round(100 * trained / served, 3)
+                if served
+                else None,
+                "goodput_pct": round(100 * good / offered, 3) if offered else None,
+            }
+
+        phase_specs = spec.get("phases", [{"name": name} for name in cohorts])
+        phases = [phase | metrics(cohorts[phase["name"]]) for phase in phase_specs]
+        result = {
+            "trace": spec["workload_id"],
+            "method": method,
+            "end_s": end,
+            **metrics(records),
+            "phases": phases,
+            "ppo": ledger.valid_ppo_updates,
+            "gpu_s": ledger.g_used_gpu_seconds,
+            "goodput_per_gpu_h": summary["goodput_per_gpu_h"],
+        }
+        timeline = {
+            "layouts": self.layouts,
+            "switches": self.switches,
+            "ppo_updates": self.ppo_updates,
+        }
+        control = {"polls": self.polls, "searches": self.searches}
+        if "autopilot_events" in summary:
+            control["autopilot_events"] = summary["autopilot_events"]
+        for name, data in (
+            ("result", result),
+            ("timeline", timeline),
+            ("control", control),
+        ):
+            (directory / f"{name}.json").write_text(
+                json.dumps(data, indent=2) + "\n", encoding="utf-8"
+            )

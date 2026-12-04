@@ -28,7 +28,6 @@ from areal.elastic.primitives import (
     partition_rollout_delta,
 )
 from areal.elastic.replay.inputs import Turn
-from areal.elastic.replay.simulator import simulate_candidate_plan
 
 
 def _arrivals_in_window(s_t: ClusterState, window_start: float) -> list[ArrivalEvent]:
@@ -225,6 +224,8 @@ class ElasticPolicy:
     def plan(
         self, s_t: ClusterState, profiles: LoadedProfiles, signal: TriggerSignal
     ) -> TransitionPlan | None:
+        from areal.elastic.replay.simulator import simulate_candidate_plan
+
         del signal
         cur_exec = ExecutionConfig(s_t.actor_backend, s_t.rollout_target_backend)
 

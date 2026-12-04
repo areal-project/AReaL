@@ -10,7 +10,7 @@ from pathlib import Path
 
 from areal.elastic.layout import ExecutionConfig, ParallelLayout
 
-from .architecture import ModelShape
+from .architecture import model_shape
 from .contracts import (
     ActorConfig,
     Hardware,
@@ -36,7 +36,7 @@ class LoadedProfiles:
 def build_loaded_profiles(spec: dict) -> LoadedProfiles:
     """Build ``LoadedProfiles`` directly from an in-memory cluster/model/runtime spec."""
     hw = Hardware(**spec["cluster"]["hardware"])
-    shape = ModelShape(**spec["model"]["shape"])
+    shape = model_shape(spec["model"])
     rt = spec["runtime"]
     actor_model = ExpertActorModel(
         model=shape,
@@ -54,6 +54,8 @@ def build_loaded_profiles(spec: dict) -> LoadedProfiles:
         gradient_checkpointing=True,
         distributed_optimizer=True,
         entropy_requires_grad=True,
+        enable_chunked_logits=rt.get("enable_chunked_logits", False),
+        lm_head_loss_chunk_size=rt.get("lm_head_loss_chunk_size", 0),
     )
     rollout_model = ExpertRolloutModel(
         model=shape,
@@ -147,7 +149,7 @@ def load_profiles(
     hw = Hardware(**profs["hardware"], **profs["topology"]["hardware"])
     if inter_node_GBps is not None:
         hw = replace(hw, inter_node_gbps=inter_node_GBps)
-    shape = ModelShape(**profs["model"]["shape"])
+    shape = model_shape(profs["model"])
     a_prof, r_prof = profs["actor"], profs["rollout"]
     eff_dict = {
         k: v

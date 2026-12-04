@@ -4,32 +4,131 @@
 
 Usage (from AReaL-elastic repo root, zero GPU/PyTorch dependency required):
   python3 benchmark/elastic/run_sim.py
-  python3 benchmark/elastic/run_sim.py --with-autopilot-llm --autopilot-init fixed_tau
+  python3 benchmark/elastic/run_sim.py --method autopilot
 """
 
 from __future__ import annotations
 
 import argparse
 import json
+import logging
+import os
 import random
+import shutil
 import sys
 import types
+from concurrent.futures import ThreadPoolExecutor, wait
+from importlib import import_module
+from importlib.util import find_spec
 from pathlib import Path
+from time import perf_counter
 from typing import Any
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
+if not __package__ and str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
 if "areal" not in sys.modules:
     _pkg = types.ModuleType("areal")
     _pkg.__path__ = [str(REPO_ROOT / "areal")]
     sys.modules["areal"] = _pkg
 
+METHODS = ("fixed_initial", "v0", "autopilot")
+progress = logging.getLogger("areal.elastic.autopilot.progress")
+replay_log = progress.getChild("Replay")
+policy_log = progress.getChild("Policy")
+
+
+class ProgressFormatter(logging.Formatter):
+    colors = {"Replay": "2", "AutoPilot": "36", "Policy": "35"}
+
+    def __init__(self, color: bool):
+        super().__init__()
+        self.color = color
+
+    def format(self, record: logging.LogRecord) -> str:
+        source = record.name.rsplit(".", 1)[-1]
+        label = f"{source:<9}"
+        if self.color:
+            label = f"\033[{self.colors[source]}m{label}\033[0m"
+        return f"[{record.sim_time:7.2f}s] {label} | {record.getMessage()}"
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description="Run 6-primitive & Two-Tier AutoPilot simulation."
+    )
+    parser.add_argument(
+        "--workload",
+        type=Path,
+        default=None,
+        help="Workload directory or spec.json path",
+    )
+    parser.add_argument(
+        "--output",
+        type=Path,
+        default=None,
+        help="Output directory for summary, timeline, episode records and experience pool",
+    )
+    parser.add_argument(
+        "--method",
+        choices=METHODS,
+        default="v0",
+        help="Simulation policy to run (default: v0)",
+    )
+    parser.add_argument(
+        "--llm-client",
+        metavar="MODULE:FACTORY",
+        help="Import a zero-argument factory returning an LLMClient for autopilot "
+        "(default: built-in OpenAI-compatible client)",
+    )
+    parser.add_argument(
+        "--cython",
+        action=argparse.BooleanOptionalAction,
+        default=(
+            find_spec("Cython") is not None
+            and find_spec("setuptools") is not None
+            and shutil.which("cc") is not None
+        ),
+        help="Use cached Cython replay kernels (default when the build tools are installed)",
+    )
+    args = parser.parse_args()
+    if args.llm_client is not None and args.method != "autopilot":
+        parser.error("--llm-client requires --method autopilot")
+    return args
+
+
+# Install the extension finder before importing the simulator and its cost models.
+if __name__ == "__main__":
+    cli = parse_args()
+    if cli.method == "autopilot":
+        handler = logging.StreamHandler(sys.stderr)
+        color = (
+            sys.stderr.isatty()
+            and "NO_COLOR" not in os.environ
+            and os.getenv("TERM") != "dumb"
+        )
+        handler.setFormatter(ProgressFormatter(color))
+        progress.addHandler(handler)
+        progress.setLevel(logging.INFO)
+        progress.propagate = False
+        print(
+            f"Trace {cli.workload or 'default'}  |  AutoPilot",
+            file=sys.stderr,
+            flush=True,
+        )
+    if cli.cython:
+        from benchmark.elastic.cython_replay import enable_cython
+
+        enable_cython(REPO_ROOT)
+
+from benchmark.elastic.timeline import ReplayTimeline  # noqa: E402
+
 from areal.elastic.autopilot import (  # noqa: E402
     AutoPilotLoop,
     BestOfNSynthesizer,
-    CompiledPolicyBundle,
     ExperiencePool,
+    LLMClient,
     OpenAICompatibleClient,
-    PolicyBundle,
     ReplayWindow,
     SandboxVerifier,
 )
@@ -205,88 +304,167 @@ def run_closed_loop_with_autopilot(
     profiles: LoadedProfiles,
     autopilot: AutoPilotLoop,
     window_seconds: float = 90.0,
-    tier1_apply_delay_s: float = 1.0,
-    tier2_apply_delay_s: float = 35.0,
+    output_dir: Path | None = None,
 ) -> dict[str, Any]:
     """Run continuous trace on ``ReplaySimulator`` while ``AutoPilotLoop`` reviews rolling windows."""
     init_router, init_policy = autopilot.active_compiled.instantiate()
+    timeline = ReplayTimeline() if output_dir is not None else None
     sim = ReplaySimulator(
         spec=spec,
         episodes=episodes,
         profiles=profiles,
         router_fn=init_router,
         elastic_policy=init_policy,
+        timeline=timeline,
     )
 
     max_arrival = max((float(ep["available_at"]) for ep in episodes), default=0.0)
     t_cursor, win_idx = 0.0, 0
-    pending_swap: tuple[float, CompiledPolicyBundle] | None = None
     ledger_cursor = LedgerCursor()
+    review_times = {}
+    horizon = spec.get("observation_seconds")
+    pending = None
 
-    while t_cursor < max_arrival + window_seconds:
-        snap_t0 = sim.export_snapshot()
-        t_next = t_cursor + window_seconds
-
-        if pending_swap is not None and pending_swap[0] <= t_next:
-            swap_at, compiled_new = pending_swap
-            if swap_at > sim.now:
-                sim.run(until_time=swap_at)
-            new_r, new_p = compiled_new.instantiate()
-            sim.hot_swap_policies(router_fn=new_r, elastic_policy=new_p)
-            pending_swap = None
-
-        sim.run(until_time=t_next)
-        win_summary, newly_completed_n, ttft_hits, tpot_hits = (
-            sim.ledger.window_summary(ledger_cursor, eval_horizon=t_next)
+    def review(window, summary, ttft, tpot):
+        outcome = autopilot.review_window(
+            window, observed_summary=summary, ttft_hits=ttft, tpot_hits=tpot
         )
-        win_eps = tuple(
-            ep
-            for ep in episodes
-            if t_cursor - 1e-9 <= float(ep["available_at"]) <= t_next + 1e-9
-        )
-        if (newly_completed_n > 0 or win_eps) and pending_swap is None:
-            window = ReplayWindow(
-                window_id=f"win-{win_idx:02d}-{int(t_cursor)}-{int(t_next)}",
-                snapshot=snap_t0,
-                episodes=win_eps,
-                t0=t_cursor,
-                t1=t_next,
-            )
-            outcome = autopilot.review_window(
-                window,
-                observed_summary=win_summary,
-                ttft_hits=ttft_hits,
-                tpot_hits=tpot_hits,
-            )
-            if outcome.promoted:
-                delay = (
-                    tier1_apply_delay_s
-                    if outcome.tier_hit == "tier1_experience"
-                    else tier2_apply_delay_s
-                )
-                pending_swap = (t_next + delay, autopilot.active_compiled)
+        return outcome, perf_counter()
 
-        t_cursor = t_next
-        win_idx += 1
-        if (
+    def drained():
+        return (
             sim.arrivals_remaining == 0
             and not sim.active_episodes
             and not sim.waiting
             and sim._running_schedule is None
-        ):
-            break
+            and sim.actor_state == "IDLE"
+        )
 
-    if pending_swap is not None:
-        swap_at, compiled_new = pending_swap
-        if swap_at > sim.now:
-            sim.run(until_time=swap_at)
-        new_r, new_p = compiled_new.instantiate()
-        sim.hot_swap_policies(router_fn=new_r, elastic_policy=new_p)
+    def advance(limit):
+        """Advance under the deployed policy up to the next review result or limit."""
+        nonlocal pending
+        while pending is not None:
+            if limit is None and drained():
+                break
+            future, window, started = pending
+            # While the result is unknown, only replay time already elapsed on the
+            # review clock. A faster-than-real-time simulator must not outrun it.
+            elapsed = perf_counter() - started
+            if future.done():
+                outcome, finished = future.result()
+                ready_at = window.t1 + (finished - started)
+                review_times[window.window_id]["ready_at"] = ready_at
+                if limit is not None and ready_at > limit:
+                    break
+                sim.run(until_time=ready_at)
+                if outcome.promoted:
+                    router, policy = autopilot.active_compiled.instantiate()
+                    sim.hot_swap_policies(router_fn=router, elastic_policy=policy)
+                    review_times[window.window_id]["applied_at"] = ready_at
+                    policy_log.info(
+                        "策略生效 | %s | Δgoodput %+.2f/GPU·h",
+                        outcome.tier_hit,
+                        outcome.delta_goodput,
+                        extra={"sim_time": ready_at},
+                    )
+                elif outcome.triggered:
+                    policy_log.info(
+                        "保留当前策略 | 已评估 %d 个候选",
+                        outcome.candidates_evaluated,
+                        extra={"sim_time": ready_at},
+                    )
+                replay_log.info(
+                    "%s | %s | 评审实际耗时 %.1f s",
+                    window.window_id,
+                    outcome.trigger_kind,
+                    finished - started,
+                    extra={"sim_time": ready_at},
+                )
+                pending = None
+                break
+            safe_until = window.t1 + elapsed
+            if limit is not None and safe_until >= limit:
+                break
+            if safe_until > sim.now:
+                sim.run(until_time=safe_until)
+            # Wake immediately on completion, otherwise keep advancing ongoing RL.
+            wait(
+                (future,),
+                timeout=1.0 if limit is None else min(1.0, limit - safe_until),
+            )
+        return sim.run(until_time=limit)
 
-    final_summary = sim.run()
+    with ThreadPoolExecutor(max_workers=1) as reviewer:
+        while horizon is not None or t_cursor < max_arrival + window_seconds:
+            t_next = t_cursor + window_seconds
+            if horizon is not None and t_next > horizon:
+                break
+            replay_log.info(
+                "窗口 #%d | 回放 %g–%g s",
+                win_idx + 1,
+                t_cursor,
+                t_next,
+                extra={"sim_time": t_cursor},
+            )
+            snap_t0 = sim.export_snapshot()
+            advance(t_next)
+            summary, completed, ttft, tpot = sim.ledger.window_summary(
+                ledger_cursor, eval_horizon=t_next
+            )
+            replay_log.info(
+                "窗口 #%d | SLO %.1f%% | goodput %.2f/GPU·h",
+                win_idx + 1,
+                summary["serving_slo_pct"],
+                summary["goodput_per_gpu_h"],
+                extra={"sim_time": t_next},
+            )
+            if pending is not None:
+                busy_window = pending[1].window_id
+                review_times[busy_window]["skipped_checks"].append(t_next)
+                replay_log.info(
+                    "跳过评审 | %s 仍在评审", busy_window, extra={"sim_time": t_next}
+                )
+            elif horizon is None or t_next < horizon:
+                win_eps = tuple(
+                    ep
+                    for ep in episodes
+                    if t_cursor - 1e-9 <= float(ep["available_at"]) <= t_next + 1e-9
+                )
+                if completed or win_eps or summary["v_serve_count"]:
+                    window = ReplayWindow(
+                        window_id=f"win-{win_idx:02d}-{int(t_cursor)}-{int(t_next)}",
+                        snapshot=snap_t0,
+                        episodes=win_eps,
+                        t0=t_cursor,
+                        t1=t_next,
+                    )
+                    started = perf_counter()
+                    future = reviewer.submit(review, window, summary, ttft, tpot)
+                    pending = future, window, started
+                    review_times[window.window_id] = {
+                        "reviewed_at": t_next,
+                        "skipped_checks": [],
+                    }
+
+            t_cursor = t_next
+            win_idx += 1
+            if drained():
+                break
+
+        final_summary = advance(horizon)
+        if pending is not None:
+            replay_log.info(
+                "已到观察终点 | 等待末次评审收尾", extra={"sim_time": sim.now}
+            )
+            future, window, started = pending
+            _, finished = future.result()
+            review_times[window.window_id]["ready_at"] = window.t1 + (
+                finished - started
+            )
     final_summary["autopilot_events"] = [
         {
             "window_id": o.window_id,
+            **review_times.get(o.window_id, {}),
             "triggered": o.triggered,
             "trigger_kind": o.trigger_kind,
             "tier_hit": o.tier_hit,
@@ -299,71 +477,86 @@ def run_closed_loop_with_autopilot(
         }
         for o in autopilot.history
     ]
+    if timeline is not None and output_dir is not None:
+        timeline.write(
+            output_dir, spec, sim.ledger, final_summary, "autopilot", sim.now
+        )
     return final_summary
 
 
-def _build_initial_bundle(init_mode: str) -> PolicyBundle:
-    base = PolicyBundle.from_repo_defaults()
-    if init_mode == "adaptive":
-        return base
-    patched = base.elastic_source.replace(
-        'mode: str = "adaptive"', f'mode: str = "{init_mode}"'
-    )
-    return PolicyBundle.from_sources(
-        base.router_source, patched, description=f"init_{init_mode}"
-    )
+def load_llm_client(reference: str) -> LLMClient:
+    module, separator, factory = reference.partition(":")
+    if not separator or not module or not factory.isidentifier():
+        raise ValueError("--llm-client expects MODULE:FACTORY")
+    client = getattr(import_module(module), factory)()
+    if not callable(getattr(client, "complete", None)):
+        raise TypeError(f"{reference} must return a client with a complete method")
+    return client
 
 
 def run_benchmark(
     workload_path: Path | None,
-    output_dir: Path,
+    output_dir: Path | None,
     *,
-    with_autopilot_llm: bool = False,
-    autopilot_init: str = "adaptive",
-    only_autopilot: bool = False,
+    method: str = "v0",
+    llm_client: LLMClient | None = None,
 ) -> dict[str, Any]:
+    if method not in METHODS:
+        raise ValueError(f"Unknown simulation method: {method}")
+    if llm_client is not None and method != "autopilot":
+        raise ValueError("llm_client requires method='autopilot'")
     spec, episodes = load_workload(workload_path)
-    profiles = build_loaded_profiles(spec)
-    results: dict[str, Any] = {}
-    if not only_autopilot:
-        methods = [
-            ("fixed_initial", lambda: None),
-            ("elastic_tau0", lambda: ElasticPolicy(drain_tau_s=0.0)),
-            ("elastic_tau3", lambda: ElasticPolicy(drain_tau_s=3.0)),
-            ("elastic_soft", lambda: ElasticPolicy(drain_tau_s=999.0)),
-        ]
-        for name, factory in methods:
-            sim = ReplaySimulator(
-                spec=spec,
-                episodes=episodes,
-                profiles=profiles,
-                router_fn=route,
-                elastic_policy=factory(),
+    if output_dir is None:
+        workload_id = spec["workload_id"]
+        if Path(workload_id).name != workload_id or workload_id in ("", ".", ".."):
+            raise ValueError(
+                "Specify --output when workload_id is not a directory name"
             )
-            summary = sim.run()
-            results[name] = summary
-
-    if with_autopilot_llm or only_autopilot:
+        outer_outputs = REPO_ROOT.parent / "local/simulation/outputs"
+        base = (
+            outer_outputs
+            if outer_outputs.is_dir()
+            else REPO_ROOT / "outputs/elastic_sim"
+        )
+        output_dir = base / workload_id / method
+    profiles = build_loaded_profiles(spec)
+    if method == "autopilot":
+        replay_log.info(
+            "输出目录 %s | 方括号内为模拟时间", output_dir, extra={"sim_time": 0.0}
+        )
         verifier = SandboxVerifier(spec, profiles, max_workers=4)
         exp_pool = ExperiencePool(output_dir / "autopilot_experience_pool")
-        synth = BestOfNSynthesizer(OpenAICompatibleClient(), n_candidates=4)
+        client = llm_client if llm_client is not None else OpenAICompatibleClient()
+        synth = BestOfNSynthesizer(client, n_candidates=4)
         ap_loop = AutoPilotLoop(
             verifier=verifier,
             experience_pool=exp_pool,
-            initial_bundle=_build_initial_bundle(autopilot_init),
             synthesizer=synth,
         )
-        results[f"autopilot_llm({autopilot_init})"] = run_closed_loop_with_autopilot(
+        summary = run_closed_loop_with_autopilot(
             spec=spec,
             episodes=episodes,
             profiles=profiles,
             autopilot=ap_loop,
+            output_dir=output_dir,
         )
+    else:
+        timeline = ReplayTimeline()
+        sim = ReplaySimulator(
+            spec=spec,
+            episodes=episodes,
+            profiles=profiles,
+            router_fn=route,
+            elastic_policy=ElasticPolicy() if method == "v0" else None,
+            timeline=timeline,
+        )
+        summary = sim.run(until_time=spec.get("observation_seconds"))
+        timeline.write(output_dir, spec, sim.ledger, summary, method, sim.now)
 
     payload = {
         "workload_id": spec["workload_id"],
         "episode_count": len(episodes),
-        "results": results,
+        "results": {method: summary},
     }
     output_dir.mkdir(parents=True, exist_ok=True)
     (output_dir / "comparison.json").write_text(
@@ -376,14 +569,14 @@ def print_table(payload: dict[str, Any]) -> None:
     print(f"Workload: {payload['workload_id']} ({payload['episode_count']} episodes)")
     print(
         f"{'Method':<28} | {'Serve SLO%':>10} | {'Train Ret%':>10} | {'Updates':>7} | "
-        f"{'GPU*h':>7} | {'J (GPU*s)':>10} | {'Blackout(s)':>11} | {'RePrefill%':>10}"
+        f"{'GPU*h':>7} | {'Goodput/GPU·h':>13} | {'Blackout(s)':>11} | {'RePrefill%':>10}"
     )
     print("-" * 114)
     for name, r in payload["results"].items():
         d = r["diagnostics"]
         print(
             f"{name:<28} | {r['serving_slo_pct']:>9.2f}% | {r['training_retention_pct']:>9.2f}% | "
-            f"{r['valid_ppo_updates']:>7d} | {r['gpu_hours']:>7.4f} | {r['goodput_per_gpu_h']:>10.2f} | "
+            f"{r['valid_ppo_updates']:>7d} | {r['gpu_hours']:>7.4f} | {r['goodput_per_gpu_h']:>13.2f} | "
             f"{d['blackout_seconds']:>11.2f} | {d['reprefill_waste_pct']:>9.2f}%"
         )
         for ev in r.get("autopilot_events", ()):
@@ -394,59 +587,8 @@ def print_table(payload: dict[str, Any]) -> None:
                 )
 
 
-def main() -> None:
-    parser = argparse.ArgumentParser(
-        description="Run 6-primitive & Two-Tier AutoPilot simulation."
-    )
-    parser.add_argument(
-        "--workload",
-        type=Path,
-        default=None,
-        help="Workload directory or spec.json path",
-    )
-    parser.add_argument(
-        "--output",
-        type=Path,
-        default=None,
-        help="Directory for comparison.json and experience pool",
-    )
-    parser.add_argument(
-        "--with-autopilot-llm",
-        action="store_true",
-        help="Run closed-loop Two-Tier AutoPilot with LLM API",
-    )
-    parser.add_argument(
-        "--autopilot-init",
-        choices=("adaptive", "fixed_tau", "stop_the_world"),
-        default="adaptive",
-        help="Initial ElasticPolicy mode for AutoPilot online evolution",
-    )
-    parser.add_argument(
-        "--only-autopilot",
-        action="store_true",
-        help="Skip the 6 static baselines and run only AutoPilot",
-    )
-    args = parser.parse_args()
-
-    out_dir = args.output
-    if out_dir is None:
-        outer_outputs = REPO_ROOT.parent / "local/simulation/outputs"
-        base_out = (
-            outer_outputs
-            if outer_outputs.is_dir()
-            else (REPO_ROOT / "outputs/elastic_sim")
-        )
-        out_dir = base_out / "b300-qwen3-32b-transition-20261202"
-
-    payload = run_benchmark(
-        args.workload,
-        out_dir,
-        with_autopilot_llm=args.with_autopilot_llm,
-        autopilot_init=args.autopilot_init,
-        only_autopilot=args.only_autopilot,
-    )
-    print_table(payload)
-
-
 if __name__ == "__main__":
-    main()
+    client = load_llm_client(cli.llm_client) if cli.llm_client is not None else None
+    print_table(
+        run_benchmark(cli.workload, cli.output, method=cli.method, llm_client=client)
+    )

@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass
 from time import perf_counter
 from typing import Any
@@ -17,6 +18,8 @@ from .verifier import (
     SandboxVerifier,
     compile_policy_bundle,
 )
+
+progress = logging.getLogger("areal.elastic.autopilot.progress.AutoPilot")
 
 
 @dataclass(frozen=True)
@@ -122,6 +125,14 @@ class AutoPilotLoop:
         anchors = tuple(
             aw for aw in self.pool.anchors if aw.window_id != window.window_id
         )
+
+        def log(message, *args):
+            progress.info(
+                message,
+                *args,
+                extra={"sim_time": window.t1 + (perf_counter() - t_start)},
+            )
+
         evaluated_cnt = 0
 
         # ---------------------------------------------------------------------
@@ -133,6 +144,11 @@ class AutoPilotLoop:
             top_k=self.tier1_top_k,
         )
         if retrieved:
+            log(
+                "Tier-1 | %s | 回放 %d 个历史候选",
+                report.trigger_kind,
+                len(retrieved),
+            )
             t1_bundles = [e.bundle for e in retrieved]
             _, t1_verdicts = self.verifier.evaluate_batch(
                 t1_bundles,
@@ -190,6 +206,12 @@ class AutoPilotLoop:
 
         for r_idx in range(1, self.max_refinement_rounds + 1):
             rounds_run = r_idx
+            log(
+                "Tier-2 | %s | 第 %d/%d 轮 | 正在请求模型生成候选",
+                report.trigger_kind,
+                r_idx,
+                self.max_refinement_rounds,
+            )
             proposals, patch_errors = self.synthesizer.propose_candidates(
                 current_bundle=self.active_bundle,
                 report=report,
@@ -198,6 +220,11 @@ class AutoPilotLoop:
                 round_feedback=feedback if feedback else None,
             )
             feedback = list(patch_errors)
+            log(
+                "Tier-2 | 本轮得到 %d 个待回放候选 | %d 个错误",
+                len(proposals),
+                len(patch_errors),
+            )
             if not proposals:
                 continue
 
@@ -211,6 +238,11 @@ class AutoPilotLoop:
             evaluated_cnt += len(verdicts)
 
             best = self._select_best_passing(verdicts)
+            log(
+                "Tier-2 | 回放完成 | %d/%d 个候选通过",
+                sum(v.passed for v in verdicts),
+                len(verdicts),
+            )
             for v in verdicts:
                 if not v.passed:
                     prop_reason = reason_by_id.get(
