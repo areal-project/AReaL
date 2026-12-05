@@ -3191,6 +3191,14 @@ class AgentConfig:
             ),
         },
     )
+    generation_http_pool_count: int = field(
+        default=8,
+        metadata={
+            "help": "Number of reusable HTTP connection pools for v2 agent generation "
+            "requests per event loop. Pools share the total connection budget; "
+            "set to 1 for a single pool."
+        },
+    )
     subproc_max_workers: int = field(
         default=4,
         metadata={
@@ -3231,6 +3239,12 @@ class AgentConfig:
     def __post_init__(self) -> None:
         if not self.agent_cls_path:
             raise ValueError("agent_cls_path must be a non-empty import path")
+        from areal.infra.utils.http import HTTPX_MAX_CONNECTIONS
+
+        if not 1 <= self.generation_http_pool_count <= HTTPX_MAX_CONNECTIONS:
+            raise ValueError(
+                f"generation_http_pool_count must be between 1 and {HTTPX_MAX_CONNECTIONS}"
+            )
         if (
             not self.tool_call_parser_allow_recovery
             and self.tool_call_parser != "qwen3_coder"
