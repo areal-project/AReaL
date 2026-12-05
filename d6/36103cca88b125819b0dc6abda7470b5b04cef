@@ -1,0 +1,73 @@
+areal/trainer/mopd/execution.py
+  s_b6e91874cc6835::t_5a3d87731cdeb8 28-39,44
+areal/trainer/ppo/gae.py
+  s_b6e91874cc6835::t_a81f4df27c62b2 12,64,66-67,157
+areal/trainer/ppo/loss_functions.py
+  s_b6e91874cc6835::t_5a3d87731cdeb8 147-148,151-153,157-158,164
+docs/zh/algorithms/grpo_series.md
+  s_b6e91874cc6835::t_14a14657770b75 77
+areal/engine/fsdp_engine.py
+  s_b6e91874cc6835::t_14a14657770b75 64-69,2318,2603-2604
+areal/api/loss.py
+  s_b6e91874cc6835::t_14a14657770b75 11,23-33
+  s_b6e91874cc6835::t_905fbf3cf8d9e0 34-35
+docs/en/customization/actor_losses.md
+  s_b6e91874cc6835::t_13374a7072dc0d 35-36,58-60,101-105
+  s_b6e91874cc6835::t_14a14657770b75 34,43-44,100,110-111
+areal/experimental/engine/archon_engine.py
+  s_b6e91874cc6835::t_14a14657770b75 38-43,1036,1489-1490
+areal/trainer/ppo/turn_utils.py
+  s_b6e91874cc6835::t_a81f4df27c62b2 29,32,34,38,41,49-59,63-66,69-73,76-80
+tests/test_prompt_mean_loss.py
+  s_b6e91874cc6835::t_519089befa6b9d 265,269-270
+  s_b6e91874cc6835::t_3fd8068cbc0e99 271-272
+tests/test_actor_loss_plugins.py
+  s_b6e91874cc6835::t_519089befa6b9d 10-12,14,21-27,348-355,491-492,499-505,515,527,531-536,614-616,618,625-628,729-743,745-775,778-845,847-856,858-866,868-883
+  s_b6e91874cc6835::t_f53d00a7220f54 846
+  s_b6e91874cc6835::t_9341eb1f32612f 9,13,617,744,776-777,857,867
+areal/trainer/ppo/loss_reduction.py
+  s_b6e91874cc6835::t_a81f4df27c62b2 14,28,162-163,216
+docs/en/algorithms/grpo_series.md
+  s_b6e91874cc6835::t_14a14657770b75 83-84
+areal/trainer/ppo/actor.py
+  s_b6e91874cc6835::t_bd402fca24d9ec 203
+  s_b6e91874cc6835::t_14a14657770b75 121-123,126-128,555-559
+  s_b6e91874cc6835::t_5a3d87731cdeb8 62,99-100,118-120,124-125,129,204,560
+areal/trainer/mopd/loss.py
+  s_b6e91874cc6835::t_5a3d87731cdeb8 34-43,65
+areal/trainer/ppo/loss.py
+  s_b6e91874cc6835::t_a81f4df27c62b2 27,237,319,323-324,478
+  s_b6e91874cc6835::t_14a14657770b75 19-24,100-102,320-322,407-425
+  s_b6e91874cc6835::t_5a3d87731cdeb8 7,18,34,98-99,103,110-123,226,400-406,426-442
+areal/utils/functional/loss_aggregation.py
+  s_b6e91874cc6835::t_a81f4df27c62b2 239,242
+areal/api/cli_args.py
+  s_b6e91874cc6835::t_5a3d87731cdeb8 9,2414-2415,2418-2422,2426-2427,2587
+  s_b6e91874cc6835::t_14a14657770b75 2423-2425,2428-2430
+docs/zh/customization/actor_losses.md
+  s_b6e91874cc6835::t_13374a7072dc0d 28-29,77-80
+  s_b6e91874cc6835::t_14a14657770b75 83
+areal/trainer/ppo/advantage.py
+  s_b6e91874cc6835::t_14a14657770b75 25
+  s_b6e91874cc6835::t_a81f4df27c62b2 397
+tests/test_mopd_config.py
+  s_b6e91874cc6835::t_a4bb01cda03ee8 11,19,136-186
+tests/test_turn_ids_engine_inputs.py
+  s_b6e91874cc6835::t_fe7607f833f3a7 1-2,8,10,21-24,34-39,41-46,48-57,59-71,74-77
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "d636103cca88b125819b0dc6abda7470b5b04cef",
+  "prompts": {},
+  "sessions": {
+    "s_b6e91874cc6835": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a12f64-6fa9-7d40-99c2-67c53ed9c724",
+        "model": "gpt-6.2-sol"
+      },
+      "human_author": "Xujie Shen <shenxujie.sxj@antgroup.com>"
+    }
+  }
+}
