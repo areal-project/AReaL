@@ -71,6 +71,7 @@ from areal.utils.evaluator import Evaluator
 from areal.utils.hf_utils import load_hf_processor_and_tokenizer
 from areal.utils.perf_tracer import Category
 from areal.utils.recover import RecoverHandler
+from areal.utils.rollout_timeperf import RolloutTraceObserver
 from areal.utils.saver import Saver
 from areal.utils.stats_logger import StatsLogger
 from areal.v2.inference_service.controller.controller import (
@@ -947,6 +948,28 @@ class PPOTrainer:
         elif self._requires_proxy_workflow(workflow):
             self._ensure_proxy_started()
 
+        trace_config = (
+            config.rollout.agent.rollout_trace
+            if config.rollout.agent is not None
+            else None
+        )
+        if (
+            is_v1_rollout
+            and isinstance(self.rollout, RolloutController)
+            and self.rollout.proxy_addrs
+            and trace_config is not None
+            and trace_config.enabled
+        ):
+            self._rollout_trace_observer = RolloutTraceObserver(
+                self.rollout.proxy_addrs,
+                config.rollout.agent.admin_api_key
+                if config.rollout.agent is not None
+                else "",
+                logger,
+                use_sglang_server_timing=config.rollout.backend.startswith("sglang:"),
+            )
+            self._rollout_trace_observer.start()
+
         if self.recover_info is None and self._evaluate_before_train(
             eval_workflow=eval_workflow,
             eval_workflow_kwargs=eval_workflow_kwargs,
@@ -968,6 +991,8 @@ class PPOTrainer:
 
             if self._should_offload_rollout:
                 self._onload_rollout()
+            rollout_started_at = time.time()
+            trace_observer = getattr(self, "_rollout_trace_observer", None)
             with (
                 stats_tracker.record_timing("rollout"),
                 perf_tracer.trace_scope(
@@ -1004,6 +1029,12 @@ class PPOTrainer:
                     dynamic_bs=config.dynamic_bs,
                     min_batch_size=min_consumer_batch_size,
                 )
+            rollout_ended_at = time.time()
+            if trace_observer is not None:
+                tracker = stats_tracker.get()
+                with tracker.lock:
+                    rollout_seconds = tracker.stats["timeperf/rollout"][-1]
+                trace_observer.request_poll()
             if self._should_offload_rollout:
                 self._offload_rollout()
             elif self._is_v1_awex_colocate(self.config):
@@ -1356,6 +1387,28 @@ class PPOTrainer:
                 category=Category.INSTR,
                 args={"global_step": global_step},
             ):
+                if trace_observer is not None:
+                    try:
+                        target_gen = trace_observer.request_poll()
+                        trace_observer.wait_for_poll(target_gen, timeout=0.5)
+                        attributed = trace_observer.attribute_step(
+                            rollout_started_at, rollout_ended_at, rollout_seconds
+                        )
+                    except Exception:
+                        logger.exception("Rollout trace attribution failed")
+                        attributed = {
+                            name: rollout_seconds if name == "other" else 0.0
+                            for name in trace_observer.PHASES
+                        }
+                    stats_tracker.get().scalar(
+                        **{
+                            f"timeperf/rollout/{phase}": seconds
+                            for phase, seconds in attributed.items()
+                            if phase != "generate_pending"
+                            or trace_observer.use_sglang_server_timing
+                        }
+                    )
+                    trace_observer.prune_completed(rollout_ended_at)
                 self._export_stats_then_restore_awex_rollout(
                     epoch=epoch,
                     epoch_step=step,
@@ -1427,6 +1480,9 @@ class PPOTrainer:
         # P87: must tolerate a partially-constructed trainer (called from
         # __init__'s failure path), and one engine's destroy() failure must
         # not keep the remaining workers alive.
+        trace_observer = getattr(self, "_rollout_trace_observer", None)
+        if trace_observer is not None:
+            trace_observer.close()
         saver = getattr(self, "saver", None)
         if saver is not None:
             try:
