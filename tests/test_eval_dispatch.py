@@ -14,8 +14,11 @@ from areal.infra.controller.train_controller import (
     _pad_eval_batch,
 )
 from areal.infra.rpc.rtensor import RTensor, TensorShardInfo
+from areal.infra.rpc.serialization import deserialize_value
+from areal.trainer.dpo.dpo_engine import DPOController, DPOControllerV2
 from areal.trainer.rw.rw_engine import (
     RWController,
+    RWControllerV2,
     RWEngine,
     _rw_loss_weight,
     compute_rw_loss,
@@ -548,3 +551,50 @@ class TestExplicitEvalDispatchControllers:
             method(_make_rw_input([0, 0]))
 
         log_empty_stats.assert_called_once_with(engine_device)
+
+
+class TestPairedTrainDispatch:
+    """Training must keep chosen/rejected pairs on one DP rank, like evaluation."""
+
+    @pytest.mark.parametrize(
+        "controller_cls, method",
+        [(RWController, "train_rw"), (DPOController, "train_dpo")],
+    )
+    def test_controller_train_dispatches_pairs(self, controller_cls, method):
+        controller = controller_cls.__new__(controller_cls)
+        captured: dict[str, Any] = {}
+
+        def _capture_call(self, name: str, *args, **kwargs):
+            captured["name"] = name
+            captured["kwargs"] = kwargs
+
+        controller._custom_function_call = MethodType(_capture_call, controller)
+
+        getattr(controller, method)(_build_rw_batch(n_pairs=4))
+
+        assert captured["name"] == method
+        assert captured["kwargs"]["group_size"] == 2
+
+    @pytest.mark.parametrize(
+        "controller_cls, method, path",
+        [
+            (RWControllerV2, "train_rw", "/rw/train"),
+            (DPOControllerV2, "train_dpo", "/dpo/train"),
+        ],
+    )
+    def test_gateway_controller_train_dispatches_pairs(
+        self, controller_cls, method, path
+    ):
+        controller = controller_cls.__new__(controller_cls)
+        captured: dict[str, Any] = {}
+
+        def _capture_post(self, route: str, payload: dict[str, Any]):
+            captured["route"] = route
+            captured["kwargs"] = deserialize_value(payload["kwargs"])
+
+        controller._gateway_post_result = MethodType(_capture_post, controller)
+
+        getattr(controller, method)(_build_rw_batch(n_pairs=4))
+
+        assert captured["route"] == path
+        assert captured["kwargs"]["group_size"] == 2

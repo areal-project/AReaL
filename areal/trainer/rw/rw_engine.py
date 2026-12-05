@@ -86,8 +86,10 @@ class RWEngine:
 
 class RWController(TrainController):
     def train_rw(self, *args, **kwargs):
+        # rw_modeling_collate_fn produces 2 sequences (chosen + rejected) per
+        # example; group_size=2 keeps each pair on the same DP rank.
         self._custom_function_call(
-            "train_rw", *args, rpc_meta={"broadcast": True}, **kwargs
+            "train_rw", *args, group_size=2, rpc_meta={"broadcast": True}, **kwargs
         )
 
     def evaluate_rw(self, *args, **kwargs):
@@ -105,6 +107,8 @@ class RWController(TrainController):
 
 class RWControllerV2(GatewayTrainController):
     def train_rw(self, *args, **kwargs):
+        kwargs = dict(kwargs)
+        kwargs.setdefault("group_size", 2)
         payload = {
             "args": serialize_value(list(args)),
             "kwargs": serialize_value(kwargs),
