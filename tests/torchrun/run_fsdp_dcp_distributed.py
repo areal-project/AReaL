@@ -166,6 +166,11 @@ def test_simple_dcp_save_load(alloc_mode: str, output: str | None = None):
 
 
 def test_train_dcp_save_load(alloc_mode: str, output: str | None = None):
+    # The check below replays train step 2 after loading and expects bit-identical
+    # weights. Default kernels are not deterministic on every platform (XPU runs
+    # differ from the first step), so pin deterministic algorithms for this test.
+    torch.use_deterministic_algorithms(True, warn_only=True)
+
     rank = int(os.environ["RANK"])
     print(f"Running train DCP save/load test on rank {rank}")
 

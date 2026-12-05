@@ -16,12 +16,13 @@ from areal.api.cli_args import (
 from areal.engine import FSDPEngine
 from areal.infra.platforms import current_platform
 
+# (local_path, hf_id) pairs, resolved lazily so only the selected model is
+# downloaded. Resolving at import would fetch every entry (~61 GB for the MoE).
 MODEL_PATHS = {
-    "qwen3": get_model_path(
-        "/storage/openpsi/models/Qwen__Qwen3-0.6B/", "Qwen/Qwen3-0.6B"
-    ),
-    "qwen3moe": get_model_path(
-        "/storage/openpsi/models/Qwen__Qwen3-30B-A3B/", "Qwen/Qwen3-30B-A3B"
+    "qwen3": ("/storage/openpsi/models/Qwen__Qwen3-0.6B/", "Qwen/Qwen3-0.6B"),
+    "qwen3moe": (
+        "/storage/openpsi/models/Qwen__Qwen3-30B-A3B/",
+        "Qwen/Qwen3-30B-A3B",
     ),
 }
 
@@ -35,7 +36,7 @@ def setup_distributed_environment():
     master_port = os.environ.get("MASTER_PORT", "29500")
 
     dist.init_process_group(
-        backend="nccl",
+        backend=current_platform.communication_backend,
         init_method=f"tcp://{master_addr}:{master_port}",
         world_size=world_size,
         rank=rank,
@@ -78,7 +79,7 @@ def make_engine(model_type, mb_spec, ulysses_sp_size=1, init_optimizer=False):
         backend="fsdp:d2",
         experiment_name="test",
         trial_name="test",
-        path=MODEL_PATHS[model_type],
+        path=get_model_path(*MODEL_PATHS[model_type]),
         mb_spec=mb_spec,
         optimizer=OptimizerConfig() if init_optimizer else None,
     )
