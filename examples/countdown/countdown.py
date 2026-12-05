@@ -257,6 +257,11 @@ Example:
 ASSISTANT = "Answer: <think>Let's think step by step:\n"
 
 
+def puzzle_key(target, nums):
+    """Identify a puzzle by its target and its operands, ignoring operand order."""
+    return target, tuple(sorted(nums))
+
+
 def parse_solutions_words(result):
     result = result.strip()
     if "</final_answer>" not in result:
@@ -309,7 +314,7 @@ class CountDown:
     def is_duplicate(self, nums):
         return tuple(sorted(nums)) in self.existing_problems
 
-    def generate(self, target):
+    def generate(self, target, exclude=None):
         if target > self.max_target:
             raise ValueError("Target cannot be greater than max target")
         if target < self.min_target:
@@ -323,15 +328,19 @@ class CountDown:
 
             if self.is_duplicate(nums):
                 continue
+            if exclude is not None and puzzle_key(target, nums) in exclude:
+                continue
 
             solution = self.search(target, nums)
             if solution is not None:
                 found = True
         return nums, solution
 
-    def get_task(self, apply_chat_template=False, return_raw=False) -> dict[str, str]:
+    def get_task(
+        self, apply_chat_template=False, return_raw=False, exclude=None
+    ) -> dict[str, str]:
         target = random.randint(self.min_target, self.max_target)
-        nums, solution = self.generate(target)
+        nums, solution = self.generate(target, exclude)
 
         query = (
             # "A conversation between User and Assistant. The user asks a question, and the Assistant solves it. "
@@ -408,16 +417,22 @@ def create_countdown_datasets(
     val_data = []
     test_data = []
 
-    for _ in tqdm(range(num_samples), desc="Generating training data"):
-        task = countdown.get_task(apply_chat_template=True)
-        train_data.append(task)
-
+    # Reserve the evaluation puzzles first so that validation, test and training
+    # never share a puzzle (same target and operands in any order). Repeats inside
+    # the training split are still possible.
+    reserved = set()
     for _ in tqdm(range(eval_size), desc="Generating validation/test data"):
-        task = countdown.get_task(apply_chat_template=True)
+        task = countdown.get_task(apply_chat_template=True, exclude=reserved)
+        reserved.add(puzzle_key(task["target"], task["numbers"]))
         val_data.append(task)
 
-        task = countdown.get_task(apply_chat_template=True)
+        task = countdown.get_task(apply_chat_template=True, exclude=reserved)
+        reserved.add(puzzle_key(task["target"], task["numbers"]))
         test_data.append(task)
+
+    for _ in tqdm(range(num_samples), desc="Generating training data"):
+        task = countdown.get_task(apply_chat_template=True, exclude=reserved)
+        train_data.append(task)
 
     return train_data, val_data, test_data
 
