@@ -14,6 +14,7 @@ from areal.api.cli_args import (
     NormConfig,
     PPOActorConfig,
 )
+from areal.trainer.ppo.actor import PPOActor
 from areal.trainer.ppo.advantage import AdvantageInputs, resolve_advantage_fn
 from areal.trainer.ppo.efficiency import (
     EfficiencyOptions,
@@ -126,6 +127,31 @@ def _config(**kwargs):
             )
         ),
     )
+
+
+@pytest.mark.parametrize("has_original_rewards", [False, True])
+def test_efficiency_actor_preserves_original_task_rewards(has_original_rewards):
+    """Binary shaping keeps raw task scores available to training diagnostics."""
+    raw = torch.tensor([0.5, 1.0])
+    data = {
+        "attention_mask": torch.ones(2, 3, dtype=torch.bool),
+        "input_ids": torch.ones(2, 3, dtype=torch.long),
+        "is_truncated": torch.zeros(2, dtype=torch.bool),
+        "logprobs": torch.zeros(2, 3),
+        "loss_mask": torch.tensor([[0, 1, 1], [0, 1, 1]]),
+        "rewards": raw,
+    }
+    original = torch.tensor([0.25, 1.0]) if has_original_rewards else raw
+    if has_original_rewards:
+        data["original_rewards"] = original
+
+    actor = PPOActor(_config(metric="response_tokens"), engine=None)
+    (processed,) = actor.compute_advantages([data])
+
+    torch.testing.assert_close(
+        processed["rewards"], torch.tensor([0.0, 1.0]), rtol=0, atol=0
+    )
+    torch.testing.assert_close(processed["original_rewards"], original, rtol=0, atol=0)
 
 
 @pytest.mark.parametrize("device", DEVICES)
