@@ -14,6 +14,7 @@ from areal.utils import stats_tracker
 from areal.utils.rollout_metrics import ConsumedMetrics
 from areal.v2.inference_service.controller.controller import (
     RolloutControllerV2,
+    _OnlineWaiter,
 )
 from areal.v2.inference_service.controller.workflow import (
     InferenceServiceWorkflow,
@@ -691,6 +692,145 @@ class TestOnlineCallbackFlow:
             assert result == {"session_id": "agent-a", "trajectory_id": 0}
         finally:
             controller._stop_online_callback_server()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("cancel_after_wake", [False, True])
+    async def test_online_callback_survives_cancellation_during_handoff(
+        self, cancel_after_wake
+    ):
+        controller = RolloutControllerV2(
+            config=InferenceEngineConfig(backend="sglang:d1"),
+            scheduler=_make_scheduler(),
+        )
+        first = asyncio.create_task(controller.wait_for_online_trajectory())
+        second = asyncio.create_task(controller.wait_for_online_trajectory())
+        await asyncio.sleep(0)  # Register both waiters before scheduling a wake.
+        loop = asyncio.get_running_loop()
+        payload = {"session_id": "agent-a", "trajectory_id": 3}
+        with patch.object(loop, "call_soon_threadsafe") as schedule:
+            ack = await controller._handle_online_ready_callback(payload)
+        assert ack["status"] == "ok"
+        schedule.assert_called_once()
+        wake, *args = schedule.call_args.args
+        try:
+            if not cancel_after_wake:
+                first.cancel()
+            wake(*args)
+            if cancel_after_wake:
+                first.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await first
+            assert await asyncio.wait_for(second, timeout=1) == payload
+        finally:
+            first.cancel()
+            second.cancel()
+            await asyncio.gather(first, second, return_exceptions=True)
+        with pytest.raises(TimeoutError):
+            await controller.wait_for_online_trajectory(timeout=0)
+
+    @pytest.mark.asyncio
+    async def test_online_callback_normal_handoff_does_not_requeue_next_waiter(self):
+        controller = RolloutControllerV2(
+            config=InferenceEngineConfig(backend="sglang:d1"),
+            scheduler=_make_scheduler(),
+        )
+        first, second, third = [
+            asyncio.create_task(controller.wait_for_online_trajectory())
+            for _ in range(3)
+        ]
+        a = {"session_id": "agent-a", "trajectory_id": 1}
+        b = {"session_id": "agent-a", "trajectory_id": 2}
+        loop = asyncio.get_running_loop()
+        try:
+            await asyncio.sleep(0)  # Register all three waiters in order.
+            with patch.object(
+                loop, "call_soon_threadsafe", wraps=loop.call_soon_threadsafe
+            ) as schedule:
+                await controller._handle_online_ready_callback(a)
+                assert await asyncio.wait_for(first, timeout=1) == a
+                await asyncio.sleep(0)
+                schedule.assert_called_once()
+                await controller._handle_online_ready_callback(b)
+                assert await asyncio.wait_for(second, timeout=1) == b
+                assert not third.done()
+        finally:
+            for task in (first, second, third):
+                task.cancel()
+            await asyncio.gather(first, second, third, return_exceptions=True)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("close_after_scheduling", [False, True])
+    async def test_online_callback_prunes_waiter_on_closed_loop(
+        self, close_after_scheduling
+    ):
+        controller = RolloutControllerV2(
+            config=InferenceEngineConfig(backend="sglang:d1"),
+            scheduler=_make_scheduler(),
+        )
+        dead_loop = asyncio.new_event_loop()
+        dead = _OnlineWaiter(future=dead_loop.create_future())
+        controller._online_waiters.append(dead)
+        live = asyncio.create_task(controller.wait_for_online_trajectory())
+        payload = {"session_id": "agent-a", "trajectory_id": 1}
+        try:
+            await asyncio.sleep(0)  # Register live while the buffer is empty.
+            if close_after_scheduling:
+                await controller._handle_online_ready_callback(payload)
+                assert dead.wake_scheduled
+            dead_loop.close()
+            if close_after_scheduling:
+                # Closing the loop discards its pending wake. A subsequent
+                # scheduling opportunity must skip and remove the dead waiter.
+                with controller._online_waiters_lock:
+                    controller._schedule_online_wake_locked()
+            else:
+                await controller._handle_online_ready_callback(payload)
+            assert await asyncio.wait_for(live, timeout=1) == payload
+            assert dead not in controller._online_waiters
+            assert not controller._completed_online_results
+        finally:
+            dead_loop.close()
+            live.cancel()
+            await asyncio.gather(live, return_exceptions=True)
+
+    @pytest.mark.asyncio
+    async def test_online_callback_full_buffer_does_not_acknowledge_eviction(self):
+        controller = RolloutControllerV2(
+            config=InferenceEngineConfig(backend="sglang:d1"),
+            scheduler=_make_scheduler(),
+        )
+        capacity = controller._completed_online_results.maxlen
+        assert capacity is not None
+        for i in range(capacity):
+            await controller._handle_online_ready_callback(
+                {"session_id": "agent-a", "trajectory_id": i}
+            )
+        overflow = {"session_id": "agent-a", "trajectory_id": capacity}
+        with pytest.raises(RuntimeError, match="queue is full"):
+            await controller._handle_online_ready_callback(overflow)
+        oldest = await controller.wait_for_online_trajectory(timeout=0)
+        assert oldest == {"session_id": "agent-a", "trajectory_id": 0}
+        assert (await controller._handle_online_ready_callback(overflow))[
+            "status"
+        ] == "ok"
+
+    @pytest.mark.asyncio
+    async def test_online_callback_shutdown_cancels_waiter_and_rejects_notification(
+        self,
+    ):
+        controller = RolloutControllerV2(
+            config=InferenceEngineConfig(backend="sglang:d1"),
+            scheduler=_make_scheduler(),
+        )
+        waiter = asyncio.create_task(controller.wait_for_online_trajectory())
+        await asyncio.sleep(0)
+        await asyncio.to_thread(controller.destroy)
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(waiter, timeout=1)
+        with pytest.raises(RuntimeError, match="shutting down"):
+            await controller._handle_online_ready_callback(
+                {"session_id": "agent-a", "trajectory_id": 0}
+            )
 
     @pytest.mark.asyncio
     async def test_online_callback_invalid_payload_keeps_waiter_pending(self):
