@@ -80,7 +80,8 @@ All configurations are defined in `areal/api/cli_args.py` under `PPOActorConfig`
 ### Policy-gradient Loss Aggregation (`actor.loss_aggregation`)
 
 `token_mean` averages valid tokens, `seq_mean` averages per-response token means,
-`prompt_mean` averages per-prompt token means, and `constant` divides the token-loss
+`prompt_mean` averages per-prompt token means, `turn_mean` averages per-turn token
+means using rollout `turn_ids`, and `constant` divides the token-loss
 sum by the active response count times `actor.loss_aggregation_divisor`.
 
 `prompt_mean` uses the same response-level optimizer schedule as the other
