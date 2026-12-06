@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from itertools import cycle
 from typing import TYPE_CHECKING, Any
 
 import aiohttp
@@ -13,7 +14,13 @@ from areal.api.workflow_api import RolloutWorkflow
 from areal.infra import workflow_context
 from areal.infra.rpc.rtensor import RTensor
 from areal.infra.rpc.serialization import deserialize_value
-from areal.infra.utils.http import async_http_retry
+from areal.infra.utils.concurrent import register_loop_cleanup
+from areal.infra.utils.http import (
+    DEFAULT_REQUEST_TIMEOUT,
+    HTTPX_RETRIES,
+    async_http_retry,
+    get_default_httpx_limits,
+)
 from areal.utils import logging, stats_tracker
 
 if TYPE_CHECKING:
@@ -42,6 +49,53 @@ _CONNECTION_ERROR_TYPES: tuple[type[BaseException], ...] = (
 )
 
 
+def _generation_clients_for_group(
+    size: int, count: int
+) -> tuple[httpx.AsyncClient, ...]:
+    """Assign session-bound clients without sharing one contended HTTP pool."""
+    loop = asyncio.get_running_loop()
+    cached = getattr(loop, "_areal_generation_client_ring", None)
+    if cached is None:
+        limits = get_default_httpx_limits()
+
+        def share(total, index):
+            if total is None:
+                return None
+            return total // count + int(index < total % count)
+
+        clients = tuple(
+            httpx.AsyncClient(
+                timeout=DEFAULT_REQUEST_TIMEOUT,
+                transport=httpx.AsyncHTTPTransport(
+                    retries=HTTPX_RETRIES,
+                    limits=httpx.Limits(
+                        max_connections=share(limits.max_connections, i),
+                        max_keepalive_connections=share(
+                            limits.max_keepalive_connections, i
+                        ),
+                        keepalive_expiry=limits.keepalive_expiry,
+                    ),
+                ),
+            )
+            for i in range(count)
+        )
+
+        async def close():
+            await asyncio.gather(*(client.aclose() for client in clients))
+
+        register_loop_cleanup(close, loop=loop)
+        ring = cycle(clients)
+        setattr(loop, "_areal_generation_client_ring", (count, ring))
+    else:
+        existing_count, ring = cached
+        if existing_count != count:
+            raise ValueError(
+                "Workflows sharing an event loop must use the same "
+                f"generation_http_pool_count (existing={existing_count}, requested={count})"
+            )
+    return tuple(next(ring) for _ in range(size))
+
+
 class InferenceServiceWorkflow(RolloutWorkflow):
     def __init__(
         self,
@@ -58,6 +112,7 @@ class InferenceServiceWorkflow(RolloutWorkflow):
         reward_normalization: bool = False,
         drop_incomplete_group: bool = False,
         min_usable_group_size: int = 1,
+        generation_http_pool_count: int = 8,
     ):
         self.controller = controller
         self.agent = agent
@@ -72,6 +127,7 @@ class InferenceServiceWorkflow(RolloutWorkflow):
         self.reward_normalization = reward_normalization
         self.drop_incomplete_group = drop_incomplete_group
         self.min_usable_group_size = min_usable_group_size
+        self.generation_http_pool_count = generation_http_pool_count
 
     @async_http_retry
     async def _start_session(
@@ -204,7 +260,9 @@ class InferenceServiceWorkflow(RolloutWorkflow):
         )
 
         assert self.agent is not None
-        http_client = await workflow_context.get_httpx_client()
+        generation_clients = _generation_clients_for_group(
+            len(sessions), self.generation_http_pool_count
+        )
 
         async def _run_one(
             member_index: int,
@@ -226,7 +284,7 @@ class InferenceServiceWorkflow(RolloutWorkflow):
                 rewards = await self.agent.run(
                     data,
                     base_url=self.gateway_addr,
-                    http_client=http_client,
+                    http_client=generation_clients[member_index],
                     api_key=session_api_key,
                 )
                 step_rewards: dict[str, float] | None = None
