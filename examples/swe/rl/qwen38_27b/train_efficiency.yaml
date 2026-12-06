@@ -8,6 +8,9 @@ hydra:
   searchpath:
     - file://${oc.env:QWEN_REPO}
 
+# Cost shaping can distinguish rollouts whose task rewards are all equal.
+should_accept_fn: null
+
 gconfig:
   reward_normalization: false
   reward_normalization_use_std: false

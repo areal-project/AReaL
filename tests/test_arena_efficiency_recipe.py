@@ -5,27 +5,34 @@
 import shutil
 from pathlib import Path
 
+import pytest
 from omegaconf import OmegaConf
 
+from examples.swe.rl.qwen38_27b.validate_recover_preflight import load_recovery_config
 from examples.swe.utils import SWEPPOConfig
 
 from areal.api.cli_args import PPOActorConfig, parse_cli_args, to_structured_cfg
 from areal.trainer.ppo.advantage import resolve_advantage_fn
 
 
-def test_arena_efficiency_profile_resolves_from_staged_train_yaml(
-    tmp_path, monkeypatch
-):
-    """The existing launcher resolves the base profile and the composed objective."""
+@pytest.fixture
+def staged_efficiency_config(tmp_path, monkeypatch):
     repo = Path(__file__).resolve().parents[1]
     monkeypatch.setenv("QWEN_REPO", str(repo))
     config_path = tmp_path / "train.yaml"
     shutil.copyfile(
         repo / "examples/swe/rl/qwen38_27b/train_efficiency.yaml", config_path
     )
+    return config_path
 
-    merged, _ = parse_cli_args(["--config", str(config_path)])
+
+def test_arena_efficiency_profile_resolves_from_staged_train_yaml(
+    staged_efficiency_config,
+):
+    """The existing launcher resolves the base profile and the composed objective."""
+    merged, _ = parse_cli_args(["--config", str(staged_efficiency_config)])
     config = to_structured_cfg(merged, SWEPPOConfig)
+    assert config.should_accept_fn is None
     assert not config.gconfig.reward_normalization
     assert config.econfig.arena_llm_route_mode == "session_gateway"
     assert config.rollout.agent.prefix_matcher.endswith(".swe_tool_id_prefix_matcher")
@@ -48,3 +55,36 @@ def test_arena_efficiency_profile_resolves_from_staged_train_yaml(
         (0.5, "response_tokens"),
         (0.5, "turns"),
     ]
+
+
+def test_recovery_preflight_composes_staged_efficiency_profile(
+    staged_efficiency_config, monkeypatch
+):
+    """Recovery resolves Hydra defaults and inherits the base checkpoint settings."""
+    for name in (
+        "ARENA_OPENAPI_BASE",
+        "EXPERIMENT_ROOT",
+        "QWEN_ACTOR_IMAGE",
+        "QWEN_ACTOR_LIBRARY_PATH",
+        "QWEN_ACTOR_PYTHONPATH",
+        "QWEN_ARENA_OUTPUT",
+        "QWEN_ARENA_TRIAL",
+        "QWEN_DENSE_RUNTIME",
+        "QWEN_ENV_FILE",
+        "QWEN_EXPERIMENT_NAME",
+        "QWEN_MODEL",
+        "QWEN_MOUNTS",
+        "QWEN_NODELIST",
+        "QWEN_RESERVATION",
+        "QWEN_ROLLOUT_IMAGE",
+        "QWEN_ROLLOUT_PYTHONPATH",
+        "QWEN_RUNTIME_SCRIPT",
+        "SWE_RL_ADMIN_API_KEY",
+    ):
+        monkeypatch.setenv(name, "test-value")
+
+    config = load_recovery_config(staged_efficiency_config)
+
+    assert config.should_accept_fn is None
+    assert config.actor.megatron.use_checkpoint_opt_param_scheduler
+    assert config.actor.advantage.outcome_reward_shaping.implementation == "efficiency"
