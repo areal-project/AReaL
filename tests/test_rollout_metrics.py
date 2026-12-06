@@ -152,12 +152,10 @@ def test_rpc_envelope_preserves_remote_tensor_transport(monkeypatch):
     worker, buffer = dispatcher_with_results([result])
     engine = SimpleNamespace(
         workflow_executor=SimpleNamespace(
-            _wait_for_task_result=lambda *args: worker.wait_for_task(
-                *args, consume=False
-            )
+            dispatcher=worker,
         )
     )
-    payload = RemoteInfEngine._wait_for_task_result(engine, 0)
+    payload = RemoteInfEngine.get_rollout_result(engine, 0)
     remote = RTensor.remotize(payload, node_addr="localhost:1234")
     restored = deserialize_value(serialize_value(remote))
     assert isinstance(restored["trajectory"]["input_ids"], RTensor)
@@ -178,14 +176,14 @@ def test_engine_facade_transfers_metrics_and_exports_only_consumed(
     engine = engine_cls.__new__(engine_cls)
     buffer = ConsumedMetrics()
     inner = RemoteInfEngine.__new__(RemoteInfEngine)
-    inner._wait_for_task_result = Mock()
+    inner.get_rollout_result = Mock()
     executor = WorkflowExecutor.__new__(WorkflowExecutor)
     executor._consumed_metrics = buffer
     inner._workflow_executor = executor
     engine._engine = inner
     monkeypatch.setattr(stats_tracker, "export_all", lambda **kwargs: {"system": 2})
-    engine._wait_for_task_result(7, timeout=1, raise_timeout=False)
-    inner._wait_for_task_result.assert_called_once_with(7, 1, False)
+    engine.get_rollout_result(7, timeout=1, raise_timeout=False)
+    inner.get_rollout_result.assert_called_once_with(7, 1, False)
     buffer.record({"rollout/reward": [1, 0, 0]})
     result = engine.export_stats()
     assert result["rollout/reward"] == pytest.approx(1 / 3)

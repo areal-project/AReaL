@@ -1,11 +1,10 @@
 import asyncio
+from concurrent.futures import ThreadPoolExecutor
 from unittest.mock import Mock
 
 import pytest
 import requests
 import torch
-
-from tests.utils import get_model_path
 
 from areal.api import (
     LocalInfServerInfo,
@@ -22,11 +21,15 @@ from areal.api.cli_args import (
     SGLangConfig,
 )
 from areal.infra import RolloutController
-from areal.infra.controller.rollout_controller import _merge_worker_stats
+from areal.infra.controller.rollout_controller import (
+    _merge_worker_stats,
+    _RolloutResult,
+)
 from areal.infra.scheduler.local import LocalScheduler
 from areal.infra.workflow_executor import (
     WorkflowContractError,
     WorkflowContractFailure,
+    consume_workflow_result,
 )
 from areal.utils.hf_utils import load_hf_tokenizer
 
@@ -116,8 +119,8 @@ class MockScheduler:
             resp = requests.post(callback_addr, json=dict(task_id=task_id))
             resp.raise_for_status()
             return task_id
-        # Handle controller-safe task result retrieval
-        elif method == "_wait_for_task_result":
+        # Handle wait_for_task method
+        elif method == "get_rollout_result":
             task_id = kwargs.get("task_id")
             if self.workflow_contract_error is not None:
                 return WorkflowContractFailure(message=self.workflow_contract_error)
@@ -125,10 +128,8 @@ class MockScheduler:
                 worker_id in self._pending_results
                 and task_id in self._pending_results[worker_id]
             ):
-                return {
-                    "trajectory": self._pending_results[worker_id].pop(task_id),
-                    "metrics": {},
-                }
+                result = self._pending_results[worker_id].pop(task_id)
+                return {"trajectory": result, "metrics": None}
             return None
         elif method == "wait":
             # Return a result from pending results if available
@@ -710,6 +711,57 @@ class TestRolloutControllerSubmitAndWait:
 
 
 class TestRolloutControllerBatchOperations:
+    @pytest.mark.parametrize(
+        "guard_exits", [False, True], ids=["callback-timeout", "guard-exit"]
+    )
+    def test_monitored_rollout_without_callback(self, monkeypatch, guard_exits):
+        from areal.infra.scheduler.exceptions import WorkerFailedError
+
+        class WatchedScheduler(MockScheduler):
+            def monitor_worker_failures(self, role, on_failure):
+                self.report_failure = on_failure
+                return lambda: None
+
+            async def async_call_engine(self, worker_id, method, *args, **kwargs):
+                if method == "submit":
+                    return kwargs["task_id"]
+                return await super().async_call_engine(
+                    worker_id, method, *args, **kwargs
+                )
+
+        scheduler = WatchedScheduler()
+        controller = RolloutController(
+            inf_engine=MockInferenceEngine,
+            scheduler=scheduler,
+            config=create_test_config(
+                request_timeout=60 if guard_exits else 0.02,
+            ),
+        )
+        monkeypatch.setattr(controller, "_start_callback_server", lambda: None)
+        controller._callback_host, controller._callback_port = "localhost", 1
+        controller.initialize(role="rollout", server_args={})
+        try:
+            task_id = controller.submit(
+                {"id": 0}, workflow="tests.utils.TestWorkflow", workflow_kwargs={}
+            )
+            if guard_exits:
+                failure = WorkerFailedError("rollout/0", -9, "Guard PID 42")
+                with ThreadPoolExecutor(max_workers=1) as pool:
+                    pending = pool.submit(controller.wait, count=1, timeout=5)
+                    with pytest.raises(TimeoutError):
+                        pending.result(timeout=0.1)
+                    scheduler.report_failure(failure)
+                    with pytest.raises(
+                        RuntimeError, match="rollout/0.*exit code -9"
+                    ) as exc:
+                        pending.result(timeout=2)
+                assert exc.value.__cause__ is failure
+            else:
+                assert controller.wait(count=1, timeout=5) == [None]
+                assert task_id not in controller._pending_futures
+        finally:
+            controller.destroy()
+
     @pytest.mark.parametrize("dynamic_bs", [False, True])
     def test_prepare_batch_propagates_workflow_contract_error(self, dynamic_bs):
         config = create_test_config(
@@ -1226,18 +1278,17 @@ def test_parametrized_capacity_settings(
     controller.destroy()
 
 
-QWEN3_PATH = get_model_path(
-    "/storage/openpsi/models/Qwen__Qwen3-0.6B/", "Qwen/Qwen3-0.6B"
-)
-
-
 @pytest.mark.sglang
-@pytest.mark.parametrize("model_path", [QWEN3_PATH])
 @pytest.mark.slow
 @pytest.mark.ci
-def test_rollout_controller_integration(tmp_path, model_path):
+def test_rollout_controller_integration(tmp_path):
+    from tests.utils import get_model_path
+
     from areal.engine.sglang_remote import RemoteSGLangEngine
 
+    model_path = get_model_path(
+        "/storage/openpsi/models/Qwen__Qwen3-0.6B/", "Qwen/Qwen3-0.6B"
+    )
     tokenizer = load_hf_tokenizer(model_path)
     fileroot = tmp_path / "fileroot"
     fileroot.mkdir()
@@ -1542,6 +1593,50 @@ class TestRolloutControllerExportStats:
         assert "reward" in stats or "loss" in stats
 
         controller.destroy()
+
+    def test_export_stats_includes_consumed_rejected_samples_once(self):
+        """Controller exports the pre-filter denominator as a visible count."""
+        controller = RolloutController(
+            inf_engine=MockInferenceEngine,
+            config=create_test_config(),
+            scheduler=MockScheduler(),
+        )
+        controller._collective_rpc = Mock(return_value=[{}])
+        consume_workflow_result(
+            _RolloutResult(0, {}, {"rollout/reward": [1.0, 1.0]}),
+            metrics=controller.consumed_metrics,
+        )
+        consume_workflow_result(
+            _RolloutResult(
+                1,
+                None,
+                {
+                    "rollout/reward": [0.0],
+                    "rollout/task_attempt/success": [0.0, 0.0, 0.0],
+                    "rollout/harness_success": [0.0, 0.0],
+                    "rollout/harness_error": [1.0, 0.0],
+                    "rollout/stream/a/harness_success": [0.0, 1.0],
+                    "rollout/stream/a/task_error": [1.0, 0.0],
+                    "rollout/stream/a/accepted": [0.0, 1.0],
+                    "rollout/stream/a/rejected": [1.0, 0.0],
+                    "rollout/stream/a/filter_rejected": [1.0, 0.0],
+                },
+            ),
+            metrics=controller.consumed_metrics,
+        )
+        stats = controller.export_stats()
+        assert stats["rollout/reward"] == pytest.approx(2 / 3)
+        assert stats["rollout/reward_sample_count"] == 3
+        assert stats["rollout/task_attempt_count"] == 3
+        assert stats["rollout/task_result_count"] == 2
+        assert stats["rollout/harness_error"] == 0.5
+        assert stats["rollout/stream/a/task_result_count"] == 2
+        assert stats["rollout/stream/a/task_error"] == 0.5
+        assert stats["rollout/stream/a/group_attempt_count"] == 2
+        assert stats["rollout/stream/a/accepted_count"] == 1
+        assert stats["rollout/stream/a/rejected_count"] == 1
+        assert stats["rollout/stream/a/filter_rejected_count"] == 1
+        assert controller.export_stats() == {}
 
 
 class TestRolloutControllerRolloutStats:

@@ -35,6 +35,7 @@ from copy import copy
 from dataclasses import dataclass, field
 from typing import Any
 
+from areal.engine.awex.frozen_draft import FrozenDraftState, get_draft_model
 from areal.engine.awex.memory_saver import patch_tms_hook_mode
 from areal.engine.awex.metadata import serialize_metadata_gc
 from areal.engine.awex.parallel import resolve_scheduler_parallel_attr
@@ -243,6 +244,10 @@ class AwexSchedulerPlugin:
         self._initialization_error: Exception | None = None
         self._weight_queue: queue.Queue = queue.Queue()
         self._version = 0
+        # Positive actor-side proof is published during receiver initialization.
+        # Unknown/legacy senders retain conservative visual-cache invalidation.
+        self._visual_embeddings_frozen = False
+        self._visual_embeddings_initialized = False
         self._paused_poll_interval_s = max(
             0.0, get_float_env_var("AWEX_PAUSED_POLL_INTERVAL_S", 0.01)
         )
@@ -348,6 +353,11 @@ class AwexSchedulerPlugin:
         original_resume = getattr(owner, "resume_memory_occupation", None)
         if original_release is None or original_resume is None:
             return
+        frozen_draft = None
+
+        def _includes_weights(request: Any) -> bool:
+            tags = getattr(request, "tags", None)
+            return not tags or "weights" in tags
 
         def _filtered_request(request: Any, *, release: bool) -> Any | None:
             tags = getattr(request, "tags", None)
@@ -373,6 +383,7 @@ class AwexSchedulerPlugin:
             return filtered
 
         def _release(request: Any, *args: Any, **kwargs: Any) -> Any:
+            nonlocal frozen_draft
             filtered = _filtered_request(request, release=True)
             if filtered is None:
                 from sglang.srt.managers.io_struct import (
@@ -381,6 +392,17 @@ class AwexSchedulerPlugin:
 
                 return ReleaseMemoryOccupationReqOutput()
             with _retract_memory_idle(scheduler, owner):
+                if _includes_weights(filtered) and frozen_draft is None:
+                    draft_model = get_draft_model(scheduler)
+                    if draft_model is not None:
+                        frozen_draft = FrozenDraftState(
+                            scheduler.tp_worker.model_runner.model, draft_model
+                        )
+                        logger.info(
+                            "[AWEX] preserved frozen draft: tensors=%d bytes=%d",
+                            frozen_draft.tensor_count,
+                            frozen_draft.nbytes,
+                        )
                 return original_release(filtered, *args, **kwargs)
 
         def _resume(request: Any, *args: Any, **kwargs: Any) -> Any:
@@ -391,7 +413,11 @@ class AwexSchedulerPlugin:
                 )
 
                 return ResumeMemoryOccupationReqOutput()
-            return original_resume(filtered, *args, **kwargs)
+            result = original_resume(filtered, *args, **kwargs)
+            if _includes_weights(filtered) and frozen_draft is not None:
+                frozen_draft.restore()
+                logger.info("[AWEX] restored frozen draft weights and buffers")
+            return result
 
         scheduler.release_memory_occupation = _release
         scheduler.resume_memory_occupation = _resume
@@ -400,7 +426,24 @@ class AwexSchedulerPlugin:
 
             def _flush(*args, **kwargs):
                 with _retract_memory_idle(scheduler, owner):
-                    return original_flush(*args, **kwargs)
+                    success = original_flush(*args, **kwargs)
+                    if success and (
+                        not self._visual_embeddings_frozen
+                        or not self._visual_embeddings_initialized
+                    ):
+                        # SGLang's native flush only invalidates KV/pool state.
+                        # Image hashes have no visual weight version. Establish
+                        # the actor checkpoint once, then reuse features only
+                        # when every visual parameter is known to be frozen.
+                        mm_utils = importlib.import_module(
+                            "sglang.srt.managers.mm_utils"
+                        )
+                        if mm_utils.embedding_cache is not None:
+                            mm_utils.embedding_cache.clear()
+                        self._visual_embeddings_initialized = (
+                            self._visual_embeddings_frozen
+                        )
+                    return success
 
             scheduler.flush_cache = _flush
             if owner is not scheduler and hasattr(owner, "flush_cache"):
@@ -1004,6 +1047,9 @@ class AwexSchedulerPlugin:
             timeout=awex_colocate_timeout_s(),
         )
         train_world_size = train_info["train_world_size"]
+        self._visual_embeddings_frozen = (
+            train_info.get("frozen_visual_embeddings") is True
+        )
         # In colocate mode train and infer share the same N physical GPUs, so the
         # global infer NCCL world spans the same N ranks (numerically == train
         # world). This is a *physical* coincidence (same GPUs), NOT a requirement
@@ -1229,6 +1275,11 @@ if __name__ == "__main__":
 
     _load_sglang_plugins_if_available()
     server_args = prepare_server_args(sys.argv[1:])
+    from areal.v2.inference_service.sglang.launch_server import (
+        normalize_rocm_attention_backend,
+    )
+
+    normalize_rocm_attention_backend(server_args)
     # In AWEX colocated mode the scheduler may not be able to serve requests
     # until the first weight sync (actor holds GPUs / writer version not yet
     # published). SGLang's warmup request would then hang for 600s

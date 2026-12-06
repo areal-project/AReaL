@@ -349,6 +349,8 @@ def concat_padded_tensors(
         values = [td[key] for td in tensor_dicts]
         if isinstance(values[0], torch.Tensor):
             pv = 0.0 if key == "attention_mask" else pad_value
+            if key == "sampler_head_logprobs":
+                pv = -float("inf")
             result[key] = _pad_cat_dim0(values, pad_value=pv)
         elif isinstance(values[0], list):
             result[key] = [item for v in values for item in v]
@@ -381,6 +383,9 @@ def split_and_unpad_tensor(
 
     When traj_seqlens is None and result is a dict with attention_mask,
     seqlens are auto-derived via attention_mask.sum(-1).max() per group.
+    Multimodal lists (``multi_modal_input*``) contain one entry per batch row
+    and are split by trajectory group. Other non-tensor metadata is copied
+    unchanged into each trajectory.
     """
     if result is None:
         return None
@@ -408,10 +413,24 @@ def split_and_unpad_tensor(
                 splits = _unpad_splits(
                     list(value.split(traj_group_sizes, dim=0)),
                     traj_seqlens,
-                    seq_dim=1 if key == "routed_experts" else -1,
+                    seq_dim=1
+                    if key
+                    in ("routed_experts", "sampler_head_ids", "sampler_head_logprobs")
+                    else -1,
                 )
                 for i, s in enumerate(splits):
                     split_result[i][key] = s
+            elif is_multi_modal_key(key) and isinstance(value, list):
+                if len(value) != total:
+                    raise ValueError(
+                        f"{key} must contain {total} batch rows, got {len(value)}"
+                    )
+                offset = 0
+                for i, group_size in enumerate(traj_group_sizes):
+                    split_result[i][key] = copy.deepcopy(
+                        value[offset : offset + group_size]
+                    )
+                    offset += group_size
             else:
                 for i in range(n_trajs):
                     split_result[i][key] = copy.deepcopy(value)
@@ -425,10 +444,13 @@ class RolloutGroup:
 
     Workflows own optional raw reward references. A reference is required when
     reward normalization consumes a rollout whose row rewards differ.
+    ``arena_stream_name`` identifies the source Arena dataset for training counts
+    without adding non-tensor fields to packed model inputs.
     """
 
     row_counts: tuple[int, ...]
     rewards: tuple[float | None, ...] = ()
+    arena_stream_name: str | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "row_counts", tuple(self.row_counts))
@@ -450,7 +472,7 @@ class RolloutGroup:
     def validate_rows(self, rows: int) -> "RolloutGroup":
         # RPC restores dataclass fields without running the constructor and
         # encodes tuples as lists. Revalidate at the consuming boundary.
-        group = RolloutGroup(self.row_counts, self.rewards)
+        group = RolloutGroup(self.row_counts, self.rewards, self.arena_stream_name)
         if sum(group.row_counts) != rows:
             raise ValueError(
                 f"rollout row_counts sum to {sum(group.row_counts)}, expected {rows}"
@@ -641,8 +663,9 @@ def pack_tensor_dict(data: dict[str, Any]) -> dict[str, Any]:
     max_seqlen = lens.max().item()
     cu_seqlens = torch.cumsum(lens, dim=0, dtype=torch.int32)
     cu_seqlens = F.pad(cu_seqlens, (1, 0), value=0)
+    # Read all lengths at once: on accelerators every .item() is a host sync.
+    lens_list = lens.tolist()
 
-    total_length = int(cu_seqlens[-1].item())
     # Pack tensors
     packed_data = {}
     for key, value in data.items():
@@ -657,15 +680,9 @@ def pack_tensor_dict(data: dict[str, Any]) -> dict[str, Any]:
             and value.shape[0] == bs
             and value.shape[1] == seq_len
         ):
-            packed_tensor = torch.empty(
-                (total_length, *value.shape[2:]), dtype=value.dtype, device=value.device
+            packed_data[key] = torch.cat(
+                [row[:n] for row, n in zip(value.unbind(0), lens_list)]
             )
-            # Fill the packed tensor with values from the original tensor
-            for i in range(bs):
-                start = cu_seqlens[i].item()
-                end = cu_seqlens[i + 1].item()
-                packed_tensor[start:end] = value[i][: end - start]
-            packed_data[key] = packed_tensor
         else:
             packed_data[key] = value
 
@@ -1026,7 +1043,7 @@ def split_padded_tensor_dict_into_mb_list(
     for key, value in data.items():
         if key in multimodal_keys:
             continue
-        if key == "position_ids" or (
+        if key in ("position_ids", "sampler_head_ids", "sampler_head_logprobs") or (
             torch.is_tensor(value) and value.numel() == bs * max_seqlen
         ):
             # NOTE: qwen2.5-vl position_ids.numel() == bs * max_seqlen * 3
@@ -1266,6 +1283,14 @@ def pad_packed_tensor_dict(
                             new_end - new_start, dtype=value.dtype, device=value.device
                         )
                 sequence_padded_data[key] = new_value
+            elif key in ("sampler_head_ids", "sampler_head_logprobs"):
+                fill = float("-inf") if key == "sampler_head_logprobs" else 0
+                new_value = value.new_full((padded_shape[0], *value.shape[1:]), fill)
+                for i in range(batch_size):
+                    start, end = cu_seqlens[i], cu_seqlens[i + 1]
+                    new_start = cu_seqlens_padded[i]
+                    new_value[new_start : new_start + end - start] = value[start:end]
+                sequence_padded_data[key] = new_value
             elif torch.is_tensor(value) and value.numel() == total_length:
                 new_value = torch.full(
                     padded_shape,
@@ -1335,6 +1360,10 @@ def pad_packed_tensor_dict(
                 pad = torch.arange(pad_length, dtype=torch.long, device=value.device)
                 padded_tensor = torch.cat([value, pad])
             padded_data[key] = padded_tensor
+        elif key in ("sampler_head_ids", "sampler_head_logprobs"):
+            fill = float("-inf") if key == "sampler_head_logprobs" else 0
+            pad = value.new_full((pad_length, *value.shape[1:]), fill)
+            padded_data[key] = torch.cat([value, pad], dim=0)
         elif torch.is_tensor(value) and value.numel() == total_length:
             # Pad the tensor to the new total length
             padded_tensor = torch.nn.functional.pad(

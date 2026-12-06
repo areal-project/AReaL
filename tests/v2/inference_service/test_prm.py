@@ -185,7 +185,9 @@ async def test_v2_export_matches_v1_branch_tensors_and_json_metrics(
     async with client:
         sid = _add_session(store, "v2", [root, a, b])
         cached_root = root.to_tensor_dict()
-        response = await _export(client, [sid], is_eval=is_eval)
+        response = await _export(
+            client, [sid], is_eval=is_eval, include_episode_turns=True
+        )
     assert response.status_code == 200
     data = response.json()
     actual = deserialize_value(data["traj"])
@@ -207,6 +209,17 @@ async def test_v2_export_matches_v1_branch_tensors_and_json_metrics(
     workflow._request_export = AsyncMock(return_value=data)
     await workflow._export_interactions(MagicMock(), [sid])
     assert workflow._request_export.call_args.args[1]["is_eval"] is is_eval
+    assert workflow._request_export.call_args.args[1]["include_episode_turns"] is True
+    scope = "eval-rollout" if is_eval else "rollout"
+    expected_metrics.update(
+        {
+            f"{scope}/num_turns/avg": 3.0,
+            f"{scope}/num_turns/min": 3.0,
+            f"{scope}/num_turns/max": 3.0,
+            f"{scope}/num_turns_count": 1.0,
+            f"{scope}/num_turns_missing_count": 0.0,
+        }
+    )
     assert stats_tracker.export_all(reduce_group=None) == pytest.approx(
         expected_metrics
     )
@@ -376,10 +389,10 @@ async def test_invalid_prm_export_does_not_consume_trajectory(proxy_factory, inv
 
 
 @pytest.mark.asyncio
-async def test_overlapping_exports_score_once_and_preserve_reused_session(
+async def test_overlapping_exports_score_once_and_preserve_recreated_hitl_session(
     proxy_factory,
 ):
-    """An awaiting export owns its old session, not a new session with the same ID."""
+    """An awaiting export must preserve a recreated HITL session."""
     entered, release = asyncio.Event(), asyncio.Event()
 
     class Scorer(_RewardScorer):
@@ -391,16 +404,19 @@ async def test_overlapping_exports_score_once_and_preserve_reused_session(
     scorer = Scorer()
     client, store = await proxy_factory([scorer])
     async with client:
-        sid = _add_session(store, "reused", [_interaction("first")])
+        session = store.get_or_create_hitl_session()
+        sid = session.session_id
+        interaction = _interaction("first")
+        session.active_completions[interaction.interaction_id] = interaction
+        session.set_reward(interaction.interaction_id, interaction.reward)
         pending = asyncio.create_task(_export(client, [sid]))
         try:
             await asyncio.wait_for(entered.wait(), timeout=2)
             repeated = await _export(client, [sid])
             assert repeated.json()["traj"] == {}
             assert repeated.json()["prm_stats"]["turns"] == []
-            new_sid, _ = store.start_session("reused")
-            assert new_sid == sid
-            replacement = store.get_session(new_sid)
+            replacement = store.get_or_create_hitl_session()
+            assert replacement is not session
         finally:
             release.set()
         first = await asyncio.wait_for(pending, timeout=2)

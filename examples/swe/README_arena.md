@@ -83,10 +83,56 @@ Workers source the file again, so remove unrelated deployment settings from it.
 For one Stream, set `ARENA_STREAM_ID`. For multiple Streams, edit the literal
 `econfig.arena_streams` entries in `arena_multi_stream.yaml` and select that config. Pin
 each Stream's actual Harness and reward key/version. Every group of `n_samples` uses one
-Stream. The default epoch interleaves all source rows without replacement; a positive
+Stream. The base mixture interleaves all source rows; a positive
 `arena_mixture_epoch_size` selects a weighted subset, must not exceed the union, and
-must be divisible by the training batch size. Rejection can change the mixture that
-actually reaches training.
+must be divisible by the training batch size.
+
+Multi-Stream training with the v1 single-controller rollout path automatically
+compensates for rejected rollout groups at dispatch time. Each rejected group creates
+one replacement debt in its Stream. The controller prioritizes the largest unreserved
+debt, draws the next prompt from that Stream, and reserves the debt while the
+replacement is queued or running. Successful replacements settle debt; rejected
+replacements release the reservation for another attempt. Worker failures and timeouts
+use the same replacement policy. For example, three rejected groups from A and one from
+B trigger three A replacements and one B replacement, without advancing the base mixture
+schedule for those extra draws.
+
+After at most `train_dataset.batch_size` consecutive replacements, the controller admits
+one normal base draw. This keeps healthy Streams reachable when another Stream
+continually rejects. All unpaid debt is retained, and this dispatch counter persists
+across training batches and checkpoints; it does not constrain training batch contents.
+
+Base and replacement draws share an independent cursor per Stream. Exhausted Streams
+cycle and reshuffle if `train_dataset.shuffle` is enabled. With replacements, a nominal
+epoch may therefore revisit prompts; its configured training-step count and base Stream
+proportions remain unchanged. The policy compensates the existing mixture, including
+dataset sizes and `sampling_weight`; it does not redefine these weights as strict
+per-batch quotas. Accepted results still enter training in arrival order (or the
+configured deterministic order), so a fast Stream need not wait for a slow one and
+individual batches may have different proportions.
+
+The Qwen Flash Next training entrypoint uses the same compensation wrapper. For this
+entrypoint, `QWEN_EQUAL_STREAM_SAMPLING=1` optionally assigns the same number of base
+draws to every Stream, rounding the largest Stream size up to a multiple of
+`train_dataset.batch_size`. This changes the nominal epoch length and cycles smaller
+Streams without deleting source rows. It overrides the base mixture proportions;
+replacement draws still follow each Stream's rejection debt, and accepted training
+batches are not forced to be equal. The option is disabled by default and requires
+multi-Stream v1 single-controller training; evaluation does not apply it.
+
+Stream cursors, base schedule position, and unpaid debt are saved in the dataloader
+checkpoint. Reservations are released on recovery because queued/running tasks are not
+restored. As with existing asynchronous recovery, completed but unconsumed trajectories
+are not replayed. Checkpoints from the old flat dataloader are not compatible with the
+new Stream loader: start a new run or resume with the original unwrapped dataset. V2,
+SPMD, single-Stream training, and validation retain their ordinary dataloaders and do
+not enable this compensation.
+
+Recovery validates the exact Stream source schedule and dataloader batch size, in
+addition to Stream sizes, shuffle, and seed. Changing the mixture or enabling equal
+sampling requires a new run. Checkpoints created before source-schedule fingerprints
+were introduced are also rejected: resume them with their original implementation or
+start a new run.
 
 Before submission, extract the Stream list and validate it without launching tasks:
 
@@ -115,6 +161,347 @@ and optional `reward_transform_fn` hooks can transform it. Heterogeneous `raw` p
 are retained for audit, not parsed for training rewards. Model-attributed failures can
 retain interactions with zero reward; system and ambiguous failures are rejected. Result
 shards are written under `arena_result_dump_dir` when configured.
+
+### Pending jobs during shutdown
+
+An accepted Arena launch remains owned by its waiting workflow. If that wait is
+cancelled, times out, or raises an error, the client attempts to cancel the exact
+launched Job before releasing the workflow's proxy registration. This also runs when
+normal trainer shutdown destroys pending workflows, including while unwinding Python
+`MemoryError` or CUDA allocator OOM exceptions. Completed Arena results and their reward
+receipts are preserved. No additional cleanup job is launched.
+
+In V1, when the remaining group members cannot reach the configured minimum, AReaL
+discards the group and cancels outstanding members. With 12 samples and a minimum of 8,
+the fifth unusable result triggers cancellation. Four failures still allow the other
+eight to finish. Reaching eight successes leaves outstanding members running. If a
+launch POST is in flight, the client waits up to 10 seconds for its receipt and uses it
+to cancel the owned job.
+
+Cleanup uses the returned `job_id`, or resolves it from the exact `task_id` for older
+launch responses. It never scans or cancels by shared model name. Lookup and
+cancellation share a ten-second budget, capped by the client timeout; failures are
+logged without replacing the original workflow or training exception. Transient lookup
+and cancellation failures retry within that same budget, independently of the
+task-creation retry setting.
+
+This is in-process, best-effort cleanup. A lost launch response can leave an unknown
+Job. `ray.kill`, SIGKILL, host OOM killing, and node loss cannot execute Python cleanup.
+The RPC guard attempts cleanup on SIGTERM, but a platform kill deadline can interrupt
+it. Ray worker-death and OOM errors enter the launcher's failure/post-exit path; that
+does not prove that a dead worker's Arena jobs have been reclaimed. Guaranteed recovery
+of these cases requires service-side expiry or reconciliation.
+
+### Per-task reward metrics
+
+Arena logs aggregate and per-Stream rewards by default. To also log
+`debug/task/<data_id>/raw_reward`, add this to the training YAML.
+
+```yaml
+econfig:
+  arena_log_per_task_reward: true
+```
+
+If the field is absent from the YAML, the equivalent CLI override is
+`+econfig.arena_log_per_task_reward=true`. Each distinct dataset task adds a separate
+metric series in W&B.
+
+### Multimodal request limits
+
+Configure SGLang's item-count limits through the training YAML:
+
+```yaml
+sglang:
+  limit_mm_data_per_request:
+    image: 64
+    video: 1
+    audio: 5
+```
+
+The values apply to each inference request, including images retained in conversation
+history. Omit the field (or set it to `null`) to use the installed SGLang defaults. An
+empty mapping `{}` disables item-count validation; a zero value disallows that modality.
+Only the specified modalities are limited. Larger limits allow larger multimodal inputs
+and can increase preprocessing memory use.
+
+### Task failure metrics in W&B
+
+A pruned group counts as a rejected group. Its fixed-size pass@k and slot yields are
+omitted. Members that already reported a score retain that observation. Members
+cancelled while waiting for a score contribute no reward observation.
+
+Arena task outcomes are recorded once when each agent call finishes, before proxy
+export, zero-reward recovery, or group filtering. Rejected attempts are included when
+their rollout results are consumed to form a training batch; pending attempts belong to
+a later batch's metric window.
+
+- `rollout/task_attempt_count`: all finished agent calls, including local errors and
+  cancellations during group pruning. `rollout/task_attempt/{success,error,cancelled}`
+  are fractions of these calls. Success here means the Arena call returned a reward, not
+  that the trajectory was accepted for training.
+- `rollout/task_result_count`: calls with an observed Arena terminal status.
+  `rollout/harness_success` counts `DONE`/`OK`; `rollout/harness_error` counts
+  `HARNESS_FAILED`. `rollout/task_error` includes all failed terminal statuses, such as
+  `EVAL_FAILED`, `COLLECT_FAILED`, and `SETUP_FAILED`. These fractions and
+  `rollout/task_status/<status>` share the terminal-result denominator.
+- `rollout/harness_error/<code>` also uses the terminal-result denominator, with `OTHER`
+  for unrecognized or missing Harness outcome codes. A model failure recovered as zero
+  reward still counts once as its original task failure.
+
+Local timeouts and cancellations without a remote terminal result contribute only to the
+call metrics. Reward metrics retain their valid-export denominator, exposed as
+`rollout/reward_sample_count`; they must not be used as the task-failure denominator.
+
+Verified model-attributed Harness failures additionally record
+`rollout/harness_error/tool_call_argument_bytes_exceeded` and
+`rollout/harness_error/empty_completion`. The compatibility metric
+`rollout/harness_error/tool_call_budget_exceeded_rate` reports the same argument-budget
+cause. Their denominator includes all terminal task results, including successful ones;
+failures count even if no trainable trajectory can be exported. Unhealthy receipts and
+system failures are excluded from these model-cause numerators. Episode metadata carries
+`harness_failure_reason` when one of these causes is identified.
+
+For single-controller Arena training, the same attempt and terminal-result metrics are
+available under `rollout/stream/<name>/`, including `harness_error`, `task_error`,
+outcome codes, `task_attempt_count`, and `task_result_count`. Each Arena stream uses its
+own denominator. `<name>` is the dataset's `arena_stream_name`, falling back to
+`stream_id` for rows without a configured name.
+
+Per-Arena-stream `accepted_count`, `rejected_count`, and `group_attempt_count` count
+prompt groups consumed while forming the current batch, including failed attempts.
+`filter_rejected_count` counts only groups for which `should_accept_fn` returned false;
+missing trajectories and workflow/predicate exceptions are rejected but are not filter
+rejections. The corresponding `accepted`, `rejected`, and `filter_rejected` metrics are
+fractions of all consumed group attempts. Prefetched results remain outside this window
+until consumed. These counts also have aggregate `rollout/` counterparts.
+
+After a successful actor update, `ppo_actor/stream/<name>/` reports the same input-count
+metrics as the global `ppo_actor/` scope:
+
+| Metric           | Definition                                                                                                             |
+| ---------------- | ---------------------------------------------------------------------------------------------------------------------- |
+| `n_groups`       | Input prompt groups, including fully masked groups.                                                                    |
+| `n_seqs`         | Tensor rows; a multi-turn logical rollout can contain several rows.                                                    |
+| `n_tokens`       | All padded tensor positions, including prompt/context and padding, matching the global denominator.                    |
+| `n_valid_tokens` | Nonzero preprocessed `loss_mask` positions, excluding prompt/context, padding, and positions masked before the update. |
+
+Use `n_valid_tokens` to compare training token volume across datasets. Zero-advantage
+tokens still count; this does not measure nonzero gradient contributions or additional
+filtering inside the loss function. When all inputs have stream provenance, per-stream
+sums match the corresponding global counts. Counts sum over DP ranks once per successful
+update, without multiplying by Megatron TP/PP/CP replicas or PPO minibatches. Rejected
+or pending rollouts do not contribute. These are counts in the current metrics export
+window, not lifetime totals. These names replace the earlier `groups/rollouts/tokens`;
+logical rollout counts are not interchangeable with `n_seqs`.
+
+### Filtering groups by accuracy
+
+To reject groups with accuracy at or below 20%, as well as all-correct groups, set:
+
+```yaml
+should_accept_fn: examples.swe.filter_function.filter_by_accuracy
+should_accept_kwargs:
+  min_accuracy: 0.2
+  max_accuracy: 1.0
+  correct_reward_threshold: 0.999
+```
+
+This keeps only `0.2 < accuracy < 1.0`: one correct rollout out of five is rejected; two
+out of five are kept. Each logical rollout contributes one vote, even when it exports
+several turns. Accuracy uses `original_rewards` when present, otherwise `rewards`; a
+reward at least `1 - 1e-3` is correct by default. This is a fraction of correct
+rollouts, not the mean of fractional rewards. Rows within one logical rollout must agree
+on correctness; ambiguous split rewards raise an error.
+
+Both SWE training entrypoints, including the Qwen Arena recipe, forward
+`should_accept_kwargs` to the rollout workers in controller and SPMD modes. Override
+these YAML values directly or via CLI, for example
+`should_accept_kwargs.min_accuracy=0.4 should_accept_kwargs.max_accuracy=0.8`. This
+keeps only `0.4 < accuracy < 0.8`; both endpoints are rejected. Invalid bounds fail
+during configuration loading. Omit `should_accept_kwargs` to retain the function's
+defaults. Options require a non-null `should_accept_fn`.
+
+Bounds are exclusive for acceptance; `min_accuracy=0, max_accuracy=1` keeps only groups
+containing both correct and incorrect rollouts. The existing `filter_function` retains
+its reward-variation behavior. Rejections from the new function contribute to the
+per-stream `filter_rejected_count` described above; `filter_accuracy`,
+`rejected_by_low_accuracy`, and `rejected_by_high_accuracy` expose its decisions
+globally and per stream.
+
+### Reward components in W&B
+
+The client preserves the result envelope's `sub_scores`. Finite named entries are logged
+as `rollout/stream/<stream>/reward_sub_score/<name>`. If the verifier supplies
+`raw.reward_display.component_ids`, display labels (including Chinese labels) are
+resolved to those stable component IDs. Without that mapping, bounded printable Unicode
+names are preserved. Component IDs may contain `/` to describe nested metrics. Invalid
+or duplicate names and non-finite values are counted in
+`rollout/stream/<stream>/reward_sub_score/invalid_entries`.
+
+The adapter also reads the generic `raw.reward_observation` contract when
+`schema_version` is `1`. Component names are defined by the verifier; they are not
+restricted to a particular reward formula. Supplied finite numeric fields are logged as:
+
+| Source                           | W&B metric                                                                  |
+| -------------------------------- | --------------------------------------------------------------------------- |
+| `components.<name>.value`        | `rollout/stream/<stream>/reward_observation/components/<name>/value`        |
+| `components.<name>.weight`       | `rollout/stream/<stream>/reward_observation/components/<name>/weight`       |
+| `components.<name>.contribution` | `rollout/stream/<stream>/reward_observation/components/<name>/contribution` |
+| `components.<name>.share`        | `rollout/stream/<stream>/reward_observation/components/<name>/share`        |
+| `diagnostics.<name>`             | `rollout/stream/<stream>/reward_observation/diagnostics/<name>`             |
+
+Grader-specific sub-scores, observations, and breakdowns are recorded only under
+`rollout/stream/<stream>/` so unrelated reward formulas are not averaged together.
+Global `arena_score` and `training_score` metrics remain available. `null` or missing
+measurements are omitted, never replaced with zero or derived from other fields. For
+example, a nonlinear component may have a measured `value` but no defined `weight` or
+`contribution`. The `share` metric is the mean of the verifier's per-result shares, not
+a ratio of batch-mean contribution and batch-mean score. `reward_observation/present`,
+`valid`, and `invalid_entries` report observation coverage and malformed telemetry.
+Unsupported schemas or invalid entries cannot reject an otherwise valid rollout.
+
+These metrics describe the verifier score before any training reward transform. The
+top-level `score` remains the reward source; observations do not change the reward used
+by GRPO. Sub-scores are also included in private result audit shards. Both `raw` and
+`sub_scores` are independently omitted from audit shards when their encoded size exceeds
+`arena_result_dump_max_bytes`; presence, size, and truncation flags remain available for
+each field.
+
+For a complete decomposition, the verifier can return a private `raw.reward_breakdown`
+object with schema `arena-reward-breakdown/v1`. Arena's existing opaque `raw` field
+carries it without a control-plane schema change. Build it after the final aggregation,
+before writing `reward_result.json`:
+
+```python
+from arena_reward_breakdown import build_fine64_reward_breakdown
+
+# Bundle examples/swe/arena_reward_breakdown.py with the verifier runtime.
+# result is the full measured verifier result, not the reduced task API reply.
+result.setdefault("raw", {})["reward_breakdown"] = build_fine64_reward_breakdown(result)
+```
+
+The helper validates the current fine64 `mean80-min20-v1` measurements. Its tree
+contains these operations:
+
+```text
+total = 0.9 * rule + 0.1 * vlm
+  rule = quality * factor
+    quality = 0.8 * mean + 0.2 * minimum
+      mean = sum(normalized_part_weight * part_quality)
+        part_quality = 0.25 * layout + 0.35 * surface + 0.40 * view
+      minimum = min(part_quality); selected_part_ids records all exact ties
+    factor = retention * scene_excess
+      retention = 1 - 0.15 * anomaly_A - 0.20 * x / (0.20 + x)
+      x = max(0, local_E - 0.25)
+      scene_excess = 1 / (1 + full_scene_excess_ratio)
+  vlm = 0.25 * sum(four majority-voted visual items)
+```
+
+Each node has `name`, `operator`, and `value`; aggregation nodes have `children`. Names
+are bounded identifiers, unique among siblings. Operations are `weighted_sum`,
+`product`, `leaf`, and `terminal`. The top-level object also declares `score_mode`. An
+additive child additionally carries:
+
+| Field                    | Meaning                                                      |
+| ------------------------ | ------------------------------------------------------------ |
+| `value`                  | Measured score of this component                             |
+| `weight`                 | Effective coefficient relative to its immediate parent       |
+| `declared_weight`        | Original coefficient, or original unnormalized part weight   |
+| `contribution_to_parent` | `weight * value`                                             |
+| `share_of_parent`        | Contribution divided by the parent score; null if it is zero |
+
+Product children are factors, so they have no additive weight, contribution, or share.
+The old `semantic_h` is retained as a sub-score diagnostic; it does not participate in
+the current mean80/min20 score. Do not add parent contributions and their descendants
+together.
+
+For `RULE_ONLY_FALLBACK`, the effective top-level weights are rule=1 and VLM=0; the
+declared weights remain 0.9 and 0.1. VLM `value` is null and `excluded` is true.
+`HARD_INVALID` carries a valid terminal zero without invented component zeros;
+`RULE_UNSCORABLE` carries a terminal null. The training adapter's model-failure zero
+policy remains separate from these verifier outcomes.
+
+The existing stats/W&B pipeline records the tree under these per-stream paths:
+
+```text
+rollout/stream/<stream>/reward_breakdown/present
+rollout/stream/<stream>/reward_breakdown/valid
+rollout/stream/<stream>/reward_breakdown/mode/MIXED_90_10
+rollout/stream/<stream>/reward_breakdown/total/score
+rollout/stream/<stream>/reward_breakdown/total/rule/weight
+rollout/stream/<stream>/reward_breakdown/total/rule/contribution_to_parent
+rollout/stream/<stream>/reward_breakdown/total/vlm/share_of_parent_mean
+rollout/stream/<stream>/reward_breakdown/total/rule/quality/mean/<part>/surface/score
+rollout/stream/<stream>/reward_breakdown/total/rule/quality/mean/<part>/surface/weight
+rollout/stream/<stream>/reward_breakdown/total/rule/factor/score
+```
+
+Weights and shares use fractions, not percentages. Scalars are averaged over observed
+episodes in the consumed-rollout metric window; each component's `computed` and
+`share_computed` metrics expose missing measurements and undefined shares.
+`share_of_parent_mean` is the mean of episode shares, not the ratio of batch
+contribution sums. For aggregate contribution comparisons, compare the contribution and
+parent score metrics over the same observations. Do not mix different score modes.
+Malformed optional telemetry is omitted and counted with validity metrics; it does not
+reject an otherwise valid reward. Missing older breakdowns are reported as `present=0`
+and their existing sub-scores still log.
+
+Keep the breakdown private to grading and training. A published verifier needs a new
+immutable version to emit it; existing frozen experiments do not gain the field merely
+by updating this checkout.
+
+Structured `LLM_CONTEXT_WINDOW_EXCEEDED` agent failures are recognized by code across
+producers, including `provider_stream` and `provider_http`, with a matching native
+Harness receipt. Local context-budget outcomes additionally validate the legacy details
+or current `estimatedTokens / inputLimit / reason` format. For
+`whitebox-unified-b-areal`, the training adapter additionally reads
+`whitebox-lifecycle.json`: an explicit `BRIDGE_EXECUTION_DEADLINE` with completed
+cleanup and no existing terminal receipt or conflicting failure outcome retains valid
+interactions with reward zero. External termination, incomplete cleanup, generic process
+kills, and missing or invalid receipts remain rejected. Both recovery paths still
+require usable interactions and are vetoed by proxy system errors; they do not turn
+setup or evaluation failures into zero rewards.
+
+## Per-task reward mappings
+
+For a Stream whose tasks use different original graders, set `reward_mapping_file` in
+its Stream entry instead of `expected_reward_ref`:
+
+```yaml
+arena_streams:
+  - name: whitebox-b
+    stream_id: whitebox-b-overfit64-20261013
+    harness: whitebox-unified-b-areal@0.1.0
+    llm_protocol: chat_completions
+    reward_mapping_file: ${oc.env:EXPERIMENT_ROOT}/reward-mapping.json
+```
+
+The file must be on persistent storage visible at the same path to the controller and
+rollout workers. During preflight or training dataset setup, AReaL creates it if absent:
+it resolves each `env:<key>@<version>` using Stream `metadata.per_task_bindings` and
+published Env metadata (`source_reward_ref` or `reward_ref`, plus optional
+`harness_ref`). Conflicting sources fail before rollout. Each distinct reward and
+Harness version must be published, and references must include an exact version.
+
+When Harness bindings are present, they must cover every dataset row. An explicit
+`arena_streams[].harness` (or `harness` in a Stream file) takes priority over the task's
+pinned Harness. Without that override, the task's pinned Harness takes priority over the
+common `arena_harness` fallback. Tasks using their pinned Harness infer the LLM protocol
+from it; an explicit Stream Harness uses the Stream's `llm_protocol` when set, otherwise
+its protocol is inferred from that Harness. Snapshots without Harness bindings retain
+the Stream-level Harness and protocol behavior. Changing the explicit Stream Harness
+takes effect without rewriting the snapshot.
+
+Subsequent starts reuse the snapshot, check exact dataset coverage, verify the pinned
+versions remain published, and check declared Stream bindings for drift. An invalid or
+incomplete existing file is rejected, never regenerated automatically. Keep the same
+file when recovering; use a new run file for a changed dataset or to add Harness pins to
+an older reward-only snapshot. Each rollout validates its row against the snapshot and
+sends the task-specific `reward` and `harness` to Arena. Result audit records contain
+`expected_reward_ref` and `expected_harness`; terminal `score` processing is unchanged.
+Without `reward_mapping_file`, the existing Stream-default behavior is unchanged.
+Harness routing does not certify that a Harness forwards Session Gateway headers
+correctly; that still requires Harness-specific validation.
 
 ## Port provenance and scope
 
@@ -183,3 +570,66 @@ or adaptive thinking controls. Chat rendering uses the checkpoint's template def
 and any Harness request overrides. These differences affect training semantics; the
 profile is intended for Arena integration validation, not a claim of full recipe
 equivalence.
+
+### Externally scored artifacts
+
+For Harnesses that score an artifact and finish with an empty auxiliary response, set
+`econfig.arena_response_validation_policy: artifact_reward` explicitly. This policy
+preserves the external episode reward only for successful concat exports with PRM
+disabled. Malformed tool calls remain invalid. The default `final_response` policy still
+requires usable final text or a tool call.
+
+### Auxiliary model requests
+
+Harnesses can issue model calls such as session-title generation after solving a task.
+To keep these calls out of training trajectories, explicitly allowlist their complete
+system prompts in the normal training YAML:
+
+```yaml
+econfig:
+  arena_auxiliary_system_prompts:
+    - "Generate a session title."
+```
+
+Replace the example with the exact prompt emitted by the Harness. The default empty list
+disables exclusion. Chat Completions matches the leading system message; Responses
+matches non-empty `instructions` or a leading system message in `input`. Empty
+instructions are ignored, and additional non-empty system or developer instructions keep
+the request in training. Matching uses the effective request after session defaults are
+merged. Calls with tools, including inherited tools, remain in training; an explicit
+empty tools list can disable inherited tools. Matched tool-free calls use isolated
+interaction and failure state so they cannot replace the task's reward target.
+
+### Multiple Harnesses for one Stream
+
+Multiple `arena_streams` entries may share a `stream_id` to run the same dataset through
+different Harnesses. Give every entry a unique `name`; sampling weights, Harness
+selection, reward settings, and per-stream metrics use that logical name. Each entry
+contributes its own sampling weight even when its Stream ID is shared.
+
+## Rollout failures during training
+
+For v1 single-controller Ray training, `ArenaStreamAgentWorkflow` coordinates recovery
+across the workers of a training workflow using the shared run filesystem. The trainer
+creates and removes its coordination directory. When supplying `recovery_directory`, use
+a separate writable run directory and manage its lifetime. Local, SPMD, and v2 training
+do not opt into this policy. It recovers an outage while the trainer is alive.
+
+The Qwen 27B recipe requests 12 slots with a minimum of 8. With
+`drop_incomplete_group: false`, only usable slots contribute to reward normalization. A
+model-attributed failure with exportable interactions can contribute a zero; a missing
+resource or empty export contributes no reward. With `drop_incomplete_group: true`, one
+missing slot rejects the group. The configured dynamic filter still runs after group
+admission.
+
+An isolated resource 404 has a three-request budget including the first request. A
+transient result read keeps the known task and polls it again while service probes are
+healthy. A confirmed outage invalidates the attempt, drains owned sessions, and replays
+all slots of the same reserved prompt after recovery. With deterministic sampling, each
+replay uses fresh proxy sessions and the same derived seeds for the same task, slot and
+request index. The controller suspends the callback deadline during the outage;
+successful result reads and slot completions can renew it during replay. An idle healthy
+replay still times out. Permission, probe configuration, and unrecoverable cleanup
+errors propagate to the trainer. Gateway deployments that mask routing errors as bare
+404s must support read-only method discovery on the affected route or expose a readable
+reference result.

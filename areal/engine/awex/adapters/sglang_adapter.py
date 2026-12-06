@@ -144,6 +144,62 @@ class _PhysicalDeviceMetaServerClient:
         )
 
 
+@torch.no_grad()
+def _reapply_aiter_moe_layout(model: torch.nn.Module) -> int:
+    """Restore aiter's tile layout on unquantized MoE weights after an AWEX receive.
+
+    On ROCm with SGLANG_USE_AITER=1 and the auto MoE runner, SGLang shuffles
+    w13_weight/w2_weight once at load (UnquantizedFusedMoEMethod.
+    process_weights_after_loading). AWEX receives checkpoint-layout rows straight
+    into views of those buffers, so every expert must be shuffled again in place
+    (keeping CUDA-graph addresses). Assumes the update covered all experts.
+    """
+    try:
+        from sglang.srt.layers.moe import get_moe_runner_backend
+        from sglang.srt.layers.quantization import unquant
+    except ImportError:
+        return 0
+    if not getattr(unquant, "_use_aiter", False):
+        return 0
+    if not get_moe_runner_backend().is_auto():
+        return 0
+    from aiter.ops.shuffle import shuffle_weight
+
+    count = 0
+    for module in model.modules():
+        if not isinstance(
+            getattr(module, "quant_method", None), unquant.UnquantizedFusedMoEMethod
+        ):
+            continue
+        for name in ("w13_weight", "w2_weight"):
+            param = getattr(module, name, None)
+            if param is not None:
+                param.data.copy_(shuffle_weight(param.data, (16, 16)))
+        count += 1
+    return count
+
+
+@torch.no_grad()
+def _refresh_gemma_norm_weights(model: torch.nn.Module) -> int:
+    """Refresh fused RMSNorm buffers after AWEX bypasses SGLang weight loaders."""
+    try:
+        from sglang.srt.layers.layernorm import GemmaRMSNorm
+    except ImportError:
+        return 0
+
+    count = 0
+    for module in model.modules():
+        if not isinstance(module, GemmaRMSNorm):
+            continue
+        gemma_weight = getattr(module, "gemma_weight", None)
+        if gemma_weight is None:
+            continue
+        # Match GemmaRMSNorm._weight_loader, retaining captured graph addresses.
+        torch.add(module.weight, 1.0, out=gemma_weight)
+        count += 1
+    return count
+
+
 def _to_awex_attr_dict(value: Any) -> Any:
     """Restore recursive attribute access missing from AWEX 0.8.1 configs."""
     if isinstance(value, dict):
@@ -277,6 +333,7 @@ class AwexSGLangAdapter(AwexInferenceAdapter):
         self._legacy_instance_local_rank: int | None = None
         self._legacy_infer_params_meta = None
         self._legacy_infer_conf: dict | None = None
+        self._qwen35_fp8_receiver = None
         self._qwen4_frozen_contract = None
         self._qwen4_frozen_binder = None
         self._qwen4_parameter_identity = None
@@ -523,7 +580,13 @@ class AwexSGLangAdapter(AwexInferenceAdapter):
             )
         return self._weight_converter
 
-    def _iter_hf_params(self, rank_info: RankInfo):
+    def _iter_hf_params(
+        self,
+        rank_info: RankInfo,
+        *,
+        metadata_only: bool = False,
+        for_export: bool = False,
+    ):
         """Yield parameters in the canonical layout selected by training."""
         if self._parameter_layout == "hf":
             for name, param in self._get_model().named_parameters():
@@ -534,7 +597,17 @@ class AwexSGLangAdapter(AwexInferenceAdapter):
         converted_names: set[str] = set()
         embed_tensor: torch.Tensor | None = None
 
-        for name, param in self._get_model().named_parameters():
+        parameters = self._get_model().named_parameters()
+        if self._qwen35_fp8_receiver is not None:
+            self._qwen35_fp8_receiver.validate_storage(self._get_model())
+            parameters = (
+                self._qwen35_fp8_receiver.export_parameters()
+                if for_export
+                else self._qwen35_fp8_receiver.named_parameters(
+                    metadata_only=metadata_only
+                )
+            )
+        for name, param in parameters:
             for hf_name, hf_tensor in converter.convert_param(name, param.data):
                 converted_names.add(hf_name)
                 if hf_name == "model.embed_tokens.weight":
@@ -551,6 +624,27 @@ class AwexSGLangAdapter(AwexInferenceAdapter):
             yield "lm_head.weight", embed_tensor
 
     def _compute_legacy_local_raw_meta(self) -> dict:
+        if self._qwen35_fp8_receiver is not None:
+            # AWEX's resolver discovers parameters from the runtime model. Packed
+            # DeepGEMM scales instead describe plain receive buffers on the wire.
+            rank_info = get_sglang_rank_info(
+                self._get_model_context(), engine_rank=self._legacy_engine_rank or 0
+            )
+            return {
+                "rank_info": rank_info,
+                "model_arch_name": self._get_model_arch_name(),
+                "params_meta": [
+                    {
+                        "name": name,
+                        "numel": param.numel(),
+                        "shape": tuple(param.shape),
+                        "dtype": str(param.dtype).removeprefix("torch."),
+                    }
+                    for name, param in self._iter_hf_params(
+                        rank_info, metadata_only=True
+                    )
+                ],
+            }
         return InferParamMetaResolver._get_model_param_info(
             "sglang",
             self._scheduler.server_args,
@@ -651,8 +745,46 @@ class AwexSGLangAdapter(AwexInferenceAdapter):
         ):
             raise RuntimeError("Qwen4Exp metadata requires matching frozen contracts")
         if self._legacy_infer_params_meta is None:
+            fp8_policy = self._configure_qwen35_fp8()
             self._legacy_infer_params_meta = self._build_legacy_instance_params_meta()
+            if fp8_policy is not None:
+                fp8_policy.validate_metadata(self._legacy_infer_params_meta)
         return self._legacy_infer_params_meta
+
+    def _configure_qwen35_fp8(self):
+        from areal.engine.awex.qwen3_5_fp8 import Qwen35FP8Policy, Qwen35FP8Receiver
+
+        if self._get_model_arch_name() not in Qwen35FP8Policy.architectures:
+            return None
+        policy = Qwen35FP8Policy.from_config(self._get_awex_hf_config())
+        if policy is not None:
+            if self._dte_config.enabled:
+                raise ValueError(
+                    "Qwen3.5 FP8 AWEX requires full weight transfer; disable DTE delta transfer"
+                )
+            policy.validate_runtime(self._get_model(), self._scheduler.server_args)
+            policy.register_awex()
+            converter = self._get_weight_converter(self._build_rank_info())
+            weight_names: set[str] = set()
+            for name, parameter in self._get_model().named_parameters():
+                if name.endswith("_scale_inv"):
+                    continue
+                for canonical, tensor in converter.convert_param(name, parameter.data):
+                    if canonical.endswith("_scale_inv"):
+                        continue
+                    expected_fp8 = policy.quantizes(canonical)
+                    if expected_fp8 != (tensor.dtype == torch.float8_e4m3fn):
+                        raise ValueError(
+                            f"Qwen3.5 AWEX precision mismatch for {canonical}: got {tensor.dtype}, FP8 expected={expected_fp8}"
+                        )
+                    if expected_fp8:
+                        weight_names.add(name)
+            if self._qwen35_fp8_receiver is None:
+                self._qwen35_fp8_receiver = Qwen35FP8Receiver(
+                    self._get_model(), weight_names
+                )
+            self._qwen35_fp8_receiver.validate_storage(self._get_model())
+        return policy
 
     def get_weight_metadata(self, parameter_layout: str = "hf") -> list[ParameterMeta]:
         if self._legacy_engine_rank is not None:
@@ -665,13 +797,18 @@ class AwexSGLangAdapter(AwexInferenceAdapter):
                 f"{self._parameter_layout}, got {parameter_layout}"
             )
         self._parameter_layout = parameter_layout
+        fp8_policy = self._configure_qwen35_fp8()
+        if fp8_policy is not None and parameter_layout != "awex":
+            raise ValueError("Qwen3.5 FP8 requires the native AWEX parameter layout")
         rank_info = self._build_rank_info()
         strategy = self._build_sharding_strategy(rank_info)
         self._rank_info = rank_info
 
         metadata: list[ParameterMeta] = []
 
-        for hf_name, local_tensor in self._iter_hf_params(rank_info):
+        for hf_name, local_tensor in self._iter_hf_params(
+            rank_info, metadata_only=True
+        ):
             local_shape = tuple(local_tensor.shape)
             sharding_type, sharding_dim, num_shards = strategy.get_sharding_strategy(
                 hf_name
@@ -738,6 +875,8 @@ class AwexSGLangAdapter(AwexInferenceAdapter):
                 )
             )
 
+        if fp8_policy is not None:
+            fp8_policy.validate_metadata(metadata)
         return metadata
 
     def get_local_shard_parameters(
@@ -755,8 +894,13 @@ class AwexSGLangAdapter(AwexInferenceAdapter):
         return local_params
 
     def save_parameters(self, save_path: str, names: list[str] | None = None) -> None:
-        params = self.get_local_shard_parameters(names)
-        cpu_params = {k: v.detach().cpu().clone() for k, v in params.items()}
+        required = set(names) if names else None
+        rank_info = self._rank_info or self._build_rank_info()
+        cpu_params = {
+            name: tensor.detach().cpu().clone()
+            for name, tensor in self._iter_hf_params(rank_info, for_export=True)
+            if required is None or name in required
+        }
         torch.save(cpu_params, save_path)
 
     def randomize_parameters(self) -> None:
@@ -854,6 +998,8 @@ class AwexSGLangAdapter(AwexInferenceAdapter):
         if self._weights_update_group_gloo is None:
             raise RuntimeError("Gloo weight update group is not initialized")
 
+        if self._qwen35_fp8_receiver is not None:
+            self._qwen35_fp8_receiver.validate_storage(self._get_model())
         params = self.get_local_shard_parameters()
         recv_ops, non_contiguous_pairs, _ = nccl_build_recv_ops(
             params,
@@ -870,6 +1016,7 @@ class AwexSGLangAdapter(AwexInferenceAdapter):
         for original, contiguous in non_contiguous_pairs:
             original.copy_(contiguous)
 
+        self._finish_qwen35_fp8_update(version)
         current_platform.synchronize()
         dist.barrier(group=self._weights_update_group_gloo)
 
@@ -1099,7 +1246,7 @@ class AwexSGLangAdapter(AwexInferenceAdapter):
         )
         reader = _DeviceBoundWeightsReader(
             engine_name="sglang",
-            model=self._get_model(),
+            model=self._qwen35_fp8_receiver or self._get_model(),
             model_context=self._get_model_context(),
             infer_conf=self._legacy_infer_conf,
             engine_rank=self._legacy_engine_rank,
@@ -1128,6 +1275,8 @@ class AwexSGLangAdapter(AwexInferenceAdapter):
         """Execute one v1 native AWEX colocate reader update."""
         if not self._initialized:
             raise RuntimeError("Legacy SGLang AWEX adapter is not initialized")
+        if self._qwen35_fp8_receiver is not None:
+            self._qwen35_fp8_receiver.validate_storage(self._get_model())
         reader = self._ensure_reader()
         if self._qwen4_frozen_contract is not None:
             identity = tuple(
@@ -1140,17 +1289,36 @@ class AwexSGLangAdapter(AwexInferenceAdapter):
                 )
             reader.weight_converter.refresh_frozen_contract()
         reader.update_weights(step_id=version)
+        self._finish_qwen35_fp8_update(version)
         self._rebuild_derived_weights()
         logger.info("Legacy SGLang weight update completed: version=%d", version)
 
+    def _finish_qwen35_fp8_update(self, version: int) -> None:
+        if self._qwen35_fp8_receiver is None:
+            return
+        self._qwen35_fp8_receiver.finish_update()
+        logger.info(
+            "Qwen3.5 FP8 runtime ready: version=%d backend=%s",
+            version,
+            self._scheduler.server_args.fp8_gemm_runner_backend,
+        )
+
     def _rebuild_derived_weights(self) -> None:
         model = self._get_model()
+        reshuffled = _reapply_aiter_moe_layout(model)
+        if reshuffled:
+            logger.info(
+                "Re-applied aiter MoE weight shuffle to %d FusedMoE layers", reshuffled
+            )
         post_load_weights = getattr(model, "post_load_weights", None)
-        if post_load_weights is None:
-            return
-        post_load_weights()
-        torch.cuda.synchronize()
-        logger.info("post_load_weights() re-derived SGLang weights")
+        if post_load_weights is not None:
+            post_load_weights()
+            logger.info("post_load_weights() re-derived SGLang weights")
+        refreshed = _refresh_gemma_norm_weights(model)
+        if refreshed:
+            logger.info("Refreshed %d Gemma RMSNorm derived weight buffers", refreshed)
+        if post_load_weights is not None or refreshed:
+            torch.cuda.synchronize()
 
     def wait_for_training_offloaded(self, version: int) -> None:
         del version
@@ -1318,6 +1486,8 @@ class AwexSGLangAdapter(AwexInferenceAdapter):
         torch.cuda.synchronize()
         deserialized_weights = dict(zip(names, tensors))
 
+        if self._qwen35_fp8_receiver is not None:
+            self._qwen35_fp8_receiver.validate_storage(self._get_model())
         recv_parameters = self.get_local_shard_parameters()
 
         rank_info = self._build_rank_info()
@@ -1338,6 +1508,7 @@ class AwexSGLangAdapter(AwexInferenceAdapter):
             step_id=version,
         )
 
+        self._finish_qwen35_fp8_update(version)
         done_key = f"colocate_done_rank{paired_train_rank}_{version}"
         client.put(
             f"{kv_store_url}/weight_meta/{pair_name}/{done_key}",

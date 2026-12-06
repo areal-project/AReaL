@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 
+import getpass
 import logging.config
 import os
 import threading
@@ -56,6 +57,7 @@ LOGGER_COLORS_EXACT = {
     # Controllers - white
     "TrainController": "white",
     "RolloutController": "white",
+    "BackendRouter": "white",
     "WorkflowExecutor": "white",
     "AgentCli": "white",
     # Stats/Perf - green
@@ -120,6 +122,7 @@ LOGGER_COLORS_EXACT = {
     "ProxyUtils": "light_purple",
     "AReaL-SWEAgent": "light_purple",
     "ArenaStreamAgent": "light_purple",
+    "ArenaOpenAPIClient": "light_purple",
     "SWETrain": "light_green",
     "SWEPrefixMatcher": "light_yellow",
     # Agent Service - purple
@@ -142,6 +145,7 @@ LOGGER_COLORS_EXACT = {
     # AWEX weight exchange - cyan (compute backend)
     "AwexMegatronAdapter": "light_cyan",
     "AwexSGLangAdapter": "light_cyan",
+    "Qwen35FP8Checkpoint": "light_cyan",
     "AwexFSDPAdapter": "light_cyan",
     "MegatronResidency": "light_cyan",
     "MOPDTeacherPhase": "light_cyan",
@@ -358,6 +362,19 @@ log_config = {
     },
     "disable_existing_loggers": True,
 }
+
+
+def get_experiment_log_path(
+    experiment_name: str | None,
+    trial_name: str | None,
+    fileroot: str | None,
+) -> str:
+    """Create an experiment log directory without importing metrics backends."""
+    if not fileroot or not experiment_name or not trial_name:
+        raise ValueError("fileroot, experiment_name, and trial_name must be provided.")
+    path = f"{fileroot}/logs/{getpass.getuser()}/{experiment_name}/{trial_name}"
+    os.makedirs(path, exist_ok=True)
+    return path
 
 
 def getLogger(

@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 
+import json
 import os
 import subprocess
 import sys
@@ -35,10 +36,22 @@ from areal.infra.platforms import current_platform
 from areal.infra.utils.launcher import TRITON_CACHE_PATH
 from areal.infra.workflow_executor import WorkflowTaskResult
 from areal.utils import perf_tracer
+from areal.utils.errors import ModelExecutionTimeoutError
 from areal.utils.logging import getLogger
 from areal.utils.network import find_free_ports, format_host_for_url
+from areal.utils.sglang_image import image_request_kwargs
 
 logger = getLogger("SGLangRemote")
+
+
+def _has_isolated_device_namespace(
+    env: Mapping[str, str], gpus_per_server: int
+) -> bool:
+    visible_devices = env.get(current_platform.device_control_env_var, "")
+    return (
+        len([device for device in visible_devices.split(",") if device.strip()])
+        == gpus_per_server
+    )
 
 
 def _resolve_colocated_base_gpu_id(
@@ -64,22 +77,19 @@ def _resolve_colocated_base_gpu_id(
         return parsed
 
     device_control_env_var = current_platform.device_control_env_var
-    visible_devices = env.get(device_control_env_var, "")
-    visible_device_count = len(
-        [device for device in visible_devices.split(",") if device.strip()]
-    )
+    isolated_devices = _has_isolated_device_namespace(env, gpus_per_server)
 
     explicit_base_gpu_id = env.get("AREAL_SGLANG_BASE_GPU_ID")
     if explicit_base_gpu_id is not None:
         resolved = _nonnegative_int(explicit_base_gpu_id, "AREAL_SGLANG_BASE_GPU_ID")
-        if visible_device_count == gpus_per_server and resolved != 0:
+        if isolated_devices and resolved != 0:
             raise ValueError(
                 "AREAL_SGLANG_BASE_GPU_ID must be 0 when the worker has an "
                 f"isolated {device_control_env_var} namespace"
             )
         return resolved, "AREAL_SGLANG_BASE_GPU_ID"
 
-    if visible_device_count == gpus_per_server:
+    if isolated_devices:
         return 0, device_control_env_var
 
     slurm_local_id = env.get("SLURM_LOCALID")
@@ -93,41 +103,60 @@ def _resolve_colocated_base_gpu_id(
     )
 
 
-def _compact_image_tokens(req: ModelRequest) -> list[int]:
-    """Use one placeholder per image on the wire, preserving training token IDs.
-
-    HF processors expand an image placeholder into patch tokens. SGLang expands
-    placeholders again while processing image_data; sending expanded tokens can
-    force it to decode and retokenize the entire prompt, changing generated token
-    IDs and invalidating the context budget. Only compact when image-token runs
-    match the supplied images, leaving unknown processor formats unchanged.
-    """
-    image_token_id = getattr(req.processor, "image_token_id", None)
-    if not req.image_data or not isinstance(image_token_id, int):
-        return req.input_ids.copy()
-
-    compact_ids: list[int] = []
-    image_count = 0
-    previous_is_image = False
-    for token in req.input_ids:
-        is_image = token == image_token_id
-        if is_image and previous_is_image:
-            continue
-        if is_image:
-            image_count += 1
-        compact_ids.append(token)
-        previous_is_image = is_image
-
-    if image_count != len(req.image_data):
-        return req.input_ids.copy()
-    return compact_ids
-
-
 class SGLangBackend:
     """SGLang-specific backend implementation for remote inference."""
 
     def __init__(self) -> None:
         self._readiness_endpoint = "/health"
+
+    @staticmethod
+    def generation_error(status: int, error_body: str) -> Exception | None:
+        """Recognize SGLang's running deadline, never generic HTTP 503 errors."""
+        if status != 503:
+            return None
+        try:
+            error = json.loads(error_body)
+        except (TypeError, ValueError):
+            return None
+        if (
+            isinstance(error, dict)
+            and error.get("object") == "error"
+            and error.get("message") == "Request running timeout reached."
+            and error.get("type") == "503"
+            and type(error.get("code")) is int
+            and error["code"] == 503
+        ):
+            return ModelExecutionTimeoutError()
+        return None
+
+    @staticmethod
+    def is_generation_rejection(status: int, error_body: str) -> bool:
+        """Recognize context validation before SGLang sends to its scheduler.
+
+        Other 400s can originate after scheduling and remain uncertain. A
+        truncated or malformed error body cannot establish terminal rejection.
+        """
+        if status != 400:
+            return False
+        try:
+            payload = json.loads(error_body)
+        except (ValueError, TypeError):
+            return False
+        error = payload.get("error") if isinstance(payload, dict) else None
+        message = error.get("message") if isinstance(error, dict) else None
+        return isinstance(message, str) and (
+            message.startswith(
+                "Requested token count exceeds the model's maximum context length"
+            )
+            or message.startswith(
+                "Multimodal prompt is too long after expanding multimodal tokens. "
+                "After expanding len(req.origin_input_ids_unpadded)="
+            )
+            or (
+                message.startswith("The input (")
+                and "is longer than the model's context length (" in message
+            )
+        )
 
     @staticmethod
     def build_server_env(env: Mapping[str, str]) -> dict[str, str]:
@@ -165,12 +194,43 @@ class SGLangBackend:
             sample_params["sampling_seed"] = gconfig.seed
 
         payload = {
-            "input_ids": _compact_image_tokens(req),
+            **image_request_kwargs(req),
             "image_data": req.image_data,  # ImageObject or str
             "sampling_params": sample_params,
             "return_logprob": True,
             "stream": False,
         }
+
+        if req.video_data is not None:
+            payload["video_data"] = req.video_data
+            # Video timestamp/frame expansion starts from the compact template,
+            # while req.input_ids retains the actor's expanded training context.
+            wire_ids = req.metadata.get("sglang_video_input_ids")
+            if wire_ids is not None:
+                if (
+                    not isinstance(wire_ids, list)
+                    or not wire_ids
+                    or any(type(token) is not int or token < 0 for token in wire_ids)
+                ):
+                    raise ValueError(
+                        "sglang_video_input_ids must be nonempty token IDs"
+                    )
+                prompt_length = req.metadata.get("sglang_video_prompt_length")
+                if type(prompt_length) is not int or not 0 < prompt_length <= len(
+                    req.input_ids
+                ):
+                    raise ValueError(
+                        "sglang_video_prompt_length must identify the expanded prompt"
+                    )
+                # Partial rollout appends accepted output to req.input_ids before
+                # resubmitting. Preserve that suffix across the wire conversion.
+                payload["input_ids"] = wire_ids + req.input_ids[prompt_length:]
+
+        if gconfig.score_centering_top_k:
+            from areal.utils.score_centering import validate_sampling
+
+            validate_sampling(gconfig)
+            payload["top_logprobs_num"] = gconfig.score_centering_top_k
 
         # Add return_routed_experts to payload if set
         if req.metadata.get("return_routed_experts", False):
@@ -194,6 +254,12 @@ class SGLangBackend:
         finish_reason = meta_info["finish_reason"]
         stop_reason = finish_reason["type"]
         stop_message = finish_reason.get("message", "")
+        if (
+            stop_reason == "abort"
+            and finish_reason.get("status_code") == 503
+            and stop_message == "Request running timeout reached."
+        ):
+            raise ModelExecutionTimeoutError()
 
         # Extract routed_experts information if available
         routed_experts = meta_info.get("routed_experts", None)
@@ -223,7 +289,12 @@ class SGLangBackend:
         output_tokens = [x[1] for x in meta_info["output_token_logprobs"]]
         output_logprobs = [x[0] for x in meta_info["output_token_logprobs"]]
 
+        from areal.utils.score_centering import parse_sampler_heads
+
+        head_ids, head_logprobs = parse_sampler_heads(meta_info, output_tokens)
         return HttpGenerationResult(
+            sampler_head_ids=head_ids,
+            sampler_head_logprobs=head_logprobs,
             output_tokens=output_tokens,
             output_logprobs=output_logprobs,
             stop_reason=stop_reason,
@@ -553,20 +624,31 @@ class SGLangBackend:
         awex_transfer_rank_base = server_args.pop("_awex_transfer_rank_base", None)
         if awex_gpus_per_server is not None:
             fallback_base_gpu_id = int(server_args.get("base_gpu_id", 0))
-            awex_transfer_rank_base = fallback_base_gpu_id
             base_gpu_id, source = _resolve_colocated_base_gpu_id(
                 os.environ,
                 int(awex_gpus_per_server),
                 fallback_base_gpu_id,
             )
             server_args["base_gpu_id"] = base_gpu_id
+            if awex_transfer_rank_base is None:
+                # Isolated devices start at logical zero but retain a dense
+                # transfer offset. Otherwise follow actual worker placement:
+                # controller enumeration need not match Slurm's local order.
+                awex_transfer_rank_base = (
+                    fallback_base_gpu_id
+                    if _has_isolated_device_namespace(
+                        os.environ, int(awex_gpus_per_server)
+                    )
+                    else base_gpu_id
+                )
             logger.info(
                 "AWEX colocate base_gpu_id=%s resolved from %s "
-                "(gpus_per_server=%s, requested=%s)",
+                "(gpus_per_server=%s, requested=%s, transfer_rank_base=%s)",
                 base_gpu_id,
                 source,
                 awex_gpus_per_server,
                 fallback_base_gpu_id,
+                awex_transfer_rank_base,
             )
         cmd = SGLangConfig.build_cmd_from_args(server_args)
         _env = self.build_server_env(os.environ)
@@ -716,6 +798,19 @@ class RemoteSGLangEngine(InferenceEngine):
         return self._engine.destroy()
 
     @property
+    def route_client(self):
+        return self._engine.route_client
+
+    def configure_backend_routing(self, **kwargs) -> None:
+        self._engine.configure_backend_routing(**kwargs)
+
+    def set_sender_state(self, paused: bool, control_seq: int) -> None:
+        self._engine.set_sender_state(paused, control_seq)
+
+    async def close_backend_session(self, session_id: str) -> None:
+        await self._engine.close_backend_session(session_id)
+
+    @property
     def initialized(self) -> bool:
         return self._engine.initialized
 
@@ -772,6 +867,7 @@ class RemoteSGLangEngine(InferenceEngine):
         drop_incomplete_group: bool = False,
         min_usable_group_size: int = 1,
         reward_normalization_use_std: bool = True,
+        should_accept_kwargs: dict[str, Any] | None = None,
     ) -> int:
         """Submit a request to the inference engine."""
         return self._engine.submit(
@@ -779,6 +875,7 @@ class RemoteSGLangEngine(InferenceEngine):
             workflow=workflow,
             workflow_kwargs=workflow_kwargs,
             should_accept_fn=should_accept_fn,
+            should_accept_kwargs=should_accept_kwargs,
             group_size=group_size,
             min_usable_group_size=min_usable_group_size,
             task_id=task_id,
@@ -795,6 +892,12 @@ class RemoteSGLangEngine(InferenceEngine):
     ) -> list[dict[str, Any] | None]:
         """Wait for a specified number of requests to complete."""
         return self._engine.wait(count, timeout, raise_timeout)
+
+    def get_rollout_result(
+        self, task_id: int, timeout: float | None = None, raise_timeout: bool = True
+    ) -> dict[str, Any] | None:
+        """Transfer the trajectory and quality metrics to the rollout consumer."""
+        return self._engine.get_rollout_result(task_id, timeout, raise_timeout)
 
     def wait_for_task(
         self, task_id: int, timeout: float | None = None, raise_timeout: bool = True
@@ -846,6 +949,7 @@ class RemoteSGLangEngine(InferenceEngine):
         drop_incomplete_group: bool = False,
         min_usable_group_size: int = 1,
         reward_normalization_use_std: bool = True,
+        should_accept_kwargs: dict[str, Any] | None = None,
     ):
         """Asynchronously submit and wait until a full batch is ready."""
         return self._engine.prepare_batch(
@@ -853,6 +957,7 @@ class RemoteSGLangEngine(InferenceEngine):
             workflow=workflow,
             workflow_kwargs=workflow_kwargs,
             should_accept_fn=should_accept_fn,
+            should_accept_kwargs=should_accept_kwargs,
             group_size=group_size,
             min_usable_group_size=min_usable_group_size,
             dynamic_bs=dynamic_bs,

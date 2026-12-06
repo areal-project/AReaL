@@ -123,10 +123,14 @@ def test_final_metadata_overrides_cached_interaction_status(recorded_stats):
     assert metrics[f"{metric}/avg"] == 4
 
 
-def _generated_interaction(input_len, output_len=2, parent=None):
+def _generated_interaction(output_len=2, parent=None):
+    input_tokens = [1]
+    if parent is not None:
+        previous = parent.model_response
+        input_tokens = previous.input_tokens + previous.output_tokens + input_tokens
     return InteractionWithTokenLogpReward(
         model_response=ModelResponse(
-            input_tokens=[1] * input_len,
+            input_tokens=input_tokens,
             output_tokens=[2] * output_len,
             output_logprobs=[-0.1] * output_len,
             output_versions=[0] * output_len,
@@ -139,18 +143,13 @@ def _generated_interaction(input_len, output_len=2, parent=None):
 
 
 @pytest.mark.parametrize("http_transport", [False, True])
-def test_interaction_history_survives_tensor_fallback_and_ignores_empty_response(
+def test_interaction_history_survives_export_and_ignores_empty_response(
     recorded_stats, http_transport
 ):
-    """Raw branch turns survive reset IDs; zero-token requests add no generation."""
-    child_input_len, empty_last_response = 1, True
-    parent = _generated_interaction(1)
-    child = _generated_interaction(child_input_len, parent=parent)
-    leaf = (
-        _generated_interaction(child_input_len + 3, output_len=0, parent=child)
-        if empty_last_response
-        else child
-    )
+    """Retain branch turns through export and exclude zero-token responses."""
+    parent = _generated_interaction()
+    child = _generated_interaction(parent=parent)
+    leaf = _generated_interaction(output_len=0, parent=child)
     tensor = leaf.to_tensor_dict()
     tensor["loss_mask"].zero_()
     interactions = {"leaf": leaf}
@@ -180,7 +179,7 @@ def test_serialized_history_preserves_turns_but_uses_final_harness_status(
     recorded_stats,
 ):
     """Early turn snapshots must not freeze incomplete Harness classification."""
-    leaf = _generated_interaction(1, parent=_generated_interaction(1))
+    leaf = _generated_interaction(parent=_generated_interaction())
     restored = deserialize_interactions(serialize_interactions({"leaf": leaf}))
     OpenAIProxyWorkflow._stamp_interaction_metadata(
         restored,

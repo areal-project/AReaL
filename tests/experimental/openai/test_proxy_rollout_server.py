@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import threading
 from copy import deepcopy
 from types import SimpleNamespace
-from unittest.mock import MagicMock
+from unittest.mock import AsyncMock, MagicMock
 
 import aiohttp
 import pytest
@@ -16,6 +17,7 @@ from areal.api import ModelResponse
 from areal.experimental.openai.cache import InteractionCache
 from areal.experimental.openai.client import ContextLengthExceededError
 from areal.experimental.openai.proxy import proxy_rollout_server as srv
+from areal.experimental.openai.proxy import workflow as proxy_workflow
 from areal.experimental.openai.proxy.server import (
     SessionData,
     derive_session_gateway_api_key,
@@ -23,9 +25,12 @@ from areal.experimental.openai.proxy.server import (
     deserialize_interactions,
 )
 from areal.experimental.openai.proxy.tensor_reference import GroupTensorStoreRegistry
+from areal.experimental.openai.tool_call_parser import InvalidToolCallError
 from areal.experimental.openai.types import InteractionWithTokenLogpReward
 from areal.infra.processor_cache import ProcessorCacheRegistry
+from areal.infra.remote_inf_engine import GroupedRolloutWorkflow
 from areal.infra.rpc.serialization import deserialize_value
+from areal.infra.workflow_context import WorkflowContext
 from areal.reward.prm import BaseScorer, PRMConfig, PRMRunner
 from areal.utils import stats_tracker
 
@@ -34,6 +39,582 @@ from areal.utils import stats_tracker
 # ---------------------------------------------------------------------------
 
 _ADMIN_KEY = "test-admin-key"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("exclude_auxiliary", [False, True])
+@pytest.mark.parametrize("content_blocks", [False, True])
+async def test_auxiliary_title_cannot_replace_successful_task_reward(
+    monkeypatch, exclude_auxiliary, content_blocks
+):
+    """A reasoning-only title after a valid solve must not zero its reward."""
+    title_prompt = "Generate a session title from the completed conversation."
+    metadata = {"auxiliary_system_prompts": [title_prompt]} if exclude_auxiliary else {}
+    session = SessionData(session_id="task", metadata=metadata)
+    monkeypatch.setattr(srv, "_openai_client", object())
+    monkeypatch.setattr(srv, "_session_cache", {"task": session})
+
+    async def create_fn(messages, areal_cache, **kwargs):
+        is_title = messages[0]["content"] == title_prompt
+        key = "title" if is_title else "solve"
+        interaction = _prm_interaction(key, [1], [2], messages)
+        interaction.reward = None
+        interaction.metadata["response_parse"] = {
+            "tool_call_parse_failed": False,
+            "has_content": not is_title,
+            "has_tool_calls": False,
+        }
+        areal_cache[key] = interaction
+        return key
+
+    assert (
+        await srv._call_client_create(
+            create_fn,
+            {"messages": [{"role": "user", "content": "Write verifier.py"}]},
+            "task",
+        )
+        == "solve"
+    )
+    assert (
+        await srv._call_client_create(
+            create_fn,
+            {
+                "messages": [
+                    {
+                        "role": "system",
+                        "content": [{"type": "text", "text": title_prompt}]
+                        if content_blocks
+                        else title_prompt,
+                    }
+                ]
+            },
+            "task",
+        )
+        == "title"
+    )
+    session.completions.set_reward("solve" if exclude_auxiliary else "title", 1.0)
+    exported = session.export_interactions(
+        discount=1.0, style="concat", episode_reward=1.0
+    )
+    assert set(exported) == ({"solve"} if exclude_auxiliary else {"solve", "title"})
+    assert exported["solve"].reward == (1.0 if exclude_auxiliary else 0.0)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("with_tools", [False, True])
+async def test_auxiliary_failure_is_isolated_only_for_tool_free_matching_requests(
+    monkeypatch, with_tools
+):
+    from fastapi import HTTPException
+
+    session = SessionData(
+        session_id="task", metadata={"auxiliary_system_prompts": ["Title request"]}
+    )
+    monkeypatch.setattr(srv, "_openai_client", object())
+    monkeypatch.setattr(srv, "_session_cache", {"task": session})
+
+    async def create_fn(messages, tools=None, **kwargs):
+        raise RuntimeError("generation failed")
+
+    request = {"messages": [{"role": "system", "content": "Title request"}]}
+    if with_tools:
+        request["tools"] = [{"type": "function", "function": {"name": "solve"}}]
+    with pytest.raises(HTTPException):
+        await srv._call_client_create(create_fn, request, "task")
+    assert session.system_error is with_tools
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("exclude_auxiliary", [False, True])
+@pytest.mark.parametrize("title_shape", ["instructions", "input_system"])
+async def test_responses_auxiliary_title_preserves_task_reward(
+    monkeypatch, exclude_auxiliary, title_shape
+):
+    metadata = {"auxiliary_system_prompts": ["Title"]} if exclude_auxiliary else {}
+    session = SessionData(session_id="task", metadata=metadata)
+    monkeypatch.setattr(srv, "_session_cache", {"task": session})
+
+    async def create_fn(input, areal_cache, instructions=None, **kwargs):
+        is_title = instructions == "Title" or isinstance(input, list)
+        key = "title" if is_title else "solve"
+        messages = [{"role": "user", "content": "request"}]
+        interaction = _prm_interaction(key, [1], [2], messages)
+        interaction.reward = None
+        interaction.metadata["response_parse"] = {
+            "tool_call_parse_failed": False,
+            "has_content": not is_title,
+            "has_tool_calls": False,
+        }
+        areal_cache[key] = interaction
+        return key
+
+    monkeypatch.setattr(
+        srv,
+        "_openai_client",
+        SimpleNamespace(responses=SimpleNamespace(create=create_fn)),
+    )
+    assert await srv.responses({"input": "Write verifier.py"}, "task") == "solve"
+    title_request = (
+        {"instructions": "Title", "input": "Summarize"}
+        if title_shape == "instructions"
+        else {
+            "input": [
+                {
+                    "role": "system",
+                    "content": [{"type": "input_text", "text": "Title"}],
+                }
+            ]
+        }
+    )
+    assert await srv.responses(title_request, "task") == "title"
+    session.completions.set_reward("solve" if exclude_auxiliary else "title", 1.0)
+    exported = session.export_interactions(
+        discount=1.0, style="concat", episode_reward=1.0
+    )
+    assert set(exported) == ({"solve"} if exclude_auxiliary else {"solve", "title"})
+    assert exported["solve"].reward == (1.0 if exclude_auxiliary else 0.0)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("protocol", ["chat", "responses"])
+@pytest.mark.parametrize("disable_default_tools", [False, True])
+async def test_auxiliary_policy_checks_effective_session_tools(
+    monkeypatch, protocol, disable_default_tools
+):
+    tools = [{"type": "function", "function": {"name": "solve"}}]
+    session = SessionData(
+        session_id="task",
+        metadata={
+            "auxiliary_system_prompts": ["Title"],
+            "generation_args": {"tools": tools},
+        },
+    )
+    monkeypatch.setattr(srv, "_openai_client", object())
+    monkeypatch.setattr(srv, "_session_cache", {"task": session})
+    observed = []
+
+    async def create_fn(
+        areal_cache, messages=None, instructions=None, tools=None, **kwargs
+    ):
+        observed.append((areal_cache, tools))
+
+    request = (
+        {"messages": [{"role": "system", "content": "Title"}]}
+        if protocol == "chat"
+        else {"instructions": "Title", "input": "Summarize"}
+    )
+    if disable_default_tools:
+        request["tools"] = []
+    await srv._call_client_create(
+        create_fn, request, "task", responses_api=protocol == "responses"
+    )
+    cache, effective_tools = observed[0]
+    assert effective_tools == ([] if disable_default_tools else tools)
+    assert (cache is session.completions) is not disable_default_tools
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("with_tools", [False, True])
+async def test_responses_http_auxiliary_materializes_tools(monkeypatch, with_tools):
+    """FastAPI's lazy tools iterator must retain both emptiness and tool values."""
+    from fastapi.responses import JSONResponse
+
+    tool = {
+        "type": "function",
+        "name": "solve",
+        "parameters": {"type": "object"},
+        "strict": False,
+    }
+    session = SessionData(
+        session_id="task",
+        metadata={
+            "auxiliary_system_prompts": ["Title"],
+            "generation_args": {"tools": [tool]},
+        },
+    )
+    session.completions["solve"] = _prm_interaction("solve", [1], [2], [])
+    observed = []
+
+    async def create(input, areal_cache, tools=None, **kwargs):
+        observed.append(list(tools))
+        interaction = _prm_interaction("title", [3], [4], [])
+        interaction.reward = None
+        interaction.metadata["response_parse"] = {
+            "has_content": with_tools,
+            "has_tool_calls": False,
+            "tool_call_parse_failed": False,
+        }
+        areal_cache["title"] = interaction
+        return JSONResponse({"id": "title"})
+
+    monkeypatch.setattr(
+        srv, "_openai_client", SimpleNamespace(responses=SimpleNamespace(create=create))
+    )
+    srv._session_cache["task"] = session
+    srv._api_key_to_session["task-key"] = "task"
+    headers = {"Authorization": "Bearer task-key"}
+    async with _client() as client:
+        response = await client.post(
+            "/responses",
+            headers=headers,
+            json={
+                "model": "test",
+                "instructions": "Title",
+                "input": "Summarize",
+                "tools": [tool] if with_tools else [],
+            },
+        )
+        assert response.status_code == 200, response.text
+        rewarded = await client.post(
+            "/rl/set_reward", headers=headers, json={"reward": 1.0}
+        )
+    assert rewarded.status_code == 200
+    assert observed == [[tool] if with_tools else []]
+    exported = session.export_interactions(
+        discount=1.0, style="concat", episode_reward=1.0
+    )
+    assert set(exported) == ({"solve", "title"} if with_tools else {"solve"})
+    assert exported["title" if with_tools else "solve"].reward == 1.0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "endpoint,payload,auxiliary",
+    [
+        (
+            "/v1/chat/completions",
+            {
+                "messages": [
+                    {"role": "system", "content": "Title"},
+                    {"role": "system", "content": "Solve"},
+                ]
+            },
+            False,
+        ),
+        (
+            "/v1/chat/completions",
+            {
+                "messages": [
+                    {"role": "system", "content": "Title"},
+                    {"role": "developer", "content": "Solve"},
+                ]
+            },
+            False,
+        ),
+        (
+            "/v1/chat/completions",
+            {
+                "messages": [
+                    {"role": "system", "content": "Title"},
+                    {"role": "system", "content": ""},
+                ]
+            },
+            True,
+        ),
+        (
+            "/v1/chat/completions",
+            {
+                "messages": [
+                    {"role": "user", "content": "Solve"},
+                    {"role": "system", "content": "Title"},
+                ]
+            },
+            False,
+        ),
+        (
+            "/responses",
+            {
+                "instructions": "Title",
+                "input": [{"role": "system", "content": "Solve"}],
+            },
+            False,
+        ),
+        (
+            "/responses",
+            {
+                "instructions": "Title",
+                "input": [{"role": "developer", "content": "Solve"}],
+            },
+            False,
+        ),
+        (
+            "/responses",
+            {
+                "instructions": "",
+                "input": [
+                    {
+                        "role": "system",
+                        "content": [{"type": "input_text", "text": "Title"}],
+                    }
+                ],
+            },
+            True,
+        ),
+        (
+            "/responses",
+            {"instructions": "  ", "input": [{"role": "system", "content": "Title"}]},
+            True,
+        ),
+        ("/responses", {"input": [{"role": "system", "content": "Title"}]}, True),
+    ],
+)
+async def test_auxiliary_http_requires_one_unambiguous_instruction(
+    monkeypatch, endpoint, payload, auxiliary
+):
+    """Extra instructions retain training; empty instructions cannot hide a title."""
+    from fastapi.responses import JSONResponse
+
+    session = SessionData(
+        session_id="task", metadata={"auxiliary_system_prompts": ["Title"]}
+    )
+    session.completions["solve"] = _prm_interaction("solve", [1], [2], [])
+
+    async def create(
+        areal_cache, messages=None, input=None, instructions=None, **kwargs
+    ):
+        interaction = _prm_interaction("followup", [3], [4], [])
+        interaction.reward = None
+        interaction.metadata["response_parse"] = {
+            "has_content": not auxiliary,
+            "has_tool_calls": False,
+            "tool_call_parse_failed": False,
+        }
+        areal_cache["followup"] = interaction
+        return JSONResponse({"id": "followup"})
+
+    monkeypatch.setattr(
+        srv,
+        "_openai_client",
+        SimpleNamespace(
+            chat=SimpleNamespace(completions=SimpleNamespace(create=create)),
+            responses=SimpleNamespace(create=create),
+        ),
+    )
+    srv._session_cache["task"] = session
+    srv._api_key_to_session["task-key"] = "task"
+    headers = {"Authorization": "Bearer task-key"}
+    async with _client() as client:
+        response = await client.post(
+            endpoint, headers=headers, json={"model": "test", **payload}
+        )
+        assert response.status_code == 200
+        rewarded = await client.post(
+            "/rl/set_reward", headers=headers, json={"reward": 1.0}
+        )
+    assert rewarded.status_code == 200
+    exported = session.export_interactions(
+        discount=1.0, style="concat", episode_reward=1.0
+    )
+    assert set(exported) == ({"solve"} if auxiliary else {"solve", "followup"})
+    assert exported["solve" if auxiliary else "followup"].reward == 1.0
+
+
+@pytest.mark.asyncio
+async def test_chat_auxiliary_policy_ignores_responses_only_session_instructions(
+    monkeypatch,
+):
+    """Unsupported Responses defaults cannot hide an ordinary Chat training call."""
+    session = SessionData(
+        session_id="task",
+        metadata={
+            "auxiliary_system_prompts": ["Title"],
+            "generation_args": {"instructions": "Title"},
+        },
+    )
+    monkeypatch.setattr(srv, "_openai_client", object())
+    monkeypatch.setattr(srv, "_session_cache", {"task": session})
+
+    async def create(messages, areal_cache, temperature=1.0, top_p=1.0):
+        return areal_cache
+
+    cache = await srv._call_client_create(
+        create, {"messages": [{"role": "user", "content": "Solve task"}]}, "task"
+    )
+    assert cache is session.completions
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("default_prompt", ["Title", "Solve"])
+@pytest.mark.parametrize("request_prompt", ["Title", "Solve"])
+@pytest.mark.parametrize("use_input_system", [False, True])
+async def test_responses_http_ignores_chat_message_defaults(
+    monkeypatch, default_prompt, request_prompt, use_input_system
+):
+    """Only instructions consumed by Responses may select an auxiliary cache."""
+    from fastapi.responses import JSONResponse
+
+    session = SessionData(
+        session_id="task",
+        metadata={
+            "auxiliary_system_prompts": ["Title"],
+            "generation_args": {
+                "messages": [{"role": "system", "content": default_prompt}]
+            },
+        },
+    )
+    session.completions["previous"] = _prm_interaction("previous", [1], [2], [])
+    observed = []
+
+    async def create(input, areal_cache, instructions=None, temperature=1.0, top_p=1.0):
+        observed.append((input, instructions))
+        interaction = _prm_interaction("current", [3], [4], [])
+        interaction.reward = None
+        interaction.metadata["response_parse"] = {
+            "has_content": request_prompt != "Title",
+            "has_tool_calls": False,
+            "tool_call_parse_failed": False,
+        }
+        areal_cache["current"] = interaction
+        return JSONResponse({"id": "current"})
+
+    monkeypatch.setattr(
+        srv, "_openai_client", SimpleNamespace(responses=SimpleNamespace(create=create))
+    )
+    srv._session_cache["task"] = session
+    srv._api_key_to_session["task-key"] = "task"
+    headers = {"Authorization": "Bearer task-key"}
+    payload = (
+        {"input": [{"role": "system", "content": request_prompt}]}
+        if use_input_system
+        else {"instructions": request_prompt, "input": "task"}
+    )
+    async with _client() as client:
+        response = await client.post(
+            "/responses",
+            headers=headers,
+            json={"model": "test", **payload},
+        )
+        assert response.status_code == 200, response.text
+        rewarded = await client.post(
+            "/rl/set_reward", headers=headers, json={"reward": 1.0}
+        )
+    assert rewarded.status_code == 200
+    assert observed == [(payload["input"], payload.get("instructions"))]
+    exported = session.export_interactions(
+        discount=1.0, style="concat", episode_reward=1.0
+    )
+    auxiliary = request_prompt == "Title"
+    assert set(exported) == ({"previous"} if auxiliary else {"previous", "current"})
+    assert exported["previous" if auxiliary else "current"].reward == 1.0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("allowlist", [[], ["Title"]])
+async def test_responses_http_lazy_validation_records_system_error(
+    monkeypatch, allowlist
+):
+    """Validation before classification must preserve JSON errors and task flags."""
+    session = SessionData(
+        session_id="task", metadata={"auxiliary_system_prompts": allowlist}
+    )
+    calls = []
+
+    async def create(input, areal_cache, **kwargs):
+        calls.append(input)
+
+    monkeypatch.setattr(
+        srv, "_openai_client", SimpleNamespace(responses=SimpleNamespace(create=create))
+    )
+    srv._session_cache["task"] = session
+    srv._api_key_to_session["task-key"] = "task"
+    transport = httpx.ASGITransport(app=srv.app, raise_app_exceptions=False)
+    async with httpx.AsyncClient(
+        transport=transport, base_url="http://testserver"
+    ) as client:
+        response = await client.post(
+            "/responses",
+            headers={"Authorization": "Bearer task-key"},
+            json={
+                "model": "test",
+                "instructions": "Title",
+                "input": "task",
+                "tools": [{"type": "function", "parameters": {"type": "object"}}],
+            },
+        )
+    assert response.status_code == 500
+    assert response.headers["content-type"].startswith("application/json")
+    assert "detail" in response.json()
+    assert session.system_error
+    assert "ValidationError" in session.system_error_message
+    assert calls == []
+    assert len(session.completions) == 0
+
+
+@pytest.mark.asyncio
+async def test_auxiliary_stream_does_not_register_training_completion_alias(
+    monkeypatch,
+):
+    """Concurrent streams may only alias interactions in the real training cache."""
+    from openai.types.chat import ChatCompletionChunk
+
+    session = SessionData(
+        session_id="task", metadata={"auxiliary_system_prompts": ["Title"]}
+    )
+
+    async def create(messages, areal_cache, **kwargs):
+        key = "title" if messages[0]["role"] == "system" else "solve"
+        areal_cache[key] = _prm_interaction(key, [1], [2], messages)
+
+        async def chunks():
+            yield ChatCompletionChunk(
+                id=key,
+                created=0,
+                model="test",
+                object="chat.completion.chunk",
+                choices=[
+                    {"index": 0, "delta": {"content": key}, "finish_reason": "stop"}
+                ],
+            )
+
+        return chunks()
+
+    monkeypatch.setattr(
+        srv,
+        "_openai_client",
+        SimpleNamespace(
+            chat=SimpleNamespace(completions=SimpleNamespace(create=create))
+        ),
+    )
+    srv._session_cache["task"] = session
+    srv._api_key_to_session["task-key"] = "task"
+    async with _client() as client:
+        replies = await asyncio.gather(
+            *[
+                client.post(
+                    "/v1/chat/completions",
+                    headers={"Authorization": "Bearer task-key"},
+                    json={"model": "test", "messages": [message], "stream": True},
+                )
+                for message in [
+                    {"role": "user", "content": "Solve"},
+                    {"role": "system", "content": "Title"},
+                ]
+            ]
+        )
+    assert all(response.status_code == 200 for response in replies)
+    assert all("[DONE]" in response.text for response in replies)
+    assert set(session.completions) == {"solve"}
+    assert list(session.stream_completion_aliases.values()) == ["solve"]
+
+
+@pytest.mark.asyncio
+async def test_auxiliary_invalid_tool_call_does_not_poison_task_session(monkeypatch):
+    session = SessionData(
+        session_id="task", metadata={"auxiliary_system_prompts": ["Title request"]}
+    )
+    monkeypatch.setattr(srv, "_openai_client", object())
+    monkeypatch.setattr(srv, "_session_cache", {"task": session})
+
+    async def create_fn(messages, **kwargs):
+        raise InvalidToolCallError("invalid title output")
+
+    with pytest.raises(InvalidToolCallError):
+        await srv._call_client_create(
+            create_fn,
+            {"messages": [{"role": "system", "content": "Title request"}]},
+            "task",
+        )
+    assert "task" not in srv._session_invalid_tool_errors
 
 
 @pytest.mark.asyncio
@@ -170,8 +751,11 @@ async def test_session_generation_defaults_respect_explicit_limits(
 def _reset_server_globals(monkeypatch):
     """Reset all module-level globals before each test."""
     monkeypatch.setattr(srv, "_session_cache", {})
+    monkeypatch.setattr(srv, "_pending_backend_closes", {})
+    monkeypatch.setattr(srv, "_retired_groups", {})
     monkeypatch.setattr(srv, "_api_key_to_session", {})
     monkeypatch.setattr(srv, "_session_to_api_key", {})
+    monkeypatch.setattr(srv, "_session_invalid_tool_errors", {})
     monkeypatch.setattr(srv, "_capacity", 0)
     monkeypatch.setattr(srv, "_admin_api_key", _ADMIN_KEY)
     monkeypatch.setattr(srv, "_lock", threading.Lock())
@@ -251,6 +835,361 @@ async def test_export_restores_session_and_interaction_metadata(
     legacy_payload = response.json()["interactions"]
     legacy_payload["turn"].pop("metadata", None)
     assert deserialize_interactions(legacy_payload)["turn"].metadata == {}
+
+
+@pytest.mark.asyncio
+async def test_finalized_group_discards_unexported_sessions_only(monkeypatch):
+    """Completed exports survive while a pruned member's cache and keys are released."""
+    monkeypatch.setattr(srv, "_capacity", 5)
+    async with _client() as client:
+
+        async def start(task_id, group):
+            return await client.post(
+                "/rl/start_session",
+                headers=_admin_headers(),
+                json={
+                    "task_id": task_id,
+                    "processor_cache_group_id": group,
+                    "processor_cache_group_size": 2,
+                },
+            )
+
+        async def end(started):
+            response = await client.post(
+                "/rl/end_session",
+                headers={"Authorization": "Bearer " + started["api_key"]},
+            )
+            assert response.status_code == 200
+
+        group = "train:10:original"
+        completed = (await start("10:0", group)).json()
+        abandoned = (await start("10:1", group)).json()
+        survivor = (await start("10:1", "train:10:retry")).json()
+        for row in (completed, abandoned, survivor):
+            session = srv._session_cache[row["session_id"]]
+            item = InteractionWithTokenLogpReward(
+                messages=[{"role": "user", "content": "question"}],
+                output_message_list=[{"role": "assistant", "content": "answer"}],
+                reward=1.0,
+            )
+            item.interaction_id = "turn"
+            session.completions["turn"] = item
+            await end(row)
+
+        async def export(row):
+            response = await client.post(
+                "/export_trajectories",
+                headers=_admin_headers(),
+                json={"session_id": row["session_id"]},
+            )
+            assert response.status_code == 200
+            return deserialize_interactions(response.json()["interactions"])[
+                "turn"
+            ].reward
+
+        assert await export(completed) == 1.0
+        sid = abandoned["session_id"]
+        srv._session_invalid_tool_errors[sid] = "invalid"
+        for _ in range(2):
+            response = await client.post(
+                "/rl/end_processor_cache_group",
+                headers=_admin_headers(),
+                json={"group_id": group, "discard_sessions": True},
+            )
+            assert response.status_code == 200
+            assert sid not in srv._session_cache
+            assert sid not in srv._session_to_api_key
+            assert abandoned["api_key"] not in srv._api_key_to_session
+            assert sid not in srv._session_invalid_tool_errors
+            assert not srv._pending_backend_closes
+
+        late = await start("10:late", group)
+        assert late.status_code == 200
+        late_id = late.json()["session_id"]
+        assert srv._session_to_api_key[late_id] == late.json()["api_key"]
+        # Expire only the late member, then trigger the regular start-time sweep.
+        late_session = srv._session_cache[late_id]
+        router = SimpleNamespace(
+            route_client=MagicMock(), close_backend_session=AsyncMock()
+        )
+        monkeypatch.setattr(srv, "_engine", router)
+        monkeypatch.setattr(late_session, "_last_access_time", 0.0)
+        monkeypatch.setattr(srv, "_last_cleanup_time", 0.0)
+        assert (await start("11:0", "next-group")).status_code == 200
+        assert late_id not in srv._session_cache
+        assert late_id not in srv._session_to_api_key
+        assert late.json()["api_key"] not in srv._api_key_to_session
+        router.close_backend_session.assert_awaited_once_with(
+            late_session.backend_session_id
+        )
+        assert not srv._pending_backend_closes
+        assert srv._api_key_to_session[survivor["api_key"]] == survivor["session_id"]
+        assert await export(survivor) == 1.0
+
+
+@pytest.mark.asyncio
+async def test_group_cleanup_retries_backend_close_without_retaining_trajectory(
+    monkeypatch,
+):
+    """A transient router failure retains only the close operation, not the session."""
+    monkeypatch.setattr(srv, "_capacity", 2)
+    engine = SimpleNamespace(
+        route_client=MagicMock(),
+        close_backend_session=AsyncMock(
+            side_effect=[RuntimeError("busy"), RuntimeError("still busy"), None]
+        ),
+    )
+    monkeypatch.setattr(srv, "_engine", engine)
+    group = "interrupted-start"
+    async with _client() as client:
+        response = await client.post(
+            "/rl/start_session",
+            headers=_admin_headers(),
+            json={
+                "task_id": "prompt:0",
+                "processor_cache_group_id": group,
+                "processor_cache_group_size": 2,
+            },
+        )
+        started = response.json()
+        sid = started["session_id"]
+        session = srv._session_cache[sid]
+        for expected_status in (503, 200, 200):
+            response = await client.post(
+                "/rl/end_processor_cache_group",
+                headers=_admin_headers(),
+                json={
+                    "group_id": group,
+                    "discard_sessions": True,
+                },
+            )
+            assert response.status_code == expected_status
+            assert session.is_completed
+            assert sid not in srv._session_cache
+            assert started["api_key"] not in srv._api_key_to_session
+            if expected_status == 503:
+                # The next regular sweep retries the close even before session TTL.
+                monkeypatch.setattr(srv, "_last_cleanup_time", 0)
+                other = await client.post(
+                    "/rl/start_session",
+                    headers=_admin_headers(),
+                    json={"task_id": "other"},
+                )
+                assert other.status_code == 200
+                assert engine.close_backend_session.await_count == 2
+                assert srv._pending_backend_closes == {
+                    session.backend_session_id: group
+                }
+            else:
+                assert not srv._pending_backend_closes
+    assert [call.args for call in engine.close_backend_session.await_args_list] == [
+        (session.backend_session_id,)
+    ] * 3
+
+
+@pytest.mark.asyncio
+async def test_export_in_progress_cannot_recreate_finalized_group(monkeypatch):
+    """A late scoring reply cannot revive discarded tensor or session state."""
+    group = "interrupted-export"
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def score(interactions, *args, **kwargs):
+        entered.set()
+        await release.wait()
+        return interactions
+
+    monkeypatch.setattr(srv, "_prm_runner", object())
+    monkeypatch.setattr(srv, "_score_prm_branches", score)
+    session = SessionData("old", processor_cache_group_id=group)
+    session.completions["turn"] = _prm_interaction("turn", [1], [2], [])
+    session.finish()
+    srv._session_cache["old"] = session
+    async with _client() as client:
+        export = asyncio.create_task(
+            client.post(
+                "/export_trajectories",
+                headers=_admin_headers(),
+                json={
+                    "session_id": "old",
+                    "supports_shared_tensor_references": True,
+                },
+            )
+        )
+        try:
+            await asyncio.wait_for(entered.wait(), 2)
+            finalized = await client.post(
+                "/rl/end_processor_cache_group",
+                headers=_admin_headers(),
+                json={
+                    "group_id": group,
+                    "discard_sessions": True,
+                },
+            )
+            assert finalized.status_code == 200
+        finally:
+            release.set()
+            response = await asyncio.wait_for(export, 2)
+    assert response.status_code == 410
+    with pytest.raises(KeyError):
+        srv._group_tensor_store_registry.fetch(group, [])
+
+
+@pytest.mark.asyncio
+async def test_grouped_rollout_retires_the_attempt_used_by_its_members(monkeypatch):
+    proxy = proxy_workflow.OpenAIProxyWorkflow(
+        mode="inline", agent=SimpleNamespace(run=AsyncMock())
+    )
+    groups = []
+
+    async def member(engine, data):
+        groups.append(
+            proxy._processor_cache_group_id(proxy_workflow.workflow_context.get())
+        )
+        return None
+
+    monkeypatch.setattr(proxy, "arun_episode", member)
+    monkeypatch.setattr(
+        proxy_workflow.workflow_context, "get_aiohttp_session", AsyncMock()
+    )
+    send = AsyncMock()
+    monkeypatch.setattr(proxy_workflow, "post_json_with_retry", send)
+    proxy_workflow.workflow_context.set(WorkflowContext(task_id=7, attempt_id="retry"))
+    await GroupedRolloutWorkflow(proxy, 2, MagicMock()).arun_episode(None, {})
+
+    assert groups == ["attempt:train:7:retry"] * 2
+    send.assert_awaited_once()
+    retirement = send.await_args.kwargs["payload"]
+    assert retirement.group_id == groups[0]
+    assert retirement.retire_sessions
+
+
+@pytest.mark.asyncio
+async def test_cancelling_finalizer_drains_one_group_cleanup(monkeypatch):
+    """Repeated parent cancellation must still deliver the owned group's finalizer."""
+    group_id = "draining"
+    context = WorkflowContext(task_id=7, group_size=2, group_execution_id=group_id)
+    proxy = proxy_workflow.OpenAIProxyWorkflow(
+        mode="inline", agent=AsyncMock(run=AsyncMock()), admin_api_key=_ADMIN_KEY
+    )
+    srv._session_cache["leftover"] = SessionData(
+        "leftover", processor_cache_group_id=group_id
+    )
+    started, release = asyncio.Event(), asyncio.Event()
+    async with _client() as client:
+
+        async def post(session, *, url, payload, headers):
+            started.set()
+            await release.wait()
+            response = await client.post(
+                url, json=payload.model_dump(), headers=headers
+            )
+            response.raise_for_status()
+
+        send = AsyncMock(side_effect=post)
+        monkeypatch.setattr(proxy_workflow, "post_json_with_retry", send)
+        monkeypatch.setattr(
+            proxy_workflow.workflow_context,
+            "get_aiohttp_session",
+            AsyncMock(return_value=client),
+        )
+        task = asyncio.create_task(proxy._afinalize_processor_cache_group(context))
+        try:
+            await asyncio.wait_for(started.wait(), 2)
+            task.cancel()
+            await asyncio.sleep(0)
+            task.cancel()
+        finally:
+            release.set()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(task, 2)
+    send.assert_awaited_once()
+    assert "leftover" not in srv._session_cache
+
+
+@pytest.mark.asyncio
+async def test_group_finalizer_bounds_retry_time_and_discards_local_tensors(
+    monkeypatch,
+):
+    """A stalled proxy must release the caller and its local tensor cache."""
+    proxy = proxy_workflow.OpenAIProxyWorkflow(
+        mode="inline", agent=SimpleNamespace(run=AsyncMock())
+    )
+    context = WorkflowContext(group_size=2, group_execution_id="stalled")
+    cancelled = asyncio.Event()
+    release = asyncio.Event()
+
+    async def stalled_post(*args, **kwargs):
+        try:
+            await release.wait()
+        except asyncio.CancelledError:
+            cancelled.set()
+            raise
+
+    monkeypatch.setattr(proxy_workflow, "_GROUP_FINALIZE_TIMEOUT_SECONDS", 0.02)
+    monkeypatch.setattr(
+        proxy_workflow.workflow_context, "get_aiohttp_session", AsyncMock()
+    )
+    monkeypatch.setattr(proxy_workflow, "post_json_with_retry", stalled_post)
+    discard = MagicMock()
+    monkeypatch.setattr(proxy._shared_tensor_resolver, "discard", discard)
+
+    finalizer = asyncio.create_task(proxy._afinalize_processor_cache_group(context))
+    try:
+        done, _ = await asyncio.wait({finalizer}, timeout=1)
+        assert finalizer in done
+        with pytest.raises(TimeoutError):
+            await finalizer
+        assert cancelled.is_set()
+        discard.assert_called_once_with("stalled")
+    finally:
+        release.set()
+        await asyncio.gather(finalizer, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cancel", [False, True], ids=["active", "cancelled"])
+async def test_group_finalizer_failure_respects_parent_cancellation(
+    monkeypatch, cancel
+):
+    """A cleanup error must not release completed trajectories from a cancelled group."""
+    started, release = asyncio.Event(), asyncio.Event()
+    rpc_error = RuntimeError("proxy unavailable")
+    proxy = proxy_workflow.OpenAIProxyWorkflow(
+        mode="inline", agent=SimpleNamespace(run=AsyncMock())
+    )
+
+    async def finalize(*args, **kwargs):
+        started.set()
+        await release.wait()
+        raise rpc_error
+
+    async def finished_member(engine, data):
+        index = proxy_workflow.workflow_context.get().sample_idx
+        return {str(index): InteractionWithTokenLogpReward(reward=float(index))}
+
+    monkeypatch.setattr(proxy, "arun_episode", finished_member)
+    monkeypatch.setattr(proxy_workflow, "post_json_with_retry", finalize)
+    monkeypatch.setattr(
+        proxy_workflow.workflow_context, "get_aiohttp_session", AsyncMock()
+    )
+    group = GroupedRolloutWorkflow(proxy, 2, MagicMock(), min_usable_group_size=2)
+    task = asyncio.create_task(group.arun_episode(None, {}))
+    try:
+        await asyncio.wait_for(started.wait(), 2)
+        if cancel:
+            task.cancel()
+            await asyncio.sleep(0)
+        release.set()
+        if cancel:
+            with pytest.raises(asyncio.CancelledError) as caught:
+                await asyncio.wait_for(task, 2)
+            assert caught.value.__cause__ is rpc_error
+        else:
+            assert set(await asyncio.wait_for(task, 2)) == {"0", "1"}
+    finally:
+        release.set()
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
 
 
 class _Request:
@@ -696,6 +1635,9 @@ class TestEndSessionInteractionCount:
         [
             ("local_context", True),
             ("backend_context", True),
+            ("backend_multimodal_context", True),
+            ("backend_multimodal_500", False),
+            ("backend_multimodal_other_400", False),
             ("backend_other_400", False),
             ("backend_500", False),
         ],
@@ -709,6 +1651,14 @@ class TestEndSessionInteractionCount:
             "207963 tokens from the input messages and 54189 tokens for the "
             "completion."
         )
+        if failure in ("backend_multimodal_context", "backend_multimodal_500"):
+            message = (
+                "Multimodal prompt is too long after expanding multimodal tokens. "
+                "After expanding len(req.origin_input_ids_unpadded)=131070 "
+                "=> 131070 >= 131066."
+            )
+        elif failure == "backend_multimodal_other_400":
+            message = "Multimodal image decoding failed"
 
         async def fail_create(*, areal_cache, **_kwargs):
             del areal_cache
@@ -724,7 +1674,9 @@ class TestEndSessionInteractionCount:
                     real_url="http://backend.invalid/generate"
                 ),
                 history=(),
-                status=500 if failure == "backend_500" else 400,
+                status=(
+                    500 if failure in ("backend_500", "backend_multimodal_500") else 400
+                ),
                 message="Bad Request. Response body: "
                 + json.dumps({"error": {"message": backend_message}}),
             )
@@ -897,6 +1849,69 @@ class TestEndSessionInteractionCount:
             "type": "context_length_exceeded",
             "message": "prompt exceeds context window",
         }
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("stream", [False, True])
+    async def test_anthropic_invalid_tool_call_rejects_retries(
+        self, monkeypatch, stream
+    ):
+        generation_count = 0
+
+        async def invalid_tool_create(*, areal_cache, **_kwargs):
+            nonlocal generation_count
+            del areal_cache
+            generation_count += 1
+            raise InvalidToolCallError("model emitted malformed tool JSON")
+
+        monkeypatch.setattr(
+            srv,
+            "_openai_client",
+            SimpleNamespace(
+                chat=SimpleNamespace(
+                    completions=SimpleNamespace(create=invalid_tool_create)
+                )
+            ),
+        )
+        monkeypatch.setattr(
+            srv,
+            "_translate_anthropic_to_openai_request",
+            lambda _request: {
+                "model": "areal",
+                "messages": [{"role": "user", "content": "call a tool"}],
+            },
+        )
+        monkeypatch.setattr(srv, "_capacity", 1)
+
+        async with _client() as client:
+            start = await client.post(
+                "/rl/start_session",
+                headers=_admin_headers(),
+                json={"task_id": "invalid-tool"},
+            )
+            assert start.status_code == 200
+            headers = {"Authorization": f"Bearer {start.json()['api_key']}"}
+            request = {
+                "model": "areal",
+                "messages": [{"role": "user", "content": "call a tool"}],
+                "stream": stream,
+            }
+            first = await client.post("/v1/messages", headers=headers, json=request)
+            retry = await client.post("/v1/messages", headers=headers, json=request)
+            cross_endpoint_retry = await client.post(
+                "/v1/chat/completions", headers=headers, json=request
+            )
+            ended = await client.post("/rl/end_session", headers=headers, json={})
+
+        for response in (first, retry, cross_endpoint_retry):
+            assert response.status_code == 422
+            assert response.headers["x-should-retry"] == "false"
+            assert response.json()["error"] == {
+                "type": "invalid_request_error",
+                "code": "invalid_tool_json",
+                "message": "model emitted malformed tool JSON",
+            }
+        assert generation_count == 1
+        assert ended.json()["invalid_tool_json"] is True
 
 
 def test_setup_openai_client_loads_and_passes_vlm_processor(monkeypatch):

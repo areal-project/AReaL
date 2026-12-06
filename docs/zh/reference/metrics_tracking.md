@@ -391,6 +391,16 @@ logprob 所描述的分布。
 NaN，不将无效比较误报成零。 掩码之外的 padding 不参与此比例，也不会污染尾部指标。 `kl_k3_overflow_fraction` 记录有限输入差值经
 float64 `expm1` 后仍溢出的比例。
 
+开启 IcePop 掩码后，可以在 `ppo_actor/update/` 下对照同一次 forward 的两组 token 均值。 过滤前统计进入 IcePop 的
+token，已应用启用的策略版本掩码和 M2 掩码。过滤后只统计 IcePop 保留的 token。
+
+| 比较的 logp                                      | IcePop 过滤前                   | IcePop 过滤后                          |
+| ------------------------------------------------ | ------------------------------- | -------------------------------------- |
+| 当前 actor 与 old policy                         | `logp_abs_diff/avg`             | `logp_abs_diff_masked/avg`             |
+| IcePop 使用的 proximal policy 与 behavior policy | `prox_behave_logp_abs_diff/avg` | `prox_behave_logp_abs_diff_masked/avg` |
+
+如果该步所有有效 token 都被过滤，过滤后的指标在该步没有数据点。
+
 `ppo_actor/advantage_{positive,negative,zero}_fraction` 基于塑形后的输入 advantage 和 batch loss
 mask，统计位置在 **M2/rejection 过滤之前**。它表示 token 占比，不表示任务成功率或梯度符号。 GSPO 还可能在 loss 内对 advantage
 做序列聚合。
@@ -403,6 +413,12 @@ checkpoint 版本：actor 和 rollout 在 PPO 更新后一起升版， 这不是
 的原有近端策略近似。统计总体在 **M2/rejection 过滤之前**，每次 `_ppo_update` 计一次，与 minibatch forward 次数无关。
 `n_valid_generated_tokens` 累加这部分 token 观测；不同 update 重用同一轨迹仍会重复计数。 没有有效 token
 时省略均值和极值，不填充为零。
+
+`ppo_actor/update/version_stats/age_{0..16}_fraction` 统计各 policy version 年龄的监督 token
+比例；年龄等于当前 actor 版本减去该 token 对齐到预测位置后的生成版本。`age_gt_16_fraction` 汇总年龄大于 16 的
+token，`invalid_version_fraction` 统计负版本，`future_version_fraction` 统计比当前 actor 更新的版本。分母是
+**过滤前**的全部监督 token，不含 prompt 和 padding；各桶互斥，分母非零时比例之和为 1。先跨 worker 汇总 token
+计数，再计算比例，不平均各 worker 的比例。没有监督 token 时省略这些指标。
 
 新增诊断使用 `stat_compact`：每个指标在每个 batch 仅保留四个 float64 标量（掩码和、数量、最小、最大） 直到 export，避免原先约 106
 字节/padded token 的诊断张量长期留存。已有 PPO 指标仍有自身的全量张量， 诊断计算过程中也会临时分配逐 token

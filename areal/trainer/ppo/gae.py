@@ -9,6 +9,7 @@ from typing import Any
 import torch
 
 from areal.trainer.ppo.lambda_fn import GAELambdaContext
+from areal.trainer.ppo.turn_utils import turn_start_mask, validate_turn_ids
 
 
 def _compute_token_level_gae(
@@ -45,49 +46,6 @@ def _compute_token_level_gae(
     return advantages, advantages + values
 
 
-def _validate_turn_ids(loss_mask: torch.Tensor, turn_ids: torch.Tensor) -> None:
-    """Validate token-aligned turn IDs without synchronizing GPU hot paths."""
-    if turn_ids.shape != loss_mask.shape:
-        raise ValueError(
-            f"turn_ids must have shape {loss_mask.shape}, got {turn_ids.shape}"
-        )
-    if turn_ids.device != loss_mask.device:
-        raise ValueError(
-            "turn_ids and loss_mask must be on the same device, got "
-            f"{turn_ids.device} and {loss_mask.device}"
-        )
-    integral_dtypes = {
-        torch.uint8,
-        torch.int8,
-        torch.int16,
-        torch.int32,
-        torch.int64,
-    }
-    if turn_ids.dtype not in integral_dtypes:
-        raise ValueError(f"turn_ids must use an integer dtype, got {turn_ids.dtype}")
-
-    valid_token_mask = loss_mask.bool()
-    torch._assert_async(
-        torch.all(~valid_token_mask | (turn_ids >= 0)),
-        "turn_ids must be non-negative at every active loss token",
-    )
-    torch._assert_async(
-        torch.all(~valid_token_mask | (turn_ids < loss_mask.shape[1])),
-        "turn_ids at active loss tokens must be smaller than the sequence length",
-    )
-
-    # Prompt/tool gaps use -1 and do not reset ordering. Comparing each active
-    # ID with the cumulative maximum detects a turn that moves backwards.
-    active_turn_ids = torch.where(
-        valid_token_mask, turn_ids, torch.full_like(turn_ids, -1)
-    )
-    running_max = torch.cummax(active_turn_ids, dim=1).values
-    torch._assert_async(
-        torch.all(~valid_token_mask | (turn_ids >= running_max)),
-        "turn_ids at active loss tokens must be temporally nondecreasing",
-    )
-
-
 def _compute_turn_level_gae(
     rewards: torch.Tensor,
     values: torch.Tensor,
@@ -103,8 +61,10 @@ def _compute_turn_level_gae(
     ``bootstrap_values`` contains each trajectory's value at its final valid token,
     independent of the padded batch width.
     """
-    _validate_turn_ids(loss_mask, turn_ids)
+    validate_turn_ids(loss_mask, turn_ids)
     bs, max_seqlen = rewards.shape
+    if max_seqlen == 0:
+        return torch.zeros_like(values, dtype=torch.float32), values
     valid_token_mask = loss_mask.bool()
     safe_turn_ids = torch.clamp(turn_ids.long(), min=0, max=max_seqlen - 1)
 
@@ -194,14 +154,7 @@ def _build_gae_lambda_context(
     effective_token_lengths = valid_token_mask.sum(dim=1)
 
     if turn_ids is not None:
-        _validate_turn_ids(loss_mask, turn_ids)
-        max_seqlen = loss_mask.shape[1]
-        safe_turn_ids = torch.clamp(turn_ids.long(), min=0, max=max_seqlen - 1)
-        tokens_per_turn = torch.zeros_like(safe_turn_ids)
-        tokens_per_turn.scatter_add_(
-            dim=1, index=safe_turn_ids, src=valid_token_mask.long()
-        )
-        turn_counts = (tokens_per_turn > 0).sum(dim=1)
+        turn_counts = turn_start_mask(loss_mask, turn_ids).sum(dim=1)
     else:
         if gae_timestep_unit == "turn":
             raise ValueError(
@@ -231,6 +184,8 @@ def compute_gae_lambda(
     if isinstance(gae_lambda, (int, float)) and not isinstance(gae_lambda, bool):
         if not math.isfinite(gae_lambda):
             raise ValueError(f"Static gae_lambda must be finite, got {gae_lambda}")
+        if not 0.0 <= gae_lambda <= 1.0:
+            raise ValueError(f"Static gae_lambda must be in [0, 1], got {gae_lambda}")
         return float(gae_lambda)
     if callable(gae_lambda):
         context = _build_gae_lambda_context(
@@ -263,5 +218,9 @@ def compute_gae_lambda(
     torch._assert_async(
         torch.all(torch.isfinite(gae_lambda)),
         "gae_lambda function returned a non-finite value",
+    )
+    torch._assert_async(
+        torch.all((gae_lambda >= 0.0) & (gae_lambda <= 1.0)),
+        "gae_lambda function values must be in [0, 1]",
     )
     return gae_lambda.detach().float()

@@ -1,9 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import gc
+import sys
 import threading
 from concurrent.futures import ThreadPoolExecutor
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
 
 import pytest
 import torch
@@ -159,6 +160,123 @@ def test_memory_transitions_are_idempotent(monkeypatch):
     ]
 
 
+@pytest.mark.parametrize("separate_updater", [False, True])
+@pytest.mark.parametrize("frozen_visual", [False, True])
+def test_successful_flush_reencodes_images_after_weight_update(
+    monkeypatch, separate_updater, frozen_visual
+):
+    import sys
+
+    embeddings = {}
+    monkeypatch.setitem(
+        sys.modules,
+        "sglang.srt.managers.mm_utils",
+        SimpleNamespace(embedding_cache=embeddings),
+    )
+    flush_calls = []
+    owner = SimpleNamespace(
+        release_memory_occupation=lambda request: None,
+        resume_memory_occupation=lambda request: None,
+    )
+
+    def flush_cache(empty_cache=True):
+        flush_calls.append(empty_cache)
+        return True
+
+    owner.flush_cache = flush_cache
+    scheduler = SimpleNamespace(flush_cache=flush_cache)
+    if separate_updater:
+        scheduler.weight_updater = owner
+    else:
+        scheduler = owner
+    scheduler._request_dispatcher = SimpleNamespace(_mapping={"flush": flush_cache})
+    plugin = AwexSchedulerPlugin(scheduler)
+    plugin._visual_embeddings_frozen = frozen_visual
+    plugin._patch_memory_transitions()
+    patched_flush = scheduler.flush_cache
+    plugin._patch_memory_transitions()
+    assert scheduler.flush_cache is patched_flush
+
+    version = 0
+    encodes = []
+
+    def image_embedding():
+        if "same-image" not in embeddings:
+            encodes.append(version)
+            embeddings["same-image"] = version
+        return embeddings["same-image"]
+
+    assert image_embedding() == 0
+    version = 59
+    assert image_embedding() == 0
+    assert scheduler._request_dispatcher._mapping["flush"](empty_cache=False)
+    # First synchronization establishes the actor's frozen checkpoint too.
+    assert embeddings == {}
+    assert image_embedding() == 59
+    version = 100
+    assert scheduler.flush_cache(empty_cache=False)
+    if frozen_visual:
+        assert embeddings == {"same-image": 59}
+        assert image_embedding() == 59
+        assert encodes == [0, 59]
+    else:
+        assert embeddings == {}
+        assert image_embedding() == 100
+        assert encodes == [0, 59, 100]
+    assert flush_calls == [False, False]
+    assert owner.flush_cache is scheduler.flush_cache
+
+
+@pytest.mark.parametrize("raises", [False, True])
+def test_unsuccessful_flush_preserves_image_embeddings(monkeypatch, raises):
+    import sys
+
+    embeddings = {"same-image": object()}
+    before = embeddings.copy()
+    monkeypatch.setitem(
+        sys.modules,
+        "sglang.srt.managers.mm_utils",
+        SimpleNamespace(embedding_cache=embeddings),
+    )
+
+    def flush_cache():
+        if raises:
+            raise RuntimeError("flush failed")
+        return False
+
+    scheduler = SimpleNamespace(
+        release_memory_occupation=lambda request: None,
+        resume_memory_occupation=lambda request: None,
+        flush_cache=flush_cache,
+    )
+    AwexSchedulerPlugin(scheduler)._patch_memory_transitions()
+
+    if raises:
+        with pytest.raises(RuntimeError, match="flush failed"):
+            scheduler.flush_cache()
+    else:
+        assert scheduler.flush_cache() is False
+    assert embeddings == before
+
+
+def test_successful_flush_accepts_uninitialized_image_cache(monkeypatch):
+    import sys
+
+    monkeypatch.setitem(
+        sys.modules,
+        "sglang.srt.managers.mm_utils",
+        SimpleNamespace(embedding_cache=None),
+    )
+    scheduler = SimpleNamespace(
+        release_memory_occupation=lambda request: None,
+        resume_memory_occupation=lambda request: None,
+        flush_cache=lambda: True,
+    )
+    AwexSchedulerPlugin(scheduler)._patch_memory_transitions()
+
+    assert scheduler.flush_cache() is True
+
+
 def test_tms_hook_mode_stays_preload_after_initialization(monkeypatch):
     import sys
 
@@ -231,12 +349,57 @@ def test_awex_weight_update_runs_without_grad_tracking():
     instance = object.__new__(AwexSGLangAdapter)
     instance._initialized = True
     instance._qwen4_frozen_contract = None
+    instance._qwen35_fp8_receiver = None
     instance._ensure_reader = lambda: reader
     instance._rebuild_derived_weights = lambda: None
 
     AwexSGLangAdapter.update_weights(instance, 1)
 
     assert grad_modes == [False]
+
+
+@pytest.mark.parametrize("has_post_load", [False, True])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_awex_update_refreshes_gemma_buffer_in_place(monkeypatch, has_post_load, dtype):
+    """Raw receives must update fused norm values without replacing graph buffers."""
+    import areal.engine.awex.adapters.sglang_adapter as adapter
+
+    class GemmaRMSNorm(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.weight = torch.nn.Parameter(torch.zeros(8, dtype=dtype))
+            self.register_buffer("gemma_weight", torch.ones(8, dtype=dtype))
+
+    layernorm = ModuleType("sglang.srt.layers.layernorm")
+    layernorm.GemmaRMSNorm = GemmaRMSNorm
+    monkeypatch.setitem(sys.modules, layernorm.__name__, layernorm)
+    monkeypatch.setattr(adapter, "_reapply_aiter_moe_layout", lambda model: 0)
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda: None)
+    model = torch.nn.Sequential(GemmaRMSNorm(), torch.nn.Linear(8, 8, dtype=dtype))
+    if has_post_load:
+        # Recompute after model hooks, even when a hook changes the source weight.
+        model.post_load_weights = lambda: model[0].weight.add_(0.125)
+    buffer = model[0].gemma_weight
+    address = buffer.data_ptr()
+    unrelated_weight = model[1].weight.detach().clone()
+    instance = object.__new__(adapter.AwexSGLangAdapter)
+    instance._initialized = True
+    instance._qwen4_frozen_contract = None
+    instance._qwen35_fp8_receiver = None
+    instance._get_model = lambda: model
+    instance._ensure_reader = lambda: SimpleNamespace(
+        update_weights=lambda step_id: model[0].weight.fill_(step_id / 4)
+    )
+
+    for version in (1, 2):
+        instance.update_weights(version)
+        expected = version / 4 + 1 + (0.125 if has_post_load else 0)
+        torch.testing.assert_close(
+            buffer, torch.full_like(buffer, expected), rtol=0, atol=0
+        )
+        assert model[0].gemma_weight is buffer
+        assert buffer.data_ptr() == address
+    torch.testing.assert_close(model[1].weight, unrelated_weight, rtol=0, atol=0)
 
 
 def test_transfer_rank_uses_global_rank_for_isolated_gpu(monkeypatch):
@@ -327,7 +490,10 @@ def test_physical_gpu_id_uses_noncontiguous_visible_device(monkeypatch):
 
 @pytest.mark.parametrize("node_id", [0, 1])
 @pytest.mark.parametrize("isolated", [False, True])
-def test_receiver_init_tp_servers_register_unique_ranks(monkeypatch, node_id, isolated):
+@pytest.mark.parametrize("frozen_visual", [None, False, True, "true"])
+def test_receiver_init_tp_servers_register_unique_ranks(
+    monkeypatch, node_id, isolated, frozen_visual
+):
     """Transfer ranks stay dense with both isolated and fully visible GPUs."""
     import awex.meta.meta_server as meta_server
 
@@ -336,9 +502,10 @@ def test_receiver_init_tp_servers_register_unique_ranks(monkeypatch, node_id, is
     monkeypatch.setenv("WORLD_SIZE", "16")
     monkeypatch.setenv("SLURM_NODEID", str(node_id))
     monkeypatch.setenv("SLURM_NNODES", "2")
-    client = SimpleNamespace(
-        get_object=lambda *args, **kwargs: {"train_world_size": 16}
-    )
+    train_info = {"train_world_size": 16}
+    if frozen_visual is not None:
+        train_info["frozen_visual_embeddings"] = frozen_visual
+    client = SimpleNamespace(get_object=lambda *args, **kwargs: train_info)
     monkeypatch.setattr(meta_server, "MetaServerClient", lambda *args: client)
     registrations = []
 
@@ -362,6 +529,7 @@ def test_receiver_init_tp_servers_register_unique_ranks(monkeypatch, node_id, is
             )
 
             plugin._init_receiver_from_meta_server("127.0.0.1:1")
+            assert plugin._visual_embeddings_frozen is (frozen_visual is True)
 
     assert [r["transfer_rank"] for r in registrations] == list(
         range(node_id * 8, (node_id + 1) * 8)
@@ -676,3 +844,55 @@ def test_qwen_frozen_verification_precedes_worker_start(monkeypatch, invalid):
     else:
         plugin.bind()
         assert calls == ["verify", "start", "loop"]
+
+
+@pytest.mark.parametrize("separate_updater", [False, True])
+@pytest.mark.parametrize("tags", [["weights"], None, []])
+def test_native_memory_dispatch_restores_frozen_draft(separate_updater, tags):
+    """Native dispatch restores private buffers without reverting shared updates."""
+    target = torch.nn.Linear(4, 4, bias=False)
+    draft = torch.nn.Linear(4, 4, bias=False)
+    draft.register_parameter("shared", target.weight)
+    draft.register_buffer("derived", torch.arange(4), persistent=False)
+    expected = draft.weight.detach().clone()
+    derived = draft.derived.clone()
+    pointers = draft.weight.data_ptr(), draft.derived.data_ptr()
+
+    class Request:
+        def __init__(self, tags):
+            self.tags = tags
+
+    class Owner:
+        def __init__(self):
+            self.offload_tags = set()
+
+        def release_memory_occupation(self, request):
+            self.offload_tags.update(request.tags or ["weights", "kv_cache"])
+            with torch.no_grad():
+                draft.weight.zero_()
+                draft.derived.zero_()
+
+        def resume_memory_occupation(self, request):
+            self.offload_tags.difference_update(request.tags or ["weights", "kv_cache"])
+            with torch.no_grad():
+                target.weight.add_(1)
+
+    owner = Owner()
+    scheduler = SimpleNamespace(weight_updater=owner) if separate_updater else owner
+    scheduler.tp_worker = SimpleNamespace(model_runner=SimpleNamespace(model=target))
+    scheduler.draft_worker = SimpleNamespace(
+        _draft_worker=SimpleNamespace(draft_runner=SimpleNamespace(model=draft))
+    )
+    scheduler._request_dispatcher = SimpleNamespace(
+        _mapping={Request: owner.release_memory_occupation}
+    )
+    plugin = AwexSchedulerPlugin(scheduler)
+    plugin._patch_memory_transitions()
+    plugin._patch_memory_transitions()
+    for _ in range(3):
+        scheduler._request_dispatcher._mapping[Request](Request(tags))
+        scheduler.resume_memory_occupation(Request(tags))
+        torch.testing.assert_close(draft.weight, expected, rtol=0, atol=0)
+        torch.testing.assert_close(draft.derived, derived, rtol=0, atol=0)
+        torch.testing.assert_close(draft.shared, target.weight, rtol=0, atol=0)
+        assert pointers == (draft.weight.data_ptr(), draft.derived.data_ptr())

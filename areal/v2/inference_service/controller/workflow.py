@@ -145,6 +145,7 @@ class InferenceServiceWorkflow(RolloutWorkflow):
             "reward_normalization": self.reward_normalization,
             "discard_trajectory": discard_trajectory,
             "is_eval": workflow_context.get().is_eval,
+            "include_episode_turns": True,
             "min_usable_group_size": min_usable_group_size,
         }
         if session_metadata is not None:

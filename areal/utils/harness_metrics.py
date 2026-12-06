@@ -32,10 +32,14 @@ def classify_harness_outcome(
     omit status; consumers requiring explicit status classify that as unknown.
     Unknown failure codes map to OTHER without creating unbounded metric names.
     """
-    status = (metadata or {}).get("arena_status")
-    if require_status and (not isinstance(status, str) or not status.strip()):
-        return -1
-    if status == "HARNESS_FAILED":
+    metadata = metadata or {}
+    status = metadata.get("arena_status")
+    failed = metadata.get("harness_failed")
+    if failed is True or status == "HARNESS_FAILED":
         code = metadata.get("harness_outcome_code")
         return HARNESS_OUTCOME_IDS.get(code, 1) if isinstance(code, str) else 1
+    if require_status and not (
+        isinstance(failed, bool) or (isinstance(status, str) and status.strip())
+    ):
+        return -1
     return 0

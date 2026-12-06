@@ -440,6 +440,18 @@ than silently classifying invalid comparisons as zero. Masked padding does not
 contribute to this fraction or contaminate the tails. `kl_k3_overflow_fraction` reports
 finite-input gaps whose `expm1` exceeds float64.
 
+With IcePop masking, compare the following token means under `ppo_actor/update/`. Both
+columns use the same forward pass. The first includes tokens eligible for rejection
+after any policy-version and M2 filtering. The second counts only retained tokens.
+
+| Log probabilities compared                    | Before IcePop                   | After IcePop                           |
+| --------------------------------------------- | ------------------------------- | -------------------------------------- |
+| Current actor and old policy                  | `logp_abs_diff/avg`             | `logp_abs_diff_masked/avg`             |
+| Proximal and behavior policies used by IcePop | `prox_behave_logp_abs_diff/avg` | `prox_behave_logp_abs_diff_masked/avg` |
+
+If every eligible token is rejected, the post-filter metrics have no sample for that
+step.
+
 `ppo_actor/advantage_{positive,negative,zero}_fraction` uses the shaped input advantages
 and batch loss mask **before M2/rejection filtering**. It measures token occupancy, not
 task success or gradient signs. GSPO can further aggregate advantages by sequence inside
@@ -458,6 +470,16 @@ filtering**, counted once per `_ppo_update`, independently of minibatch forwards
 `n_valid_generated_tokens` sums these observations; reused trajectories in separate
 updates are counted again. Empty populations omit averages and extrema rather than
 reporting a fabricated zero.
+
+`ppo_actor/update/version_stats/age_{0..16}_fraction` reports the fraction of all
+supervised tokens generated at each policy-version age, where age is the current actor
+version minus the token's aligned generation version. `age_gt_16_fraction` groups older
+tokens; `invalid_version_fraction` counts negative versions, and
+`future_version_fraction` counts versions newer than the actor. Prompt and padding
+positions are excluded. These disjoint fractions use the same pre-filter supervised
+token denominator, sum to one when that denominator is nonzero, and are calculated from
+token counts aggregated across workers rather than averaged worker fractions. Empty
+populations omit the fractions.
 
 New diagnostics use `stat_compact`: each metric stores only four float64 scalars (masked
 sum, count, minimum, maximum) per batch until export. This avoids the former

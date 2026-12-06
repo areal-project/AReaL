@@ -6,11 +6,12 @@ import math
 import os
 import re
 import warnings
+from collections.abc import Mapping
 from dataclasses import MISSING as dataclass_missing
 from dataclasses import asdict, dataclass, field, fields
 from enum import Enum
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, ClassVar, TypeVar
+from typing import TYPE_CHECKING, Any, ClassVar, Literal, TypeVar
 
 import uvloop
 import yaml
@@ -34,6 +35,14 @@ from areal.utils.seqpack import PACKING_ALGORITHMS
 
 if TYPE_CHECKING:
     from transformers import PreTrainedTokenizerFast
+
+    _LossReduction = Literal[
+        "token_mean", "seq_mean", "prompt_mean", "constant", "turn_mean"
+    ]
+else:
+    # OmegaConf structured configs reject Literal annotations at runtime.
+    # TODO(agent): use the Literal directly when OmegaConf supports it.
+    _LossReduction = str
 
 uvloop.install()
 
@@ -278,6 +287,12 @@ class GenerationHyperparameters:
             )
         },
     )
+    score_centering_top_k: int = field(
+        default=0,
+        metadata={
+            "help": "SGLang sampler head width for score centering; 0 disables collection. Requires temperature=1 and untruncated sampling."
+        },
+    )
     # NOTE: to add new parameters, please correctly handle them in the `to_openai_args_dict` method.
 
     def new(self, **kwargs):
@@ -316,6 +331,7 @@ class GenerationHyperparameters:
         )
 
     _OPENAI_UNSUPPORTED_ARGS: ClassVar[set[str]] = {
+        "score_centering_top_k",
         "min_new_tokens",  # Not supported by OpenAI
         "greedy",  # Not directly supported by OpenAI
         "top_k",  # Not supported by OpenAI
@@ -339,6 +355,10 @@ class GenerationHyperparameters:
         self, exclude_args: list[str] | None = None, api_format: str = "completions"
     ) -> dict[str, Any]:
         """Convert the generation hyperparameters to a dictionary of arguments for OpenAI client."""
+        if self.score_centering_top_k:
+            raise ValueError(
+                "Score centering requires the native SGLang RLVR workflow, not OpenAI clients."
+            )
         final_exclude_args = set(exclude_args) if exclude_args is not None else set()
         final_exclude_args.update(self._OPENAI_UNSUPPORTED_ARGS)
         # TODO: move the excluded args into extra body, so they can be passed through the client request
@@ -913,6 +933,30 @@ class FP8EngineConfig:
         },
     )
 
+    def apply_to(self, transformer_config: Any) -> None:
+        """Apply the same precision settings to MCore and Bridge providers."""
+        unprefixed = {
+            "tp_only_amax_red",
+            "first_last_layers_bf16",
+            "num_layers_at_start_in_bf16",
+            "num_layers_at_end_in_bf16",
+        }
+        for option in fields(self):
+            if option.name == "direct_convert":
+                # AReaL's export policy, not a TransformerEngine option.
+                continue
+            target = (
+                "fp8"
+                if option.name == "mode"
+                else option.name
+                if option.name in unprefixed
+                else f"fp8_{option.name}"
+            )
+            if hasattr(transformer_config, target):
+                setattr(transformer_config, target, getattr(self, option.name))
+            else:
+                logger.warning("Unknown FP8 field in TransformerConfig: %s", target)
+
 
 @dataclass
 class CPUStagedOffloadConfig:
@@ -1108,8 +1152,9 @@ class MegatronEngineConfig:
             "help": "Sequence chunk size for AReaL's chunked LM Head loss. A "
             "positive value requires enable_chunked_logits=True and "
             "entropy_requires_grad=False, and computes LM Head logits and their "
-            "backward one chunk at a time. The chunked path only supports packed "
-            "text actor models without MTP; 0 disables it."
+            "backward one chunk at a time. Supports text actors and the "
+            "Qwen3.5 model-owned / Qwen4Exp wrapper-owned THD multimodal paths "
+            "without MTP; 0 disables it."
         },
     )
     enable_fp32_lm_head: bool = field(
@@ -1175,6 +1220,31 @@ class MegatronEngineConfig:
         },
     )
 
+    freeze_vision_model: bool | None = field(
+        default=None,
+        metadata={
+            "help": (
+                "Freeze the vision encoder before DDP/optimizer construction "
+                "(megatron-bridge only). Set freeze_vision_projection=True as well "
+                "to freeze the complete visual feature path. None freezes "
+                "Qwen3-VL/Qwen3.5 vision by default and preserves other providers' "
+                "defaults. Set False explicitly to train the encoder."
+            )
+        },
+    )
+
+    freeze_vision_projection: bool | None = field(
+        default=None,
+        metadata={
+            "help": (
+                "Freeze the vision projector/merger, including deepstack mergers, "
+                "before DDP/optimizer construction (megatron-bridge only). "
+                "None freezes Qwen3-VL/Qwen3.5 mergers by default and preserves "
+                "other providers' defaults. Set False explicitly to train them."
+            )
+        },
+    )
+
     freeze_ple_table: bool = field(
         default=True,
         metadata={
@@ -1219,6 +1289,15 @@ class MegatronEngineConfig:
     )
 
     def __post_init__(self) -> None:
+        if (
+            self.freeze_vision_model is not None
+            or self.freeze_vision_projection is not None
+        ) and self.bridge_type != "megatron-bridge":
+            raise ValueError(
+                "freeze_vision_model and freeze_vision_projection require "
+                "bridge_type='megatron-bridge'; Qwen4-Exp with mcore-bridge "
+                "already freezes its complete visual module by default"
+            )
         if self.cpu_staged_offload.enabled and self.async_save:
             raise ValueError(
                 "megatron.async_save is not supported with "
@@ -1355,6 +1434,17 @@ class SchedulingSpec:
         default=None,
         metadata={
             "help": "Command to execute inside the container. Defaults to AReaL's RPC server."
+        },
+    )
+    ray_runtime_env: dict[str, Any] = field(
+        default_factory=dict,
+        metadata={
+            "help": "Native Ray runtime environment for this role's launchers. "
+            "Use image_uri or container.image for OCI images; container.run_options "
+            "supplies Podman GPU and volume options. All specs in a role must "
+            "use the same runtime environment and resources. Explicit env_vars "
+            "override runtime_env.env_vars. Images must contain compatible Ray "
+            "and Python versions and make AReaL importable."
         },
     )
     # Slurm specific options
@@ -1688,6 +1778,9 @@ class RejectionSamplingConfig:
     - 'mask': zero out loss_mask (rejection, exclude from gradient)
     - 'clamp': clamp importance weight to bounds (truncation, bounded gradient)
 
+    With score centering, token-ratio 'mask' instead zeros the sampled importance
+    weight while retaining the centering correction and original normalization.
+
     Supports direct ratio bounds and KL divergence estimators (K1/K2/K3),
     at both token-level and sequence-level granularity.
 
@@ -1724,7 +1817,8 @@ class RejectionSamplingConfig:
         metadata={
             "help": "Action to take when metric exceeds threshold. "
             "'mask': zero out loss_mask for filtered tokens/sequences (rejection, "
-            "completely excludes from gradient computation). "
+            "completely excludes from gradient computation). With score centering, only the "
+            "sampled importance weight is zeroed; the centering correction remains active. "
             "'clamp': clamp importance weight to [lower, upper] bounds (truncation, "
             "tokens still participate in gradient but with bounded weight).",
             "choices": ["mask", "clamp"],
@@ -1772,7 +1866,7 @@ class RejectionSamplingConfig:
             "help": "Lower bound for filtering (optional). "
             "None means no lower bound. "
             "For 'ratio' metric: typical value is 0.5 (filter out tokens where policy "
-            "probability dropped significantly). Must be > 0. "
+            "probability dropped significantly). Must be > 0 for masking; clamp also allows 0. "
             "For 'kl_k1' metric: can be used to filter negative KL estimates."
         },
     )
@@ -1783,7 +1877,7 @@ class RejectionSamplingConfig:
 
         _VALID_LEVELS = ("token", "sequence")
         _VALID_ACTIONS = ("mask", "clamp")
-        _VALID_METRICS = ("ratio", "kl_k1", "kl_k2", "kl_k3")
+        _VALID_METRICS = ("ratio", "kl_k1", "kl_k2", "kl_k3", "binary_kl")
         _VALID_AGGS = ("sum", "mean", "max")
 
         # Validate enum-like fields.
@@ -1815,14 +1909,16 @@ class RejectionSamplingConfig:
                     f"upper must be > 1.0 for 'ratio' metric (otherwise all non-identical "
                     f"policy tokens will be filtered), got {self.upper}"
                 )
-            if self.lower is not None and self.lower <= 0:
+            if self.lower is not None and (
+                self.lower < 0 or (self.lower == 0 and self.action != "clamp")
+            ):
                 raise ValueError(
-                    f"lower must be positive for 'ratio' metric, got {self.lower}"
+                    f"lower must be positive for 'ratio' metric (zero is allowed for clamp), got {self.lower}"
                 )
         # For KL metrics, upper must be > 0.
         # Note: kl_k1 is excluded because it is a forward KL unbiased estimator that
         # can produce negative values, so requiring upper > 0 would be too restrictive.
-        if self.metric in ("kl_k2", "kl_k3") and self.upper <= 0:
+        if self.metric in ("kl_k2", "kl_k3", "binary_kl") and self.upper <= 0:
             raise ValueError(
                 f"upper must be positive for '{self.metric}' metric, got {self.upper}"
             )
@@ -1922,6 +2018,92 @@ class AdvantageConfig:
 
 
 @dataclass
+class LossTermConfig:
+    """One actor loss with its own support, reduction, and final coefficient.
+
+    Implementations return unreduced token-shaped tensors. ``mask_key`` refers
+    to a batch-only support mask; zero reward does not imply missing support.
+    ``reduction=None`` inherits actor.loss_aggregation. Named loss mappings replace
+    the implicit legacy objective, so include a policy term when desired.
+    """
+
+    implementation: str = field(
+        default="policy",
+        metadata={
+            "help": "Built-in key (policy, entropy, mopd) or trusted dotted callable path."
+        },
+    )
+    enabled: bool = field(
+        default=True,
+        metadata={
+            "help": "Disable a term without importing or evaluating its implementation."
+        },
+    )
+    coefficient: float = field(
+        default=1.0,
+        metadata={"help": "Finite nonnegative multiplier applied once to this loss."},
+    )
+    reduction: _LossReduction | None = field(
+        default=None,
+        metadata={
+            "help": "None inherits policy reduction. token_mean averages supported tokens; turn_mean averages supported turns; prompt_mean averages rollout groups equally and tokens equally within each group. prompt_mean preserves response-level optimizer scheduling and normalizes by full-update active groups. seq_mean averages active response means; constant uses actor.loss_aggregation_divisor.",
+            "choices": [
+                "token_mean",
+                "seq_mean",
+                "turn_mean",
+                "prompt_mean",
+                "constant",
+            ],
+        },
+    )
+    mask_key: str = field(
+        default="loss_mask",
+        metadata={
+            "help": "Prediction-aligned, batch-derived binary support mask key. Intersected with the post-advantage loss_mask; custom masks are not shifted automatically."
+        },
+    )
+    kwargs: dict[str, Any] = field(
+        default_factory=dict,
+        metadata={
+            "help": "JSON-serializable algorithm kwargs for loss_fn(*, outputs, batch, mask, ...). Runtime arguments cannot be overridden. Built-in kwargs override actor defaults except pipeline-owned prox_logp_method/use_decoupled_loss, which must match the actor."
+        },
+    )
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.implementation, str) or not self.implementation.strip():
+            raise ValueError("loss implementation must be a nonempty string")
+        self.implementation = self.implementation.strip()
+        if not isinstance(self.enabled, bool):
+            raise ValueError("loss enabled must be boolean")
+        if (
+            isinstance(self.coefficient, bool)
+            or not isinstance(self.coefficient, (int, float))
+            or not math.isfinite(self.coefficient)
+            or self.coefficient < 0
+        ):
+            raise ValueError("loss coefficient must be finite and nonnegative")
+        if self.reduction not in {
+            None,
+            "token_mean",
+            "seq_mean",
+            "turn_mean",
+            "prompt_mean",
+            "constant",
+        }:
+            raise ValueError("invalid loss reduction")
+        if not isinstance(self.mask_key, str) or not self.mask_key:
+            raise ValueError("loss mask_key must be a nonempty string")
+        if isinstance(self.kwargs, DictConfig):
+            self.kwargs = OmegaConf.to_container(self.kwargs, resolve=False)
+        if not isinstance(self.kwargs, dict):
+            raise ValueError("loss kwargs must be a mapping")
+        try:
+            json.dumps(self.kwargs, allow_nan=False)
+        except (TypeError, ValueError) as exc:
+            raise ValueError("loss kwargs must be JSON-serializable") from exc
+
+
+@dataclass
 class PPOActorConfig(TrainEngineConfig):
     """Configuration for PPO actor model, a subclass of a TrainEngine."""
 
@@ -1929,6 +2111,13 @@ class PPOActorConfig(TrainEngineConfig):
         default_factory=AdvantageConfig,
         metadata={
             "help": "Composable advantage computation; defaults preserve GAE/PRM settings."
+        },
+    )
+
+    losses: dict[str, LossTermConfig] = field(
+        default_factory=dict,
+        metadata={
+            "help": "Named token losses with independent support and reduction. Empty preserves the existing objective; a nonempty mapping replaces it."
         },
     )
 
@@ -1952,7 +2141,7 @@ class PPOActorConfig(TrainEngineConfig):
     c_clip: float | None = field(
         default=None,
         metadata={
-            "help": "Dual clipping factor for policy ratio, must be > 1.0. None disables dual clipping."
+            "help": "Dual-Clip PPO factor for policy ratio (Ye et al., AAAI 2020, https://arxiv.org/abs/1912.09729), must be > 1.0. None disables dual clipping."
         },
     )
     # M2PO
@@ -2092,16 +2281,23 @@ class PPOActorConfig(TrainEngineConfig):
             "'seq_mean': average per-response token means. "
             "'prompt_mean': average per-prompt-group token means while preserving "
             "the response-level optimizer schedule; groups may span steps. "
+            "'turn_mean': average token means over supported turns. "
             "'constant': sum of masked token losses divided by "
             "(n_active_responses * loss_aggregation_divisor). Tree-packed actor "
             "training currently supports only 'token_mean'.",
-            "choices": ["token_mean", "seq_mean", "prompt_mean", "constant"],
+            "choices": [
+                "token_mean",
+                "seq_mean",
+                "prompt_mean",
+                "constant",
+                "turn_mean",
+            ],
         },
     )
     loss_aggregation_divisor: float | None = field(
         default=None,
         metadata={
-            "help": "Positive fixed denominator L for loss_aggregation='constant'. "
+            "help": "Positive fixed denominator L for any active constant loss reduction. "
             "Unused by other loss aggregation modes.",
         },
     )
@@ -2123,7 +2319,7 @@ class PPOActorConfig(TrainEngineConfig):
         metadata={
             "help": "Rejection sampling configuration for filtering stale samples. "
             "None disables filtering (equivalent to old behave_imp_weight_mode='disabled'). "
-            "Only effective when use_decoupled_loss=True."
+            "Effective with use_decoupled_loss=True, or with score centering for token-wise ratio TIS clamping (no lower bound) or IcePop masking. Score centering retains its correction and original normalization when a sampled token is rejected."
         },
     )
     importance_sampling_level: str = field(
@@ -2161,6 +2357,13 @@ class PPOActorConfig(TrainEngineConfig):
     max_new_tokens: int = field(
         default=1024,
         metadata={"help": "Maximum number of new tokens to generate"},
+    )
+
+    use_score_centering: bool = field(
+        default=False,
+        metadata={
+            "help": "Use REINFORCE with head/tail score centering instead of clipped PPO. Support: SGLang, FSDP (TP/CP) or Megatron (TP/CP/PP), temperature=1, no sampling truncation."
+        },
     )
 
     def _uses_group_statistics(self) -> bool:
@@ -2206,6 +2409,30 @@ class PPOActorConfig(TrainEngineConfig):
 
     def __post_init__(self):
         """Validate PPO actor configuration."""
+        if not isinstance(self.losses, (dict, DictConfig)):
+            raise ValueError("actor.losses must be a mapping")
+        losses = {}
+        for name, spec in self.losses.items():
+            if not isinstance(name, str) or not name.isidentifier():
+                raise ValueError("loss term names must be Python identifiers")
+            if isinstance(spec, LossTermConfig):
+                losses[name] = spec
+            elif isinstance(spec, Mapping):
+                losses[name] = LossTermConfig(**dict(spec))
+            else:
+                raise ValueError(
+                    f"actor.losses.{name} must be a loss configuration mapping"
+                )
+        self.losses = losses
+        if self.losses and self.m2_threshold is not None:
+            raise ValueError(
+                "Named losses do not support forward-dependent M2PO selection"
+            )
+        if self.losses and not any(
+            s.enabled and s.coefficient > 0 for s in self.losses.values()
+        ):
+            raise ValueError("At least one active loss term is required")
+
         if isinstance(self.advantage, (dict, DictConfig)):
             self.advantage = AdvantageConfig(**dict(self.advantage))
         if not isinstance(self.advantage, AdvantageConfig):
@@ -2280,7 +2507,11 @@ class PPOActorConfig(TrainEngineConfig):
                 f"got ppo_n_minibatches={self.ppo_n_minibatches}"
             )
         # Warn if rejection_sampling is configured but use_decoupled_loss is False
-        if not self.use_decoupled_loss and self.rejection_sampling is not None:
+        if (
+            not self.use_decoupled_loss
+            and not self.use_score_centering
+            and self.rejection_sampling is not None
+        ):
             logger.warning(
                 "rejection_sampling is configured but use_decoupled_loss=False. "
                 "Filtering will be ignored. Set use_decoupled_loss=True to enable."
@@ -2318,14 +2549,25 @@ class PPOActorConfig(TrainEngineConfig):
         if self.loss_aggregation not in (
             "token_mean",
             "seq_mean",
+            "turn_mean",
             "prompt_mean",
             "constant",
         ):
             raise ValueError(
                 "loss_aggregation must be 'token_mean', 'seq_mean', "
-                f"'prompt_mean', or 'constant', got {self.loss_aggregation!r}."
+                f"'turn_mean', 'prompt_mean', or 'constant', got {self.loss_aggregation!r}."
             )
-        if self.loss_aggregation == "constant":
+        effective_reductions = (
+            {
+                spec.reduction or self.loss_aggregation
+                for spec in self.losses.values()
+                if spec.enabled and spec.coefficient > 0
+            }
+            if self.losses
+            else {self.loss_aggregation}
+        )
+        uses_constant = "constant" in effective_reductions
+        if uses_constant:
             if (
                 self.loss_aggregation_divisor is None
                 or not math.isfinite(self.loss_aggregation_divisor)
@@ -2333,16 +2575,16 @@ class PPOActorConfig(TrainEngineConfig):
             ):
                 raise ValueError(
                     "loss_aggregation_divisor must be a positive finite value "
-                    "when loss_aggregation='constant'."
+                    "when any active loss uses constant reduction."
                 )
         elif self.loss_aggregation_divisor is not None:
             raise ValueError(
                 "loss_aggregation_divisor is only used when "
-                "loss_aggregation='constant'."
+                "an active loss uses constant reduction."
             )
-        if self.enable_tree_training and self.loss_aggregation != "token_mean":
+        if self.enable_tree_training and effective_reductions != {"token_mean"}:
             raise ValueError(
-                f"loss_aggregation={self.loss_aggregation!r} needs per-sequence "
+                f"Loss reductions {sorted(effective_reductions)} need per-sequence "
                 "boundaries, which tree-packed batches do not carry; tree "
                 "training supports only 'token_mean'."
             )
@@ -2366,6 +2608,40 @@ class PPOActorConfig(TrainEngineConfig):
                 )
 
         super().__post_init__()
+        if self.use_score_centering:
+            if (
+                not self.backend.startswith(("fsdp:", "megatron:"))
+                or self.enable_tree_training
+                or self.is_critic
+            ):
+                raise ValueError(
+                    "Score centering requires an ordinary FSDP or Megatron actor."
+                )
+            if self.backend.startswith("megatron:") and (
+                self.megatron.lm_head_loss_chunk_size > 0
+                or self.megatron.enable_mtp_training
+                or self.megatron.entropy_requires_grad
+            ):
+                raise ValueError(
+                    "Megatron score centering requires ordinary logits, no MTP, and diagnostic-only entropy."
+                )
+            if self.temperature != 1.0 or self.recompute_logprob:
+                raise ValueError(
+                    "Score centering requires temperature=1 and recompute_logprob=False to preserve sampler probabilities."
+                )
+            if (
+                self.use_sapo_loss
+                or self.use_cispo_loss
+                or self.use_decoupled_loss
+                or self.m2_threshold is not None
+                or self.importance_sampling_level != "token"
+            ):
+                raise ValueError(
+                    "Score centering selects token-wise REINFORCE with optional TIS or IcePop; other policy surrogates are unsupported."
+                )
+            from areal.utils.score_centering import resolve_score_centering_rejection
+
+            resolve_score_centering_rejection(self.rejection_sampling)
 
 
 @dataclass
@@ -2541,6 +2817,14 @@ class SGLangConfig:
     random_seed: int = 1
     skip_tokenizer_init: bool = False
     disable_cuda_graph: bool = False
+    disable_prefill_cuda_graph: bool | None = field(
+        default=None,
+        metadata={
+            "help": "Disable only prefill CUDA graphs while retaining decode graphs. "
+            "None omits the flag for compatibility with older SGLang versions; "
+            "requires a runtime supporting --disable-prefill-cuda-graph."
+        },
+    )
     disable_radix_cache: bool = True
     disable_cuda_graph_padding: bool = False
     enable_nccl_nvls: bool = False
@@ -2555,6 +2839,12 @@ class SGLangConfig:
     cuda_graph_max_bs: int | None = None
     cuda_graph_bs: list[int] | None = None
     torchao_config: str = ""
+    fp8_gemm_runner_backend: str | None = field(
+        default=None,
+        metadata={
+            "help": "SGLang FP8 GEMM backend. Qwen3.5 AWEX block-FP8 supports 'triton' or 'deep_gemm'; packed DeepGEMM scales are rebuilt after each weight update."
+        },
+    )
     enable_nan_detection: bool = False
     enable_p2p_check: bool = False
     triton_attention_reduce_in_fp32: bool = False
@@ -2565,8 +2855,39 @@ class SGLangConfig:
     allow_auto_truncate: bool = False
     attention_backend: str | None = "fa3"
     mm_attention_backend: str | None = None
+    linear_attn_decode_backend: str | None = field(
+        default=None,
+        kw_only=True,
+        metadata={
+            "help": "Linear attention kernel backend for decode. None lets SGLang select the backend."
+        },
+    )
+    linear_attn_prefill_backend: str | None = field(
+        default=None,
+        kw_only=True,
+        metadata={
+            "help": "Linear attention kernel backend for prefill. None lets SGLang select the backend."
+        },
+    )
     enable_deterministic_inference: bool = False
     enable_multimodal: bool = False
+    mm_process_config: dict[str, Any] | None = field(
+        default=None,
+        kw_only=True,
+        metadata={
+            "help": "SGLang multimodal preprocessing options keyed by modality "
+            "(image, video, or audio), such as min_pixels and max_pixels for "
+            "images. None uses SGLang defaults."
+        },
+    )
+    limit_mm_data_per_request: dict[str, int] | None = field(
+        default=None,
+        metadata={
+            "help": "Maximum image, video, and audio items per request. Values must "
+            "be non-negative integers; zero disallows that modality. None uses "
+            "SGLang defaults; an empty mapping disables its item-count limits.",
+        },
+    )
     sampling_backend: str | None = None
     context_length: int | None = 32768
     mem_fraction_static: float | None = 0.9
@@ -2637,6 +2958,24 @@ class SGLangConfig:
     # Internal field, not exposed to users.
     enable_return_routed_experts: bool = False
 
+    def __post_init__(self) -> None:
+        self._validate_mm_limits(self.limit_mm_data_per_request)
+
+    @staticmethod
+    def _validate_mm_limits(limits: dict[str, int] | None) -> None:
+        if limits is None:
+            return
+        if not isinstance(limits, dict) or any(
+            modality not in {"image", "video", "audio"}
+            or type(limit) is not int
+            or limit < 0
+            for modality, limit in limits.items()
+        ):
+            raise ValueError(
+                "limit_mm_data_per_request must map image, video, or audio "
+                "to non-negative integers"
+            )
+
     # Use staticmethod to make OmegaConf happy.
     @staticmethod
     def build_cmd(
@@ -2666,6 +3005,11 @@ class SGLangConfig:
 
     @staticmethod
     def build_cmd_from_args(args: dict[str, Any]):
+        args = dict(args)
+        # SGLang's CLI spelling differs from its ServerArgs field name.
+        backend = args.pop("fp8_gemm_runner_backend", None)
+        if backend is not None:
+            args["fp8_gemm_backend"] = backend
         return get_py_cmd("areal.v2.inference_service.sglang.launch_server", args)
 
     @staticmethod
@@ -2695,6 +3039,20 @@ class SGLangConfig:
             )
         # Map "all-linear" to "all"
         args: dict = conf_as_dict(sglang_config)
+        if sglang_config.fp8_gemm_runner_backend is None:
+            args.pop("fp8_gemm_runner_backend")
+        # build_args also accepts DictConfig, which bypasses __post_init__.
+        limits = args.get("limit_mm_data_per_request")
+        SGLangConfig._validate_mm_limits(limits)
+        if limits is not None:
+            args["limit_mm_data_per_request"] = json.dumps(
+                limits, separators=(",", ":")
+            )
+        mm_process_config = args.get("mm_process_config")
+        if mm_process_config is not None:
+            args["mm_process_config"] = json.dumps(
+                mm_process_config, separators=(",", ":")
+            )
         if sglang_config.enable_multithread_load:
             model_loader_extra_config = dict(
                 enable_multithread_load=sglang_config.enable_multithread_load,
@@ -2904,6 +3262,17 @@ class AgentConfig:
         default="qwen",
         metadata={"help": "Parser for tool calls in model output."},
     )
+    tool_call_parser_allow_recovery: bool = field(
+        default=True,
+        metadata={
+            "help": "Allow permissive tool-call parsing (legacy behavior). "
+            "False currently requires tool_call_parser='qwen3_coder': validate "
+            "the complete XML call structure without tag repairs, partial-call "
+            "extraction, or SGLang/vLLM fallback. Invalid tool protocol is "
+            "cached as a model interaction and returned as non-retryable "
+            "invalid_tool_json. Argument schema validation remains with the tool."
+        },
+    )
     reasoning_parser: str = field(
         default="qwen3",
         metadata={"help": "Parser for reasoning content (<think> tags)."},
@@ -3006,6 +3375,14 @@ class AgentConfig:
     def __post_init__(self) -> None:
         if not self.agent_cls_path:
             raise ValueError("agent_cls_path must be a non-empty import path")
+        if (
+            not self.tool_call_parser_allow_recovery
+            and self.tool_call_parser != "qwen3_coder"
+        ):
+            raise ValueError(
+                "tool_call_parser_allow_recovery=False requires "
+                "tool_call_parser='qwen3_coder'"
+            )
         if len(self.scheduling_spec) != 1:
             raise ValueError(
                 f"scheduling_spec must contain exactly 1 SchedulingSpec, got {len(self.scheduling_spec)}"
@@ -3017,6 +3394,48 @@ class AgentConfig:
                 "set_reward_finish_timeout must be non-negative, "
                 f"got {self.set_reward_finish_timeout}"
             )
+
+
+@dataclass
+class BackendRoutingConfig:
+    """Optional v1 trajectory routing through the shared v2 Router service.
+
+    Set `rollout.backend_routing.enabled: true` with SGLang in single-controller
+    mode. The controller starts a router automatically unless `router_addr` and
+    its `admin_api_key` are supplied through private configuration.
+
+    New sessions choose a healthy backend with the fewest outstanding execution
+    leases divided by capacity; ties are random. Subsequent requests retain the
+    same backend for cache locality. This score counts in-flight requests, not
+    tokens, active trajectories, or GPU utilization. Capacity normalizes the
+    score without changing native concurrency. Generation goes directly to the
+    backend; the router only handles metadata.
+
+    Pausing fences admission and drains executions before native generation is
+    paused for weight publication. An ambiguous execution fails the pool and
+    requires restarting the experiment; it is never automatically replayed.
+    """
+
+    enabled: bool = False
+    """Route each generation execution; retain existing routing when false."""
+    router_addr: str | None = None
+    """Reachable existing Router URL; None starts one on the Controller node."""
+    admin_api_key: str | None = None
+    """Existing Router credential; generated per run for an owned subprocess."""
+    capacity: int | None = None
+    """Positive normalization capacity; defaults to SGLang max_running_requests."""
+    metadata_timeout: float = 30.0
+    """Maximum seconds to resolve a metadata operation with idempotent retries."""
+    control_timeout: float = 1800.0
+    """Maximum seconds of backend unavailability or draining; excludes training pauses."""
+
+    def __post_init__(self):
+        if self.capacity is not None and self.capacity <= 0:
+            raise ValueError("backend_routing.capacity must be positive")
+        if self.metadata_timeout <= 0 or self.control_timeout <= 0:
+            raise ValueError("backend routing timeouts must be positive")
+        if self.router_addr and not self.admin_api_key:
+            raise ValueError("An existing backend Router requires admin_api_key")
 
 
 @dataclass
@@ -3050,6 +3469,14 @@ class InferenceEngineConfig:
             "help": "Maximum off-policyness for the head. "
             "If the current version is more than this many versions behind, "
             "the request will not be accepted.",
+        },
+    )
+    mask_stale_tokens: bool = field(
+        default=False,
+        metadata={
+            "help": "Mask actor loss targets whose token policy-version age exceeds "
+            "max_head_offpolicyness. Disabled by default to preserve existing "
+            "training behavior; does not reject rollouts or change scheduling."
         },
     )
     enable_rollout_tracing: bool = field(
@@ -3185,6 +3612,8 @@ class InferenceEngineConfig:
         default="round_robin",
         metadata={"help": "Routing strategy for the inference-service router."},
     )
+    backend_routing: BackendRoutingConfig = field(default_factory=BackendRoutingConfig)
+    """v1 direct generation routing; independent of DataProxy owner routing."""
     poll_interval: float = field(
         default=5.0,
         metadata={

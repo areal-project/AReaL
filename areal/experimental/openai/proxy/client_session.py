@@ -35,6 +35,7 @@ from .server import (
 from .tensor_reference import SharedTensorResolver
 
 if TYPE_CHECKING:
+    from ..finalization import ResponseValidationPolicy
     from ..types import InteractionWithTokenLogpReward
 
 logger = getLogger("OpenAIProxyClient")
@@ -62,6 +63,9 @@ class OpenAIProxyClient:
         Unique identifier for this task
     admin_api_key : str
         Admin API key for management operations
+    sampling_seed_identity : str | None
+        Logical task and sample identity used for deterministic request seeds.
+        Defaults to the task ID when omitted.
     processor_cache_group_id : str | None
         Shared processor-cache identity for grouped rollout sessions.
     processor_cache_group_size : int
@@ -99,6 +103,7 @@ class OpenAIProxyClient:
         processor_cache_group_size: int = 1,
         shared_tensor_resolver: SharedTensorResolver | None = None,
         metadata: dict[str, Any] | None = None,
+        sampling_seed_identity: str | None = None,
     ):
         self._session = session
         self.base_url = ensure_end_with_slash(base_url)
@@ -108,6 +113,7 @@ class OpenAIProxyClient:
         self._processor_cache_group_size = processor_cache_group_size
         self._shared_tensor_resolver = shared_tensor_resolver
         self._metadata = metadata
+        self._sampling_seed_identity = sampling_seed_identity
         if processor_cache_group_id is not None and shared_tensor_resolver is None:
             self._shared_tensor_resolver = SharedTensorResolver()
         self.session_id: str | None = None
@@ -116,8 +122,11 @@ class OpenAIProxyClient:
         self.generated_turn_count: int | None = None
         self.context_overflow = False
         self.context_overflow_message = ""
+        self.invalid_tool_json = False
+        self.invalid_tool_json_message = ""
         self.system_error = False
         self.system_error_message = ""
+        self.model_execution_timeout = False
 
     @property
     def session_api_key(self) -> str:
@@ -166,6 +175,7 @@ class OpenAIProxyClient:
         drop_retry_orphans: bool = False,
         is_eval: bool = False,
         episode_reward: float | None = None,
+        response_validation_policy: ResponseValidationPolicy = "final_response",
     ) -> dict[str, InteractionWithTokenLogpReward]:
         """Export interactions for this session via HTTP.
 
@@ -196,6 +206,9 @@ class OpenAIProxyClient:
         episode_reward : float, optional
             Assign an episode return to disjoint concat segments before tensor
             serialization. Applied only when the proxy has no PRM runner.
+        response_validation_policy : {"final_response", "artifact_reward"}
+            Explicitly allow an empty final response for externally scored
+            artifacts. Requires a concat episode reward and no PRM runner.
 
         Returns
         -------
@@ -223,6 +236,8 @@ class OpenAIProxyClient:
         }
         if episode_reward is not None:
             payload["episode_reward"] = episode_reward
+        if response_validation_policy != "final_response":
+            payload["response_validation_policy"] = response_validation_policy
         headers = self._admin_auth_headers()
         async with self._session.post(url, json=payload, headers=headers) as resp:
             resp.raise_for_status()
@@ -266,6 +281,7 @@ class OpenAIProxyClient:
             url=f"{self.base_url}{RL_START_SESSION_PATHNAME}",
             payload=StartSessionRequest(
                 task_id=self.task_id,
+                sampling_seed_identity=self._sampling_seed_identity,
                 processor_cache_group_id=self._processor_cache_group_id,
                 processor_cache_group_size=self._processor_cache_group_size,
                 metadata=self._metadata,
@@ -303,8 +319,15 @@ class OpenAIProxyClient:
             self.context_overflow_message = str(
                 data.get("context_overflow_message", "")
             )
+            self.invalid_tool_json = bool(data.get("invalid_tool_json", False))
+            self.invalid_tool_json_message = str(
+                data.get("invalid_tool_json_message", "")
+            )
             self.system_error = bool(data.get("system_error", False))
             self.system_error_message = str(data.get("system_error_message", ""))
+            self.model_execution_timeout = bool(
+                data.get("model_execution_timeout", False)
+            )
         except Exception as e:
             # Raised errors will be properly handled by OpenAIProxyWorkflow
             logger.warning(f"Failed to end session {self.session_id}: {e}")

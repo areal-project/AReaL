@@ -7,7 +7,7 @@ from unittest import mock
 import pytest
 import torch
 
-from areal.api.cli_args import MegatronEngineConfig
+from areal.api.cli_args import FP8EngineConfig, MegatronEngineConfig
 
 
 class _FinalizeReached(RuntimeError):
@@ -15,7 +15,14 @@ class _FinalizeReached(RuntimeError):
 
 
 class _FakeProvider(SimpleNamespace):
+    def register_pre_wrap_hook(self, hook) -> None:
+        self.pre_wrap_hook = hook
+
     def finalize(self) -> None:
+        self.vision_flags_at_finalize = {
+            name: getattr(self, name, None)
+            for name in ("freeze_vision_model", "freeze_vision_projection")
+        }
         self.config_at_finalize = (
             self.deterministic_mode,
             self.attention_backend,
@@ -72,6 +79,10 @@ def _run_until_provider_finalize(
     provider: _FakeProvider,
     *,
     deterministic: bool,
+    freeze_vision_model: bool | None = None,
+    freeze_vision_projection: bool | None = None,
+    model_type: str | None = None,
+    fp8_config: FP8EngineConfig | None = None,
 ) -> None:
     pytest.importorskip("mbridge")
     pytest.importorskip("megatron.core")
@@ -79,6 +90,9 @@ def _run_until_provider_finalize(
 
     tf_config = SimpleNamespace(params_dtype=None)
     mcore_config = _make_mcore_config(deterministic=deterministic)
+    mcore_config.freeze_vision_model = freeze_vision_model
+    mcore_config.freeze_vision_projection = freeze_vision_projection
+    mcore_config.fp8_config = fp8_config
 
     with (
         mock.patch.multiple(
@@ -94,12 +108,77 @@ def _run_until_provider_finalize(
         for getter in mpu_mocks.values():
             getter.return_value = 1
         make_mcore_model(
-            hf_config=SimpleNamespace(),
+            hf_config=SimpleNamespace(model_type=model_type),
             tf_config=tf_config,
             mcore_config=mcore_config,
             bridge=_FakeBridge(provider),
             bridge_type="megatron-bridge",
         )
+
+
+@pytest.mark.parametrize("freeze_encoder", [False, True])
+@pytest.mark.parametrize("freeze_projection", [False, True])
+def test_megatron_bridge_vision_freezing_reaches_provider_before_finalize(
+    freeze_encoder, freeze_projection
+):
+    provider = _make_provider(attention_backend=object())
+    provider.freeze_vision_model = False
+    provider.freeze_vision_projection = False
+
+    _run_until_provider_finalize(
+        provider,
+        deterministic=False,
+        freeze_vision_model=freeze_encoder,
+        freeze_vision_projection=freeze_projection,
+    )
+
+    assert provider.vision_flags_at_finalize == {
+        "freeze_vision_model": freeze_encoder,
+        "freeze_vision_projection": freeze_projection,
+    }
+
+
+def test_megatron_bridge_default_does_not_unfreeze_provider():
+    provider = _make_provider(attention_backend=object())
+    provider.freeze_vision_model = True
+    provider.freeze_vision_projection = True
+
+    _run_until_provider_finalize(provider, deterministic=False)
+
+    assert all(provider.vision_flags_at_finalize.values())
+
+
+@pytest.mark.parametrize(
+    "model_type", ["qwen3_vl", "qwen3_vl_moe", "qwen3_5", "qwen3_5_moe"]
+)
+def test_megatron_bridge_qwen_vision_is_frozen_by_default(model_type):
+    provider = _make_provider(attention_backend=object())
+    provider.freeze_vision_model = False
+    provider.freeze_vision_projection = False
+    _run_until_provider_finalize(provider, deterministic=False, model_type=model_type)
+    assert all(provider.vision_flags_at_finalize.values())
+
+
+def test_megatron_bridge_qwen_vision_can_be_explicitly_unfrozen():
+    provider = _make_provider(attention_backend=object())
+    provider.freeze_vision_model = True
+    provider.freeze_vision_projection = True
+    _run_until_provider_finalize(
+        provider,
+        deterministic=False,
+        model_type="qwen3_5",
+        freeze_vision_model=False,
+        freeze_vision_projection=False,
+    )
+    assert not any(provider.vision_flags_at_finalize.values())
+
+
+@pytest.mark.parametrize("option", ["freeze_vision_model", "freeze_vision_projection"])
+def test_megatron_bridge_rejects_unsupported_vision_freezing(option):
+    provider = _make_provider(attention_backend=object())
+
+    with pytest.raises(ValueError, match=f"does not support {option}"):
+        _run_until_provider_finalize(provider, deterministic=False, **{option: True})
 
 
 def test_megatron_bridge_provider_applies_determinism_before_finalize():
@@ -130,6 +209,51 @@ def test_megatron_bridge_provider_applies_fusion_config_when_nondeterministic():
         True,
         True,
     )
+
+
+@pytest.mark.parametrize("model_type", ["qwen3_5", "qwen3_5_text"])
+def test_megatron_bridge_bf16_does_not_import_fp8_training_hook(
+    monkeypatch, model_type
+):
+    """BF16 training must not depend on the optional GDN FP8 recipe APIs."""
+    monkeypatch.setitem(sys.modules, "areal.engine.megatron_utils.qwen3_5_fp8", None)
+    provider = _make_provider(attention_backend=object())
+    provider.fp8 = None
+    provider.freeze_vision_model = False
+    provider.freeze_vision_projection = False
+
+    _run_until_provider_finalize(
+        provider,
+        deterministic=False,
+        model_type=model_type,
+        fp8_config=None,
+    )
+
+    assert provider.fp8 is None
+    assert not hasattr(provider, "pre_wrap_hook")
+
+
+def test_megatron_bridge_fp8_reaches_provider_before_finalize():
+    """FP8 must reach the fresh provider used to build the actual TE modules."""
+    provider = _make_provider(attention_backend=object())
+    provider.fp8 = None
+    provider.fp8_recipe = "delayed"
+    provider.fp8_param = True
+    provider.freeze_vision_model = False
+    provider.freeze_vision_projection = False
+    _run_until_provider_finalize(
+        provider,
+        deterministic=False,
+        fp8_config=FP8EngineConfig(recipe="blockwise", param=False),
+        model_type="qwen3_5",
+    )
+    assert provider.fp8 == "e4m3"
+    assert provider.fp8_recipe == "blockwise"
+    assert provider.fp8_param is False
+    assert all(provider.vision_flags_at_finalize.values())
+    from areal.engine.megatron_utils.qwen3_5_fp8 import Qwen35FP8Training
+
+    assert provider.pre_wrap_hook is Qwen35FP8Training.prepare_model
 
 
 @pytest.mark.parametrize("fusion_enabled", [False, True])

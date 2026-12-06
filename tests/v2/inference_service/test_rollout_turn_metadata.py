@@ -32,13 +32,11 @@ from areal.v2.inference_service.data_proxy.session import (
 
 
 def _interaction(turns: int) -> InteractionWithTokenLogpReward:
-    # Deliberately trigger non-growing-prompt fallback: tensor IDs alone lose
-    # parent history, but the retained branch still has `turns` real generations.
     leaf = None
-    for _ in range(turns):
+    for turn in range(turns):
         leaf = InteractionWithTokenLogpReward(
             model_response=ModelResponse(
-                input_tokens=[1],
+                input_tokens=[1, 2] * turn + [1],
                 output_tokens=[2],
                 output_logprobs=[-0.1],
                 output_versions=[0],
@@ -277,6 +275,7 @@ async def test_export_observes_excluded_failed_session_before_cleanup(
                 "session_ids": ["good", "failed"],
                 "export_session_ids": ["good"],
                 "discard_trajectory": discard,
+                "include_episode_turns": True,
                 "remove_session": False,
             },
         )

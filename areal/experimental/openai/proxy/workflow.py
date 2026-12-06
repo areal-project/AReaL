@@ -14,7 +14,9 @@ from typing import TYPE_CHECKING, Any, Literal
 import aiohttp
 
 from areal.api import RolloutWorkflow
+from areal.api.env_api import EpisodeOutcome, ProxyEndpoint
 from areal.infra import workflow_context
+from areal.infra.group_recovery import group_recovery_for
 from areal.utils import logging, stats_tracker
 from areal.utils.episode_turns import set_episode_turns
 from areal.utils.perf_tracer import session_context, trace_session
@@ -22,7 +24,7 @@ from areal.utils.rollout_stats import (
     HARNESS_OUTCOME_METRIC_CODES as HARNESS_OUTCOME_METRIC_CODES,
 )
 
-from .client_session import OpenAIProxyClient, post_json
+from .client_session import OpenAIProxyClient, post_json_with_retry
 from .server import (
     DEFAULT_ADMIN_API_KEY,
     GRANT_CAPACITY_PATHNAME,
@@ -42,6 +44,8 @@ from ..types import configure_r3_interactions
 
 logger = logging.getLogger("OpenAIProxyWorkflow")
 
+
+_GROUP_FINALIZE_TIMEOUT_SECONDS = 15
 
 AgentFailureDisposition = Literal[
     "model_failure_zero",
@@ -86,9 +90,31 @@ def _shutdown_executor() -> None:
 
 
 def _wrap_run(agent: Any, data: dict[str, Any], extra_envs: dict[str, str]):
-    """Run agent in subprocess with environment variables."""
+    """Run agent or EnvBackend in subprocess with environment variables."""
     for key, value in extra_envs.items():
         os.environ[key] = value
+    if callable(getattr(agent, "run_episode", None)) and not callable(
+        getattr(agent, "run", None)
+    ):
+        protocol = getattr(agent, "protocol", "openai")
+        base_url = (
+            extra_envs.get("ANTHROPIC_BASE_URL", "")
+            if protocol == "anthropic"
+            else extra_envs.get("OPENAI_BASE_URL", "")
+        )
+        api_key = (
+            extra_envs.get("ANTHROPIC_API_KEY", "")
+            if protocol == "anthropic"
+            else extra_envs.get("OPENAI_API_KEY", "")
+        )
+        proxy = ProxyEndpoint(
+            base_url=base_url,
+            api_key=api_key,
+            session_id=extra_envs.get("AREAL_SESSION_ID", "subproc"),
+            protocol=protocol,
+            export_style=extra_envs.get("AREAL_EXPORT_STYLE"),
+        )
+        return asyncio.run(agent.run_episode(data, proxy))
     return asyncio.run(agent.run(data))
 
 
@@ -131,20 +157,27 @@ class OpenAIProxyWorkflow(RolloutWorkflow):
         else:
             if agent is None:
                 raise ValueError("agent is required when mode is 'inline' or 'subproc'")
-            # Validate that agent has an async 'run' method
-            if not hasattr(agent, "run") or not callable(getattr(agent, "run")):
+            # Validate that agent has an async 'run' or 'run_episode' method
+            run_fn = getattr(agent, "run", None)
+            run_episode_fn = getattr(agent, "run_episode", None)
+            has_run = callable(run_fn)
+            has_run_episode = callable(run_episode_fn)
+            if not has_run and not has_run_episode:
                 raise TypeError(
-                    f"Agent must have a callable 'run' method. "
-                    f"Got agent of type {type(agent).__name__} without a callable 'run' attribute."
+                    "Agent must have a callable 'run' or 'run_episode' method. "
+                    f"Got agent of type {type(agent).__name__} without either."
                 )
-            if not asyncio.iscoroutinefunction(agent.run):
+            entry_name = "run" if has_run else "run_episode"
+            entry_fn = run_fn if has_run else run_episode_fn
+            if not asyncio.iscoroutinefunction(entry_fn):
                 raise TypeError(
-                    f"Agent's 'run' method must be an async function. "
-                    f"Got {type(agent).__name__}.run which is not a coroutine function."
+                    f"Agent's '{entry_name}' method must be an async function. "
+                    f"Got {type(agent).__name__}.{entry_name} which is not a coroutine function."
                 )
 
         self.mode = mode
         self.agent = agent
+        self.group_recovery = group_recovery_for(agent)
         self.proxy_addr = proxy_addr
         self._admin_api_key = admin_api_key
         self.discount = discount
@@ -154,6 +187,12 @@ class OpenAIProxyWorkflow(RolloutWorkflow):
         self._shared_tensor_resolver = SharedTensorResolver()
         self.r3_num_moe_layers = r3_num_moe_layers
         self.r3_topk = r3_topk
+
+    @property
+    def supports_group_pruning(self) -> bool:
+        # Online sessions belong to external callers. A running process-pool
+        # agent also outlives cancellation of its local waiter.
+        return self.mode == "inline"
 
     def _configure_r3_interactions(
         self,
@@ -177,21 +216,35 @@ class OpenAIProxyWorkflow(RolloutWorkflow):
     ):
         if self.mode == "inline":
             http_client = await workflow_context.get_httpx_client()
+            gateway_api_key = derive_session_gateway_api_key(self._admin_api_key)
+            session_token = (
+                derive_session_gateway_token(self._admin_api_key, session_id)
+                if session_id is not None
+                else None
+            )
+            if callable(getattr(self.agent, "run_episode", None)) and not callable(
+                getattr(self.agent, "run", None)
+            ):
+                proxy = ProxyEndpoint(
+                    base_url=self.proxy_addr,
+                    api_key=session_api_key,
+                    session_id=session_id or "default",
+                    protocol=getattr(self.agent, "protocol", "openai"),
+                    http_client=http_client,
+                    export_style=self.export_style,
+                )
+                return await self.agent.run_episode(data, proxy)
             extra_kwargs = {
                 "base_url": self.proxy_addr,
                 "http_client": http_client,
                 "api_key": session_api_key,
                 # The public gateway receives only a generation-scoped key,
                 # never the control-plane admin credential.
-                "proxy_gateway_api_key": derive_session_gateway_api_key(
-                    self._admin_api_key
-                ),
+                "proxy_gateway_api_key": gateway_api_key,
             }
             if session_id is not None:
                 extra_kwargs["session_id"] = session_id
-                extra_kwargs["proxy_session_token"] = derive_session_gateway_token(
-                    self._admin_api_key, session_id
-                )
+                extra_kwargs["proxy_session_token"] = session_token
             if worker_runtime is not None:
                 extra_kwargs["worker_runtime"] = worker_runtime
             return await self.agent.run(data, **extra_kwargs)
@@ -201,6 +254,8 @@ class OpenAIProxyWorkflow(RolloutWorkflow):
                 "OPENAI_API_KEY": session_api_key,
                 "ANTHROPIC_BASE_URL": self.proxy_addr,
                 "ANTHROPIC_API_KEY": session_api_key,
+                "AREAL_SESSION_ID": session_id or "subproc",
+                "AREAL_EXPORT_STYLE": self.export_style,
             }
             loop = asyncio.get_running_loop()
             return await loop.run_in_executor(
@@ -243,28 +298,35 @@ class OpenAIProxyWorkflow(RolloutWorkflow):
         if callable(recorder):
             recorder(data, reward)
 
-    async def _get_agent_episode_metadata(self) -> dict[str, Any]:
-        """Collect bounded audit metadata from an optional agent hook."""
-
+    async def _get_agent_episode_metadata(
+        self, outcome: EpisodeOutcome | None = None
+    ) -> dict[str, Any]:
+        """Collect bounded audit metadata and fill in the structured outcome."""
+        metadata: dict[str, Any] = {}
         getter = getattr(self.agent, "get_episode_metadata", None)
-        if not callable(getter):
-            return {}
-        try:
-            metadata = getter()
-            if inspect.isawaitable(metadata):
-                metadata = await metadata
-            if not isinstance(metadata, dict):
-                raise TypeError("get_episode_metadata must return a dict")
-            if not all(isinstance(key, str) for key in metadata):
-                raise TypeError("get_episode_metadata keys must be strings")
-            json.dumps(metadata, allow_nan=False)
-            return metadata
-        except Exception:
-            logger.warning(
-                "Failed to collect optional agent episode metadata.",
-                exc_info=True,
-            )
-            return {}
+        if callable(getter):
+            try:
+                value = getter()
+                if inspect.isawaitable(value):
+                    value = await value
+                if not isinstance(value, dict):
+                    raise TypeError("get_episode_metadata must return a dict")
+                if not all(isinstance(key, str) for key in value):
+                    raise TypeError("get_episode_metadata keys must be strings")
+                json.dumps(value, allow_nan=False)
+                metadata.update(value)
+            except Exception:
+                logger.warning(
+                    "Failed to collect optional agent episode metadata.",
+                    exc_info=True,
+                )
+        if outcome is not None:
+            for key, value in outcome.metadata.items():
+                metadata.setdefault(key, value)
+            metadata.setdefault("harness_failed", outcome.status != "ok")
+            if outcome.reason is not None:
+                metadata.setdefault("harness_outcome_code", outcome.reason)
+        return metadata
 
     @staticmethod
     def _stamp_interaction_metadata(
@@ -297,6 +359,8 @@ class OpenAIProxyWorkflow(RolloutWorkflow):
         context_overflow: bool,
         interaction_count: int,
         system_error: bool = False,
+        invalid_tool_json: bool = False,
+        model_execution_timeout: bool = False,
     ) -> AgentFailureDisposition:
         """Classify whether an agent error is a trainable model failure.
 
@@ -312,13 +376,26 @@ class OpenAIProxyWorkflow(RolloutWorkflow):
         classifier = getattr(self.agent, "classify_proxy_failure", None)
         if classifier is None:
             return (
-                "model_failure_zero" if context_overflow else "unknown_failure_reject"
+                "model_failure_zero"
+                if context_overflow or invalid_tool_json
+                else "unknown_failure_reject"
             )
-        disposition = classifier(
-            error,
-            context_overflow=context_overflow,
-            interaction_count=interaction_count,
-        )
+        classifier_kwargs = {
+            "context_overflow": context_overflow,
+            "interaction_count": interaction_count,
+        }
+        # Preserve the existing hook signature for agents that do not opt in.
+        if (
+            invalid_tool_json
+            and "invalid_tool_json" in inspect.signature(classifier).parameters
+        ):
+            classifier_kwargs["invalid_tool_json"] = True
+        if (
+            model_execution_timeout
+            and "model_execution_timeout" in inspect.signature(classifier).parameters
+        ):
+            classifier_kwargs["model_execution_timeout"] = True
+        disposition = classifier(error, **classifier_kwargs)
         valid_dispositions = {
             "model_failure_zero",
             "system_failure_reject",
@@ -355,9 +432,17 @@ class OpenAIProxyWorkflow(RolloutWorkflow):
     def _processor_cache_group_id(
         self, context: workflow_context.WorkflowContext
     ) -> str | None:
-        if self.mode == "online" or context.group_size <= 1 or context.task_id is None:
+        if self.mode == "online":
             return None
         scope = "eval" if context.is_eval else "train"
+        if context.attempt_id and context.task_id is not None:
+            return f"attempt:{scope}:{context.task_id}:{context.attempt_id}"
+        if context.group_size <= 1:
+            return None
+        if context.group_execution_id is not None:
+            return context.group_execution_id
+        if context.task_id is None:
+            return None
         return f"{scope}:{context.task_id}"
 
     async def _afinalize_processor_cache_group(
@@ -368,16 +453,41 @@ class OpenAIProxyWorkflow(RolloutWorkflow):
         if group_id is None:
             return
 
-        http_session = await workflow_context.get_aiohttp_session()
-        try:
-            await post_json(
-                http_session,
-                url=(f"{self.proxy_addr}/{RL_END_PROCESSOR_CACHE_GROUP_PATHNAME}"),
-                payload=ProcessorCacheGroupRequest(group_id=group_id),
-                headers={"Authorization": f"Bearer {self._admin_api_key}"},
-            )
-        finally:
-            self._shared_tensor_resolver.discard(group_id)
+        async def finalize() -> None:
+            try:
+                async with asyncio.timeout(_GROUP_FINALIZE_TIMEOUT_SECONDS):
+                    http_session = await workflow_context.get_aiohttp_session()
+                    await post_json_with_retry(
+                        http_session,
+                        url=f"{self.proxy_addr}/{RL_END_PROCESSOR_CACHE_GROUP_PATHNAME}",
+                        payload=ProcessorCacheGroupRequest(
+                            group_id=group_id,
+                            discard_sessions=context.group_execution_id is not None,
+                            retire_sessions=context.attempt_id is not None,
+                        ),
+                        headers={"Authorization": f"Bearer {self._admin_api_key}"},
+                    )
+            finally:
+                self._shared_tensor_resolver.discard(group_id)
+
+        cleanup = asyncio.create_task(finalize())
+        interrupted = None
+        while not cleanup.done():
+            try:
+                # Wait for completion without forwarding cancellation or raising
+                # the cleanup error before we know the caller's disposition.
+                await asyncio.wait({cleanup})
+            except asyncio.CancelledError as exc:
+                interrupted = exc
+
+        if interrupted is not None:
+            error = None if cleanup.cancelled() else cleanup.exception()
+            if error is not None:
+                logger.warning(
+                    "Failed to finalize cancelled rollout group %s: %s", group_id, error
+                )
+            raise interrupted from error
+        cleanup.result()
 
     def _set_individual_rollout_reward(
         self, interactions: dict[str, InteractionWithTokenLogpReward]
@@ -388,6 +498,21 @@ class OpenAIProxyWorkflow(RolloutWorkflow):
         ):
             last = interactions[next(reversed(interactions))]
             last.rollout_reward = last.reward
+
+    @staticmethod
+    def _record_episode_outcome_metrics(
+        episode_outcome: EpisodeOutcome | None,
+    ) -> None:
+        """Record numeric backend metrics from an EpisodeOutcome."""
+        if episode_outcome is None or not episode_outcome.metrics:
+            return
+        numeric_metrics = {
+            k: float(v)
+            for k, v in episode_outcome.metrics.items()
+            if isinstance(v, (int, float)) and not isinstance(v, bool)
+        }
+        if numeric_metrics:
+            stats_tracker.get(workflow_context.stat_scope()).scalar(**numeric_metrics)
 
     @staticmethod
     def _record_interaction_stats(
@@ -405,6 +530,16 @@ class OpenAIProxyWorkflow(RolloutWorkflow):
         if interaction.reward is not None:
             tracker.scalar(reward=interaction.reward)
 
+    @staticmethod
+    async def _assign_rewards(proxy_client, rewards):
+        if isinstance(rewards, dict):
+            for completion_id, reward in rewards.items():
+                await proxy_client.set_reward(completion_id, reward)
+        elif isinstance(rewards, float):
+            await proxy_client.set_last_reward(rewards)
+        else:
+            raise ValueError(f"Invalid reward type: {type(rewards)}")
+
     @session_context()
     async def arun_episode(
         self, engine: TRolloutEngine, data: dict[str, Any]
@@ -413,11 +548,15 @@ class OpenAIProxyWorkflow(RolloutWorkflow):
         task_id = context.task_id
         # Qualify the proxy session with the group sample index so each group
         # member owns a distinct, run-stable session namespace.
-        proxy_task_id = (
+        sampling_seed_identity = (
             f"{task_id}:{context.sample_idx}"
             if context.sample_idx is not None
             else str(task_id)
         )
+        # Retries need fresh session IDs but must replay the same sampling stream.
+        proxy_task_id = sampling_seed_identity
+        if context.attempt_id:
+            proxy_task_id = f"{sampling_seed_identity}:{context.attempt_id}"
         processor_cache_group_id = self._processor_cache_group_id(context)
 
         http_session = await workflow_context.get_aiohttp_session()
@@ -472,8 +611,8 @@ class OpenAIProxyWorkflow(RolloutWorkflow):
             self._stamp_interaction_metadata(interactions, episode_metadata)
             self._record_interaction_stats(
                 interactions,
-                is_harness_error=episode_metadata.get("arena_status")
-                == "HARNESS_FAILED",
+                is_harness_error=bool(episode_metadata.get("harness_failed"))
+                or episode_metadata.get("arena_status") == "HARNESS_FAILED",
                 harness_outcome_code=episode_metadata.get("harness_outcome_code"),
             )
             return interactions
@@ -489,13 +628,16 @@ class OpenAIProxyWorkflow(RolloutWorkflow):
             processor_cache_group_size=context.group_size,
             shared_tensor_resolver=self._shared_tensor_resolver,
             metadata=await self._get_agent_session_metadata(data),
+            sampling_seed_identity=sampling_seed_identity,
         )
         agent_error: Exception | None = None
+        episode_outcome: EpisodeOutcome | None = None
+        rewards: float | dict[str, float] | None = None
         try:
             async with proxy_client:
                 # Run the user code.
                 try:
-                    rewards = await self._run_agent(
+                    raw_result = await self._run_agent(
                         proxy_client.session_api_key,
                         data,
                         session_id=proxy_client.session_id,
@@ -504,24 +646,73 @@ class OpenAIProxyWorkflow(RolloutWorkflow):
                 except Exception as exc:
                     agent_error = exc
                 else:
-                    # Assign rewards back according to user code output
-                    if isinstance(rewards, dict):
-                        for completion_id, reward in rewards.items():
-                            await proxy_client.set_reward(completion_id, reward)
-                    elif isinstance(rewards, float):
-                        await proxy_client.set_last_reward(rewards)
+                    if isinstance(raw_result, EpisodeOutcome):
+                        episode_outcome = raw_result
+                        if episode_outcome.status == "ok":
+                            rewards = episode_outcome.reward
                     else:
-                        raise ValueError(f"Invalid reward type: {type(rewards)}")
+                        rewards = raw_result
+                    if self.group_recovery is None and (
+                        episode_outcome is None or episode_outcome.status == "ok"
+                    ):
+                        await self._assign_rewards(proxy_client, rewards)
         finally:
             set_episode_turns(getattr(proxy_client, "generated_turn_count", None))
 
+        invalid_tool_json = bool(getattr(proxy_client, "invalid_tool_json", False))
+        model_execution_timeout = bool(
+            getattr(proxy_client, "model_execution_timeout", False)
+        )
+        env_error = (
+            episode_outcome is not None and episode_outcome.status == "env_error"
+        )
+        if env_error or (
+            proxy_client.system_error
+            and (episode_outcome is not None or self.group_recovery is not None)
+        ):
+            set_episode_turns(
+                getattr(proxy_client, "generated_turn_count", None),
+                await self._get_agent_episode_metadata(episode_outcome),
+            )
+            logger.warning(
+                "Rejecting rollout slot: status=%s, reason=%s, proxy_system_error=%s.",
+                episode_outcome.status if episode_outcome else None,
+                episode_outcome.reason if episode_outcome else None,
+                proxy_client.system_error,
+            )
+            stats_tracker.get(workflow_context.stat_scope()).scalar(
+                context_overflow=float(proxy_client.context_overflow),
+                invalid_tool_json=float(invalid_tool_json),
+                proxy_system_error=float(proxy_client.system_error),
+            )
+            if agent_error is not None:
+                await self._call_agent_hook(
+                    "record_failure_disposition",
+                    data,
+                    agent_error,
+                    "system_failure_reject",
+                )
+            self._record_episode_outcome_metrics(episode_outcome)
+            await self._call_agent_hook(
+                "persist_episode_result",
+                data,
+                None,
+            )
+            if (
+                env_error
+                and not proxy_client.system_error
+                and self.group_recovery is not None
+            ):
+                await self.group_recovery.handle_slot_failure(None, data)
+            return None
+
         if (
             agent_error is None
-            and proxy_client.context_overflow
+            and (proxy_client.context_overflow or invalid_tool_json)
             and proxy_client.system_error
         ):
             agent_error = RuntimeError(
-                "Proxy session had a system failure as well as context overflow"
+                "Proxy session had a system failure as well as a model failure"
             )
         failure_disposition: AgentFailureDisposition | None = None
         if agent_error is not None:
@@ -530,6 +721,8 @@ class OpenAIProxyWorkflow(RolloutWorkflow):
                 context_overflow=proxy_client.context_overflow,
                 interaction_count=proxy_client.interaction_count,
                 system_error=proxy_client.system_error,
+                invalid_tool_json=invalid_tool_json,
+                model_execution_timeout=model_execution_timeout,
             )
             await self._call_agent_hook(
                 "record_failure_disposition",
@@ -538,10 +731,21 @@ class OpenAIProxyWorkflow(RolloutWorkflow):
                 failure_disposition,
             )
 
-        episode_metadata = await self._get_agent_episode_metadata()
+        episode_metadata = await self._get_agent_episode_metadata(episode_outcome)
         set_episode_turns(
             getattr(proxy_client, "generated_turn_count", None), episode_metadata
         )
+
+        if self.group_recovery is not None:
+            if agent_error is not None and failure_disposition != "model_failure_zero":
+                await self.group_recovery.handle_slot_failure(agent_error, data)
+                return None
+            if (
+                agent_error is None
+                and (episode_outcome is None or episode_outcome.status == "ok")
+                and not (proxy_client.context_overflow or invalid_tool_json)
+            ):
+                await self._assign_rewards(proxy_client, rewards)
 
         reject_failed_sample = getattr(self.agent, "should_reject_failed_sample", None)
         if (
@@ -559,6 +763,7 @@ class OpenAIProxyWorkflow(RolloutWorkflow):
             )
             stats_tracker.get(workflow_context.stat_scope()).scalar(
                 context_overflow=float(proxy_client.context_overflow),
+                invalid_tool_json=float(invalid_tool_json),
                 proxy_system_error=float(proxy_client.system_error),
             )
             return None
@@ -574,23 +779,35 @@ class OpenAIProxyWorkflow(RolloutWorkflow):
             )
             stats_tracker.get(workflow_context.stat_scope()).scalar(
                 context_overflow=float(proxy_client.context_overflow),
+                invalid_tool_json=float(invalid_tool_json),
                 proxy_system_error=float(proxy_client.system_error),
             )
             raise agent_error
 
-        if proxy_client.context_overflow or failure_disposition == "model_failure_zero":
+        recover_model_failure = (
+            proxy_client.context_overflow
+            or invalid_tool_json
+            or failure_disposition == "model_failure_zero"
+            or (episode_outcome is not None and episode_outcome.status == "model_error")
+        )
+        if recover_model_failure:
             logger.warning(
                 "Recovering model failure with reward 0: context_overflow=%s, "
+                "invalid_tool_json=%s, model_execution_timeout=%s, "
                 "interactions=%d, agent_error=%s",
                 proxy_client.context_overflow,
+                invalid_tool_json,
+                model_execution_timeout,
                 proxy_client.interaction_count,
                 agent_error,
             )
             stats_tracker.get(workflow_context.stat_scope()).scalar(
                 context_overflow=float(proxy_client.context_overflow),
+                invalid_tool_json=float(invalid_tool_json),
                 proxy_system_error=float(proxy_client.system_error),
             )
             if proxy_client.interaction_count == 0:
+                self._record_episode_outcome_metrics(episode_outcome)
                 await self._call_agent_hook(
                     "persist_episode_result",
                     data,
@@ -601,13 +818,14 @@ class OpenAIProxyWorkflow(RolloutWorkflow):
         else:
             stats_tracker.get(workflow_context.stat_scope()).scalar(
                 context_overflow=0.0,
+                invalid_tool_json=0.0,
                 proxy_system_error=float(proxy_client.system_error),
             )
 
         # Request episode-return assignment while the proxy still owns the full
         # parent graph. This is an explicit agent opt-in, never a scalar default.
         export_kwargs = {}
-        if proxy_client.context_overflow or failure_disposition == "model_failure_zero":
+        if recover_model_failure:
             episode_reward = await self._call_agent_hook(
                 "get_failure_reward_for_export",
                 data,
@@ -617,7 +835,7 @@ class OpenAIProxyWorkflow(RolloutWorkflow):
                 export_kwargs["episode_reward"] = episode_reward
         elif (
             agent_error is None
-            and not proxy_client.context_overflow
+            and not recover_model_failure
             and isinstance(rewards, float)
         ):
             episode_reward = await self._call_agent_hook(
@@ -628,6 +846,14 @@ class OpenAIProxyWorkflow(RolloutWorkflow):
             )
             if episode_reward is not None:
                 export_kwargs["episode_reward"] = episode_reward
+                policy = await self._call_agent_hook(
+                    "get_response_validation_policy_for_export",
+                    data,
+                    rewards,
+                    export_style=self.export_style,
+                )
+                if policy is not None and policy != "final_response":
+                    export_kwargs["response_validation_policy"] = policy
 
         # Apply turn-level discount and export interactions
         interactions = await proxy_client.export_interactions(
@@ -644,6 +870,7 @@ class OpenAIProxyWorkflow(RolloutWorkflow):
                 "Task %s exported no usable interactions; trajectory will be rejected.",
                 task_id,
             )
+            self._record_episode_outcome_metrics(episode_outcome)
             await self._call_agent_hook(
                 "persist_episode_result",
                 data,
@@ -666,10 +893,11 @@ class OpenAIProxyWorkflow(RolloutWorkflow):
             )
             self._record_interaction_stats(
                 interactions,
-                is_harness_error=episode_metadata.get("arena_status")
-                == "HARNESS_FAILED",
+                is_harness_error=bool(episode_metadata.get("harness_failed"))
+                or episode_metadata.get("arena_status") == "HARNESS_FAILED",
                 harness_outcome_code=episode_metadata.get("harness_outcome_code"),
             )
+            self._record_episode_outcome_metrics(episode_outcome)
             self.record_episode_metrics(data, last_reward)
 
         return interactions
