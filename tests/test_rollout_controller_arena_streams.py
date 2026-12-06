@@ -3,6 +3,7 @@
 import asyncio
 import threading
 from concurrent.futures import ThreadPoolExecutor
+from functools import partial
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -20,6 +21,7 @@ from areal.infra.staleness_manager import StalenessManager
 from areal.infra.workflow_executor import (
     BatchTaskDispatcher,
     WorkflowContractFailure,
+    consume_workflow_result,
     get_workflow_result_error,
 )
 
@@ -135,7 +137,9 @@ def test_arena_fast_stream_results_are_consumed_without_waiting_for_slow_stream(
         max_queue_size=32,
         task_factory=controller._create_submit_callback,
         staleness_manager=controller.staleness_manager,
-        consume_result=controller.consumed_metrics.consume,
+        consume_result=partial(
+            consume_workflow_result, metrics=controller.consumed_metrics
+        ),
         terminal_error_fn=get_workflow_result_error,
         health_check=health_check,
     )
@@ -208,7 +212,9 @@ def test_arena_prepare_batch_replenishes_filtered_stream_and_preserves_rejection
         max_queue_size=32,
         task_factory=controller._create_submit_callback,
         staleness_manager=controller.staleness_manager,
-        consume_result=controller.consumed_metrics.consume,
+        consume_result=partial(
+            consume_workflow_result, metrics=controller.consumed_metrics
+        ),
         health_check=health_check,
     )
     controller.dispatcher.initialize(logger=logger)
@@ -265,7 +271,9 @@ def test_arena_permanently_filtered_stream_does_not_starve_healthy_stream():
         max_queue_size=32,
         task_factory=controller._create_submit_callback,
         staleness_manager=controller.staleness_manager,
-        consume_result=controller.consumed_metrics.consume,
+        consume_result=partial(
+            consume_workflow_result, metrics=controller.consumed_metrics
+        ),
         health_check=health_check,
     )
     controller.dispatcher.initialize(logger=logger)

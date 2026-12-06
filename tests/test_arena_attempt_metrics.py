@@ -2,7 +2,6 @@
 
 import asyncio
 from dataclasses import asdict, replace
-from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
 import httpx
@@ -22,8 +21,14 @@ from tests.test_swe_arena_multi_stream import (
 from areal.api import RolloutWorkflow
 from areal.infra import workflow_context
 from areal.infra.remote_inf_engine import GroupedRolloutWorkflow
+from areal.infra.workflow_executor import (
+    _RolloutResult,
+    consume_workflow_result,
+    is_consumed_rollout_metric,
+)
 from areal.utils import stats_tracker
-from areal.utils.rollout_metrics import ConsumedMetrics, capture_metrics
+from areal.utils.rollout_metrics import ConsumedMetrics
+from areal.utils.scalar_capture import capture_scalars
 
 
 @pytest.fixture
@@ -115,7 +120,7 @@ async def test_rejected_terminal_failure_is_counted_without_export(
     monkeypatch.setattr(
         workflow.client, "launch_one_task_result", AsyncMock(side_effect=error)
     )
-    with capture_metrics() as metrics:
+    with capture_scalars(select=is_consumed_rollout_metric) as metrics:
         with pytest.raises(ArenaTaskFailedError) as raised:
             await run_agent(workflow)
     assert raised.value is error
@@ -145,7 +150,7 @@ async def test_recovered_harness_failure_export_does_not_double_count(
         workflow.client, "launch_one_task_result", AsyncMock(side_effect=error)
     )
     data = {"stream_id": "stream-1", "data_id": "data-1"}
-    with capture_metrics() as metrics:
+    with capture_scalars(select=is_consumed_rollout_metric) as metrics:
         with pytest.raises(ArenaTaskFailedError):
             await run_agent(workflow)
         await workflow.record_failure_disposition(data, error, "model_failure_zero")
@@ -208,7 +213,7 @@ async def test_tool_call_budget_exceeded_harness_failure_records_rate(
         AsyncMock(return_value=error.harness_result),
     )
 
-    with capture_metrics() as metrics:
+    with capture_scalars(select=is_consumed_rollout_metric) as metrics:
         with pytest.raises(ArenaTaskFailedError):
             await run_agent(workflow)
 
@@ -231,7 +236,7 @@ async def test_other_harness_failure_records_zero_tool_call_budget_rate(
         workflow.client, "launch_one_task_result", AsyncMock(side_effect=error)
     )
 
-    with capture_metrics() as metrics:
+    with capture_scalars(select=is_consumed_rollout_metric) as metrics:
         with pytest.raises(ArenaTaskFailedError):
             await run_agent(workflow)
 
@@ -294,7 +299,7 @@ async def test_structured_budget_metric_requires_matching_receipt(
         AsyncMock(return_value=error.harness_result),
     )
 
-    with capture_metrics() as metrics:
+    with capture_scalars(select=is_consumed_rollout_metric) as metrics:
         with pytest.raises(ArenaTaskFailedError):
             await run_agent(workflow)
 
@@ -309,7 +314,7 @@ async def test_structured_budget_metric_requires_matching_receipt(
         "get_harness_result_async",
         AsyncMock(return_value=error.harness_result),
     )
-    with capture_metrics() as metrics:
+    with capture_scalars(select=is_consumed_rollout_metric) as metrics:
         with pytest.raises(ArenaTaskFailedError):
             await run_agent(workflow)
     assert metrics["rollout/harness_error/tool_call_budget_exceeded_rate"] == [0.0]
@@ -333,7 +338,7 @@ async def test_non_harness_terminal_task_records_zero_tool_call_budget_rate(
         expected_status_metric = "rollout/task_status/EVAL_FAILED"
     monkeypatch.setattr(workflow.client, "launch_one_task_result", launch)
 
-    with capture_metrics() as metrics:
+    with capture_scalars(select=is_consumed_rollout_metric) as metrics:
         if status == "DONE":
             await run_agent(workflow)
         else:
@@ -390,7 +395,7 @@ def test_budget_failure_metrics_and_metadata_require_healthy_receipt(
         error.status = "EVAL_FAILED"
 
     workflow._task_result.set(error.result)
-    with capture_metrics() as metrics:
+    with capture_scalars(select=is_consumed_rollout_metric) as metrics:
         workflow._record_attempt_metrics({}, error)
 
     for name in ("tool_call_budget_exceeded_rate", "tool_call_argument_bytes_exceeded"):
@@ -463,7 +468,7 @@ async def test_concurrent_failure_reasons_keep_metadata_and_terminal_denominator
 
     monkeypatch.setattr(workflow.client, "launch_one_task_result", launch)
     monkeypatch.setattr(workflow.client, "get_harness_result_async", receipt)
-    with capture_metrics() as metrics:
+    with capture_scalars(select=is_consumed_rollout_metric) as metrics:
         await asyncio.gather(
             *(
                 run_and_check_reason(name)
@@ -472,7 +477,7 @@ async def test_concurrent_failure_reasons_keep_metadata_and_terminal_denominator
         )
 
     consumed = ConsumedMetrics()
-    consumed.consume(SimpleNamespace(trajectory=None, metrics=metrics))
+    consume_workflow_result(_RolloutResult(0, None, metrics), metrics=consumed)
     stats = consumed.export()
     assert stats["rollout/task_attempt_count"] == 8
     assert stats["rollout/task_result_count"] == 7
@@ -494,7 +499,7 @@ async def test_local_failure_does_not_invent_terminal_result(
     monkeypatch.setattr(
         workflow.client, "launch_one_task_result", AsyncMock(side_effect=error)
     )
-    with capture_metrics() as metrics:
+    with capture_scalars(select=is_consumed_rollout_metric) as metrics:
         with pytest.raises(type(error)):
             await run_agent(workflow)
     assert metrics["rollout/task_attempt/success"] == [0.0]
@@ -520,7 +525,7 @@ async def test_concurrent_rejected_group_preserves_terminal_denominator(
         raise ArenaTaskFailedError(data_id, data_id)
 
     monkeypatch.setattr(workflow.client, "launch_one_task_result", launch)
-    with capture_metrics() as metrics:
+    with capture_scalars(select=is_consumed_rollout_metric) as metrics:
         await asyncio.gather(
             *(
                 run_agent(workflow, name)
@@ -529,7 +534,10 @@ async def test_concurrent_rejected_group_preserves_terminal_denominator(
             return_exceptions=True,
         )
     consumed = ConsumedMetrics()
-    assert consumed.consume(SimpleNamespace(trajectory=None, metrics=metrics)) is None
+    assert (
+        consume_workflow_result(_RolloutResult(0, None, metrics), metrics=consumed)
+        is None
+    )
     stats = consumed.export()
     assert stats["rollout/task_attempt_count"] == 4
     assert stats["rollout/task_result_count"] == 3
@@ -561,7 +569,7 @@ async def test_stream_attempts_keep_independent_terminal_denominators(workflow):
         await asyncio.sleep(0)
         workflow._record_attempt_metrics({"arena_stream_name": stream}, error)
 
-    with capture_metrics() as metrics:
+    with capture_scalars(select=is_consumed_rollout_metric) as metrics:
         await asyncio.gather(
             attempt("a", "DONE"),
             attempt("a", "HARNESS_FAILED"),
@@ -569,7 +577,7 @@ async def test_stream_attempts_keep_independent_terminal_denominators(workflow):
             attempt("b", "cancelled"),
         )
     consumed = ConsumedMetrics()
-    consumed.consume(SimpleNamespace(trajectory=None, metrics=metrics))
+    consume_workflow_result(_RolloutResult(0, None, metrics), metrics=consumed)
     stats = consumed.export()
     assert stats["rollout/stream/a/harness_error"] == 0.5
     assert stats["rollout/stream/a/task_error"] == 0.5
@@ -658,7 +666,7 @@ async def test_impossible_group_cancels_only_outstanding_arena_jobs(
     grouped = GroupedRolloutWorkflow(inner, 12, Mock(), min_usable_group_size=8)
     stats_tracker.get("rollout").export()
     async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as http:
-        with capture_metrics() as metrics:
+        with capture_scalars(select=is_consumed_rollout_metric) as metrics:
             task = asyncio.create_task(
                 grouped.arun_episode(None, {"stream_id": "s", "data_id": "d"})
             )
@@ -682,7 +690,7 @@ async def test_impossible_group_cancels_only_outstanding_arena_jobs(
     terminal_count = len(rejected) + len(finished_jobs)
     inner.record_group_metrics.assert_not_called()
     consumed = ConsumedMetrics()
-    consumed.consume(SimpleNamespace(metrics=metrics, trajectory=None))
+    consume_workflow_result(_RolloutResult(0, None, metrics), metrics=consumed)
     stats = consumed.export()
     for scope in ("rollout", "rollout/stream/s"):
         assert stats[f"{scope}/task_attempt_count"] == len(launched)

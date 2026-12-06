@@ -12,15 +12,17 @@ from concurrent.futures import ProcessPoolExecutor
 from typing import TYPE_CHECKING, Any, Literal
 
 import aiohttp
-import torch
 
 from areal.api import RolloutWorkflow
 from areal.api.env_api import EpisodeOutcome, ProxyEndpoint
 from areal.infra import workflow_context
 from areal.infra.group_recovery import group_recovery_for
 from areal.utils import logging, stats_tracker
+from areal.utils.episode_turns import set_episode_turns
 from areal.utils.perf_tracer import session_context, trace_session
-from areal.utils.stats_tracker import DistributedStatsTracker, ReduceType
+from areal.utils.rollout_stats import (
+    HARNESS_OUTCOME_METRIC_CODES as HARNESS_OUTCOME_METRIC_CODES,
+)
 
 from .client_session import OpenAIProxyClient, post_json_with_retry
 from .server import (
@@ -44,19 +46,6 @@ logger = logging.getLogger("OpenAIProxyWorkflow")
 
 
 _GROUP_FINALIZE_TIMEOUT_SECONDS = 15
-
-HARNESS_OUTCOME_METRIC_CODES = frozenset(
-    {
-        "AGENT_MAX_TURNS_EXCEEDED",
-        "AGENT_RUN_TIMEOUT",
-        "AUTONOMOUS_INCOMPLETE_NO_SHIP",
-        "GAMEAGENT_RUN_FAILED",
-        "INVALID_TOOL_JSON",
-        "LLM_CONTEXT_WINDOW_EXCEEDED",
-        "LLM_RESPONSE_FAILED",
-        "LLM_RESPONSE_TIMEOUT",
-    }
-)
 
 AgentFailureDisposition = Literal[
     "model_failure_zero",
@@ -309,28 +298,35 @@ class OpenAIProxyWorkflow(RolloutWorkflow):
         if callable(recorder):
             recorder(data, reward)
 
-    async def _get_agent_episode_metadata(self) -> dict[str, Any]:
-        """Collect bounded audit metadata from an optional agent hook."""
-
+    async def _get_agent_episode_metadata(
+        self, outcome: EpisodeOutcome | None = None
+    ) -> dict[str, Any]:
+        """Collect bounded audit metadata and fill in the structured outcome."""
+        metadata: dict[str, Any] = {}
         getter = getattr(self.agent, "get_episode_metadata", None)
-        if not callable(getter):
-            return {}
-        try:
-            metadata = getter()
-            if inspect.isawaitable(metadata):
-                metadata = await metadata
-            if not isinstance(metadata, dict):
-                raise TypeError("get_episode_metadata must return a dict")
-            if not all(isinstance(key, str) for key in metadata):
-                raise TypeError("get_episode_metadata keys must be strings")
-            json.dumps(metadata, allow_nan=False)
-            return metadata
-        except Exception:
-            logger.warning(
-                "Failed to collect optional agent episode metadata.",
-                exc_info=True,
-            )
-            return {}
+        if callable(getter):
+            try:
+                value = getter()
+                if inspect.isawaitable(value):
+                    value = await value
+                if not isinstance(value, dict):
+                    raise TypeError("get_episode_metadata must return a dict")
+                if not all(isinstance(key, str) for key in value):
+                    raise TypeError("get_episode_metadata keys must be strings")
+                json.dumps(value, allow_nan=False)
+                metadata.update(value)
+            except Exception:
+                logger.warning(
+                    "Failed to collect optional agent episode metadata.",
+                    exc_info=True,
+                )
+        if outcome is not None:
+            for key, value in outcome.metadata.items():
+                metadata.setdefault(key, value)
+            metadata.setdefault("harness_failed", outcome.status != "ok")
+            if outcome.reason is not None:
+                metadata.setdefault("harness_outcome_code", outcome.reason)
+        return metadata
 
     @staticmethod
     def _stamp_interaction_metadata(
@@ -504,32 +500,6 @@ class OpenAIProxyWorkflow(RolloutWorkflow):
             last.rollout_reward = last.reward
 
     @staticmethod
-    def _record_turn_distribution(
-        tracker: DistributedStatsTracker,
-        metric: str,
-        num_turns: int,
-        *,
-        include: bool = True,
-    ) -> None:
-        """Record average, minimum, and maximum turns for one sample."""
-        values = torch.tensor([float(num_turns)], dtype=torch.float32)
-        denominator = f"{metric}_count"
-        tracker.denominator(
-            **{
-                denominator: torch.full_like(
-                    values,
-                    include,
-                    dtype=torch.bool,
-                )
-            }
-        )
-        tracker.stat(
-            denominator,
-            reduce_type=ReduceType.AVG_MIN_MAX,
-            **{metric: values},
-        )
-
-    @staticmethod
     def _record_episode_outcome_metrics(
         episode_outcome: EpisodeOutcome | None,
     ) -> None:
@@ -551,11 +521,7 @@ class OpenAIProxyWorkflow(RolloutWorkflow):
         is_harness_error: bool = False,
         harness_outcome_code: str | None = None,
     ) -> None:
-        """Record terminal reward and turns in the last exported interaction.
-
-        Concat exports contain cumulative turns; individual exports describe
-        only their final sequence. Episodes without usable exports are absent.
-        """
+        """Record terminal reward; row turn statistics are recorded at consumption."""
         if not interactions:
             return
 
@@ -563,42 +529,6 @@ class OpenAIProxyWorkflow(RolloutWorkflow):
         tracker = stats_tracker.get(workflow_context.stat_scope())
         if interaction.reward is not None:
             tracker.scalar(reward=interaction.reward)
-        if interaction.has_tensor_data:
-            try:
-                turn_ids = interaction.to_tensor_dict().get("turn_ids")
-            except Exception:
-                logger.warning("Could not read turn data for metrics.", exc_info=True)
-                return
-            if turn_ids is None:
-                return
-            valid_turn_ids = turn_ids[turn_ids >= 0]
-            num_turns = int(torch.unique(valid_turn_ids).numel())
-            OpenAIProxyWorkflow._record_turn_distribution(
-                tracker, "num_turns", num_turns
-            )
-            OpenAIProxyWorkflow._record_turn_distribution(
-                tracker,
-                "num_turns_no_harness_err",
-                num_turns,
-                include=not is_harness_error,
-            )
-            if is_harness_error:
-                outcome_code = (
-                    harness_outcome_code
-                    if isinstance(harness_outcome_code, str)
-                    and harness_outcome_code in HARNESS_OUTCOME_METRIC_CODES
-                    else "OTHER"
-                )
-                OpenAIProxyWorkflow._record_turn_distribution(
-                    tracker,
-                    "num_turns_harness_err",
-                    num_turns,
-                )
-                OpenAIProxyWorkflow._record_turn_distribution(
-                    tracker,
-                    f"num_turns_harness_err/{outcome_code}",
-                    num_turns,
-                )
 
     @staticmethod
     async def _assign_rewards(proxy_client, rewards):
@@ -662,6 +592,10 @@ class OpenAIProxyWorkflow(RolloutWorkflow):
                 drop_retry_orphans=self.drop_retry_orphans,
                 is_eval=workflow_context.get().is_eval,
             )
+            episode_metadata = await self._get_agent_episode_metadata()
+            set_episode_turns(
+                getattr(proxy_client, "generated_turn_count", None), episode_metadata
+            )
             self._configure_r3_interactions(interactions)
 
             # Return None if no interactions (empty session — user never sent chat/completions)
@@ -673,7 +607,6 @@ class OpenAIProxyWorkflow(RolloutWorkflow):
                 return None
 
             self._set_individual_rollout_reward(interactions)
-            episode_metadata = await self._get_agent_episode_metadata()
             episode_metadata["session_id"] = session_info.session_id
             self._stamp_interaction_metadata(interactions, episode_metadata)
             self._record_interaction_stats(
@@ -700,28 +633,31 @@ class OpenAIProxyWorkflow(RolloutWorkflow):
         agent_error: Exception | None = None
         episode_outcome: EpisodeOutcome | None = None
         rewards: float | dict[str, float] | None = None
-        async with proxy_client:
-            # Run the user code.
-            try:
-                raw_result = await self._run_agent(
-                    proxy_client.session_api_key,
-                    data,
-                    session_id=proxy_client.session_id,
-                    worker_runtime=engine,
-                )
-            except Exception as exc:
-                agent_error = exc
-            else:
-                if isinstance(raw_result, EpisodeOutcome):
-                    episode_outcome = raw_result
-                    if episode_outcome.status == "ok":
-                        rewards = episode_outcome.reward
+        try:
+            async with proxy_client:
+                # Run the user code.
+                try:
+                    raw_result = await self._run_agent(
+                        proxy_client.session_api_key,
+                        data,
+                        session_id=proxy_client.session_id,
+                        worker_runtime=engine,
+                    )
+                except Exception as exc:
+                    agent_error = exc
                 else:
-                    rewards = raw_result
-                if self.group_recovery is None and (
-                    episode_outcome is None or episode_outcome.status == "ok"
-                ):
-                    await self._assign_rewards(proxy_client, rewards)
+                    if isinstance(raw_result, EpisodeOutcome):
+                        episode_outcome = raw_result
+                        if episode_outcome.status == "ok":
+                            rewards = episode_outcome.reward
+                    else:
+                        rewards = raw_result
+                    if self.group_recovery is None and (
+                        episode_outcome is None or episode_outcome.status == "ok"
+                    ):
+                        await self._assign_rewards(proxy_client, rewards)
+        finally:
+            set_episode_turns(getattr(proxy_client, "generated_turn_count", None))
 
         invalid_tool_json = bool(getattr(proxy_client, "invalid_tool_json", False))
         model_execution_timeout = bool(
@@ -734,6 +670,10 @@ class OpenAIProxyWorkflow(RolloutWorkflow):
             proxy_client.system_error
             and (episode_outcome is not None or self.group_recovery is not None)
         ):
+            set_episode_turns(
+                getattr(proxy_client, "generated_turn_count", None),
+                await self._get_agent_episode_metadata(episode_outcome),
+            )
             logger.warning(
                 "Rejecting rollout slot: status=%s, reason=%s, proxy_system_error=%s.",
                 episode_outcome.status if episode_outcome else None,
@@ -790,6 +730,11 @@ class OpenAIProxyWorkflow(RolloutWorkflow):
                 agent_error,
                 failure_disposition,
             )
+
+        episode_metadata = await self._get_agent_episode_metadata(episode_outcome)
+        set_episode_turns(
+            getattr(proxy_client, "generated_turn_count", None), episode_metadata
+        )
 
         if self.group_recovery is not None:
             if agent_error is not None and failure_disposition != "model_failure_zero":
@@ -934,17 +879,6 @@ class OpenAIProxyWorkflow(RolloutWorkflow):
             return None
 
         self._set_individual_rollout_reward(interactions)
-        episode_metadata = await self._get_agent_episode_metadata()
-        if episode_outcome is not None:
-            for key, value in episode_outcome.metadata.items():
-                episode_metadata.setdefault(key, value)
-            episode_metadata.setdefault(
-                "harness_failed", episode_outcome.status != "ok"
-            )
-            if episode_outcome.reason is not None:
-                episode_metadata.setdefault(
-                    "harness_outcome_code", episode_outcome.reason
-                )
         episode_metadata["session_id"] = proxy_client.session_id
         self._stamp_interaction_metadata(interactions, episode_metadata)
 

@@ -76,7 +76,7 @@ async def test_filter_counts_only_explicit_rejections_and_consumed_results():
                 should_accept_fn=predicate,
             )
         )()
-        consumed.consume(result)
+        consumed.record(result.metrics)
         if result.trajectory is not None:
             assert result.trajectory["rollout_group"].arena_stream_name == stream
 
@@ -132,11 +132,13 @@ async def test_accuracy_predicate_rejections_reach_arena_stream_counts(correct_c
         )
     )()
     consumed = ConsumedMetrics()
-    consumed.consume(result)
+    consumed.record(result.metrics)
     stats = consumed.export()
     assert (result.trajectory is not None) == (correct_count > 1)
     assert stats["rollout/stream/swe/filter_rejected_count"] == int(correct_count == 1)
-    assert stats["rollout/stream/swe/filter_accuracy"] == correct_count / 5
+    assert stats["rollout/stream/swe/filter_accuracy"] == pytest.approx(
+        correct_count / 5
+    )
 
 
 @pytest.mark.parametrize("fails", [False, True])

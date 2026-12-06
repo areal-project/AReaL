@@ -7,14 +7,16 @@ Group metrics (e.g. pass@k) count groups; episode reward counts recorded episode
 Tensor distributions, operational metrics and proxy PRM keep their existing scopes.
 """
 
-from collections.abc import Iterator
-from contextlib import contextmanager
-from contextvars import ContextVar
 from threading import Lock
-from typing import Any, Protocol, TypeVar
+from typing import Any
 
-Metrics = dict[str, list[float]]
-_CAPTURE: ContextVar[Metrics | None] = ContextVar("rollout_metrics", default=None)
+import torch
+
+from areal.utils import stats_tracker
+from areal.utils.episode_turns import is_turn_distribution, publish_turn_distribution
+from areal.utils.scalar_capture import Metrics, suspend_scalar_capture
+from areal.utils.stats_tracker import DistributedStatsTracker, ReduceType
+
 _DENOMINATORS = {
     "reward": "reward_sample_count",
     "accepted": "group_attempt_count",
@@ -22,12 +24,6 @@ _DENOMINATORS = {
     "harness_success": "task_result_count",
 }
 _COUNTERS = {"accepted", "rejected", "filter_rejected"}
-
-
-def _is_quality_metric(key: str) -> bool:
-    return key.startswith(("rollout/", "debug/task/")) and not key.startswith(
-        ("rollout/arena/", "rollout/prm_", "rollout/spec_accept_")
-    )
 
 
 def get_arena_stream_name(data: dict[str, Any] | None) -> str | None:
@@ -38,68 +34,59 @@ def get_arena_stream_name(data: dict[str, Any] | None) -> str | None:
     return str(name) if name else None
 
 
-def capture_scalar(key: str, value: float) -> bool:
-    metrics = _CAPTURE.get()
-    # Operational and proxy PRM metrics retain their wall-clock export window.
-    if metrics is None or not _is_quality_metric(key):
-        return False
-    metrics.setdefault(key, []).append(float(value))
-    return True
+def _publish_count(tracker: DistributedStatsTracker, key: str, value: float) -> None:
+    tracker.stat_compact(
+        torch.ones(1, dtype=torch.bool),
+        ReduceType.SUM,
+        **{key: torch.tensor([value], dtype=torch.float64)},
+    )
 
 
-@contextmanager
-def capture_metrics() -> Iterator[Metrics]:
-    metrics: Metrics = {}
-    token = _CAPTURE.set(metrics)
-    try:
-        yield metrics
-    finally:
-        _CAPTURE.reset(token)
-
-
-class _MetricResult(Protocol):
-    trajectory: dict[str, Any] | None
-    metrics: Metrics | None
-
-
-_Result = TypeVar("_Result", bound=_MetricResult)
+def _publish_metrics(tracker: DistributedStatsTracker, metrics: Metrics) -> None:
+    """Use the same reduction definitions for local and distributed consumers."""
+    for key, values in metrics.items():
+        if not values:
+            continue
+        if is_turn_distribution(key):
+            publish_turn_distribution(key, values, tracker=tracker)
+        elif key.endswith("/num_turns_missing_count"):
+            _publish_count(tracker, key, sum(values))
+        else:
+            for value in values:
+                tracker.scalar(**{key: value})
+        # Public counts retain the aggregate and per-stream denominators.
+        for metric in _DENOMINATORS.keys() | _COUNTERS:
+            suffix = f"/{metric}"
+            if not key.endswith(suffix):
+                continue
+            scope = key.removesuffix(suffix)
+            if scope != "rollout" and not scope.startswith("rollout/stream/"):
+                continue
+            if metric in _DENOMINATORS:
+                _publish_count(tracker, f"{scope}/{_DENOMINATORS[metric]}", len(values))
+            if metric in _COUNTERS:
+                _publish_count(tracker, f"{scope}/{metric}_count", sum(values))
 
 
 class ConsumedMetrics:
     """Per-consumer buffer; rejected attempts count but pending results do not."""
 
-    def __init__(self) -> None:
-        self._metrics: Metrics = {}
+    def __init__(self, *, publish_to_tracker: bool = False) -> None:
+        # Controllers own an isolated export/reset window. SPMD publishes on DP
+        # heads into the actor tracker, whose existing export owns DP reduction.
+        self._tracker = None if publish_to_tracker else DistributedStatsTracker()
         self._lock = Lock()
 
-    def consume(self, result: _Result | None) -> _Result | None:
-        if result is None:
-            return None
-        with self._lock:
-            for key, values in (result.metrics or {}).items():
-                self._metrics.setdefault(key, []).extend(values)
-        return result if result.trajectory is not None else None
+    def record(self, metrics: Metrics | None) -> None:
+        """Record consumed observations without interpreting workflow results."""
+        if not metrics:
+            return
+        with self._lock, suspend_scalar_capture():
+            tracker = (
+                self._tracker if self._tracker is not None else stats_tracker.get()
+            )
+            _publish_metrics(tracker, metrics)
 
     def export(self) -> dict[str, float]:
         with self._lock:
-            metrics, self._metrics = self._metrics, {}
-        result = {}
-        for key, values in metrics.items():
-            if values:
-                result[key] = sum(values) / len(values)
-                result[f"{key}__count"] = len(values)
-        # StatsLogger hides internal __count companions. Publish denominators
-        # explicitly so dashboards can distinguish episodes, groups and Arena calls.
-        for key, values in metrics.items():
-            for metric in _DENOMINATORS.keys() | _COUNTERS:
-                suffix = f"/{metric}"
-                if not key.endswith(suffix):
-                    continue
-                scope = key.removesuffix(suffix)
-                if scope != "rollout" and not scope.startswith("rollout/stream/"):
-                    continue
-                if metric in _DENOMINATORS:
-                    result[f"{scope}/{_DENOMINATORS[metric]}"] = len(values)
-                if metric in _COUNTERS:
-                    result[f"{scope}/{metric}_count"] = sum(values)
-        return result
+            return self._tracker.export() if self._tracker is not None else {}

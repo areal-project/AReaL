@@ -41,6 +41,7 @@ from areal.infra.rpc.serialization import deserialize_value, serialize_value
 from areal.infra.utils.http import validate_admin_api_key
 from areal.utils import name_resolve, names, seeding, stats_tracker
 from areal.utils.dynamic_import import import_from_string
+from areal.utils.episode_turns import count_generated_responses
 from areal.utils.errors import ModelExecutionTimeoutError
 from areal.utils.hf_utils import load_hf_processor_and_tokenizer
 from areal.utils.logging import getLogger
@@ -780,6 +781,7 @@ async def end_session(session_id: str = Depends(_require_session_key)):
             )
         session = _session_cache[session_id]
         interaction_count = len(session.completions)
+        generated_turn_count = count_generated_responses(session.completions)
         invalid_tool_json_message = _session_invalid_tool_errors.get(session_id, "")
 
     if getattr(_engine, "route_client", None) is not None:
@@ -792,6 +794,7 @@ async def end_session(session_id: str = Depends(_require_session_key)):
     return {
         "message": "success",
         "interaction_count": interaction_count,
+        "generated_turn_count": generated_turn_count,
         "context_overflow": session.context_overflow,
         "context_overflow_message": session.context_overflow_message,
         "invalid_tool_json": bool(invalid_tool_json_message),
@@ -1821,6 +1824,7 @@ async def export_trajectories(
             status_code=400, detail="Episode reward assignment requires concat export"
         )
 
+    generated_turn_count = count_generated_responses(session_data.completions)
     # Apply the task return before final-response validation.
     export_kwargs = {}
     if request.response_validation_policy != "final_response":
@@ -1906,6 +1910,7 @@ async def export_trajectories(
     )
     return ExportTrajectoriesResponse(
         interactions=serialized,
+        generated_turn_count=generated_turn_count,
         tensor_reference_group_id=tensor_reference_group_id,
     )
 

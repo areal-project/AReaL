@@ -56,6 +56,7 @@ from areal.infra.utils.proc import kill_process_tree
 from areal.utils import logging, name_resolve, names, stats_tracker
 from areal.utils.data import RolloutGroup, concat_padded_tensors, get_batch_size
 from areal.utils.dynamic_import import bind_filter_kwargs, import_from_string
+from areal.utils.episode_turns import observe_generated_response, track_episode_turns
 from areal.utils.errors import ModelExecutionTimeoutError
 from areal.utils.network import (
     find_free_ports,
@@ -157,12 +158,13 @@ class GroupedRolloutWorkflow(RolloutWorkflow):
             nonlocal contract_error
             workflow_context.set(replace(group_context, sample_idx=sample_idx))
             try:
-                async with backend_session(engine):
-                    episode = self.workflow.arun_episode(engine, data)
-                    if recovery is None:
-                        result = await episode
-                    else:
-                        result = await recovery.run_slot(data, episode)
+                with track_episode_turns():
+                    async with backend_session(engine):
+                        episode = self.workflow.arun_episode(engine, data)
+                        if recovery is None:
+                            result = await episode
+                        else:
+                            result = await recovery.run_slot(data, episode)
             except WorkflowContractError as exc:
                 # The group runner also drains siblings cancelled during pruning.
                 contract_error = exc
@@ -819,6 +821,13 @@ class RemoteInfEngine(InferenceEngine):
     def workflow_executor(self, workflow_executor: WorkflowExecutor):
         """Set the workflow executor of the inference engine."""
         self._workflow_executor = workflow_executor
+
+    def export_stats(self) -> dict[str, float]:
+        """Export worker stats and this process's consumed rollout observations."""
+        result = stats_tracker.export_all(reduce_group=None)
+        if self._workflow_executor is not None:
+            result.update(self._workflow_executor.export_consumed_metrics())
+        return result
 
     @property
     def initialized(self) -> bool:
@@ -1477,6 +1486,7 @@ class RemoteInfEngine(InferenceEngine):
             processor=req.processor,
             routed_experts=final_routed_experts,
         )
+        observe_generated_response(response.output_len)
         return response
 
     def init_weights_update_group(
@@ -1717,7 +1727,7 @@ class RemoteInfEngine(InferenceEngine):
 
     def get_rollout_result(
         self, task_id: int, timeout: float | None = None, raise_timeout: bool = True
-    ) -> dict[str, Any] | None:
+    ) -> dict[str, Any] | WorkflowContractFailure | None:
         """Transfer a result and its metrics without consuming them on the worker."""
         result = self.workflow_executor.dispatcher.wait_for_task(
             task_id, timeout, raise_timeout, consume=False, raise_terminal_error=False

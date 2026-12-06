@@ -10,6 +10,7 @@ import threading
 import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, replace
+from functools import partial
 from typing import TYPE_CHECKING, Any, Generic, TypeVar, Protocol
 from collections.abc import Generator
 from collections import deque
@@ -30,12 +31,6 @@ from .async_task_runner import (
     TimedResult,
 )
 from .staleness_manager import StalenessManager
-from areal.utils.rollout_metrics import (
-    ConsumedMetrics,
-    Metrics,
-    capture_metrics,
-    get_arena_stream_name,
-)
 from areal.infra import workflow_context
 from .workflow_context import WorkflowContext
 from areal.v2.inference_service.router.client import backend_session
@@ -44,6 +39,14 @@ from areal.experimental.openai.types import (
     InteractionWithTokenLogpReward,
     concat_string_interactions,
     concat_tensor_interactions,
+)
+from areal.utils.environ import is_single_controller
+from areal.utils.rollout_metrics import ConsumedMetrics, get_arena_stream_name
+from areal.utils.scalar_capture import Metrics, capture_scalars
+from areal.utils.rollout_stats import (
+    localize_rollout_turn_stats,
+    record_rollout_turn_stats,
+    with_rollout_turn_stats,
 )
 from areal.utils import logging, perf_tracer, stats_tracker
 from areal.infra.utils.concurrent import get_executor
@@ -56,6 +59,17 @@ if TYPE_CHECKING:
 
 
 _REJECTED_TRAJECTORY_CLEAR_TIMEOUT_SECONDS = 5.0
+
+
+def is_consumed_rollout_metric(key: str) -> bool:
+    """Select task quality metrics; operational/PRM metrics keep export windows.
+
+    The executor owns this compatibility policy for existing workflows using
+    scalar(). Selected observations travel with the task until it is consumed.
+    """
+    return key.startswith(("rollout/", "debug/task/")) and not key.startswith(
+        ("rollout/arena/", "rollout/prm_", "rollout/spec_accept_")
+    )
 
 
 def check_trajectory_format(
@@ -277,9 +291,26 @@ def validate_rollout_group_sizes(group_size: int, min_usable_group_size: int) ->
 @dataclass(frozen=True)
 class WorkflowContractFailure:
     message: str
+    metrics: Metrics | None = None
 
 
 WorkflowTaskResult = _RolloutResult | WorkflowContractFailure
+
+
+def consume_workflow_result(
+    result: WorkflowTaskResult | None, *, metrics: ConsumedMetrics
+) -> WorkflowTaskResult | None:
+    """Publish consumed observations and normalize rejected results for dispatch.
+
+    Contract failures remain visible to the dispatcher's fail-fast handling.
+    Only a rollout result without a trajectory represents a filtered attempt.
+    """
+    if result is None:
+        return None
+    metrics.record(result.metrics)
+    if isinstance(result, _RolloutResult) and result.trajectory is None:
+        return None
+    return result
 
 
 def get_workflow_result_error(
@@ -791,6 +822,7 @@ class BatchTaskDispatcher(Generic[TInput, TResult]):
             if error is None:
                 continue
             self._pending_results.pop(pending_task_id)
+            self.consume_result(result.data)
             self._active_task_ids.discard(pending_task_id)
             self._task_callbacks.pop(pending_task_id, None)
             self._result_cv.notify_all()
@@ -943,6 +975,7 @@ class WorkflowExecutor:
             BatchTaskDispatcher[_RolloutTaskInput, WorkflowTaskResult] | None
         ) = None
 
+        self._consumed_metrics: ConsumedMetrics | None = None
         self._task_id_generator = TaskIdGenerator()
 
         # Lazy-loaded tokenizer for trajectory dumping
@@ -1264,14 +1297,14 @@ class WorkflowExecutor:
 
         # Create and initialize the dispatcher
         qsize = self.config.queue_size or self.max_concurrent_rollouts * 16
-        self.consumed_metrics = ConsumedMetrics()
+        self._consumed_metrics = ConsumedMetrics(
+            publish_to_tracker=not is_single_controller()
+        )
         self._dispatcher = BatchTaskDispatcher[_RolloutTaskInput, WorkflowTaskResult](
             max_queue_size=qsize,
             task_factory=self._create_workflow_task,
-            consume_result=lambda result: (
-                result
-                if isinstance(result, WorkflowContractFailure)
-                else self.consumed_metrics.consume(result)
+            consume_result=partial(
+                consume_workflow_result, metrics=self._consumed_metrics
             ),
             staleness_manager=self._staleness_manager,
             enable_tracing=self.config.enable_rollout_tracing,
@@ -1281,6 +1314,14 @@ class WorkflowExecutor:
 
         # Initialize the dispatcher's async task runner
         self._dispatcher.initialize(logger=logger)
+
+    def export_consumed_metrics(self) -> dict[str, float]:
+        """Export this consumer's window; SPMD leaves reduction to the actor."""
+        return (
+            self._consumed_metrics.export()
+            if self._consumed_metrics is not None
+            else {}
+        )
 
     def destroy(self):
         """Shutdown the workflow executor and clean up resources.
@@ -1465,6 +1506,10 @@ class WorkflowExecutor:
 
                 assert traj is None or isinstance(traj, dict), traj
                 if traj is not None and "input_ids" in traj:
+                    if "rollout_num_turns" not in traj and isinstance(
+                        traj.get("turn_ids"), torch.Tensor
+                    ):
+                        traj = with_rollout_turn_stats(traj, None)
                     try:
                         rows = traj["input_ids"].shape[0]
                         group = traj.get("rollout_group")
@@ -1506,6 +1551,12 @@ class WorkflowExecutor:
                         )
 
                 if should_accept_traj:
+                    if pending_task.is_eval:
+                        turn_rows = await asyncio.to_thread(
+                            localize_rollout_turn_stats, [traj]
+                        )
+                        if turn_rows:
+                            record_rollout_turn_stats(turn_rows, scope="eval-train")
                     manager.on_rollout_accepted()
                     record_arena_stream_disposition(True)
                     trace_session_event(
@@ -1568,12 +1619,10 @@ class WorkflowExecutor:
                 return None
 
         async def _execute_with_metrics() -> WorkflowTaskResult:
-            with capture_metrics() as metrics:
+            with capture_scalars(select=is_consumed_rollout_metric) as metrics:
                 result = await _execute_workflow()
             if result is None:
                 return _RolloutResult(pending_task.task_id, None, metrics)
-            if isinstance(result, WorkflowContractFailure):
-                return result
             return replace(result, metrics=metrics)
 
         return _execute_workflow if pending_task.is_eval else _execute_with_metrics
