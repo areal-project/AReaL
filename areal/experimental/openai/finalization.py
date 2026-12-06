@@ -62,6 +62,7 @@ def finalize_interactions(
     drop_retry_orphans: bool = False,
     response_validator: ResponseValidator | None = final_response_error,
     episode_reward: float | None = None,
+    propagate_episode_reward: bool = True,
 ) -> dict[str, InteractionWithTokenLogpReward]:
     """Select retained responses, apply task policy, then propagate rewards.
 
@@ -75,7 +76,8 @@ def finalize_interactions(
     exports preserve its discounted returns instead of applying the gate again.
     An explicit episode return also supplies the normalization reference when
     row scores already exist or cannot safely be filled. Existing references
-    and branch-local returns retain their own semantics.
+    and branch-local returns retain their own semantics. Disable propagation to
+    carry the validated episode reference while preserving branch-local scores.
     """
     if episode_reward is not None and style != "concat":
         raise ValueError("Episode reward assignment requires concat export")
@@ -112,9 +114,10 @@ def finalize_interactions(
             )
         if terminal_id is None and response_validator is not None:
             raise ValueError("Episode response validation requires a final response ID")
-        cache = InteractionCache.from_dict(interactions)
-        episode_scope = cache._can_assign_episode_reward(episode_reward)
-        cache.assign_episode_reward(episode_reward)
+        if propagate_episode_reward:
+            cache = InteractionCache.from_dict(interactions)
+            episode_scope = cache._can_assign_episode_reward(episode_reward)
+            cache.assign_episode_reward(episode_reward)
 
     if response_validator is not None:
         if episode_scope:

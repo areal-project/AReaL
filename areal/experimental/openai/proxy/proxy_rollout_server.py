@@ -1830,14 +1830,11 @@ async def export_trajectories(
                 detail="Artifact reward policy requires an episode reward and no PRM",
             )
         export_kwargs["response_validation_policy"] = request.response_validation_policy
-    if request.episode_reward is not None and _prm_runner is None:
+    if request.episode_reward is not None:
         export_kwargs["episode_reward"] = request.episode_reward
-    elif request.episode_reward is not None:
-        logger.warning(
-            "Session %s requested episode reward assignment with PRM enabled; "
-            "preserving process-reward semantics.",
-            session_id,
-        )
+        # PRM scores branches independently. Keep their row scores intact while
+        # carrying the validated task score for logical rollout aggregation.
+        export_kwargs["propagate_episode_reward"] = _prm_runner is None
     interactions = session_data.export_interactions(
         discount=request.discount,
         style=request.style,
