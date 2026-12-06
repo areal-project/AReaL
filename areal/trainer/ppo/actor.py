@@ -1259,6 +1259,7 @@ def grpo_loss_fn(
         )
 
     logp_diff = (old_logp - logprobs.detach()) * loss_mask
+    logp_abs_diff = logp_diff.abs()
     stats_tracker.stat(
         importance_weight=stat["importance_weight"],
         approx_kl=stat["approx_kl"],
@@ -1269,11 +1270,25 @@ def grpo_loss_fn(
         clip_ratio=stat["clip_mask"].float(),
         dual_clip_ratio=stat["dual_clip_mask"].float(),
         logp_diff=logp_diff,
-        logp_abs_diff=logp_diff.abs(),
+        logp_abs_diff=logp_abs_diff,
         denominator="n_valid_tokens",
     )
 
     if "behave_imp_weight" in stat:
+        if rejection_sampling is not None and rejection_sampling.action == "mask":
+            # Compare the same forward on the tokens entering and surviving rejection.
+            prox_behave_diff = (prox_logp.detach().float() - old_logp.float()).abs()
+            stats_tracker.stat_compact(
+                loss_mask,
+                ReduceType.AVG_MIN_MAX,
+                prox_behave_logp_abs_diff=prox_behave_diff,
+            )
+            stats_tracker.stat_compact(
+                stat["behave_mask"],
+                ReduceType.AVG_MIN_MAX,
+                logp_abs_diff_masked=logp_abs_diff,
+                prox_behave_logp_abs_diff_masked=prox_behave_diff,
+            )
         stats_tracker.denominator(unclipped_behave_tokens=stat["behave_mask"])
         stats_tracker.stat(
             behave_imp_weight=stat["behave_imp_weight"],
