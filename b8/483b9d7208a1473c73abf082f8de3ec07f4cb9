@@ -1,0 +1,32 @@
+docs/en/reference/metrics_tracking.md
+  s_b6e91874cc6835::t_82d5089ed99e8d 142-145
+  s_b6e91874cc6835::t_82852181ec7430 146-149
+docs/zh/reference/metrics_tracking.md
+  s_b6e91874cc6835::t_82d5089ed99e8d 122
+tests/test_rollout_stats.py
+  s_b6e91874cc6835::t_82d5089ed99e8d 68-84
+areal/utils/rollout_stats.py
+  s_b6e91874cc6835::t_82d5089ed99e8d 37-39,72
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "b8483b9d7208a1473c73abf082f8de3ec07f4cb9",
+  "prompts": {},
+  "sessions": {
+    "s_b6e91874cc6835": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a12f64-6fa9-7d40-99c2-67c53ed9c724",
+        "model": "gpt-6.2-sol"
+      },
+      "human_author": "Xujie Shen <shenxujie.sxj@antgroup.com>"
+    }
+  },
+  "trace_turns": {
+    "t_5f4eeb263380fb": 121,
+    "t_82d5089ed99e8d": 121,
+    "t_dc32437ee5c969": 121,
+    "t_f3c2f41b99e8d8": 121
+  }
+}
