@@ -5,8 +5,8 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Sequence
-from dataclasses import dataclass
+from collections.abc import Mapping, Sequence
+from dataclasses import InitVar, dataclass, field, fields, replace
 from typing import Literal
 
 import torch
@@ -39,8 +39,19 @@ class EfficiencyOptions:
     factor_max: float = 1.5
     dead_zone_enabled: bool = True
     relative_dead_zone: float = math.log(1.1)
+    combine: Literal["min", "product"] = "min"
+    components: InitVar[Mapping[str, Mapping[str, object]] | None] = None
+    resolved_components: tuple[tuple[float, EfficiencyOptions], ...] = field(
+        init=False, default=(), repr=False
+    )
 
-    def __post_init__(self) -> None:
+    def __post_init__(
+        self, components: Mapping[str, Mapping[str, object]] | None
+    ) -> None:
+        if components is not None and not isinstance(components, Mapping):
+            raise ValueError("efficiency.components must be a mapping")
+        if self.combine not in ("min", "product"):
+            raise ValueError("efficiency.combine must be min or product")
         if self.metric not in ("turns", "response_tokens"):
             raise ValueError("efficiency.metric must be turns or response_tokens")
         if self.formula not in ("rational", "power"):
@@ -69,7 +80,7 @@ class EfficiencyOptions:
             raise ValueError("efficiency.success_threshold must be within [0, 1]")
         if self.strength < 0.0:
             raise ValueError("efficiency.strength must be non-negative")
-        if self.formula == "rational" and self.strength >= 1.0:
+        if not components and self.formula == "rational" and self.strength >= 1.0:
             raise ValueError("rational efficiency requires strength < 1")
         if self.difficulty_prior_success <= 0.0 or self.difficulty_prior_failure <= 0.0:
             raise ValueError("efficiency difficulty priors must be positive")
@@ -81,6 +92,60 @@ class EfficiencyOptions:
             raise ValueError(
                 "efficiency factor bounds must satisfy 0 < min <= 1 <= max"
             )
+        if components:
+            object.__setattr__(
+                self, "resolved_components", self._resolve_components(components)
+            )
+
+    def _resolve_components(
+        self, components: Mapping[str, Mapping[str, object]]
+    ) -> tuple[tuple[float, EfficiencyOptions], ...]:
+        if components.keys() - {"turns", "response_tokens"}:
+            raise ValueError(
+                "efficiency component names must be turns or response_tokens"
+            )
+        overrides = {item.name for item in fields(self) if item.init} - {
+            "metric",
+            "combine",
+            "success_threshold",
+            "reward_composition",
+        }
+        resolved = []
+        for metric in sorted(components):
+            component = components[metric]
+            if not isinstance(component, Mapping):
+                raise ValueError(f"efficiency component {metric} must be a mapping")
+            unknown = component.keys() - overrides - {"weight", "enabled"}
+            if unknown:
+                raise ValueError(
+                    f"unknown efficiency component options for {metric}: {sorted(unknown)}"
+                )
+            weight = component.get("weight", 1.0)
+            enabled = component.get("enabled", True)
+            if type(enabled) is not bool:
+                raise ValueError("efficiency component enabled must be boolean")
+            if (
+                type(weight) not in (int, float)
+                or not math.isfinite(weight)
+                or weight < 0
+            ):
+                raise ValueError(
+                    "efficiency component weight must be finite and non-negative"
+                )
+            if enabled and weight > 0:
+                selected = {
+                    key: component[key]
+                    for key in overrides & component.keys()
+                    if component[key] is not None
+                }
+                resolved.append(
+                    (weight, replace(self, metric=metric, components=None, **selected))
+                )
+        if not resolved:
+            raise ValueError(
+                "efficiency requires at least one enabled, positive-weight component"
+            )
+        return tuple(resolved)
 
 
 @dataclass(frozen=True)
@@ -94,17 +159,17 @@ class EfficiencyFactors:
     effective_strengths: torch.Tensor
 
 
-def record_efficiency_stats(result: EfficiencyFactors) -> None:
+def record_efficiency_stats(
+    factors: torch.Tensor, success: torch.Tensor, **metrics: torch.Tensor
+) -> None:
     """Record diagnostics with one observation per retained logical rollout."""
     with stats_tracker.scope("ppo_actor"):
         stats_tracker.stat_compact(
-            torch.ones_like(result.success),
+            torch.ones_like(success),
             ReduceType.AVG_MIN_MAX,
-            efficiency_factor=result.factors,
-            efficiency_success=result.success.float(),
-            efficiency_cost=result.costs,
-            efficiency_reference_cost=result.reference_costs,
-            efficiency_effective_strength=result.effective_strengths,
+            efficiency_factor=factors,
+            efficiency_success=success.float(),
+            **metrics,
         )
 
 
@@ -142,6 +207,54 @@ def compose_efficiency_rewards(
         torch.all(torch.isfinite(shaped)), "efficiency rewards must be finite"
     )
     return shaped
+
+
+def combine_efficiency_factors(
+    factors: Sequence[tuple[float, torch.Tensor]], options: EfficiencyOptions
+) -> torch.Tensor:
+    """Combine weighted factors in log space, then apply outer clipping."""
+    if len(factors) == 1 and factors[0][0] == 1.0:
+        factor = factors[0][1]
+        if options.factor_clip_enabled:
+            return factor.clamp(min=options.factor_min, max=options.factor_max)
+        return factor
+
+    # Weights are Python floats. Use FP64 intermediates so finite weights larger
+    # than float32's range can still act on the finite per-rollout log factors.
+    log_factor = torch.full_like(
+        factors[0][1],
+        0.0 if options.combine == "product" else math.inf,
+        dtype=torch.float64,
+    )
+    for weight, factor in factors:
+        weighted_log_factor = weight * factor.double().log()
+        if options.combine == "product":
+            log_factor = log_factor + weighted_log_factor
+        else:
+            log_factor = torch.minimum(log_factor, weighted_log_factor)
+    torch._assert_async(
+        torch.all(~torch.isnan(log_factor)),
+        "combined efficiency factor is indeterminate; reduce component weights",
+    )
+    if options.factor_clip_enabled:
+        log_factor = log_factor.clamp(
+            math.log(options.factor_min), math.log(options.factor_max)
+        )
+    else:
+        limits = torch.finfo(torch.float32)
+        torch._assert_async(
+            torch.all(
+                (log_factor >= math.log(limits.tiny))
+                & (log_factor <= math.log(limits.max))
+            ),
+            "combined efficiency factor exceeds float32 range; enable clipping or reduce weights",
+        )
+    combined = log_factor.exp().float()
+    torch._assert_async(
+        torch.all(torch.isfinite(combined) & (combined > 0)),
+        "combined efficiency factors must be finite and positive",
+    )
+    return combined
 
 
 def _success_factors(

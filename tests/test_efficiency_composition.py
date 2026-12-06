@@ -1,0 +1,93 @@
+# SPDX-License-Identifier: Apache-2.0
+
+"""Checks for composing independently weighted efficiency cost factors."""
+
+import pytest
+import torch
+
+from tests.test_efficiency_shaping import DEVICES, _config
+
+from areal.trainer.ppo.advantage import AdvantageInputs, resolve_advantage_fn
+from areal.trainer.ppo.efficiency import EfficiencyOptions, combine_efficiency_factors
+from areal.utils.data import TrajBatchMeta
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("combine", [None, "min", "product"])
+def test_efficiency_composes_turn_and_token_costs(device, combine):
+    """Weights are exponents and omitted combine chooses the weighted minimum."""
+    cfg = _config(
+        strength=0.5,
+        difficulty_aware=False,
+        dead_zone_enabled=False,
+        success_threshold=0.8,
+        reward_composition="reward_weighted",
+        components={"turns": {"weight": 0.5}, "response_tokens": {"weight": 0.25}},
+        **({} if combine is None else {"combine": combine}),
+    )
+    data = {
+        "input_ids": torch.ones(3, 5, dtype=torch.long, device=device),
+        "attention_mask": torch.ones(3, 5, dtype=torch.bool, device=device),
+        "loss_mask": torch.tensor(
+            [[0, 1, 1, 1, 0], [0, 0, 1, 1, 0], [0, 1, 1, 1, 1]], device=device
+        ),
+        "turn_ids": torch.tensor(
+            [[-1, 0, 0, 0, -1], [-1, -1, 0, 1, -1], [-1, 0, 1, 2, 3]], device=device
+        ),
+        "logprobs": torch.zeros(3, 5, device=device),
+        "rewards": torch.tensor([1.0, 0.9, -0.3], device=device),
+        "is_truncated": torch.zeros(3, dtype=torch.bool, device=device),
+    }
+
+    result = resolve_advantage_fn(cfg)(
+        AdvantageInputs(data, cfg, TrajBatchMeta(1, [3], [5]))
+    )
+
+    turn = torch.tensor([6 / 5, 6 / 7, 1.0], device=device).sqrt()
+    token = torch.tensor([10 / 11, 10 / 9, 1.0], device=device).pow(0.25)
+    factors = turn * token if combine == "product" else torch.minimum(turn, token)
+    torch.testing.assert_close(
+        result.rewards, data["rewards"] * factors, rtol=1e-6, atol=1e-7
+    )
+
+
+def test_efficiency_skips_disabled_and_zero_weight_costs():
+    """Skipped components do not resolve their algorithm or require turn IDs."""
+    opts = EfficiencyOptions(
+        components={
+            "turns": {"weight": 0},
+            "response_tokens": {"formula": "power", "strength": 2.0},
+        }
+    )
+    ((weight, component),) = opts.resolved_components
+    assert weight == 1.0 and component.metric == "response_tokens"
+    assert component.formula == "power" and component.strength == 2.0
+
+
+@pytest.mark.parametrize(
+    "components,error",
+    [
+        (
+            {"turns": {"enabled": False}, "response_tokens": {"weight": 0}},
+            "positive-weight",
+        ),
+        ({"prompt_tokens": {}}, "component names"),
+        ({"turns": {"weight": -0.1}}, "weight"),
+        ({"turns": {"success_threshold": 0.3}}, "success_threshold"),
+    ],
+)
+def test_efficiency_rejects_invalid_component_configuration(components, error):
+    """Missing cost support and conflicting component overrides fail on startup."""
+    with pytest.raises(ValueError, match=error):
+        EfficiencyOptions(components=components)
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_combined_factor_handles_large_weights_with_outer_clipping(device):
+    """Large finite weights preserve neutral factors and saturate at clip limits."""
+    options = EfficiencyOptions(combine="product")
+    component = torch.tensor([0.9, 1.0, 1.1], device=device)
+    actual = combine_efficiency_factors([(1e100, component)], options)
+    torch.testing.assert_close(
+        actual, actual.new_tensor([0.5, 1.0, 1.5]), rtol=0, atol=0
+    )
