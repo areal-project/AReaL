@@ -34,12 +34,9 @@ def _count_generated_turns(
     turn_ids = trajectory["turn_ids"]
     if turn_ids.ndim != 2:
         raise ValueError("rollout turn_ids must have shape [batch, sequence]")
-    if interaction is not None:
-        if turn_ids.shape[0] != 1:
-            raise ValueError("one rollout interaction must describe exactly one row")
-        # Count the retained branch's real generation history, even when tensor
-        # conversion fell back to a fresh turn ID after a non-growing prompt.
-        # Sibling/retry branches are not ancestors and are never added here.
+    if interaction is not None and turn_ids.shape[0] == 1:
+        # A parent chain describes a single retained branch. Multi-row caches
+        # instead carry their distinct histories in the row-aligned turn IDs.
         turns = 0
         current = interaction
         while current is not None:
@@ -72,7 +69,7 @@ def with_rollout_turn_stats(
     interaction: InteractionWithTokenLogpReward | None = None,
     require_harness_status: bool = False,
 ) -> dict[str, torch.Tensor]:
-    """Snapshot compact statistics for one retained branch at tensor export.
+    """Snapshot compact statistics for retained rows at tensor export.
 
     Counts describe the original rollout, not its trainable tokens. Preserve a
     snapshot already attached before HTTP transport erased the parent chain.

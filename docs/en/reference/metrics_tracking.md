@@ -139,14 +139,14 @@ before returning a response cannot supply its unobserved generated tokens. Custo
 workflows may report an episode count with `areal.utils.episode_turns.set_episode_turns`
 inside their workflow execution.
 
-Training-row snapshots count generated responses on each retained interaction's parent
-chain; cached tensors fall back to distinct nonnegative turn IDs within the original
-attention mask. Sibling/discarded retry branches do not count toward that row. Loss
-masking or token cropping does not erase generation history. `individual` export can
-retain three ancestor rows with counts `[1, 2, 3]`; this is three training rows, not
-three episodes. Generic tensor workflows with local `turn_ids` also receive row
-snapshots before filtering. Row selection/reordering must apply the same indices to both
-compact metadata columns. Workflows without row metadata do not contribute to the
+Training-row snapshots count generated responses in a single-row interaction's parent
+chain. Multi-row or tensor-only caches use each row's distinct nonnegative turn IDs
+within the original attention mask. Sibling/discarded retry branches do not count toward
+that row. Loss masking or token cropping does not erase generation history. `individual`
+export can retain three ancestor rows with counts `[1, 2, 3]`; this is three training
+rows, not three episodes. Generic tensor workflows with local `turn_ids` also receive
+row snapshots before filtering. Row selection/reordering must apply the same indices to
+both compact metadata columns. Workflows without row metadata do not contribute to the
 training distribution.
 
 Both scopes have `num_turns_no_harness_err` and `num_turns_harness_err` distributions,

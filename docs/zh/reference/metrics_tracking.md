@@ -119,7 +119,7 @@ rollout turn 指至少返回一个生成 token 的响应。按原始 session
 为未知。请求返回前发生故障时，无法推断未观测到的生成 token。自定义 workflow 可在执行时调用
 `areal.utils.episode_turns.set_episode_turns` 报告 episode turn 数。
 
-训练行快照按该 interaction 的祖先链计生成响应；只有缓存 tensor 时，按原始 attention mask 内不同非负 turn ID
+单行 interaction 的训练行快照按祖先链计生成响应。多行缓存或只有 tensor 的缓存按每行原始 attention mask 内不同的非负 turn ID
 计数。被丢弃的兄弟/重试分支不计入该行。loss masking 或 token cropping 不抹去已经发生的历史。`individual`
 导出若保留三个祖先行，可以分别为 `[1, 2, 3]`，这是三行，不是三个 episode。带本地 `turn_ids` 的通用 tensor workflow
 也会在过滤前生成行快照；行筛选和重排必须同步处理两列元数据。无行元数据的 workflow 不进入训练分布。

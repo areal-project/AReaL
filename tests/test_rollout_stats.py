@@ -65,6 +65,23 @@ def test_history_count_uses_responses_independently_of_tensor_fallback(
     )
 
 
+def test_multirow_interaction_uses_row_aligned_turn_history():
+    interaction = SimpleNamespace(
+        model_response=SimpleNamespace(output_len=2), parent=None
+    )
+    rows = {
+        "turn_ids": torch.tensor([[-1, 0, 0, 99], [-1, 0, 2, 2]]),
+        "attention_mask": torch.tensor([[True, True, True, False], [True] * 4]),
+        "loss_mask": torch.zeros(2, 4, dtype=torch.bool),
+    }
+
+    result = with_rollout_turn_stats(rows, None, interaction=interaction)
+
+    torch.testing.assert_close(
+        result[ROLLOUT_TURN_COUNT], torch.tensor([1.0, 2.0]), rtol=0, atol=0
+    )
+
+
 def test_selected_batch_records_one_turn_count_per_row(recorded_stats):
     """Turn metrics retain the original average/minimum/maximum/count names."""
     record_rollout_turn_stats(
