@@ -1,0 +1,33 @@
+tests/test_efficiency_shaping.py
+  s_b6e91874cc6835::t_77007a818b601d 17,132-150,154
+  s_b6e91874cc6835::t_2f148e4af1149e 151-153
+  s_b6e91874cc6835::t_51cd5f85eff05e 155-156
+areal/trainer/ppo/actor.py
+  s_b6e91874cc6835::t_642372ee8e5033 468
+  s_b6e91874cc6835::t_397cfa395ec7d5 453,467,469-471
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "b5e2875683a04c5a5f98760c5396004d8b416c1e",
+  "prompts": {},
+  "sessions": {
+    "s_b6e91874cc6835": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a12f64-6fa9-7d40-99c2-67c53ed9c724",
+        "model": "gpt-6.2-sol"
+      },
+      "human_author": "Xujie Shen <shenxujie.sxj@antgroup.com>"
+    }
+  },
+  "trace_turns": {
+    "t_19a1eb395cc2be": 104,
+    "t_2f148e4af1149e": 104,
+    "t_397cfa395ec7d5": 104,
+    "t_642372ee8e5033": 104,
+    "t_77007a818b601d": 104,
+    "t_c139eddcb662c5": 102,
+    "t_e2b1aa2516b8f9": 104
+  }
+}
