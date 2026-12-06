@@ -1,0 +1,78 @@
+defaults:
+  - /examples/swe/rl/qwen38_27b/train@_global_
+  - _self_
+
+# The launcher copies the selected profile to the run directory as train.yaml.
+# Find the base profile inside the pinned source snapshot in both layouts.
+hydra:
+  searchpath:
+    - file://${oc.env:QWEN_REPO}
+
+gconfig:
+  reward_normalization: false
+  reward_normalization_use_std: false
+
+rollout:
+  agent:
+    prefix_matcher: examples.swe.prefix_matchers.swe_tool_id_prefix_matcher
+    chat_template_kwargs:
+      enable_thinking: true
+      reasoning_effort: medium
+      thinking_option: null
+    message_preprocessors:
+      - examples.swe.preprocessors.MergeSystemMessages
+      - examples.swe.preprocessors.StripAnthropicBillingHeader
+      - examples.swe.preprocessors.StripAnthropicCacheFields
+      - examples.swe.preprocessors.NormalizeToolCallArguments
+    prm:
+      enabled: true
+      scorers:
+        - path: reward_system.integrations.areal.ToolResultScorer
+          weight: 1.0
+          kwargs:
+            match_all_tools: true
+            penalty: -0.1
+
+actor:
+  loss_aggregation: token_mean
+  losses:
+    policy:
+      implementation: policy
+      coefficient: 1.0
+  reward_norm:
+    mean_level: group
+    std_level: null
+    group_size: ${gconfig.n_samples}
+  advantage:
+    outcome_reward_shaping:
+      implementation: efficiency
+      kwargs:
+        formula: rational
+        reward_composition: reward_weighted
+        # Separate positive continuous rewards from zero-outcome failures.
+        success_threshold: 1.0e-6
+        strength: 0.5
+        difficulty_aware: false
+        factor_clip_enabled: true
+        factor_min: 0.5
+        factor_max: 1.5
+        dead_zone_enabled: true
+        relative_dead_zone: 0.09531017980432493
+        combine: min
+        components:
+          turns:
+            weight: 0.5
+          response_tokens:
+            weight: 0.5
+    process_adv_shaping:
+      implementation: additive
+
+econfig:
+  arena_llm_route_mode: session_gateway
+  arena_streams:
+  - name: efficiency
+    stream_id: your-stream-id
+    sampling_weight: 1
+    llm_protocol: chat_completions
+    reward_threshold: 0.98
+    reward_transform_fn: examples.swe.reward_transforms.identity_reward

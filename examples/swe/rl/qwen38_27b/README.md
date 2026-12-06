@@ -84,6 +84,26 @@ Arena and Slurm cleanup remain scoped to this trial. Native SGLang logs rotate u
 trial's `native/` log directory. Existing NUMA settings in `train.yaml` are preserved,
 including `SGLANG_NUMA_BIND_V2=0`.
 
+## Turn and token efficiency profile
+
+Set `QWEN_TRAIN_CONFIG=train_efficiency.yaml` in the site profile to enable continuous
+efficiency rewards. The profile inherits the model and launcher settings from
+`train.yaml`. It centers the resulting rewards once in the actor, uses the weighted
+minimum of the turn and response-token factors, and keeps token-mean policy loss and
+turn-based GAE.
+
+Replace `your-stream-id` in the efficiency profile with a Stream configured for Session
+Gateway and raw continuous rewards. Keep the Stream's evaluation threshold and the
+efficiency reward threshold independent. To reproduce the source experiment's additive
+process rewards, make `reward_system.integrations.areal.ToolResultScorer` available on
+the proxy runtime's Python path. The profile references the scorer used by that
+experiment through the existing PRM interface. For a run without process rewards, set
+`rollout.agent.prm.enabled` to `false` in the profile.
+
+See
+[the efficiency configuration guide](../../../../docs/en/algorithms/rollout_efficiency.md)
+for single-cost examples, formulas, and translation of older efficiency settings.
+
 ## Recovery
 
 Reuse the same profile, trial, run directory and source snapshot. For an explicit
