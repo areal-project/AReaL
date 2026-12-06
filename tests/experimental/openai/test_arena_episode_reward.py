@@ -570,20 +570,35 @@ def test_arena_individual_export_retains_turn_rewards(arena_agent):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("episode_reward", [None, 0.5])
+@pytest.mark.parametrize(
+    ("episode_reward", "terminal_rejected"), [(None, False), (0.5, False), (0.5, True)]
+)
 @pytest.mark.parametrize("prm_enabled", [False, True])
 async def test_proxy_episode_return_requires_opt_in_and_preserves_prm(
-    monkeypatch, episode_reward, prm_enabled
+    monkeypatch, episode_reward, terminal_rejected, prm_enabled
 ):
-    cache = _compacted_session()
+    """Keep the logical episode reference and branch-local process rewards."""
+    cache = _compacted_session((2, 1, 2))
     cache.set_last_reward(0.5)
+    if terminal_rejected:
+        cache["5"].metadata["response_parse"] = {
+            "tool_call_parse_failed": False,
+            "has_content": False,
+            "has_tool_calls": False,
+        }
     session = SessionData(session_id="episode")
     session._completions = cache
     session.finish()
     monkeypatch.setattr(server_module, "_session_cache", {"episode": session})
-    monkeypatch.setattr(server_module, "_prm_runner", Mock() if prm_enabled else None)
-    scorer = AsyncMock(side_effect=lambda interactions, *args, **kwargs: interactions)
-    monkeypatch.setattr(server_module, "_score_prm_branches", scorer)
+
+    async def score_branch(branch, **kwargs):
+        branch.set_token_rewards(branch.last_interaction_id, torch.tensor([-0.125]))
+        return []
+
+    scorer = AsyncMock(side_effect=score_branch)
+    monkeypatch.setattr(
+        server_module, "_prm_runner", Mock(run=scorer) if prm_enabled else None
+    )
 
     response = await server_module.export_trajectories(
         ExportTrajectoriesRequest(
@@ -591,14 +606,26 @@ async def test_proxy_episode_return_requires_opt_in_and_preserves_prm(
         )
     )
     restored = deserialize_interactions(response.interactions)
+    tensors = concat_tensor_interactions(restored)
 
-    expected = (
-        [0.5] * 3
+    terminal_reward = 0.0 if terminal_rejected else 0.5
+    expected_rows = (
+        [terminal_reward] * 3
         if episode_reward is not None and not prm_enabled
-        else [None, None, 0.5]
+        else [None, None, terminal_reward]
     )
-    assert [leaf.reward for leaf in restored.values()] == expected
-    assert scorer.await_count == int(prm_enabled)
+    assert [leaf.reward for leaf in restored.values()] == expected_rows
+    reference = terminal_reward if episode_reward is not None else None
+    assert tensors["rollout_group"].row_counts == (3,)
+    assert tensors["rollout_group"].rewards == (reference,)
+    assert scorer.await_count == (3 if prm_enabled else 0)
+    if prm_enabled:
+        torch.testing.assert_close(
+            tensors["token_rewards"].sum(dim=-1),
+            torch.full((3,), -0.125),
+            rtol=0,
+            atol=0,
+        )
     stats_tracker.export_all(reset=True)
 
 
