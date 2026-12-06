@@ -24,6 +24,7 @@ from areal.trainer.ppo.efficiency import (
     EfficiencyBatch,
     EfficiencyOptions,
     collect_efficiency_costs,
+    combine_efficiency_factors,
     compute_efficiency_factors,
     record_efficiency_stats,
 )
@@ -108,14 +109,34 @@ def efficiency_outcome(
     """Shape raw task rewards using the response cost of each logical rollout."""
     data = inputs.data
     batch = EfficiencyBatch.from_rows(data["rewards"], inputs.meta)
-    costs = collect_efficiency_costs(
-        data["loss_mask"], data.get("turn_ids"), options.metric
+    components = options.resolved_components
+    weighted_factors = []
+    metrics = {}
+    for weight, component in components or ((1.0, options),):
+        costs = collect_efficiency_costs(
+            data["loss_mask"], data.get("turn_ids"), component.metric
+        )
+        result = compute_efficiency_factors(
+            batch.rewards, batch.rollout_costs(costs), batch.group_sizes, component
+        )
+        weighted_factors.append((weight, result.factors))
+        prefix = f"efficiency_{component.metric}" if components else "efficiency"
+        metrics.update(
+            {
+                f"{prefix}_cost": result.costs,
+                f"{prefix}_reference_cost": result.reference_costs,
+                f"{prefix}_effective_strength": result.effective_strengths,
+            }
+        )
+        if components:
+            metrics[f"{prefix}_factor"] = result.factors
+    factors = (
+        combine_efficiency_factors(weighted_factors, options)
+        if components
+        else weighted_factors[0][1]
     )
-    result = compute_efficiency_factors(
-        batch.rewards, batch.rollout_costs(costs), batch.group_sizes, options
-    )
-    record_efficiency_stats(result)
-    rewards, references = batch.shape_rewards(result.factors, options)
+    record_efficiency_stats(factors, result.success, **metrics)
+    rewards, references = batch.shape_rewards(factors, options)
     return OutcomeResult(rewards, references)
 
 

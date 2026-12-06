@@ -120,7 +120,7 @@ def test_efficiency_counts_unshifted_rollout_support():
 def _config(**kwargs):
     return PPOActorConfig(
         kl_ctl=0,
-        reward_norm=NormConfig(mean_level="group", std_level=None),
+        reward_norm=NormConfig(mean_level="group", std_level=None, group_size=2),
         advantage=AdvantageConfig(
             outcome_reward_shaping=AdvantageFunctionConfig(
                 implementation="efficiency", kwargs=kwargs
@@ -196,7 +196,7 @@ def test_efficiency_normalizes_split_rollout_once(device):
         ({"metric": "prompts"}, "metric"),
         ({"strength": 1.0}, "strength"),
         ({"strength": float("nan")}, "finite"),
-        ({"components": {}}, "components"),
+        ({"unknown_option": True}, "unknown_option"),
     ],
 )
 def test_efficiency_rejects_invalid_options_at_pipeline_resolution(kwargs, error):
