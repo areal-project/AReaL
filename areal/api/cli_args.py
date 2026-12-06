@@ -2729,6 +2729,21 @@ class vLLMConfig:
             "choices": ["triton", "flashinfer"],
         },
     )
+    # NOTE: vLLM fills every sampling field a request leaves unset from the
+    # checkpoint's generation_config.json unless it is launched with
+    # `--generation-config vllm`. AReaL's requests do not carry
+    # repetition_penalty, presence_penalty or min_p, so the default is "vllm".
+    generation_config: str = field(
+        default="vllm",
+        metadata={
+            "help": "Source of the default sampling parameters for request fields "
+            "AReaL does not send (repetition_penalty, presence_penalty, min_p). "
+            "'vllm' uses vLLM's neutral defaults, so rollouts sample exactly what "
+            "gconfig specifies. 'auto' inherits the checkpoint's "
+            "generation_config.json (Qwen2.5-0.5B-Instruct sets repetition_penalty "
+            "1.1). A folder path loads generation_config.json from it."
+        },
+    )
     # lora
     enable_lora: bool = False
     max_lora_rank: int = 16  # vllm's default
