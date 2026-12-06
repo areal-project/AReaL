@@ -22,6 +22,7 @@ from areal.trainer.ppo.advantage_algorithms import (
 )
 from areal.trainer.ppo.lambda_fn import resolve_gae_lambda_fn
 from areal.trainer.ppo.stats import log_train_inference_stats
+from areal.trainer.ppo.turn_utils import align_turn_ids
 from areal.utils.data import (
     KLEstimator,
     Normalization,
@@ -393,8 +394,7 @@ class AdvantagePipeline:
         # convention used by loss_mask and log probabilities.
         turn_ids = data.get("turn_ids")
         if turn_ids is not None:
-            turn_ids = torch.roll(turn_ids, shifts=-1, dims=-1)
-            turn_ids[:, -1] = -1
+            turn_ids = align_turn_ids(turn_ids)
         # Apply the mask to log probabilities.
         if data.get("prox_logp") is not None:
             log_train_inference_stats(
