@@ -20,6 +20,13 @@ from areal.trainer.ppo.advantage_algorithms import (
     token_gae,
     turn_gae,
 )
+from areal.trainer.ppo.efficiency import (
+    EfficiencyBatch,
+    EfficiencyOptions,
+    collect_efficiency_costs,
+    compute_efficiency_factors,
+    record_efficiency_stats,
+)
 from areal.trainer.ppo.lambda_fn import resolve_gae_lambda_fn
 from areal.trainer.ppo.stats import log_train_inference_stats
 from areal.trainer.ppo.turn_utils import align_turn_ids
@@ -93,6 +100,23 @@ PROCESS_COMPOSERS = {
 
 def identity_outcome(inputs: OutcomeRewardInputs) -> OutcomeResult:
     return OutcomeResult(rewards=inputs.data["rewards"])
+
+
+def efficiency_outcome(
+    inputs: OutcomeRewardInputs, *, options: EfficiencyOptions
+) -> OutcomeResult:
+    """Shape raw task rewards using the response cost of each logical rollout."""
+    data = inputs.data
+    batch = EfficiencyBatch.from_rows(data["rewards"], inputs.meta)
+    costs = collect_efficiency_costs(
+        data["loss_mask"], data.get("turn_ids"), options.metric
+    )
+    result = compute_efficiency_factors(
+        batch.rewards, batch.rollout_costs(costs), batch.group_sizes, options
+    )
+    record_efficiency_stats(result)
+    rewards, references = batch.shape_rewards(result.factors, options)
+    return OutcomeResult(rewards, references)
 
 
 def _resolve_function(
@@ -273,9 +297,24 @@ class AdvantagePipeline:
         self.outcome = resolve(
             options.outcome_reward_shaping,
             "identity",
-            {"identity": identity_outcome},
+            {"identity": identity_outcome, "efficiency": efficiency_outcome},
             "outcome_reward_shaping",
         )
+        if self.outcome.func is efficiency_outcome:
+            if config.overlong_reward_penalty:
+                raise ValueError(
+                    "efficiency is incompatible with overlong_reward_penalty"
+                )
+            if self.reward_norm is None or (
+                self.reward_norm.mean_level != "group"
+                or self.reward_norm.std_level is not None
+            ):
+                raise ValueError(
+                    "efficiency requires group mean-only reward normalization"
+                )
+            self.outcome = partial(
+                efficiency_outcome, options=EfficiencyOptions(**self.outcome.keywords)
+            )
         self.estimator = resolve(
             options.estimator,
             f"{config.gae_timestep_unit}_gae",
