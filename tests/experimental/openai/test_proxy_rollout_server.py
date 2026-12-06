@@ -33,6 +33,7 @@ from areal.infra.rpc.serialization import deserialize_value
 from areal.infra.workflow_context import WorkflowContext
 from areal.reward.prm import BaseScorer, PRMConfig, PRMRunner
 from areal.utils import stats_tracker
+from areal.utils.session_request_ids import SessionRequestIds
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -779,6 +780,62 @@ def _client():
 
 def _admin_headers():
     return {"Authorization": f"Bearer {_ADMIN_KEY}"}
+
+
+@pytest.mark.asyncio
+async def test_auxiliary_call_records_parent_server_timing_with_isolated_cache(
+    monkeypatch,
+):
+    trace = srv.ProxySessionTrace()
+    monkeypatch.setattr(srv, "_capacity", 1)
+    monkeypatch.setattr(srv, "_session_trace", trace)
+    monkeypatch.setattr(srv, "_openai_client", object())
+    async with _client() as client:
+        started = await client.post(
+            "/rl/start_session",
+            headers=_admin_headers(),
+            json={
+                "task_id": "task",
+                "metadata": {"auxiliary_system_prompts": ["Title"]},
+            },
+        )
+    started.raise_for_status()
+    session = srv._session_cache[started.json()["session_id"]]
+    session_uuid = session.sglang_request_ids.session_uuid
+
+    async def create_fn(messages, areal_cache, **kwargs):
+        ids = SessionRequestIds.current()
+        assert ids is session.sglang_request_ids
+        assert ids.session_uuid == session_uuid
+        assert areal_cache is not session.completions
+        index = ids.next_call_index()
+        rid = ids.request_rid(index, 1)
+        ids.record_server_timing(
+            rid, 2.0, 10.0, call_index=index, attempt=1, backend="worker"
+        )
+        return rid
+
+    rid = await srv._call_client_create(
+        create_fn,
+        {"messages": [{"role": "system", "content": "Title"}]},
+        session.session_id,
+    )
+    events = trace.events_after(0)["events"]
+    assert all(
+        e["session_uuid"] == session_uuid and e["session_id"] == session.session_id
+        for e in events
+    )
+    (timing,) = [e for e in events if e["kind"] == "server_generate"]
+    assert (
+        timing["source_id"],
+        timing["started_at"],
+        timing["ended_at"],
+    ) == (rid, 8.0, 10.0)
+    assert (timing["call_index"], timing["attempt"], timing["backend"]) == (
+        1,
+        1,
+        "worker",
+    )
 
 
 @pytest.mark.asyncio
