@@ -9,7 +9,9 @@ The package is intentionally optional: importing AReaL does not require
 from __future__ import annotations
 
 import dataclasses
-from collections.abc import Iterator
+import logging
+import types
+from collections.abc import Callable, Iterator
 from typing import TYPE_CHECKING, Any
 
 import torch
@@ -29,6 +31,82 @@ def _validate_config_fields(config_cls: type, config_kwargs: dict[str, Any]) -> 
             "Installed mcore-bridge ModelConfig does not accept fields: "
             f"{sorted(unsupported)}. Use a compatible mcore-bridge revision."
         )
+
+
+def _wrap_logger_once_method(
+    fn: Callable[..., Any], *, dedup_set: set[Any] | None = None
+) -> Callable[..., Any]:
+    """Ensure ``hash_id`` is popped before ``Logger._log`` receives kwargs."""
+    if getattr(fn, "_areal_hash_id_safe", False):
+        return fn
+
+    seen = dedup_set if dedup_set is not None else set()
+
+    def _safe_once(*args: Any, **kwargs: Any) -> Any:
+        if "hash_id" not in kwargs:
+            return fn(*args, **kwargs)
+        hash_id = kwargs.pop("hash_id")
+        if hash_id is not None:
+            if hash_id in seen:
+                return None
+            seen.add(hash_id)
+        return fn(*args, **kwargs)
+
+    _safe_once._areal_hash_id_safe = True  # type: ignore[attr-defined]
+    return _safe_once
+
+
+def _patch_mcore_bridge_logger_once() -> None:
+    """Fix ``mcore_bridge.utils.logger`` forwarding ``hash_id`` into ``Logger._log``.
+
+    Some ``mcore_bridge`` revisions read ``kwargs.get("hash_id")`` instead of
+    ``kwargs.pop("hash_id", None)`` in ``info_once`` / ``warning_once``. Calling
+    ``get_logger().warning_once(..., hash_id=...)`` (for example in Qwen4 PLE
+    context-parallel halo fallback) then fails with
+    ``TypeError: Logger._log() got an unexpected keyword argument 'hash_id'``.
+    """
+    try:
+        from mcore_bridge.utils import logger as mcore_logger_mod
+    except ImportError:
+        return
+
+    info_seen = getattr(mcore_logger_mod, "info_set", None)
+    if not isinstance(info_seen, set):
+        info_seen = set()
+    warning_seen = getattr(mcore_logger_mod, "warning_set", None)
+    if not isinstance(warning_seen, set):
+        warning_seen = set()
+
+    targets: list[tuple[Any, str, set[Any]]] = [
+        (logging.Logger, "info_once", info_seen),
+        (logging.Logger, "warning_once", warning_seen),
+        (mcore_logger_mod, "info_once", info_seen),
+        (mcore_logger_mod, "warning_once", warning_seen),
+    ]
+
+    get_logger = getattr(mcore_logger_mod, "get_logger", None)
+    if callable(get_logger):
+        try:
+            default_logger = get_logger()
+        except Exception:
+            default_logger = None
+        if default_logger is not None:
+            for method_name, seen in (
+                ("info_once", info_seen),
+                ("warning_once", warning_seen),
+            ):
+                if method_name in getattr(default_logger, "__dict__", {}):
+                    targets.append((default_logger, method_name, seen))
+
+    for owner, attr, seen in targets:
+        fn = getattr(owner, attr, None)
+        if not callable(fn):
+            continue
+        if isinstance(fn, types.MethodType):
+            wrapped_func = _wrap_logger_once_method(fn.__func__, dedup_set=seen)
+            setattr(owner, attr, types.MethodType(wrapped_func, fn.__self__))
+        else:
+            setattr(owner, attr, _wrap_logger_once_method(fn, dedup_set=seen))
 
 
 def _configure_qwen4_exp_parameters(
@@ -114,6 +192,8 @@ class MCoreBridgeAdapter:
                 "bridge_type='mcore-bridge' requires the ModelScope mcore-bridge "
                 "package to be installed in the runtime image."
             ) from exc
+
+        _patch_mcore_bridge_logger_once()
 
         from transformers import AutoConfig
 

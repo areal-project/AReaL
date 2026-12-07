@@ -37,9 +37,9 @@ def test_arena_training_preserves_rows_and_cycles_tail(batch_size, monkeypatch):
     """Fill rollout batches across cycles without oversampling the first tasks."""
     from itertools import chain, islice
 
-    from datasets import Dataset
     from torchdata.stateful_dataloader import StatefulDataLoader
 
+    from datasets import Dataset
     from examples.swe import train_swe_rl
     from examples.swe.qwen38_flash_next import train_rl
     from examples.swe.utils import SWEPPOConfig
@@ -814,3 +814,100 @@ def test_mcore_bridge_rejects_unsupported_mtp_before_model_construction():
     engine.mcore_config = SimpleNamespace(enable_mtp_training=True)
     with pytest.raises(NotImplementedError, match="MCore 0.19 MTP supervision"):
         engine._build_hf_mcore_bridge()
+
+
+@pytest.mark.parametrize("binding", ["class", "instance"])
+def test_patch_mcore_bridge_logger_once_strips_hash_id(monkeypatch, binding):
+    import logging
+    import sys
+    import types
+
+    from areal.models.mcore.mcore_bridge_adapter import (
+        _patch_mcore_bridge_logger_once,
+    )
+
+    info_set: set = set()
+    warning_set: set = set()
+
+    def leaky_info_once(self, msg, *args, **kwargs):
+        hash_id = kwargs.get("hash_id") or msg
+        if hash_id in info_set:
+            return
+        info_set.add(hash_id)
+        self.info(msg, *args, **kwargs)
+
+    def leaky_warning_once(self, msg, *args, **kwargs):
+        hash_id = kwargs.get("hash_id") or msg
+        if hash_id in warning_set:
+            return
+        warning_set.add(hash_id)
+        self.warning(msg, *args, **kwargs)
+
+    logger = logging.getLogger(f"test_mcore_bridge_logger_{binding}")
+    logger.setLevel(logging.INFO)
+    records: list[str] = []
+
+    class _ListHandler(logging.Handler):
+        def emit(self, record: logging.LogRecord) -> None:
+            records.append(record.getMessage())
+
+    handler = _ListHandler()
+    logger.addHandler(handler)
+
+    try:
+        if binding == "class":
+            monkeypatch.setattr(
+                logging.Logger, "info_once", leaky_info_once, raising=False
+            )
+            monkeypatch.setattr(
+                logging.Logger, "warning_once", leaky_warning_once, raising=False
+            )
+        else:
+            monkeypatch.setattr(
+                logger,
+                "info_once",
+                types.MethodType(leaky_info_once, logger),
+                raising=False,
+            )
+            monkeypatch.setattr(
+                logger,
+                "warning_once",
+                types.MethodType(leaky_warning_once, logger),
+                raising=False,
+            )
+
+        fake_pkg = ModuleType("mcore_bridge")
+        fake_utils = ModuleType("mcore_bridge.utils")
+        fake_logger_mod = ModuleType("mcore_bridge.utils.logger")
+        fake_logger_mod.info_set = info_set
+        fake_logger_mod.warning_set = warning_set
+        fake_logger_mod.info_once = leaky_info_once
+        fake_logger_mod.warning_once = leaky_warning_once
+        fake_logger_mod.get_logger = lambda: logger
+        fake_utils.logger = fake_logger_mod
+        fake_pkg.utils = fake_utils
+
+        for name, mod in (
+            ("mcore_bridge", fake_pkg),
+            ("mcore_bridge.utils", fake_utils),
+            ("mcore_bridge.utils.logger", fake_logger_mod),
+        ):
+            monkeypatch.setitem(sys.modules, name, mod)
+
+        # Confirm the unpatched mcore_bridge behavior raises TypeError on hash_id.
+        with pytest.raises(TypeError, match="hash_id"):
+            logger.warning_once("unpatched", hash_id="ple-halo-shortfall")
+        warning_set.clear()
+
+        # Patching is idempotent and preserves hash_id deduplication.
+        _patch_mcore_bridge_logger_once()
+        _patch_mcore_bridge_logger_once()
+
+        logger.warning_once("first warning %s", "a", hash_id="ple-halo-shortfall")
+        logger.warning_once("second warning %s", "b", hash_id="ple-halo-shortfall")
+        logger.info_once("first info", hash_id="info-key")
+        logger.info_once("second info", hash_id="info-key")
+
+        assert records == ["first warning a", "first info"]
+    finally:
+        logger.removeHandler(handler)
