@@ -240,7 +240,7 @@ async def test_openenv_agent_exports_environment_metadata_through_proxy(
     )
     monkeypatch.setattr(workflow_context, "get_aiohttp_session", AsyncMock())
     agent_config = AgentConfig(
-        agent_cls_path="examples.openenv.agent.EchoAgent",
+        agent_cls_path="examples.openenv.echo_agent.EchoAgent",
         mode=mode,
         export_style=export_style,
     )
@@ -267,7 +267,7 @@ async def test_openenv_agent_exports_environment_metadata_through_proxy(
     agent = workflow.agent
     assert isinstance(agent, EnvBackend)
     assert agent.name == "openenv_echo"
-    run_backend_episode = agent.run_episode
+    run_agent_episode = agent.run_episode
     default_http_client = openai.DefaultAsyncHttpxClient
 
     def create_owned_http_client():
@@ -296,7 +296,7 @@ async def test_openenv_agent_exports_environment_metadata_through_proxy(
                     assert proxy.http_client is (http if mode == "inline" else None)
                     assert proxy.session_id == session.session_id
                     assert proxy.export_style == export_style
-                    outcome = await run_backend_episode(task, proxy)
+                    outcome = await run_agent_episode(task, proxy)
                     outcomes.append(outcome)
                     return outcome
 
@@ -415,6 +415,22 @@ def gridworld_sdk(monkeypatch):
 )
 def test_parse_gridworld_move_uses_last_direction_word(gridworld_sdk, text, expected):
     assert parse_gridworld_move(text).action is expected
+
+
+@pytest.mark.parametrize(
+    "token_limits, expected",
+    [
+        pytest.param({}, 16, id="default"),
+        pytest.param({"max_tokens": 64}, 64, id="max-tokens"),
+        pytest.param({"max_completion_tokens": 32}, 32, id="max-completion-tokens"),
+        pytest.param({"max_completion_tokens": 32, "max_tokens": 64}, 32, id="both"),
+    ],
+)
+def test_gridworld_agent_resolves_completion_token_limit(token_limits, expected):
+    """An explicit completion limit takes precedence over max_tokens."""
+    agent = GridWorldAgent(env_url="http://env.invalid", **token_limits)
+
+    assert agent.max_completion_tokens == expected
 
 
 @pytest.mark.asyncio
@@ -637,7 +653,7 @@ def test_openenv_training_presets_load_and_dispatch(monkeypatch, tmp_path, task_
         == "http://env.invalid"
     )
     if task_kind == "echo":
-        assert config.workflow == "examples.openenv.agent.EchoAgent"
+        assert config.workflow == "examples.openenv.echo_agent.EchoAgent"
         assert len(dataset) == 16
         assert config.max_turns == 2
         assert config.reward_mode == "episode"

@@ -1,15 +1,20 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import asyncio
+import logging
 from types import MappingProxyType, SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
 import pytest
 
 from areal.api import EnvBackend, EpisodeOutcome, ProxyEndpoint
-from areal.experimental.env import StepEnvAdapter, StepEnvBackend
-from areal.experimental.env.openenv import OpenEnvBackend, OpenEnvSession
-from areal.experimental.env.protocol import StepResult
+from areal.experimental.env import (
+    StepEnvAdapter,
+    StepResult,
+    StepSessionFactory,
+    openenv,
+)
+from areal.experimental.env.openenv import OpenEnvSession, OpenEnvSessionFactory
 from areal.experimental.env.rollout import EnvRolloutRejected, run_environment
 
 
@@ -37,7 +42,7 @@ class FakeSession:
         return next(self.steps)
 
 
-class FakeBackend(StepEnvBackend):
+class FakeSessionFactory(StepSessionFactory):
     def __init__(self, steps):
         self.session = FakeSession(steps)
 
@@ -113,9 +118,11 @@ async def test_step_env_adapter_returns_episode_outcome(
     steps, adapter_kwargs, export_style, reward, reason, terminated, stop_reason
 ):
     """The episode backend preserves helper scores and environment stop details."""
-    backend = FakeBackend(steps)
-    factory = Mock(return_value=decide)
-    adapter = StepEnvAdapter("sample", backend, factory, max_turns=2, **adapter_kwargs)
+    session_factory = FakeSessionFactory(steps)
+    policy_factory = Mock(return_value=decide)
+    adapter = StepEnvAdapter(
+        "sample", session_factory, policy_factory, max_turns=2, **adapter_kwargs
+    )
     task = {"task": "sample"}
     proxy = ProxyEndpoint(
         "http://proxy.invalid", "key", "session", export_style=export_style
@@ -136,12 +143,12 @@ async def test_step_env_adapter_returns_episode_outcome(
             "env_stop_reason": stop_reason,
         },
     )
-    factory.assert_called_once_with(task, proxy)
-    assert factory.call_args.args[0] is task
-    assert factory.call_args.args[1] is proxy
-    assert backend.task_data is task
-    assert backend.session.actions == [10, 11]
-    assert backend.session.closed
+    policy_factory.assert_called_once_with(task, proxy)
+    assert policy_factory.call_args.args[0] is task
+    assert policy_factory.call_args.args[1] is proxy
+    assert session_factory.task_data is task
+    assert session_factory.session.actions == [10, 11]
+    assert session_factory.session.closed
 
 
 @pytest.mark.asyncio
@@ -150,12 +157,12 @@ async def test_step_env_adapter_rejects_incompatible_dense_export_before_rollout
     export_style, monkeypatch
 ):
     """Invalid dense export fails before constructing a policy or acquiring a session."""
-    backend = FakeBackend([])
-    acquire = AsyncMock(wraps=backend.acquire)
-    monkeypatch.setattr(backend, "acquire", acquire)
-    factory = Mock(return_value=decide)
+    session_factory = FakeSessionFactory([])
+    acquire = AsyncMock(wraps=session_factory.acquire)
+    monkeypatch.setattr(session_factory, "acquire", acquire)
+    policy_factory = Mock(return_value=decide)
     adapter = StepEnvAdapter(
-        "sample", backend, factory, max_turns=1, reward_mode="dense"
+        "sample", session_factory, policy_factory, max_turns=1, reward_mode="dense"
     )
     proxy = ProxyEndpoint(
         "http://proxy.invalid", "key", "session", export_style=export_style
@@ -164,7 +171,7 @@ async def test_step_env_adapter_rejects_incompatible_dense_export_before_rollout
     with pytest.raises(ValueError, match='export_style="individual"'):
         await adapter.run_episode({}, proxy)
 
-    factory.assert_not_called()
+    policy_factory.assert_not_called()
     acquire.assert_not_called()
 
 
@@ -182,13 +189,13 @@ async def test_step_env_adapter_rejects_incompatible_dense_export_before_rollout
 async def test_run_environment_assigns_rewards_by_completion(
     mode, missing_policy, expected
 ):
-    backend = FakeBackend(
+    session_factory = FakeSessionFactory(
         [StepResult(1), StepResult(2, reward=0.0), StepResult(3, 0.25, terminated=True)]
     )
     data = {"task": "sample"}
 
     result = await run_environment(
-        backend,
+        session_factory,
         data,
         decide,
         max_turns=5,
@@ -200,19 +207,21 @@ async def test_run_environment_assigns_rewards_by_completion(
     assert result.reward == expected
     assert result.terminated and not result.truncated
     assert result.turns == 3
-    assert backend.session.actions == [10, 11, 12]
-    assert backend.session.seed == 42
-    assert backend.task_data is data
-    assert backend.session.closed
+    assert session_factory.session.actions == [10, 11, 12]
+    assert session_factory.session.seed == 42
+    assert session_factory.task_data is data
+    assert session_factory.session.closed
 
 
 @pytest.mark.asyncio
 async def test_run_environment_ignores_all_missing_dense_rewards():
     """An episode with no assignments still has a valid proxy reward map."""
-    backend = FakeBackend([StepResult(1), StepResult(2, terminated=True)])
+    session_factory = FakeSessionFactory(
+        [StepResult(1), StepResult(2, terminated=True)]
+    )
 
     result = await run_environment(
-        backend,
+        session_factory,
         {},
         decide,
         max_turns=2,
@@ -222,7 +231,7 @@ async def test_run_environment_ignores_all_missing_dense_rewards():
 
     assert result.terminated
     assert result.proxy_reward() == {}
-    assert backend.session.closed
+    assert session_factory.session.closed
 
 
 @pytest.mark.asyncio
@@ -240,7 +249,7 @@ async def test_run_environment_ignores_all_missing_dense_rewards():
 async def test_run_environment_applies_truncation_policy(
     native_stop, policy, last_reward, expected
 ):
-    backend = FakeBackend(
+    session_factory = FakeSessionFactory(
         [
             StepResult(1, 0.25),
             StepResult(
@@ -253,7 +262,7 @@ async def test_run_environment_applies_truncation_policy(
     )
 
     result = await run_environment(
-        backend,
+        session_factory,
         {},
         decide,
         max_turns=4 if native_stop else 2,
@@ -269,12 +278,12 @@ async def test_run_environment_applies_truncation_policy(
             result.proxy_reward()
     else:
         assert result.proxy_reward() == expected
-    assert backend.session.closed
+    assert session_factory.session.closed
 
 
 @pytest.mark.asyncio
 async def test_run_environment_closes_session_on_cancellation():
-    backend = FakeBackend([])
+    session_factory = FakeSessionFactory([])
     waiting = asyncio.Event()
 
     async def cancelled_decision(_observation):
@@ -282,27 +291,29 @@ async def test_run_environment_closes_session_on_cancellation():
         await asyncio.Future()
 
     task = asyncio.create_task(
-        run_environment(backend, {}, cancelled_decision, max_turns=1)
+        run_environment(session_factory, {}, cancelled_decision, max_turns=1)
     )
     await waiting.wait()
     task.cancel()
     with pytest.raises(asyncio.CancelledError):
         await task
-    assert backend.session.closed
+    assert session_factory.session.closed
 
 
 @pytest.mark.asyncio
-async def test_run_environment_propagates_backend_error_and_closes_session():
-    backend = FakeBackend([StepResult(1, terminated=True, error="lost session")])
+async def test_run_environment_propagates_step_error_and_closes_session():
+    session_factory = FakeSessionFactory(
+        [StepResult(1, terminated=True, error="lost session")]
+    )
 
     with pytest.raises(RuntimeError, match="lost session"):
-        await run_environment(backend, {}, decide, max_turns=1)
+        await run_environment(session_factory, {}, decide, max_turns=1)
 
-    assert backend.session.closed
+    assert session_factory.session.closed
 
 
 @pytest.mark.asyncio
-async def test_openenv_backend_owns_distinct_clients_and_maps_done():
+async def test_openenv_session_factory_owns_distinct_clients_and_maps_done():
     closed = []
 
     class Client:
@@ -326,9 +337,9 @@ async def test_openenv_backend_owns_distinct_clients_and_maps_done():
                 metadata={"backend": "openenv"},
             )
 
-    backend = OpenEnvBackend(lambda task: Client(task["name"]))
-    session_a = await backend.acquire({"name": "a"})
-    session_b = await backend.acquire({"name": "b"})
+    session_factory = OpenEnvSessionFactory(lambda task: Client(task["name"]))
+    session_a = await session_factory.acquire({"name": "a"})
+    session_b = await session_factory.acquire({"name": "b"})
 
     async with session_a, session_b:
         assert await session_a.reset(seed=7) == {"seed": 7}
@@ -439,8 +450,56 @@ async def test_openenv_session_maps_step_stop_details(
 
 
 @pytest.mark.asyncio
-async def test_openenv_backend_closes_client_when_connect_is_cancelled():
+async def test_openenv_session_factory_closes_client_when_connect_fails():
+    """A failed handshake closes the client and propagates its original error."""
+    connect_error = RuntimeError("connect failed")
+    client = AsyncMock()
+    client.__aenter__.side_effect = connect_error
+    session_factory = OpenEnvSessionFactory(lambda _task: client)
+
+    with pytest.raises(RuntimeError, match="connect failed") as exc_info:
+        await run_environment(session_factory, {}, decide, max_turns=1)
+
+    assert exc_info.value is connect_error
+    client.close.assert_awaited_once_with()
+    client.__aexit__.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("close_mock", [AsyncMock, Mock], ids=["async", "sync"])
+async def test_openenv_session_factory_warns_when_close_after_connect_fails(
+    close_mock, caplog, monkeypatch
+):
+    """A failing cleanup is logged and leaves the handshake error intact."""
+    connect_error = RuntimeError("connect failed")
+    close_error = RuntimeError("close failed")
+    client = AsyncMock(close=close_mock(side_effect=close_error))
+    client.__aenter__.side_effect = connect_error
+    session_factory = OpenEnvSessionFactory(lambda _task: client)
+    monkeypatch.setattr(
+        openenv.logger, "handlers", [*openenv.logger.handlers, caplog.handler]
+    )
+
+    with pytest.raises(RuntimeError, match="connect failed") as exc_info:
+        await run_environment(session_factory, {}, decide, max_turns=1)
+
+    assert exc_info.value is connect_error
+    client.close.assert_called_once_with()
+    client.__aexit__.assert_not_called()
+    assert any(
+        record.levelno == logging.WARNING
+        and record.exc_info
+        and record.exc_info[1] is close_error
+        for record in caplog.records
+    )
+
+
+@pytest.mark.asyncio
+async def test_openenv_session_factory_closes_client_when_connect_is_cancelled():
+    """A second cancellation leaves cleanup running and preserves the first one."""
     connecting = asyncio.Event()
+    closing = asyncio.Event()
+    allow_close = asyncio.Event()
     closed = asyncio.Event()
 
     class Client:
@@ -452,13 +511,25 @@ async def test_openenv_backend_closes_client_when_connect_is_cancelled():
             pytest.fail("The client context did not finish entering")
 
         async def close(self):
+            closing.set()
+            await allow_close.wait()
             closed.set()
 
-    backend = OpenEnvBackend(lambda _task: Client())
-    task = asyncio.create_task(run_environment(backend, {}, decide, max_turns=1))
-    await connecting.wait()
-    task.cancel()
+    session_factory = OpenEnvSessionFactory(lambda _task: Client())
+    task = asyncio.create_task(
+        run_environment(session_factory, {}, decide, max_turns=1)
+    )
+    await asyncio.wait_for(connecting.wait(), timeout=5)
+    task.cancel("connect cancelled")
+    try:
+        await asyncio.wait_for(closing.wait(), timeout=5)
+        task.cancel("cancel during close")
+        await asyncio.sleep(0)
+        waiting_for_close = not task.done()
+    finally:
+        allow_close.set()
 
-    with pytest.raises(asyncio.CancelledError):
+    with pytest.raises(asyncio.CancelledError, match="^connect cancelled$"):
         await task
+    assert waiting_for_close
     assert closed.is_set()

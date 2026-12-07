@@ -45,7 +45,7 @@ without model inference.
 ```bash
 export OPENENV_BASE_URL=http://127.0.0.1:8001
 curl --fail --silent --show-error "$OPENENV_BASE_URL/health"
-python -m examples.openenv.agent --env-url "$OPENENV_BASE_URL" --message 'hello'
+python -m examples.openenv.echo_agent --env-url "$OPENENV_BASE_URL" --message 'hello'
 ```
 
 Run two training steps inline and one in a subprocess with
@@ -103,7 +103,3 @@ L4 (23 GiB), with PyTorch 2.9.1+cu128, SGLang 0.5.10.post1, and Transformers 5.3
 All three runs completed with zero rejected rollouts and zero proxy system errors. At
 GridWorld step 2, one of 16 episodes reached the goal. Across the ten steps, the minimum
 exported task reward was −0.80253, matching ten discounted −0.1 rewards.
-
-![GridWorld rewards and training metrics over ten PPO steps](./gridworld_training_metrics.png)
-
-![Console output from the Echo and GridWorld end-to-end runs](./e2e_console_output.png)

@@ -7,7 +7,7 @@ total_train_epochs: 100
 total_train_steps: 2
 tokenizer_path: ${actor.path}
 
-workflow: examples.openenv.agent.EchoAgent
+workflow: examples.openenv.echo_agent.EchoAgent
 task_kind: echo
 num_tasks: 16
 max_turns: 2

@@ -8,10 +8,15 @@ from contextlib import AsyncExitStack
 from types import TracebackType
 from typing import TYPE_CHECKING, Any, Self
 
-from .protocol import StepResult
+from areal.utils.logging import getLogger
+
+from .rollout import StepResult
 
 if TYPE_CHECKING:
     from openenv.core.env_client import EnvClient
+
+
+logger = getLogger("OpenEnvSession")
 
 
 class OpenEnvSession:
@@ -24,11 +29,28 @@ class OpenEnvSession:
     async def __aenter__(self) -> Self:
         try:
             await self._stack.enter_async_context(self._client)
-        except asyncio.CancelledError:
+        except BaseException:
             # The client can start its provider before the handshake completes.
-            await self._client.close()
+            close_task = asyncio.create_task(self._close_after_failed_entry())
+            while True:
+                try:
+                    await asyncio.shield(close_task)
+                    break
+                except asyncio.CancelledError:
+                    # Keep waiting if the rollout is cancelled again during cleanup.
+                    if close_task.done():
+                        break
             raise
         return self
+
+    async def _close_after_failed_entry(self) -> None:
+        try:
+            await self._client.close()
+        except Exception:
+            logger.warning(
+                "Failed to close OpenEnv client after session entry failed",
+                exc_info=True,
+            )
 
     async def __aexit__(
         self,
@@ -73,11 +95,11 @@ class OpenEnvSession:
         )
 
 
-class OpenEnvBackend:
+class OpenEnvSessionFactory:
     """Create an OpenEnv client from each task using an application-supplied factory.
 
     The factory constructs a fresh, unconnected client. OpenEnv remains optional
-    for callers using other backends.
+    for callers using other session factories.
     """
 
     def __init__(self, client_factory: Callable[[Mapping[str, Any]], EnvClient]):

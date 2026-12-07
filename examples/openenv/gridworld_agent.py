@@ -13,7 +13,7 @@ from typing import TYPE_CHECKING, Any
 
 from areal.api import EpisodeOutcome, ProxyEndpoint
 from areal.experimental.env import StepEnvAdapter
-from areal.experimental.env.openenv import OpenEnvBackend
+from areal.experimental.env.openenv import OpenEnvSessionFactory
 from areal.experimental.env.rollout import (
     Decide,
     MissingRewardPolicy,
@@ -56,18 +56,21 @@ class GridWorldAgent:
         truncation_policy: TruncationPolicy = "retain_terminal",
         temperature: float = 1.0,
         top_p: float = 1.0,
-        max_completion_tokens: int | None = 16,
+        max_completion_tokens: int | None = None,
         max_tokens: int | None = None,
     ) -> None:
         url = os.environ["OPENENV_BASE_URL"] if env_url is None else env_url
         self.temperature = temperature
         self.top_p = top_p
-        self.max_completion_tokens = (
-            max_completion_tokens if max_completion_tokens is not None else max_tokens
-        )
+        if max_completion_tokens is not None:
+            self.max_completion_tokens = max_completion_tokens
+        elif max_tokens is not None:
+            self.max_completion_tokens = max_tokens
+        else:
+            self.max_completion_tokens = 16
         self._adapter = StepEnvAdapter(
             self.name,
-            OpenEnvBackend(partial(_gridworld_client, url=url)),
+            OpenEnvSessionFactory(partial(_gridworld_client, url=url)),
             self._make_decide,
             max_turns=max_turns,
             reward_mode=reward_mode,

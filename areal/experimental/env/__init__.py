@@ -2,7 +2,6 @@
 
 """Experimental environment sessions for agent rollouts."""
 
-from .protocol import StepEnvBackend
-from .rollout import StepEnvAdapter
+from .rollout import StepEnvAdapter, StepResult, StepSession, StepSessionFactory
 
-__all__ = ["StepEnvAdapter", "StepEnvBackend"]
+__all__ = ["StepEnvAdapter", "StepResult", "StepSession", "StepSessionFactory"]

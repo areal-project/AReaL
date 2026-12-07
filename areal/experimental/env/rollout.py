@@ -1,18 +1,55 @@
 # SPDX-License-Identifier: Apache-2.0
 
 from collections.abc import Awaitable, Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from math import isfinite
-from typing import Any, Literal
+from types import TracebackType
+from typing import Any, Literal, Protocol, Self
 
 from areal.api.env_api import EpisodeOutcome, ProxyEndpoint
-
-from .protocol import StepEnvBackend
 
 Decide = Callable[[Any], Awaitable[tuple[str, Any]]]
 RewardMode = Literal["episode", "dense"]
 MissingRewardPolicy = Literal["reject", "ignore", "zero", "terminal_fallback"]
 TruncationPolicy = Literal["drop", "retain_terminal", "retain_zero"]
+
+
+@dataclass(slots=True)
+class StepResult:
+    """Environment outcome for the action just taken."""
+
+    observation: Any
+    reward: float | None = None
+    terminated: bool = False
+    truncated: bool = False
+    stop_reason: str | None = None
+    error: str | None = None
+    info: dict[str, Any] = field(default_factory=dict)
+
+
+class StepSession(Protocol):
+    """One rollout's environment lease, managed with ``async with``."""
+
+    async def reset(self, seed: int | None = None) -> Any: ...
+
+    async def step(self, action: Any) -> StepResult: ...
+
+    async def aclose(self) -> None: ...
+
+    async def __aenter__(self) -> Self: ...
+
+    async def __aexit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        traceback: TracebackType | None,
+    ) -> None: ...
+
+
+class StepSessionFactory(Protocol):
+    """Allocate an independent session for each rollout."""
+
+    async def acquire(self, task_data: Mapping[str, Any]) -> StepSession: ...
 
 
 class EnvRolloutRejected(RuntimeError):
@@ -63,7 +100,7 @@ def _resolve_rewards(
 
 
 async def run_environment(
-    backend: StepEnvBackend,
+    session_factory: StepSessionFactory,
     task_data: Mapping[str, Any],
     decide: Decide,
     *,
@@ -95,7 +132,7 @@ async def run_environment(
         raise ValueError(f"Unknown truncation policy: {truncation_policy!r}")
 
     rewards: dict[str, float | None] = {}
-    async with await backend.acquire(task_data) as session:
+    async with await session_factory.acquire(task_data) as session:
         observation = await session.reset(seed=seed)
         for _ in range(max_turns):
             completion_id, action = await decide(observation)
@@ -133,7 +170,7 @@ class StepEnvAdapter:
     def __init__(
         self,
         name: str,
-        backend: StepEnvBackend,
+        session_factory: StepSessionFactory,
         decide_factory: Callable[[dict[str, Any], ProxyEndpoint], Decide],
         *,
         max_turns: int,
@@ -142,7 +179,7 @@ class StepEnvAdapter:
         missing_reward_policy: MissingRewardPolicy = "reject",
     ):
         self.name = name
-        self._backend = backend
+        self._session_factory = session_factory
         self._decide_factory = decide_factory
         self._max_turns = max_turns
         self._reward_mode = reward_mode
@@ -158,7 +195,7 @@ class StepEnvAdapter:
             )
 
         result = await run_environment(
-            self._backend,
+            self._session_factory,
             task,
             self._decide_factory(task, proxy),
             max_turns=self._max_turns,

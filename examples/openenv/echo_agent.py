@@ -14,7 +14,7 @@ from typing import TYPE_CHECKING, Any
 
 from areal.api import EpisodeOutcome, ProxyEndpoint
 from areal.experimental.env import StepEnvAdapter
-from areal.experimental.env.openenv import OpenEnvBackend
+from areal.experimental.env.openenv import OpenEnvSessionFactory
 from areal.experimental.env.rollout import (
     Decide,
     MissingRewardPolicy,
@@ -33,8 +33,8 @@ def _echo_client(_task: Mapping[str, Any], *, url: str) -> EchoEnv:
     return EchoEnv(base_url=url)
 
 
-def echo_backend(url: str) -> OpenEnvBackend:
-    return OpenEnvBackend(partial(_echo_client, url=url))
+def echo_session_factory(url: str) -> OpenEnvSessionFactory:
+    return OpenEnvSessionFactory(partial(_echo_client, url=url))
 
 
 def echo_action(message: str) -> Any:
@@ -65,7 +65,7 @@ class EchoAgent:
         )
         self._adapter = StepEnvAdapter(
             self.name,
-            echo_backend(os.environ["OPENENV_BASE_URL"]),
+            echo_session_factory(os.environ["OPENENV_BASE_URL"]),
             self._make_decide,
             max_turns=max_turns,
             reward_mode=reward_mode,
@@ -124,7 +124,11 @@ async def demo(url: str, message: str) -> None:
         return "echo-demo", echo_action(message)
 
     result = await run_environment(
-        echo_backend(url), {}, decide, max_turns=1, truncation_policy="retain_zero"
+        echo_session_factory(url),
+        {},
+        decide,
+        max_turns=1,
+        truncation_policy="retain_zero",
     )
     print(result)
 
