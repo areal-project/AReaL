@@ -39,6 +39,7 @@ from areal.api.cli_args import InferenceEngineConfig
 from areal.api.io_struct import (
     HttpGenerationResult,
     HttpRequest,
+    SGLangServerTiming,
     WeightUpdateRequests,
 )
 from areal.infra import workflow_context
@@ -64,6 +65,7 @@ from areal.utils.network import (
     split_hostport,
 )
 from areal.utils.perf_tracer import trace_perf
+from areal.utils.session_request_ids import SessionRequestIds
 from areal.v2.inference_service.router.client import (
     GenerationRejectedError,
     RouteClient,
@@ -1226,6 +1228,74 @@ class RemoteInfEngine(InferenceEngine):
 
         # Get the shared session from workflow context
         session = await workflow_context.get_aiohttp_session()
+        request_ids = SessionRequestIds.current()
+        request_id_field = getattr(self.backend, "request_id_field", None)
+
+        call_index: int | None = None
+        if request_ids is not None:
+            call_index = request_ids.next_call_index()
+        else:
+            session_uuid = req.metadata.get("_areal_sglang_session_uuid")
+            supplied_call_index = req.metadata.get("_areal_sglang_call_index")
+            if (
+                isinstance(session_uuid, str)
+                and session_uuid
+                and type(supplied_call_index) is int
+                and supplied_call_index > 0
+            ):
+                request_ids = SessionRequestIds(session_uuid)
+                call_index = supplied_call_index
+        send_index = 0
+        issued_rids: dict[str, tuple[int, int, str]] = {}
+        server_timings: list[SGLangServerTiming] = []
+
+        def with_request_id(
+            payload: dict[str, Any], backend_addr: str
+        ) -> dict[str, Any]:
+            nonlocal send_index
+            if request_ids is None or request_id_field is None or call_index is None:
+                return payload
+            send_index += 1
+            rid = request_ids.request_rid(call_index, send_index)
+            issued_rids[rid] = (call_index, send_index, backend_addr)
+            logger.debug(
+                "SGLang dispatch rid=%s session_uuid=%s call_index=%d attempt=%d backend=%s",
+                rid,
+                request_ids.session_uuid,
+                call_index,
+                send_index,
+                backend_addr,
+            )
+            return {**payload, request_id_field: rid}
+
+        def record_server_timing(result: dict[str, Any]) -> None:
+            if request_ids is None or request_id_field is None:
+                return
+            meta_info = result.get("meta_info")
+            if not isinstance(meta_info, dict):
+                return
+            response_rid = meta_info.get("id")
+            server_latency = meta_info.get("e2e_latency")
+            if (
+                isinstance(response_rid, str)
+                and response_rid in issued_rids
+                and isinstance(server_latency, (int, float))
+                and 0 <= server_latency < float("inf")
+            ):
+                finished_at = time.time()
+                correlation = issued_rids[response_rid]
+                server_timings.append(
+                    (response_rid, float(server_latency), finished_at, *correlation)
+                )
+                index, attempt, backend = correlation
+                request_ids.record_server_timing(
+                    response_rid,
+                    float(server_latency),
+                    finished_at,
+                    call_index=index,
+                    attempt=attempt,
+                    backend=backend,
+                )
 
         # Deal with rollout interruption
         stop_reason = None
@@ -1248,13 +1318,6 @@ class RemoteInfEngine(InferenceEngine):
             # version is current once the response arrives.
             request_version = self.get_version()
 
-            # Build request using backend
-            http_req = self.backend.build_generation_request(
-                req,
-                with_lora=self.config.use_lora,
-                version=request_version,
-            )
-
             # Loop until the generation is complete
             if getattr(self, "route_client", None) is not None:
 
@@ -1270,7 +1333,9 @@ class RemoteInfEngine(InferenceEngine):
                     async with session.request(
                         routed_request.method,
                         f"{base}/{routed_request.endpoint.lstrip('/')}",
-                        json=routed_request.payload,
+                        json=with_request_id(
+                            routed_request.payload, lease.backend_addr
+                        ),
                         timeout=aiohttp.ClientTimeout(
                             total=self.config.request_timeout
                         ),
@@ -1308,6 +1373,11 @@ class RemoteInfEngine(InferenceEngine):
                                 raise
                         response.raise_for_status()
                         result = await response.json()
+                    if not isinstance(result, dict):
+                        raise ValueError(
+                            f"Expected JSON dict response, got {type(result).__name__}"
+                        )
+                    record_server_timing(result)
                     try:
                         parsed = self.backend.parse_generation_response(result)
                     except ModelExecutionTimeoutError as exc:
@@ -1334,6 +1404,11 @@ class RemoteInfEngine(InferenceEngine):
                 if isinstance(gen_result, ModelExecutionTimeoutError):
                     raise gen_result
             else:
+                http_req = self.backend.build_generation_request(
+                    req,
+                    with_lora=self.config.use_lora,
+                    version=request_version,
+                )
                 try:
                     result = await arequest_with_retry(
                         session=session,
@@ -1347,11 +1422,17 @@ class RemoteInfEngine(InferenceEngine):
                             self.backend, "generation_error", None
                         ),
                         on_retry_error=generation_errors.append,
+                        payload_factory=(
+                            (lambda: with_request_id(http_req.payload, server_addr))
+                            if request_ids is not None and request_id_field is not None
+                            else None
+                        ),
                     )
                     if not isinstance(result, dict):
                         raise ValueError(
                             f"Expected JSON dict response, got {type(result).__name__}"
                         )
+                    record_server_timing(result)
                     gen_result = self.backend.parse_generation_response(result)
                 except ModelExecutionTimeoutError as exc:
                     if generation_errors:
@@ -1476,6 +1557,8 @@ class RemoteInfEngine(InferenceEngine):
             tokenizer=req.tokenizer,
             processor=req.processor,
             routed_experts=final_routed_experts,
+            sglang_server_timings=server_timings,
+            sglang_worker_finished_at=time.time() if server_timings else None,
         )
         return response
 
