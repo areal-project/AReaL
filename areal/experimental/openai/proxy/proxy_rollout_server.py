@@ -368,12 +368,14 @@ def _reject_retry_after_invalid_tool_call(session_id: str) -> None:
 
 
 @app.get("/health")
-def health():
+async def health():
+    loop_type = type(asyncio.get_running_loop())
     return {
         "status": "ok",
         "initialized": _engine is not None,
         "role": _worker_role,
         "worker_index": _worker_index,
+        "event_loop": f"{loop_type.__module__}.{loop_type.__qualname__}",
     }
 
 
@@ -2014,15 +2016,22 @@ def main():
     )
 
     try:
-        # Run uvicorn directly (blocking)
-        uvicorn.run(
-            app,
-            host=_server_host,
-            port=_server_port,
-            log_level="warning",
-            timeout_keep_alive=300,
-            access_log=False,
+        server = uvicorn.Server(
+            uvicorn.Config(
+                app,
+                host=_server_host,
+                port=_server_port,
+                log_level="warning",
+                loop="asyncio",
+                timeout_keep_alive=300,
+                access_log=False,
+            )
         )
+        # The CLI installs a uvloop policy that would otherwise affect this server.
+        with asyncio.Runner(loop_factory=asyncio.SelectorEventLoop) as runner:
+            runner.run(server.serve())
+        if not server.started:
+            raise RuntimeError("Proxy rollout server did not start")
     except KeyboardInterrupt:
         logger.info("Shutting down proxy rollout server")
     finally:
