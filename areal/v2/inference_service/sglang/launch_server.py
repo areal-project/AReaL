@@ -86,6 +86,19 @@ def normalize_attention_backend(server_args) -> bool:
     ) or normalize_sm8x_attention_backend(server_args)
 
 
+def apply_admin_api_key_from_env(server_args) -> bool:
+    """Populate SGLang >= 1.0 ``admin_api_key`` from ``SGLANG_ADMIN_API_KEY``."""
+    if not hasattr(server_args, "admin_api_key") or getattr(
+        server_args, "admin_api_key", None
+    ):
+        return False
+    admin_api_key = os.environ.get("SGLANG_ADMIN_API_KEY")
+    if not admin_api_key:
+        return False
+    server_args.admin_api_key = admin_api_key
+    return True
+
+
 # ---- END AREAL ----
 
 
@@ -99,6 +112,7 @@ def areal_launch_server(server_args) -> None:
     # ---- BEGIN AREAL ----
     normalize_routed_experts_server_args(server_args)
     normalize_attention_backend(server_args)
+    apply_admin_api_key_from_env(server_args)
     if hasattr(server_args, "resolve_once"):
         server_args.resolve_once()
     # ---- END AREAL ----

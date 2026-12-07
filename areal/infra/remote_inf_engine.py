@@ -1635,6 +1635,7 @@ class RemoteInfEngine(InferenceEngine):
             self.addresses,
             self.config.request_timeout,
             xccl_group_ranks,
+            self.config.admin_api_key,
         )
 
         def callback(fut):
@@ -1682,6 +1683,7 @@ class RemoteInfEngine(InferenceEngine):
             param_specs,
             self.addresses,
             self.config.request_timeout,
+            self.config.admin_api_key,
         )
 
         return fut
@@ -1719,6 +1721,7 @@ class RemoteInfEngine(InferenceEngine):
             meta,
             self.config.request_retries,
             self.config.request_timeout,
+            self.config.admin_api_key,
         )
 
         def callback(fut):
@@ -2065,11 +2068,14 @@ class RemoteInfEngine(InferenceEngine):
         self._run_request_on_all_servers(onload_req)
 
     def _run_request_on_all_servers(self, req: HttpRequest):
+        headers = _build_admin_headers(self.config.admin_api_key)
+
         async def _fn():
             async with aiohttp.ClientSession(
                 timeout=aiohttp.ClientTimeout(total=self.config.request_timeout),
                 read_bufsize=1024 * 1024 * 10,
                 connector=get_default_connector(),
+                headers=headers,
             ) as session:
                 jobs = []
                 for addr in self.addresses:
@@ -2128,6 +2134,13 @@ class RemoteInfEngine(InferenceEngine):
 # Helper functions that run in ProcessPoolExecutor
 
 
+def _build_admin_headers(admin_api_key: str | None) -> dict[str, str] | None:
+    """Build Bearer auth headers for inference-server admin endpoints."""
+    if not admin_api_key:
+        return None
+    return {"Authorization": f"Bearer {admin_api_key}"}
+
+
 def _update_weights_from_disk(
     backend: RemoteInfBackendProtocol,
     experiment_name: str,
@@ -2137,8 +2150,10 @@ def _update_weights_from_disk(
     meta: WeightUpdateMeta,
     request_retries: int,
     request_timeout: float,
+    admin_api_key: str | None = None,
 ):
     """Helper to update weights from disk in a separate process."""
+    headers = _build_admin_headers(admin_api_key)
 
     async def _fn():
         update_name = names.update_weights_from_disk(
@@ -2155,6 +2170,7 @@ def _update_weights_from_disk(
             timeout=aiohttp.ClientTimeout(total=request_timeout),
             read_bufsize=1024 * 1024 * 10,
             connector=get_default_connector(),
+            headers=headers,
         ) as session:
             for http_req in weight_reqs.requests:
                 jobs = [
@@ -2193,6 +2209,7 @@ def _init_weights_update_group_remote(
     addresses: list[str],
     request_timeout: float,
     xccl_group_ranks: list[int] | None = None,
+    admin_api_key: str | None = None,
 ):
     """Helper to initialize weight update group in a separate process.
 
@@ -2207,11 +2224,14 @@ def _init_weights_update_group_remote(
             f"(got {len(xccl_group_ranks)} vs {len(addresses)})"
         )
 
+    headers = _build_admin_headers(admin_api_key)
+
     async def _fn():
         async with aiohttp.ClientSession(
             timeout=aiohttp.ClientTimeout(total=request_timeout),
             read_bufsize=1024 * 1024 * 10,
             connector=get_default_connector(),
+            headers=headers,
         ) as session:
             jobs = []
             for i, addr in enumerate(addresses):
@@ -2255,8 +2275,10 @@ def _update_weights_from_distributed(
     param_specs: list[ParamSpec],
     addresses: list[str],
     request_timeout: float,
+    admin_api_key: str | None = None,
 ):
     """Helper to update weights from distributed memory in a separate process."""
+    headers = _build_admin_headers(admin_api_key)
 
     async def _fn():
         # Get requests from backend
@@ -2269,6 +2291,7 @@ def _update_weights_from_distributed(
             timeout=aiohttp.ClientTimeout(total=request_timeout),
             read_bufsize=1024 * 1024 * 10,
             connector=get_default_connector(),
+            headers=headers,
         ) as session:
             for http_req in weight_reqs.requests:
                 jobs = [

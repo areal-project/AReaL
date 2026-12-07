@@ -249,6 +249,95 @@ def test_awex_sglang_child_preserves_dense_transfer_rank_base(monkeypatch) -> No
     assert captured["env"]["AWEX_TRANSFER_RANK_BASE"] == "4"
 
 
+def test_sglang_backend_propagates_admin_api_key_to_subprocess_env(monkeypatch) -> None:
+    from areal.engine.sglang_remote import RemoteSGLangEngine
+
+    captured = {}
+    monkeypatch.delenv("SGLANG_ADMIN_API_KEY", raising=False)
+    monkeypatch.setattr(
+        "areal.engine.sglang_remote.SGLangConfig.build_cmd_from_args",
+        lambda args: ["python3", "-m", "sglang.launch_server"],
+    )
+    monkeypatch.setattr(
+        "areal.engine.sglang_remote.subprocess.Popen",
+        lambda *args, **kwargs: captured.update(kwargs)
+        or SimpleNamespace(pid=1, poll=lambda: None),
+    )
+
+    engine = RemoteSGLangEngine(
+        InferenceEngineConfig(backend="sglang:d1", admin_api_key="test-sglang-admin")
+    )
+    engine._engine.backend.launch_server({"model_path": "model"})
+
+    assert captured["env"]["SGLANG_ADMIN_API_KEY"] == "test-sglang-admin"
+
+
+def test_apply_admin_api_key_from_env_populates_sglang_v1_server_args(
+    monkeypatch,
+) -> None:
+    from areal.v2.inference_service.sglang.launch_server import (
+        apply_admin_api_key_from_env,
+    )
+
+    monkeypatch.setenv("SGLANG_ADMIN_API_KEY", "env-admin-key")
+
+    v1_args = SimpleNamespace(admin_api_key=None)
+    assert apply_admin_api_key_from_env(v1_args) is True
+    assert v1_args.admin_api_key == "env-admin-key"
+
+    explicit_args = SimpleNamespace(admin_api_key="cli-admin-key")
+    assert apply_admin_api_key_from_env(explicit_args) is False
+    assert explicit_args.admin_api_key == "cli-admin-key"
+
+    legacy_args = SimpleNamespace(model_path="model")
+    assert apply_admin_api_key_from_env(legacy_args) is False
+    assert not hasattr(legacy_args, "admin_api_key")
+
+
+def test_remote_inf_engine_sends_admin_auth_header_on_control_requests(
+    monkeypatch,
+) -> None:
+    from areal.infra.remote_inf_engine import HttpRequest, RemoteInfEngine
+
+    captured_sessions: list[dict] = []
+    captured_requests: list[tuple[str, str]] = []
+
+    class FakeClientSession:
+        def __init__(self, *args, **kwargs):
+            captured_sessions.append(kwargs)
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return False
+
+    async def fake_arequest_with_retry(*, addr, endpoint, **kwargs):
+        captured_requests.append((addr, endpoint))
+        return {}
+
+    monkeypatch.setattr(
+        "areal.infra.remote_inf_engine.aiohttp.ClientSession", FakeClientSession
+    )
+    monkeypatch.setattr(
+        "areal.infra.remote_inf_engine.arequest_with_retry", fake_arequest_with_retry
+    )
+
+    engine = RemoteInfEngine(
+        InferenceEngineConfig(admin_api_key="secret-admin-key"),
+        backend=SimpleNamespace(),
+    )
+    engine.addresses = ["127.0.0.1:30000"]
+    engine._run_request_on_all_servers(
+        HttpRequest(endpoint="/pause_generation", payload={})
+    )
+
+    assert captured_requests == [("127.0.0.1:30000", "/pause_generation")]
+    assert captured_sessions[0]["headers"] == {
+        "Authorization": "Bearer secret-admin-key"
+    }
+
+
 def _dummy_reward_fn(*args, **kwargs):
     """Dummy reward function for testing."""
     return 1.0
