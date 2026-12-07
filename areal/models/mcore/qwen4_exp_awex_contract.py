@@ -253,6 +253,27 @@ def check_frozen_proof(actual: dict, expected: dict) -> None:
             )
 
 
+def _module_tp_rank_size(
+    module: nn.Module,
+    *,
+    rank_attr: str = "tp_rank",
+    size_attr: str = "tp_size",
+    group_attr: str = "tp_group",
+) -> tuple[int, int]:
+    """Read TP rank/size across SGLang <=0.5.x (direct attrs) and >=1.0 (tp_group)."""
+    if hasattr(module, rank_attr) and hasattr(module, size_attr):
+        return getattr(module, rank_attr), getattr(module, size_attr)
+    if hasattr(module, group_attr):
+        group = getattr(module, group_attr)
+        if group is None:
+            return 0, 1
+        return group.rank_in_group, group.world_size
+    raise AttributeError(
+        f"{type(module).__name__!r} object has neither ({rank_attr!r}, {size_attr!r}) "
+        f"nor {group_attr!r}"
+    )
+
+
 def visual_segments(
     module: nn.Module, name: str, shape: tuple[int, ...]
 ) -> tuple[list, tuple[int, ...]]:
@@ -262,7 +283,10 @@ def visual_segments(
         # The vision position table is sharded by rows in SGLang. Support the
         # exact unpadded layout so every live row can be checked against HF.
         indices = module.shard_indices
-        size = module.tp_size
+        if hasattr(module, "tp_size"):
+            size = module.tp_size
+        else:
+            _, size = _module_tp_rank_size(module)
         start, end = indices.org_vocab_start_index, indices.org_vocab_end_index
         if (
             len(shape) != 2
@@ -288,14 +312,20 @@ def visual_segments(
     if kind in ("ColumnParallelLinear", "RowParallelLinear", "QKVParallelLinear"):
         if getattr(module, "use_presharded_weights", False):
             raise ValueError(f"Unsupported presharded frozen vision weight: {name}")
-        rank, size = module.tp_rank, module.tp_size
+        rank, size = _module_tp_rank_size(module)
         if not 0 <= rank < size:
             raise ValueError("Invalid vision TP rank")
         if kind == "QKVParallelLinear":
+            kv_rank, kv_size = _module_tp_rank_size(
+                module,
+                rank_attr="kv_tp_rank",
+                size_attr="kv_tp_size",
+                group_attr="kv_tp_group",
+            )
             if (
                 module.total_num_heads != module.total_num_kv_heads
-                or module.kv_tp_size != size
-                or module.kv_tp_rank != rank
+                or kv_size != size
+                or kv_rank != rank
                 or module.v_head_size != module.head_size
             ):
                 raise ValueError("Unsupported frozen vision QKV layout")
