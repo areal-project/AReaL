@@ -150,13 +150,26 @@ class EfficiencyOptions:
 
 @dataclass(frozen=True)
 class EfficiencyFactors:
-    """Per-rollout factors and their group-relative inputs."""
+    """Per-rollout log factors and their group-relative inputs."""
 
-    factors: torch.Tensor
+    log_factors: torch.Tensor
     success: torch.Tensor
     costs: torch.Tensor
     reference_costs: torch.Tensor
     effective_strengths: torch.Tensor
+
+    @property
+    def factors(self) -> torch.Tensor:
+        """Convert factors for a standalone metric."""
+        return _materialize_factors(self.log_factors)
+
+    @property
+    def diagnostic_factors(self) -> torch.Tensor:
+        """Keep raw component diagnostics within the positive FP32 range."""
+        limits = torch.finfo(torch.float32)
+        return self.log_factors.clamp(
+            min=math.log(limits.tiny * limits.eps), max=math.log(limits.max)
+        ).exp()
 
 
 def record_efficiency_stats(
@@ -209,25 +222,26 @@ def compose_efficiency_rewards(
     return shaped
 
 
-def combine_efficiency_factors(
-    factors: Sequence[tuple[float, torch.Tensor]], options: EfficiencyOptions
+def _materialize_factors(log_factors: torch.Tensor) -> torch.Tensor:
+    factors = log_factors.exp().float()
+    torch._assert_async(
+        torch.all(torch.isfinite(factors) & (factors > 0)),
+        "efficiency factors exceed float32 range; enable clipping or reduce strength or weights",
+    )
+    return factors
+
+
+def combine_efficiency_log_factors(
+    log_factors: Sequence[tuple[float, torch.Tensor]], options: EfficiencyOptions
 ) -> torch.Tensor:
     """Combine weighted factors in log space, then apply outer clipping."""
-    if len(factors) == 1 and factors[0][0] == 1.0:
-        factor = factors[0][1]
-        if options.factor_clip_enabled:
-            return factor.clamp(min=options.factor_min, max=options.factor_max)
-        return factor
-
-    # Weights are Python floats. Use FP64 intermediates so finite weights larger
-    # than float32's range can still act on the finite per-rollout log factors.
     log_factor = torch.full_like(
-        factors[0][1],
+        log_factors[0][1],
         0.0 if options.combine == "product" else math.inf,
         dtype=torch.float64,
     )
-    for weight, factor in factors:
-        weighted_log_factor = weight * factor.double().log()
+    for weight, component in log_factors:
+        weighted_log_factor = weight * component.double()
         if options.combine == "product":
             log_factor = log_factor + weighted_log_factor
         else:
@@ -240,46 +254,24 @@ def combine_efficiency_factors(
         log_factor = log_factor.clamp(
             math.log(options.factor_min), math.log(options.factor_max)
         )
-    else:
-        limits = torch.finfo(torch.float32)
-        torch._assert_async(
-            torch.all(
-                (log_factor >= math.log(limits.tiny))
-                & (log_factor <= math.log(limits.max))
-            ),
-            "combined efficiency factor exceeds float32 range; enable clipping or reduce weights",
-        )
-    combined = log_factor.exp().float()
-    torch._assert_async(
-        torch.all(torch.isfinite(combined) & (combined > 0)),
-        "combined efficiency factors must be finite and positive",
-    )
-    return combined
+    return _materialize_factors(log_factor)
 
 
-def _success_factors(
+def _success_log_factors(
     log_ratio: torch.Tensor, strength: torch.Tensor, options: EfficiencyOptions
 ) -> torch.Tensor:
     if options.formula == "rational":
-        factors = 1.0 / (1.0 + strength * (log_ratio.exp() - 1.0))
-        if options.factor_clip_enabled:
-            factors = factors.clamp(min=options.factor_min, max=options.factor_max)
-        return factors
-    log_factor = -strength * log_ratio
+        # The denominator is (1 - strength) + strength * exp(log_ratio).
+        log_factor = -torch.logaddexp(
+            torch.log1p(-strength), strength.log() + log_ratio
+        )
+    else:
+        log_factor = -strength * log_ratio
     if options.factor_clip_enabled:
         log_factor = log_factor.clamp(
             min=math.log(options.factor_min), max=math.log(options.factor_max)
         )
-    else:
-        limits = torch.finfo(log_ratio.dtype)
-        torch._assert_async(
-            torch.all(
-                (log_factor <= math.log(limits.max))
-                & (log_factor >= math.log(limits.tiny))
-            ),
-            "power efficiency factor exceeds float32 range; enable clipping or reduce strength",
-        )
-    return log_factor.exp()
+    return log_factor
 
 
 def compute_efficiency_factors(
@@ -305,20 +297,24 @@ def compute_efficiency_factors(
         torch.all(torch.isfinite(rewards)), "efficiency rewards must be finite"
     )
     torch._assert_async(
-        torch.all(torch.isfinite(costs) & (costs > 0)),
-        "every rollout must have a finite positive efficiency cost",
+        torch.all(torch.isfinite(costs) & (costs >= 0)),
+        "efficiency costs must be finite and non-negative",
     )
     success = rewards >= options.success_threshold
-    factors = torch.ones_like(rewards)
+    torch._assert_async(
+        torch.all(~success | (costs > 0)),
+        "successful rollouts must have a positive retained efficiency cost",
+    )
+    log_factors = torch.zeros_like(rewards, dtype=torch.float64)
     reference_costs = torch.zeros_like(rewards)
-    strengths = torch.zeros_like(rewards)
+    strengths = torch.zeros_like(log_factors)
 
     offset = 0
     for size in group_sizes:
         group = slice(offset, offset + size)
         offset += size
         group_success = success[group]
-        group_costs = costs[group]
+        group_costs = costs[group].double()
         success_count = group_success.sum()
         has_success = success_count > 0
         sorted_costs = torch.sort(
@@ -331,7 +327,7 @@ def compute_efficiency_factors(
         reference = sorted_costs.gather(0, median_indices).mean()
         reference = torch.where(has_success, reference, 1.0)
 
-        strength = rewards.new_tensor(options.strength)
+        strength = log_factors.new_tensor(options.strength)
         if options.difficulty_aware:
             rate = (success_count + options.difficulty_prior_success) / (
                 size
@@ -340,23 +336,20 @@ def compute_efficiency_factors(
             )
             strength = strength * rate.pow(options.difficulty_exponent)
         strength = torch.where(has_success, strength, 0.0)
-        log_ratio = torch.where(group_success, (group_costs / reference).log(), 0.0)
+        compared_costs = torch.where(group_success, group_costs, reference)
+        log_ratio = (compared_costs / reference).log()
         if options.dead_zone_enabled:
             log_ratio = (
                 log_ratio.sign() * (log_ratio.abs() - options.relative_dead_zone).relu()
             )
 
-        factors[group] = torch.where(
-            group_success, _success_factors(log_ratio, strength, options), 1.0
+        log_factors[group] = torch.where(
+            group_success, _success_log_factors(log_ratio, strength, options), 0.0
         )
         reference_costs[group] = torch.where(has_success, reference, 0.0)
         strengths[group] = strength
 
-    torch._assert_async(
-        torch.all(torch.isfinite(factors) & (factors > 0)),
-        "efficiency factors must be finite and positive",
-    )
-    return EfficiencyFactors(factors, success, costs, reference_costs, strengths)
+    return EfficiencyFactors(log_factors, success, costs, reference_costs, strengths)
 
 
 @dataclass(frozen=True)
@@ -424,11 +417,12 @@ class EfficiencyBatch:
     def shape_rewards(
         self, factors: torch.Tensor, options: EfficiencyOptions
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        rollout_rewards = compose_efficiency_rewards(self.rewards, factors, options)
         if self.row_to_rollout is None:
-            return compose_efficiency_rewards(self.rewards, factors, options), None
-        return (
-            compose_efficiency_rewards(
-                self.row_rewards, factors[self.row_to_rollout], options
-            ),
-            compose_efficiency_rewards(self.rewards, factors, options),
+            return rollout_rewards, None
+        if options.reward_composition == "binary":
+            return rollout_rewards[self.row_to_rollout], rollout_rewards
+        row_rewards = compose_efficiency_rewards(
+            self.row_rewards, factors[self.row_to_rollout], options
         )
+        return row_rewards, rollout_rewards

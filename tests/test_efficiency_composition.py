@@ -7,8 +7,16 @@ import torch
 
 from tests.test_efficiency_shaping import DEVICES, _config
 
-from areal.trainer.ppo.advantage import AdvantageInputs, resolve_advantage_fn
-from areal.trainer.ppo.efficiency import EfficiencyOptions, combine_efficiency_factors
+from areal.trainer.ppo.advantage import (
+    AdvantageInputs,
+    OutcomeRewardInputs,
+    efficiency_outcome,
+    resolve_advantage_fn,
+)
+from areal.trainer.ppo.efficiency import (
+    EfficiencyOptions,
+    combine_efficiency_log_factors,
+)
 from areal.utils.data import TrajBatchMeta
 
 
@@ -86,8 +94,45 @@ def test_efficiency_rejects_invalid_component_configuration(components, error):
 def test_combined_factor_handles_large_weights_with_outer_clipping(device):
     """Large finite weights preserve neutral factors and saturate at clip limits."""
     options = EfficiencyOptions(combine="product")
-    component = torch.tensor([0.9, 1.0, 1.1], device=device)
-    actual = combine_efficiency_factors([(1e100, component)], options)
+    log_component = torch.tensor([0.9, 1.0, 1.1], device=device).log()
+    actual = combine_efficiency_log_factors([(1e100, log_component)], options)
     torch.testing.assert_close(
         actual, actual.new_tensor([0.5, 1.0, 1.5]), rtol=0, atol=0
     )
+
+
+@pytest.mark.parametrize(
+    "costs,ratio", [([1, 1000, 1000], 1000.0), ([1000, 1, 1], 1 / 1000)]
+)
+def test_composite_weights_power_component_before_materializing_factors(costs, ratio):
+    """A small weight keeps an overflowing or underflowing component usable."""
+    options = EfficiencyOptions(
+        formula="power",
+        strength=16,
+        difficulty_aware=False,
+        factor_clip_enabled=False,
+        dead_zone_enabled=False,
+        components={"response_tokens": {"weight": 0.001}},
+    )
+    data = {
+        "loss_mask": torch.arange(1000) < torch.tensor(costs)[:, None],
+        "rewards": torch.ones(3),
+    }
+    inputs = OutcomeRewardInputs(data, _config(), TrajBatchMeta(1, [3], [1000]))
+
+    result = efficiency_outcome(inputs, options=options)
+
+    torch.testing.assert_close(
+        result.rewards,
+        torch.tensor([ratio ** (16 * 0.001), 1.0, 1.0]),
+        rtol=1e-6,
+        atol=0,
+    )
+
+
+def test_composite_checks_final_unclipped_factor_range():
+    """A genuinely unrepresentable final factor still reports an error."""
+    options = EfficiencyOptions(factor_clip_enabled=False)
+
+    with pytest.raises(RuntimeError, match="factors exceed float32 range"):
+        combine_efficiency_log_factors([(1.0, torch.tensor([100.0]))], options)
