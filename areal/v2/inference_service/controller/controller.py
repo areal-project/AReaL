@@ -1778,6 +1778,7 @@ class RolloutControllerV2:
             discount=turn_discount,
             export_style=export_style,
             group_size=group_size,
+            generation_http_pool_count=agent_cfg.generation_http_pool_count,
             serialize_group_samples=self.config.serialize_group_samples,
             drop_retry_orphans=agent_cfg.drop_retry_orphans,
             reward_normalization=reward_normalization,
