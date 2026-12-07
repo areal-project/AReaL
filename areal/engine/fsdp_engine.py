@@ -44,7 +44,6 @@ from transformers import (
     PreTrainedTokenizerFast,
     ProcessorMixin,
     get_constant_schedule_with_warmup,
-    get_linear_schedule_with_warmup,
 )
 
 from areal.api import (
@@ -91,6 +90,7 @@ from areal.engine.core.model import (
 from areal.engine.fsdp_utils import (
     fsdp2_load_full_state_dict,
     get_cosine_schedule_with_warmup,
+    get_linear_schedule_with_warmup,
 )
 from areal.engine.fsdp_utils.attn_impl import (
     PACKED_MASK_ATTN_IMPLS,
@@ -1436,6 +1436,7 @@ class FSDPEngine(TrainEngine):
                 self.optimizer,
                 num_warmup_steps,
                 total_train_steps,
+                min_lr_ratio=self.optimizer_config.min_lr_ratio,
             )
         elif self.optimizer_config.lr_scheduler_type == "constant":
             self.lr_scheduler = get_constant_schedule_with_warmup(
