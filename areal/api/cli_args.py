@@ -3206,6 +3206,16 @@ class PRMConfig:
 
 
 @dataclass
+class RolloutTraceConfig:
+    """Opt-in v1 proxy session timing for step rollout breakdown."""
+
+    enabled: bool = field(
+        default=False,
+        metadata={"help": "Track v1 agent sessions for step rollout timing breakdown."},
+    )
+
+
+@dataclass
 class AgentConfig:
     """Configuration for agent workflows and the experimental agent service controller.
 
@@ -3370,6 +3380,10 @@ class AgentConfig:
             "help": "Process-reward shaping applied by the v1 or v2 proxy on concat "
             "trajectory export, before interactions are serialized."
         },
+    )
+    rollout_trace: RolloutTraceConfig = field(
+        default_factory=RolloutTraceConfig,
+        metadata={"help": "Optional v1 session timing for step rollout breakdown."},
     )
 
     def __post_init__(self) -> None:
