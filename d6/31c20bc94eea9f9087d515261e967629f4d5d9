@@ -1,0 +1,23 @@
+areal/trainer/ppo/advantage.py
+  s_b6e91874cc6835::t_81315fbdcb6e59 120-127,134-136
+areal/trainer/ppo/efficiency.py
+  s_b6e91874cc6835::t_c4b1a5cbcebdaf 153,160,165,171-175,292-293,323-332,368-370,372,377-379
+tests/test_efficiency_composition.py
+  s_b6e91874cc6835::t_8ece65162765ef 5-6,22,177-243
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "d631c20bc94eea9f9087d515261e967629f4d5d9",
+  "prompts": {},
+  "sessions": {
+    "s_b6e91874cc6835": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a12f64-6fa9-7d40-99c2-67c53ed9c724",
+        "model": "gpt-6.2-sol"
+      },
+      "human_author": "Xujie Shen <shenxujie.sxj@antgroup.com>"
+    }
+  }
+}
