@@ -25,6 +25,7 @@ from areal.infra.controller.rollout_controller import (
     _merge_worker_stats,
     _RolloutResult,
 )
+from areal.infra.scheduler.exceptions import WorkerFailedError
 from areal.infra.scheduler.local import LocalScheduler
 from areal.infra.workflow_executor import (
     WorkflowContractError,
@@ -1763,6 +1764,81 @@ class TestRolloutControllerCollectiveRPC:
         assert len(test_calls) == 3
 
         controller.destroy()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("during_rpc", [False, True])
+async def test_router_collective_rpc_stops_on_confirmed_worker_exit(during_rpc):
+    scheduler = MockScheduler()
+    controller = RolloutController(
+        inf_engine=MockInferenceEngine,
+        config=create_test_config(),
+        scheduler=scheduler,
+    )
+    worker = Worker(id="rollout/0", ip="127.0.0.1", worker_ports=[], engine_ports=[])
+    controller.workers = [worker]
+    controller._worker_role = "rollout"
+    controller._backend_router = Mock()
+    controller._dispatcher = Mock()
+    controller._stop_worker_monitor = Mock()
+    started = asyncio.Event()
+    cancelled = asyncio.Event()
+
+    async def call_engine(**kwargs):
+        started.set()
+        try:
+            await asyncio.Future()
+        finally:
+            cancelled.set()
+
+    scheduler.async_call_engine = call_engine
+    failure = WorkerFailedError(worker.id, -9)
+    if not during_rpc:
+        await asyncio.to_thread(controller._on_worker_failure, failure)
+    rpc = asyncio.create_task(controller._collective_rpc_async("pause_generation"))
+    if during_rpc:
+        await asyncio.wait_for(started.wait(), timeout=2)
+        await asyncio.to_thread(controller._on_worker_failure, failure)
+
+    with pytest.raises(WorkerFailedError) as caught:
+        await asyncio.wait_for(rpc, timeout=2)
+    assert caught.value is failure
+    assert started.is_set() == during_rpc
+    assert cancelled.is_set() == during_rpc
+    controller._backend_router.fail.assert_called_once_with(failure)
+    controller._dispatcher.fail.assert_called_once_with(failure)
+    assert not controller._worker_failure_waiters
+
+
+@pytest.mark.asyncio
+async def test_router_collective_rpc_leaves_healthy_worker_call_active():
+    scheduler = MockScheduler()
+    controller = RolloutController(
+        inf_engine=MockInferenceEngine,
+        config=create_test_config(),
+        scheduler=scheduler,
+    )
+    worker = Worker(id="rollout/0", ip="127.0.0.1", worker_ports=[], engine_ports=[])
+    controller.workers = [worker]
+    controller._worker_role = "rollout"
+    controller._backend_router = Mock()
+    controller._stop_worker_monitor = Mock()
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def call_engine(**kwargs):
+        started.set()
+        await release.wait()
+        return "paused"
+
+    scheduler.async_call_engine = call_engine
+    rpc = asyncio.create_task(controller._collective_rpc_async("pause_generation"))
+    await asyncio.wait_for(started.wait(), timeout=2)
+    assert not rpc.done()
+    release.set()
+    assert await asyncio.wait_for(rpc, timeout=2) == ["paused"]
+    controller._backend_router.fail.assert_not_called()
+    assert not controller._worker_failure_waiters
 
 
 if __name__ == "__main__":

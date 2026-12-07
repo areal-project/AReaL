@@ -12,6 +12,7 @@ from unittest.mock import AsyncMock, MagicMock
 import aiohttp
 import pytest
 import torch
+import uvloop
 
 from areal.api import ModelResponse
 from areal.experimental.openai.cache import InteractionCache
@@ -1354,13 +1355,67 @@ async def test_health_with_worker_identity_returns_exact_role_and_index(monkeypa
     async with _client() as client:
         response = await client.get("/health")
 
+    loop_type = type(asyncio.get_running_loop())
     assert response.status_code == 200
     assert response.json() == {
         "status": "ok",
         "initialized": False,
         "role": "proxy-rollout",
         "worker_index": 7,
+        "event_loop": f"{loop_type.__module__}.{loop_type.__qualname__}",
     }
+
+
+def test_proxy_main_uses_selector_loop_with_uvloop_policy(monkeypatch):
+    monkeypatch.setattr(
+        "sys.argv",
+        [
+            "proxy_rollout_server",
+            "--experiment-name",
+            "test",
+            "--trial-name",
+            "test",
+            "--role",
+            "proxy-rollout",
+            "--worker-index",
+            "0",
+            "--host",
+            "127.0.0.1",
+            "--port",
+            "12345",
+        ],
+    )
+    for name in (
+        "_experiment_name",
+        "_trial_name",
+        "_name_resolve_type",
+        "_nfs_record_root",
+        "_etcd3_addr",
+        "_server_host",
+        "_server_port",
+        "_worker_role",
+        "_worker_index",
+    ):
+        monkeypatch.setattr(srv, name, getattr(srv, name))
+    monkeypatch.setattr(srv, "_allocated_ports", set())
+    monkeypatch.setattr(srv.name_resolve, "reconfigure", MagicMock())
+    monkeypatch.setattr(srv.name_resolve, "add", MagicMock())
+    monkeypatch.setattr(srv, "cleanup_engine", MagicMock())
+
+    async def serve():
+        assert isinstance(asyncio.get_running_loop(), asyncio.SelectorEventLoop)
+
+    server = SimpleNamespace(serve=AsyncMock(side_effect=serve), started=True)
+    monkeypatch.setattr(srv.uvicorn, "Server", MagicMock(return_value=server))
+    previous_policy = asyncio.get_event_loop_policy()
+    try:
+        uvloop.install()
+        srv.main()
+    finally:
+        asyncio.set_event_loop_policy(previous_policy)
+
+    server.serve.assert_awaited_once()
+    srv.cleanup_engine.assert_called_once()
 
 
 def test_explicit_proxy_worker_index_wins_over_stale_slurm_env(monkeypatch):

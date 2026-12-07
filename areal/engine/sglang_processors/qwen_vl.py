@@ -1,14 +1,29 @@
 # SPDX-License-Identifier: Apache-2.0
 """Preserve text-domain visual IDs using explicit real-image offsets."""
 
+import os
+from collections.abc import Hashable
+from copy import copy
 from dataclasses import replace
+from hashlib import sha256
 
 import torch
-from sglang.srt.managers.schedule_batch import MultimodalProcessorOutput
+from PIL import Image
+from sglang.srt.managers.schedule_batch import Modality, MultimodalProcessorOutput
+from sglang.srt.multimodal.processors import base_processor
 from sglang.srt.multimodal.processors.qwen_vl import QwenVLImageProcessor
 
+import areal.utils.qwen_image_features as image_features
 from areal.engine.sglang_processors._tensor_storage import compact_mm_item_storage
-from areal.utils.sglang_image import IMAGE_SPANS_KEY, validate_image_spans
+from areal.utils.sglang_image import (
+    IMAGE_SPANS_KEY,
+    MM_PLACEHOLDER_MISMATCH,
+    validate_image_spans,
+)
+
+_IMAGE_DIGEST_KEY = "areal_inline_image_digest"
+_INLINE_IMAGE_MARKER = object()
+_TRUE = ("true", "1", "yes", "on")
 
 
 class AReaLQwenImageProcessor(QwenVLImageProcessor):
@@ -24,6 +39,120 @@ class AReaLQwenImageProcessor(QwenVLImageProcessor):
         )
     ]
     gpu_image_decode = False
+    _decoded_images = image_features.ImageCache[Image.Image]()
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._processor = image_features.with_qwen_cpu_token_validation(self._processor)
+        use_cpu_features = (
+            os.getenv("AREAL_SGLANG_CACHE_CPU_IMAGE_FEATURES", "false").strip().lower()
+            in _TRUE
+            and not getattr(base_processor, "SGL_USE_CUDA_IPC", True)
+            and not self.server_args.keep_mm_feature_on_device
+        )
+        self._feature_cache = (
+            image_features._ImageFeatureCache() if use_cpu_features else None
+        )
+        self._feature_cache_active = False
+
+    def process_mm_data(
+        self, input_text, images=None, videos=None, audios=None, **kwargs
+    ):
+        processor = self
+        if self._feature_cache is not None and images and not videos and not audios:
+            keys: list[Hashable] = []
+            for image in images:
+                if not isinstance(image, Image.Image):
+                    break
+                marker = image.info.get(_IMAGE_DIGEST_KEY)
+                if (
+                    not isinstance(marker, tuple)
+                    or len(marker) != 2
+                    or marker[0] is not _INLINE_IMAGE_MARKER
+                ):
+                    break
+                keys.append((marker[1], image.size))
+            if len(keys) == len(images):
+                wrapped = image_features.with_cached_qwen_image_processor(
+                    self._processor, keys, self._feature_cache, return_cpu_features=True
+                )
+                if wrapped is not self._processor:
+                    if not self._feature_cache_active:
+                        base_processor.logger.info(
+                            "AReaL Qwen CPU image feature cache active"
+                        )
+                        self._feature_cache_active = True
+                    processor = copy(self)
+                    processor._processor = wrapped
+        return super(AReaLQwenImageProcessor, processor).process_mm_data(
+            input_text, images=images, videos=videos, audios=audios, **kwargs
+        )
+
+    @classmethod
+    def _load_single_item(
+        cls,
+        data,
+        modality: Modality,
+        frame_count_limit=None,
+        audio_sample_rate=None,
+        discard_alpha_channel=True,
+    ):
+        load = super()._load_single_item
+        cache_decoded = (
+            os.getenv("AREAL_SGLANG_CACHE_DECODED_IMAGES", "false").strip().lower()
+            in _TRUE
+        )
+        cache_features = (
+            os.getenv("AREAL_SGLANG_CACHE_CPU_IMAGE_FEATURES", "false").strip().lower()
+            in _TRUE
+        )
+        if (
+            modality != Modality.IMAGE
+            or not isinstance(data, str)
+            or not data.startswith("data:image/")
+            or not discard_alpha_channel
+            or not (cache_decoded or cache_features)
+        ):
+            return load(
+                data,
+                modality,
+                frame_count_limit,
+                audio_sample_rate,
+                discard_alpha_channel,
+            )
+        key = sha256(data.encode()).digest()
+        cached = cls._decoded_images.lookup([key]).get(key) if cache_decoded else None
+        decoded = (
+            cached.copy()
+            if cached is not None
+            else load(
+                data,
+                modality,
+                frame_count_limit,
+                audio_sample_rate,
+                discard_alpha_channel,
+            )
+        )
+        if isinstance(decoded, Image.Image) and decoded.mode == "RGB":
+            if cache_features:
+                decoded.info[_IMAGE_DIGEST_KEY] = (_INLINE_IMAGE_MARKER, key)
+            if cache_decoded and cached is None:
+                cls._decoded_images.store(
+                    key, decoded.copy(), decoded.width * decoded.height * 3
+                )
+        return decoded
+
+    async def legacy_load_mm_data(self, *args, **kwargs):
+        try:
+            return await super().legacy_load_mm_data(*args, **kwargs)
+        except RuntimeError as exc:
+            # SGLang 0.5.20 wraps exhausted media iterators in RuntimeError.
+            # Its HTTP handler returns a request-scoped 400 for ValueError.
+            if isinstance(exc.__context__, StopIteration) and str(exc).startswith(
+                "An exception occurred while loading multimodal data:"
+            ):
+                raise ValueError(MM_PLACEHOLDER_MISMATCH) from None
+            raise
 
     async def process_mm_data_async(
         self, image_data, input_text, request_obj, *args, **kwargs

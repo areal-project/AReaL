@@ -1089,6 +1089,75 @@ class ArenaStreamAgentWorkflow(ScopedRolloutWorkflow):
             )
         )
 
+    @classmethod
+    def _is_core_execution_timeout(cls, raw: Any) -> bool:
+        """Identify the runner's agent process deadline, not a provider timeout."""
+        if not isinstance(raw, dict):
+            return False
+        outcome = raw.get("outcome")
+        harness = raw.get("harness")
+        if not isinstance(outcome, dict) or not isinstance(harness, dict):
+            return False
+        return (
+            cls._gameagent_outcome_code(raw) == "AGENT_RUN_TIMEOUT"
+            and outcome.get("class") == "agent"
+            and outcome.get("source") == "runner_deadline"
+            and outcome.get("details") == {"reason": "process_deadline"}
+            and harness.get("phase") == "agent"
+            and harness.get("result_status") == "ERROR"
+            and type(harness.get("exit_code")) is int
+            and harness["exit_code"] == 1
+            and harness.get("summary")
+            == "GAMEAGENT_OUTCOME_CODE=AGENT_RUN_TIMEOUT GAMEAGENT_OUTCOME_CLASS=agent"
+            and raw.get("failure") is None
+        )
+
+    @classmethod
+    def _is_core_execution_timeout_failure(cls, raw: Any, receipt: Any) -> bool:
+        """Bind a trainable deadline to the native process termination receipt.
+
+        A killed runner can leave its final turn in progress. The proxy owns the
+        completed interactions and independently vetoes service errors before
+        exporting that prefix with zero reward.
+        """
+        if not cls._is_core_execution_timeout(raw) or not isinstance(receipt, dict):
+            return False
+        native_raw = receipt.get("raw")
+        turns = receipt.get("turn_statuses")
+        errors = receipt.get("error")
+        delivery = receipt.get("delivery")
+        if (
+            receipt.get("implementation") != "rust-core-runtime"
+            or receipt.get("status") != "ERROR"
+            or type(receipt.get("exit_code")) is not int
+            or receipt["exit_code"] not in (-9, -15)
+            or receipt.get("summary") != raw["harness"]["summary"]
+            or cls._has_harness_receipt_system_failure(receipt)
+            or not isinstance(turns, list)
+            or not turns
+            or turns[-1] != "inProgress"
+            or any(turn != "completed" for turn in turns[:-1])
+            or not isinstance(errors, list)
+            or len(errors) != len(turns)
+            or any(error is not None for error in errors)
+            or (
+                delivery is not None
+                and (
+                    not isinstance(delivery, dict)
+                    or delivery.get("status") != "incomplete"
+                )
+            )
+            or not isinstance(native_raw, dict)
+            or not isinstance(native_raw.get("outcome"), dict)
+            or cls._gameagent_outcome_code(native_raw) != "AGENT_RUN_TIMEOUT"
+            or cls._has_harness_receipt_system_failure(native_raw)
+        ):
+            return False
+        return all(
+            native_raw["outcome"].get(field) == raw["outcome"].get(field)
+            for field in ("code", "class", "source", "details")
+        )
+
     @staticmethod
     def _is_tool_call_budget_exceeded_message(message: Any) -> bool:
         """Recognize the runner's explicit tool-argument byte budget failure."""
@@ -1632,11 +1701,19 @@ class ArenaStreamAgentWorkflow(ScopedRolloutWorkflow):
             result_format == "gameagent"
             and result is not None
             and result.score == 0.0
-            and cls._is_core_agent_zero_failure(
-                raw,
-                error.harness_result,
-                invalid_tool_json=invalid_tool_json,
-                model_execution_timeout=model_execution_timeout,
+            and (
+                (
+                    result.status == "HARNESS_FAILED"
+                    and cls._is_core_execution_timeout_failure(
+                        raw, error.harness_result
+                    )
+                )
+                or cls._is_core_agent_zero_failure(
+                    raw,
+                    error.harness_result,
+                    invalid_tool_json=invalid_tool_json,
+                    model_execution_timeout=model_execution_timeout,
+                )
             )
         ):
             return True
@@ -2309,6 +2386,7 @@ class ArenaStreamAgentWorkflow(ScopedRolloutWorkflow):
                         or self._is_core_proxy_model_failure(
                             exc.result.raw, ModelExecutionTimeoutError.code
                         )
+                        or self._is_core_execution_timeout(exc.result.raw)
                     ):
                         try:
                             exc.harness_result = (

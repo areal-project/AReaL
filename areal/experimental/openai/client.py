@@ -1,6 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
 
-import asyncio
 import datetime
 import json
 import os
@@ -68,9 +67,14 @@ from areal.experimental.openai.tool_call_parser import (
     split_reasoning,
 )
 from areal.experimental.openai.types import InteractionWithTokenLogpReward
-from areal.infra.processor_cache import ProcessorCallCache
+from areal.infra.processor_cache import ProcessorCallCache, run_processor_call
+from areal.infra.utils.concurrent import get_executor
 from areal.utils import logging
 from areal.utils.hf_utils import apply_chat_template
+from areal.utils.qwen_image_features import (
+    with_qwen_cpu_token_validation,
+    with_qwen_image_feature_cache,
+)
 from areal.utils.qwen_vl_image import (
     prepare_sglang_qwen_images,
     sglang_image_alignment_enabled,
@@ -269,6 +273,11 @@ def _process_multimodal_prompt(
     text_processor, prompt_text, restore_ids = protect_vision_tokens(
         processor, tokenizer, messages, tools, chat_template_kwargs, prompt_text
     )
+    text_processor = with_qwen_image_feature_cache(
+        text_processor, wire_image_data, processor_cache
+    )
+    if image_kwargs is not None:
+        text_processor = with_qwen_cpu_token_validation(text_processor)
     processed = text_processor(
         text=[prompt_text],
         images=images,
@@ -948,8 +957,14 @@ async def _prepare_prompt(
                 )
             return prompt
 
+        image_workers = int(os.environ.get("AREAL_PROXY_IMAGE_WORKERS", "0"))
+        executor = (
+            get_executor("openai_images", max_workers=image_workers)
+            if image_workers > 0
+            else None
+        )
         if processor_cache is None:
-            processed_prompt = await asyncio.to_thread(process_prompt)
+            processed_prompt = await run_processor_call(process_prompt, executor)
         else:
             cache_key = processor_cache.make_key(
                 "openai_multimodal",
@@ -970,6 +985,7 @@ async def _prepare_prompt(
             cached_prompt = await processor_cache.aget_or_compute(
                 cache_key,
                 process_prompt,
+                executor=executor,
             )
             processed_prompt = cached_prompt.copy_for_consumer()
 

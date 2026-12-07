@@ -237,6 +237,8 @@ class RolloutController:
         self._pending_futures: dict[int, asyncio.Future] = {}
         self._futures_lock = threading.Lock()
         self._stop_worker_monitor: Callable[[], None] | None = None
+        self._confirmed_worker_failure: Exception | None = None
+        self._worker_failure_waiters: set[asyncio.Future[Exception]] = set()
 
         # Proxy worker management (for AgentWorkflow support)
         self.proxy_workers: list[Worker] = []
@@ -414,7 +416,26 @@ class RolloutController:
         self._start_callback_server()
         monitor = getattr(self.scheduler, "monitor_worker_failures", None)
         if monitor is not None:
-            self._stop_worker_monitor = monitor(role, self._dispatcher.fail)
+            with self._futures_lock:
+                self._confirmed_worker_failure = None
+            self._stop_worker_monitor = monitor(role, self._on_worker_failure)
+
+    @staticmethod
+    def _notify_worker_failure(
+        waiter: asyncio.Future[Exception], error: Exception
+    ) -> None:
+        if not waiter.done():
+            waiter.set_result(error)
+
+    def _on_worker_failure(self, error: Exception) -> None:
+        with self._futures_lock:
+            if self._confirmed_worker_failure is None:
+                self._confirmed_worker_failure = error
+                for waiter in self._worker_failure_waiters:
+                    waiter.get_loop().call_soon_threadsafe(
+                        self._notify_worker_failure, waiter, error
+                    )
+        self.dispatcher.fail(error)
 
     def _initialize_backend_router(self, server_args: dict) -> None:
         from areal.engine.sglang_remote import RemoteSGLangEngine
@@ -1143,22 +1164,53 @@ class RolloutController:
         *args,
         **kwargs,
     ) -> list[Any]:
-        tasks = [
-            self.scheduler.async_call_engine(
-                worker_id=worker.id,
-                method=method,
-                engine_name=engine_name_fn(rank),
-                *args,
-                **kwargs,
-            )
-            for rank, worker in enumerate(workers)
-        ]
+        router = getattr(self, "_backend_router", None)
+        failure = None
+        if router is not None and self._stop_worker_monitor is not None:
+            failure = asyncio.get_running_loop().create_future()
+            with self._futures_lock:
+                if self._confirmed_worker_failure is not None:
+                    failure.set_result(self._confirmed_worker_failure)
+                self._worker_failure_waiters.add(failure)
         try:
-            return await asyncio.gather(*tasks)
+            if failure is not None and failure.done():
+                raise failure.result()
+            calls = asyncio.gather(
+                *(
+                    self.scheduler.async_call_engine(
+                        worker_id=worker.id,
+                        method=method,
+                        engine_name=engine_name_fn(rank),
+                        *args,
+                        **kwargs,
+                    )
+                    for rank, worker in enumerate(workers)
+                )
+            )
+            if failure is None:
+                return await calls
+            # A confirmed Guard exit must also interrupt a control RPC whose
+            # HTTP transport has not reported the disconnect.
+            try:
+                completed, _ = await asyncio.wait(
+                    (calls, failure), return_when=asyncio.FIRST_COMPLETED
+                )
+                if failure in completed:
+                    raise failure.result()
+                return calls.result()
+            finally:
+                if not calls.done():
+                    calls.cancel()
+                await asyncio.gather(calls, return_exceptions=True)
         except BaseException as exc:
-            if getattr(self, "_backend_router", None) is not None:
-                await asyncio.to_thread(self._backend_router.fail, exc)
+            if router is not None:
+                await asyncio.to_thread(router.fail, exc)
             raise
+        finally:
+            if failure is not None:
+                with self._futures_lock:
+                    self._worker_failure_waiters.discard(failure)
+                failure.cancel()
 
     def _choose_worker(self) -> tuple[Worker, int]:
         """Choose a worker for the next request using round-robin scheduling.
