@@ -380,3 +380,68 @@ def test_v2_rpc_proxy_uses_sglang_v1_sock_send_recv(monkeypatch):
     proxy.collective_rpc("awex_report_parallelism")
     assert len(sent) == 1
     assert sent[0][1].method == "awex_report_parallelism"
+
+
+def test_qwen4_vl_image_token_count_compat(monkeypatch):
+    import torch
+
+    from areal.engine.sglang_processors._token_counts import (
+        install_qwen_vl_image_token_count_compat,
+        resolve_qwen_vl_image_token_counts,
+    )
+
+    class FakeImageProcessor:
+        merge_size = 2
+
+        def get_number_of_image_patches(self, height, width, images_kwargs=None):
+            return (height // 16) * (width // 16)
+
+    qwen4_processor = SimpleNamespace(image_processor=FakeImageProcessor())
+    pil_like = SimpleNamespace(height=64, width=96)
+    tensor_img = torch.zeros((3, 32, 64))
+    assert resolve_qwen_vl_image_token_counts(
+        qwen4_processor, [pil_like, tensor_img]
+    ) == [6, 2]
+
+    in_tree_calls: list[list[tuple[int, int]]] = []
+    in_tree_processor = SimpleNamespace(
+        _get_num_multimodal_tokens=lambda image_sizes: (
+            in_tree_calls.append(image_sizes)
+            or SimpleNamespace(num_image_tokens=[11, 13])
+        )
+    )
+    assert resolve_qwen_vl_image_token_counts(
+        in_tree_processor, [pil_like, tensor_img]
+    ) == [11, 13]
+    assert in_tree_calls == [[(64, 96), (32, 64)]]
+
+    orig_calls: list[object] = []
+
+    class FakeQwenVLImageProcessor:
+        def __init__(self, processor):
+            self._processor = processor
+
+        def resolve_image_token_counts(self, images):
+            orig_calls.append(images)
+            return [99]
+
+    fake_mod = SimpleNamespace(QwenVLImageProcessor=FakeQwenVLImageProcessor)
+    monkeypatch.setitem(sys.modules, "sglang", SimpleNamespace())
+    monkeypatch.setitem(sys.modules, "sglang.srt", SimpleNamespace())
+    monkeypatch.setitem(sys.modules, "sglang.srt.multimodal", SimpleNamespace())
+    monkeypatch.setitem(
+        sys.modules, "sglang.srt.multimodal.processors", SimpleNamespace()
+    )
+    monkeypatch.setitem(
+        sys.modules, "sglang.srt.multimodal.processors.qwen_vl", fake_mod
+    )
+
+    assert install_qwen_vl_image_token_count_compat() is True
+    assert install_qwen_vl_image_token_count_compat() is True
+    assert FakeQwenVLImageProcessor(qwen4_processor).resolve_image_token_counts(
+        [pil_like]
+    ) == [6]
+    assert FakeQwenVLImageProcessor(in_tree_processor).resolve_image_token_counts(
+        [pil_like]
+    ) == [99]
+    assert len(orig_calls) == 1

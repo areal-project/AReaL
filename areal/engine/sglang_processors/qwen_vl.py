@@ -11,6 +11,9 @@ from sglang.srt.managers.schedule_batch import MultimodalProcessorOutput
 from sglang.srt.multimodal.processors.qwen_vl import QwenVLImageProcessor
 
 from areal.engine.sglang_processors._tensor_storage import compact_mm_item_storage
+from areal.engine.sglang_processors._token_counts import (
+    resolve_qwen_vl_image_token_counts,
+)
 from areal.utils.qwen_vl_image import normalize_qwen_image_config
 from areal.utils.sglang_image import (
     IMAGE_SPANS_KEY,
@@ -29,6 +32,8 @@ class AReaLQwenImageProcessor(QwenVLImageProcessor):
             "Qwen3VLMoeForConditionalGeneration",
             "Qwen3_5ForConditionalGeneration",
             "Qwen3_5MoeForConditionalGeneration",
+            "Qwen4ExpForConditionalGeneration",
+            "Qwen4MoeForConditionalGeneration",
         )
     ]
     gpu_image_decode = False
@@ -47,9 +52,9 @@ class AReaLQwenImageProcessor(QwenVLImageProcessor):
 
     def resolve_image_token_counts(self, images: list) -> list[int]:
         """Use the same pixel bounds for token expansion and image processing."""
-        config = self.image_config
+        config = getattr(self, "_image_config", None) or {}
         if "min_pixels" not in config:
-            return super().resolve_image_token_counts(images)
+            return resolve_qwen_vl_image_token_counts(self._processor, images)
 
         # SGLang 0.5.20 passes image_config to the HF processor, but omits
         # it when counting placeholders. A mismatch retokenizes sampled text.
