@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import math
+import sys
 from collections.abc import Mapping, Sequence
 from dataclasses import InitVar, dataclass, field, fields, replace
 from typing import Literal
@@ -235,27 +236,48 @@ def _materialize_factors(log_factors: torch.Tensor) -> torch.Tensor:
 
 
 def combine_efficiency_log_factors(
-    log_factors: Sequence[tuple[float, torch.Tensor]], options: EfficiencyOptions
+    log_factors: Sequence[tuple[float, float, torch.Tensor]], options: EfficiencyOptions
 ) -> torch.Tensor:
-    """Combine weighted factors in log space, then apply outer clipping."""
-    components = [(weight, component.double()) for weight, component in log_factors]
-    weighted_logs = torch.stack(
-        [weight * component for weight, component in components]
-    )
+    """Combine (weight, log scale, scaled log factor) terms, then apply clipping."""
+    weighted_terms = []
+    for weight, scale, log_factor in log_factors:
+        coefficient = weight * scale
+        log_factor = log_factor.double()
+        if math.isfinite(coefficient):
+            weighted_terms.append(coefficient * log_factor)
+        else:
+            # The two finite multipliers keep neutral factors at zero even
+            # when their coefficient is larger than float64 can represent.
+            weighted_terms.append((log_factor * weight) * scale)
+    weighted_logs = torch.stack(weighted_terms)
     if options.combine == "min":
         log_factor = weighted_logs.amin(dim=0)
     else:
         log_factor = weighted_logs.sum(dim=0)
-        if len(components) > 1:
-            # Allow overflowing terms to cancel in a common scale. Preserve
-            # finite sums because normalization can underflow very small weights.
-            scale = max(1.0, max(weight for weight, _ in components))
+        if len(log_factors) > 1:
+            coefficients = []
+            for weight, scale, _ in log_factors:
+                weight_mantissa, weight_exponent = math.frexp(weight)
+                scale_mantissa, scale_exponent = math.frexp(scale)
+                coefficients.append(
+                    (weight_mantissa * scale_mantissa, weight_exponent + scale_exponent)
+                )
+            # Split the common power so both multipliers stay finite.
+            max_scale_power = sys.float_info.max_exp - 1
+            exponent = min(max(power for _, power in coefficients), 2 * max_scale_power)
+            first_power = min(exponent, max_scale_power)
             scaled_sum = sum(
-                (weight / scale) * component for weight, component in components
+                math.ldexp(mantissa, power - exponent) * component.double()
+                for (mantissa, power), (_, _, component) in zip(
+                    coefficients, log_factors, strict=True
+                )
             )
-            log_factor = torch.where(
-                torch.isfinite(log_factor), log_factor, scale * scaled_sum
+            restored = (scaled_sum * math.ldexp(1.0, first_power)) * math.ldexp(
+                1.0, exponent - first_power
             )
+            # Preserve finite sums when a much larger coefficient on a neutral
+            # component would underflow a smaller contribution during rescaling.
+            log_factor = torch.where(torch.isfinite(log_factor), log_factor, restored)
     torch._assert_async(
         torch.all(~torch.isnan(log_factor)),
         "combined efficiency factor is indeterminate; reduce component weights",
@@ -289,8 +311,6 @@ def compute_efficiency_factors(
     costs: torch.Tensor,
     group_sizes: Sequence[int],
     options: EfficiencyOptions,
-    *,
-    component_weight: float = 1.0,
 ) -> EfficiencyFactors:
     """Compare successes to the median successful cost within their prompt group."""
     if rewards.ndim != 1 or costs.shape != rewards.shape:
@@ -320,14 +340,13 @@ def compute_efficiency_factors(
     log_factors = torch.zeros_like(rewards, dtype=torch.float64)
     reference_costs = torch.zeros_like(rewards)
     strengths = torch.zeros_like(log_factors)
-    # Factor out the configured strength so a small weight can scale it
-    # before multiplication by the log ratio. Clipped factors use raw units.
+    # Keep the strength separate through combination so large logs can cancel.
+    # Component-level clipping still needs the unscaled log.
     log_factor_scale = (
         options.strength
         if options.formula == "power"
         and not options.factor_clip_enabled
         and options.strength > 1.0
-        and 0.0 < component_weight < 1.0
         else 1.0
     )
 

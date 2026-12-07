@@ -110,7 +110,7 @@ def efficiency_outcome(
     data = inputs.data
     batch = EfficiencyBatch.from_rows(data["rewards"], inputs.meta)
     components = options.resolved_components
-    weighted_log_factors = []
+    log_factors = []
     metrics = {}
     for weight, component in components or ((1.0, options),):
         costs = collect_efficiency_costs(
@@ -121,11 +121,8 @@ def efficiency_outcome(
             batch.rollout_costs(costs),
             batch.group_sizes,
             component,
-            component_weight=weight,
         )
-        weighted_log_factors.append(
-            (weight * result.log_factor_scale, result.log_factors)
-        )
+        log_factors.append((weight, result.log_factor_scale, result.log_factors))
         prefix = f"efficiency_{component.metric}" if components else "efficiency"
         metrics.update(
             {
@@ -139,7 +136,7 @@ def efficiency_outcome(
         if components:
             metrics[f"{prefix}_factor"] = result.diagnostic_factors
     factors = (
-        combine_efficiency_log_factors(weighted_log_factors, options)
+        combine_efficiency_log_factors(log_factors, options)
         if components
         else result.factors
     )
