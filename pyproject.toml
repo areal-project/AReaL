@@ -224,8 +224,9 @@ dev = [
 module-root = ""
 
 [tool.uv]
-# SGLang 0.5.20 pins cuda-tile==1.6.0rc5.
-prerelease = "allow"
+# Allow explicit/necessary prereleases (e.g. cuda-tile==1.6.0rc5, flash-attn-4)
+# without pulling unrelated release candidates such as grpcio RC builds.
+prerelease = "if-necessary-or-explicit"
 # Restrict lock file resolution to supported environments
 # This prevents uv from failing when CUDA-only packages don't have wheels for macOS
 environments = [
