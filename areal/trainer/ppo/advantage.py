@@ -117,15 +117,23 @@ def efficiency_outcome(
             data["loss_mask"], data.get("turn_ids"), component.metric
         )
         result = compute_efficiency_factors(
-            batch.rewards, batch.rollout_costs(costs), batch.group_sizes, component
+            batch.rewards,
+            batch.rollout_costs(costs),
+            batch.group_sizes,
+            component,
+            component_weight=weight,
         )
-        weighted_log_factors.append((weight, result.log_factors))
+        weighted_log_factors.append(
+            (weight * result.log_factor_scale, result.log_factors)
+        )
         prefix = f"efficiency_{component.metric}" if components else "efficiency"
         metrics.update(
             {
                 f"{prefix}_cost": result.costs,
                 f"{prefix}_reference_cost": result.reference_costs,
-                f"{prefix}_effective_strength": result.effective_strengths,
+                f"{prefix}_effective_strength": result.effective_strengths.clamp_max(
+                    torch.finfo(torch.float32).max
+                ),
             }
         )
         if components:

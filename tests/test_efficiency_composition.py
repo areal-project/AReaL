@@ -2,6 +2,8 @@
 
 """Checks for composing independently weighted efficiency cost factors."""
 
+import math
+
 import pytest
 import torch
 
@@ -17,6 +19,7 @@ from areal.trainer.ppo.efficiency import (
     EfficiencyOptions,
     combine_efficiency_log_factors,
 )
+from areal.utils import stats_tracker
 from areal.utils.data import TrajBatchMeta
 
 
@@ -169,6 +172,73 @@ def test_composite_weights_power_component_before_materializing_factors(costs, r
         rtol=1e-6,
         atol=0,
     )
+
+
+@pytest.mark.parametrize(
+    "component_clip,outer_clip,expected",
+    [(False, False, 1.0715193), (False, True, 1.0715193), (True, True, 1.0)],
+)
+def test_composite_small_power_weight_prevents_log_factor_overflow(
+    component_clip, outer_clip, expected, monkeypatch
+):
+    """Apply a tiny weight to unbounded power factors before the log can overflow."""
+    options = EfficiencyOptions(
+        formula="power",
+        strength=1e308,
+        difficulty_aware=False,
+        dead_zone_enabled=False,
+        factor_clip_enabled=outer_clip,
+        components={
+            "response_tokens": {
+                "weight": 1e-310,
+                "factor_clip_enabled": component_clip,
+            }
+        },
+    )
+    data = {
+        "loss_mask": torch.arange(1000) < torch.tensor([1, 1000, 1000])[:, None],
+        "rewards": torch.ones(3),
+    }
+    inputs = OutcomeRewardInputs(data, _config(), TrajBatchMeta(1, [3], [1000]))
+    tracker = stats_tracker.DistributedStatsTracker()
+    monkeypatch.setattr(stats_tracker, "scope", tracker.scope)
+    monkeypatch.setattr(stats_tracker, "stat_compact", tracker.stat_compact)
+
+    result = efficiency_outcome(inputs, options=options)
+
+    torch.testing.assert_close(
+        result.rewards, torch.tensor([expected, 1.0, 1.0]), rtol=1e-6, atol=0
+    )
+    metrics = tracker.export()
+    assert math.isfinite(
+        metrics["ppo_actor/efficiency_response_tokens_effective_strength/avg"]
+    )
+
+
+def test_composite_power_components_cancel_before_applying_large_strength():
+    """Reciprocal power factors remain able to cancel after weighting."""
+    options = EfficiencyOptions(
+        formula="power",
+        strength=1.5e308,
+        difficulty_aware=False,
+        dead_zone_enabled=False,
+        factor_clip_enabled=False,
+        combine="product",
+        components={"turns": {"weight": 0.99}, "response_tokens": {"weight": 0.99}},
+    )
+    positions = torch.arange(16)
+    data = {
+        "loss_mask": positions < torch.tensor([4, 16, 16])[:, None],
+        "turn_ids": torch.stack(
+            [positions, torch.zeros_like(positions), torch.zeros_like(positions)]
+        ),
+        "rewards": torch.ones(3),
+    }
+    inputs = OutcomeRewardInputs(data, _config(), TrajBatchMeta(1, [3], [16]))
+
+    result = efficiency_outcome(inputs, options=options)
+
+    torch.testing.assert_close(result.rewards, torch.ones(3), rtol=0, atol=0)
 
 
 def test_composite_checks_final_unclipped_factor_range():
