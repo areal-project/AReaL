@@ -133,11 +133,15 @@ actor:
 | ----------------- | ------------- | ------ | ---------------------------------------------------------------- |
 | `eps_clip`        | float         | `0.2`  | 下裁剪边界：比率裁剪到 `[1-eps_clip, ...]`                       |
 | `eps_clip_higher` | float \| None | `None` | 上裁剪边界：设置时，比率裁剪到 `[1-eps_clip, 1+eps_clip_higher]` |
+| `c_clip`          | float \| None | `None` | 双重裁剪下界系数（$> 1.0$），用于负优势；为 `None` 时禁用        |
 
 当 `eps_clip_higher` 为 `None` 时，使用对称裁剪： $\text{clip}(r, 1-\epsilon, 1+\epsilon)$。
 
 当设置 `eps_clip_higher` 时（DAPO风格），使用非对称裁剪： $\text{clip}(r, 1-\epsilon_{\text{low}},
 1+\epsilon_{\text{high}})$。
+
+当设置 `c_clip`（$c > 1.0$）时，启用 [Dual-Clip PPO (Ye et al., AAAI
+2020)](https://arxiv.org/abs/1912.09729)，在优势为负时对代理目标施加额外下界，避免过大的重要性比率导致策略更新不稳定。
 
 ### 重要性采样级别（`actor.importance_sampling_level`）
 
