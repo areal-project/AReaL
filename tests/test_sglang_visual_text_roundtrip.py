@@ -5,6 +5,7 @@ import asyncio
 import base64
 import os
 import pickle
+from concurrent.futures import ThreadPoolExecutor
 from io import BytesIO
 from types import SimpleNamespace
 
@@ -16,9 +17,61 @@ from areal.api import ModelRequest, ModelResponse
 from areal.experimental.openai.client import ArealOpenAI, _process_multimodal_prompt
 from areal.utils.sglang_image import (
     IMAGE_SPANS_KEY,
+    MM_PLACEHOLDER_MISMATCH,
     image_prompt_metadata,
     image_request_kwargs,
 )
+
+
+@pytest.mark.asyncio
+async def test_legacy_media_loader_rejects_unmatched_placeholders():
+    processor_module = pytest.importorskip(
+        "sglang.srt.multimodal.processors.base_processor"
+    )
+    from areal.engine.sglang_processors.qwen_vl import AReaLQwenImageProcessor
+
+    processor = object.__new__(AReaLQwenImageProcessor)
+    tokens = processor_module.MultimodalSpecialTokens(image_token="<image>").build(None)
+    image = Image.new("RGB", (8, 8))
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        processor.io_executor = executor
+        with pytest.raises(ValueError, match="placeholders do not match"):
+            await processor.legacy_load_mm_data(
+                "<image><image>", tokens, image_data=[image]
+            )
+        valid = await processor.legacy_load_mm_data(
+            "<image>", tokens, image_data=[image]
+        )
+    assert len(valid.images) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("origin", "expected"),
+    [(StopIteration, ValueError), (RuntimeError, RuntimeError)],
+)
+async def test_legacy_media_loader_classifies_only_exhausted_input(
+    monkeypatch, origin, expected
+):
+    qwen = pytest.importorskip("sglang.srt.multimodal.processors.qwen_vl")
+    from areal.engine.sglang_processors.qwen_vl import AReaLQwenImageProcessor
+
+    async def native_loader(self):
+        try:
+            raise origin("synthetic media input")
+        except origin as exc:
+            raise RuntimeError(
+                f"An exception occurred while loading multimodal data: {exc}"
+            )
+
+    monkeypatch.setattr(qwen.QwenVLImageProcessor, "legacy_load_mm_data", native_loader)
+    processor = object.__new__(AReaLQwenImageProcessor)
+    with pytest.raises(expected) as error:
+        await processor.legacy_load_mm_data()
+    if expected is ValueError:
+        assert str(error.value) == MM_PLACEHOLDER_MISMATCH
+    else:
+        assert type(error.value.__context__) is origin
 
 
 @pytest.fixture(scope="module")
