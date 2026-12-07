@@ -51,17 +51,39 @@ class ValueHead(torch.nn.Linear):
         *,
         config: TransformerConfig,
         bias: bool = False,
+        device: torch.device | str | None = None,
+        dtype: torch.dtype | None = None,
     ) -> None:
-        super().__init__(in_features=input_size, out_features=output_size, bias=bias)
+        super().__init__(
+            in_features=input_size,
+            out_features=output_size,
+            bias=bias,
+            device=device,
+            dtype=dtype,
+        )
         self.sequence_parallel = config.sequence_parallel
-        if self.sequence_parallel:
-            self.weight.sequence_parallel = True
+        set_tp_defaults = getattr(
+            tensor_parallel,
+            "set_defaults_if_not_set_tensor_model_parallel_attributes",
+            None,
+        )
+        for param in self.parameters():
+            if callable(set_tp_defaults):
+                set_tp_defaults(param)
+            if not hasattr(param, "tensor_model_parallel"):
+                param.tensor_model_parallel = False
+            if not hasattr(param, "partition_dim"):
+                param.partition_dim = -1
+            if not hasattr(param, "partition_stride"):
+                param.partition_stride = 1
+            if self.sequence_parallel:
+                param.sequence_parallel = True
 
         # Zero init (as in OpenAI's lm-human-preferences): V starts at 0 so early
         # advantages are not dominated by noise from an untrained head, and the
         # replicated head starts identical across tensor-parallel ranks.
         torch.nn.init.zeros_(self.weight)
-        if bias:
+        if self.bias is not None:
             torch.nn.init.zeros_(self.bias)
 
     def forward(
@@ -99,6 +121,10 @@ def _replace_output_layer_with_value_head(
             "Model does not have output_layer. Ensure post_process=True when creating GPTModel."
         )
 
+    existing_param = next(model.output_layer.parameters(), None)
+    if existing_param is None:
+        existing_param = next(model.parameters(), None)
+    device = existing_param.device if existing_param is not None else None
     dtype = tf_config.params_dtype
 
     model.output_layer = ValueHead(
@@ -106,7 +132,9 @@ def _replace_output_layer_with_value_head(
         output_size=1,
         config=tf_config,
         bias=False,
-    ).to(dtype=dtype)
+        device=device,
+        dtype=dtype,
+    )
 
     model.vocab_size = 1
 
@@ -326,10 +354,10 @@ def _untie_critic_embeddings(model: torch.nn.Module, gpt_model: GPTModel) -> Non
     if raw_model is not gpt_model and hasattr(
         raw_model, "share_embeddings_and_output_weights"
     ):
-        if not isinstance(
-            getattr(type(raw_model), "share_embeddings_and_output_weights", None),
-            property,
-        ):
+        descriptor = getattr(
+            type(raw_model), "share_embeddings_and_output_weights", None
+        )
+        if not (isinstance(descriptor, property) and descriptor.fset is None):
             raw_model.share_embeddings_and_output_weights = False
     embedding = getattr(gpt_model, "embedding", None)
     word_embeddings = getattr(embedding, "word_embeddings", None)
@@ -343,11 +371,18 @@ def _untie_critic_embeddings(model: torch.nn.Module, gpt_model: GPTModel) -> Non
 @contextlib.contextmanager
 def _untie_hf_config_for_critic(hf_config: Any):
     targets = []
+    seen: set[int] = set()
     for cfg in (hf_config, getattr(hf_config, "text_config", None)):
-        if cfg is not None and hasattr(cfg, "tie_word_embeddings"):
-            targets.append((cfg, cfg.tie_word_embeddings))
-            cfg.tie_word_embeddings = False
+        if cfg is None or id(cfg) in seen or not hasattr(cfg, "tie_word_embeddings"):
+            continue
+        descriptor = getattr(type(cfg), "tie_word_embeddings", None)
+        if isinstance(descriptor, property) and descriptor.fset is None:
+            continue
+        seen.add(id(cfg))
+        targets.append((cfg, cfg.tie_word_embeddings))
     try:
+        for cfg, _ in targets:
+            cfg.tie_word_embeddings = False
         yield
     finally:
         for cfg, prev in targets:
@@ -401,6 +436,16 @@ def _verify_critic_value_heads(models: list[GPTModel | DDP]) -> None:
             raise RuntimeError(
                 "Critic model still ties its output layer to the word embeddings."
             )
+        embedding = getattr(gpt_model, "embedding", None)
+        word_embeddings = getattr(embedding, "word_embeddings", None)
+        emb_weight = getattr(word_embeddings, "weight", None)
+        if emb_weight is not None and any(
+            getattr(emb_weight, attr, False)
+            for attr in ("shared_embedding", "shared", "zero_out_wgrad")
+        ):
+            raise RuntimeError(
+                "Critic word embeddings still carry shared-embedding flags."
+            )
         if not getattr(gpt_model, "post_process", True):
             continue
         output_layer = getattr(gpt_model, "output_layer", None)
@@ -408,7 +453,10 @@ def _verify_critic_value_heads(models: list[GPTModel | DDP]) -> None:
             raise RuntimeError(
                 "Critic post-process stage was built without a ValueHead."
             )
-        if isinstance(model, DDP) and not hasattr(output_layer.weight, "main_grad"):
+        if isinstance(model, DDP) and any(
+            param.requires_grad and not hasattr(param, "main_grad")
+            for param in output_layer.parameters()
+        ):
             raise RuntimeError(
                 "Critic ValueHead is not registered in Megatron DDP gradient buffers; "
                 "it must be installed before DDP wrapping."
@@ -542,19 +590,22 @@ def make_mcore_model(
                     "Megatron critic requires an mbridge version whose get_model() "
                     "accepts post_model_creation_callbacks."
                 )
+            warned_mtp = False
             for cfg in (tf_config, getattr(bridge, "config", None)):
                 if cfg is not None and getattr(cfg, "mtp_num_layers", None):
-                    logger.warning(
-                        "Dropping MTP head (mtp_num_layers=%s -> None) for critic model.",
-                        cfg.mtp_num_layers,
-                    )
+                    if not warned_mtp:
+                        logger.warning(
+                            "Dropping MTP head (mtp_num_layers=%s -> None) for critic model.",
+                            cfg.mtp_num_layers,
+                        )
+                        warned_mtp = True
                     cfg.mtp_num_layers = None
             extra_kwargs["post_model_creation_callbacks"] = [
                 _value_head_creation_callback(tf_config)
             ]
 
         untie_ctx = (
-            _untie_hf_config_for_critic(getattr(bridge, "hf_config", hf_config))
+            _untie_hf_config_for_critic(getattr(bridge, "hf_config", None) or hf_config)
             if is_critic
             else contextlib.nullcontext()
         )
@@ -653,11 +704,17 @@ def make_mcore_model(
                 # backbone, embedding, and tied or untied LM head.
                 provider.mtp_detach_heads = True
         elif has_mtp:
-            logger.warning(
-                "Dropping MTP head (mtp_num_layers=%s -> None); not used in RL and not "
-                "exportable for Qwen3.6. Set megatron.enable_mtp=True to keep it.",
-                provider.mtp_num_layers,
-            )
+            if is_critic:
+                logger.warning(
+                    "Dropping MTP head (mtp_num_layers=%s -> None) for critic model.",
+                    provider.mtp_num_layers,
+                )
+            else:
+                logger.warning(
+                    "Dropping MTP head (mtp_num_layers=%s -> None); not used in RL and not "
+                    "exportable for Qwen3.6. Set megatron.enable_mtp=True to keep it.",
+                    provider.mtp_num_layers,
+                )
             provider.mtp_num_layers = None
 
         # LoRA params are injected after model materialization and do not carry
@@ -703,6 +760,10 @@ def make_mcore_model(
         tf_config.moe_token_dispatcher_type = provider.moe_token_dispatcher_type
         tf_config.batch_p2p_comm = provider.batch_p2p_comm
         tf_config.overlap_p2p_comm = provider.overlap_p2p_comm
+        if hasattr(provider, "mtp_num_layers"):
+            tf_config.mtp_num_layers = provider.mtp_num_layers
+        elif is_critic and getattr(tf_config, "mtp_num_layers", None):
+            tf_config.mtp_num_layers = None
         if mcore_config.enable_router_replay:
             tf_config.moe_enable_routing_replay = True
 
