@@ -12,8 +12,6 @@ import torch.distributed as dist
 import zmq
 from sglang.srt.server_args import PortArgs, ServerArgs
 
-from areal.infra.rpc.serialization import serialize_value
-
 RESULT_IPC_ENV = "AREAL_AWEX_RESULT_IPC"
 
 
@@ -52,6 +50,9 @@ class AwexSchedulerBridge:
         ``getattr(scheduler, 'awex_report_weight_meta')`` etc.
         """
         methods = [
+            "awex_peer_copy",
+            "awex_arm_graphs",
+            "awex_inflight_tokens",
             "awex_report_weight_meta",
             "awex_report_parallelism",
             "awex_init_weights_update_group",
@@ -116,7 +117,27 @@ class AwexSchedulerBridge:
         if self._result_push is not None:
             self._result_push.send_pyobj(result)
 
+    def awex_inflight_tokens(self) -> None:
+        """Report committed output IDs once per lease, including pipeline microbatches."""
+        if self._result_push is None:
+            return
+        from areal.v2.inference_service.sglang.progress import scheduler_output_lengths
+
+        self._push_result(scheduler_output_lengths(self._scheduler))
+
+    def awex_arm_graphs(self) -> None:
+        from areal.v2.inference_service.sglang.elastic_startup import arm_graphs
+
+        arm_graphs()
+
+    def awex_peer_copy(self, ticket: str, participant: int) -> None:
+        from areal.v2.inference_service.sglang.peer_copy import copy_shard
+
+        copy_shard(self._scheduler, ticket, participant)
+
     def awex_report_weight_meta(self, parameter_layout: str = "hf") -> None:
+        from areal.infra.rpc.serialization import serialize_value
+
         adapter = self._require_adapter()
         local_meta = adapter.get_weight_metadata(parameter_layout=parameter_layout)
         s = self._scheduler
@@ -186,6 +207,19 @@ class AwexSchedulerBridge:
 
 def areal_run_scheduler_process_0520(server_args, *args, **kwargs):
     """Attach AReaL's RPCs after SGLang 0.5.20 creates the scheduler."""
+    from sglang.srt.arg_groups.overrides import resolved_view
+
+    from areal.v2.inference_service.sglang.elastic_startup import install_worker_hooks
+
+    effective_args = resolved_view(server_args)
+    install_worker_hooks(effective_args)
+    if os.environ.get("AREAL_USE_FRONT_CHANNELS") and server_args.node_rank == 0:
+        from areal.v2.inference_service.sglang.shared_transport import connect_scheduler
+
+        connect_scheduler(args[0])
+    from areal.v2.inference_service.sglang.tp_startup import overlap_tp
+
+    overlap_tp(effective_args, args[1], args[2], args[6])
     from sglang.srt.managers import scheduler as upstream
 
     from areal.v2.inference_service.sglang.mtp_weight_update_bridge import (

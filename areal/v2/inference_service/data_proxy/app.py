@@ -300,6 +300,7 @@ async def _post_online_ready_callback(
                     "version": notification.version,
                     "input_tokens": notification.input_tokens,
                     "output_tokens": notification.output_tokens,
+                    "turn_lengths": notification.turn_lengths,
                 },
                 headers={"Authorization": f"Bearer {admin_api_key}"},
                 timeout=timeout,

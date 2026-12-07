@@ -7,11 +7,13 @@ from __future__ import annotations
 import json
 import math
 from collections import defaultdict
+from concurrent.futures import Future
 from dataclasses import asdict, replace
 from functools import cache
 from itertools import combinations
 from pathlib import Path
 from threading import Condition, Event, Lock, Thread
+from time import monotonic
 from typing import Any
 
 from areal.utils import logging
@@ -36,7 +38,7 @@ from .primitives import (
     RunningSchedule,
     TransitionPlan,
     YieldMode,
-    allocate_contiguous_slots,
+    allocate_rollout_slots,
     validate_transition_plan,
 )
 
@@ -64,6 +66,12 @@ def configure_devices(config, supplied) -> list[Device]:
         raise ValueError("Automatic elastic PPO requires an allocated device list")
     if not math.isfinite(settings.poll_seconds) or settings.poll_seconds <= 0:
         raise ValueError("Polling period must be positive")
+    mode = getattr(settings, "rollout_concurrency_mode", "shared")
+    if mode not in {"shared", "per_replica"}:
+        raise ValueError(f"Unknown rollout_concurrency_mode: {mode}")
+    config.rollout.scheduling_spec[0].env_vars[
+        "AREAL_ELASTIC_ROLLOUT_CONCURRENCY_MODE"
+    ] = mode
     config.rollout.scheduling_spec[0].env_vars["AREAL_ELASTIC_EVENT_DIR"] = str(
         Path(settings.run_dir).resolve()
     )
@@ -179,9 +187,19 @@ class _ControllerPrimitivesProxy:
         self._ctrl = controller
 
     def launch_rollout(
-        self, tp: int, pp: int = 1, slots: tuple[int, ...] | None = None
+        self,
+        tp: int,
+        pp: int = 1,
+        slots: tuple[int, ...] | None = None,
+        *,
+        peer_copy: bool = False,
     ) -> int:
-        return self._ctrl._spawn_rollout_async(tp=tp, pp=pp, slots=slots)
+        return self._ctrl._spawn_rollout_async(
+            tp=tp, pp=pp, slots=slots, peer_copy=peer_copy
+        )
+
+    def activate_clones(self, source: int) -> None:
+        self._ctrl.primitives.activate_clones(source)
 
     def release_rollout(self, instance_id: int, tau: float = 0.0) -> None:
         self._ctrl._release_rollout_async(instance_id=instance_id, tau=tau)
@@ -190,8 +208,31 @@ class _ControllerPrimitivesProxy:
         with self._ctrl._step_lock:
             self._ctrl.primitives.detach_awex()
 
-    def attach_awex(self) -> bool:
+    def attach_awex(self, exclude: tuple[int, ...] = ()) -> bool:
+        self._ctrl._attach_exclude = exclude
         return self._ctrl._try_attach_awex_locked()
+
+    def prepare_actor(self, backend: str) -> None:
+        ctrl = self._ctrl
+
+        def submit(prepare):
+            def worker():
+                try:
+                    prepare()
+                except BaseException as exc:
+                    with ctrl.lock:
+                        if ctrl.error is None:
+                            ctrl.error = exc
+                finally:
+                    ctrl.wake.set()
+
+            ctrl._start_bg("PrepareActor", worker)
+
+        ctrl.primitives.prepare_actor(backend, submit=submit)
+
+    def handoff_actor(self) -> None:
+        with self._ctrl._step_lock:
+            self._ctrl.primitives.handoff_actor()
 
     def release_actor(self, yield_mode: YieldMode = "step_boundary") -> None:
         self._ctrl._request_actor_suspend(yield_mode=yield_mode)
@@ -275,16 +316,20 @@ class ElasticController:
         self.rollout_target_backend: str = str(trainer.rollout.config.backend)
         self._proxy = _ControllerPrimitivesProxy(self)
 
+        self._hold_next_step = False
         self._pending_suspend_actor: bool = False
+        self._attach_exclude: tuple[int, ...] = ()
         self._pending_attach_awex: bool = False
         self._running_schedule: RunningSchedule | None = None
+        self._search: Future | None = None
         self._virtual_spawns: dict[int, tuple[int, int, tuple[int, ...]]] = {}
         self._next_virtual_id: int = -1
         self._bg_threads: list[Thread] = []
         self._instance_versions: dict[int, int] = {}
+        self._next_policy_poll = 0.0
         self._last_snapshot_at: float = -1e9
         self._snapshot_interval_s: float = max(
-            15.0, float(getattr(self.settings, "poll_seconds", 5.0)) * 3.0
+            15.0, float(getattr(self.settings, "poll_seconds", 10.0)) * 3.0
         )
 
         self._thread: Thread | None = None
@@ -308,7 +353,11 @@ class ElasticController:
                     raise RuntimeError(
                         "ElasticController background error"
                     ) from self.error
-                if self.primitives.actor_state != "IDLE" or self._pending_suspend_actor:
+                if (
+                    self.primitives.actor_state != "IDLE"
+                    or self._pending_suspend_actor
+                    or self._hold_next_step
+                ):
                     self._actor_cond.wait(timeout=0.25)
                     continue
             self._step_lock.acquire()
@@ -316,6 +365,7 @@ class ElasticController:
                 if (
                     self.primitives.actor_state == "IDLE"
                     and not self._pending_suspend_actor
+                    and not self._hold_next_step
                 ):
                     self._step_held = True
                     self.primitives.actor_state = "TRAINING"
@@ -478,6 +528,10 @@ class ElasticController:
             ready_buf,
             recent_arrivals,
             recent_completions,
+            rollout_concurrency_mode=getattr(
+                self.trainer.rollout, "rollout_concurrency_mode", "shared"
+            ),
+            recent_trajectories=self.reader.recent_trajectories(now),
         )
 
     def export_boundary_snapshot(self, s_t: ClusterState) -> BoundarySnapshot:
@@ -504,18 +558,18 @@ class ElasticController:
         t.start()
 
     def _spawn_rollout_async(
-        self, tp: int, pp: int = 1, slots: tuple[int, ...] | None = None
+        self,
+        tp: int,
+        pp: int = 1,
+        slots: tuple[int, ...] | None = None,
+        *,
+        peer_copy: bool = False,
     ) -> int:
         needed = tp * pp
         with self.lock:
             free = self._effective_free_slots()
             chosen = (
-                allocate_contiguous_slots(
-                    free,
-                    needed,
-                    self.primitives.gpus_per_node,
-                    tp if pp == 1 else max(1, needed // pp),
-                )
+                allocate_rollout_slots(free, tp, pp, self.primitives.gpus_per_node)
                 if slots is None
                 else tuple(slots)
             )
@@ -532,8 +586,16 @@ class ElasticController:
             self._virtual_spawns[vid] = (tp, pp, chosen)
 
         def _worker() -> None:
+            real_iid = None
             try:
-                real_iid = self.primitives.launch_rollout(tp=tp, pp=pp, slots=chosen)
+                real_iid = self.primitives.launch_rollout(
+                    tp=tp, pp=pp, slots=chosen, peer_copy=peer_copy
+                )
+            except BaseException as exc:
+                with self.lock:
+                    if self.error is None:
+                        self.error = exc
+            finally:
                 with self.lock:
                     self._virtual_spawns.pop(vid, None)
                     if self._running_schedule is not None:
@@ -541,16 +603,17 @@ class ElasticController:
                         rec = getattr(self.trainer.rollout, "_replicas", {}).get(
                             real_iid
                         )
-                        if rec is not None and not getattr(
-                            rec, "health_ready", rec.state == "ACTIVE"
+                        if rec is not None and not (
+                            rec.health_ready or getattr(rec, "peer_loader_dir", None)
                         ):
                             self._running_schedule.pending_warm_rids.add(real_iid)
-            except BaseException as exc:
-                with self.lock:
-                    self._virtual_spawns.pop(vid, None)
-                    if self.error is None:
-                        self.error = exc
-            finally:
+                    failed_wave = (
+                        peer_copy
+                        and self.error is not None
+                        and not self._virtual_spawns
+                    )
+                if failed_wave:
+                    self.primitives.discard_pending_clones()
                 self.wake.set()
 
         self._start_bg(f"LaunchRollout-{vid}", _worker)
@@ -596,7 +659,7 @@ class ElasticController:
                 self._pending_attach_awex = True
             return False
         try:
-            ok = self.primitives.attach_awex()
+            ok = self.primitives.attach_awex(self._attach_exclude)
             with self.lock:
                 self._pending_attach_awex = not ok
                 if ok and self._running_schedule is not None:
@@ -620,7 +683,7 @@ class ElasticController:
                         self._running_schedule.waiting_actor_offline = False
                     self._actor_cond.notify_all()
             if self._pending_attach_awex and self.primitives.actor_state == "IDLE":
-                ok = self.primitives.attach_awex()
+                ok = self.primitives.attach_awex(self._attach_exclude)
                 with self.lock:
                     if ok:
                         self._pending_attach_awex = False
@@ -638,6 +701,7 @@ class ElasticController:
             plan,
             gpu_pool=len(self.primitives.pool_slots),
             gpus_per_node=self.primitives.gpus_per_node,
+            free_slots=self._effective_free_slots(),
         )
         with self.lock:
             if self._running_schedule is not None:
@@ -650,7 +714,7 @@ class ElasticController:
             plan.target_rollout,
             plan.reason,
         )
-        self.step_once()
+        self._advance_schedule()
         return True
 
     def _refresh_schedule_barriers(self) -> None:
@@ -662,6 +726,7 @@ class ElasticController:
             for rid in list(rs.pending_warm_rids):
                 if rid >= 0 and (
                     replicas.get(rid) is None
+                    or getattr(replicas[rid], "peer_loader_dir", None)
                     or getattr(
                         replicas[rid], "health_ready", replicas[rid].state == "ACTIVE"
                     )
@@ -687,9 +752,10 @@ class ElasticController:
     def _advance_schedule(self) -> None:
         self._try_execute_pending_step_primitives()
         self._refresh_schedule_barriers()
-
         while True:
             with self.lock:
+                if self.error is not None:
+                    raise RuntimeError("Elastic primitive failed") from self.error
                 rs = self._running_schedule
                 if rs is None:
                     return
@@ -701,11 +767,22 @@ class ElasticController:
                             rs.plan.target_rollout,
                         )
                         self._running_schedule = None
+                        self._hold_next_step = False
+                        self._actor_cond.notify_all()
                     return
 
                 stage = rs.plan.stages[rs.stage_idx]
                 already_issued = rs.stage_issued
                 if not already_issued:
+                    if (
+                        stage.requires_prepared_actor
+                        and not self.primitives.actor_prepared
+                    ):
+                        return
+                    if rs.plan.reason == "capacity" and (
+                        stage.requires_actor_step_boundary or stage.waits_attach
+                    ):
+                        self._hold_next_step = True
                     if not rs.stage_ready(
                         stage,
                         actor_state=self.primitives.actor_state,
@@ -739,6 +816,7 @@ class ElasticController:
                         for sid in spawned:
                             if sid in self._virtual_spawns or (
                                 replicas.get(sid) is not None
+                                and not getattr(replicas[sid], "peer_loader_dir", None)
                                 and not getattr(
                                     replicas[sid],
                                     "health_ready",
@@ -756,22 +834,59 @@ class ElasticController:
                 rs = self._running_schedule
                 if rs is None or (stage.barrier and rs.has_pending_barriers):
                     return
+                if stage.waits_attach:
+                    self._hold_next_step = False
+                    self._actor_cond.notify_all()
                 rs.stage_idx += 1
                 rs.stage_issued = False
 
     def step_once(self, *, at: float | None = None) -> TransitionPlan | None:
         self._advance_schedule()
+        clock = monotonic() if at is None else at
+        due = clock >= self._next_policy_poll
+        if not due and (self._search is None or not self._search.done()):
+            return None
+        if due:
+            self._next_policy_poll = clock + self.settings.poll_seconds
         s_t = self.build_cluster_state(at=at)
         snapshot = self._maybe_record_boundary_snapshot(s_t)
         if s_t.transition_active or self.profiles is None:
             return None
+        if self._search is not None:
+            if not self._search.done():
+                return None
+            target = self._search.result()
+            self._search = None
+            return self._apply_target(s_t, target)
         signal = self.policy.trigger(s_t)
         if signal is None:
             return None
         s_t = replace(
             s_t, replay_snapshot=snapshot or self.export_boundary_snapshot(s_t)
         )
-        plan = self.policy.plan(s_t, self.profiles, signal)
+        if isinstance(self.policy, ElasticPolicy):
+            targets = self.policy.targets(s_t, self.profiles, signal)
+            same_shape = next(targets)
+            future = self._search = Future()
+
+            def search():
+                try:
+                    future.set_result(next(targets))
+                except BaseException as exc:
+                    future.set_exception(exc)
+                finally:
+                    self.wake.set()
+
+            self._start_bg("ElasticLayoutSearch", search)
+            return self._apply_target(s_t, same_shape)
+        return self._try_submit(self.policy.plan(s_t, self.profiles, signal))
+
+    def _apply_target(self, state, target):
+        if target is None:
+            return None
+        return self._try_submit(self.policy._build_plan_for_target(state, *target))
+
+    def _try_submit(self, plan):
         if plan is not None and plan.stages:
             try:
                 if self.submit_plan(plan):
@@ -781,7 +896,7 @@ class ElasticController:
         return None
 
     def _control_loop(self) -> None:
-        poll_s = max(0.2, float(getattr(self.settings, "poll_seconds", 5.0)))
+        poll_s = max(0.2, float(getattr(self.settings, "poll_seconds", 10.0)))
         while not self.stop.is_set():
             try:
                 self.step_once()
@@ -792,7 +907,9 @@ class ElasticController:
                         self.error = exc
                     self._actor_cond.notify_all()
                 return
-            self.wake.wait(timeout=poll_s)
+            self.wake.wait(
+                timeout=max(0, min(poll_s, self._next_policy_poll - monotonic()))
+            )
             self.wake.clear()
 
     def close(self) -> None:

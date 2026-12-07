@@ -288,14 +288,14 @@ def run_benchmark(
 def print_table(payload: dict[str, Any]) -> None:
     print(f"Workload: {payload['workload_id']} ({payload['episode_count']} episodes)")
     print(
-        f"{'Method':<28} | {'Serve SLO%':>10} | {'Train Ret%':>10} | {'Updates':>7} | "
-        f"{'GPU*h':>7} | {'Goodput/GPU·h':>13} | {'Blackout(s)':>11} | {'RePrefill%':>10}"
+        f"{'Method':<28} | {'SLO out TPS':>12} | {'Actor TPS':>10} | {'Updates':>7} | "
+        f"{'GPU*h':>7} | {'Good tok/GPU·h':>14} | {'Blackout(s)':>11} | {'RePrefill%':>10}"
     )
     print("-" * 114)
     for name, r in payload["results"].items():
         d = r["diagnostics"]
         print(
-            f"{name:<28} | {r['serving_slo_pct']:>9.2f}% | {r['training_retention_pct']:>9.2f}% | "
+            f"{name:<28} | {r['rollout_output_tps_within_slo']:>12.2f} | {r['actor_tps']:>10.2f} | "
             f"{r['valid_ppo_updates']:>7d} | {r['gpu_hours']:>7.4f} | {r['goodput_per_gpu_h']:>13.2f} | "
             f"{d['blackout_seconds']:>11.2f} | {d['reprefill_waste_pct']:>9.2f}%"
         )

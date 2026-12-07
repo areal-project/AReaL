@@ -4466,9 +4466,22 @@ class ElasticConfig:
         },
     )
     poll_seconds: float = field(
-        default=5.0,
+        default=10.0,
         metadata={"help": "Control-plane polling interval in seconds."},
     )
+    rollout_concurrency_mode: str = field(
+        default="shared",
+        metadata={
+            "choices": ["shared", "per_replica"],
+            "help": "Rollout admission: shared (batch_size × max_staleness across replicas) or per_replica (batch_size per replica).",
+        },
+    )
+
+    def __post_init__(self):
+        if self.rollout_concurrency_mode not in {"shared", "per_replica"}:
+            raise ValueError(
+                f"Unknown rollout_concurrency_mode: {self.rollout_concurrency_mode}"
+            )
 
 
 @dataclass

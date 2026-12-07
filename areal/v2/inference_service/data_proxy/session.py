@@ -121,6 +121,7 @@ class ReadyNotification:
     version: int | None = None
     input_tokens: int = 0
     output_tokens: int = 0
+    turn_lengths: tuple[tuple[int, int], ...] = ()
 
 
 @dataclass
@@ -374,6 +375,14 @@ class SessionData:
                     version=ready.version,
                     input_tokens=ready.input_tokens,
                     output_tokens=ready.output_tokens,
+                    turn_lengths=tuple(
+                        (
+                            len(item.model_response.input_tokens),
+                            len(item.model_response.output_tokens),
+                        )
+                        for item in ready.completions.values()
+                        if getattr(item, "model_response", None) is not None
+                    ),
                 )
                 for ready in self._ready_trajectories.values()
                 if ready.needs_online_callback and not ready.callback_delivered

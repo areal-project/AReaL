@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 from __future__ import annotations
 
+import os
+import secrets
 from typing import TYPE_CHECKING
 
 from fastapi import FastAPI, Request
@@ -22,6 +24,37 @@ def register_awex_endpoints(app: FastAPI, rpc_proxy: RpcProxy) -> None:
     The :class:`AwexSchedulerBridge` handles the methods and packs return
     values into ``RpcReqOutput.message``.
     """
+
+    def authorized(request: Request) -> bool:
+        key = os.environ.get("AREAL_PEER_COPY_KEY")
+        return bool(key) and secrets.compare_digest(
+            request.headers.get("authorization", ""), f"Bearer {key}"
+        )
+
+    @app.get("/awex/inflight_tokens")
+    async def inflight_tokens(request: Request) -> JSONResponse:
+        if not authorized(request):
+            return JSONResponse(status_code=403, content={"error": "Forbidden"})
+        return JSONResponse(
+            content=rpc_proxy.collective_rpc_with_result("awex_inflight_tokens")
+        )
+
+    @app.post("/awex/arm_graphs")
+    async def arm_graphs(request: Request) -> JSONResponse:
+        if not authorized(request):
+            return JSONResponse(status_code=403, content={"error": "Forbidden"})
+        rpc_proxy.collective_rpc("awex_arm_graphs")
+        return JSONResponse(content={"status": "ok"})
+
+    @app.post("/awex/peer_copy")
+    async def peer_copy(request: Request) -> JSONResponse:
+        if not authorized(request):
+            return JSONResponse(status_code=403, content={"error": "Forbidden"})
+        data = await request.json()
+        rpc_proxy.collective_rpc(
+            "awex_peer_copy", ticket=data["ticket"], participant=data["participant"]
+        )
+        return JSONResponse(content={"status": "ok"})
 
     @app.post("/awex/report_weight_meta")
     async def report_weight_meta(request: Request) -> JSONResponse:

@@ -205,6 +205,8 @@ class InfBridge:
         input_tokens: int,
         remaining_tokens: int,
         resumed: bool,
+        generated_prefix_tokens: int = 0,
+        call_started: float | None = None,
     ) -> tuple[str | None, str, int]:
         """Lease an ACTIVE backend from Router when dynamic routing is configured."""
         if not self.router_addr:
@@ -222,6 +224,10 @@ class InfBridge:
                     "input_tokens": max(1, input_tokens),
                     "remaining_output_tokens": max(1, remaining_tokens),
                     "is_resumed_prefix": resumed,
+                    "generated_prefix_tokens": generated_prefix_tokens,
+                    "age_seconds": time.monotonic() - call_started
+                    if call_started is not None
+                    else 0,
                 },
                 headers=headers,
                 timeout=10.0,
@@ -296,6 +302,17 @@ class InfBridge:
 
         ready_at = time.time()
         t0 = time.monotonic()
+        if (
+            self._elastic_events is not None
+            and req.metadata.get("areal_session_id") is not None
+        ):
+            await asyncio.to_thread(
+                self._elastic_events.write,
+                "call_arrival",
+                request_id=req.rid,
+                at=ready_at,
+                input_tokens=len(req.input_ids),
+            )
         first_token: float | None = None
         last_finish: float | None = None
 
@@ -322,11 +339,15 @@ class InfBridge:
                 )
 
                 lease_id, seg_addr, seg_version = await self._acquire_router_segment(
-                    request_id=f"{req.rid}-{_attempt}",
+                    request_id=str(req.rid),
                     input_tokens=len(req.input_ids) + len(accumulated_tokens),
                     remaining_tokens=remaining,
                     resumed=bool(accumulated_tokens),
+                    generated_prefix_tokens=len(accumulated_tokens),
+                    call_started=t0,
                 )
+                if lease_id and http_req.endpoint == "/generate":
+                    http_req.payload["rid"] = lease_id
                 await self._begin_segment()
                 segment_started = True
                 request_version = seg_version if self.router_addr else self._version

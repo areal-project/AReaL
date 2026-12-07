@@ -23,3 +23,4 @@ class RouterConfig:
     backend_health_timeout: float = 10.0  # native inference can delay health probes
     routing_strategy: str = "round_robin"  # "round_robin" (only supported strategy)
     log_level: str = "warning"
+    max_concurrent_calls: int | None = None

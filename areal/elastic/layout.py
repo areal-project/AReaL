@@ -121,13 +121,14 @@ def _tp_sizes(model, node: int) -> list[int]:
     ]
 
 
-def legal_actor_candidates(s_t, profiles) -> list[str]:
+def legal_actor_candidates(s_t, profiles, *, max_gpus: int | None = None) -> list[str]:
     from areal.elastic.modeling.profiles import actor_config_and_gpus
 
     model = profiles.actor_model.model
     current = parse_actor_parallel(s_t.actor_backend)
     out = [s_t.actor_backend]
-    budget, node = s_t.gpu_pool - 1, s_t.gpus_per_node
+    budget = s_t.gpu_pool - 1 if max_gpus is None else max_gpus
+    node = s_t.gpus_per_node
     tps = _tp_sizes(model, node)
     for pp in range(1, min(budget, model.layers) + 1):
         cfg, _ = actor_config_and_gpus(profiles, f"megatron:p{pp}")
@@ -145,15 +146,21 @@ def legal_actor_candidates(s_t, profiles) -> list[str]:
 
 
 def legal_rollout_candidates(
-    s_t, profiles, cur_exec: ExecutionConfig
+    s_t, profiles, cur_exec: ExecutionConfig, *, exact_gpus: int | None = None
 ) -> list[tuple[int, int, int]]:
     model = profiles.rollout_model.model
     cur_r = cur_exec.rollout_parallel
-    out = [cur_r]
-    budget, node = s_t.gpu_pool - 1, s_t.gpus_per_node
+    out = [cur_r] if exact_gpus is None or math.prod(cur_r) == exact_gpus else []
+    budget = s_t.gpu_pool - 1 if exact_gpus is None else exact_gpus
+    node = s_t.gpus_per_node
     for tp in _tp_sizes(model, node):
         for pp in range(1, min(budget // tp, model.layers) + 1):
             if pp == 1 and node % tp:
+                continue
+            if exact_gpus is not None:
+                reps, remaining = divmod(exact_gpus, tp * pp)
+                if remaining == 0 and (reps, tp, pp) != cur_r:
+                    out.append((reps, tp, pp))
                 continue
             if not any(
                 pp % n == 0 and tp * (pp // n) <= min(node, s_t.gpu_pool - start)

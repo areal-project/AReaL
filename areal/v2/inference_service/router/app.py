@@ -210,7 +210,7 @@ def create_app(config: RouterConfig) -> FastAPI:
     model_registry = ModelRegistry()
     group_registry = GroupRegistry()
     backend_registry = BackendRegistry()
-    elastic_router = ElasticInstanceRouter()
+    elastic_router = ElasticInstanceRouter(config.max_concurrent_calls)
     strategy = get_strategy(config.routing_strategy)
 
     async def _poll_workers() -> None:

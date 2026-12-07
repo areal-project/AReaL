@@ -52,6 +52,8 @@ class CutoverCosts:
     # Subtract the modeled reference TP2 read from the fitted warm-start intercept.
     rollout_setup_s: float = 30.278 - (8.044936192 / 2) / 2.996092
     rollout_group_doubling_s: float = 3.0
+    # Warm-node Qwen 27B, B300, TP2 PP1/PP2; extrapolated for other shapes.
+    rollout_peer_ready_s: float = 21.0
 
     def __post_init__(self) -> None:
         positive("prefetch_node_GBps", self.prefetch_node_GBps)
@@ -126,6 +128,13 @@ class CutoverCosts:
             model_gb / self.prefetch_node_GBps,
             model_gb * len(nodes) / self.read_GBps.shared,
         )
+        return max(self.actor_engine_s, prefetch) + self.actor_state_load_seconds(
+            actor, source, target, slots, gpus_per_node
+        )
+
+    def actor_state_load_seconds(
+        self, actor, source, target, slots, gpus_per_node
+    ) -> float:
         load = self._checkpoint_io(actor, target, slots, gpus_per_node, writing=False)
         # Estimate extra source shards intersecting each new shard.
         assembly = self.extra_source_s * sum(
@@ -136,7 +145,7 @@ class CutoverCosts:
                 (source.dp * source.cp, target.dp * target.cp),
             )
         )
-        return max(self.actor_engine_s, prefetch) + load + assembly
+        return load + assembly
 
     def rollout_ready_seconds(
         self,

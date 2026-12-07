@@ -48,6 +48,11 @@ class ReplayTimeline:
     def record_poll(self, now, signal):
         self.polls.append({"time": now, "signal": asdict(signal) if signal else None})
 
+    def record_planner_result(self, started, ready_at, layer, target):
+        self.searches.append(
+            dict(time=started, ready_at=ready_at, layer=layer, target=target)
+        )
+
     def record_search(self, now, plan):
         target = [plan.target_actor, plan.target_rollout] if plan else None
         self.searches.append({"time": now, "target": target})
@@ -69,7 +74,7 @@ class ReplayTimeline:
             for ep in episodes:
                 if ep.passed_serving(ledger.ttft_slo, ledger.tpot_slo):
                     passed += 1
-                    good += not ep.stale_dropped
+                    good += ep.trained
             return {
                 "offered": offered,
                 "served": served,
@@ -91,7 +96,15 @@ class ReplayTimeline:
             "phases": phases,
             "ppo": ledger.valid_ppo_updates,
             "gpu_s": ledger.g_used_gpu_seconds,
-            "goodput_per_gpu_h": summary["goodput_per_gpu_h"],
+            **{
+                key: summary[key]
+                for key in (
+                    "rollout_output_tps_within_slo",
+                    "actor_tps",
+                    "good_output_tokens",
+                    "goodput_per_gpu_h",
+                )
+            },
         }
         timeline = {
             "layouts": self.layouts,

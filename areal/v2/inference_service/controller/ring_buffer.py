@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 
-"""Bounded freshness trajectory ring buffer and single-instance Rollout replica record."""
+"""Version-filtered trajectory queue and single-instance Rollout replica record."""
 
 from __future__ import annotations
 
@@ -23,15 +23,12 @@ class ReplicaRecord:
     state: str = "ACTIVE"  # "WARMING" | "ACTIVE" | "DRAINING" | "RELEASING"
     version: int = 0
     health_ready: bool = True
+    peer_copy_pending: bool = False
+    peer_loader_dir: str | None = None
 
 
 class TrajectoryRingBuffer:
-    """Non-blocking bounded trajectory ring buffer with version freshness eviction.
-
-    Capacity C_buf = (max_staleness + 1) * batch_size. Enqueueing never blocks
-    foreground serving; overflow or version expiration (v_curr - v_r > max_staleness)
-    evicts the oldest sample and logs a ``stale_dropped`` event.
-    """
+    """FIFO of completed trajectories, retained while their policy version is usable."""
 
     def __init__(
         self,
@@ -41,7 +38,8 @@ class TrajectoryRingBuffer:
     ) -> None:
         self.batch_size = max(1, int(batch_size))
         self.max_staleness = max(0, int(max_staleness))
-        self.capacity = (self.max_staleness + 1) * self.batch_size
+        self.capacity = None
+        self._pruned_at_version: int | None = None
         self._queue: deque[dict[str, Any]] = deque()
         self.evicted_count: int = 0
         self._event_writer = event_writer
@@ -64,22 +62,30 @@ class TrajectoryRingBuffer:
 
     def push(self, item: dict[str, Any], current_version: int) -> None:
         self.evict_stale(current_version)
-        while len(self._queue) >= self.capacity:
-            old = self._queue.popleft()
-            self._record_eviction(old, "ring_buffer_overflow")
-        self._queue.append(item)
+        if self._expired(item, current_version):
+            self._record_eviction(item, "version_staleness")
+        else:
+            self._queue.append(item)
+
+    def _expired(self, item: dict[str, Any], current_version: int) -> bool:
+        version = item.get("version")
+        return (
+            version is not None and current_version - int(version) > self.max_staleness
+        )
 
     def evict_stale(self, current_version: int) -> int:
-        dropped = 0
-        while self._queue:
-            ver = self._queue[0].get("version")
-            if ver is not None and current_version - int(ver) > self.max_staleness:
-                old = self._queue.popleft()
-                self._record_eviction(old, "version_staleness")
-                dropped += 1
+        if self._pruned_at_version == current_version:
+            return 0
+        self._pruned_at_version = current_version
+        before = self.evicted_count
+        valid = deque()
+        for item in self._queue:
+            if self._expired(item, current_version):
+                self._record_eviction(item, "version_staleness")
             else:
-                break
-        return dropped
+                valid.append(item)
+        self._queue = valid
+        return self.evicted_count - before
 
     def pop_valid(self, current_version: int) -> dict[str, Any] | None:
         self.evict_stale(current_version)

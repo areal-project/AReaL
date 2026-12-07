@@ -48,6 +48,8 @@ class AcquireSegmentRequest(BaseModel):
     request_id: str = Field(min_length=1)
     input_tokens: int = Field(ge=1)
     remaining_output_tokens: int = Field(ge=1)
+    generated_prefix_tokens: int = Field(default=0, ge=0)
+    age_seconds: float = Field(default=0.0, ge=0, allow_inf_nan=False)
     is_resumed_prefix: bool = False
 
 
@@ -69,6 +71,7 @@ class _LeaseEntry:
     remaining_output_tokens: int
     reserved_tokens: int
     first_seen: float
+    generated_prefix_tokens: int = 0
     is_resumed_prefix: bool = False
 
 
@@ -94,7 +97,8 @@ class ElasticInstanceRouter:
 
     _WAITING_TTL_S = 3.0
 
-    def __init__(self) -> None:
+    def __init__(self, max_concurrent_calls: int | None = None) -> None:
+        self.max_concurrent_calls = max_concurrent_calls
         self._lock = asyncio.Lock()
         self._instances: dict[int, _InstanceEntry] = {}
         self._leases: dict[str, int] = {}  # lease_id -> instance_id
@@ -192,29 +196,22 @@ class ElasticInstanceRouter:
                 input_tokens=req.input_tokens,
                 remaining_output_tokens=req.remaining_output_tokens,
                 reserved_tokens=req.input_tokens + req.remaining_output_tokens - 1,
-                first_seen=waiting[1].first_seen if waiting else now,
+                generated_prefix_tokens=req.generated_prefix_tokens,
+                first_seen=waiting[1].first_seen if waiting else now - req.age_seconds,
                 is_resumed_prefix=req.is_resumed_prefix,
             )
+            if (
+                self.max_concurrent_calls is not None
+                and len(self._leases) >= self.max_concurrent_calls
+            ):
+                self._waiting_requests[req.request_id] = (now, entry)
+                return None
             s_inf = self._build_inference_state_unlocked()
             chosen_id = router_policy.route(query, s_inf)
-            if chosen_id is None:
-                # Fallback if all ACTIVE instances exceeded soft KV estimate: pick least-busy ACTIVE
-                active = [
-                    i
-                    for i in self._instances.values()
-                    if i.state == "ACTIVE" and not i.paused
-                ]
-                if not active:
-                    self._waiting_requests[req.request_id] = (now, entry)
-                    return None
-                chosen = min(
-                    active, key=lambda x: (len(x.active_leases), x.instance_id)
-                )
-            else:
-                chosen = self._instances.get(chosen_id)
-                if chosen is None or chosen.state != "ACTIVE" or chosen.paused:
-                    self._waiting_requests[req.request_id] = (now, entry)
-                    return None
+            chosen = self._instances.get(chosen_id)
+            if chosen is None or chosen.state != "ACTIVE" or chosen.paused:
+                self._waiting_requests[req.request_id] = (now, entry)
+                return None
 
             self._waiting_requests.pop(req.request_id, None)
             self._seq += 1
@@ -241,22 +238,26 @@ class ElasticInstanceRouter:
             now = time.monotonic()
             self._prune_waiting_unlocked(now)
             s_inf = self._build_inference_state_unlocked()
-            requests: list[tuple[int | None, _LeaseEntry]] = [
-                (inst.instance_id, lease)
+            requests: list[tuple[int | None, str | None, _LeaseEntry]] = [
+                (inst.instance_id, lease_id, lease)
                 for _, inst in sorted(self._instances.items())
-                for lease in inst.active_leases.values()
+                for lease_id, lease in inst.active_leases.items()
             ]
-            requests.extend((None, req) for _, req in self._waiting_requests.values())
+            requests.extend(
+                (None, None, req) for _, req in self._waiting_requests.values()
+            )
             inflight_requests = [
                 {
                     "request_id": req.request_id,
                     "instance_id": iid,
-                    "input_tokens": req.input_tokens,
+                    "input_tokens": req.input_tokens - req.generated_prefix_tokens,
+                    "lease_id": lease_id,
+                    "generated_tokens": req.generated_prefix_tokens,
                     "remaining_output_tokens": req.remaining_output_tokens,
                     "is_resumed_prefix": req.is_resumed_prefix,
                     "age_seconds": now - req.first_seen,
                 }
-                for iid, req in requests
+                for iid, lease_id, req in requests
             ]
             return {
                 "waiting_count": len(self._waiting_requests),

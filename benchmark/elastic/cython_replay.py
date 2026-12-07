@@ -5,6 +5,7 @@
 import fcntl
 import hashlib
 import os
+import shutil
 import sys
 import sysconfig
 from importlib.metadata import version
@@ -46,6 +47,9 @@ def enable_cython(repo: Path):
     sources = {
         name: repo.joinpath(*name.split(".")).with_suffix(".py") for name in MODULES
     }
+    if shutil.which("c++"):
+        name = "areal.elastic.replay.capacity_replica"
+        sources[name] = repo.joinpath(*name.split(".")).with_suffix(".pyx")
     suffix = sysconfig.get_config_var("EXT_SUFFIX")
     digest = hashlib.sha256(Path(__file__).read_bytes())
     digest.update(f"{version('Cython')}:{sysconfig.get_platform()}:{suffix}".encode())

@@ -69,6 +69,12 @@ class CompletionEvent:
 
 
 @dataclass(frozen=True)
+class TrajectoryArrival:
+    ready_at: float
+    turn_lengths: tuple[tuple[int, int], ...]
+
+
+@dataclass(frozen=True)
 class InflightRequestSummary:
     episode_id: str
     instance_id: int | None
@@ -94,6 +100,10 @@ class TriggerSignal:
     rep_output_tokens: int
     waiting_requests: int = 0
     buffer_depth: int = 0
+    rollout_action: str = "both"
+    short_output_window: bool = False
+    plan_actor: bool = True
+    actor_rate: float | None = None
 
 
 @dataclass(frozen=True)
@@ -103,7 +113,7 @@ class ClusterState:
     gpus_per_node: int
     batch_size: int
     max_staleness: int
-    buffer_capacity: int
+    buffer_capacity: int | None
     ttft_slo: float
     tpot_slo: float
     stage_timings: dict[str, float]
@@ -124,6 +134,8 @@ class ClusterState:
     replay_snapshot: BoundarySnapshot | None = field(
         default=None, repr=False, compare=False
     )
+    recent_trajectories: tuple[TrajectoryArrival, ...] = ()
+    rollout_concurrency_mode: str = "shared"
 
 
 @dataclass(frozen=True)
@@ -291,11 +303,19 @@ class BoundarySnapshot:
 @runtime_checkable
 class ElasticPrimitives(Protocol):
     def launch_rollout(
-        self, tp: int, pp: int = 1, slots: tuple[int, ...] | None = None
+        self,
+        tp: int,
+        pp: int = 1,
+        slots: tuple[int, ...] | None = None,
+        *,
+        peer_copy: bool = False,
     ) -> int: ...
+    def activate_clones(self, source: int) -> None: ...
     def release_rollout(self, instance_id: int, tau: float = 0.0) -> None: ...
     def detach_awex(self) -> None: ...
-    def attach_awex(self) -> bool: ...
+    def attach_awex(self, exclude: tuple[int, ...] = ()) -> bool: ...
+    def prepare_actor(self, backend: str) -> None: ...
+    def handoff_actor(self) -> None: ...
     def release_actor(self, yield_mode: YieldMode = "step_boundary") -> None: ...
     def launch_actor(
         self, actor_backend: str, slots: tuple[int, ...] | None = None
@@ -315,6 +335,8 @@ class StageStep:
     waits_attach: bool = False
     barrier: bool = True
     requires_actor_step_boundary: bool = False
+    rollout_shape: tuple[int, int] | None = None
+    requires_prepared_actor: bool = False
 
 
 @dataclass(frozen=True)
@@ -402,6 +424,25 @@ def allocate_contiguous_slots(
     return None
 
 
+def allocate_rollout_slots(
+    free: set[int], tp: int, pp: int, node_width: int
+) -> tuple[int, ...] | None:
+    """SGLang requires the same number of whole TP stages on every participating node."""
+    by_node = {}
+    for slot in sorted(free):
+        by_node.setdefault(slot // node_width, []).append(slot)
+    for nodes in range(1, min(pp, len(by_node)) + 1):
+        if pp % nodes:
+            continue
+        local = tp * (pp // nodes)
+        blocks = sorted(
+            (slots for slots in by_node.values() if len(slots) >= local), key=len
+        )
+        if len(blocks) >= nodes:
+            return tuple(slot for slots in blocks[:nodes] for slot in slots[:local])
+    return None
+
+
 def partition_rollout_delta(
     s_t: ClusterState, t_reps: int, t_tp: int, t_pp: int
 ) -> tuple[list[int], int]:
@@ -419,23 +460,30 @@ def partition_rollout_delta(
     return retire, max(0, t_reps - len(keep))
 
 
-def detach_awex_step() -> StageStep:
+def detach_awex_step(*, requires_prepared_actor: bool = False) -> StageStep:
     return StageStep(
         "detach_awex",
         lambda p: p.detach_awex(),
+        requires_prepared_actor=requires_prepared_actor,
         barrier=False,
         requires_actor_step_boundary=True,
     )
 
 
-def attach_awex_step() -> StageStep:
+def attach_awex_step(exclude: tuple[int, ...] = ()) -> StageStep:
     return StageStep(
-        "attach_awex", lambda p: (p.attach_awex(), None)[1], waits_attach=True
+        "attach_awex",
+        lambda p: (p.attach_awex(exclude) if exclude else p.attach_awex(), None)[1],
+        waits_attach=True,
     )
 
 
 def validate_transition_plan(
-    plan: TransitionPlan, gpu_pool: int, gpus_per_node: int
+    plan: TransitionPlan,
+    gpu_pool: int,
+    gpus_per_node: int,
+    *,
+    free_slots: set[int] | None = None,
 ) -> None:
     """Reject over-capacity or node-infeasible plans before mutating live/replay state."""
     t_exec = ExecutionConfig(plan.target_actor, plan.target_rollout)
@@ -456,6 +504,29 @@ def validate_transition_plan(
         )
     full_pool = set(range(gpu_pool))
     for stg in plan.stages:
+        if (
+            free_slots is not None
+            and plan.reason == "capacity"
+            and stg.required_free_gpus
+        ):
+            tp, pp = stg.rollout_shape or (1, 1)
+            replicas = stg.required_free_gpus // (tp * pp) if stg.rollout_shape else 1
+            for _ in range(replicas):
+                slots = (
+                    allocate_rollout_slots(free_slots, tp, pp, gpus_per_node)
+                    if stg.rollout_shape
+                    else allocate_contiguous_slots(
+                        free_slots,
+                        stg.required_free_gpus,
+                        gpus_per_node,
+                        stg.intra_node_width,
+                    )
+                )
+                if slots is None:
+                    raise ValueError(
+                        f"Insufficient free slots for overlapping deployments at {stg.name}"
+                    )
+                free_slots = free_slots.difference(slots)
         if stg.required_free_gpus > gpu_pool or stg.intra_node_width > gpus_per_node:
             raise ValueError(
                 f"Stage {stg.name!r} requires {stg.required_free_gpus} GPUs "
@@ -496,6 +567,8 @@ class LivePrimitives:
         self.awex_state: AwexState = "BOUND" if self._actor_connected() else "DETACHED"
         self.actor_state: ActorRunState = "IDLE"
         self.actor_backend: str = str(actor.config.backend)
+        self._prepared_actor = None
+        self._prepared_slots: tuple[int, ...] = ()
         self._saved_actor_snapshot: str | None = None
         self.actor_slots: tuple[int, ...] = tuple(actor.config.gpu_devices or ())
         self.replica_slots: dict[int, tuple[int, ...]] = {
@@ -518,23 +591,23 @@ class LivePrimitives:
             self._on_state_change()
 
     def free_slots(self) -> set[int]:
-        used = set(self.actor_slots)
+        used = set(self.actor_slots) | set(self._prepared_slots)
         for s in self.replica_slots.values():
             used.update(s)
         return set(self.pool_slots) - used
 
     def launch_rollout(
-        self, tp: int, pp: int = 1, slots: tuple[int, ...] | None = None
+        self,
+        tp: int,
+        pp: int = 1,
+        slots: tuple[int, ...] | None = None,
+        *,
+        peer_copy: bool = False,
     ) -> int:
         needed = tp * pp
         free = self.free_slots()
         chosen = (
-            allocate_contiguous_slots(
-                free,
-                needed,
-                self.gpus_per_node,
-                tp if pp == 1 else max(1, needed // pp),
-            )
+            allocate_rollout_slots(free, tp, pp, self.gpus_per_node)
             if slots is None
             else tuple(slots)
         )
@@ -547,10 +620,24 @@ class LivePrimitives:
             pp=pp,
             gpu_slots=list(chosen),
             activate=False,
+            **({"peer_copy": True} if peer_copy else {}),
         )
         self.replica_slots[instance_id] = chosen
         self._notify()
         return instance_id
+
+    def activate_clones(self, source: int) -> None:
+        try:
+            self.rollout.copy_and_activate_replicas(source)
+        except Exception:
+            self.discard_pending_clones()
+            raise
+        self._notify()
+
+    def discard_pending_clones(self) -> None:
+        for replica in list(self.rollout._replicas.values()):
+            if replica.peer_copy_pending:
+                self.release_rollout(replica.instance_id)
 
     def release_rollout(self, instance_id: int, tau: float = 0.0) -> None:
         def _released() -> None:
@@ -567,16 +654,22 @@ class LivePrimitives:
         self.awex_state = "DETACHED"
         self._notify()
 
-    def attach_awex(self) -> bool:
+    def attach_awex(self, exclude: tuple[int, ...] = ()) -> bool:
         if self.awex_state != "DETACHED" or self._actor_connected():
             raise ValueError("attach_awex requires detach_awex first")
         if self.actor_state != "IDLE":
             return False
-        ready, target_urls, guard_addrs = self.rollout.active_homogeneous_replicas()
+        ready, target_urls, guard_addrs = (
+            self.rollout.active_homogeneous_replicas(exclude)
+            if exclude
+            else self.rollout.active_homogeneous_replicas()
+        )
         if not ready:
             return False
         actor_ver = int(self.actor.get_version())
         meta = getattr(self.actor, "_weight_update_meta", None)
+        if exclude and (meta is None or not target_urls):
+            raise RuntimeError("New Rollout replicas need weights before activation")
         if meta is not None and target_urls:
             meta = meta.with_version(actor_ver)
             self.actor.connect_engine(
@@ -585,12 +678,77 @@ class LivePrimitives:
                 inference_urls=target_urls,
                 inf_guard_addrs=guard_addrs,
             )
-            self.actor.update_weights(meta)
+            if exclude:
+                self.actor.publish_to_warming_group(meta)
+            else:
+                self.actor.update_weights(meta)
         if hasattr(self.rollout, "activate_synced_replicas"):
-            self.rollout.activate_synced_replicas(actor_ver)
+            if exclude:
+                self.rollout.activate_synced_replicas(actor_ver, exclude)
+            else:
+                self.rollout.activate_synced_replicas(actor_ver)
         self.awex_state = "BOUND"
         self._notify()
         return True
+
+    @property
+    def actor_prepared(self) -> bool:
+        return self._prepared_actor is not None
+
+    def prepare_actor(
+        self,
+        backend: str,
+        *,
+        submit: Callable[[Callable[[], None]], None] | None = None,
+    ) -> None:
+        from areal.infra.utils.concurrent import run_async_task
+
+        target = ExecutionConfig(backend, "sglang:d1")
+        _, tp, _, cp = target.actor_parallel
+        slots = allocate_contiguous_slots(
+            self.free_slots(), target.actor_gpus, self.gpus_per_node, tp * cp
+        )
+        if slots is None:
+            raise RuntimeError("Insufficient free slots to stage the new Actor")
+        alloc = self.actor._validate_engine_rebuild(
+            backend, list(slots), preparing=True
+        )
+        self._prepared_slots = slots
+
+        def prepare():
+            try:
+                self._prepared_actor = run_async_task(
+                    self.actor._async_prepare_group, alloc, list(slots)
+                )
+            except BaseException:
+                self._prepared_slots = ()
+                raise
+
+        if submit is None:
+            prepare()
+        else:
+            submit(prepare)
+
+    def handoff_actor(self) -> None:
+        from tempfile import TemporaryDirectory
+
+        from areal.api.io_struct import SaveLoadMeta
+
+        if self._prepared_actor is None or self.awex_state != "DETACHED":
+            raise RuntimeError("Handoff requires a prepared Actor and detached AWEX")
+        with TemporaryDirectory(dir=self.run_dir) as path:
+            self.actor.handoff_training_group(
+                self._prepared_actor,
+                SaveLoadMeta(path=path, weight_format="raw", with_optim=True),
+            )
+        self.actor_backend = str(self.actor.train_alloc)
+        self.actor_slots, self._prepared_slots = self._prepared_slots, ()
+        self._prepared_actor = None
+        if self.trainer is not None:
+            self.trainer.actor_alloc = self.actor.train_alloc
+            self.trainer.config.actor.backend = self.actor_backend
+            self.trainer.config.actor.gpu_devices = list(self.actor_slots)
+        self._notify()
 
     def release_actor(self, yield_mode: YieldMode = "step_boundary") -> None:
         if self.actor_state == "OFFLINE":

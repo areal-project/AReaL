@@ -172,6 +172,21 @@ class ExpertRolloutModel:
             raise ValueError("Rollout memory exceeds static HBM budget")
         return seconds, lower
 
+    @lru_cache(maxsize=2048)
+    def decode_cost_lines(self, config: RolloutConfig, width: int):
+        """Time as a function of mean context, and maximum KV before this step."""
+        slices = (ServiceSlice("", 0, 1, "decode", True),) * width
+        lines = []
+        _, lower = self._checked_cost(config, 0, slices, lines)
+        _, kv_bytes = memory_per_rank(self.model, config)
+        cap = config.kv_capacity_tokens - width
+        if kv_bytes:
+            free_bytes = (
+                self.hardware.memory_gb * 1e9 * config.mem_fraction_static - lower
+            )
+            cap = min(cap, math.floor(free_bytes / kv_bytes))
+        return lines[0], lines[1], cap
+
     def decode_interval(self, config, kv_tokens, slices, max_steps):
         if max_steps == 1:
             return self.step_seconds(config, kv_tokens, slices), 0.0, 1

@@ -10,6 +10,7 @@ import time
 import traceback
 import weakref
 from copy import deepcopy
+from dataclasses import dataclass
 from threading import Lock
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit
@@ -36,6 +37,14 @@ if TYPE_CHECKING:
 logger = logging.getLogger("GatewayTrainController")
 
 _MAX_CLEAR_STEP_FAILURES = 2
+
+
+@dataclass(frozen=True)
+class _EngineGroup:
+    alloc: Any
+    config: Any
+    workers: list[str]
+    rendezvous: tuple[str, str, int] | None
 
 
 class GatewayTrainController:
@@ -482,7 +491,10 @@ class GatewayTrainController:
             *(configure(rank, address) for rank, address in enumerate(addresses))
         )
 
-    async def _async_initialize_engines(self, alloc: Any, config: Any) -> None:
+    async def _async_initialize_engines(
+        self, alloc: Any, config: Any, addresses: list[str] | None = None
+    ) -> None:
+        workers = self._worker_addrs if addresses is None else addresses
         if isinstance(self.train_engine, str):
             engine_class = self.train_engine
         else:
@@ -497,7 +509,7 @@ class GatewayTrainController:
                     init_args=[],
                     init_kwargs={"config": config},
                 )
-                for addr in self._worker_addrs
+                for addr in workers
             ]
         )
         logger.info("Engines created on all workers")
@@ -512,7 +524,7 @@ class GatewayTrainController:
                     kwargs=pg_kwargs,
                     timeout=self.config.setup_timeout,
                 )
-                for addr in self._worker_addrs
+                for addr in workers
             ]
         )
 
@@ -528,7 +540,7 @@ class GatewayTrainController:
                     },
                     timeout=self.config.setup_timeout,
                 )
-                for addr in self._worker_addrs
+                for addr in workers
             ]
         )
         logger.info("Engines initialized on all workers")
@@ -791,6 +803,10 @@ class GatewayTrainController:
         """Restore state through active worker endpoints while compute stays held."""
         if not self._engine_rebuild_ready or not self._worker_addrs:
             raise RuntimeError("Complete Engine initialization before accessing state")
+        results = await self._async_group_state_post(self._worker_addrs, path, payload)
+        return results[0]
+
+    async def _async_group_state_post(self, workers, path, payload):
         client = await self._get_async_client()
         responses = await asyncio.gather(
             *(
@@ -799,7 +815,7 @@ class GatewayTrainController:
                     json=payload,
                     headers={"Authorization": f"Bearer {self.config.admin_api_key}"},
                 )
-                for address in self._worker_addrs
+                for address in workers
             ),
             return_exceptions=True,
         )
@@ -807,7 +823,7 @@ class GatewayTrainController:
             if isinstance(response, BaseException):
                 raise response
             response.raise_for_status()
-        return responses[0].json()
+        return [response.json() for response in responses]
 
     def _gateway_post(self, path: str, payload: Any = None) -> Any:
         import requests
@@ -1253,7 +1269,9 @@ class GatewayTrainController:
         run_async_task(self._async_training_control, "/release_training", {})
         self._training_held = False
 
-    def _validate_engine_rebuild(self, backend: str, gpu_devices: list[int]):
+    def _validate_engine_rebuild(
+        self, backend: str, gpu_devices: list[int], *, preparing: bool = False
+    ):
         from areal.api.alloc_mode import ModelAllocation
 
         self._ensure_initialized()
@@ -1276,7 +1294,7 @@ class GatewayTrainController:
             raise ValueError(
                 "Target GPUs must match the layout and original worker pool"
             )
-        if self._pending_clear_shards:
+        if not preparing and self._pending_clear_shards:
             raise RuntimeError(
                 "Finish pending batch storage cleanup before rebuilding Engines"
             )
@@ -1328,18 +1346,7 @@ class GatewayTrainController:
             f"No rendezvous Guard owns Actor rank 0 (slot {gpu_devices[0]})"
         )
 
-    async def _async_release_engine_rendezvous(self) -> None:
-        if self._engine_rendezvous_owner is not None:
-            guard, role, index = self._engine_rendezvous_owner
-            client = await self._get_async_client()
-            response = await client.post(
-                f"{guard}/release_ports", json={"role": role, "worker_index": index}
-            )
-            response.raise_for_status()
-            self._engine_rendezvous_owner = None
-
-    async def _async_release_engines(self) -> None:
-        self._engine_rebuild_ready = False
+    async def _async_destroy_group(self, addresses, owner) -> None:
         client = await self._get_async_client()
 
         async def destroy(address: str) -> None:
@@ -1347,45 +1354,112 @@ class GatewayTrainController:
             response.raise_for_status()
 
         results = await asyncio.gather(
-            *(destroy(address) for address in self._worker_addrs),
-            return_exceptions=True,
+            *(destroy(address) for address in addresses), return_exceptions=True
         )
         for result in results:
             if isinstance(result, BaseException):
                 raise result
-        await self._async_release_engine_rendezvous()
+        if owner is not None:
+            guard, role, index = owner
+            response = await client.post(
+                f"{guard}/release_ports", json={"role": role, "worker_index": index}
+            )
+            response.raise_for_status()
 
-    async def _async_create_engines(self, alloc: Any, gpu_devices: list[int]) -> None:
+    async def _async_release_engines(self) -> None:
+        self._engine_rebuild_ready = False
+        await self._async_destroy_group(
+            self._worker_addrs, self._engine_rendezvous_owner
+        )
+        self._engine_rendezvous_owner = None
+
+    async def _async_prepare_group(self, alloc: Any, gpu_devices: list[int]):
+        """Initialize a group on reserved devices without touching the training frontend."""
         client = await self._get_async_client()
         guard = self._rendezvous_guard(gpu_devices)
-        owner = (guard, f"{self._role}-engine", 0)
-        self._engine_rendezvous_owner = owner
+        owner = (guard, f"{self._role}-engine-{uuid4().hex}", 0)
         response = await client.post(
             f"{guard}/alloc_ports",
             json={"count": 1, "role": owner[1], "worker_index": owner[2]},
         )
         response.raise_for_status()
         rendezvous = response.json()
-        self._worker_addrs = [
-            self._worker_pool_devices[device] for device in gpu_devices
-        ]
-        await self._async_configure_worker_ranks(
-            self._worker_addrs, rendezvous["host"], rendezvous["ports"][0]
-        )
+        workers = [self._worker_pool_devices[device] for device in gpu_devices]
         config = deepcopy(self.config)
         config.backend, config.gpu_devices = str(alloc), gpu_devices
-        await self._async_initialize_engines(alloc, config)
+        try:
+            await self._async_configure_worker_ranks(
+                workers, rendezvous["host"], rendezvous["ports"][0]
+            )
+            await self._async_initialize_engines(alloc, config, workers)
+        except BaseException:
+            await self._async_destroy_group(workers, owner)
+            raise
+        return _EngineGroup(alloc, config, workers, owner)
+
+    async def _async_bind_group(self, group) -> None:
+        alloc, config, workers, owner = (
+            group.alloc,
+            group.config,
+            group.workers,
+            group.rendezvous,
+        )
         await self._async_training_control(
-            "/configure_workers", {"worker_addrs": self._worker_addrs}
+            "/configure_workers", {"worker_addrs": workers}
         )
         self.train_alloc, self._parallel_strategy, self.config = (
             alloc,
             alloc.parallel,
             config,
         )
+        self._worker_addrs, self._engine_rendezvous_owner = workers, owner
+        self._engine_rebuild_ready = True
+
+    async def _async_create_engines(self, alloc: Any, gpu_devices: list[int]) -> None:
+        await self._async_bind_group(
+            await self._async_prepare_group(alloc, gpu_devices)
+        )
         with self._version_lock:
             self._version = 0
-        self._engine_rebuild_ready = True
+
+    def handoff_training_group(self, group, state) -> None:
+        """Commit one PPO step boundary. Keep the old group until restore succeeds."""
+        from areal.infra.rpc.serialization import deserialize_value, serialize_value
+
+        old = _EngineGroup(
+            self.train_alloc,
+            self.config,
+            self._worker_addrs,
+            self._engine_rendezvous_owner,
+        )
+        version = self.get_version()
+        self.hold_training()
+        try:
+            if self._pending_clear_shards:
+                raise RuntimeError(
+                    "Finish previous batch storage cleanup before handing off training"
+                )
+            self.save(state)
+            payload = {"args": serialize_value([state]), "kwargs": serialize_value({})}
+            receipts = run_async_task(
+                self._async_group_state_post, group.workers, "/load", payload
+            )
+            for row in receipts:
+                receipt = deserialize_value(row["result"])
+                if not isinstance(receipt, dict) or receipt.get("version") != version:
+                    raise RuntimeError(
+                        "Restored Actor version differs from the saved PPO step"
+                    )
+            run_async_task(self._async_bind_group, group)
+            self.release_training(allow_detached=True)
+        except BaseException:
+            # The frontend may have accepted configure_workers even if its reply was lost.
+            self.hold_training()
+            run_async_task(self._async_bind_group, old)
+            self.release_training(allow_detached=True)
+            run_async_task(self._async_destroy_group, group.workers, group.rendezvous)
+            raise
+        run_async_task(self._async_destroy_group, old.workers, old.rendezvous)
 
     def connect_engine(
         self,
@@ -1498,6 +1572,7 @@ class GatewayTrainController:
                 lora_name=meta.lora_name,
                 lora_keep_versions=meta.lora_keep_versions,
             )
+        self.rollout.peer_membership_changed = False
         logger.info(
             "WeightUpdateController connected (pair=%s, train=%d, inf=%d)",
             pair_name,
@@ -1560,6 +1635,27 @@ class GatewayTrainController:
     def is_weight_update_connected(self) -> bool:
         return self._weight_update_connected
 
+    def _publish_version(self, version: int):
+        result = self._weight_update_ctrl.update_weights(version=version)
+        if result.status != "ok" or result.version != version:
+            raise RuntimeError(f"Weight publication v{version} failed: {result}")
+        return result
+
+    def publish_to_warming_group(self, meta: Any) -> None:
+        """During cutover the bound targets have never admitted a request."""
+        records = {r.backend_addr: r for r in self.rollout._replicas.values()}
+        if (
+            not self._weight_update_connected
+            or not self._bound_inference_urls
+            or any(
+                records[url].state != "WARMING" for url in self._bound_inference_urls
+            )
+        ):
+            raise RuntimeError(
+                "Cutover publication requires exclusively warming targets"
+            )
+        self._publish_version(meta.version)
+
     def update_weights(self, meta: Any) -> None:
         if self._weight_update_ctrl is None or self.rollout is None:
             raise RuntimeError(
@@ -1569,8 +1665,21 @@ class GatewayTrainController:
             raise ValueError(
                 f"meta.version must be a non-negative integer, got {meta.version}"
             )
+        with self.rollout.publication_lock:
+            if self.rollout.peer_membership_changed:
+                # Refresh the collective before the first PPO publication to new peers.
+                ready, urls, guards = self.rollout.active_homogeneous_replicas()
+                if not ready:
+                    raise RuntimeError("Peer weight publication group is not ready")
+                self.disconnect_engine()
+                self.connect_engine(
+                    self.rollout, meta, inference_urls=urls, inf_guard_addrs=guards
+                )
+            self._update_bound_weights(meta)
+
+    def _update_bound_weights(self, meta: Any) -> None:
         self.rollout.pause_generation()
-        result = self._weight_update_ctrl.update_weights(version=meta.version)
+        result = self._publish_version(meta.version)
         # Publish the version before resuming generation so resumed segments
         # are stamped with the updated weights' version.
         try:

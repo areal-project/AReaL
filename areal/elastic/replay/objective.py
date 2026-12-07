@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 
-"""Unified equivalent GPU-time objective J and physical metric ledger."""
+"""Service, PPO consumption and occupied GPU time for a replay."""
 
 from __future__ import annotations
 
@@ -101,24 +101,17 @@ class TraceLedger:
             ep
             for eid, ep in self.episodes.items()
             if eid not in self.initial_buffer_ids
+            and (eval_horizon is None or ep.offered_at <= eval_horizon)
         ]
-        if eval_horizon is not None:
-            eval_serve_eps = [
-                ep
-                for ep in serving_eps
-                if ep.completed_at is not None
-                or (eval_horizon - ep.offered_at) > self.ttft_slo
-            ]
-        else:
-            eval_serve_eps = serving_eps
-        total = len(eval_serve_eps)
+        total = len(serving_eps)
         v_serve = [
             ep
-            for ep in eval_serve_eps
+            for ep in serving_eps
             if not ep.passed_serving(self.ttft_slo, self.tpot_slo)
         ]
         v_train = sum(ep.stale_dropped for ep in self.episodes.values())
         completed = sum(ep.completed_at is not None for ep in serving_eps)
+        trained = sum(ep.trained for ep in serving_eps)
         train_completed = completed + len(self.initial_buffer_ids)
         total_processed_tokens = sum(
             ep.input_tokens + ep.output_tokens + ep.reprefill_tokens
@@ -126,16 +119,25 @@ class TraceLedger:
         )
         reprefill_tokens = sum(ep.reprefill_tokens for ep in serving_eps)
 
-        n_good = sum(
-            ep.passed_serving(self.ttft_slo, self.tpot_slo) and not ep.stale_dropped
-            for ep in eval_serve_eps
+        hits = [
+            ep for ep in serving_eps if ep.passed_serving(self.ttft_slo, self.tpot_slo)
+        ]
+        served_tokens = sum(ep.output_tokens for ep in hits)
+        good_tokens = sum(ep.output_tokens for ep in hits if ep.trained)
+        trained_tokens = sum(
+            ep.input_tokens + ep.output_tokens
+            for ep in self.episodes.values()
+            if ep.trained
         )
+        duration = self._last_time - self.start_time
         gpu_hours = self.g_used_gpu_seconds / 3600.0
-        goodput_per_gpu_h = n_good / max(1e-6, gpu_hours)
 
         return {
             "episodes_total": total,
             "episodes_completed": completed,
+            "actor_utilization_pct": round(100.0 * trained / completed, 3)
+            if completed
+            else None,
             "serving_slo_pct": round(100.0 * (total - len(v_serve)) / max(1, total), 2),
             "training_retention_pct": round(
                 100.0 * (train_completed - v_train) / max(1, train_completed), 2
@@ -145,7 +147,14 @@ class TraceLedger:
             "v_train_count": v_train,
             "g_used_gpu_s": round(self.g_used_gpu_seconds, 1),
             "gpu_hours": round(gpu_hours, 4),
-            "goodput_per_gpu_h": round(goodput_per_gpu_h, 2),
+            "rollout_output_tps_within_slo": round(served_tokens / duration, 2)
+            if duration
+            else 0.0,
+            "actor_tps": round(trained_tokens / duration, 2) if duration else 0.0,
+            "good_output_tokens": good_tokens,
+            "goodput_per_gpu_h": round(good_tokens / gpu_hours, 2)
+            if gpu_hours
+            else 0.0,
             "peak_gpus": self.peak_gpus_used,
             "transitions": self.transitions_triggered,
             "diagnostics": {

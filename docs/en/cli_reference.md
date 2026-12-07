@@ -1216,13 +1216,14 @@ Refer to Megatron-LM documentation for details.
 
 Online elastic scheduling inputs and shared run directory for PPO.
 
-| Parameter      | Type           | Default      | Description                                                                    |
-| -------------- | -------------- | ------------ | ------------------------------------------------------------------------------ |
-| `run_dir`      | string         | **Required** | Shared directory for online elastic events and snapshots.                      |
-| `catalog`      | string         | **Required** | Root directory of the hardware/model profile catalog.                          |
-| `settings`     | string         | **Required** | Path to the elastic evaluator settings JSON file.                              |
-| `devices`      | list of string | `[]`         | Allocated GPU pool entries in 'node:gpu_id' order for elastic reconfiguration. |
-| `poll_seconds` | float          | `5.0`        | Control-plane polling interval in seconds.                                     |
+| Parameter                  | Type           | Default      | Description                                                                                                                                          |
+| -------------------------- | -------------- | ------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `run_dir`                  | string         | **Required** | Shared directory for online elastic events and snapshots.                                                                                            |
+| `catalog`                  | string         | **Required** | Root directory of the hardware/model profile catalog.                                                                                                |
+| `settings`                 | string         | **Required** | Path to the elastic evaluator settings JSON file.                                                                                                    |
+| `devices`                  | list of string | `[]`         | Allocated GPU pool entries in 'node:gpu_id' order for elastic reconfiguration.                                                                       |
+| `poll_seconds`             | float          | `10.0`       | Control-plane polling interval in seconds.                                                                                                           |
+| `rollout_concurrency_mode` | string         | `"shared"`   | Rollout admission: shared (batch_size × max_staleness across replicas) or per_replica (batch_size per replica). **Choices:** `shared`, `per_replica` |
 
 (section-fp8-engine)=
 

@@ -47,6 +47,11 @@ def main():
         choices=["debug", "info", "warning", "error"],
         help="Log level",
     )
+    parser.add_argument(
+        "--max-concurrent-calls",
+        type=int,
+        help="Shared elastic Rollout admission limit",
+    )
     args, _ = parser.parse_known_args()
 
     from areal.infra.utils.http import (
@@ -68,6 +73,7 @@ def main():
         backend_health_timeout=args.backend_health_timeout,
         routing_strategy=args.routing_strategy,
         log_level=args.log_level,
+        max_concurrent_calls=args.max_concurrent_calls,
     )
 
     import uvicorn
