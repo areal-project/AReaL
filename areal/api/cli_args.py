@@ -3260,13 +3260,15 @@ class AgentConfig:
     )
     tool_call_parser: str = field(
         default="qwen",
-        metadata={"help": "Parser for tool calls in model output."},
+        metadata={
+            "help": "Parser for tool calls in model output (e.g. 'qwen', 'qwen25', 'qwen3_coder', 'qwen4')."
+        },
     )
     tool_call_parser_allow_recovery: bool = field(
         default=True,
         metadata={
             "help": "Allow permissive tool-call parsing (legacy behavior). "
-            "False currently requires tool_call_parser='qwen3_coder': validate "
+            "False currently requires tool_call_parser in ('qwen3_coder', 'qwen4'): validate "
             "the complete XML call structure without tag repairs, partial-call "
             "extraction, or SGLang/vLLM fallback. Invalid tool protocol is "
             "cached as a model interaction and returned as non-retryable "
@@ -3275,7 +3277,9 @@ class AgentConfig:
     )
     reasoning_parser: str = field(
         default="qwen3",
-        metadata={"help": "Parser for reasoning content (<think> tags)."},
+        metadata={
+            "help": "Parser for reasoning content (<think> tags, e.g. 'qwen3', 'qwen4')."
+        },
     )
     chat_template_kwargs: dict[str, Any] = field(
         default_factory=dict,
@@ -3375,13 +3379,13 @@ class AgentConfig:
     def __post_init__(self) -> None:
         if not self.agent_cls_path:
             raise ValueError("agent_cls_path must be a non-empty import path")
-        if (
-            not self.tool_call_parser_allow_recovery
-            and self.tool_call_parser != "qwen3_coder"
+        if not self.tool_call_parser_allow_recovery and self.tool_call_parser not in (
+            "qwen3_coder",
+            "qwen4",
         ):
             raise ValueError(
                 "tool_call_parser_allow_recovery=False requires "
-                "tool_call_parser='qwen3_coder'"
+                "tool_call_parser in ('qwen3_coder', 'qwen4')"
             )
         if len(self.scheduling_spec) != 1:
             raise ValueError(

@@ -52,8 +52,10 @@ def has_frozen_native_qwen_vision(engine: Any) -> bool:
 
 def build_awex_train_info(engine: Any, world_size: int) -> dict[str, Any]:
     """Publish shared metadata without loading another model's AWEX extension."""
+    from areal.engine.core.model import is_qwen4_architecture
+
     info: dict[str, Any] = {"train_world_size": world_size}
-    if engine.hf_config.architectures == ["Qwen4ExpForConditionalGeneration"]:
+    if is_qwen4_architecture(engine.hf_config.architectures):
         from areal.models.mcore.qwen4_exp_awex_binding import actor_frozen_binder
 
         binder = actor_frozen_binder(engine)

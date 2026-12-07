@@ -10,6 +10,8 @@ from typing import Any
 
 import torch.distributed as dist
 
+from areal.engine.core.model import is_qwen4_model
+
 _HF_AUXILIARY_FILES = (
     "tokenizer.json",
     "tokenizer_config.json",
@@ -18,6 +20,12 @@ _HF_AUXILIARY_FILES = (
     "vocab.json",
     "merges.txt",
     "tokenizer.model",
+    "tiktoken.model",
+    "encoding_qwen4.py",
+    "tokenization_qwen4.py",
+    "processing_qwen4.py",
+    "processor_config.json",
+    "configuration.json",
     "generation_config.json",
     "chat_template.jinja",
     "preprocessor_config.json",
@@ -73,7 +81,7 @@ def finalize_mcore_bridge_checkpoint(
         try:
             config = hf_config
             report = {}
-            if hf_config.model_type == "qwen4_exp":
+            if is_qwen4_model(hf_config.model_type):
                 from mcore_bridge.utils.qwen4_exp_checkpoint import (
                     qwen4_exp_export_config,
                     restore_qwen4_exp_fixed_assets,

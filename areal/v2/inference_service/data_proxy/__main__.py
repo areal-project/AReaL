@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 
 import uvicorn
 from pydantic import TypeAdapter
@@ -88,6 +89,11 @@ def main():
         choices=("hf", "concat"),
     )
     parser.add_argument(
+        "--chat-template-kwargs",
+        default="{}",
+        help="JSON-encoded default chat_template_kwargs merged into proxy requests.",
+    )
+    parser.add_argument(
         "--return-routed-experts",
         action="store_true",
     )
@@ -126,6 +132,10 @@ def main():
     if serving_host == "0.0.0.0":
         serving_host = gethostip()
 
+    chat_template_kwargs = json.loads(args.chat_template_kwargs)
+    if not isinstance(chat_template_kwargs, dict):
+        raise ValueError("--chat-template-kwargs must decode to a JSON object")
+
     config = DataProxyConfig(
         host=args.host,
         port=args.port,
@@ -144,6 +154,7 @@ def main():
         reasoning_parser=args.reasoning_parser,
         engine_max_tokens=args.engine_max_tokens,
         chat_template_type=args.chat_template_type,
+        chat_template_kwargs=chat_template_kwargs,
         return_routed_experts=args.return_routed_experts,
         r3_num_moe_layers=args.r3_num_moe_layers,
         r3_topk=args.r3_topk,

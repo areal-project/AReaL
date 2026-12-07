@@ -98,6 +98,9 @@ def _force_reasoning_from_chat_template_kwargs(
         return False
     if chat_template_kwargs.get("enable_thinking") is not None:
         return bool(chat_template_kwargs["enable_thinking"])
+    if chat_template_kwargs.get("reasoning_effort") is not None:
+        effort = str(chat_template_kwargs["reasoning_effort"]).strip().lower()
+        return effort not in ("", "off", "none", "false", "0")
     return str(chat_template_kwargs.get("thinking_option", "")).lower() == "on"
 
 
@@ -1442,9 +1445,17 @@ class AsyncCompletionsWithReward(BaseAsyncCompletions):
         # Call inference engine
         response = await self.engine.agenerate(model_request)
         output_text = self.tokenizer.decode(response.output_tokens_without_stop)
+        is_qwen4_parser = (
+            self.reasoning_parser == "qwen4" or self.tool_call_parser == "qwen4"
+        )
         reasoning_prefilled = (
-            not self.tool_call_parser_allow_recovery
-            and self.tool_call_parser == "qwen3_coder"
+            (
+                is_qwen4_parser
+                or (
+                    not self.tool_call_parser_allow_recovery
+                    and self.tool_call_parser == "qwen3_coder"
+                )
+            )
             and bool(self.reasoning_parser)
             and _prompt_prefills_reasoning(self.tokenizer, prompt_token_ids)
         )
@@ -1938,9 +1949,17 @@ class AsyncResponsesWithReward(BaseAsyncResponses):
         # Call inference engine
         engine_resp = await self.engine.agenerate(model_request)
         output_text = self.tokenizer.decode(engine_resp.output_tokens_without_stop)
+        is_qwen4_parser = (
+            self.reasoning_parser == "qwen4" or self.tool_call_parser == "qwen4"
+        )
         reasoning_prefilled = (
-            not self.tool_call_parser_allow_recovery
-            and self.tool_call_parser == "qwen3_coder"
+            (
+                is_qwen4_parser
+                or (
+                    not self.tool_call_parser_allow_recovery
+                    and self.tool_call_parser == "qwen3_coder"
+                )
+            )
             and bool(self.reasoning_parser)
             and _prompt_prefills_reasoning(self.tokenizer, prompt_token_ids)
         )
@@ -2110,10 +2129,13 @@ class ArealOpenAI(AsyncOpenAI):
         response_validator: ResponseValidator | None = final_response_error,
         **kwargs,
     ):
-        if not tool_call_parser_allow_recovery and tool_call_parser != "qwen3_coder":
+        if not tool_call_parser_allow_recovery and tool_call_parser not in (
+            "qwen3_coder",
+            "qwen4",
+        ):
             raise ValueError(
                 "tool_call_parser_allow_recovery=False requires "
-                "tool_call_parser='qwen3_coder'"
+                "tool_call_parser in ('qwen3_coder', 'qwen4')"
             )
         super().__init__(**kwargs)
         self.engine = engine

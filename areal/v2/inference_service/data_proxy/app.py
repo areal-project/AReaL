@@ -14,8 +14,8 @@ import httpx
 from anthropic.types.message import Message
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.wsgi import WSGIMiddleware
+from fastapi.responses import JSONResponse, StreamingResponse
 from fastapi.responses import Response as RawResponse
-from fastapi.responses import StreamingResponse
 from flask import Flask
 from pydantic import BaseModel
 
@@ -26,6 +26,7 @@ from areal.experimental.openai.anthropic import (
     translate_anthropic_stream,
 )
 from areal.experimental.openai.client import ArealOpenAI
+from areal.experimental.openai.tool_call_parser import InvalidToolCallError
 from areal.experimental.openai.types import (
     InteractionWithTokenLogpReward,
     concat_string_interactions,
@@ -464,6 +465,23 @@ def create_app(config: DataProxyConfig) -> FastAPI:
         logger.info("Data proxy shutting down")
 
     app = FastAPI(title="AReaL Data Proxy", lifespan=lifespan)
+
+    @app.exception_handler(InvalidToolCallError)
+    async def invalid_tool_call_error_response(
+        _request: Request, exc: InvalidToolCallError
+    ) -> JSONResponse:
+        return JSONResponse(
+            status_code=422,
+            content={
+                "type": "error",
+                "error": {
+                    "type": "invalid_request_error",
+                    "code": exc.code,
+                    "message": str(exc),
+                },
+            },
+        )
+
     app.state.prm_runner = None
     _registered_models: dict[str, dict[str, str | None]] = {}
 
@@ -480,6 +498,18 @@ def create_app(config: DataProxyConfig) -> FastAPI:
         is_streaming = bool(kwargs.get("stream", False))
         kwargs.setdefault("temperature", 1.0)
         kwargs.setdefault("top_p", 1.0)
+        if config.chat_template_kwargs:
+            extra_body = kwargs.get("extra_body")
+            extra_body = dict(extra_body) if isinstance(extra_body, dict) else {}
+            merged_template_kwargs = dict(config.chat_template_kwargs)
+            flat_template = kwargs.pop("chat_template_kwargs", None)
+            if isinstance(flat_template, dict):
+                merged_template_kwargs.update(flat_template)
+            nested_template = extra_body.get("chat_template_kwargs")
+            if isinstance(nested_template, dict):
+                merged_template_kwargs.update(nested_template)
+            extra_body["chat_template_kwargs"] = merged_template_kwargs
+            kwargs["extra_body"] = extra_body
         areal_cache = session.active_completions if session is not None else None
         # Cache ownership comes from authenticated session creation, never from
         # the request body. Text-only and ungrouped requests keep the old path.
@@ -504,6 +534,8 @@ def create_app(config: DataProxyConfig) -> FastAPI:
                 areal_cache=areal_cache,
                 **kwargs,
             )
+        except InvalidToolCallError:
+            raise
         except ValueError as exc:
             raise HTTPException(status_code=500, detail=str(exc)) from exc
         except Exception as exc:

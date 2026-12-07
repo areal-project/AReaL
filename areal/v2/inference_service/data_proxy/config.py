@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 from dataclasses import dataclass, field
+from typing import Any
 
 from areal.api.cli_args import PRMConfig
 
@@ -30,6 +31,7 @@ class DataProxyConfig:
     reasoning_parser: str = "qwen3"
     engine_max_tokens: int | None = None
     chat_template_type: str = "hf"
+    chat_template_kwargs: dict[str, Any] = field(default_factory=dict)
 
     # Internal R3 / native router replay parameters.
     return_routed_experts: bool = False

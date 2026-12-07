@@ -331,7 +331,9 @@ class AwexSchedulerPlugin:
                 "model",
                 None,
             )
-            if type(model).__name__ == "Qwen4ExpForConditionalGeneration":
+            from areal.engine.core.model import QWEN4_ARCHITECTURES
+
+            if type(model).__name__ in QWEN4_ARCHITECTURES:
                 self._require_receiver().prepare_frozen_weights(meta_server_addr)
             self._start_background_worker(meta_server_addr)
             self._patch_event_loop()

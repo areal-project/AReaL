@@ -13,9 +13,17 @@ from openai.types.chat.chat_completion_message_function_tool_call import (
 )
 from openai.types.responses.response_function_tool_call import ResponseFunctionToolCall
 
+from areal.experimental.openai.qwen4_parser import (
+    Qwen4ReasoningParser,
+    Qwen4ToolCallParser,
+)
 from areal.utils import logging
 
 logger = logging.getLogger("ToolCallParser")
+
+_QWEN4_REASONING_PARSER = Qwen4ReasoningParser()
+_QWEN4_TOOL_CALL_PARSER = Qwen4ToolCallParser(_QWEN4_REASONING_PARSER)
+_STRICT_TOOL_CALL_PARSERS = ("qwen3_coder", "qwen4")
 
 
 def split_reasoning(
@@ -26,6 +34,23 @@ def split_reasoning(
     """Split model reasoning while preserving the generic fallback contract."""
     if not reasoning_parser or not text:
         return "", text
+    if reasoning_parser == "qwen4":
+        try:
+            from sglang.srt.parser.reasoning_parser import ReasoningParser
+
+            if force_reasoning is not None:
+                parser = ReasoningParser(
+                    model_type=reasoning_parser,
+                    stream_reasoning=False,
+                    force_reasoning=force_reasoning,
+                )
+                reasoning_text, normal_text = parser.parse_non_stream(text)
+                return reasoning_text or "", normal_text or ""
+        except (ImportError, KeyError, ValueError):
+            pass
+        return _QWEN4_REASONING_PARSER.parse_non_stream(
+            text, force_reasoning=force_reasoning
+        )
     try:
         from sglang.srt.parser.reasoning_parser import ReasoningParser
     except ImportError:
@@ -484,6 +509,7 @@ def _process_tool_calls_sglang(
     reasoning_parser: str | None,
     finish_reason: str,
     use_responses: bool = False,
+    reasoning_prefilled: bool = False,
 ) -> tuple[
     list[ChatCompletionMessageFunctionToolCall | ResponseFunctionToolCall] | None,
     str,
@@ -533,22 +559,27 @@ def _process_tool_calls_sglang(
     # extraction. Tool-call parsing is independent of reasoning parsing and
     # must still work on the complete model output in that mode.
     if reasoning_parser:
-        try:
-            reasoning_parser_p = ReasoningParser(reasoning_parser)
-        except (KeyError, ValueError) as e:
-            raise ValueError(
-                "Invalid rollout.openai.reasoning_parser="
-                f"{reasoning_parser!r} while using tool_call_parser="
-                f"{tool_call_parser!r}: {e}. Use a supported SGLang model type "
-                "such as 'qwen3', or leave reasoning_parser empty to disable "
-                "reasoning extraction."
-            ) from e
+        if reasoning_parser == "qwen4":
+            reasoning_text, content_text = _QWEN4_REASONING_PARSER.split_raw_prefix(
+                text, reasoning_prefilled=reasoning_prefilled
+            )
+        else:
+            try:
+                reasoning_parser_p = ReasoningParser(reasoning_parser)
+            except (KeyError, ValueError) as e:
+                raise ValueError(
+                    "Invalid rollout.openai.reasoning_parser="
+                    f"{reasoning_parser!r} while using tool_call_parser="
+                    f"{tool_call_parser!r}: {e}. Use a supported SGLang model type "
+                    "such as 'qwen3' or 'qwen4', or leave reasoning_parser empty to "
+                    "disable reasoning extraction."
+                ) from e
 
-        reasoning_text, content_text = _detect_think_and_return_ori_think(
-            text,
-            reasoning_parser_p.detector.think_start_token,
-            reasoning_parser_p.detector.think_end_token,
-        )
+            reasoning_text, content_text = _detect_think_and_return_ori_think(
+                text,
+                reasoning_parser_p.detector.think_start_token,
+                reasoning_parser_p.detector.think_end_token,
+            )
     else:
         reasoning_text, content_text = "", text
 
@@ -726,11 +757,30 @@ def process_tool_calls(
     prompt, so strict Qwen parsing can ignore protocol examples in thinking.
     """
     if not tool_call_parser_allow_recovery:
-        if tool_call_parser != "qwen3_coder":
+        if tool_call_parser not in _STRICT_TOOL_CALL_PARSERS:
             raise ValueError(
                 "tool_call_parser_allow_recovery=False requires "
-                "tool_call_parser='qwen3_coder'"
+                "tool_call_parser in ('qwen3_coder', 'qwen4')"
             )
+        if tool_call_parser == "qwen4":
+            parsed = _QWEN4_TOOL_CALL_PARSER.parse(
+                text,
+                tools,
+                finish_reason,
+                use_responses=use_responses,
+                allow_recovery=False,
+                reasoning_prefilled=reasoning_prefilled,
+                build_tool_call=_build_tool_call,
+            )
+            tool_calls, _, _ = parsed
+            if tool_calls is None and (
+                _QWEN4_TOOL_CALL_PARSER.has_tool_protocol(
+                    text, reasoning_prefilled=reasoning_prefilled
+                )
+                or finish_reason in {"tool_call", "tool_calls", "tool_use"}
+            ):
+                raise InvalidToolCallError(InvalidToolCallError.message)
+            return parsed
         parsed = _process_tool_calls_qwen3_coder_no_recovery(
             text,
             tools,
@@ -747,6 +797,30 @@ def process_tool_calls(
         ):
             raise InvalidToolCallError(InvalidToolCallError.message)
         return parsed
+    if tool_call_parser == "qwen4":
+        tool_calls, output_text, parsed_finish_reason = _QWEN4_TOOL_CALL_PARSER.parse(
+            text,
+            tools,
+            finish_reason,
+            use_responses=use_responses,
+            allow_recovery=True,
+            reasoning_prefilled=reasoning_prefilled,
+            build_tool_call=_build_tool_call,
+        )
+        if tool_calls is not None:
+            return tool_calls, output_text, parsed_finish_reason
+        try:
+            return _process_tool_calls_sglang(
+                text,
+                tools,
+                tool_call_parser,
+                reasoning_parser,
+                finish_reason,
+                use_responses,
+                reasoning_prefilled=reasoning_prefilled,
+            )
+        except (ModuleNotFoundError, ValueError):
+            return None, text, finish_reason
     if tool_call_parser == "qwen3_coder":
         tool_calls, output_text, finish_reason = _process_tool_calls_qwen3_coder_xml(
             text,

@@ -13,23 +13,43 @@ _VISION_KEYS = (
 )
 
 
-def require_qwen4_exp_vision_runtime() -> type[Any]:
+def require_qwen4_exp_vision_runtime(model_type: str | None = None) -> type[Any]:
     """Fail before model allocation if the runtime cannot construct vision mRoPE."""
-    try:
-        from transformers.models.qwen4_exp.modeling_qwen4_exp import Qwen4ExpModel
-    except ImportError as exc:
+    candidates: tuple[tuple[str, str], ...] = (
+        ("transformers.models.qwen4_exp.modeling_qwen4_exp", "Qwen4ExpModel"),
+    )
+    if model_type == "qwen4_moe":
+        candidates = (
+            ("transformers.models.qwen4_moe.modeling_qwen4_moe", "Qwen4MoeModel"),
+            *candidates,
+        )
+
+    model_cls: type[Any] | None = None
+    last_exc: ImportError | None = None
+    for module_name, class_name in candidates:
+        try:
+            module = __import__(module_name, fromlist=[class_name])
+            model_cls = getattr(module, class_name)
+            break
+        except (ImportError, AttributeError) as exc:
+            if isinstance(exc, ImportError):
+                last_exc = exc
+            continue
+
+    if model_cls is None:
         raise RuntimeError(
-            "Qwen4Exp vision requires a Transformers runtime with "
-            "Qwen4ExpModel.get_rope_index and get_vision_position_ids "
-            "(validated with Transformers 5.16.1). The standard locked "
+            "Qwen4 vision requires a Transformers runtime with "
+            "Qwen4MoeModel/Qwen4ExpModel get_rope_index and "
+            "get_vision_position_ids (validated with Transformers >= 5.16.1 "
+            "for qwen4_exp and >= 5.26.0 for qwen4_moe). The standard locked "
             "5.3.0/5.7.0 environments do not support this model."
-        ) from exc
+        ) from last_exc
     if not all(
-        callable(getattr(Qwen4ExpModel, name, None))
+        callable(getattr(model_cls, name, None))
         for name in ("get_rope_index", "get_vision_position_ids")
     ):
-        raise RuntimeError("Qwen4Exp vision runtime lacks required mRoPE methods.")
-    return Qwen4ExpModel
+        raise RuntimeError("Qwen4 vision runtime lacks required mRoPE methods.")
+    return model_cls
 
 
 def install_qwen4_exp_visual_token_mask(model: torch.nn.Module) -> None:
@@ -222,7 +242,9 @@ def prepare_qwen4_exp_mrope_inputs(
                     f"Sample {index} {grid_key} does not match modality token groups."
                 )
 
-    Qwen4ExpModel = require_qwen4_exp_vision_runtime()
+    Qwen4ExpModel = require_qwen4_exp_vision_runtime(
+        getattr(hf_config, "model_type", None)
+    )
     context = SimpleNamespace(config=hf_config)
     context.get_vision_position_ids = MethodType(
         Qwen4ExpModel.get_vision_position_ids, context

@@ -435,6 +435,22 @@ class AwexSGLangAdapter(AwexInferenceAdapter):
         dp_size = int(getattr(server_args, "dp_size", model_context["dp_size"]))
         ep_size = int(getattr(server_args, "ep_size", 1))
 
+        converter_context: dict[str, Any] = {
+            "engine_name": "sglang",
+            "infer_atten_tp_size": int(model_context["attn_tp_size"]),
+            "hf_config": self._serialize_awex_hf_config(),
+            "router_dtype": _normalize_router_dtype(
+                _get_router_dtype(self._get_model().config)
+            ),
+            "device_backend": current_platform.device_type,
+        }
+        if self._legacy_engine_rank is None:
+            frozen_contract = self._ensure_v2_qwen4_frozen_contract()
+            if frozen_contract is not None:
+                converter_context["qwen4_exp_frozen_contract"] = (
+                    frozen_contract.to_dict()
+                )
+
         return {
             "world_size": int(model_context["world_size"]),
             "tp_size": tp_size,
@@ -442,15 +458,7 @@ class AwexSGLangAdapter(AwexInferenceAdapter):
             "dp_size": dp_size,
             "ep_size": ep_size,
             "num_engines": self._legacy_num_infer_engines or 1,
-            "converter_context": {
-                "engine_name": "sglang",
-                "infer_atten_tp_size": int(model_context["attn_tp_size"]),
-                "hf_config": self._serialize_awex_hf_config(),
-                "router_dtype": _normalize_router_dtype(
-                    _get_router_dtype(self._get_model().config)
-                ),
-                "device_backend": current_platform.device_type,
-            },
+            "converter_context": converter_context,
         }
 
     def get_parallelism(self) -> dict:
@@ -698,10 +706,13 @@ class AwexSGLangAdapter(AwexInferenceAdapter):
     def _bind_qwen4_frozen_contract(self, timeout_s: float) -> None:
         from pathlib import Path
 
-        from awex.models.qwen4_exp import register_qwen4_exp_awex
         from sglang.srt.managers.scheduler_components import weight_updater
 
-        from areal.models.mcore.qwen4_exp_awex_binding import SglangFrozenBinder
+        from areal.engine.core.model import QWEN4_ARCHITECTURES
+        from areal.models.mcore.qwen4_exp_awex_binding import (
+            SglangFrozenBinder,
+            register_qwen4_awex,
+        )
         from areal.models.mcore.qwen4_exp_awex_contract import FrozenCheckpoint
 
         train_info = self._legacy_meta_server_client.get_object(
@@ -732,18 +743,67 @@ class AwexSGLangAdapter(AwexInferenceAdapter):
             self._get_model, contract, weight_updater, checkpoint, proof
         )
         binder.verify_loaded()
-        register_qwen4_exp_awex(sglang_binder=binder)
+        # SGLang may normalize Qwen4MoeForConditionalGeneration onto the
+        # Qwen4ExpForConditionalGeneration runtime class. Register every
+        # active Qwen4 architecture name so AWEX resolves the bound converter
+        # regardless of which architecture key the inference config reports.
+        architectures_to_register = {checkpoint.architecture}
+        runtime_arch = type(self._get_model()).__name__
+        if runtime_arch in QWEN4_ARCHITECTURES:
+            architectures_to_register.add(runtime_arch)
+        for architecture in sorted(architectures_to_register):
+            register_qwen4_awex(architecture, sglang_binder=binder)
         self._qwen4_frozen_contract = contract
         self._qwen4_frozen_binder = binder
 
+    def _ensure_v2_qwen4_frozen_contract(self):
+        """Bind Qwen4 frozen PLE/visual contract on the v2 (gateway-driven) path."""
+        from pathlib import Path
+
+        from areal.engine.core.model import QWEN4_ARCHITECTURES
+
+        model = self._get_model()
+        runtime_arch = type(model).__name__
+        if runtime_arch not in QWEN4_ARCHITECTURES:
+            return None
+        if self._qwen4_frozen_contract is not None:
+            return self._qwen4_frozen_contract
+
+        from sglang.srt.managers.scheduler_components import weight_updater
+
+        from areal.models.mcore.qwen4_exp_awex_binding import (
+            SglangFrozenBinder,
+            register_qwen4_awex,
+        )
+        from areal.models.mcore.qwen4_exp_awex_contract import FrozenCheckpoint
+
+        language_model_only = bool(getattr(model.config, "language_model_only", False))
+        checkpoint = FrozenCheckpoint(
+            Path(self._scheduler.server_args.model_path),
+            language_model_only,
+        )
+        contract = checkpoint.contract
+        binder = SglangFrozenBinder(
+            self._get_model, contract, weight_updater, checkpoint, expected_proof=None
+        )
+        binder.verify_loaded()
+        architectures_to_register = {checkpoint.architecture, runtime_arch}
+        for architecture in sorted(architectures_to_register):
+            register_qwen4_awex(architecture, sglang_binder=binder)
+        self._qwen4_frozen_contract = contract
+        self._qwen4_frozen_binder = binder
+        return contract
+
     def _get_legacy_weight_metadata(self):
+        from areal.engine.core.model import QWEN4_ARCHITECTURES
+
         if self._legacy_engine_rank is None:
             raise RuntimeError("Legacy SGLang AWEX adapter is not initialized")
         if (
-            type(self._get_model()).__name__ == "Qwen4ExpForConditionalGeneration"
+            type(self._get_model()).__name__ in QWEN4_ARCHITECTURES
             and self._qwen4_frozen_binder is None
         ):
-            raise RuntimeError("Qwen4Exp metadata requires matching frozen contracts")
+            raise RuntimeError("Qwen4 metadata requires matching frozen contracts")
         if self._legacy_infer_params_meta is None:
             fp8_policy = self._configure_qwen35_fp8()
             self._legacy_infer_params_meta = self._build_legacy_instance_params_meta()
@@ -797,6 +857,7 @@ class AwexSGLangAdapter(AwexInferenceAdapter):
                 f"{self._parameter_layout}, got {parameter_layout}"
             )
         self._parameter_layout = parameter_layout
+        self._ensure_v2_qwen4_frozen_contract()
         fp8_policy = self._configure_qwen35_fp8()
         if fp8_policy is not None and parameter_layout != "awex":
             raise ValueError("Qwen3.5 FP8 requires the native AWEX parameter layout")
@@ -1199,7 +1260,9 @@ class AwexSGLangAdapter(AwexInferenceAdapter):
 
         host, port = meta_server_addr.rsplit(":", 1)
         self._legacy_meta_server_client = MetaServerClient(host, int(port))
-        if type(self._get_model()).__name__ == "Qwen4ExpForConditionalGeneration":
+        from areal.engine.core.model import QWEN4_ARCHITECTURES
+
+        if type(self._get_model()).__name__ in QWEN4_ARCHITECTURES:
             self._bind_qwen4_frozen_contract(timeout_s)
         self._get_legacy_weight_metadata()
 

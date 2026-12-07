@@ -72,6 +72,8 @@ from areal.engine.core.model import (
     SequencePackingMode,
     disable_dropout_in_model,
     is_qwen3_5_model,
+    is_qwen4_architecture,
+    is_qwen4_model,
     is_valid_vision_model,
     lang_config,
     requires_padded_seq,
@@ -1203,9 +1205,9 @@ class MegatronEngine(TrainEngine):
     def connect_engine(self, engine: InferenceEngine, meta: WeightUpdateMeta):
         if self.bridge_cls == "mcore-bridge":
             if meta.type == "awex":
-                if self.hf_config.architectures != ["Qwen4ExpForConditionalGeneration"]:
+                if not is_qwen4_architecture(self.hf_config.architectures):
                     raise NotImplementedError(
-                        "mcore-bridge AWEX requires the explicit Qwen4Exp adapter."
+                        "mcore-bridge AWEX requires the explicit Qwen4 adapter."
                     )
                 from areal.models.mcore.qwen4_exp_awex_binding import (
                     actor_frozen_binder,
@@ -1553,9 +1555,8 @@ class MegatronEngine(TrainEngine):
         tf_config = getattr(self, "tf_config", None)
         if not (
             self.bridge_cls == "mcore-bridge"
-            and getattr(hf_config, "model_type", None) == "qwen4_exp"
-            and getattr(hf_config, "architectures", None)
-            == ["Qwen4ExpForConditionalGeneration"]
+            and is_qwen4_model(getattr(hf_config, "model_type", None))
+            and is_qwen4_architecture(getattr(hf_config, "architectures", None))
             and self.sequence_packing_mode == SequencePackingMode.WRAPPER_THD
             and getattr(tf_config, "cp_partition_mode", "zigzag") == "zigzag"
             and getattr(tf_config, "moe_enable_routing_replay", False)
@@ -2078,7 +2079,7 @@ class MegatronEngine(TrainEngine):
             qwen4_wrapper_thd = (
                 self.bridge_cls == "mcore-bridge"
                 and self.sequence_packing_mode == SequencePackingMode.WRAPPER_THD
-                and self.hf_config.architectures == ["Qwen4ExpForConditionalGeneration"]
+                and is_qwen4_architecture(self.hf_config.architectures)
             )
             qwen35_model_thd = self.use_model_packed_seq and is_qwen3_5_model(
                 self.hf_config.model_type
@@ -3073,9 +3074,8 @@ class MegatronEngine(TrainEngine):
         )
 
         optimizer_kwargs = {}
-        if (
-            self.bridge_cls == "mcore-bridge"
-            and self.hf_config.model_type == "qwen4_exp"
+        if self.bridge_cls == "mcore-bridge" and is_qwen4_model(
+            self.hf_config.model_type
         ):
             from areal.models.mcore.mcore_bridge_adapter import (
                 qwen4_exp_optimizer_overrides,
@@ -4036,9 +4036,8 @@ class MegatronEngine(TrainEngine):
             # the original dense batch avoids retaining a third CPU copy.
             mb_list.data = {}
             return mb_list
-        if (
-            self.bridge_cls == "mcore-bridge"
-            and self.hf_config.model_type == "qwen4_exp"
+        if self.bridge_cls == "mcore-bridge" and is_qwen4_model(
+            self.hf_config.model_type
         ):
             from areal.engine.megatron_utils.qwen4_exp_mrope import (
                 prepare_qwen4_exp_mrope_inputs,

@@ -18,6 +18,8 @@ from awex.models.qwen4_exp_contract import Qwen4ExpFrozenContract
 from safetensors import safe_open
 from torch import nn
 
+from areal.engine.core.model import is_qwen4_architecture
+
 _PLE = re.compile(
     r"model\.language_model\.layers\.(\d+)\.ple\.ple_embedding"
     r"\.ngram_embedding\.shard_(\d+)\.weight"
@@ -29,8 +31,9 @@ class FrozenCheckpoint:
     def __init__(self, directory: Path, language_model_only: bool):
         self.directory = directory
         config = json.loads((directory / "config.json").read_text())
-        if config.get("architectures") != ["Qwen4ExpForConditionalGeneration"]:
-            raise ValueError("Frozen checkpoint requires Qwen4Exp")
+        if not is_qwen4_architecture(config.get("architectures")):
+            raise ValueError("Frozen checkpoint requires Qwen4Exp or Qwen4Moe")
+        self.architecture: str = config["architectures"][0]
         self.weight_map = json.loads(
             (directory / "model.safetensors.index.json").read_text()
         )["weight_map"]

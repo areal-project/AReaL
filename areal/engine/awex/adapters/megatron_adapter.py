@@ -122,10 +122,9 @@ class AwexMegatronAdapter(AwexTrainingAdapter):
         if not addr:
             return
         from areal.engine.awex.metadata import build_awex_train_info
+        from areal.engine.core.model import is_qwen4_architecture
 
-        is_qwen = self._engine.hf_config.architectures == [
-            "Qwen4ExpForConditionalGeneration"
-        ]
+        is_qwen = is_qwen4_architecture(self._engine.hf_config.architectures)
         rank = dist.get_rank() if dist.is_initialized() else 0
         world = dist.get_world_size() if dist.is_initialized() else 1
         if rank != 0 and not is_qwen:
@@ -214,10 +213,13 @@ class AwexMegatronAdapter(AwexTrainingAdapter):
                     )
                 Qwen35FP8Policy.register_awex()
 
-        if self._engine.hf_config.architectures == ["Qwen4ExpForConditionalGeneration"]:
-            from awex.models.qwen4_exp import register_qwen4_exp_awex
+        from areal.engine.core.model import is_qwen4_architecture
 
-            from areal.models.mcore.qwen4_exp_awex_binding import actor_frozen_binder
+        if is_qwen4_architecture(self._engine.hf_config.architectures):
+            from areal.models.mcore.qwen4_exp_awex_binding import (
+                actor_frozen_binder,
+                register_qwen4_awex,
+            )
 
             binder = actor_frozen_binder(self._engine)
             if infer_conf.get("qwen4_exp_frozen_contract") != binder.contract.to_dict():
@@ -225,7 +227,9 @@ class AwexMegatronAdapter(AwexTrainingAdapter):
                     "Inference did not confirm the training frozen contract"
                 )
             self._qwen4_frozen_binder = binder
-            register_qwen4_exp_awex(mcore_binder=binder)
+            register_qwen4_awex(
+                self._engine.hf_config.architectures[0], mcore_binder=binder
+            )
 
         class _EngineShim:
             def __init__(self, engine: MegatronEngine):
@@ -729,11 +733,11 @@ class AwexMegatronAdapter(AwexTrainingAdapter):
 
         if self._weight_converter is None or self._rank_info is None:
             raise RuntimeError("AWEX Megatron converter is not configured")
-        if self._engine.hf_config.architectures == ["Qwen4ExpForConditionalGeneration"]:
+        from areal.engine.core.model import is_qwen4_architecture
+
+        if is_qwen4_architecture(self._engine.hf_config.architectures):
             if getattr(self, "_qwen4_frozen_binder", None) is None:
-                raise RuntimeError(
-                    "Qwen4Exp weight conversion has no validated binding"
-                )
+                raise RuntimeError("Qwen4 weight conversion has no validated binding")
             self._weight_converter.refresh_frozen_contract()
 
         overrides = theta_by_id if theta_by_id is not None else {}

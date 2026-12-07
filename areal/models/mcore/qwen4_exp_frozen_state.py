@@ -12,10 +12,12 @@ from typing import Any
 import torch
 from torch import nn
 
+from areal.engine.core.model import QWEN4_ARCHITECTURES
+
 
 def _visual_parameters(model: nn.Module) -> dict[str, nn.Parameter]:
-    if type(model).__name__ != "Qwen4ExpForConditionalGeneration":
-        raise TypeError("Frozen visual state requires a Qwen4Exp inference model")
+    if type(model).__name__ not in QWEN4_ARCHITECTURES:
+        raise TypeError("Frozen visual state requires a Qwen4 inference model")
     parameters = {
         name: parameter
         for name, parameter in model.named_parameters()
@@ -67,14 +69,14 @@ def install_static_state_hooks(weight_updater: ModuleType) -> None:
 
     def export_state(model: nn.Module) -> dict[str, Any]:
         state = original_export(model)
-        if type(model).__name__ == "Qwen4ExpForConditionalGeneration":
+        if type(model).__name__ in QWEN4_ARCHITECTURES:
             if key in state:
                 raise ValueError("Duplicate Qwen4Exp frozen visual state")
             state[key] = snapshot_visual_parameters(model)
         return state
 
     def import_state(model: nn.Module, state: dict[str, Any]) -> None:
-        is_qwen4_exp = type(model).__name__ == "Qwen4ExpForConditionalGeneration"
+        is_qwen4_exp = type(model).__name__ in QWEN4_ARCHITECTURES
         if is_qwen4_exp and key not in state:
             raise ValueError("Qwen4Exp visual state was not saved before release")
         original_import(model, state)
