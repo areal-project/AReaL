@@ -15,6 +15,7 @@ from importlib.metadata import PackageNotFoundError, version
 from typing import Any
 
 from areal.utils import logging
+from areal.v2.inference_service.sglang._weight_updater_proxy import WeightUpdaterProxy
 
 logger = logging.getLogger("SGLangMTPBridge")
 
@@ -168,6 +169,13 @@ class MTPDistributedWeightUpdateBridge:
                 "skip MTP updates."
             )
 
+        if getattr(target_runner, "weight_updater", None) is None:
+            raise RuntimeError(
+                "Built-in MTP speculative decoding is enabled, but SGLang's "
+                "target WeightUpdater could not be found; refusing to install "
+                "the distributed MTP update bridge."
+            )
+
         if getattr(target_runner, _BOUND_MARKER, False):
             return
 
@@ -180,6 +188,8 @@ class MTPDistributedWeightUpdateBridge:
 
     @staticmethod
     def _bind_model_runner(target_runner: Any, draft_runner: Any) -> None:
+        updater = target_runner.weight_updater
+
         def _update_weights_from_distributed(
             names,
             dtypes,
@@ -235,6 +245,10 @@ class MTPDistributedWeightUpdateBridge:
                 logger.error(message, exc_info=True)
                 return False, message
 
-        target_runner.weight_updater.update_weights_from_distributed = (
-            _update_weights_from_distributed
+        # SGLang 0.5.20's WeightUpdater is a frozen slotted dataclass, so
+        # replace target_runner.weight_updater with a delegating proxy instead
+        # of mutating attributes on the updater instance.
+        target_runner.weight_updater = WeightUpdaterProxy(
+            updater,
+            update_weights_from_distributed=_update_weights_from_distributed,
         )

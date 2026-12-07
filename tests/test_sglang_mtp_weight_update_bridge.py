@@ -2,7 +2,9 @@
 
 """Unit tests for SGLang distributed MTP weight updates."""
 
+from dataclasses import dataclass, field
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 
@@ -12,14 +14,28 @@ from areal.v2.inference_service.sglang.mtp_weight_update_bridge import (
 )
 
 
+@dataclass(frozen=True, slots=True, kw_only=True)
+class _FrozenWeightUpdater:
+    """Match SGLang 0.5.20's frozen slotted WeightUpdater contract."""
+
+    _tensor_updater: Any
+    _model_update_group: dict[str, Any] = field(default_factory=dict)
+
+    def update_weights_from_tensor(self, named_tensors, load_format=None):
+        return self._tensor_updater(named_tensors, load_format=load_format)
+
+    def update_weights_from_distributed(
+        self, names, dtypes, shapes, group_name, load_format=None
+    ):
+        return False, "original_distributed_update"
+
+
 class _RecordingRunner:
     def __init__(self):
         self.calls = []
         self.result = (True, "Success")
-        self.weight_updater = SimpleNamespace(
-            update_weights_from_tensor=self.update_weights_from_tensor,
-            update_weights_from_distributed=object(),
-            _model_update_group={},
+        self.weight_updater = _FrozenWeightUpdater(
+            _tensor_updater=self.update_weights_from_tensor,
         )
 
     def update_weights_from_tensor(self, named_tensors, load_format=None):
@@ -46,24 +62,23 @@ def _make_scheduler(draft_runner=None, *, spec_v2=True):
 def test_bridge_non_nextn_keeps_original_update(monkeypatch):
     """Non-NEXTN inference must retain SGLang's original update path."""
     scheduler, target_runner, _ = _make_scheduler()
-    original_update = object()
-    target_runner.weight_updater.update_weights_from_distributed = original_update
+    original_updater = target_runner.weight_updater
     monkeypatch.setattr(bridge_mod, "_sglang_version", lambda: "unexpected")
 
     MTPDistributedWeightUpdateBridge(
         scheduler, SimpleNamespace(speculative_algorithm=None)
     ).bind()
 
-    assert (
-        target_runner.weight_updater.update_weights_from_distributed is original_update
-    )
+    assert target_runner.weight_updater is original_updater
+    assert target_runner.weight_updater.update_weights_from_distributed(
+        [], [], [], "g"
+    ) == (False, "original_distributed_update")
 
 
 def test_bridge_nextn_does_not_require_model_type(monkeypatch):
     """NEXTN routing must be enabled without inspecting model metadata."""
     scheduler, target_runner, _ = _make_scheduler()
-    original_update = object()
-    target_runner.weight_updater.update_weights_from_distributed = original_update
+    original_updater = target_runner.weight_updater
     monkeypatch.setattr(
         bridge_mod, "_sglang_version", lambda: bridge_mod._SUPPORTED_SGLANG_VERSION
     )
@@ -72,10 +87,11 @@ def test_bridge_nextn_does_not_require_model_type(monkeypatch):
         scheduler, SimpleNamespace(speculative_algorithm="NEXTN")
     ).bind()
 
+    assert target_runner.weight_updater is not original_updater
     assert callable(target_runner.weight_updater.update_weights_from_distributed)
     assert (
-        target_runner.weight_updater.update_weights_from_distributed
-        is not original_update
+        target_runner.weight_updater._model_update_group
+        is original_updater._model_update_group
     )
 
 
@@ -85,8 +101,7 @@ def test_bridge_runtime_eagle_binds_builtin_mtp_for_both_spec_versions(
 ):
     """Normalized NEXTN must find the draft runner in spec v1 and v2."""
     scheduler, target_runner, _ = _make_scheduler(spec_v2=spec_v2)
-    original_update = object()
-    target_runner.weight_updater.update_weights_from_distributed = original_update
+    original_updater = target_runner.weight_updater
     monkeypatch.setattr(
         bridge_mod, "_sglang_version", lambda: bridge_mod._SUPPORTED_SGLANG_VERSION
     )
@@ -99,18 +114,14 @@ def test_bridge_runtime_eagle_binds_builtin_mtp_for_both_spec_versions(
         ),
     ).bind()
 
+    assert target_runner.weight_updater is not original_updater
     assert callable(target_runner.weight_updater.update_weights_from_distributed)
-    assert (
-        target_runner.weight_updater.update_weights_from_distributed
-        is not original_update
-    )
 
 
 def test_bridge_external_eagle_keeps_original_update(monkeypatch):
     """An external EAGLE draft model must not use the built-in MTP bridge."""
     scheduler, target_runner, _ = _make_scheduler()
-    original_update = object()
-    target_runner.weight_updater.update_weights_from_distributed = original_update
+    original_updater = target_runner.weight_updater
     monkeypatch.setattr(bridge_mod, "_sglang_version", lambda: "unexpected")
 
     MTPDistributedWeightUpdateBridge(
@@ -121,9 +132,7 @@ def test_bridge_external_eagle_keeps_original_update(monkeypatch):
         ),
     ).bind()
 
-    assert (
-        target_runner.weight_updater.update_weights_from_distributed is original_update
-    )
+    assert target_runner.weight_updater is original_updater
 
 
 def test_bridge_rejects_unvalidated_sglang_version(monkeypatch):
