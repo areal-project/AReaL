@@ -2,12 +2,14 @@
 """Optional workflow policy for replaying a logical rollout group."""
 
 import asyncio
+import errno
 import json
+import time
 from abc import ABC, abstractmethod
 from collections.abc import Awaitable, Callable
 from contextlib import AbstractContextManager, ExitStack
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeVar
 
 from areal.utils.dynamic_import import import_from_string
 
@@ -68,17 +70,43 @@ def replay_progress_path(clock: str, task_id: int, is_eval: bool) -> Path:
     return Path(clock).with_name(f"replay-{'eval' if is_eval else 'train'}-{task_id}")
 
 
+T = TypeVar("T")
+
+
+def _read_with_estale_retry(read: Callable[[], T]) -> T | None:
+    estale = getattr(errno, "ESTALE", None)
+    try:
+        for attempt in range(7):
+            try:
+                return read()
+            except OSError as exc:
+                if estale is None or exc.errno != estale:
+                    raise
+                time.sleep(0.01 * (attempt + 1))
+        return read()
+    except FileNotFoundError:
+        return None
+
+
+def read_recovery_state(path: str | Path) -> dict[str, Any] | None:
+    """Read atomically published recovery state, retrying stale handles."""
+    contents = _read_with_estale_retry(Path(path).read_text)
+    if contents is None:
+        return None
+    state = json.loads(contents)
+    if not isinstance(state, dict):
+        raise TypeError("Recovery state must be a JSON object")
+    return state
+
+
 def recovery_clock(path: str, progress_path: Path) -> tuple[int, bool, int]:
     """Read the atomically published generation and outage flag."""
     try:
-        state = json.loads(Path(path).read_text())
-        try:
-            progress = progress_path.stat().st_mtime_ns
-        except FileNotFoundError:
-            progress = 0
-        return state["generation"], state["paused"], progress
-    except FileNotFoundError:
-        return 0, False, 0
+        state = read_recovery_state(path)
+        if state is None:
+            return 0, False, 0
+        progress = _read_with_estale_retry(lambda: progress_path.stat().st_mtime_ns)
+        return state["generation"], state["paused"], progress or 0
     except (OSError, ValueError, KeyError, TypeError) as exc:
         raise RecoveryClockError("Could not read workflow recovery clock") from exc
 

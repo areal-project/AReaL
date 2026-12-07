@@ -8,7 +8,7 @@ import json
 import os
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
-from contextlib import asynccontextmanager, contextmanager
+from contextlib import asynccontextmanager, contextmanager, suppress
 from contextvars import ContextVar
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -30,6 +30,7 @@ from areal.infra import workflow_context
 from areal.infra.group_recovery import (
     CALLBACK_CLOCK,
     GroupRecoveryPolicy,
+    read_recovery_state,
     replay_progress_path,
 )
 from areal.infra.workflow_executor import WorkflowContractError
@@ -87,9 +88,8 @@ class ArenaRecovery(GroupRecoveryPolicy):
         self._slot_data: ContextVar[dict] = ContextVar("arena_recovery_slot_data")
 
     def state(self) -> tuple[int, float, float, str, str]:
-        try:
-            record = json.loads((self.directory / "state").read_text())
-        except FileNotFoundError:
+        record = read_recovery_state(self.directory / "state")
+        if record is None:
             return 0, 0, 0, "", ""
         if record["fatal"]:
             raise WorkflowContractError(record["fatal"])
@@ -105,20 +105,22 @@ class ArenaRecovery(GroupRecoveryPolicy):
         self, epoch: int, delay: float, fatal: str = "", reference: str = ""
     ) -> None:
         tmp = self.directory / uuid4().hex
-        tmp.write_text(
-            json.dumps(
-                {
-                    "generation": epoch,
-                    "paused": bool(delay),
-                    "delay": delay,
-                    "due": time.time() + delay,
-                    "fatal": fatal,
-                    "revision": uuid4().hex,
-                    "reference": reference,
-                }
-            )
-        )
-        os.replace(tmp, self.directory / "state")
+        record = {
+            "generation": epoch,
+            "paused": bool(delay),
+            "delay": delay,
+            "due": time.time() + delay,
+            "fatal": fatal,
+            "revision": uuid4().hex,
+            "reference": reference,
+        }
+        try:
+            tmp.write_text(json.dumps(record))
+            os.replace(tmp, self.directory / "state")
+        except Exception:
+            with suppress(OSError):
+                tmp.unlink(missing_ok=True)
+            raise
 
     async def _publish_locked(
         self, epoch: int, delay: float, fatal: str = "", reference: str = ""
