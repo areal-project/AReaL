@@ -1777,6 +1777,7 @@ async def test_router_collective_rpc_stops_on_confirmed_worker_exit(during_rpc):
     )
     worker = Worker(id="rollout/0", ip="127.0.0.1", worker_ports=[], engine_ports=[])
     controller.workers = [worker]
+    controller._worker_role = "rollout"
     controller._backend_router = Mock()
     controller._dispatcher = Mock()
     controller._stop_worker_monitor = Mock()
@@ -1819,6 +1820,7 @@ async def test_router_collective_rpc_leaves_healthy_worker_call_active():
     )
     worker = Worker(id="rollout/0", ip="127.0.0.1", worker_ports=[], engine_ports=[])
     controller.workers = [worker]
+    controller._worker_role = "rollout"
     controller._backend_router = Mock()
     controller._stop_worker_monitor = Mock()
     started = asyncio.Event()
