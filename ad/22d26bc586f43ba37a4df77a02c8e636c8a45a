@@ -1,0 +1,27 @@
+areal/experimental/openai/types.py
+  s_b6e91874cc6835::t_ae1f46aeda6bc7 383,391-399,402-408
+areal/trainer/ppo/efficiency.py
+  s_b6e91874cc6835::t_364bdaa7435389 370,390,394-398,422-429,445-450
+areal/utils/data.py
+  s_b6e91874cc6835::t_edae7616f71886 447,455,473-479,484-489
+tests/experimental/openai/test_response_reward_validation.py
+  s_b6e91874cc6835::t_19946900ecd4c8 9-14,20,24-29,151-211
+tests/test_logical_rollout_groups.py
+  s_b6e91874cc6835::t_118e41979d7956 330-338
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "ad22d26bc586f43ba37a4df77a02c8e636c8a45a",
+  "prompts": {},
+  "sessions": {
+    "s_b6e91874cc6835": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a12f64-6fa9-7d40-99c2-67c53ed9c724",
+        "model": "gpt-6.2-sol"
+      },
+      "human_author": "Xujie Shen <shenxujie.sxj@antgroup.com>"
+    }
+  }
+}
