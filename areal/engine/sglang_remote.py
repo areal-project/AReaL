@@ -106,8 +106,9 @@ def _resolve_colocated_base_gpu_id(
 class SGLangBackend:
     """SGLang-specific backend implementation for remote inference."""
 
-    def __init__(self) -> None:
+    def __init__(self, admin_api_key: str | None = None) -> None:
         self._readiness_endpoint = "/health"
+        self._admin_api_key = admin_api_key
 
     @staticmethod
     def generation_error(status: int, error_body: str) -> Exception | None:
@@ -653,6 +654,8 @@ class SGLangBackend:
         cmd = SGLangConfig.build_cmd_from_args(server_args)
         _env = self.build_server_env(os.environ)
         _env.setdefault("PYTHONFAULTHANDLER", "1")
+        if self._admin_api_key:
+            _env.setdefault("SGLANG_ADMIN_API_KEY", self._admin_api_key)
         if awex_transfer_rank_base is not None:
             _env["AWEX_TRANSFER_RANK_BASE"] = str(awex_transfer_rank_base)
 
@@ -739,7 +742,9 @@ class RemoteSGLangEngine(InferenceEngine):
     def __init__(self, config: InferenceEngineConfig):
         self.config = config
         # Pure composition - create internal engine with SGLang backend
-        self._engine = RemoteInfEngine(config, SGLangBackend())
+        self._engine = RemoteInfEngine(
+            config, SGLangBackend(admin_api_key=config.admin_api_key)
+        )
 
     @classmethod
     def from_pretrained(
