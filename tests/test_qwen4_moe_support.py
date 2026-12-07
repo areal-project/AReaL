@@ -20,7 +20,10 @@ from areal.engine.megatron_utils.qwen4_exp_mrope import (
     require_qwen4_exp_vision_runtime,
 )
 from areal.models.mcore.qwen4_exp_awex_binding import register_qwen4_awex
-from areal.models.mcore.qwen4_exp_awex_contract import FrozenCheckpoint
+from areal.models.mcore.qwen4_exp_awex_contract import (
+    FrozenCheckpoint,
+    visual_segments,
+)
 
 
 def test_qwen4_moe_registered_as_vision_moe_with_wrapper_thd():
@@ -166,3 +169,44 @@ def test_qwen4_vlm_recipes_parse_as_valid_grpo_configs(
     assert cfg.rollout.agent.tool_call_parser == "qwen4"
     assert cfg.rollout.agent.reasoning_parser == "qwen4"
     assert cfg.rollout.agent.chat_template_kwargs == {"reasoning_effort": "high"}
+
+
+def test_visual_segments_supports_sglang_v1_tp_group_layout():
+    class FakeGroup:
+        def __init__(self, rank_in_group: int, world_size: int):
+            self.rank_in_group = rank_in_group
+            self.world_size = world_size
+
+    class QKVParallelLinear:
+        def __init__(self):
+            self.tp_group = FakeGroup(rank_in_group=1, world_size=2)
+            self.kv_tp_group = FakeGroup(rank_in_group=1, world_size=2)
+            self.total_num_heads = 16
+            self.total_num_kv_heads = 16
+            self.head_size = 72
+            self.v_head_size = 72
+
+    segments, local_shape = visual_segments(
+        QKVParallelLinear(),
+        "model.visual.blocks.0.attn.qkv_proj.weight",
+        (3 * 16 * 72, 1152),
+    )
+    assert local_shape == (3 * 8 * 72, 1152)
+    assert segments == [
+        (0, 576, 1152, 0),
+        (0, 1728, 2304, 576),
+        (0, 2880, 3456, 1152),
+    ]
+
+    class ColumnParallelLinear:
+        def __init__(self):
+            self.tp_group = None
+            self.output_partition_sizes = [4304]
+
+    col_segments, col_shape = visual_segments(
+        ColumnParallelLinear(),
+        "model.visual.blocks.0.mlp.linear_fc1.weight",
+        (4304, 1152),
+    )
+    assert col_shape == (4304, 1152)
+    assert col_segments == [(0, 0, 4304, 0)]
