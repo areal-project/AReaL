@@ -8,6 +8,9 @@ from sglang.srt.managers.schedule_batch import MultimodalProcessorOutput
 from sglang.srt.multimodal.processors.qwen_vl import QwenVLImageProcessor
 
 from areal.engine.sglang_processors._tensor_storage import compact_mm_item_storage
+from areal.engine.sglang_processors._token_counts import (
+    resolve_qwen_vl_image_token_counts,
+)
 from areal.utils.sglang_image import IMAGE_SPANS_KEY, validate_image_spans
 
 
@@ -21,9 +24,14 @@ class AReaLQwenImageProcessor(QwenVLImageProcessor):
             "Qwen3VLMoeForConditionalGeneration",
             "Qwen3_5ForConditionalGeneration",
             "Qwen3_5MoeForConditionalGeneration",
+            "Qwen4ExpForConditionalGeneration",
+            "Qwen4MoeForConditionalGeneration",
         )
     ]
     gpu_image_decode = False
+
+    def resolve_image_token_counts(self, images):
+        return resolve_qwen_vl_image_token_counts(self._processor, images)
 
     async def process_mm_data_async(
         self, image_data, input_text, request_obj, *args, **kwargs

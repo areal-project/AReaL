@@ -1326,6 +1326,11 @@ if __name__ == "__main__":
     from sglang.srt.utils import kill_process_tree
 
     _load_sglang_plugins_if_available()
+    from areal.engine.sglang_processors._token_counts import (
+        install_qwen_vl_image_token_count_compat,
+    )
+
+    install_qwen_vl_image_token_count_compat()
     server_args = prepare_server_args(sys.argv[1:])
     from areal.v2.inference_service.sglang.launch_server import (
         apply_admin_api_key_from_env,

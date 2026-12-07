@@ -58,12 +58,16 @@ def apply_admin_api_key_from_env(server_args) -> bool:
 
 def areal_launch_server(server_args) -> None:
     # ---- BEGIN AREAL ----
+    from areal.engine.sglang_processors._token_counts import (
+        install_qwen_vl_image_token_count_compat,
+    )
     from areal.v2.inference_service.sglang.routed_experts_compat import (
         normalize_routed_experts_server_args,
     )
     # ---- END AREAL ----
 
     # ---- BEGIN AREAL ----
+    install_qwen_vl_image_token_count_compat()
     normalize_routed_experts_server_args(server_args)
     normalize_rocm_attention_backend(server_args)
     apply_admin_api_key_from_env(server_args)
