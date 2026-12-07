@@ -20,6 +20,7 @@ def test_weight_update_resumes_only_after_success(status):
     if status == "error":
         with pytest.raises(RuntimeError, match="reload failed"):
             controller.update_weights(SimpleNamespace(version=1))
+        controller.rollout.set_version.assert_not_called()
         controller.rollout.continue_generation.assert_not_called()
     else:
         controller.update_weights(SimpleNamespace(version=1))

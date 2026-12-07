@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import copy
 import dataclasses
+import functools
 import gc
+import inspect
 import math
 import os
 import re
@@ -84,6 +86,12 @@ from areal.engine.core.model import (
 from areal.engine.fsdp_utils import (
     fsdp2_load_full_state_dict,
     get_cosine_schedule_with_warmup,
+)
+from areal.engine.fsdp_utils.attn_impl import (
+    PACKED_MASK_ATTN_IMPLS,
+    PACKED_SEQ_BOUNDS_KWARG,
+    build_packed_attention_mask,
+    register_packed_sdpa,
 )
 from areal.engine.fsdp_utils.checkpoint import DCPState
 from areal.engine.fsdp_utils.grad import fsdp2_clip_grad_norm
@@ -185,7 +193,12 @@ class _PendingWeightUpdateBucket:
     stream: torch.cuda.Stream | None = None
 
 
-_MULTIMODAL_FORWARD_KEYS = ("image_grid_thw", "pixel_values", "video_grid_thw")
+_MULTIMODAL_FORWARD_KEYS = (
+    "image_grid_thw",
+    "pixel_values",
+    "pixel_values_videos",
+    "video_grid_thw",
+)
 
 
 def _is_multimodal_payload_key(key: str) -> bool:
@@ -225,6 +238,17 @@ def _prepare_multimodal_forward_inputs(
 
 
 class FSDPEngine(TrainEngine):
+    # Text packing metadata that must not reach the vision tower.
+    _TEXT_PACKING_KWARGS = (
+        "cu_seqlens",
+        "max_seqlen",
+        "cu_seq_lens_q",
+        "cu_seq_lens_k",
+        "max_length_q",
+        "max_length_k",
+        PACKED_SEQ_BOUNDS_KWARG,
+    )
+
     def __init__(self, config: TrainEngineConfig):
         self.config = config
         self.optimizer_config = config.optimizer
@@ -273,6 +297,14 @@ class FSDPEngine(TrainEngine):
         self._offload_depth: int = 0
         self._per_layer_optim_wrapper: PerLayerOptimWrapper | None = None
         self.enable_tree_training: bool = self.config.enable_tree_training
+        # sdpa/eager ignore cu_seq_lens, so packed sequences would attend to each
+        # other. flash_attention_* never takes this path.
+        self._use_packed_attn_mask: bool = (
+            self.config.attn_impl in PACKED_MASK_ATTN_IMPLS
+            and not self.enable_tree_training
+        )
+        if self._use_packed_attn_mask and self.config.attn_impl == "sdpa":
+            register_packed_sdpa()
 
     @classmethod
     def from_pretrained(
@@ -643,6 +675,7 @@ class FSDPEngine(TrainEngine):
         drop_incomplete_group: bool = False,
         min_usable_group_size: int = 1,
         reward_normalization_use_std: bool = True,
+        should_accept_kwargs: dict[str, Any] | None = None,
     ) -> list[dict[str, Any]]:
         self._check_rollout_engine_connected()
         return self.rollout_coordinator.prepare_batch(
@@ -650,6 +683,7 @@ class FSDPEngine(TrainEngine):
             workflow=workflow,
             workflow_kwargs=workflow_kwargs,
             should_accept_fn=should_accept_fn,
+            should_accept_kwargs=should_accept_kwargs,
             group_size=group_size,
             min_usable_group_size=min_usable_group_size,
             dynamic_bs=dynamic_bs,
@@ -838,6 +872,23 @@ class FSDPEngine(TrainEngine):
                 inputs.update(tree_kwargs)
                 tree_attn_keys = list(tree_kwargs.keys())
 
+            packed_mask_applied = (
+                getattr(self, "_use_packed_attn_mask", False)
+                and self.parallel_helper.sp_size == 1
+                and isinstance(inputs.get("attention_mask"), dict)
+            )
+            if packed_mask_applied:
+                if self.config.attn_impl == "sdpa":
+                    # Normally precomputed on CPU in _prepare_mb_list, so this
+                    # loop does not sync the device. Fall back for callers that
+                    # build micro-batches themselves.
+                    if PACKED_SEQ_BOUNDS_KWARG not in inputs:
+                        inputs[PACKED_SEQ_BOUNDS_KWARG] = tuple(
+                            inputs["cu_seqlens"].tolist()
+                        )
+                else:
+                    inputs["attention_mask"] = self._packed_attention_masks(inputs)
+
             with trace_scope("fsdp_engine.forward"):
                 outputs = self.model(**inputs)
             logits = outputs.logits.squeeze(0)
@@ -845,6 +896,11 @@ class FSDPEngine(TrainEngine):
             # Release tree attention metadata after forward pass
             for key in tree_attn_keys:
                 del inputs[key]
+            if packed_mask_applied:
+                inputs.pop(PACKED_SEQ_BOUNDS_KWARG, None)
+                inputs["attention_mask"] = dict(
+                    full_attention=None, sliding_attention=None
+                )
 
             if is_dummy:
                 # No output callback: dummy rows must not affect returned
@@ -965,9 +1021,13 @@ class FSDPEngine(TrainEngine):
                     f"inferred {inferred_seqlens} from attention_mask shapes."
                 )
             output_seqlens = inferred_seqlens
-        cu_seqlens = pack_tensor_dict(input_batched)["cu_seqlens"]
         if output_seqlens is None:
-            output_seqlens = (cu_seqlens[1:] - cu_seqlens[:-1]).cpu().numpy().tolist()
+            output_seqlens = (
+                input_batched["attention_mask"]
+                .sum(dim=1, dtype=torch.int64)
+                .cpu()
+                .tolist()
+            )
         assert output_seqlens is not None
         batch_size = len(output_seqlens)
 
@@ -1134,6 +1194,39 @@ class FSDPEngine(TrainEngine):
             )
         return model
 
+    @staticmethod
+    def _drop_text_packing_kwargs_hook(module, args, kwargs):
+        for key in FSDPEngine._TEXT_PACKING_KWARGS:
+            kwargs.pop(key, None)
+        return args, kwargs
+
+    @staticmethod
+    def _isolate_vision_tower_from_text_packing_kwargs(model: torch.nn.Module) -> None:
+        """Keep text packing kwargs out of the Qwen-VL vision tower.
+
+        Since transformers 5.9, Qwen-VL forwards ``**kwargs`` into the vision
+        tower, whose helpers treat ``cu_seqlens``/``max_seqlen`` as precomputed
+        vision values and whose attention passes ``max_length_q`` twice.
+        """
+        inner = getattr(model, "model", model)
+        visual = getattr(inner, "visual", None)
+        if visual is None:
+            return
+        visual.register_forward_pre_hook(
+            FSDPEngine._drop_text_packing_kwargs_hook, with_kwargs=True
+        )
+
+    @staticmethod
+    @functools.cache
+    def _mrope_takes_mm_token_type_ids(model_cls: type) -> bool:
+        """Whether Qwen-VL ``compute_3d_position_ids`` accepts ``mm_token_type_ids``.
+
+        transformers >= 5.3 locates vision tokens through ``mm_token_type_ids``;
+        earlier versions derive them from ``input_ids`` and reject the argument.
+        """
+        params = inspect.signature(model_cls.compute_3d_position_ids).parameters
+        return "mm_token_type_ids" in params
+
     def _create_device_model(self):
         current_platform.set_device(int(os.environ["LOCAL_RANK"]))
         current_platform.set_numa_affinity(int(os.environ["LOCAL_RANK"]))
@@ -1191,6 +1284,8 @@ class FSDPEngine(TrainEngine):
                 )
                 if self.config.disable_dropout:
                     disable_dropout_in_model(model)
+            if is_qwen_vl_model(self.model_config.model_type):
+                self._isolate_vision_tower_from_text_packing_kwargs(model)
         else:
             self.tokenizer = load_hf_tokenizer(self.config.path)
             self.processor = None
@@ -1415,6 +1510,28 @@ class FSDPEngine(TrainEngine):
                 yield new_name, value
         else:
             yield from name_params_iterator
+
+    def _packed_attention_masks(
+        self, inputs: dict[str, Any]
+    ) -> dict[str, torch.Tensor]:
+        """Per-layer-type masks keeping packed sequences from attending to each other."""
+        seq_len = inputs["input_ids"].shape[-1]
+        mask_kwargs = dict(
+            device=self.device,
+            dtype=self._compute_dtype(),
+            attn_impl=self.config.attn_impl,
+        )
+        full = build_packed_attention_mask(inputs["cu_seqlens"], seq_len, **mask_kwargs)
+        sliding = full
+        hf_config = getattr(self.model_config, "text_config", self.model_config)
+        if "sliding_attention" in (getattr(hf_config, "layer_types", None) or []):
+            sliding = build_packed_attention_mask(
+                inputs["cu_seqlens"],
+                seq_len,
+                sliding_window=hf_config.sliding_window,
+                **mask_kwargs,
+            )
+        return dict(full_attention=full, sliding_attention=sliding)
 
     def _compute_dtype(self) -> torch.dtype:
         """Resolve config.dtype to torch.dtype (canonicalized in TrainEngineConfig)."""
@@ -2057,14 +2174,20 @@ class FSDPEngine(TrainEngine):
                 if video_grid_thw_list:
                     video_grid_thw = torch.cat(video_grid_thw_list)
 
+            mrope_kwargs = {}
+            if self._mrope_takes_mm_token_type_ids(type(self.model.model)):
+                mrope_kwargs["mm_token_type_ids"] = input_["mm_token_type_ids"]
+            else:
+                # Unused by this transformers version; keep it out of forward().
+                input_.pop("mm_token_type_ids", None)
             position_ids = self.model.model.compute_3d_position_ids(
                 input_ids=input_ids,
                 image_grid_thw=image_grid_thw,
                 video_grid_thw=video_grid_thw,
                 attention_mask=attn_mask,
-                mm_token_type_ids=input_["mm_token_type_ids"],
                 inputs_embeds=None,
                 past_key_values=None,
+                **mrope_kwargs,
             )
             position_ids = torch.einsum("ijk->jki", position_ids)
             input_["position_ids"] = position_ids
@@ -2118,6 +2241,7 @@ class FSDPEngine(TrainEngine):
                 or (
                     self.model_config.model_type == "qwen3"
                     and self.config.attn_impl == "sdpa"
+                    and current_platform.device_type == "npu"
                 )
             ):
                 mb["attention_mask"] = None
@@ -2127,6 +2251,15 @@ class FSDPEngine(TrainEngine):
                 padded_mb["attention_mask"] = dict(
                     full_attention=None, sliding_attention=None
                 )
+                if (
+                    getattr(self, "_use_packed_attn_mask", False)
+                    and self.config.attn_impl == "sdpa"
+                    and self.parallel_helper.sp_size == 1
+                ):
+                    # cu_seqlens is still on CPU here, so this does not sync.
+                    padded_mb[PACKED_SEQ_BOUNDS_KWARG] = tuple(
+                        padded_mb["cu_seqlens"].tolist()
+                    )
             _prepare_multimodal_forward_inputs(mb, padded_mb)
         _drop_multimodal_payloads(mb_list.data)
         return mb_list
@@ -2313,7 +2446,7 @@ class FSDPEngine(TrainEngine):
                         "Score centering requires ordinary FSDP sequences."
                     )
                 from areal.utils.score_centering import (
-                    resolve_score_centering_tis_cap,
+                    resolve_score_centering_rejection,
                     score_centering_logprobs,
                 )
 
@@ -2342,7 +2475,7 @@ class FSDPEngine(TrainEngine):
                     ids,
                     q,
                     chunk_size=self.config.logprobs_chunk_size,
-                    tis_cap=resolve_score_centering_tis_cap(
+                    **resolve_score_centering_rejection(
                         getattr(self.config, "rejection_sampling", None)
                     ),
                     tp_group=self.parallel_helper.tp_group
