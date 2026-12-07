@@ -157,6 +157,93 @@ class InteractionWithTokenLogpReward:
         parent_len = len(self.parent.messages + self.parent.output_message_list)
         return self.messages[parent_len:]
 
+    def _concat_turn_data(
+        self, seq_len: int
+    ) -> (
+        tuple[list[float], list[int], list[int], list[int], torch.Tensor | None] | None
+    ):
+        """Materialize an uncached concat chain once at its leaf."""
+        chain = []
+        node = self
+        while True:
+            response = node.model_response
+            # Keep the existing path for cached tensor-only interactions and R3,
+            # whose historical routes need to be stitched at each turn boundary.
+            if (
+                node._cache is not None
+                or response is None
+                or response.routed_experts is not None
+                or node.r3_num_moe_layers is not None
+                or node.r3_topk is not None
+                or len(response.output_logprobs) != response.output_len
+                or len(response.output_versions) != response.output_len
+            ):
+                return None
+            chain.append((node, response))
+            if node.chat_template_type != "concat" or node.parent is None:
+                break
+            node = node.parent
+
+        logprobs = [0.0] * seq_len
+        loss_mask = [0] * seq_len
+        versions = [-1] * seq_len
+        turn_ids = [-1] * seq_len
+        token_rewards = None
+        parent_response = None
+        parent_end = 0
+        turn_id = 0
+        for node, response in reversed(chain):
+            if (
+                node.prompt_token_ids is not None
+                and node.prompt_token_ids != response.input_tokens
+            ):
+                raise ValueError(
+                    "The VLM processor prompt tokens do not match the rollout response "
+                    "input tokens. The trajectory cannot be trained safely."
+                )
+            if parent_response is not None and (
+                response.input_len < parent_end
+                or response.input_tokens[: parent_response.input_len]
+                != parent_response.input_tokens
+                or response.input_tokens[parent_response.input_len : parent_end]
+                != parent_response.output_tokens
+            ):
+                raise ValueError(
+                    "Concat child prompt does not preserve the parent's sampled "
+                    "token prefix. Inheriting its logprobs would train different "
+                    "actions from those sampled during rollout."
+                )
+            if (
+                node.mm_token_type_ids
+                and len(node.mm_token_type_ids) != response.input_len
+            ):
+                raise ValueError(
+                    "Multimodal token type IDs do not match the rollout prompt "
+                    f"length: {len(node.mm_token_type_ids)} != {response.input_len}."
+                )
+            end = response.input_len + response.output_len
+            span = slice(response.input_len, end)
+            logprobs[span] = response.output_logprobs
+            loss_mask[span] = [1] * response.output_len
+            versions[span] = response.output_versions
+            turn_ids[span] = [turn_id] * response.output_len
+            if response.output_len:
+                turn_id += 1
+            if node.token_rewards is not None:
+                if node.token_rewards.shape != torch.Size((response.output_len,)):
+                    raise ValueError(
+                        f"token_rewards must be shape ({response.output_len},), got "
+                        f"{tuple(node.token_rewards.shape)}"
+                    )
+                if token_rewards is None:
+                    token_rewards = torch.zeros(
+                        seq_len, dtype=torch.float32, device="cpu"
+                    )
+                token_rewards[span] = node.token_rewards.detach()
+            parent_response = response
+            parent_end = end
+        return logprobs, loss_mask, versions, turn_ids, token_rewards
+
     def to_tensor_dict(self) -> dict[str, Any]:
         if self._cache is not None:
             return self._cache
@@ -187,7 +274,17 @@ class InteractionWithTokenLogpReward:
                 )
 
         parent_token_rewards_tensor = None
-        if self.chat_template_type == "concat" and self.parent is not None:
+        concat_turn_data = (
+            self._concat_turn_data(len(seq))
+            if self.chat_template_type == "concat" and self.parent is not None
+            else None
+        )
+        concat_token_rewards = None
+        if concat_turn_data is not None:
+            logprobs, loss_mask, versions, turn_ids, concat_token_rewards = (
+                concat_turn_data
+            )
+        elif self.chat_template_type == "concat" and self.parent is not None:
             parent_res = self.parent.to_tensor_dict()
             parent_logprobs = parent_res["logprobs"].squeeze(0).tolist()
             parent_loss_mask = parent_res["loss_mask"].squeeze(0).tolist()
@@ -294,7 +391,9 @@ class InteractionWithTokenLogpReward:
                 dtype=torch.long,
             ).unsqueeze(0)
             result["multi_modal_input"] = [self.multi_modal_input or {}]
-        if self.token_rewards is not None or parent_token_rewards_tensor is not None:
+        if concat_token_rewards is not None:
+            result["token_rewards"] = concat_token_rewards.unsqueeze(0)
+        elif self.token_rewards is not None or parent_token_rewards_tensor is not None:
             token_rewards = torch.zeros(len(seq), dtype=torch.float32, device="cpu")
             if parent_token_rewards_tensor is not None and resp.input_len >= parent_len:
                 token_rewards[:parent_len] = parent_token_rewards_tensor.squeeze(0)

@@ -216,3 +216,37 @@ def test_concat_with_equal_length_prompt_preserves_parent_metadata_and_rewards()
         rtol=0.0,
         atol=0.0,
     )
+
+
+@pytest.mark.parametrize("middle_output", [[], [5]])
+def test_uncached_concat_matches_cached_turns_without_materializing_prefixes(
+    middle_output,
+):
+    root = _interaction("root", [1], [2, 3])
+    middle = _interaction("middle", [1, 2, 3, 4], middle_output, parent=root)
+    leaf_prompt = [1, 2, 3, 4, *middle_output, 6]
+    leaf = _interaction("leaf", leaf_prompt, [7], parent=middle)
+    root.model_response.output_logprobs = [-0.25, -0.5]
+    root.model_response.output_versions = [7, 8]
+    root.token_rewards = torch.tensor([0.25, 0.5])
+    leaf.mm_token_type_ids = [1, *([0] * (len(leaf_prompt) - 1))]
+    leaf.reward = 0.2
+
+    uncached = leaf.to_tensor_dict()
+
+    assert root._cache is None
+    assert middle._cache is None
+    leaf._cache = None
+    root.to_tensor_dict()
+    middle.to_tensor_dict()
+    with_cache = leaf.to_tensor_dict()
+    torch.testing.assert_close(uncached, with_cache, rtol=0, atol=0)
+
+
+def test_uncached_concat_validates_an_intermediate_token_prefix():
+    root = _interaction("root", [1], [2])
+    middle = _interaction("middle", [1, 9], [3], parent=root)
+    leaf = _interaction("leaf", [1, 9, 3], [4], parent=middle)
+
+    with pytest.raises(ValueError, match="does not preserve.*sampled token prefix"):
+        leaf.to_tensor_dict()
