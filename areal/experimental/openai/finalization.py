@@ -2,6 +2,7 @@
 
 """Rollout response policy, applied after selection and before reward propagation."""
 
+import math
 from collections.abc import Callable
 from typing import Literal
 
@@ -12,6 +13,10 @@ from areal.experimental.openai.types import InteractionWithTokenLogpReward
 
 ResponseValidator = Callable[[InteractionWithTokenLogpReward], str | None]
 ResponseValidationPolicy = Literal["final_response", "artifact_reward"]
+
+
+class EpisodeRewardError(ValueError):
+    """The requested episode reward cannot be applied to this export."""
 
 
 def final_response_error(interaction: InteractionWithTokenLogpReward) -> str | None:
@@ -62,7 +67,6 @@ def finalize_interactions(
     drop_retry_orphans: bool = False,
     response_validator: ResponseValidator | None = final_response_error,
     episode_reward: float | None = None,
-    propagate_episode_reward: bool = True,
 ) -> dict[str, InteractionWithTokenLogpReward]:
     """Select retained responses, apply task policy, then propagate rewards.
 
@@ -76,23 +80,24 @@ def finalize_interactions(
     exports preserve its discounted returns instead of applying the gate again.
     An explicit episode return also supplies the normalization reference when
     row scores already exist or cannot safely be filled. Existing references
-    and branch-local returns retain their own semantics. With propagation
-    disabled, only attach a reference if the terminal response is identifiable.
+    and branch-local returns retain their own semantics.
     """
-    if episode_reward is not None and style != "concat":
-        raise ValueError("Episode reward assignment requires concat export")
+    if episode_reward is not None:
+        if style != "concat":
+            raise EpisodeRewardError("Episode reward assignment requires concat export")
+        if not math.isfinite(episode_reward):
+            raise EpisodeRewardError("Episode reward must be finite")
     terminal_id = getattr(cache, "_last_task_reward_id", None)
     interactions = cache.export_interactions(
         style=style, drop_retry_orphans=drop_retry_orphans
     )
     if cache.reward_discount_applied:
         if (
-            propagate_episode_reward
-            and episode_reward is not None
+            episode_reward is not None
             and interactions
             and all(value.rollout_reward is None for value in interactions.values())
         ):
-            raise ValueError(
+            raise EpisodeRewardError(
                 "Episode rollout_reward must be established before reward discounting"
             )
         return interactions
@@ -113,17 +118,13 @@ def finalize_interactions(
                 if len(scored) == 1
                 else None
             )
-        if terminal_id is None:
-            if not propagate_episode_reward:
-                episode_reference = None
-            elif response_validator is not None:
-                raise ValueError(
-                    "Episode response validation requires a final response ID"
-                )
-        if propagate_episode_reward:
-            cache = InteractionCache.from_dict(interactions)
-            episode_scope = cache._can_assign_episode_reward(episode_reward)
-            cache.assign_episode_reward(episode_reward)
+        if terminal_id is None and response_validator is not None:
+            raise EpisodeRewardError(
+                "Episode response validation requires a final response ID"
+            )
+        cache = InteractionCache.from_dict(interactions)
+        episode_scope = cache._can_assign_episode_reward(episode_reward)
+        cache.assign_episode_reward(episode_reward)
 
     if response_validator is not None:
         if episode_scope:

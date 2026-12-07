@@ -431,11 +431,9 @@ def test_episode_reference_requires_identifiable_terminal_response():
     assert all(leaf.rollout_reward is None for leaf in cache.values())
 
 
-@pytest.mark.parametrize(
-    "reference,propagate_episode_reward", [(None, True), (0.8, True), (None, False)]
-)
+@pytest.mark.parametrize("reference", [None, 0.8])
 def test_discounted_episode_export_does_not_reapply_policy_or_infer_reference(
-    reference, propagate_episode_reward
+    reference,
 ):
     """Late export preserves discounted returns or rejects a missing reference."""
     cache = _compacted_session((1, 1))
@@ -449,19 +447,21 @@ def test_discounted_episode_export_does_not_reapply_policy_or_infer_reference(
     cache.apply_reward_discount(turn_discount=0.5)
     before = [(leaf.reward, leaf.rollout_reward) for leaf in cache.values()]
 
-    if reference is None and propagate_episode_reward:
+    if reference is None:
         with pytest.raises(ValueError, match="before reward discounting"):
             finalize_interactions(cache, style="concat", episode_reward=0.8)
     else:
-        exported = finalize_interactions(
-            cache,
-            style="concat",
-            episode_reward=0.8,
-            propagate_episode_reward=propagate_episode_reward,
-        )
+        exported = finalize_interactions(cache, style="concat", episode_reward=0.8)
         assert exported == dict(cache)
 
     assert [(leaf.reward, leaf.rollout_reward) for leaf in cache.values()] == before
+
+
+@pytest.mark.parametrize("reward", [float("inf"), float("-inf"), float("nan")])
+def test_finalize_rejects_nonfinite_episode_reward_before_export(reward):
+    """Direct finalization validates the explicit reward even on an empty cache."""
+    with pytest.raises(ValueError, match="Episode reward must be finite"):
+        finalize_interactions(InteractionCache(), style="concat", episode_reward=reward)
 
 
 @pytest.mark.parametrize(
@@ -587,6 +587,13 @@ async def test_proxy_episode_return_requires_opt_in_and_preserves_prm(
     """Keep the logical episode reference and branch-local process rewards."""
     cache = _compacted_session((2, 1, 2))
     cache.set_last_reward(0.5)
+    if episode_reward is not None:
+        # A compacted summary may have no user-facing output.
+        cache["3"].metadata["response_parse"] = {
+            "tool_call_parse_failed": False,
+            "has_content": False,
+            "has_tool_calls": False,
+        }
     if terminal_rejected:
         cache["5"].metadata["response_parse"] = {
             "tool_call_parse_failed": False,
@@ -618,10 +625,17 @@ async def test_proxy_episode_return_requires_opt_in_and_preserves_prm(
     terminal_reward = 0.0 if terminal_rejected else 0.5
     expected_rows = (
         [terminal_reward] * 3
-        if episode_reward is not None and not prm_enabled
+        if episode_reward is not None
         else [None, None, terminal_reward]
     )
     assert [leaf.reward for leaf in restored.values()] == expected_rows
+    expected_original = [0.0 if reward is None else reward for reward in expected_rows]
+    torch.testing.assert_close(
+        tensors["original_rewards"], torch.tensor(expected_original), rtol=0, atol=0
+    )
+    assert [
+        leaf.metadata.get("reward_validation_scope") for leaf in restored.values()
+    ] == (["episode"] * 3 if terminal_rejected else [None] * 3)
     reference = terminal_reward if episode_reward is not None else None
     assert tensors["rollout_group"].row_counts == (3,)
     assert tensors["rollout_group"].rewards == (reference,)
@@ -637,8 +651,11 @@ async def test_proxy_episode_return_requires_opt_in_and_preserves_prm(
 
 
 @pytest.mark.asyncio
-async def test_prm_export_validates_scored_branches_without_a_terminal_id(monkeypatch):
-    """Keep branch-local validation and PRM scoring when no episode leaf is known."""
+@pytest.mark.parametrize("episode_reward", [None, 0.8])
+async def test_prm_export_requires_terminal_id_for_explicit_episode_reward(
+    monkeypatch, episode_reward
+):
+    """Apply branch-local PRM for branch requests and reject ambiguous episodes."""
     cache = _compacted_session((1, 1))
     cache.set_reward("1", 0.2)
     cache.set_reward("2", 0.8)
@@ -659,12 +676,23 @@ async def test_prm_export_validates_scored_branches_without_a_terminal_id(monkey
     scorer = AsyncMock(side_effect=score_branch)
     monkeypatch.setattr(server_module, "_prm_runner", Mock(run=scorer))
 
-    response = await server_module.export_trajectories(
-        ExportTrajectoriesRequest(
-            session_id="episode", style="concat", episode_reward=0.8
-        )
+    request = ExportTrajectoriesRequest(
+        session_id="episode", style="concat", episode_reward=episode_reward
     )
+    if episode_reward is not None:
+        with pytest.raises(HTTPException) as exc:
+            await server_module.export_trajectories(request)
+        assert exc.value.status_code == 400
+        assert (
+            exc.value.detail
+            == "Episode response validation requires a final response ID"
+        )
+        scorer.assert_not_awaited()
+        assert [leaf.reward for leaf in cache.values()] == [0.2, 0.8]
+        assert all(leaf.rollout_reward is None for leaf in cache.values())
+        return
 
+    response = await server_module.export_trajectories(request)
     restored = deserialize_interactions(response.interactions)
     assert scorer.await_count == 2
     assert [leaf.reward for leaf in restored.values()] == [0.0, 0.8]

@@ -27,14 +27,6 @@ rollout:
       - examples.swe.preprocessors.StripAnthropicBillingHeader
       - examples.swe.preprocessors.StripAnthropicCacheFields
       - examples.swe.preprocessors.NormalizeToolCallArguments
-    prm:
-      enabled: true
-      scorers:
-        - path: reward_system.integrations.areal.ToolResultScorer
-          weight: 1.0
-          kwargs:
-            match_all_tools: true
-            penalty: -0.1
 
 actor:
   loss_aggregation: token_mean
@@ -67,8 +59,6 @@ actor:
             weight: 0.5
           response_tokens:
             weight: 0.5
-    process_adv_shaping:
-      implementation: additive
 
 econfig:
   arena_llm_route_mode: session_gateway

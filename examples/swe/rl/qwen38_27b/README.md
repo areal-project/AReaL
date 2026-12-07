@@ -94,11 +94,11 @@ turn-based GAE.
 
 Replace `your-stream-id` in the efficiency profile with a Stream configured for Session
 Gateway and raw continuous rewards. Keep the Stream's evaluation threshold and the
-efficiency reward threshold independent. To reproduce the source experiment's additive
-process rewards, make `reward_system.integrations.areal.ToolResultScorer` available on
-the proxy runtime's Python path. The profile references the scorer used by that
-experiment through the existing PRM interface. For a run without process rewards, set
-`rollout.agent.prm.enabled` to `false` in the profile.
+efficiency reward threshold independent. The profile inherits the base configuration
+with PRM disabled. For Arena sessions using final-response validation, enable process
+rewards by setting `rollout.agent.prm.enabled: true` and configuring a scorer under
+`rollout.agent.prm.scorers`. The proxy assigns and validates the episode outcome before
+scoring process rewards.
 
 See
 [the efficiency configuration guide](../../../../docs/en/algorithms/rollout_efficiency.md)

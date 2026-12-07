@@ -36,7 +36,9 @@ def test_arena_efficiency_profile_resolves_from_staged_train_yaml(
     assert not config.gconfig.reward_normalization
     assert config.econfig.arena_llm_route_mode == "session_gateway"
     assert config.rollout.agent.prefix_matcher.endswith(".swe_tool_id_prefix_matcher")
-    assert config.rollout.agent.prm.scorers[0].kwargs.penalty == -0.1
+    assert not config.rollout.agent.prm.enabled
+    assert not config.rollout.agent.prm.scorers
+    assert config.actor.advantage.process_adv_shaping is None
     assert config.actor.gae_timestep_unit == "turn"
     assert config.actor.losses.policy.implementation == "policy"
     actor_cfg = PPOActorConfig(

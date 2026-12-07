@@ -116,7 +116,7 @@ class ExportTrajectoriesRequest(BaseModel):
     drop_retry_orphans: bool = False
     supports_shared_tensor_references: bool = False
     is_eval: bool = False
-    # Explicit agent opt-in; applied before serialization when PRM is disabled.
+    # Explicit agent opt-in for episode rewards, applied before PRM scoring.
     episode_reward: float | None = Field(default=None, allow_inf_nan=False)
     response_validation_policy: ResponseValidationPolicy = "final_response"
 
@@ -287,7 +287,6 @@ class SessionData:
         *,
         episode_reward: float | None = None,
         response_validation_policy: ResponseValidationPolicy = "final_response",
-        propagate_episode_reward: bool = True,
     ) -> dict[str, InteractionWithTokenLogpReward]:
         if response_validation_policy == "artifact_reward" and (
             episode_reward is None or style != "concat"
@@ -301,7 +300,6 @@ class SessionData:
             style=style,
             reward_discount=discount,
             episode_reward=episode_reward,
-            propagate_episode_reward=propagate_episode_reward,
             response_validator=response_validator,
             drop_retry_orphans=drop_retry_orphans,
         )
