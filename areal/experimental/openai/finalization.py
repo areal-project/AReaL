@@ -76,8 +76,8 @@ def finalize_interactions(
     exports preserve its discounted returns instead of applying the gate again.
     An explicit episode return also supplies the normalization reference when
     row scores already exist or cannot safely be filled. Existing references
-    and branch-local returns retain their own semantics. Disable propagation to
-    carry the validated episode reference while preserving branch-local scores.
+    and branch-local returns retain their own semantics. With propagation
+    disabled, only attach a reference if the terminal response is identifiable.
     """
     if episode_reward is not None and style != "concat":
         raise ValueError("Episode reward assignment requires concat export")
@@ -87,7 +87,8 @@ def finalize_interactions(
     )
     if cache.reward_discount_applied:
         if (
-            episode_reward is not None
+            propagate_episode_reward
+            and episode_reward is not None
             and interactions
             and all(value.rollout_reward is None for value in interactions.values())
         ):
@@ -112,8 +113,13 @@ def finalize_interactions(
                 if len(scored) == 1
                 else None
             )
-        if terminal_id is None and response_validator is not None:
-            raise ValueError("Episode response validation requires a final response ID")
+        if terminal_id is None:
+            if not propagate_episode_reward:
+                episode_reference = None
+            elif response_validator is not None:
+                raise ValueError(
+                    "Episode response validation requires a final response ID"
+                )
         if propagate_episode_reward:
             cache = InteractionCache.from_dict(interactions)
             episode_scope = cache._can_assign_episode_reward(episode_reward)

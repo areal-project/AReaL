@@ -431,9 +431,11 @@ def test_episode_reference_requires_identifiable_terminal_response():
     assert all(leaf.rollout_reward is None for leaf in cache.values())
 
 
-@pytest.mark.parametrize("reference", [None, 0.8])
+@pytest.mark.parametrize(
+    "reference,propagate_episode_reward", [(None, True), (0.8, True), (None, False)]
+)
 def test_discounted_episode_export_does_not_reapply_policy_or_infer_reference(
-    reference,
+    reference, propagate_episode_reward
 ):
     """Late export preserves discounted returns or rejects a missing reference."""
     cache = _compacted_session((1, 1))
@@ -447,11 +449,16 @@ def test_discounted_episode_export_does_not_reapply_policy_or_infer_reference(
     cache.apply_reward_discount(turn_discount=0.5)
     before = [(leaf.reward, leaf.rollout_reward) for leaf in cache.values()]
 
-    if reference is None:
+    if reference is None and propagate_episode_reward:
         with pytest.raises(ValueError, match="before reward discounting"):
             finalize_interactions(cache, style="concat", episode_reward=0.8)
     else:
-        exported = finalize_interactions(cache, style="concat", episode_reward=0.8)
+        exported = finalize_interactions(
+            cache,
+            style="concat",
+            episode_reward=0.8,
+            propagate_episode_reward=propagate_episode_reward,
+        )
         assert exported == dict(cache)
 
     assert [(leaf.reward, leaf.rollout_reward) for leaf in cache.values()] == before
@@ -626,6 +633,48 @@ async def test_proxy_episode_return_requires_opt_in_and_preserves_prm(
             rtol=0,
             atol=0,
         )
+    stats_tracker.export_all(reset=True)
+
+
+@pytest.mark.asyncio
+async def test_prm_export_validates_scored_branches_without_a_terminal_id(monkeypatch):
+    """Keep branch-local validation and PRM scoring when no episode leaf is known."""
+    cache = _compacted_session((1, 1))
+    cache.set_reward("1", 0.2)
+    cache.set_reward("2", 0.8)
+    cache["1"].metadata["response_parse"] = {
+        "tool_call_parse_failed": True,
+        "has_content": False,
+        "has_tool_calls": False,
+    }
+    session = SessionData(session_id="episode")
+    session._completions = cache
+    session.finish()
+    monkeypatch.setattr(server_module, "_session_cache", {"episode": session})
+
+    async def score_branch(branch, **kwargs):
+        branch.set_token_rewards(branch.last_interaction_id, torch.tensor([0.25]))
+        return []
+
+    scorer = AsyncMock(side_effect=score_branch)
+    monkeypatch.setattr(server_module, "_prm_runner", Mock(run=scorer))
+
+    response = await server_module.export_trajectories(
+        ExportTrajectoriesRequest(
+            session_id="episode", style="concat", episode_reward=0.8
+        )
+    )
+
+    restored = deserialize_interactions(response.interactions)
+    assert scorer.await_count == 2
+    assert [leaf.reward for leaf in restored.values()] == [0.0, 0.8]
+    assert all(leaf.rollout_reward is None for leaf in restored.values())
+    torch.testing.assert_close(
+        concat_tensor_interactions(restored)["token_rewards"].sum(dim=-1),
+        torch.tensor([0.25, 0.25]),
+        rtol=0,
+        atol=0,
+    )
     stats_tracker.export_all(reset=True)
 
 
