@@ -69,7 +69,17 @@ SUPPORTED_SGLANG_VERSIONS = (
     "0.5.10.post1",
     "0.5.18.dev10+g85b539146",
     "0.5.19.dev125+g119b5ffe4",
+    "0.5.23",
+    "1.0.0",
 )
+
+
+def _is_scheduler_paused(scheduler: Any) -> bool:
+    """Read pause state across SGLang <=0.5.x (_engine_paused) and >=1.0 (pause_state)."""
+    pause_state = getattr(scheduler, "pause_state", None)
+    if pause_state is not None and hasattr(pause_state, "paused"):
+        return bool(pause_state.paused)
+    return bool(getattr(scheduler, "_engine_paused", False))
 
 
 @contextmanager
@@ -78,7 +88,7 @@ def _retract_memory_idle(scheduler: Any, owner: Any):
     original_idle = getattr(scheduler, "is_fully_idle", None)
     if (
         not callable(original_idle)
-        or not getattr(scheduler, "_engine_paused", False)
+        or not _is_scheduler_paused(scheduler)
         or original_idle()
         or not hasattr(scheduler, "waiting_queue")
     ):
@@ -88,6 +98,11 @@ def _retract_memory_idle(scheduler: Any, owner: Any):
     def drained_idle(*args, **kwargs):
         # This scope runs synchronously on the scheduler thread. Do not weaken
         # checks for running/overlap/chunked/grammar/disaggregation work.
+        if "ignore_waiting" not in kwargs:
+            try:
+                return original_idle(*args, ignore_waiting=True, **kwargs)
+            except TypeError:
+                pass
         waiting = scheduler.waiting_queue
         scheduler.waiting_queue = []
         try:
@@ -440,8 +455,9 @@ class AwexSchedulerPlugin:
                         mm_utils = importlib.import_module(
                             "sglang.srt.managers.mm_utils"
                         )
-                        if mm_utils.embedding_cache is not None:
-                            mm_utils.embedding_cache.clear()
+                        embedding_cache = getattr(mm_utils, "embedding_cache", None)
+                        if embedding_cache is not None:
+                            embedding_cache.clear()
                         self._visual_embeddings_initialized = (
                             self._visual_embeddings_frozen
                         )
@@ -540,7 +556,7 @@ class AwexSchedulerPlugin:
 
         item = self._weight_queue.get_nowait()
         version = item["version"]
-        gpu_id = getattr(self._scheduler, "gpu_id", "?")
+        gpu_id = self._logical_gpu_id()
         logger.info(
             f"[AWEX] main loop: processing weight update v{version} (gpu_id={gpu_id})",
         )
@@ -603,7 +619,41 @@ class AwexSchedulerPlugin:
         scheduler = self._scheduler
         plugin = self
 
-        # Recent SGLang loops own WAR barriers and shutdown handling. Run AWEX
+        # SGLang >= 1.0 uses pause_state and invokes
+        # _record_scheduler_state_for_paused_engine() on every paused loop tick
+        # in both event_loop_overlap and event_loop_normal. Hook that boundary
+        # directly without duplicating SGLang's native scheduling loop.
+        if hasattr(scheduler, "pause_state") and callable(
+            getattr(scheduler, "_record_scheduler_state_for_paused_engine", None)
+        ):
+            if getattr(scheduler, "_areal_awex_paused_hook", False):
+                return
+            original_ingest = getattr(scheduler, "ingest_requests", None)
+            if callable(original_ingest):
+
+                def _ingest_with_awex_error_check(*args, **kwargs):
+                    plugin._raise_initialization_error()
+                    return original_ingest(*args, **kwargs)
+
+                scheduler.ingest_requests = _ingest_with_awex_error_check
+
+            original_record_paused = scheduler._record_scheduler_state_for_paused_engine
+
+            def _record_paused_with_awex(*args, **kwargs):
+                plugin._raise_initialization_error()
+                result = original_record_paused(*args, **kwargs)
+                plugin.process_awex_queue()
+                time.sleep(plugin._paused_poll_interval_s)
+                return result
+
+            scheduler._record_scheduler_state_for_paused_engine = (
+                _record_paused_with_awex
+            )
+            scheduler._areal_awex_paused_hook = True
+            logger.info("[AWEX] Preserved native SGLang >=1.0 scheduler loop")
+            return
+
+        # Recent SGLang 0.5.x loops own WAR barriers and shutdown handling. Run AWEX
         # at the native request boundary without replacing those invariants.
         if callable(getattr(scheduler, "_apply_war_barrier", None)):
             if getattr(scheduler, "_areal_awex_request_hook", False):
@@ -613,7 +663,7 @@ class AwexSchedulerPlugin:
             def _process_input_requests_with_awex(recv_reqs):
                 plugin._raise_initialization_error()
                 result = original_process_input_requests(recv_reqs)
-                if getattr(scheduler, "_engine_paused", False):
+                if _is_scheduler_paused(scheduler):
                     plugin.process_awex_queue()
                     time.sleep(plugin._paused_poll_interval_s)
                 return result

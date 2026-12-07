@@ -34,9 +34,17 @@ class RpcProxy:
         self._result_pull.bind(result_ipc)
 
     def collective_rpc(self, method: str, **kwargs: Any) -> None:
+        from sglang.srt.managers import io_struct
+
         req = RpcReqInput(method=method, parameters=kwargs if kwargs else None)
-        self._rpc_socket.send_pyobj(req)
-        resp: RpcReqOutput = self._rpc_socket.recv_pyobj()
+        sock_send = getattr(io_struct, "sock_send", None)
+        sock_recv = getattr(io_struct, "sock_recv", None)
+        if callable(sock_send) and callable(sock_recv):
+            sock_send(self._rpc_socket, req)
+            resp: RpcReqOutput = sock_recv(self._rpc_socket, flags=zmq.BLOCKY)
+        else:
+            self._rpc_socket.send_pyobj(req)
+            resp = self._rpc_socket.recv_pyobj()
         assert isinstance(resp, RpcReqOutput)
         if not resp.success:
             raise RuntimeError(f"RPC {method} failed: {resp.message}")

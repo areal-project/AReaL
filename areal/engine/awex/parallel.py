@@ -14,16 +14,26 @@ def resolve_scheduler_parallel_attr(scheduler: Any, name: str) -> int | None:
         getattr(scheduler, "ps", None),
         worker,
         getattr(worker, "ps", None),
+        runner,
         getattr(runner, "ps", None),
     ):
         value = getattr(owner, name, None)
         if value is not None:
             return int(value)
     try:
-        from sglang.srt.runtime_context import get_parallel
+        from sglang.srt import runtime_context
 
-        parallel = get_parallel()
+        for getter_name in ("get_parallel", "get_device"):
+            getter = getattr(runtime_context, getter_name, None)
+            if not callable(getter):
+                continue
+            try:
+                ctx = getter()
+            except Exception:
+                continue
+            value = getattr(ctx, name, None)
+            if value is not None:
+                return int(value)
     except Exception:
         return None
-    value = getattr(parallel, name, None)
-    return int(value) if value is not None else None
+    return None

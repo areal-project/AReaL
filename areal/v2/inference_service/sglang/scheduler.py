@@ -36,14 +36,14 @@ class AwexSchedulerBridge:
         self._adapter: Any | None = None
         self._result_push: zmq.Socket | None = None
 
+        from areal.engine.awex.parallel import resolve_scheduler_parallel_attr
+
+        tp_rank = resolve_scheduler_parallel_attr(scheduler, "tp_rank")
+        dp_rank = resolve_scheduler_parallel_attr(scheduler, "dp_rank")
         result_ipc = os.environ.get(RESULT_IPC_ENV)
         # Only tp_rank==0 AND dp_rank==0 should push results to avoid
         # duplicate/corrupted messages on the single PULL socket.
-        if (
-            result_ipc
-            and scheduler.tp_rank == 0
-            and (getattr(scheduler, "dp_rank", None) is None or scheduler.dp_rank == 0)
-        ):
+        if result_ipc and (tp_rank or 0) == 0 and (dp_rank is None or dp_rank == 0):
             ctx = zmq.Context(1)
             self._result_push = ctx.socket(zmq.PUSH)
             self._result_push.connect(result_ipc)
@@ -117,8 +117,10 @@ class AwexSchedulerBridge:
     def awex_get_parameters(
         self, save_path: str, names: list[str] | None = None
     ) -> None:
+        from areal.engine.awex.parallel import resolve_scheduler_parallel_attr
+
         adapter = self._require_adapter()
-        if self._scheduler.tp_rank == 0:
+        if (resolve_scheduler_parallel_attr(self._scheduler, "tp_rank") or 0) == 0:
             adapter.save_parameters(save_path, names)
 
     def awex_randomize_parameters(self) -> None:
@@ -149,7 +151,56 @@ class AwexSchedulerBridge:
 # ---------------------------------------------------------------------------
 
 
-def areal_run_scheduler_process(
+def _run_scheduler_process_v1_native(*args: Any, **kwargs: Any) -> Any:
+    """Delegate to SGLang >= 1.0's native run_scheduler_process while binding AReaL bridges."""
+    from sglang.srt.managers.scheduler import Scheduler, run_scheduler_process
+
+    from areal.v2.inference_service.sglang.mtp_weight_update_bridge import (
+        MTPDistributedWeightUpdateBridge,
+    )
+    from areal.v2.inference_service.sglang.pp_bridge import PPSchedulerBridge
+    from areal.v2.inference_service.sglang.routed_experts_compat import (
+        apply_sglang_routed_experts_token_cache_patch,
+    )
+
+    server_args = kwargs.get("server_args", args[0] if args else None)
+    if getattr(server_args, "enable_return_routed_experts", False):
+        apply_sglang_routed_experts_token_cache_patch()
+
+    if not getattr(Scheduler.__init__, "_areal_v2_bridges_patched", False):
+        orig_init = Scheduler.__init__
+
+        def _patched_init(self, *init_args: Any, **init_kwargs: Any) -> None:
+            orig_init(self, *init_args, **init_kwargs)
+            AwexSchedulerBridge(self).bind()
+            MTPDistributedWeightUpdateBridge(self, self.server_args).bind()
+            PPSchedulerBridge(self, self.server_args).bind()
+
+        _patched_init._areal_v2_bridges_patched = True  # type: ignore[attr-defined]
+        Scheduler.__init__ = _patched_init
+
+    return run_scheduler_process(*args, **kwargs)
+
+
+def areal_run_scheduler_process(*args: Any, **kwargs: Any) -> Any:
+    """Drop-in for ``sglang.srt.managers.scheduler.run_scheduler_process``.
+
+    On SGLang >= 1.0 (where ``configure_scheduler`` was replaced by
+    ``configure_scheduler_process`` and ``run_scheduler_process`` changed its
+    signature), binds AReaL's scheduler bridges around ``Scheduler.__init__``
+    and delegates to SGLang's native ``run_scheduler_process``.
+
+    On older SGLang 0.5.x builds, preserves the original duplicated launch flow.
+    """
+    import sglang.srt.managers.scheduler as sglang_scheduler_mod
+
+    if not hasattr(sglang_scheduler_mod, "configure_scheduler"):
+        return _run_scheduler_process_v1_native(*args, **kwargs)
+
+    return _areal_run_scheduler_process_legacy(*args, **kwargs)
+
+
+def _areal_run_scheduler_process_legacy(
     server_args: ServerArgs,
     port_args: PortArgs,
     gpu_id: int,

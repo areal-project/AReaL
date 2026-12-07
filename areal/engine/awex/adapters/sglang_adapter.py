@@ -263,6 +263,22 @@ def _ensure_awex_models_registered() -> None:
 _ensure_awex_models_registered()
 
 
+class _SGLangAwexConfigProxy:
+    """Expose legacy ``enable_dp_attention`` for AWEX on SGLang >= 1.0."""
+
+    def __init__(self, server_args: Any) -> None:
+        self._server_args = server_args
+
+    @property
+    def enable_dp_attention(self) -> bool:
+        if hasattr(self._server_args, "enable_dp_attention"):
+            return bool(self._server_args.enable_dp_attention)
+        return bool(getattr(self._server_args, "attn_dp_size", 1) > 1)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._server_args, name)
+
+
 class _SingleInstanceMetaResolver(ParamMetaResolver):
     """Aggregate one SGLang instance's raw metadata with AWEX primitives."""
 
@@ -404,11 +420,15 @@ class AwexSGLangAdapter(AwexInferenceAdapter):
         if self._legacy_instance_world_size is not None:
             local_rank = tp_rank
         else:
+            fallback_gpu_id = rank_attr("gpu_id")
             local_rank = int(
                 getattr(
                     self._scheduler,
                     "local_rank",
-                    os.environ.get("LOCAL_RANK", getattr(self._scheduler, "gpu_id", 0)),
+                    os.environ.get(
+                        "LOCAL_RANK",
+                        0 if fallback_gpu_id is None else fallback_gpu_id,
+                    ),
                 )
             )
 
@@ -572,13 +592,19 @@ class AwexSGLangAdapter(AwexInferenceAdapter):
             return result
         return [(name, tensor)]
 
+    def _awex_infer_engine_config(self) -> Any:
+        server_args = self._scheduler.server_args
+        if hasattr(server_args, "enable_dp_attention"):
+            return server_args
+        return _SGLangAwexConfigProxy(server_args)
+
     def _build_sharding_strategy(self, rank_info: RankInfo):
         model_name = self._get_model_arch_name()
         if self._parameter_layout == "hf":
             architectures = getattr(self._get_model().config, "architectures", None)
             if architectures:
                 model_name = architectures[0]
-        infer_engine_config = self._scheduler.server_args
+        infer_engine_config = self._awex_infer_engine_config()
         return get_sglang_sharding_strategy(model_name, infer_engine_config, rank_info)
 
     def _get_weight_converter(self, rank_info: RankInfo):
@@ -588,7 +614,7 @@ class AwexSGLangAdapter(AwexInferenceAdapter):
                 self._get_model_arch_name(),
                 self._get_model().config,
                 rank_info,
-                self._scheduler.server_args,
+                self._awex_infer_engine_config(),
             )
         return self._weight_converter
 
@@ -659,7 +685,7 @@ class AwexSGLangAdapter(AwexInferenceAdapter):
             }
         return InferParamMetaResolver._get_model_param_info(
             "sglang",
-            self._scheduler.server_args,
+            self._awex_infer_engine_config(),
             convert_params=True,
             engine_rank=self._legacy_engine_rank or 0,
             model=self._get_model(),
@@ -688,7 +714,7 @@ class AwexSGLangAdapter(AwexInferenceAdapter):
         resolver = _SingleInstanceMetaResolver(
             self._get_model().config,
             "sglang",
-            self._scheduler.server_args,
+            self._awex_infer_engine_config(),
             raw_meta_list,
         )
         return resolver.get_parameters_meta()
