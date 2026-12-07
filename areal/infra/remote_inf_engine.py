@@ -65,6 +65,7 @@ from areal.utils.network import (
 )
 from areal.utils.perf_tracer import trace_perf
 from areal.v2.inference_service.router.client import (
+    GenerationConnectionError,
     GenerationRejectedError,
     RouteClient,
     backend_session,
@@ -1287,7 +1288,7 @@ class RemoteInfEngine(InferenceEngine):
                             lease.weight_version,
                             type(exc).__name__,
                         )
-                        raise GenerationRejectedError(
+                        raise GenerationConnectionError(
                             "Could not connect to the backend before sending generation"
                         ) from exc
                     async with response:

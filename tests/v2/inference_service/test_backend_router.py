@@ -22,6 +22,7 @@ from areal.v2.inference_service.router.backend import (
     SetPoolState,
 )
 from areal.v2.inference_service.router.client import (
+    GenerationConnectionError,
     GenerationRejectedError,
     RouteClient,
 )
@@ -890,7 +891,7 @@ async def test_routed_generation_only_releases_confirmed_connect_failures(
             ),
         )
         if failure == "connect":
-            with pytest.raises(GenerationRejectedError, match="before sending"):
+            with pytest.raises(GenerationConnectionError, match="before sending"):
                 await engine.agenerate(request)
         else:
             with pytest.raises(RoutingError, match="EXECUTION_UNCERTAIN"):
