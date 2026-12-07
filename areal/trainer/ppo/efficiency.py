@@ -235,17 +235,24 @@ def combine_efficiency_log_factors(
     log_factors: Sequence[tuple[float, torch.Tensor]], options: EfficiencyOptions
 ) -> torch.Tensor:
     """Combine weighted factors in log space, then apply outer clipping."""
-    log_factor = torch.full_like(
-        log_factors[0][1],
-        0.0 if options.combine == "product" else math.inf,
-        dtype=torch.float64,
+    components = [(weight, component.double()) for weight, component in log_factors]
+    weighted_logs = torch.stack(
+        [weight * component for weight, component in components]
     )
-    for weight, component in log_factors:
-        weighted_log_factor = weight * component.double()
-        if options.combine == "product":
-            log_factor = log_factor + weighted_log_factor
-        else:
-            log_factor = torch.minimum(log_factor, weighted_log_factor)
+    if options.combine == "min":
+        log_factor = weighted_logs.amin(dim=0)
+    else:
+        log_factor = weighted_logs.sum(dim=0)
+        if len(components) > 1:
+            # Allow overflowing terms to cancel in a common scale. Preserve
+            # finite sums because normalization can underflow very small weights.
+            scale = max(1.0, max(weight for weight, _ in components))
+            scaled_sum = sum(
+                (weight / scale) * component for weight, component in components
+            )
+            log_factor = torch.where(
+                torch.isfinite(log_factor), log_factor, scale * scaled_sum
+            )
     torch._assert_async(
         torch.all(~torch.isnan(log_factor)),
         "combined efficiency factor is indeterminate; reduce component weights",
@@ -271,7 +278,7 @@ def _success_log_factors(
         log_factor = log_factor.clamp(
             min=math.log(options.factor_min), max=math.log(options.factor_max)
         )
-    return log_factor
+    return log_factor.masked_fill(log_ratio == 0, 0.0)
 
 
 def compute_efficiency_factors(
