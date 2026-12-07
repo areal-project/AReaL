@@ -43,7 +43,6 @@ upstream_paths:
 | `areal/v2/inference_service/sglang/rpc_proxy.py`                | `RpcReqInput`, `RpcReqOutput`, `sock_send`, `sock_recv`, `PortArgs`, and `get_zmq_socket`. AWEX parameters travel as a JSON string in a msgpack-compatible RPC field.                                                                                                                                                                                                                                     |
 | `areal/v2/inference_service/sglang/bridge.py`                   | HTTP-only (same protocol as `sglang_remote.py`). `/generate` request/response, `/pause_generation`, `/continue_generation`, `/release_memory_occupation`, `/resume_memory_occupation`.                                                                                                                                                                                                                    |
 | `areal/engine/awex/plugins/sglang_plugin.py`                    | Patches SGLang `Scheduler` and model-worker task dispatch, imports scheduler RPC structs and optional weight-updater/plugin modules; strict supported-version guard.                                                                                                                                                                                                                                      |
-| `areal/engine/awex/colocate_reader.py`                          | Imports weight updater and release/resume memory request structs for colocated IPC updates.                                                                                                                                                                                                                                                                                                               |
 | `areal/v2/inference_service/sglang/mtp_weight_update_bridge.py` | Imports `FlattenedTensorBucket` and routes distributed weights to target and draft runners; strict supported-version guard.                                                                                                                                                                                                                                                                               |
 | `areal/engine/awex/adapters/sglang_adapter.py`                  | Imports SGLang release/resume memory request structs for v2 weight updates.                                                                                                                                                                                                                                                                                                                               |
 | `areal/v2/inference_service/sglang/routed_experts_compat.py`    | Sizes routed-experts device capture buffers through the 0.5.20 `RoutedExpertsCapturer` before graph capture.                                                                                                                                                                                                                                                                                              |
@@ -555,7 +554,7 @@ from sglang.srt.managers.io_struct import RpcReqInput, RpcReqOutput, sock_recv, 
 
 req = RpcReqInput(method=method, parameters={"payload": json.dumps(kwargs)})
 sock_send(self._rpc_socket, req)
-resp: RpcReqOutput = sock_recv(self._rpc_socket, flags=zmq.BLOCKY)
+resp: RpcReqOutput = sock_recv(self._rpc_socket)
 # resp.success: bool, resp.message: str
 ```
 
@@ -593,10 +592,10 @@ ______________________________________________________________________
 `python/sglang/srt/managers/mm_schedule.py`, `python/sglang/srt/managers/io_struct.py`
 
 Used in `areal/engine/awex/plugins/sglang_plugin.py` and
-`areal/engine/awex/colocate_reader.py`: the plugin wraps `Scheduler.__init__`, installs
-event-loop and model-worker task hooks, and sends `ReleaseMemoryOccupationReqInput` /
-`ResumeMemoryOccupationReqInput` while weights move through CUDA IPC. The plugin accepts
-only explicitly verified SGLang versions.
+`areal/engine/awex/adapters/sglang_adapter.py`: the plugin wraps `Scheduler.__init__`,
+installs event-loop and model-worker task hooks, and sends
+`ReleaseMemoryOccupationReqInput` / `ResumeMemoryOccupationReqInput` while weights move
+through CUDA IPC. The plugin accepts only explicitly verified SGLang versions.
 
 **Check:** Revalidate the scheduler constructor, event loops, weight-updater ownership,
 task dispatch, RPC request classes, and memory-saver hooks before adding the target
@@ -662,9 +661,12 @@ external Qwen-VL CPU preprocessing before changing the guarded profiles.
 **Source:** `python/sglang/srt/kernels/ops/communication/all_reduce.py`
 
 SGLang's custom all-reduce JIT links with `-lcuda`. The SGLang Docker variant exposes
-the image's CUDA compat directory through `LIBRARY_PATH` for the linker and puts that
-directory ahead of host libraries at runtime. Transformer Engine also needs `CUDNN_HOME`
-set to the cuDNN wheel directory when the host supplies an older cuDNN.
+the image's CUDA compat directory through `LIBRARY_PATH` for the linker and through
+`PREPEND_LD_LIBRARY_PATH` for Apptainer `--nv` on older host drivers (e.g. R550/R570),
+while keeping `LD_LIBRARY_PATH` free of `/usr/local/cuda/compat` under Docker so NVIDIA
+Container Toolkit manages forward-compat dynamically without triggering error 803 on
+hosts with native CUDA 13.1+ drivers. Transformer Engine also needs `CUDNN_HOME` set to
+the cuDNN wheel directory when the host supplies an older cuDNN.
 
 **Check:** Verify that the image contains unversioned `libcuda.so` in its compat
 directory and the expected cuDNN wheel before publishing. Recheck the linker and loaded
