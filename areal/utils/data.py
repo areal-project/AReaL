@@ -444,6 +444,7 @@ class RolloutGroup:
 
     Workflows own optional raw reward references. A reference is required when
     reward normalization consumes a rollout whose row rewards differ.
+    ``reward_validation_failed`` marks rows whose outcome reward was invalidated.
     ``arena_stream_name`` identifies the source Arena dataset for training counts
     without adding non-tensor fields to packed model inputs.
     """
@@ -451,6 +452,7 @@ class RolloutGroup:
     row_counts: tuple[int, ...]
     rewards: tuple[float | None, ...] = ()
     arena_stream_name: str | None = None
+    reward_validation_failed: tuple[bool, ...] = ()
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "row_counts", tuple(self.row_counts))
@@ -468,11 +470,23 @@ class RolloutGroup:
             for r in self.rewards
         ):
             raise ValueError("rollout_reward must be finite")
+        failed = tuple(self.reward_validation_failed)
+        if failed and (
+            len(failed) != sum(self.row_counts)
+            or any(type(v) is not bool for v in failed)
+        ):
+            raise ValueError("reward_validation_failed must contain one bool per row")
+        object.__setattr__(self, "reward_validation_failed", failed)
 
     def validate_rows(self, rows: int) -> "RolloutGroup":
         # RPC restores dataclass fields without running the constructor and
         # encodes tuples as lists. Revalidate at the consuming boundary.
-        group = RolloutGroup(self.row_counts, self.rewards, self.arena_stream_name)
+        group = RolloutGroup(
+            self.row_counts,
+            self.rewards,
+            self.arena_stream_name,
+            self.reward_validation_failed,
+        )
         if sum(group.row_counts) != rows:
             raise ValueError(
                 f"rollout row_counts sum to {sum(group.row_counts)}, expected {rows}"
