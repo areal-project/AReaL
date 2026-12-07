@@ -16,6 +16,23 @@ class _KVState:
     invalidated: bool = False
 
 
+def _is_scheduler_paused(scheduler: Any) -> bool:
+    pause_state = getattr(scheduler, "pause_state", None)
+    if pause_state is not None and hasattr(pause_state, "paused"):
+        return bool(pause_state.paused)
+    return bool(getattr(scheduler, "_engine_paused", False))
+
+
+def _manager_is_idle_for_release(manager: Any) -> bool:
+    paused = _is_scheduler_paused(getattr(manager, "scheduler", None))
+    if paused:
+        try:
+            return bool(manager.is_fully_idle(ignore_waiting=True))
+        except TypeError:
+            pass
+    return bool(manager.is_fully_idle())
+
+
 def _state(scheduler: Any) -> _KVState:
     state = getattr(scheduler, "_areal_qwen4_exp_kv_state", None)
     if state is None:
@@ -55,7 +72,7 @@ def install_kv_residency_hooks(
         if state is not None and state.released:
             if not (
                 state.invalidated
-                and getattr(scheduler, "_engine_paused", False)
+                and _is_scheduler_paused(scheduler)
                 and scheduler.running_batch.is_empty()
             ):
                 raise RuntimeError(
@@ -75,7 +92,7 @@ def install_kv_residency_hooks(
             raise RuntimeError("Qwen4Exp KV memory is already released")
         # The existing retract-pause adapter supplies the idle override for
         # waiting requests. Never clear live, running requests here.
-        if not manager.is_fully_idle():
+        if not _manager_is_idle_for_release(manager):
             raise RuntimeError(
                 "Qwen4Exp KV release requires an idle or retract-paused scheduler"
             )

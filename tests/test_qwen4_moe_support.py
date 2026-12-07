@@ -3,7 +3,7 @@
 import json
 import sys
 from pathlib import Path
-from types import ModuleType
+from types import ModuleType, SimpleNamespace
 
 import pytest
 
@@ -235,3 +235,148 @@ def test_sglang_adapter_model_context_includes_attn_cp_axes():
     ctx_cp = adapter._get_model_context()
     assert ctx_cp["attn_cp_rank"] == 1
     assert ctx_cp["attn_cp_size"] == 2
+
+
+def test_sglang_adapter_config_proxy_derives_enable_dp_attention_on_v1():
+    from types import SimpleNamespace
+
+    from areal.engine.awex.adapters.sglang_adapter import AwexSGLangAdapter
+
+    scheduler = SimpleNamespace(
+        server_args=SimpleNamespace(
+            tp_size=2,
+            pp_size=1,
+            dp_size=1,
+            attn_dp_size=1,
+            enable_dp_lm_head=False,
+            moe_dense_tp_size=1,
+            ep_size=1,
+        )
+    )
+    adapter = AwexSGLangAdapter(scheduler)
+    cfg = adapter._awex_infer_engine_config()
+    assert cfg.enable_dp_attention is False
+    assert cfg.tp_size == 2
+
+    scheduler.server_args.attn_dp_size = 2
+    assert adapter._awex_infer_engine_config().enable_dp_attention is True
+
+
+def test_sglang_v1_paused_loop_hook_and_retract_idle(monkeypatch):
+    from areal.engine.awex.plugins.sglang_plugin import (
+        AwexSchedulerPlugin,
+        _is_scheduler_paused,
+        _retract_memory_idle,
+    )
+
+    events: list[str] = []
+
+    class FakeSGLangV1Scheduler:
+        def __init__(self):
+            self.pause_state = SimpleNamespace(paused=True)
+            self.waiting_queue = ["parked_req"]
+            self.server_args = SimpleNamespace(tp_size=1, pp_size=1)
+            self.tp_worker = SimpleNamespace(model_runner=SimpleNamespace(gpu_id=3))
+
+        def is_fully_idle(self, ignore_waiting: bool = False) -> bool:
+            return bool(ignore_waiting)
+
+        def ingest_requests(self):
+            events.append("ingest")
+
+        def _record_scheduler_state_for_paused_engine(self):
+            events.append("record_paused")
+
+    scheduler = FakeSGLangV1Scheduler()
+    assert _is_scheduler_paused(scheduler) is True
+
+    with _retract_memory_idle(scheduler, scheduler):
+        assert scheduler.is_fully_idle() is True
+    assert scheduler.waiting_queue == ["parked_req"]
+
+    plugin = AwexSchedulerPlugin(scheduler)
+    plugin._paused_poll_interval_s = 0.0
+    monkeypatch.setattr(
+        plugin, "process_awex_queue", lambda: events.append("awex_queue")
+    )
+    plugin._patch_event_loop()
+
+    scheduler.ingest_requests()
+    scheduler._record_scheduler_state_for_paused_engine()
+    assert events == ["ingest", "record_paused", "awex_queue"]
+
+
+def test_qwen4_awex_memory_sglang_v1_pause_and_idle():
+    from areal.models.mcore.qwen4_exp_awex_memory import (
+        _is_scheduler_paused,
+        _manager_is_idle_for_release,
+    )
+
+    scheduler = SimpleNamespace(pause_state=SimpleNamespace(paused=True))
+    manager = SimpleNamespace(
+        scheduler=scheduler,
+        is_fully_idle=lambda ignore_waiting=False: bool(ignore_waiting),
+    )
+    assert _is_scheduler_paused(scheduler) is True
+    assert _manager_is_idle_for_release(manager) is True
+
+
+def test_parallel_attr_resolves_runner_and_device_gpu_id(monkeypatch):
+    from areal.engine.awex.parallel import resolve_scheduler_parallel_attr
+
+    scheduler = SimpleNamespace(
+        tp_worker=SimpleNamespace(model_runner=SimpleNamespace(gpu_id=5))
+    )
+    assert resolve_scheduler_parallel_attr(scheduler, "gpu_id") == 5
+
+    fake_rt = SimpleNamespace(
+        get_parallel=lambda: SimpleNamespace(tp_rank=1, dp_rank=0),
+        get_device=lambda: SimpleNamespace(gpu_id=7),
+    )
+    monkeypatch.setitem(sys.modules, "sglang", SimpleNamespace())
+    monkeypatch.setitem(
+        sys.modules, "sglang.srt", SimpleNamespace(runtime_context=fake_rt)
+    )
+    monkeypatch.setitem(sys.modules, "sglang.srt.runtime_context", fake_rt)
+
+    bare_scheduler = SimpleNamespace()
+    assert resolve_scheduler_parallel_attr(bare_scheduler, "tp_rank") == 1
+    assert resolve_scheduler_parallel_attr(bare_scheduler, "gpu_id") == 7
+
+
+def test_v2_rpc_proxy_uses_sglang_v1_sock_send_recv(monkeypatch):
+    from areal.v2.inference_service.sglang.rpc_proxy import RpcProxy
+
+    class FakeRpcReqInput:
+        def __init__(self, method, parameters=None):
+            self.method = method
+            self.parameters = parameters
+
+    class FakeRpcReqOutput:
+        def __init__(self, success=True, message=""):
+            self.success = success
+            self.message = message
+
+    sent: list[object] = []
+    fake_io = SimpleNamespace(
+        RpcReqInput=FakeRpcReqInput,
+        RpcReqOutput=FakeRpcReqOutput,
+        sock_send=lambda sock, obj: sent.append((sock, obj)),
+        sock_recv=lambda sock, flags=0: FakeRpcReqOutput(success=True),
+    )
+    monkeypatch.setitem(sys.modules, "sglang.srt.managers.io_struct", fake_io)
+    monkeypatch.setitem(
+        sys.modules, "sglang.srt.managers", SimpleNamespace(io_struct=fake_io)
+    )
+
+    import areal.v2.inference_service.sglang.rpc_proxy as rpc_mod
+
+    monkeypatch.setattr(rpc_mod, "RpcReqInput", FakeRpcReqInput)
+    monkeypatch.setattr(rpc_mod, "RpcReqOutput", FakeRpcReqOutput)
+
+    proxy = object.__new__(RpcProxy)
+    proxy._rpc_socket = object()
+    proxy._result_pull = None
+    proxy.collective_rpc("awex_report_parallelism")
+    assert len(sent) == 1
+    assert sent[0][1].method == "awex_report_parallelism"

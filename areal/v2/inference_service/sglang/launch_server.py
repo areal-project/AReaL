@@ -99,6 +99,8 @@ def areal_launch_server(server_args) -> None:
     # ---- BEGIN AREAL ----
     normalize_routed_experts_server_args(server_args)
     normalize_attention_backend(server_args)
+    if hasattr(server_args, "resolve_once"):
+        server_args.resolve_once()
     # ---- END AREAL ----
 
     from sglang.srt.entrypoints.engine import Engine, init_tokenizer_manager
@@ -138,7 +140,7 @@ def areal_launch_server(server_args) -> None:
         port_args,
         scheduler_init_result,
         subprocess_watchdog,
-        weight_cache_daemon_procs,
+        *extra_launch_outputs,
     ) = Engine._launch_subprocesses(
         server_args=server_args,
         init_tokenizer_manager_func=init_tokenizer_manager,
@@ -147,9 +149,13 @@ def areal_launch_server(server_args) -> None:
         # ---- END AREAL ----
         run_detokenizer_process_func=run_detokenizer_process,
     )
+    weight_cache_daemon_procs = extra_launch_outputs[0] if extra_launch_outputs else []
 
     if tokenizer_manager is None:
-        Engine._terminate_weight_cache_daemons(weight_cache_daemon_procs)
+        if weight_cache_daemon_procs and hasattr(
+            Engine, "_terminate_weight_cache_daemons"
+        ):
+            Engine._terminate_weight_cache_daemons(weight_cache_daemon_procs)
         raise RuntimeError("SGLang did not create a Python tokenizer manager")
 
     rpc_proxy = None
@@ -171,14 +177,21 @@ def areal_launch_server(server_args) -> None:
         # ---- BEGIN AREAL ----
         if rpc_proxy is not None:
             rpc_proxy.close()
-        Engine._terminate_weight_cache_daemons(weight_cache_daemon_procs)
+        if weight_cache_daemon_procs and hasattr(
+            Engine, "_terminate_weight_cache_daemons"
+        ):
+            Engine._terminate_weight_cache_daemons(weight_cache_daemon_procs)
         # ---- END AREAL ----
 
 
 if __name__ == "__main__":
     from sglang.srt.server_args import prepare_server_args
     from sglang.srt.utils import kill_process_tree
-    from sglang.srt.utils.common import suppress_noisy_warnings
+
+    try:
+        from sglang.srt.utils.log_utils import suppress_noisy_warnings
+    except ImportError:
+        from sglang.srt.utils.common import suppress_noisy_warnings
 
     suppress_noisy_warnings()
 

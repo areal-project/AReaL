@@ -10,8 +10,6 @@ import zmq
 from sglang.srt.managers.io_struct import (
     RpcReqInput,
     RpcReqOutput,
-    sock_recv,
-    sock_send,
 )
 from sglang.srt.server_args import PortArgs
 
@@ -40,11 +38,19 @@ class RpcProxy:
         self._result_pull.bind(result_ipc)
 
     def collective_rpc(self, method: str, **kwargs: Any) -> None:
+        from sglang.srt.managers import io_struct
+
         # RpcReqInput accepts scalar parameters in SGLang 0.5.20. AWEX
         # arguments can contain lists, so carry them in one JSON string.
         req = RpcReqInput(method=method, parameters={"payload": json.dumps(kwargs)})
-        sock_send(self._rpc_socket, req)
-        resp: RpcReqOutput = sock_recv(self._rpc_socket)
+        sock_send = getattr(io_struct, "sock_send", None)
+        sock_recv = getattr(io_struct, "sock_recv", None)
+        if callable(sock_send) and callable(sock_recv):
+            sock_send(self._rpc_socket, req)
+            resp: RpcReqOutput = sock_recv(self._rpc_socket, flags=zmq.BLOCKY)
+        else:
+            self._rpc_socket.send_pyobj(req)
+            resp = self._rpc_socket.recv_pyobj()
         assert isinstance(resp, RpcReqOutput)
         if not resp.success:
             raise RuntimeError(f"RPC {method} failed: {resp.message}")

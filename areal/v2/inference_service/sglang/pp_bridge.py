@@ -62,6 +62,19 @@ class PPSchedulerBridge:
         self._scheduler = scheduler
         self._pp_size = server_args.pp_size
 
+    def _rank(self, model_runner: Any, attr: str, default: int = 0) -> int:
+        value = getattr(model_runner, attr, None)
+        if value is not None:
+            return int(value)
+        runner_ps = getattr(model_runner, "ps", None)
+        value = getattr(runner_ps, attr, None)
+        if value is not None:
+            return int(value)
+        from areal.engine.awex.parallel import resolve_scheduler_parallel_attr
+
+        resolved = resolve_scheduler_parallel_attr(self._scheduler, attr)
+        return default if resolved is None else resolved
+
     def bind(self) -> None:
         """Attach per-PP-rank wrapped methods to the scheduler's tp_worker and model_runner.
 
@@ -93,8 +106,8 @@ class PPSchedulerBridge:
         logger.info(
             "PPSchedulerBridge bound (pp_size=%d, pp_rank=%d, tp_rank=%d).",
             self._pp_size,
-            model_runner.ps.pp_rank,
-            model_runner.ps.tp_rank,
+            self._rank(model_runner, "pp_rank", -1),
+            self._rank(model_runner, "tp_rank", -1),
         )
 
     def _bind_tp_worker(self, tp_worker: Any, model_runner: Any) -> None:
@@ -104,11 +117,10 @@ class PPSchedulerBridge:
         def _pp_init_weights_update_group(recv_req):
             group_name = recv_req.group_name
             pp_rank_from_name = _extract_pp_rank_from_group_name(group_name)
+            pp_rank = self._rank(model_runner, "pp_rank")
+            tp_rank = self._rank(model_runner, "tp_rank")
 
-            if (
-                pp_rank_from_name is not None
-                and model_runner.ps.pp_rank != pp_rank_from_name
-            ):
+            if pp_rank_from_name is not None and pp_rank != pp_rank_from_name:
                 # This worker is at a different PP rank -- skip group creation
                 # and store a None sentinel so update/destroy can short-circuit.
                 model_runner.weight_updater._model_update_group[group_name] = None
@@ -116,18 +128,18 @@ class PPSchedulerBridge:
                     "Skipping group '%s': target pp_rank=%d but worker is pp_rank=%d.",
                     group_name,
                     pp_rank_from_name,
-                    model_runner.ps.pp_rank,
+                    pp_rank,
                 )
                 return True, (
                     f"Skipped group creation (pp_rank mismatch: "
-                    f"target={pp_rank_from_name}, local={model_runner.ps.pp_rank})."
+                    f"target={pp_rank_from_name}, local={pp_rank})."
                 )
 
             if pp_rank_from_name is not None:
                 logger.info(
                     "Worker pp_rank=%d tp_rank=%d joining per-PP-rank group '%s'.",
-                    model_runner.ps.pp_rank,
-                    model_runner.ps.tp_rank,
+                    pp_rank,
+                    tp_rank,
                     group_name,
                 )
 
@@ -143,8 +155,8 @@ class PPSchedulerBridge:
                     logger.warning(
                         "init_weights_update_group BLOCKED %.0fs: pp=%s tp=%s group=%s",
                         elapsed,
-                        model_runner.ps.pp_rank,
-                        model_runner.ps.tp_rank,
+                        pp_rank,
+                        tp_rank,
                         group_name,
                     )
 
@@ -160,8 +172,8 @@ class PPSchedulerBridge:
                     "init_weights_update_group EXCEPTION after %.2fs: "
                     "pp=%s tp=%s group=%s: %s",
                     _time.monotonic() - _t0,
-                    model_runner.ps.pp_rank,
-                    model_runner.ps.tp_rank,
+                    pp_rank,
+                    tp_rank,
                     group_name,
                     e,
                     exc_info=True,
@@ -173,8 +185,8 @@ class PPSchedulerBridge:
             logger.info(
                 "init_weights_update_group completed in %.2fs: pp=%s tp=%s group=%s",
                 _elapsed,
-                model_runner.ps.pp_rank,
-                model_runner.ps.tp_rank,
+                pp_rank,
+                tp_rank,
                 group_name,
             )
             return result
@@ -204,14 +216,15 @@ class PPSchedulerBridge:
             pg = updater._model_update_group.get(group_name)
             if pg is None and group_name in updater._model_update_group:
                 # Sentinel: this worker was deliberately excluded from the group.
+                pp_rank = self._rank(model_runner, "pp_rank")
                 logger.debug(
                     "Skipping update_weights_from_distributed for group '%s': "
                     "worker pp_rank=%d did not join.",
                     group_name,
-                    model_runner.ps.pp_rank,
+                    pp_rank,
                 )
                 return True, (
-                    f"Skipped weight update (worker pp_rank={model_runner.ps.pp_rank} "
+                    f"Skipped weight update (worker pp_rank={pp_rank} "
                     f"did not join group '{group_name}')."
                 )
             return _orig_update(names, dtypes, shapes, group_name, load_format)
@@ -224,13 +237,14 @@ class PPSchedulerBridge:
             pg = updater._model_update_group.get(group_name)
             if pg is None and group_name in updater._model_update_group:
                 updater._model_update_group.pop(group_name, None)
+                pp_rank = self._rank(model_runner, "pp_rank")
                 logger.debug(
                     "Skipping destroy for group '%s': worker pp_rank=%d did not join.",
                     group_name,
-                    model_runner.ps.pp_rank,
+                    pp_rank,
                 )
                 return True, (
-                    f"Skipped group destruction (worker pp_rank={model_runner.ps.pp_rank} "
+                    f"Skipped group destruction (worker pp_rank={pp_rank} "
                     f"did not join group '{group_name}')."
                 )
             return _orig_destroy(group_name)
