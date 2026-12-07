@@ -98,7 +98,7 @@ def test_combined_factor_handles_large_weights_with_outer_clipping(device):
     """Large finite weights preserve neutral factors and saturate at clip limits."""
     options = EfficiencyOptions(combine="product")
     log_component = torch.tensor([0.9, 1.0, 1.1], device=device).log()
-    actual = combine_efficiency_log_factors([(1e100, log_component)], options)
+    actual = combine_efficiency_log_factors([(1e100, 1.0, log_component)], options)
     torch.testing.assert_close(
         actual, actual.new_tensor([0.5, 1.0, 1.5]), rtol=0, atol=0
     )
@@ -126,7 +126,7 @@ def test_product_cancels_overflowing_weighted_log_factors():
     right = torch.tensor([0.25, 1.0, 1.0], dtype=torch.float64).log()
 
     actual = combine_efficiency_log_factors(
-        [(1.5e308, left), (1.5e308, right)], options
+        [(1.5e308, 1.0, left), (1.5e308, 1.0, right)], options
     )
 
     torch.testing.assert_close(
@@ -134,13 +134,16 @@ def test_product_cancels_overflowing_weighted_log_factors():
     )
 
 
-def test_product_keeps_small_weight_when_large_component_is_neutral():
+@pytest.mark.parametrize("scale", [1.0, 1.5e308])
+def test_product_keeps_small_weight_when_large_component_is_neutral(scale):
     """Overflow recovery keeps finite terms that weight rescaling could underflow."""
     options = EfficiencyOptions(combine="product", factor_clip_enabled=False)
     left = torch.zeros(1, dtype=torch.float64)
     right = torch.tensor([2.0], dtype=torch.float64).log() * 1e100
 
-    actual = combine_efficiency_log_factors([(1.5e308, left), (1e-100, right)], options)
+    actual = combine_efficiency_log_factors(
+        [(1.5e308, scale, left), (1e-100, 1.0, right)], options
+    )
 
     torch.testing.assert_close(actual, actual.new_tensor([2.0]), rtol=0, atol=0)
 
@@ -215,7 +218,8 @@ def test_composite_small_power_weight_prevents_log_factor_overflow(
     )
 
 
-def test_composite_power_components_cancel_before_applying_large_strength():
+@pytest.mark.parametrize("weight", [0.99, 1.0, 2.0, 1.5e308])
+def test_composite_power_components_cancel_before_applying_large_strength(weight):
     """Reciprocal power factors remain able to cancel after weighting."""
     options = EfficiencyOptions(
         formula="power",
@@ -224,7 +228,7 @@ def test_composite_power_components_cancel_before_applying_large_strength():
         dead_zone_enabled=False,
         factor_clip_enabled=False,
         combine="product",
-        components={"turns": {"weight": 0.99}, "response_tokens": {"weight": 0.99}},
+        components={"turns": {"weight": weight}, "response_tokens": {"weight": weight}},
     )
     positions = torch.arange(16)
     data = {
@@ -246,4 +250,4 @@ def test_composite_checks_final_unclipped_factor_range():
     options = EfficiencyOptions(factor_clip_enabled=False)
 
     with pytest.raises(RuntimeError, match="factors exceed float32 range"):
-        combine_efficiency_log_factors([(1.0, torch.tensor([100.0]))], options)
+        combine_efficiency_log_factors([(1.0, 1.0, torch.tensor([100.0]))], options)
