@@ -185,7 +185,9 @@ async def test_v2_export_matches_v1_branch_tensors_and_json_metrics(
     async with client:
         sid = _add_session(store, "v2", [root, a, b])
         cached_root = root.to_tensor_dict()
-        response = await _export(client, [sid], is_eval=is_eval)
+        response = await _export(
+            client, [sid], is_eval=is_eval, include_episode_turns=True
+        )
     assert response.status_code == 200
     data = response.json()
     actual = deserialize_value(data["traj"])
@@ -207,6 +209,17 @@ async def test_v2_export_matches_v1_branch_tensors_and_json_metrics(
     workflow._request_export = AsyncMock(return_value=data)
     await workflow._export_interactions(MagicMock(), [sid])
     assert workflow._request_export.call_args.args[1]["is_eval"] is is_eval
+    assert workflow._request_export.call_args.args[1]["include_episode_turns"] is True
+    scope = "eval-rollout" if is_eval else "rollout"
+    expected_metrics.update(
+        {
+            f"{scope}/num_turns/avg": 3.0,
+            f"{scope}/num_turns/min": 3.0,
+            f"{scope}/num_turns/max": 3.0,
+            f"{scope}/num_turns_count": 1.0,
+            f"{scope}/num_turns_missing_count": 0.0,
+        }
+    )
     assert stats_tracker.export_all(reduce_group=None) == pytest.approx(
         expected_metrics
     )

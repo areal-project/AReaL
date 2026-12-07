@@ -58,7 +58,7 @@ def test_rollout_group_size_contract_rejects_invalid_threshold(
 def rollout_stats(monkeypatch):
     tracker = MagicMock()
     monkeypatch.setattr(
-        "areal.infra.remote_inf_engine.stats_tracker.get", lambda _: tracker
+        "areal.infra.remote_inf_engine.stats_tracker.get", lambda _=None: tracker
     )
     workflow_context.set(WorkflowContext(is_eval=False))
     return tracker
@@ -379,3 +379,17 @@ def test_fixed_collection_rejects_undersized_batch():
             dynamic_bs=False,
             min_batch_size=2,
         )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("missing", [0, 1, 3])
+async def test_incomplete_metrics_include_complete_groups(rollout_stats, missing):
+    grouped = GroupedRolloutWorkflow(
+        _SequenceWorkflow([None] * missing + [_trajectory(1)] * (3 - missing)),
+        group_size=3,
+        logger=MagicMock(),
+    )
+    await grouped.arun_episode(MagicMock(), {})
+    rollout_stats.scalar.assert_any_call(
+        incomplete_trajectories=missing, incomplete_group=float(missing > 0)
+    )

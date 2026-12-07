@@ -29,6 +29,7 @@ from areal.infra.scheduler.local import LocalScheduler
 from areal.infra.workflow_executor import (
     WorkflowContractError,
     WorkflowContractFailure,
+    consume_workflow_result,
 )
 from areal.utils.hf_utils import load_hf_tokenizer
 
@@ -1601,10 +1602,11 @@ class TestRolloutControllerExportStats:
             scheduler=MockScheduler(),
         )
         controller._collective_rpc = Mock(return_value=[{}])
-        controller.consumed_metrics.consume(
-            _RolloutResult(0, {}, {"rollout/reward": [1.0, 1.0]})
+        consume_workflow_result(
+            _RolloutResult(0, {}, {"rollout/reward": [1.0, 1.0]}),
+            metrics=controller.consumed_metrics,
         )
-        controller.consumed_metrics.consume(
+        consume_workflow_result(
             _RolloutResult(
                 1,
                 None,
@@ -1619,7 +1621,8 @@ class TestRolloutControllerExportStats:
                     "rollout/stream/a/rejected": [1.0, 0.0],
                     "rollout/stream/a/filter_rejected": [1.0, 0.0],
                 },
-            )
+            ),
+            metrics=controller.consumed_metrics,
         )
         stats = controller.export_stats()
         assert stats["rollout/reward"] == pytest.approx(2 / 3)

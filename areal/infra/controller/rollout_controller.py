@@ -9,6 +9,7 @@ import traceback
 from collections import defaultdict
 from collections.abc import Callable
 from dataclasses import asdict, dataclass
+from functools import partial
 from threading import Lock
 from typing import Any
 
@@ -58,6 +59,7 @@ from areal.utils import logging, perf_tracer
 from areal.utils.arena_stream_dataloader import ArenaStreamDataLoader
 from areal.utils.data import cycle_dataloader
 from areal.utils.dynamic_import import bind_filter_kwargs, import_from_string
+from areal.utils.episode_turns import is_turn_distribution
 from areal.utils.network import find_free_ports, format_hostport, gethostip
 from areal.utils.perf_tracer import trace_perf
 from areal.utils.rollout_metrics import ConsumedMetrics
@@ -69,6 +71,7 @@ from ..workflow_executor import (
     WorkflowContractFailure,
     WorkflowTaskResult,
     _RolloutResult,
+    consume_workflow_result,
     get_workflow_result_error,
     unwrap_workflow_result,
     validate_rollout_group_sizes,
@@ -142,7 +145,11 @@ def _merge_worker_stats(
                 f"{key.removesuffix('_count')}/{reduction}" in raw_stats
                 for reduction in ("avg", "min", "max")
             )
-            if is_prm_sum or is_distribution_count:
+            is_turn_count = key.endswith("_count") and (
+                is_turn_distribution(key.removesuffix("_count"))
+                or key.endswith("/num_turns_missing_count")
+            )
+            if is_prm_sum or is_distribution_count or is_turn_count:
                 sums[key] += value
 
     merged = dict(sums)
@@ -392,10 +399,8 @@ class RolloutController:
         ](
             max_queue_size=qsize,
             task_factory=self._create_submit_callback,
-            consume_result=lambda result: (
-                result
-                if isinstance(result, WorkflowContractFailure)
-                else self.consumed_metrics.consume(result)
+            consume_result=partial(
+                consume_workflow_result, metrics=self.consumed_metrics
             ),
             staleness_manager=self._staleness_manager,
             enable_tracing=self.config.enable_rollout_tracing,
