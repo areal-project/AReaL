@@ -1232,6 +1232,18 @@ def grpo_loss_fn(
     if "behave_imp_weight" in stat:
         if rejection_sampling is not None and rejection_sampling.action == "mask":
             # Compare the same forward on the tokens entering and surviving rejection.
+            prox_logp = (
+                prox_logp_gt
+                if prox_logp_gt is not None
+                else _resolve_proximal_logp(
+                    prox_logp_gt=prox_logp_gt,
+                    prox_logp_method=prox_logp_method,
+                    old_logp=old_logp,
+                    logprobs=logprobs.detach(),
+                    versions=input_data.get("versions"),
+                    current_version=current_version,
+                )
+            )
             prox_behave_diff = (prox_logp.detach().float() - old_logp.float()).abs()
             stats_tracker.stat_compact(
                 loss_mask,
