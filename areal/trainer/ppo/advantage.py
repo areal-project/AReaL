@@ -24,7 +24,7 @@ from areal.trainer.ppo.efficiency import (
     EfficiencyBatch,
     EfficiencyOptions,
     collect_efficiency_costs,
-    combine_efficiency_factors,
+    combine_efficiency_log_factors,
     compute_efficiency_factors,
     record_efficiency_stats,
 )
@@ -110,7 +110,7 @@ def efficiency_outcome(
     data = inputs.data
     batch = EfficiencyBatch.from_rows(data["rewards"], inputs.meta)
     components = options.resolved_components
-    weighted_factors = []
+    weighted_log_factors = []
     metrics = {}
     for weight, component in components or ((1.0, options),):
         costs = collect_efficiency_costs(
@@ -119,7 +119,7 @@ def efficiency_outcome(
         result = compute_efficiency_factors(
             batch.rewards, batch.rollout_costs(costs), batch.group_sizes, component
         )
-        weighted_factors.append((weight, result.factors))
+        weighted_log_factors.append((weight, result.log_factors))
         prefix = f"efficiency_{component.metric}" if components else "efficiency"
         metrics.update(
             {
@@ -129,11 +129,11 @@ def efficiency_outcome(
             }
         )
         if components:
-            metrics[f"{prefix}_factor"] = result.factors
+            metrics[f"{prefix}_factor"] = result.diagnostic_factors
     factors = (
-        combine_efficiency_factors(weighted_factors, options)
+        combine_efficiency_log_factors(weighted_log_factors, options)
         if components
-        else weighted_factors[0][1]
+        else result.factors
     )
     record_efficiency_stats(factors, result.success, **metrics)
     rewards, references = batch.shape_rewards(factors, options)
