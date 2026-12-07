@@ -9,7 +9,6 @@ import pytest
 import pytest_asyncio
 from aiohttp import ClientSession, web
 
-from areal.v2.inference_service.router import client as router_client
 from areal.v2.inference_service.router.app import create_app
 from areal.v2.inference_service.router.backend import (
     Acquire,
@@ -569,6 +568,8 @@ async def test_acquire_cancellation_requires_router_acknowledgement(
 
 @pytest.mark.asyncio
 async def test_metadata_retry_uses_remaining_total_budget(live_client, monkeypatch):
+    from areal.v2.inference_service.router import client as router_client
+
     _, route, session, controls = live_client
     route.metadata_timeout = 0.36
     monkeypatch.setattr(router_client, "_METADATA_ATTEMPT_TIMEOUT", 0.18)
