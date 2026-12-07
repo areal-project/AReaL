@@ -15,6 +15,7 @@ from areal.api.cli_args import (
     NormConfig,
     PPOActorConfig,
     PPOConfig,
+    RejectionSamplingConfig,
     SchedulingSpec,
     SchedulingStrategy,
     TrainDatasetConfig,
@@ -36,6 +37,8 @@ TEACHER = [[-0.4, -1.0, -0.8, -0.9]]
 
 
 def _tensor(values, *, dtype=torch.float64):
+    if isinstance(values, torch.Tensor):
+        return values.detach().clone().to(dtype=dtype)
     return torch.tensor(values, dtype=dtype)
 
 
@@ -53,16 +56,25 @@ def _rl_input_data(student, ref=REF, *, dtype=torch.float64, **overrides):
     return data
 
 
-def _loss_and_grad(student, input_data, *, dtype=torch.float64, **kwargs):
+def _loss_and_grad(
+    student,
+    input_data,
+    *,
+    dtype=torch.float64,
+    eps_clip=0.2,
+    eps_clip_higher=None,
+    c_clip=None,
+    **kwargs,
+):
     logprobs = _tensor(student, dtype=dtype).requires_grad_()
     with patch("areal.trainer.ppo.actor.stats_tracker", MagicMock()):
         loss = grpo_loss_fn(
             logprobs=logprobs,
             entropy=torch.zeros_like(logprobs),
             input_data=input_data,
-            eps_clip=0.2,
-            eps_clip_higher=None,
-            c_clip=None,
+            eps_clip=eps_clip,
+            eps_clip_higher=eps_clip_higher,
+            c_clip=c_clip,
             **kwargs,
         )
     (grad,) = torch.autograd.grad(loss, logprobs)
@@ -190,10 +202,11 @@ def test_explicit_kl_loss_zero_when_policy_matches_reference(kl_loss_type):
 @pytest.mark.parametrize("kl_loss_type", ["low_var_kl", "k2"])
 def test_explicit_kl_loss_sanitizes_masked_nonfinite_entries(kl_loss_type):
     """Masked NaN/Inf positions cannot poison explicit KL loss or gradients."""
+    clean_student = [[-1.0, 0.0, -0.5, 0.0]]
     student = [[-1.0, float("nan"), -0.5, float("-inf")]]
     ref = [[-0.2, float("inf"), -0.7, float("nan")]]
     mask = torch.tensor([[True, False, True, False]])
-    data = _rl_input_data(student, ref, loss_mask=mask)
+    data = _rl_input_data(clean_student, ref, loss_mask=mask)
 
     loss, grad = _loss_and_grad(
         student,
@@ -207,11 +220,9 @@ def test_explicit_kl_loss_sanitizes_masked_nonfinite_entries(kl_loss_type):
     assert torch.isfinite(grad).all()
     torch.testing.assert_close(grad[~mask], torch.zeros(2, dtype=torch.float64))
 
-    clean_data = _rl_input_data(
-        [[-1.0, 0.0, -0.5, 0.0]], [[-0.2, 0.0, -0.7, 0.0]], loss_mask=mask
-    )
+    clean_data = _rl_input_data(clean_student, [[-0.2, 0.0, -0.7, 0.0]], loss_mask=mask)
     clean_loss, clean_grad = _loss_and_grad(
-        [[-1.0, 0.0, -0.5, 0.0]],
+        clean_student,
         clean_data,
         use_kl_loss=True,
         kl_loss_coef=0.4,
@@ -439,8 +450,17 @@ def test_ppo_actor_and_ppo_config_explicit_kl_validation():
             losses={"policy": {"implementation": "policy"}},
         )
 
-    with pytest.raises(ValueError, match="cannot be combined with actor.kl_ctl"):
-        PPOActorConfig(use_kl_loss=True, kl_loss_coef=0.001)
+    for bad_kl_ctl in (
+        0.1,
+        -0.1,
+        float("nan"),
+        float("inf"),
+        float("-inf"),
+        True,
+        False,
+    ):
+        with pytest.raises(ValueError, match="cannot be combined with actor.kl_ctl"):
+            PPOActorConfig(kl_ctl=bad_kl_ctl, use_kl_loss=True, kl_loss_coef=0.001)
 
     with pytest.raises(ValueError, match="finite non-negative"):
         PPOActorConfig(kl_ctl=0.0, use_kl_loss=True, kl_loss_coef=-0.01)
@@ -536,9 +556,9 @@ def test_advantage_pipeline_with_kl_ctl_zero_preserves_ref_logp():
         "is_truncated": torch.zeros(2, dtype=torch.bool),
     }
     meta = TrajBatchMeta(
-        rollout_groups=[[0, 1]],
+        n_trajs=1,
         traj_group_sizes=[2],
-        logical_group_sizes=[2],
+        traj_seqlens=[seq_len],
     )
     cfg = PPOActorConfig(
         kl_ctl=0.0,
@@ -596,3 +616,72 @@ def test_grpo_loss_fn_logs_explicit_kl_stats(pure_mopd):
     expected_avg = (torch.exp(log_ratio) - log_ratio - 1.0).mean().item()
     assert stats["explicit_kl_loss/avg"] == pytest.approx(expected_avg, rel=1e-5)
     assert stats["kl_loss_coef"] == pytest.approx(0.02, rel=1e-6)
+
+
+@pytest.mark.parametrize("path", ["ppo", "cispo", "pure_mopd"])
+def test_explicit_kl_loss_respects_rejection_sampling_mask(path):
+    """Rejected tokens are excluded from both explicit KL numerator and logged avg."""
+    student_t = _tensor(STUDENT, dtype=torch.float32)
+    ref_t = _tensor(REF, dtype=torch.float32)
+    # exp(prox_logp - old_logp) = [1.0, e^2, 1.0, e^2] -> tokens 1 and 3 rejected.
+    prox_logp = student_t + _tensor([[0.0, 2.0, 0.0, 2.0]], dtype=torch.float32)
+    expected_mask = torch.tensor([[True, False, True, False]])
+    rejection_cfg = RejectionSamplingConfig(
+        level="token",
+        action="mask",
+        metric="ratio",
+        upper=2.0,
+    )
+    data = _rl_input_data(STUDENT, REF, dtype=torch.float32, prox_logp=prox_logp)
+    kwargs = {"rejection_sampling": rejection_cfg}
+    if path == "cispo":
+        kwargs.update(use_cispo_loss=True, eps_clip=1.0, eps_clip_higher=4.0)
+    elif path == "pure_mopd":
+        data.update(
+            mopd_teacher_logp_sum=_tensor(TEACHER, dtype=torch.float32),
+            mopd_teacher_weight_sum=torch.ones_like(student_t),
+            mopd_behavior_logprobs=student_t.clone(),
+        )
+        kwargs["mopd_loss_config"] = MOPDLossConfig(
+            rl_coefficient=0.0, distillation_coefficient=1.0
+        )
+
+    base_loss, base_grad = _loss_and_grad(
+        STUDENT, data, dtype=torch.float32, use_kl_loss=False, **kwargs
+    )
+
+    tracker = DistributedStatsTracker()
+    logprobs = student_t.clone().requires_grad_()
+    with patch("areal.trainer.ppo.actor.stats_tracker", tracker):
+        total_loss = grpo_loss_fn(
+            logprobs=logprobs,
+            entropy=torch.zeros_like(logprobs),
+            input_data=data,
+            eps_clip=kwargs.pop("eps_clip", 0.2),
+            eps_clip_higher=kwargs.pop("eps_clip_higher", None),
+            c_clip=None,
+            use_kl_loss=True,
+            kl_loss_coef=0.4,
+            kl_loss_type="k2",
+            **kwargs,
+        )
+    (total_grad,) = torch.autograd.grad(total_loss, logprobs)
+
+    expected_token_kl = torch.where(
+        expected_mask, 0.5 * (student_t - ref_t).square(), 0.0
+    )
+    expected_kl_loss = 0.4 * expected_token_kl.sum() / 4
+    expected_kl_grad = torch.where(expected_mask, 0.4 * (student_t - ref_t) / 4, 0.0)
+    torch.testing.assert_close(
+        total_loss.detach() - base_loss, expected_kl_loss, rtol=1e-5, atol=1e-6
+    )
+    torch.testing.assert_close(
+        total_grad - base_grad, expected_kl_grad, rtol=1e-5, atol=1e-6
+    )
+
+    stats = tracker.export(reset=True)
+    expected_stat_avg = (
+        (0.5 * (student_t - ref_t).square())[expected_mask].mean().item()
+    )
+    assert stats["explicit_kl_loss/avg"] == pytest.approx(expected_stat_avg, rel=1e-5)
+    assert stats["kl_loss_coef"] == pytest.approx(0.4, rel=1e-6)

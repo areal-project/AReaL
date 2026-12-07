@@ -1244,13 +1244,18 @@ def grpo_loss_fn(
         rkl_stat = log_ratio.detach() * loss_mask
 
     # Explicit per-token reference KL loss, separate from reward-level kl_ctl.
+    # Reuse the post-rejection mask (same as mopd_loss_mask) so rejected tokens
+    # are excluded from both the KL numerator and explicit_kl_loss stats while
+    # pg_reduction keeps the original valid-token denominator.
     explicit_kl_stat = None
+    kl_loss_mask = None
     if use_kl_loss:
+        kl_loss_mask = stat.get("behave_mask", loss_mask).bool()
         kl_loss, explicit_kl_stat = _compute_explicit_kl_loss(
             logprobs=logprobs,
             ref_logp=input_data.get("ref_logp"),
             kl_loss_type=kl_loss_type,
-            loss_mask=loss_mask,
+            loss_mask=kl_loss_mask,
             pg_reduction=pg_reduction,
         )
         loss = loss + kl_loss_coef * kl_loss
@@ -1271,9 +1276,11 @@ def grpo_loss_fn(
     )
 
     if explicit_kl_stat is not None:
+        assert kl_loss_mask is not None
+        stats_tracker.denominator(n_kl_tokens=kl_loss_mask)
         stats_tracker.stat(
             explicit_kl_loss=explicit_kl_stat.float(),
-            denominator="n_valid_tokens",
+            denominator="n_kl_tokens",
         )
         stats_tracker.scalar(kl_loss_coef=kl_loss_coef)
 
@@ -1316,6 +1323,14 @@ def grpo_loss_fn(
 
     if "behave_imp_weight" in stat:
         if rejection_sampling is not None and rejection_sampling.action == "mask":
+            prox_logp = _resolve_proximal_logp(
+                prox_logp_gt=prox_logp_gt,
+                prox_logp_method=prox_logp_method,
+                old_logp=old_logp,
+                logprobs=logprobs.detach(),
+                versions=input_data.get("versions"),
+                current_version=current_version,
+            )
             # Compare the same forward on the tokens entering and surviving rejection.
             prox_behave_diff = (prox_logp.detach().float() - old_logp.float()).abs()
             stats_tracker.stat_compact(

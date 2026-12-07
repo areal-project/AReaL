@@ -2583,10 +2583,10 @@ class PPOActorConfig(TrainEngineConfig):
                     "actor.use_kl_loss=True is not supported with explicit named "
                     "actor.losses; configure a named loss term or leave actor.losses empty."
                 )
-            if self.kl_ctl > 0:
+            if isinstance(self.kl_ctl, bool) or self.kl_ctl != 0:
                 raise ValueError(
                     "actor.use_kl_loss=True cannot be combined with "
-                    f"actor.kl_ctl={self.kl_ctl} > 0: KL regularization would be "
+                    f"actor.kl_ctl={self.kl_ctl!r}: KL regularization would be "
                     "applied in both advantage estimation and actor loss. Set "
                     "actor.kl_ctl=0.0 when using explicit KL loss."
                 )
