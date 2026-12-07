@@ -99,6 +99,8 @@ class DockerInstallationValidator(BaseInstallationValidator):
 
         if has_sglang:
             self.add_additional_package("flash-attn-4", ">=4.0.0b18", required=True)
+            self.add_additional_package("flash-attn", ">=2.8.3", required=True)
+            self.CRITICAL_PACKAGES = {*self.CRITICAL_PACKAGES, "flash-attn-4"}
         elif has_vllm:
             # The vLLM Dockerfile installs the Flash Attention 2 wheel.
             fa_spec = opt_versions.get("flash-attn", "==2.8.3")

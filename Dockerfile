@@ -310,15 +310,15 @@ COPY --from=ghcr.io/astral-sh/uv:0.11.8 /uv /uvx /usr/local/bin/
 # Local development bases may still have Torch 2.9 extensions. The lockfile
 # selects Torch 2.13 and CUDA 13 for SGLang 0.5.20.
 
-COPY pyproject.toml uv.lock /opt/areal-sglang/
-
 # Start with a clean environment: the base's Torch/CUDA extension wheels were
 # compiled against Torch 2.9 and cannot be reused with Torch 2.13.
 RUN --mount=type=cache,target=/root/.cache/uv \
+    --mount=type=bind,source=pyproject.toml,target=/tmp/areal-sglang/pyproject.toml \
+    --mount=type=bind,source=uv.lock,target=/tmp/areal-sglang/uv.lock \
     uv venv --clear "${VIRTUAL_ENV}" \
     && uv sync --active --locked --no-install-project \
        --extra cuda --extra sandbox --group dev \
-       --project /opt/areal-sglang
+       --project /tmp/areal-sglang
 
 RUN python -c 'import sglang, torch; assert sglang.__version__ == "0.5.20"; assert torch.__version__.startswith("2.13.0+cu130"); assert torch.version.cuda == "13.0"'
 
@@ -347,19 +347,25 @@ RUN nvcc --version | grep 'release 13.0' \
 
 FROM sglang-inference AS sglang-runtime
 
+ARG MAX_JOBS=32
+ARG NVCC_THREADS=4
+ARG APEX_PARALLEL_BUILD=8
+ARG FLASH_ATTN_CUDA_ARCHS="80;90"
+ARG FLASH_ATTN_MAX_JOBS=""
+
 ENV NVTE_WITH_USERBUFFERS=1 \
     NVTE_FRAMEWORK=pytorch \
     MPI_HOME=/usr/local/mpi \
     TORCH_CUDA_ARCH_LIST="8.0 8.9 9.0 9.0a" \
-    MAX_JOBS=1 \
+    MAX_JOBS="${MAX_JOBS}" \
     UV_COMPILE_BYTECODE=0
 
 RUN uv pip install "setuptools>=77.0.3,<80" pybind11 wheel
 
-RUN NVCC_APPEND_FLAGS="--threads 1" uv pip install --no-build-isolation --no-cache-dir \
+RUN NVCC_APPEND_FLAGS="--threads ${NVCC_THREADS}" uv pip install --no-build-isolation --no-cache-dir \
     git+https://github.com/fanshiqing/grouped_gemm@v1.1.4
 
-RUN NVCC_APPEND_FLAGS="--threads 1" APEX_PARALLEL_BUILD=1 APEX_CPP_EXT=1 APEX_CUDA_EXT=1 \
+RUN NVCC_APPEND_FLAGS="--threads ${NVCC_THREADS}" APEX_PARALLEL_BUILD="${APEX_PARALLEL_BUILD}" APEX_CPP_EXT=1 APEX_CUDA_EXT=1 \
     uv pip install --no-build-isolation --no-cache-dir \
     git+https://github.com/NVIDIA/apex.git
 
@@ -421,6 +427,24 @@ RUN git clone https://github.com/Dao-AILab/causal-conv1d -b v1.6.0 /causal-conv1
     && cd /causal-conv1d \
     && uv pip install . --no-build-isolation --no-cache-dir \
     && rm -rf /causal-conv1d
+
+# Build classic Flash Attention 2 from source for Torch 2.13 / CUDA 13 (no prebuilt
+# cu13+torch2.13 wheels are published yet). Remove flash_attn/cute before building so
+# flash-attn-4's CuTe package installed from uv.lock is preserved intact.
+# When FLASH_ATTN_MAX_JOBS is empty, flash-attn's setup.py auto-sizes MAX_JOBS from
+# available RAM (~9 GB per job) to avoid OOM kills under CUDA 13 compilation.
+RUN git clone --depth 1 --branch v2.8.3.post2 https://github.com/Dao-AILab/flash-attention.git /flash-attn \
+    && cd /flash-attn \
+    && git submodule update --init --recursive csrc/cutlass \
+    && rm -rf flash_attn/cute \
+    && FLASH_ATTENTION_FORCE_BUILD=TRUE \
+       FLASH_ATTN_CUDA_ARCHS="${FLASH_ATTN_CUDA_ARCHS}" \
+       MAX_JOBS="${FLASH_ATTN_MAX_JOBS}" \
+       NVCC_THREADS="${NVCC_THREADS}" \
+       uv pip install . --no-build-isolation --no-cache-dir \
+    && rm -rf /flash-attn \
+    && python -c 'import importlib.metadata as m; assert m.version("flash-attn").startswith("2.8.3"); assert m.version("flash-attn-4")' \
+    && test -f "${VIRTUAL_ENV}/lib/python3.12/site-packages/flash_attn/cute/__init__.py"
 
 # The clean venv no longer contains the editable AReaL install from the base.
 # Copy the current checkout and install it after compiling CUDA extensions so
@@ -484,12 +508,16 @@ RUN curl -fsSL \
 COPY . /AReaL
 RUN uv pip install --no-cache-dir --no-deps -e /AReaL
 
-# Keep the CUDA 13 forward-compat driver and Torch's cuDNN 9.20 ahead of
-# host libraries injected by Apptainer --nv. LIBRARY_PATH also lets SGLang's
-# custom all-reduce JIT resolve -lcuda without loading the build-only stub.
+# Keep Torch's cuDNN 9.20 ahead of older host libraries. LIBRARY_PATH lets
+# SGLang's custom all-reduce JIT link against -lcuda without loading the
+# build-only stub. Keep /usr/local/cuda/compat in PREPEND_LD_LIBRARY_PATH (used
+# by Apptainer --nv on older host drivers such as R550/R570, ignored by Docker),
+# while keeping Docker's LD_LIBRARY_PATH free of /usr/local/cuda/compat so
+# NVIDIA Container Toolkit manages forward-compat dynamically and hosts with
+# native CUDA 13.1+ drivers do not hit CUDA error 803.
 ENV CUDNN_HOME="${VIRTUAL_ENV}/lib/python3.12/site-packages/nvidia/cudnn"
 ENV PREPEND_LD_LIBRARY_PATH="/usr/local/cuda/compat:${CUDNN_HOME}/lib"
-ENV LD_LIBRARY_PATH="${PREPEND_LD_LIBRARY_PATH}:${LD_LIBRARY_PATH}"
+ENV LD_LIBRARY_PATH="${CUDNN_HOME}/lib:${LD_LIBRARY_PATH}"
 ENV LIBRARY_PATH="/usr/local/cuda/compat:${LIBRARY_PATH}"
 RUN test -e /usr/local/cuda/compat/libcuda.so \
     && test -e "${CUDNN_HOME}/lib/libcudnn.so.9"
