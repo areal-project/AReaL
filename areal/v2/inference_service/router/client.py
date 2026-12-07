@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import asyncio
+import random
 import time
 import uuid
 from collections.abc import Awaitable, Callable
@@ -16,12 +17,20 @@ from typing import TypeVar
 
 import aiohttp
 import requests
+from pydantic import ValidationError
 
 from areal.utils import logging
-from areal.v2.inference_service.router.backend import LeaseResponse, RoutingError
+from areal.v2.inference_service.router.backend import (
+    POOL_RETRY_KEY,
+    LeaseResponse,
+    RoutingError,
+)
 
 logger = logging.getLogger("BackendRouter")
 
+_ROUTE_PROBE_INTERVAL = 1.0
+_METADATA_ATTEMPT_TIMEOUT = 5.0
+_METADATA_RETRY_DELAY = 0.1
 T = TypeVar("T")
 current_backend_session: ContextVar[str | None] = ContextVar(
     "backend_session", default=None
@@ -79,6 +88,7 @@ class RouteClient:
         self._closed: set[str] = set()
         self._failed = False
         self._tasks: set[asyncio.Task] = set()
+        self._probe_at: dict[str, float] = {}
 
     def set_sender_state(self, paused: bool, control_seq: int) -> None:
         with self._lock:
@@ -88,46 +98,121 @@ class RouteClient:
                 raise RoutingError("STALE_CONTROL")
             if self._failed and not paused:
                 raise RoutingError("FAILED")
+            if control_seq != self._control_seq:
+                self._probe_at.clear()
             self._paused = paused
             self._control_seq = control_seq
+
+    def _claim_route_probe(
+        self, retry_key: str | None
+    ) -> tuple[float, dict[str, float]]:
+        keys = (POOL_RETRY_KEY,)
+        if retry_key is not None and retry_key != POOL_RETRY_KEY:
+            keys += (retry_key,)
+        with self._lock:
+            now = time.monotonic()
+            active = [key for key in keys if key in self._probe_at]
+            if not active:
+                return 0.0, {}
+            wait = max(self._probe_at[key] - now for key in active)
+            if wait > 0:
+                return wait, {}
+            due = now + _ROUTE_PROBE_INTERVAL + random.uniform(0, 0.25)
+            claimed = dict.fromkeys(active, due)
+            self._probe_at.update(claimed)
+            return 0.0, claimed
+
+    def _record_route_probe(
+        self,
+        seq: int,
+        claimed: dict[str, float],
+        *,
+        retry_key: str | None = None,
+    ) -> None:
+        opened = []
+        with self._lock:
+            if seq != self._control_seq:
+                return
+            for key, due in claimed.items():
+                # A backend-scoped response proves the pool is serving others.
+                if key != retry_key and self._probe_at.get(key) == due:
+                    self._probe_at.pop(key)
+                    opened.append(key)
+            deferred = retry_key is not None and retry_key not in self._probe_at
+            if deferred:
+                self._probe_at[retry_key] = time.monotonic() + _ROUTE_PROBE_INTERVAL
+        for key in opened:
+            logger.info("Router admission probe reopened scope=%s", key)
+        if deferred:
+            logger.info("Router admission probe deferred scope=%s", retry_key)
 
     async def _post(
         self, session: aiohttp.ClientSession, path: str, body: dict
     ) -> dict:
         deadline = time.monotonic() + self.metadata_timeout
         attempts = 0
-        while True:
+        error_type = "TimeoutError"
+        while (remaining := deadline - time.monotonic()) > 0:
             attempts += 1
+            attempt_timeout = min(_METADATA_ATTEMPT_TIMEOUT, remaining)
             try:
-                async with session.post(
-                    self.router_addr + path,
-                    json=body,
-                    headers=self.headers,
-                    timeout=aiohttp.ClientTimeout(
-                        total=min(5.0, self.metadata_timeout)
-                    ),
-                ) as response:
+                async with (
+                    asyncio.timeout(attempt_timeout),
+                    session.post(
+                        self.router_addr + path,
+                        json=body,
+                        headers=self.headers,
+                        timeout=aiohttp.ClientTimeout(total=attempt_timeout),
+                    ) as response,
+                ):
                     data = await response.json()
+                    if not isinstance(data, dict):
+                        raise ValueError(
+                            "Router metadata response is not a JSON object"
+                        )
                     if response.status == 200:
+                        if path != "/route" and data.get("status") != "ok":
+                            raise ValueError(
+                                "Router metadata update was not acknowledged"
+                            )
                         return data
                     detail = data.get("detail", {})
-                    if isinstance(detail, dict) and "code" in detail:
-                        raise RoutingError(detail["code"])
+                    code = detail.get("code") if isinstance(detail, dict) else None
+                    if isinstance(code, str) and code:
+                        key = detail.get("retry_key")
+                        raise RoutingError(
+                            code,
+                            retry_key=key if isinstance(key, str) else None,
+                        )
                     response.raise_for_status()
                     raise RoutingError("INVALID_RESPONSE")
             except (TimeoutError, aiohttp.ClientError, ValueError, RuntimeError) as exc:
-                if time.monotonic() >= deadline:
-                    # Exception text can contain request URLs or credentials.
-                    logger.warning(
-                        "Router metadata request exhausted retries: "
-                        "operation=%s attempts=%d error_type=%s session_closed=%s",
-                        path,
-                        attempts,
-                        type(exc).__name__,
-                        session.closed,
-                    )
-                    raise RoutingError("METADATA_UNCERTAIN") from None
-                await asyncio.sleep(0.1)
+                error_type = type(exc).__name__
+                if deadline - time.monotonic() <= _METADATA_RETRY_DELAY:
+                    break
+                await asyncio.sleep(_METADATA_RETRY_DELAY)
+        # Exception text can contain request URLs or credentials.
+        logger.warning(
+            "Router metadata request exhausted retries: "
+            "operation=%s attempts=%d error_type=%s session_closed=%s",
+            path,
+            attempts,
+            error_type,
+            session.closed,
+        )
+        raise RoutingError("METADATA_UNCERTAIN")
+
+    async def _cancel_uncertain_acquire(
+        self, session: aiohttp.ClientSession, request: dict
+    ) -> None:
+        try:
+            # A separate connector can reconcile a lost response from the data
+            # connector. No backend generation was scheduled for this ID.
+            async with aiohttp.ClientSession() as metadata_session:
+                await self._post(metadata_session, "/routing/cancel_acquire", request)
+        except RoutingError:
+            await self.fail_pool(session)
+            raise
 
     async def release(
         self, session: aiohttp.ClientSession, lease: LeaseResponse, outcome: str
@@ -245,6 +330,7 @@ class RouteClient:
         generate: Callable[[LeaseResponse], Awaitable[tuple[T, str]]],
     ) -> tuple[T, int]:
         unavailable: tuple[int, float] | None = None
+        retry_key: str | None = None
         while True:
             with self._lock:
                 closed = execution.session_id in self._closed
@@ -257,7 +343,12 @@ class RouteClient:
             if paused:
                 # Intentional training pauses do not consume the health budget.
                 unavailable = None
+                retry_key = None
                 await asyncio.sleep(0.05)
+                continue
+            delay, claimed = self._claim_route_probe(retry_key)
+            if delay > 0:
+                await asyncio.sleep(delay)
                 continue
             # The ID is reused by _post's HTTP retries, never by a second generate.
             request = {
@@ -267,13 +358,25 @@ class RouteClient:
                 "session_id": execution.session_id,
             }
             try:
-                lease = LeaseResponse.model_validate(
-                    await self._post(session, "/route", request)
-                )
+                try:
+                    lease = LeaseResponse.model_validate(
+                        await self._post(session, "/route", request)
+                    )
+                except ValidationError as exc:
+                    raise RoutingError("METADATA_UNCERTAIN") from exc
             except RoutingError as exc:
                 if exc.code == "PAUSED":
                     unavailable = None
+                    retry_key = None
                     await asyncio.sleep(0.05)
+                    continue
+                if exc.code == "CAPACITY_EXHAUSTED":
+                    unavailable = None
+                    retry_key = exc.retry_key
+                    if retry_key is not None:
+                        self._record_route_probe(seq, claimed, retry_key=retry_key)
+                    else:
+                        await asyncio.sleep(random.uniform(0.10, 0.25))
                     continue
                 if exc.code == "UNAVAILABLE":
                     with self._lock:
@@ -286,6 +389,7 @@ class RouteClient:
                         )
                     if interrupted:
                         unavailable = None
+                        retry_key = None
                         continue
                     # No lease was allocated. Allow health to recover without
                     # migrating a bound session. Bound continuous unavailability
@@ -294,14 +398,23 @@ class RouteClient:
                     if unavailable is None or unavailable[0] != seq:
                         unavailable = (seq, now + self.control_timeout)
                     elif now >= unavailable[1]:
-                        await self.fail_pool(session)
+                        if exc.retry_key in (None, POOL_RETRY_KEY):
+                            await self.fail_pool(session)
                         raise RoutingError("CONTROL_TIMEOUT") from exc
-                    await asyncio.sleep(0.25)
+                    retry_key = exc.retry_key
+                    if retry_key is not None:
+                        self._record_route_probe(seq, claimed, retry_key=retry_key)
+                    else:
+                        await asyncio.sleep(random.uniform(0.20, 0.30))
                     continue
+                if exc.code == "METADATA_UNCERTAIN":
+                    await self._cancel_uncertain_acquire(session, request)
+                    raise RoutingError("ACQUIRE_CANCELLED") from exc
                 if exc.code not in ("SESSION_CLOSED", "STALE_RUN", "CLOSED"):
                     await self.fail_pool(session)
                 raise
             unavailable = None
+            self._record_route_probe(seq, claimed)
             with self._lock:
                 # Registration and pause/close are mutually exclusive. Once
                 # registered, the task owns terminal response + release, even

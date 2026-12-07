@@ -9,6 +9,7 @@ import pytest
 import pytest_asyncio
 from aiohttp import ClientSession, web
 
+from areal.v2.inference_service.router import client as router_client
 from areal.v2.inference_service.router.app import create_app
 from areal.v2.inference_service.router.backend import (
     Acquire,
@@ -299,6 +300,8 @@ async def live_client():
         "delay_acquire": None,
         "acquired": asyncio.Event(),
         "requests": [],
+        "cancelled_acquires": [],
+        "cancel_acquire_reply": None,
     }
 
     async def handler(request):
@@ -322,6 +325,12 @@ async def live_client():
                 if controls["lose_release"]:
                     controls["lose_release"] = False
                     return web.json_response({}, status=500)
+            elif path == "/routing/cancel_acquire":
+                controls["cancelled_acquires"].append(body["request_id"])
+                if (reply := controls["cancel_acquire_reply"]) is not None:
+                    status, payload = reply
+                    return web.json_response(payload, status=status)
+                await state.cancel_acquire(Acquire(**body))
             elif path == "/routing/close_session":
                 await state.close_session(CloseSession(**body))
             elif request.method == "GET":
@@ -332,7 +341,10 @@ async def live_client():
                 await state.set_state(path.split("/")[3], SetPoolState(**body))
             return web.json_response(result)
         except RoutingError as exc:
-            return web.json_response({"detail": {"code": exc.code}}, status=409)
+            return web.json_response(
+                {"detail": {"code": exc.code, "retry_key": exc.retry_key}},
+                status=409,
+            )
 
     app = web.Application()
     app.router.add_route("*", "/{path:.*}", handler)
@@ -393,7 +405,9 @@ async def test_unavailable_bound_backend_waits_without_sending(live_client, acti
         with pytest.raises(RoutingError, match="CONTROL_TIMEOUT"):
             await asyncio.wait_for(task, 2)
         assert sent == []
-        assert (await state.snapshot(**IDENTITY))["state"] == "FAILED"
+        assert (await state.snapshot(**IDENTITY))["state"] == "READY"
+        assert await route.execute(session, "healthy", generate) == ("result", 0)
+        assert sent == [str(1 - int(backend))]
     assert (await state.snapshot(**IDENTITY))["outstanding"] == 0
 
 
@@ -458,6 +472,157 @@ async def test_lost_metadata_replies_never_duplicate_generation(live_client):
     assert len(controls["requests"]) == 2
     assert len(set(controls["requests"])) == 1
     assert (await state.snapshot(**IDENTITY))["outstanding"] == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("already_acquired", [False, True])
+async def test_cancel_acquire_fences_late_requests(already_acquired):
+    state = await registry()
+    await transition(state, "READY", 0)
+    request = Acquire(**IDENTITY, request_id="cancelled", session_id="original")
+    other = await acquire(state, "other", "stays-in-flight")
+    if already_acquired:
+        await state.acquire(request)
+
+    await state.cancel_acquire(request)
+    await state.cancel_acquire(request)
+    with pytest.raises(RoutingError, match="REQUEST_FINISHED"):
+        await state.acquire(request)
+    with pytest.raises(RoutingError, match="REQUEST_CONFLICT"):
+        await state.cancel_acquire(request.model_copy(update={"session_id": "wrong"}))
+    assert (await state.snapshot(**IDENTITY))["outstanding"] == 1
+    await release(state, other)
+    assert (await state.snapshot(**IDENTITY))["outstanding"] == 0
+
+
+@pytest.mark.asyncio
+async def test_acquire_timeout_reconciles_without_failing_pool(live_client):
+    state, route, session, controls = live_client
+    route.metadata_timeout = 0.12
+    controls["delay_acquire"] = asyncio.Event()
+    sent = []
+
+    async def generate(lease):
+        sent.append(lease)
+        return "result", "completed"
+
+    try:
+        with pytest.raises(RoutingError, match="ACQUIRE_CANCELLED"):
+            await route.execute(session, "timed-out", generate)
+        assert controls["cancelled_acquires"] == controls["requests"]
+        assert sent == []
+        snapshot = await state.snapshot(**IDENTITY)
+        assert snapshot["state"] == "READY" and snapshot["outstanding"] == 0
+    finally:
+        controls["delay_acquire"].set()
+    assert await route.execute(session, "next", generate) == ("result", 0)
+    assert len(sent) == 1
+
+
+@pytest.mark.asyncio
+async def test_unconfirmed_acquire_cancellation_retains_lease(live_client, monkeypatch):
+    state, route, session, controls = live_client
+    route.metadata_timeout = 0.12
+    controls["delay_acquire"] = asyncio.Event()
+    original_post = route._post
+
+    async def post(client_session, path, body):
+        if path == "/routing/cancel_acquire":
+            raise RoutingError("METADATA_UNCERTAIN")
+        return await original_post(client_session, path, body)
+
+    async def generate(_lease):
+        pytest.fail("An unconfirmed route must never start generation")
+
+    monkeypatch.setattr(route, "_post", post)
+    try:
+        with pytest.raises(RoutingError, match="METADATA_UNCERTAIN"):
+            await route.execute(session, "timed-out", generate)
+        snapshot = await state.snapshot(**IDENTITY)
+        assert snapshot["state"] == "FAILED" and snapshot["outstanding"] == 1
+    finally:
+        controls["delay_acquire"].set()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status,payload", [(200, {"status": "pending"}), (503, [])])
+async def test_acquire_cancellation_requires_router_acknowledgement(
+    live_client, status, payload
+):
+    state, route, session, controls = live_client
+    route.metadata_timeout = 0.12
+    controls["delay_acquire"] = asyncio.Event()
+    controls["cancel_acquire_reply"] = (status, payload)
+
+    async def generate(_lease):
+        pytest.fail("An unconfirmed route must never start generation")
+
+    try:
+        with pytest.raises(RoutingError, match="METADATA_UNCERTAIN"):
+            await route.execute(session, "timed-out", generate)
+        assert controls["cancelled_acquires"]
+        snapshot = await state.snapshot(**IDENTITY)
+        assert snapshot["state"] == "FAILED" and snapshot["outstanding"] == 1
+    finally:
+        controls["delay_acquire"].set()
+
+
+@pytest.mark.asyncio
+async def test_metadata_retry_uses_remaining_total_budget(live_client, monkeypatch):
+    _, route, session, controls = live_client
+    route.metadata_timeout = 0.36
+    monkeypatch.setattr(router_client, "_METADATA_ATTEMPT_TIMEOUT", 0.18)
+    controls["delay_acquire"] = asyncio.Event()
+    request = {**IDENTITY, "target": "backend", "request_id": "delayed"}
+    timeouts = []
+    original_post = session.post
+
+    def post(*args, **kwargs):
+        timeouts.append(kwargs["timeout"].total)
+        return original_post(*args, **kwargs)
+
+    monkeypatch.setattr(session, "post", post)
+    try:
+        with pytest.raises(RoutingError, match="METADATA_UNCERTAIN"):
+            await route._post(session, "/route", request)
+    finally:
+        controls["delay_acquire"].set()
+    assert len(timeouts) == 2
+    assert timeouts[0] == pytest.approx(0.18)
+    assert 0 < timeouts[1] < 0.13
+
+
+@pytest.mark.asyncio
+async def test_pool_outage_shares_a_probe_across_workflows(live_client):
+    state, route, session, controls = live_client
+    for backend in ("0", "1"):
+        await state.update_health("pool", "run", backend, False)
+    sent = []
+
+    async def generate(lease):
+        sent.append(lease.backend_id)
+        return "result", "completed"
+
+    tasks = [asyncio.create_task(route.execute(session, "first", generate))]
+    try:
+        async with asyncio.timeout(2):
+            while "pool" not in route._probe_at:
+                await asyncio.sleep(0.01)
+        tasks.extend(
+            asyncio.create_task(route.execute(session, f"pending-{i}", generate))
+            for i in range(48)
+        )
+        await asyncio.sleep(0.35)
+        assert len(controls["requests"]) == 1
+        assert sent == []
+        await state.update_health("pool", "run", "0", True)
+        assert await asyncio.wait_for(asyncio.gather(*tasks), 3) == [("result", 0)] * 49
+        assert sent == ["0"] * 49
+        assert (await state.snapshot(**IDENTITY))["outstanding"] == 0
+    finally:
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
 
 
 @pytest.mark.asyncio
