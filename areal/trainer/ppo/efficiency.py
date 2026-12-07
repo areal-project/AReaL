@@ -192,10 +192,14 @@ def compute_efficiency_factors(
         torch.all(torch.isfinite(rewards)), "efficiency rewards must be finite"
     )
     torch._assert_async(
-        torch.all(torch.isfinite(costs) & (costs > 0)),
-        "every rollout must have a finite positive efficiency cost",
+        torch.all(torch.isfinite(costs) & (costs >= 0)),
+        "efficiency costs must be finite and non-negative",
     )
     success = rewards >= options.success_threshold
+    torch._assert_async(
+        torch.all(~success | (costs > 0)),
+        "successful rollouts must have a positive retained efficiency cost",
+    )
     factors = torch.ones_like(rewards)
     reference_costs = torch.zeros_like(rewards)
     strengths = torch.zeros_like(rewards)
@@ -227,7 +231,8 @@ def compute_efficiency_factors(
             )
             strength = strength * rate.pow(options.difficulty_exponent)
         strength = torch.where(has_success, strength, 0.0)
-        log_ratio = torch.where(group_success, (group_costs / reference).log(), 0.0)
+        compared_costs = torch.where(group_success, group_costs, reference)
+        log_ratio = (compared_costs / reference).log()
         if options.dead_zone_enabled:
             log_ratio = (
                 log_ratio.sign() * (log_ratio.abs() - options.relative_dead_zone).relu()
@@ -311,11 +316,12 @@ class EfficiencyBatch:
     def shape_rewards(
         self, factors: torch.Tensor, options: EfficiencyOptions
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        rollout_rewards = compose_efficiency_rewards(self.rewards, factors, options)
         if self.row_to_rollout is None:
-            return compose_efficiency_rewards(self.rewards, factors, options), None
-        return (
-            compose_efficiency_rewards(
-                self.row_rewards, factors[self.row_to_rollout], options
-            ),
-            compose_efficiency_rewards(self.rewards, factors, options),
+            return rollout_rewards, None
+        if options.reward_composition == "binary":
+            return rollout_rewards[self.row_to_rollout], rollout_rewards
+        row_rewards = compose_efficiency_rewards(
+            self.row_rewards, factors[self.row_to_rollout], options
         )
+        return row_rewards, rollout_rewards

@@ -41,7 +41,7 @@ DEVICES = [
 def test_efficiency_matches_independent_group_reference(device, formula, composition):
     """Median, dead zone, clipping and success gating match the scalar formula."""
     rewards = [1.0, 0.8, 0.7, -0.2, 0.1, 1.0]
-    costs = [2, 6, 50, 1, 99, 12]
+    costs = [2, 6, 0, 0, 99, 12]
     groups = [3, 2, 1]
     options = EfficiencyOptions(
         formula=formula,
@@ -188,6 +188,66 @@ def test_efficiency_normalizes_split_rollout_once(device):
         rtol=1e-6,
         atol=1e-7,
     )
+
+
+@pytest.mark.parametrize(
+    "composition,early_reward", [("binary", 1.0), ("reward_weighted", 0.9)]
+)
+def test_efficiency_shapes_discounted_rows_by_logical_success(
+    composition, early_reward
+):
+    """A successful rollout's discounted first row stays above the group mean."""
+    data = {
+        "input_ids": torch.ones(3, 2, dtype=torch.long),
+        "attention_mask": torch.ones(3, 2, dtype=torch.bool),
+        "loss_mask": torch.tensor([[0, 1], [0, 1], [0, 1]]),
+        "turn_ids": torch.tensor([[-1, 0], [-1, 0], [-1, 0]]),
+        "logprobs": torch.zeros(3, 2),
+        "rewards": torch.tensor([0.9, 1.0, 0.0]),
+        "is_truncated": torch.zeros(3, dtype=torch.bool),
+    }
+    meta = TrajBatchMeta(1, [3], [2], [RolloutGroup((2, 1), (1.0, 0.0))])
+    config = _config(metric="turns", reward_composition=composition)
+    config.gae_timestep_unit = "turn"
+
+    result = resolve_advantage_fn(config)(AdvantageInputs(data, config, meta))
+
+    shaped = torch.tensor([early_reward, 1.0, 0.0])
+    torch.testing.assert_close(result.rewards, shaped, rtol=0, atol=0)
+    torch.testing.assert_close(
+        result.total_rewards[:, 0], shaped - 0.5, rtol=0, atol=1e-7
+    )
+
+
+@pytest.mark.parametrize("metric", ["turns", "response_tokens"])
+def test_efficiency_keeps_prompt_only_failures_in_group(metric):
+    """An empty failed generation keeps its place in the reward baseline."""
+    data = {
+        "input_ids": torch.ones(2, 2, dtype=torch.long),
+        "attention_mask": torch.tensor([[1, 1], [1, 0]], dtype=torch.bool),
+        "loss_mask": torch.tensor([[0, 1], [0, 0]]),
+        "turn_ids": torch.tensor([[-1, 0], [-1, -1]]),
+        "logprobs": torch.zeros(2, 2),
+        "rewards": torch.tensor([1.0, 0.0]),
+        "is_truncated": torch.zeros(2, dtype=torch.bool),
+    }
+    config = _config(metric=metric)
+    meta = TrajBatchMeta(1, [2], [2])
+
+    result = resolve_advantage_fn(config)(AdvantageInputs(data, config, meta))
+
+    torch.testing.assert_close(result.rewards, torch.tensor([1.0, 0.0]), rtol=0, atol=0)
+    torch.testing.assert_close(
+        result.total_rewards[0, 0], torch.tensor(0.5), rtol=0, atol=0
+    )
+
+
+def test_efficiency_rejects_success_without_retained_actions():
+    """A zero-cost success cannot define a cost ratio."""
+    with pytest.raises(RuntimeError, match="successful rollouts.*positive retained"):
+        compute_efficiency_factors(
+            torch.tensor([1.0]), torch.tensor([0]), [1], EfficiencyOptions()
+        )
 
 
 @pytest.mark.parametrize(
