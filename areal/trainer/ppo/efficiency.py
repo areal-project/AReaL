@@ -150,26 +150,29 @@ class EfficiencyOptions:
 
 @dataclass(frozen=True)
 class EfficiencyFactors:
-    """Per-rollout log factors and their group-relative inputs."""
+    """Per-rollout log factors divided by a common scale, with their inputs."""
 
     log_factors: torch.Tensor
     success: torch.Tensor
     costs: torch.Tensor
     reference_costs: torch.Tensor
     effective_strengths: torch.Tensor
+    log_factor_scale: float = 1.0
 
     @property
     def factors(self) -> torch.Tensor:
         """Convert factors for a standalone metric."""
-        return _materialize_factors(self.log_factors)
+        return _materialize_factors(self.log_factors * self.log_factor_scale)
 
     @property
     def diagnostic_factors(self) -> torch.Tensor:
         """Keep raw component diagnostics within the positive FP32 range."""
         limits = torch.finfo(torch.float32)
-        return self.log_factors.clamp(
-            min=math.log(limits.tiny * limits.eps), max=math.log(limits.max)
-        ).exp()
+        return (
+            (self.log_factors * self.log_factor_scale)
+            .clamp(min=math.log(limits.tiny * limits.eps), max=math.log(limits.max))
+            .exp()
+        )
 
 
 def record_efficiency_stats(
@@ -286,6 +289,8 @@ def compute_efficiency_factors(
     costs: torch.Tensor,
     group_sizes: Sequence[int],
     options: EfficiencyOptions,
+    *,
+    component_weight: float = 1.0,
 ) -> EfficiencyFactors:
     """Compare successes to the median successful cost within their prompt group."""
     if rewards.ndim != 1 or costs.shape != rewards.shape:
@@ -315,6 +320,16 @@ def compute_efficiency_factors(
     log_factors = torch.zeros_like(rewards, dtype=torch.float64)
     reference_costs = torch.zeros_like(rewards)
     strengths = torch.zeros_like(log_factors)
+    # Factor out the configured strength so a small weight can scale it
+    # before multiplication by the log ratio. Clipped factors use raw units.
+    log_factor_scale = (
+        options.strength
+        if options.formula == "power"
+        and not options.factor_clip_enabled
+        and options.strength > 1.0
+        and 0.0 < component_weight < 1.0
+        else 1.0
+    )
 
     offset = 0
     for size in group_sizes:
@@ -350,13 +365,18 @@ def compute_efficiency_factors(
                 log_ratio.sign() * (log_ratio.abs() - options.relative_dead_zone).relu()
             )
 
+        log_strength = (
+            strength if log_factor_scale == 1.0 else strength / log_factor_scale
+        )
         log_factors[group] = torch.where(
-            group_success, _success_log_factors(log_ratio, strength, options), 0.0
+            group_success, _success_log_factors(log_ratio, log_strength, options), 0.0
         )
         reference_costs[group] = torch.where(has_success, reference, 0.0)
         strengths[group] = strength
 
-    return EfficiencyFactors(log_factors, success, costs, reference_costs, strengths)
+    return EfficiencyFactors(
+        log_factors, success, costs, reference_costs, strengths, log_factor_scale
+    )
 
 
 @dataclass(frozen=True)
