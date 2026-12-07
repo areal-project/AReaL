@@ -26,6 +26,9 @@ def test_qwen3_sdpa_packed_samples_match_separate_forward(monkeypatch):
     )
     config._attn_implementation = "sdpa"
     model = Qwen3ForCausalLM(config).eval()
+    monkeypatch.setattr(
+        "areal.engine.fsdp_engine.current_platform", SimpleNamespace(device_type="npu")
+    )
     engine = FSDPEngine.__new__(FSDPEngine)
     engine.enable_tree_training = False
     engine.model_config = config
