@@ -12,6 +12,7 @@ import pytest
 
 from areal.api.cli_args import GenerationHyperparameters
 from areal.api.io_struct import ModelRequest, ModelResponse, get_versioned_lora_name
+from areal.utils.errors import ModelExecutionTimeoutError
 from areal.v2.inference_service.data_proxy.pause import PauseState
 from areal.v2.inference_service.inf_bridge import InfBridge
 from areal.v2.inference_service.sglang.bridge import SGLangBridgeBackend
@@ -601,6 +602,54 @@ class TestInfBridge:
         assert calls[1]["return_routed_experts"] is True
         assert resp.output_tokens == [100, 101, 200]
         np.testing.assert_array_equal(resp.routed_experts, second_routing)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("with_logprobs", [True, False])
+    async def test_running_timeout_abort_raises_without_resubmit(self, with_logprobs):
+        """SGLang's running-timeout abort raises instead of being resubmitted."""
+        meta_info: dict[str, Any] = {
+            "finish_reason": {
+                "type": "abort",
+                "status_code": 503,
+                "message": "Request running timeout reached.",
+            },
+        }
+        if with_logprobs:
+            meta_info["output_token_logprobs"] = [(-0.1, 5)]
+
+        bridge = _make_bridge()
+        bridge._send_request = AsyncMock(return_value={"meta_info": meta_info})
+
+        req = _make_request(input_ids=[1, 2, 3], max_new_tokens=20)
+        with pytest.raises(ModelExecutionTimeoutError):
+            await bridge.agenerate(req)
+
+        bridge._send_request.assert_called_once()
+
+    @pytest.mark.parametrize(
+        "finish_reason",
+        [
+            {
+                "type": "abort",
+                "status_code": 503,
+                "message": "Request waiting timeout reached.",
+            },
+            {"type": "abort", "message": "Request running timeout reached."},
+        ],
+    )
+    def test_running_timeout_near_miss_abort_is_not_a_timeout(self, finish_reason):
+        """Only the exact running-timeout abort is treated as a timeout."""
+        result = SGLangBridgeBackend().parse_generation_response(
+            {
+                "meta_info": {
+                    "finish_reason": finish_reason,
+                    "output_token_logprobs": [(-0.1, 5)],
+                }
+            }
+        )
+
+        assert result.stop_reason == "abort"
+        assert result.output_tokens == [5]
 
 
 class TestVLLMBridgeBackend:

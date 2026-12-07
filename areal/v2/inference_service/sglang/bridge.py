@@ -13,6 +13,7 @@ from areal.api.io_struct import (
     HttpRequest,
     get_versioned_lora_name,
 )
+from areal.utils.errors import ModelExecutionTimeoutError
 from areal.utils.sglang_image import image_request_kwargs
 
 if TYPE_CHECKING:
@@ -96,6 +97,13 @@ class SGLangBridgeBackend:
         finish_reason = meta_info["finish_reason"]
         stop_reason: str = finish_reason["type"]
         stop_message: str = finish_reason.get("message", "")
+
+        if (
+            stop_reason == "abort"
+            and finish_reason.get("status_code") == 503
+            and stop_message == "Request running timeout reached."
+        ):
+            raise ModelExecutionTimeoutError()
 
         # Routed experts (MoE)
         routed_experts: np.ndarray | None = None
