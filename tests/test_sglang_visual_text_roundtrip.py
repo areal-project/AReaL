@@ -21,35 +21,6 @@ from areal.utils.sglang_image import (
 )
 
 
-def test_sglang_reuses_inline_rgb_decode_without_sharing_mutable_image(monkeypatch):
-    pytest.importorskip("sglang.srt.multimodal.processors.qwen_vl")
-    from sglang.srt.managers.schedule_batch import Modality
-    from sglang.srt.multimodal.processors.qwen_vl import QwenVLImageProcessor
-
-    from areal.engine.sglang_processors.qwen_vl import AReaLQwenImageProcessor
-    from areal.utils.qwen_image_features import ImageCache
-
-    calls = []
-
-    def load(cls, data, *args):
-        calls.append(data)
-        return Image.new("RGB", (2, 3), (10, 20, 30))
-
-    monkeypatch.setattr(QwenVLImageProcessor, "_load_single_item", classmethod(load))
-    monkeypatch.setattr(AReaLQwenImageProcessor, "_decoded_images", ImageCache())
-    monkeypatch.setenv("AREAL_SGLANG_CACHE_DECODED_IMAGES", "true")
-    source = "data:image/jpeg;base64,inline"
-
-    first = AReaLQwenImageProcessor._load_single_item(source, Modality.IMAGE)
-    first.putpixel((0, 0), (0, 0, 0))
-    second = AReaLQwenImageProcessor._load_single_item(source, Modality.IMAGE)
-    third = AReaLQwenImageProcessor._load_single_item(source, Modality.IMAGE)
-    second.putpixel((0, 0), (1, 2, 3))
-
-    assert third.getpixel((0, 0)) == (10, 20, 30)
-    assert calls == [source]
-
-
 @pytest.fixture(scope="module")
 def qwen_runtime():
     path = os.environ.get("AREAL_TEST_QWEN_MODEL_PATH")
@@ -411,3 +382,32 @@ async def _continue_after_sampling_image_pad(qwen_runtime, api, template):
         ) + len(sampled)
     finally:
         await client.close()
+
+
+def test_sglang_reuses_inline_rgb_decode_without_sharing_mutable_image(monkeypatch):
+    pytest.importorskip("sglang.srt.multimodal.processors.qwen_vl")
+    from sglang.srt.managers.schedule_batch import Modality
+    from sglang.srt.multimodal.processors.qwen_vl import QwenVLImageProcessor
+
+    from areal.engine.sglang_processors.qwen_vl import AReaLQwenImageProcessor
+    from areal.utils.qwen_image_features import ImageCache
+
+    calls = []
+
+    def load(cls, data, *args):
+        calls.append(data)
+        return Image.new("RGB", (2, 3), (10, 20, 30))
+
+    monkeypatch.setattr(QwenVLImageProcessor, "_load_single_item", classmethod(load))
+    monkeypatch.setattr(AReaLQwenImageProcessor, "_decoded_images", ImageCache())
+    monkeypatch.setenv("AREAL_SGLANG_CACHE_DECODED_IMAGES", "true")
+    source = "data:image/jpeg;base64,inline"
+
+    first = AReaLQwenImageProcessor._load_single_item(source, Modality.IMAGE)
+    first.putpixel((0, 0), (0, 0, 0))
+    second = AReaLQwenImageProcessor._load_single_item(source, Modality.IMAGE)
+    third = AReaLQwenImageProcessor._load_single_item(source, Modality.IMAGE)
+    second.putpixel((0, 0), (1, 2, 3))
+
+    assert third.getpixel((0, 0)) == (10, 20, 30)
+    assert calls == [source]

@@ -13,13 +13,8 @@ from sglang.srt.managers.schedule_batch import Modality, MultimodalProcessorOutp
 from sglang.srt.multimodal.processors import base_processor
 from sglang.srt.multimodal.processors.qwen_vl import QwenVLImageProcessor
 
+import areal.utils.qwen_image_features as image_features
 from areal.engine.sglang_processors._tensor_storage import compact_mm_item_storage
-from areal.utils.qwen_image_features import (
-    ImageCache,
-    _ImageFeatureCache,
-    with_cached_qwen_image_processor,
-    with_qwen_cpu_token_validation,
-)
 from areal.utils.sglang_image import IMAGE_SPANS_KEY, validate_image_spans
 
 _IMAGE_DIGEST_KEY = "areal_inline_image_digest"
@@ -40,18 +35,20 @@ class AReaLQwenImageProcessor(QwenVLImageProcessor):
         )
     ]
     gpu_image_decode = False
-    _decoded_images = ImageCache[Image.Image]()
+    _decoded_images = image_features.ImageCache[Image.Image]()
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
-        self._processor = with_qwen_cpu_token_validation(self._processor)
+        self._processor = image_features.with_qwen_cpu_token_validation(self._processor)
         use_cpu_features = (
             os.getenv("AREAL_SGLANG_CACHE_CPU_IMAGE_FEATURES", "false").strip().lower()
             in _TRUE
             and not getattr(base_processor, "SGL_USE_CUDA_IPC", True)
             and not self.server_args.keep_mm_feature_on_device
         )
-        self._feature_cache = _ImageFeatureCache() if use_cpu_features else None
+        self._feature_cache = (
+            image_features._ImageFeatureCache() if use_cpu_features else None
+        )
         self._feature_cache_active = False
 
     def process_mm_data(
@@ -72,7 +69,7 @@ class AReaLQwenImageProcessor(QwenVLImageProcessor):
                     break
                 keys.append((marker[1], image.size))
             if len(keys) == len(images):
-                wrapped = with_cached_qwen_image_processor(
+                wrapped = image_features.with_cached_qwen_image_processor(
                     self._processor, keys, self._feature_cache, return_cpu_features=True
                 )
                 if wrapped is not self._processor:
