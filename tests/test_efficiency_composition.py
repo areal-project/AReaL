@@ -101,6 +101,47 @@ def test_combined_factor_handles_large_weights_with_outer_clipping(device):
     )
 
 
+def test_rational_component_is_exactly_neutral_at_reference_cost():
+    """A single success has factor one even with a very large component weight."""
+    options = EfficiencyOptions(
+        strength=0.1,
+        difficulty_aware=False,
+        components={"response_tokens": {"weight": 1e100}},
+    )
+    data = {"loss_mask": torch.ones(1, 2, dtype=torch.bool), "rewards": torch.ones(1)}
+    inputs = OutcomeRewardInputs(data, _config(), TrajBatchMeta(1, [1], [2]))
+
+    result = efficiency_outcome(inputs, options=options)
+
+    torch.testing.assert_close(result.rewards, torch.ones(1), rtol=0, atol=0)
+
+
+def test_product_cancels_overflowing_weighted_log_factors():
+    """Reciprocal components cancel before large weights can overflow."""
+    options = EfficiencyOptions(combine="product")
+    left = torch.tensor([4.0, 4.0, 0.25], dtype=torch.float64).log()
+    right = torch.tensor([0.25, 1.0, 1.0], dtype=torch.float64).log()
+
+    actual = combine_efficiency_log_factors(
+        [(1.5e308, left), (1.5e308, right)], options
+    )
+
+    torch.testing.assert_close(
+        actual, actual.new_tensor([1.0, 1.5, 0.5]), rtol=0, atol=0
+    )
+
+
+def test_product_keeps_small_weight_when_large_component_is_neutral():
+    """Overflow recovery keeps finite terms that weight rescaling could underflow."""
+    options = EfficiencyOptions(combine="product", factor_clip_enabled=False)
+    left = torch.zeros(1, dtype=torch.float64)
+    right = torch.tensor([2.0], dtype=torch.float64).log() * 1e100
+
+    actual = combine_efficiency_log_factors([(1.5e308, left), (1e-100, right)], options)
+
+    torch.testing.assert_close(actual, actual.new_tensor([2.0]), rtol=0, atol=0)
+
+
 @pytest.mark.parametrize(
     "costs,ratio", [([1, 1000, 1000], 1000.0), ([1000, 1, 1], 1 / 1000)]
 )

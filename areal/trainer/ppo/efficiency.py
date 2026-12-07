@@ -235,17 +235,24 @@ def combine_efficiency_log_factors(
     log_factors: Sequence[tuple[float, torch.Tensor]], options: EfficiencyOptions
 ) -> torch.Tensor:
     """Combine weighted factors in log space, then apply outer clipping."""
-    log_factor = torch.full_like(
-        log_factors[0][1],
-        0.0 if options.combine == "product" else math.inf,
-        dtype=torch.float64,
+    components = [(weight, component.double()) for weight, component in log_factors]
+    weighted_logs = torch.stack(
+        [weight * component for weight, component in components]
     )
-    for weight, component in log_factors:
-        weighted_log_factor = weight * component.double()
-        if options.combine == "product":
-            log_factor = log_factor + weighted_log_factor
-        else:
-            log_factor = torch.minimum(log_factor, weighted_log_factor)
+    if options.combine == "min":
+        log_factor = weighted_logs.amin(dim=0)
+    else:
+        log_factor = weighted_logs.sum(dim=0)
+        if len(components) > 1:
+            # Allow overflowing terms to cancel in a common scale. Preserve
+            # finite sums because normalization can underflow very small weights.
+            scale = max(1.0, max(weight for weight, _ in components))
+            scaled_sum = sum(
+                (weight / scale) * component for weight, component in components
+            )
+            log_factor = torch.where(
+                torch.isfinite(log_factor), log_factor, scale * scaled_sum
+            )
     torch._assert_async(
         torch.all(~torch.isnan(log_factor)),
         "combined efficiency factor is indeterminate; reduce component weights",
@@ -271,7 +278,7 @@ def _success_log_factors(
         log_factor = log_factor.clamp(
             min=math.log(options.factor_min), max=math.log(options.factor_max)
         )
-    return log_factor
+    return log_factor.masked_fill(log_ratio == 0, 0.0)
 
 
 def compute_efficiency_factors(
@@ -360,6 +367,7 @@ class EfficiencyBatch:
     rewards: torch.Tensor
     group_sizes: list[int]
     row_to_rollout: torch.Tensor | None
+    reward_validation_failed: torch.Tensor | None = None
 
     @classmethod
     def from_rows(
@@ -379,9 +387,15 @@ class EfficiencyBatch:
 
         counts: list[int] = []
         references: list[float | None] = []
+        validation_failures: list[bool] = []
         for group, rows in zip(meta.rollout_groups, meta.traj_group_sizes, strict=True):
             counts.extend([1] * rows if group is None else group.row_counts)
             references.extend([None] * rows if group is None else group.rewards)
+            validation_failures.extend(
+                group.reward_validation_failed
+                if group is not None and group.reward_validation_failed
+                else [False] * rows
+            )
         repeats = torch.tensor(counts, device=rewards.device, dtype=torch.long)
         starts = repeats.cumsum(0) - repeats
         supplied = torch.tensor(
@@ -405,7 +419,14 @@ class EfficiencyBatch:
             ),
             "split rollouts with differing row rewards require rollout_reward for efficiency",
         )
-        return cls(rewards, rollout_rewards, meta.logical_group_sizes, row_to_rollout)
+        failed = (
+            torch.tensor(validation_failures, device=rewards.device, dtype=torch.bool)
+            if any(validation_failures)
+            else None
+        )
+        return cls(
+            rewards, rollout_rewards, meta.logical_group_sizes, row_to_rollout, failed
+        )
 
     def rollout_costs(self, row_costs: torch.Tensor) -> torch.Tensor:
         if self.row_to_rollout is None:
@@ -421,7 +442,12 @@ class EfficiencyBatch:
         if self.row_to_rollout is None:
             return rollout_rewards, None
         if options.reward_composition == "binary":
-            return rollout_rewards[self.row_to_rollout], rollout_rewards
+            row_rewards = rollout_rewards[self.row_to_rollout]
+            if self.reward_validation_failed is not None:
+                row_rewards = row_rewards.masked_fill(
+                    self.reward_validation_failed, 0.0
+                )
+            return row_rewards, rollout_rewards
         row_rewards = compose_efficiency_rewards(
             self.row_rewards, factors[self.row_to_rollout], options
         )
