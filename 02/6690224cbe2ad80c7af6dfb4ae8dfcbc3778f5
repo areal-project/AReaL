@@ -1,0 +1,37 @@
+tests/test_logical_rollout_groups.py
+  s_b6e91874cc6835::t_4ed912dec7de71 330-338
+areal/utils/data.py
+  s_b6e91874cc6835::t_f4b009cce51437 447,455,473-474,477-479,484-489
+  s_b6e91874cc6835::t_5a41cc1207a06c 475-476
+areal/experimental/openai/types.py
+  s_b6e91874cc6835::t_f4b009cce51437 383,391-396,398-399,402-408
+  s_b6e91874cc6835::t_4ed912dec7de71 397
+areal/trainer/ppo/efficiency.py
+  s_b6e91874cc6835::t_5a41cc1207a06c 318-321,339-341
+  s_b6e91874cc6835::t_f4b009cce51437 262,282,286-290,314-317,337-338,342
+tests/experimental/openai/test_response_reward_validation.py
+  s_b6e91874cc6835::t_4ed912dec7de71 9-14,20,24-29,151-196,203-211
+  s_b6e91874cc6835::t_5a41cc1207a06c 197-202
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "026690224cbe2ad80c7af6dfb4ae8dfcbc3778f5",
+  "prompts": {},
+  "sessions": {
+    "s_b6e91874cc6835": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a12f64-6fa9-7d40-99c2-67c53ed9c724",
+        "model": "gpt-6.2-sol"
+      },
+      "human_author": "Xujie Shen <shenxujie.sxj@antgroup.com>"
+    }
+  },
+  "trace_turns": {
+    "t_3969bd09082210": 158,
+    "t_4ed912dec7de71": 158,
+    "t_5a41cc1207a06c": 158,
+    "t_f4b009cce51437": 158
+  }
+}
