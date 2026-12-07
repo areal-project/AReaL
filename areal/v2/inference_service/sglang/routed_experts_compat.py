@@ -86,7 +86,7 @@ def apply_sglang_routed_experts_token_cache_patch() -> bool:
 
     from areal.utils.pkg_version import get_version
 
-    if Version(get_version("sglang")).base_version == "0.5.20":
+    if Version(Version(get_version("sglang")).base_version) >= Version("0.5.20"):
         return _patch_v0520_routed_experts_cache()
 
     import torch

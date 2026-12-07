@@ -63,7 +63,10 @@ def test_normalize_routed_experts_server_args_keeps_v0520_graph_config():
     assert not hasattr(server_args, "disable_piecewise_cuda_graph")
 
 
-def test_v0520_capturer_sizes_device_and_gather_buffers_before_capture(monkeypatch):
+@pytest.mark.parametrize("sglang_version", ["0.5.20", "0.5.21"])
+def test_v0520_capturer_sizes_device_and_gather_buffers_before_capture(
+    monkeypatch, sglang_version
+):
     class FakeCapturer:
         def __init__(
             self,
@@ -96,7 +99,7 @@ def test_v0520_capturer_sizes_device_and_gather_buffers_before_capture(monkeypat
     capturer = ModuleType("sglang.srt.state_capturer.routed_experts")
     capturer.RoutedExpertsCapturer = FakeCapturer
     monkeypatch.setitem(sys.modules, capturer.__name__, capturer)
-    monkeypatch.setattr(pkg_version, "get_version", lambda _: "0.5.20")
+    monkeypatch.setattr(pkg_version, "get_version", lambda _: sglang_version)
 
     assert compat.apply_sglang_routed_experts_token_cache_patch() is True
     assert compat.apply_sglang_routed_experts_token_cache_patch() is False
@@ -160,8 +163,12 @@ def test_v0520_capturer_sizes_for_unchunked_prompt_above_max_prefill_tokens(
 
 
 def test_token_cache_patch_handles_token_level_prefill_rows(monkeypatch):
+    from packaging.version import Version
+
     pytest.importorskip("sglang")
-    if pkg_version.get_version("sglang").split("+", 1)[0] == "0.5.20":
+    if Version(Version(pkg_version.get_version("sglang")).base_version) >= Version(
+        "0.5.20"
+    ):
         pytest.skip("The legacy routed-experts cache was replaced in SGLang 0.5.20")
 
     from sglang.srt import server_args as sglang_server_args
