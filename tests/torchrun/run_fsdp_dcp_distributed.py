@@ -1,5 +1,4 @@
 import argparse
-import copy
 import os
 import tempfile
 from typing import Any
@@ -29,6 +28,16 @@ def write_result(out: str, succ: bool):
             f.write("Passed")
         else:
             f.write("Failed")
+
+
+def snapshot_params(model: torch.nn.Module) -> dict[str, torch.Tensor]:
+    """Copy the parameter values only.
+
+    `copy.deepcopy` of the parameters also copies their `.grad`. On newer torch
+    (observed on 2.13 and 2.14) that fails for FSDP2 sharded gradients after a
+    training step with "Attempted to call copy_() on an invalid python storage".
+    """
+    return {name: param.detach().clone() for name, param in model.named_parameters()}
 
 
 def mock_input(
@@ -117,7 +126,7 @@ def test_simple_dcp_save_load(alloc_mode: str, output: str | None = None):
 
     with torch.no_grad():
         engine.eval()
-        params = copy.deepcopy(dict(engine.model.named_parameters()))
+        params = snapshot_params(engine.model)
 
     engine.save(save_load_meta)
 
@@ -203,7 +212,7 @@ def test_train_dcp_save_load(alloc_mode: str, output: str | None = None):
 
     with torch.no_grad():
         engine.eval()
-        params = copy.deepcopy(dict(engine.model.named_parameters()))
+        params = snapshot_params(engine.model)
 
     for p in engine.model.parameters():
         p.data.zero_()

@@ -8,6 +8,7 @@ import pytest
 import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
+from torch.distributed.tensor import DTensor
 
 
 def _fsdp_tp_boundary_worker(rank, rendezvous):
@@ -43,7 +44,11 @@ def _fsdp_tp_boundary_worker(rank, rendezvous):
         # HF selects positions between final norm and the projection. This must
         # use global token positions, not positions in a local sequence shard.
         hidden = model.model.norm(model.model.embed_tokens(tokens))
-        assert type(hidden) is torch.Tensor
+        # Slicing needs a full-sequence local tensor, not a DTensor. Newer torch
+        # (observed on 2.13 and 2.14) returns AsyncCollectiveTensor, a
+        # torch.Tensor subclass, from an async redistribute followed by
+        # to_local(), which is fine here.
+        assert isinstance(hidden, torch.Tensor) and not isinstance(hidden, DTensor)
         output = model.lm_head(hidden[:, 1:7:2, :])
         expected = ref.lm_head(
             ref.model.norm(ref.model.embed_tokens(tokens))[:, 1:7:2, :]
