@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import asyncio
+import socket
 from collections import Counter
 from types import SimpleNamespace
 
@@ -824,6 +825,81 @@ async def test_engine_rejection_releases_only_confirmed_unscheduled_requests(
         response = await engine.agenerate(request)
         assert response.output_tokens == [4]
         assert (await state.snapshot("reject", "run"))["outstanding"] == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["connect", "redirect", "post_send_disconnect"])
+async def test_routed_generation_only_releases_confirmed_connect_failures(
+    live_client, monkeypatch, failure
+):
+    from areal.api.cli_args import GenerationHyperparameters, InferenceEngineConfig
+    from areal.api.io_struct import ModelRequest
+    from areal.engine.sglang_remote import SGLangBackend
+    from areal.infra import workflow_context
+    from areal.infra.remote_inf_engine import RemoteInfEngine
+
+    state, _, http, controls = live_client
+    calls = []
+
+    async def get_http():
+        return http
+
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as refused:
+        refused.bind(("127.0.0.1", 0))
+        closed_address = f"http://127.0.0.1:{refused.getsockname()[1]}"
+        address = closed_address if failure == "connect" else controls["address"]
+
+        async def generate(request):
+            calls.append(await request.json())
+            if failure == "redirect":
+                return web.Response(
+                    status=307, headers={"Location": f"{closed_address}/generate"}
+                )
+            request.transport.close()
+            return web.Response()
+
+        controls["generate"] = generate
+        await state.register(
+            RegisterBackends(
+                pool_id="connect-check",
+                run_id="run",
+                weight_version=0,
+                backends=[
+                    BackendSpec(backend_id="b", backend_addr=address, capacity=2)
+                ],
+            )
+        )
+        await state.set_state(
+            "connect-check",
+            SetPoolState(run_id="run", control_seq=0, state="READY", weight_version=0),
+        )
+        route = RouteClient(
+            controls["address"], "connect-check", "run", "test", metadata_timeout=2
+        )
+        route.set_sender_state(False, 0)
+        engine = RemoteInfEngine(
+            InferenceEngineConfig(backend="sglang:d1"), SGLangBackend()
+        )
+        engine.route_client = route
+        engine._workflow_executor = SimpleNamespace(is_paused=lambda: False)
+        monkeypatch.setattr(workflow_context, "get_aiohttp_session", get_http)
+        request = ModelRequest(
+            input_ids=[1, 2, 3],
+            gconfig=GenerationHyperparameters(
+                n_samples=1, max_new_tokens=5, max_tokens=16
+            ),
+        )
+        if failure == "connect":
+            with pytest.raises(GenerationRejectedError, match="before sending"):
+                await engine.agenerate(request)
+        else:
+            with pytest.raises(RoutingError, match="EXECUTION_UNCERTAIN"):
+                await engine.agenerate(request)
+
+    snapshot = await state.snapshot("connect-check", "run")
+    assert snapshot["state"] == ("READY" if failure == "connect" else "FAILED")
+    assert snapshot["outstanding"] == (0 if failure == "connect" else 1)
+    assert len(calls) == (0 if failure == "connect" else 1)
 
 
 @pytest.mark.asyncio
