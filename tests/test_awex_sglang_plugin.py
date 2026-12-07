@@ -171,6 +171,61 @@ def test_v0520_adapter_releases_memory_through_weight_updater(monkeypatch):
     assert calls == [("release", ["kv_cache"]), ("resume", ["kv_cache"])]
 
 
+def test_v0520_adapter_prefers_scheduler_plugin_memory_wrappers(monkeypatch):
+    import sys
+
+    class ReleaseOutput:
+        pass
+
+    class ResumeOutput:
+        pass
+
+    monkeypatch.setitem(
+        sys.modules,
+        "sglang.srt.managers.io_struct",
+        SimpleNamespace(
+            ReleaseMemoryOccupationReqInput=lambda tags: SimpleNamespace(tags=tags),
+            ResumeMemoryOccupationReqInput=lambda tags: SimpleNamespace(tags=tags),
+            ReleaseMemoryOccupationReqOutput=ReleaseOutput,
+            ResumeMemoryOccupationReqOutput=ResumeOutput,
+        ),
+    )
+
+    calls = []
+
+    class Updater:
+        def __init__(self):
+            # Simulate kv_cache already offloaded by an earlier path so the
+            # plugin's idempotency filter must intercept duplicate releases.
+            self.offload_tags = {"kv_cache"}
+
+        def release_memory_occupation(self, req):
+            calls.append(("raw_release", list(req.tags)))
+            self.offload_tags.update(req.tags)
+
+        def resume_memory_occupation(self, req):
+            calls.append(("raw_resume", list(req.tags)))
+            self.offload_tags.difference_update(req.tags)
+
+    updater = Updater()
+    scheduler = SimpleNamespace(weight_updater=updater)
+    AwexSchedulerPlugin(scheduler)._patch_memory_transitions()
+
+    adapter = object.__new__(AwexSGLangAdapter)
+    adapter._scheduler = scheduler
+    adapter._released_tags = set()
+
+    # Must go through scheduler.release_memory_occupation (which sees kv_cache
+    # is already in updater.offload_tags and skips raw_release).
+    adapter.release_memory(["kv_cache"])
+    assert calls == []
+
+    # Resuming through adapter must still invoke scheduler.resume_memory_occupation.
+    adapter.resume_memory(["kv_cache"])
+    assert calls == [("raw_resume", ["kv_cache"])]
+    assert updater.offload_tags == set()
+
+
 def test_memory_transitions_are_idempotent(monkeypatch):
     import sys
 

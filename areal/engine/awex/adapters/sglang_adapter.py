@@ -404,20 +404,17 @@ class AwexSGLangAdapter(AwexInferenceAdapter):
         else:
             # SGLang 0.5.20 selects the model device from scheduler.ps.gpu_id.
             # LOCAL_RANK can still refer to the parent launcher.
-            parallel = getattr(self._scheduler, "ps", self._scheduler)
-            local_rank = int(
-                getattr(
-                    parallel,
-                    "gpu_id",
+            gpu_id = rank_attr("gpu_id")
+            if gpu_id is not None:
+                local_rank = gpu_id
+            else:
+                local_rank = int(
                     getattr(
                         self._scheduler,
                         "local_rank",
-                        os.environ.get(
-                            "LOCAL_RANK", getattr(self._scheduler, "gpu_id", 0)
-                        ),
-                    ),
+                        os.environ.get("LOCAL_RANK", 0),
+                    )
                 )
-            )
 
         return {
             "scheduler": self._scheduler,
@@ -1537,6 +1534,20 @@ class AwexSGLangAdapter(AwexInferenceAdapter):
             transfer_rank,
         )
 
+    def _resolve_memory_method(self, name: str):
+        # Prefer patched hooks installed on the scheduler (e.g. AwexSchedulerPlugin)
+        # before falling back to SGLang 0.5.20's scheduler.weight_updater component.
+        for owner in (
+            self._scheduler,
+            getattr(self._scheduler, "weight_updater", None),
+        ):
+            if owner is None:
+                continue
+            method = getattr(owner, name, None)
+            if callable(method):
+                return method
+        raise AttributeError(f"Scheduler has no callable {name!r}")
+
     def release_memory(self, tags: list[str] | None = None) -> None:
         from sglang.srt.managers.io_struct import ReleaseMemoryOccupationReqInput
 
@@ -1544,8 +1555,7 @@ class AwexSGLangAdapter(AwexInferenceAdapter):
         tags_to_release = [tag for tag in tags if tag not in self._released_tags]
         if tags_to_release:
             req = ReleaseMemoryOccupationReqInput(tags=tags_to_release)
-            owner = getattr(self._scheduler, "weight_updater", None) or self._scheduler
-            owner.release_memory_occupation(req)
+            self._resolve_memory_method("release_memory_occupation")(req)
             self._released_tags.update(tags_to_release)
         logger.info("release_memory: tags=%s", tags)
 
@@ -1556,8 +1566,7 @@ class AwexSGLangAdapter(AwexInferenceAdapter):
         tags_to_resume = [tag for tag in tags if tag in self._released_tags]
         if tags_to_resume:
             req = ResumeMemoryOccupationReqInput(tags=tags_to_resume)
-            owner = getattr(self._scheduler, "weight_updater", None) or self._scheduler
-            owner.resume_memory_occupation(req)
+            self._resolve_memory_method("resume_memory_occupation")(req)
             self._released_tags.difference_update(tags_to_resume)
         logger.info("resume_memory: tags=%s", tags)
 
