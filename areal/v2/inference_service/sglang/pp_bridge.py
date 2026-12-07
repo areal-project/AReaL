@@ -30,6 +30,8 @@ import threading
 import time as _time
 from typing import Any
 
+from areal.v2.inference_service.sglang._weight_updater_proxy import WeightUpdaterProxy
+
 logger = logging.getLogger(__name__)
 
 
@@ -181,8 +183,12 @@ class PPSchedulerBridge:
 
     def _bind_model_runner(self, model_runner: Any) -> None:
         """Wrap the ModelRunner's weight updater for per-PP-rank routing."""
-
-        updater = model_runner.weight_updater
+        updater = getattr(model_runner, "weight_updater", None)
+        if updater is None:
+            logger.warning(
+                "PPSchedulerBridge: model_runner has no weight_updater; skipping bind."
+            )
+            return
 
         # ---- update_weights_from_distributed ----
         _orig_update = updater.update_weights_from_distributed
@@ -210,8 +216,6 @@ class PPSchedulerBridge:
                 )
             return _orig_update(names, dtypes, shapes, group_name, load_format)
 
-        updater.update_weights_from_distributed = _pp_update_weights_from_distributed
-
         # ---- destroy_weights_update_group ----
         _orig_destroy = updater.destroy_weights_update_group
 
@@ -231,4 +235,11 @@ class PPSchedulerBridge:
                 )
             return _orig_destroy(group_name)
 
-        updater.destroy_weights_update_group = _pp_destroy_weights_update_group
+        # SGLang 0.5.20's WeightUpdater is a frozen slotted dataclass, so
+        # replace model_runner.weight_updater with a delegating proxy instead
+        # of mutating attributes on the updater instance.
+        model_runner.weight_updater = WeightUpdaterProxy(
+            updater,
+            update_weights_from_distributed=_pp_update_weights_from_distributed,
+            destroy_weights_update_group=_pp_destroy_weights_update_group,
+        )
