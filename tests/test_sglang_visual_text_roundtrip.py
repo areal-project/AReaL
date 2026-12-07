@@ -21,6 +21,35 @@ from areal.utils.sglang_image import (
 )
 
 
+def test_sglang_reuses_inline_rgb_decode_without_sharing_mutable_image(monkeypatch):
+    pytest.importorskip("sglang.srt.multimodal.processors.qwen_vl")
+    from sglang.srt.managers.schedule_batch import Modality
+    from sglang.srt.multimodal.processors.qwen_vl import QwenVLImageProcessor
+
+    from areal.engine.sglang_processors.qwen_vl import AReaLQwenImageProcessor
+    from areal.utils.qwen_image_features import ImageCache
+
+    calls = []
+
+    def load(cls, data, *args):
+        calls.append(data)
+        return Image.new("RGB", (2, 3), (10, 20, 30))
+
+    monkeypatch.setattr(QwenVLImageProcessor, "_load_single_item", classmethod(load))
+    monkeypatch.setattr(AReaLQwenImageProcessor, "_decoded_images", ImageCache())
+    monkeypatch.setenv("AREAL_SGLANG_CACHE_DECODED_IMAGES", "true")
+    source = "data:image/jpeg;base64,inline"
+
+    first = AReaLQwenImageProcessor._load_single_item(source, Modality.IMAGE)
+    first.putpixel((0, 0), (0, 0, 0))
+    second = AReaLQwenImageProcessor._load_single_item(source, Modality.IMAGE)
+    third = AReaLQwenImageProcessor._load_single_item(source, Modality.IMAGE)
+    second.putpixel((0, 0), (1, 2, 3))
+
+    assert third.getpixel((0, 0)) == (10, 20, 30)
+    assert calls == [source]
+
+
 @pytest.fixture(scope="module")
 def qwen_runtime():
     path = os.environ.get("AREAL_TEST_QWEN_MODEL_PATH")
@@ -66,6 +95,75 @@ def qwen_runtime():
                 processor.load_mm_data_executor,
             ):
                 executor.shutdown(wait=True, cancel_futures=True)
+
+
+@pytest.mark.slow
+def test_cpu_image_token_count_keeps_native_validation(qwen_runtime):
+    native, sglang = qwen_runtime
+    token = native.image_token
+    token_id = native.image_token_id
+    ids = torch.tensor([[token_id, token_id], [0, token_id]])
+    inputs = {"input_ids": ids}
+    text = [token * 2, token]
+
+    sglang._processor._check_special_mm_tokens(text, inputs, ["image"])
+    assert inputs["input_ids"] is ids
+
+    with pytest.raises(ValueError) as want:
+        native._check_special_mm_tokens([token, token], inputs, ["image"])
+    with pytest.raises(ValueError) as actual:
+        sglang._processor._check_special_mm_tokens([token, token], inputs, ["image"])
+    assert str(actual.value) == str(want.value)
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize("device", ("cpu", "cuda"))
+def test_sglang_cpu_image_features_reuse_history_and_match_native(
+    qwen_runtime, monkeypatch, device
+):
+    from sglang.srt.managers.schedule_batch import Modality
+    from sglang.srt.multimodal.processors import base_processor
+
+    from areal.utils.qwen_image_features import _ImageFeatureCache
+
+    if device == "cuda" and not torch.cuda.is_available():
+        pytest.skip("CUDA image preprocessing requires a GPU")
+    monkeypatch.setattr(base_processor, "_is_cpu", device == "cpu")
+    _, processor = qwen_runtime
+    monkeypatch.setenv("AREAL_SGLANG_CACHE_CPU_IMAGE_FEATURES", "true")
+    images = []
+    for index, size in enumerate(((144, 224), (384, 256), (224, 288)), start=1):
+        width, height = size
+        pixels = (
+            torch.arange(width * height * 3).reshape(height, width, 3) * index % 251
+        ).to(torch.uint8)
+        buffer = BytesIO()
+        Image.fromarray(pixels.numpy()).save(buffer, format="PNG")
+        data = "data:image/png;base64," + base64.b64encode(buffer.getvalue()).decode()
+        decoded = processor._load_single_item(data, Modality.IMAGE)
+        # The native PIL resize returns a new Image. Retain the same key through it.
+        images.append(decoded.resize(size))
+
+    a, b, c = images
+    placeholder = "<|vision_start|><|image_pad|><|vision_end|>"
+    expected = processor.process_mm_data(placeholder * 3, images=[b, c, a])
+
+    calls = []
+    native_image_type = type(processor._processor.image_processor)
+    original = native_image_type.__call__
+
+    def count_images(self, images, *args, **kwargs):
+        calls.append(len(images))
+        return original(self, images, *args, **kwargs)
+
+    monkeypatch.setattr(native_image_type, "__call__", count_images)
+    monkeypatch.setattr(processor, "_feature_cache", _ImageFeatureCache())
+    processor.process_mm_data(placeholder * 2, images=[a, b])
+    result = processor.process_mm_data(placeholder * 3, images=[b, c, a])
+
+    assert calls == [2, 1]
+    for key in ("input_ids", "pixel_values", "image_grid_thw"):
+        torch.testing.assert_close(result[key], expected[key], atol=0, rtol=0)
 
 
 @pytest.mark.slow
