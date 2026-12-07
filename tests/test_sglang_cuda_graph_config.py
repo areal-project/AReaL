@@ -125,6 +125,38 @@ def test_mamba_cache_strategy_uses_runtime_cli_name(
     assert legacy_flag not in command
 
 
+@pytest.mark.parametrize(
+    ("setting", "legacy_flag", "error_match"),
+    [
+        ({"torchao_config": "int4wo-128"}, "--torchao-config", "torchao-config"),
+        (
+            {"enable_nan_detection": True},
+            "--enable-nan-detection",
+            "SGLANG_SANITIZE_NAN_LOGITS",
+        ),
+    ],
+)
+def test_removed_v0520_flags_rejected_on_0520_and_kept_on_0519(
+    build_command, monkeypatch, setting, legacy_flag, error_match
+):
+    """Fail fast on flags removed in SGLang 0.5.20 while preserving 0.5.19."""
+    monkeypatch.setattr(
+        cli_args.pkg_version,
+        "is_version_greater_or_equal",
+        lambda package, version: Version("0.5.19") >= Version(version),
+    )
+    legacy_cmd = build_command(**setting)
+    assert legacy_flag in legacy_cmd
+
+    monkeypatch.setattr(
+        cli_args.pkg_version,
+        "is_version_greater_or_equal",
+        lambda package, version: Version("0.5.20") >= Version(version),
+    )
+    with pytest.raises(ValueError, match=error_match):
+        build_command(**setting)
+
+
 @pytest.mark.parametrize("installed_version", ["0.5.19", "0.5.20"])
 def test_graph_cli_conversion_preserves_input_args(monkeypatch, installed_version):
     monkeypatch.setattr(
