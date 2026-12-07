@@ -210,3 +210,28 @@ def test_visual_segments_supports_sglang_v1_tp_group_layout():
     )
     assert col_shape == (4304, 1152)
     assert col_segments == [(0, 0, 4304, 0)]
+
+
+def test_sglang_adapter_model_context_includes_attn_cp_axes():
+    from types import SimpleNamespace
+
+    from areal.engine.awex.adapters.sglang_adapter import AwexSGLangAdapter
+
+    scheduler = SimpleNamespace(
+        server_args=SimpleNamespace(tp_size=2, pp_size=1, dp_size=1),
+        tp_rank=1,
+        pp_rank=0,
+        attn_tp_rank=1,
+        attn_tp_size=2,
+        attn_dp_rank=0,
+        local_rank=1,
+    )
+    adapter = AwexSGLangAdapter(scheduler)
+    ctx = adapter._get_model_context()
+    assert ctx["attn_cp_rank"] == 0
+    assert ctx["attn_cp_size"] == 1
+
+    scheduler.ps = SimpleNamespace(attn_cp_rank=1, attn_cp_size=2)
+    ctx_cp = adapter._get_model_context()
+    assert ctx_cp["attn_cp_rank"] == 1
+    assert ctx_cp["attn_cp_size"] == 2

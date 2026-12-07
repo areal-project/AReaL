@@ -388,6 +388,8 @@ class AwexSGLangAdapter(AwexInferenceAdapter):
         attn_tp_rank = rank_attr("attn_tp_rank")
         attn_tp_size = rank_attr("attn_tp_size")
         attn_dp_rank = rank_attr("attn_dp_rank")
+        attn_cp_rank = rank_attr("attn_cp_rank")
+        attn_cp_size = rank_attr("attn_cp_size")
 
         if self._legacy_instance_world_size is not None:
             world_size = self._legacy_instance_world_size
@@ -424,6 +426,8 @@ class AwexSGLangAdapter(AwexInferenceAdapter):
             "attn_tp_rank": tp_rank if attn_tp_rank is None else attn_tp_rank,
             "attn_tp_size": tp_size if attn_tp_size is None else attn_tp_size,
             "attn_dp_rank": 0 if attn_dp_rank is None else attn_dp_rank,
+            "attn_cp_rank": 0 if attn_cp_rank is None else attn_cp_rank,
+            "attn_cp_size": 1 if attn_cp_size is None else attn_cp_size,
         }
 
     @property

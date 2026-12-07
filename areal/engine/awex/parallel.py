@@ -19,4 +19,11 @@ def resolve_scheduler_parallel_attr(scheduler: Any, name: str) -> int | None:
         value = getattr(owner, name, None)
         if value is not None:
             return int(value)
-    return None
+    try:
+        from sglang.srt.runtime_context import get_parallel
+
+        parallel = get_parallel()
+    except Exception:
+        return None
+    value = getattr(parallel, name, None)
+    return int(value) if value is not None else None
