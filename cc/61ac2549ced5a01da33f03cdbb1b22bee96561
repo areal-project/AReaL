@@ -1,0 +1,90 @@
+areal/experimental/openai/finalization.py
+  s_b6e91874cc6835::t_3925bd55d87408 79-80,90-91,116-119
+  s_b6e91874cc6835::t_8a3411dac10518 120-122
+examples/swe/rl/qwen38_27b/train.sbatch
+  s_b6e91874cc6835::t_3925bd55d87408 79-82,86
+tests/test_qwen27_arena_cleanup.py
+  s_b6e91874cc6835::t_1e27cdcc5577ac 19-33,43-47,92,98
+tests/experimental/openai/test_arena_episode_reward.py
+  s_b6e91874cc6835::t_1e27cdcc5577ac 640-680
+  s_b6e91874cc6835::t_dfbf81452aa611 434-436,438,452,456-461
+  s_b6e91874cc6835::t_fd7228fa0adc71 639
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "cc61ac2549ced5a01da33f03cdbb1b22bee96561",
+  "prompts": {},
+  "sessions": {
+    "s_b6e91874cc6835": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a12f64-6fa9-7d40-99c2-67c53ed9c724",
+        "model": "gpt-6.2-sol"
+      },
+      "human_author": "Xujie Shen <shenxujie.sxj@antgroup.com>"
+    }
+  },
+  "trace_turns": {
+    "t_079dd7d2497eaa": 121,
+    "t_0936a24cf5ff37": 136,
+    "t_0fdc89da6b79b3": 107,
+    "t_1535dbc7c2ee41": 121,
+    "t_1793b0d2cf9ebc": 147,
+    "t_1c918fcf0cdb65": 136,
+    "t_1e27cdcc5577ac": 156,
+    "t_1fd979f2aebdbd": 124,
+    "t_20dbbdf4e8f2ce": 148,
+    "t_290bd86abdf3f8": 107,
+    "t_2ef723ddceb2e7": 138,
+    "t_3925bd55d87408": 156,
+    "t_3a445e97d25da5": 111,
+    "t_3e84c1f581e8a4": 105,
+    "t_4227b6f132f6c0": 143,
+    "t_4355402b9c9e52": 143,
+    "t_4b4b46dc68c4b5": 148,
+    "t_5eed03462bd5d4": 138,
+    "t_614dc3927c0562": 143,
+    "t_6197359b0a9619": 121,
+    "t_61c052a19d4522": 125,
+    "t_62bdad75394f91": 143,
+    "t_63943e305d104d": 132,
+    "t_65115c9ed99e0e": 105,
+    "t_7b30c13b4c8d68": 151,
+    "t_7da434de48f33f": 121,
+    "t_7f0e6df6b5f4a2": 136,
+    "t_877c2ca2623de0": 121,
+    "t_889f279d40251c": 120,
+    "t_8a3411dac10518": 156,
+    "t_8f1fcc6b89a78f": 139,
+    "t_92e96fdf22c4d6": 143,
+    "t_9b798f0c6298c3": 129,
+    "t_9ccf7941c1c932": 107,
+    "t_b3ffff3398fd76": 143,
+    "t_b9e4824e2cb5d7": 105,
+    "t_c1c03e757bd81b": 109,
+    "t_c44bdb4d344d59": 138,
+    "t_c4f749274119b8": 121,
+    "t_cc1582f44ef381": 136,
+    "t_cc61fc559fe473": 129,
+    "t_cde2014de7375b": 105,
+    "t_d260d190de4689": 139,
+    "t_d2de67eeed30cc": 121,
+    "t_d7f5f9dea86cce": 136,
+    "t_d9a6d0721cd744": 122,
+    "t_dfbf81452aa611": 156,
+    "t_dfdc574ac0151e": 138,
+    "t_e024f1e771c2e4": 121,
+    "t_e061b6fc7a3a17": 109,
+    "t_e70f21acb8290a": 142,
+    "t_e98a2e1bbf423f": 139,
+    "t_ebe2e4406d5f89": 105,
+    "t_f37cd84a91455a": 136,
+    "t_f9b0feeb56a630": 105,
+    "t_fa390403fa8dfa": 136,
+    "t_fa5458f8ace40f": 144,
+    "t_fa8efe2691350f": 121,
+    "t_fc793b1cd601e7": 121,
+    "t_ff1c3b41e61ab2": 139
+  }
+}
