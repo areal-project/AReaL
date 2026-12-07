@@ -6,15 +6,27 @@ import pytest
 import torch
 
 from areal.api import ModelResponse
+from areal.api.cli_args import (
+    AdvantageConfig,
+    AdvantageFunctionConfig,
+    NormConfig,
+    PPOActorConfig,
+)
 from areal.experimental.openai.cache import InteractionCache
 from areal.experimental.openai.finalization import (
     finalize_interactions,
 )
 from areal.experimental.openai.proxy.server import (
+    SessionData,
     deserialize_interactions,
     serialize_interactions,
 )
-from areal.experimental.openai.types import InteractionWithTokenLogpReward
+from areal.experimental.openai.types import (
+    InteractionWithTokenLogpReward,
+    concat_tensor_interactions,
+)
+from areal.infra.rpc.serialization import deserialize_value, serialize_value
+from areal.trainer.ppo.actor import PPOActor
 
 
 def _interaction(
@@ -136,3 +148,64 @@ def test_unused_invalid_retry_does_not_zero_successful_trajectory(continued):
     assert "orphan" not in cache
     assert leaf.reward == cache.total_reward == 1.0
     assert "reward_validation_error" not in orphan.metadata
+
+
+def test_binary_efficiency_keeps_rejected_branch_at_zero():
+    """Validate and export compacted rows before applying binary actor rewards."""
+    success = SessionData(session_id="success")
+    cache = success.completions
+    for name in ("invalid", "early", "terminal"):
+        cache[name] = _interaction(
+            name,
+            messages=[{"role": "user", "content": name}],
+            error="invalid_tool_call" if name == "invalid" else None,
+        )
+    cache.set_reward("invalid", 0.8)
+    cache.set_reward("early", 0.9)
+    cache.set_last_reward(1.0)
+    successful_rows = success.export_interactions(
+        discount=0.9, style="concat", episode_reward=1.0
+    )
+    failure = SessionData(session_id="failure")
+    failure.completions["failed"] = _interaction("failed")
+    failure.completions.set_last_reward(0.0)
+    failed_rows = failure.export_interactions(discount=0.9, style="concat")
+    for row in failed_rows.values():
+        row.rollout_index = 1
+    exported = deserialize_interactions(
+        serialize_interactions({**successful_rows, **failed_rows})
+    )
+    batch = deserialize_value(serialize_value(concat_tensor_interactions(exported)))
+    torch.testing.assert_close(
+        batch["rewards"], torch.tensor([0.0, 0.9, 1.0, 0.0]), rtol=0, atol=0
+    )
+    config = PPOActorConfig(
+        kl_ctl=0,
+        gae_timestep_unit="turn",
+        reward_norm=NormConfig(mean_level="group", std_level=None, group_size=2),
+        adv_norm=None,
+        advantage=AdvantageConfig(
+            outcome_reward_shaping=AdvantageFunctionConfig(
+                implementation="efficiency",
+                kwargs={"metric": "response_tokens", "reward_composition": "binary"},
+            )
+        ),
+    )
+
+    (shaped,) = PPOActor(config, engine=None).compute_advantages([batch])
+
+    assert shaped["rollout_group"].reward_validation_failed == (
+        True,
+        False,
+        False,
+        False,
+    )
+    torch.testing.assert_close(
+        shaped["rewards"], torch.tensor([0.0, 1.0, 1.0, 0.0]), rtol=0, atol=0
+    )
+    torch.testing.assert_close(
+        shaped["advantages"][shaped["loss_mask"].bool()],
+        torch.tensor([-0.5, 0.5, 0.5, -0.5]).repeat_interleave(2),
+        rtol=0,
+        atol=1e-7,
+    )
