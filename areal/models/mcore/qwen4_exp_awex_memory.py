@@ -7,6 +7,8 @@ from typing import Any
 
 import torch
 
+from areal.engine.core.model import QWEN4_ARCHITECTURES
+
 
 @dataclass
 class _KVState:
@@ -43,7 +45,7 @@ def install_kv_residency_hooks(
     def applies(manager: Any, request: Any) -> bool:
         model = manager.tp_worker.model_runner.model
         return (
-            type(model).__name__ == "Qwen4ExpForConditionalGeneration"
+            type(model).__name__ in QWEN4_ARCHITECTURES
             and manager.memory_saver_adapter.enabled
             and (not request.tags or kv_tag in request.tags)
         )

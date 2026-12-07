@@ -15,6 +15,8 @@ from typing import TYPE_CHECKING, Any
 import torch
 import torch.distributed as dist
 
+from areal.engine.core.model import is_qwen4_model
+
 if TYPE_CHECKING:
     from transformers import PretrainedConfig
 
@@ -118,13 +120,13 @@ class MCoreBridgeAdapter:
         self.hf_config: PretrainedConfig = AutoConfig.from_pretrained(
             model_path, trust_remote_code=True
         )
-        if self.hf_config.model_type == "qwen4_exp" and not language_model_only:
+        if is_qwen4_model(self.hf_config.model_type) and not language_model_only:
             from areal.engine.megatron_utils.qwen4_exp_mrope import (
                 require_qwen4_exp_vision_runtime,
             )
 
-            require_qwen4_exp_vision_runtime()
-        if self.hf_config.model_type == "qwen4_exp" and context_parallel_size > 1:
+            require_qwen4_exp_vision_runtime(self.hf_config.model_type)
+        if is_qwen4_model(self.hf_config.model_type) and context_parallel_size > 1:
             from areal.engine.megatron_utils.qwen4_exp_cp import (
                 install_qwen4_exp_ple_cp_autograd,
             )
@@ -155,7 +157,7 @@ class MCoreBridgeAdapter:
                 and virtual_pipeline_model_parallel_size > 1
             ),
         )
-        if self.hf_config.model_type == "qwen4_exp" and context_parallel_size > 1:
+        if is_qwen4_model(self.hf_config.model_type) and context_parallel_size > 1:
             config_kwargs["cp_comm_type"] = "all_gather"
         if gradient_checkpointing:
             config_kwargs.update(
@@ -165,12 +167,12 @@ class MCoreBridgeAdapter:
                 distribute_saved_activations=distribute_saved_activations,
                 recompute_modules=recompute_modules,
             )
-        if self.hf_config.model_type == "qwen4_exp":
+        if is_qwen4_model(self.hf_config.model_type):
             config_kwargs["apply_rope_fusion"] = False
         if transformer_config_overrides:
             config_kwargs.update(transformer_config_overrides)
         if (
-            self.hf_config.model_type == "qwen4_exp"
+            is_qwen4_model(self.hf_config.model_type)
             and config_kwargs["apply_rope_fusion"]
         ):
             raise NotImplementedError(
@@ -211,7 +213,7 @@ class MCoreBridgeAdapter:
         from megatron.core.transformer.module import Float16Module
 
         models = list(get_mcore_model(self.config))
-        if self.config.hf_model_type == "qwen4_exp":
+        if is_qwen4_model(self.config.hf_model_type):
             from areal.engine.megatron_utils.qwen4_exp_mrope import (
                 install_qwen4_exp_visual_token_mask,
             )
@@ -246,7 +248,7 @@ class MCoreBridgeAdapter:
         return wrapped
 
     def load_weights(self, models: list[torch.nn.Module], path: str) -> None:
-        if self.config.hf_model_type == "qwen4_exp":
+        if is_qwen4_model(self.config.hf_model_type):
             from mcore_bridge.utils.qwen4_exp_checkpoint import validate_ple_checkpoint
 
             self.ple_checkpoint_metadata = validate_ple_checkpoint(
@@ -280,7 +282,7 @@ class MCoreBridgeAdapter:
         self.bridge.save_weights(models, path)
         error = None
         try:
-            if self.config.hf_model_type == "qwen4_exp":
+            if is_qwen4_model(self.config.hf_model_type):
                 from mcore_bridge.utils.qwen4_exp_checkpoint import (
                     validate_ple_checkpoint,
                 )

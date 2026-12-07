@@ -13,11 +13,38 @@ from awex.models.qwen4_exp_contract import (
 )
 from torch import nn
 
+from areal.engine.core.model import QWEN4_ARCHITECTURES, is_qwen4_architecture
 from areal.models.mcore.qwen4_exp_awex_contract import (
     FrozenCheckpoint,
     check_frozen_proof,
     visual_segments,
 )
+
+
+def register_qwen4_awex(
+    architecture: str,
+    *,
+    mcore_binder: Callable[[object], None] | None = None,
+    sglang_binder: Callable[[object], None] | None = None,
+) -> None:
+    """Register the matching AWEX adapter for Qwen4Exp or Qwen4Moe."""
+    if architecture == "Qwen4ExpForConditionalGeneration":
+        from awex.models.qwen4_exp import register_qwen4_exp_awex
+
+        register_qwen4_exp_awex(
+            mcore_binder=mcore_binder,
+            sglang_binder=sglang_binder,
+        )
+        return
+    if architecture == "Qwen4MoeForConditionalGeneration":
+        from awex.models.qwen4_moe import register_qwen4_moe_awex
+
+        register_qwen4_moe_awex(
+            mcore_binder=mcore_binder,
+            sglang_binder=sglang_binder,
+        )
+        return
+    raise ValueError(f"Unsupported Qwen4 AWEX architecture: {architecture!r}")
 
 
 class McoreFrozenBinder:
@@ -54,8 +81,8 @@ class McoreFrozenBinder:
             raise ValueError(
                 "Frozen binding requires matching actor mode and frozen PLE"
             )
-        if self.engine.hf_config.architectures != ["Qwen4ExpForConditionalGeneration"]:
-            raise ValueError("Frozen binding requires the Qwen4Exp architecture")
+        if not is_qwen4_architecture(self.engine.hf_config.architectures):
+            raise ValueError("Frozen binding requires the Qwen4 architecture")
         models = self.engine.model
         if not isinstance(models, (list, tuple)) or not models:
             raise ValueError("Expected initialized MCore model chunks")
@@ -251,7 +278,7 @@ class SglangFrozenBinder:
         contract: Qwen4ExpFrozenContract,
         weight_updater: ModuleType,
         checkpoint: FrozenCheckpoint,
-        expected_proof: dict,
+        expected_proof: dict | None,
     ) -> None:
         self.get_model = get_model
         self.contract = contract
@@ -266,8 +293,8 @@ class SglangFrozenBinder:
 
     def verify_loaded(self):
         model = self.get_model()
-        if type(model).__name__ != "Qwen4ExpForConditionalGeneration":
-            raise ValueError("Frozen inference binding requires Qwen4Exp")
+        if type(model).__name__ not in QWEN4_ARCHITECTURES:
+            raise ValueError("Frozen inference binding requires Qwen4Exp or Qwen4Moe")
         if not getattr(self.weight_updater, "_areal_qwen4_exp_static_hooks", False):
             raise ValueError(
                 "Qwen4Exp visual preservation must be installed before release"
@@ -316,7 +343,8 @@ class SglangFrozenBinder:
                         f"Frozen inference visual shape differs from checkpoint: {name}"
                     )
                 proof[name] = self.checkpoint.verify_source(name, parameter, segments)
-        check_frozen_proof(proof, self.expected_proof)
+        if self.expected_proof is not None:
+            check_frozen_proof(proof, self.expected_proof)
         if self._hooked_model is not model:
             model.register_load_state_dict_pre_hook(self.invalidate)
             if hasattr(model, "load_weights"):

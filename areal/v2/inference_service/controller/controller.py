@@ -510,6 +510,13 @@ class RolloutControllerV2:
                 "--generation-limits",
                 json.dumps(asdict(cfg.generation_limits)),
             ]
+        if not agent_cfg.tool_call_parser_allow_recovery:
+            data_proxy_base_cmd.append("--no-tool-call-parser-allow-recovery")
+        if agent_cfg.chat_template_kwargs:
+            data_proxy_base_cmd += [
+                "--chat-template-kwargs",
+                json.dumps(agent_cfg.chat_template_kwargs),
+            ]
         if agent_cfg.engine_max_tokens is not None:
             data_proxy_base_cmd += [
                 "--engine-max-tokens",

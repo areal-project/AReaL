@@ -14,6 +14,7 @@ VALID_VISION_MODELS = [
     "qwen3_5",
     "qwen3_5_moe",
     "qwen4_exp",
+    "qwen4_moe",
     "gemma3",
 ]
 # This registry is used to check if a model is a vision model that we have checked it works with AReaL.
@@ -72,11 +73,30 @@ VALID_MOE_MODELS = [
     "qwen3_5_moe",
     "qwen3_5_moe_text",
     "qwen4_exp",
+    "qwen4_moe",
     "bailing_moe_v2",
     "bailing_moe_linear",
     "bailing_hybrid",
 ]
 # This registry is used to check if a model is a MoE model that we have checked it works with AReaL.
+
+QWEN4_MODEL_TYPES = ("qwen4_exp", "qwen4_moe")
+QWEN4_ARCHITECTURES = (
+    "Qwen4ExpForConditionalGeneration",
+    "Qwen4MoeForConditionalGeneration",
+)
+
+
+def is_qwen4_model(model_type: str | None) -> bool:
+    return model_type in QWEN4_MODEL_TYPES
+
+
+def is_qwen4_architecture(architectures: list[str] | tuple[str, ...] | None) -> bool:
+    return (
+        isinstance(architectures, (list, tuple))
+        and len(architectures) == 1
+        and architectures[0] in QWEN4_ARCHITECTURES
+    )
 
 
 def is_moe_model(model_type: str) -> bool:
@@ -160,7 +180,7 @@ def resolve_sequence_packing_mode(
     model_type: str, bridge_type: str
 ) -> SequencePackingMode:
     """Select one packing path from the model and bridge contract."""
-    if bridge_type == "mcore-bridge" and model_type == "qwen4_exp":
+    if bridge_type == "mcore-bridge" and is_qwen4_model(model_type):
         return SequencePackingMode.WRAPPER_THD
     if supports_model_packed_seq(model_type, bridge_type):
         return SequencePackingMode.MODEL_THD

@@ -79,6 +79,9 @@ class AwexSchedulerBridge:
                 _method(**parameters)
 
             setattr(self._scheduler, name, call_awex)
+        from areal.engine.awex.plugins.sglang_plugin import _install_qwen_frozen_hooks
+
+        _install_qwen_frozen_hooks(type(self._scheduler))
 
     def _require_adapter(self) -> Any:
         if self._adapter is None:
