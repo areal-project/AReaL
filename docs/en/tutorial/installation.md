@@ -127,11 +127,20 @@ uv pip install -r pyproject.vllm.toml --extra cuda
 #### Flash Attention Pre-built Wheels
 
 SGLang 0.5.20 (the default `pyproject.toml`) uses **torch 2.13 / CUDA 13** and resolves
-Flash Attention 4 through the lockfile. Install its locked dependencies:
+Flash Attention 4 (`flash-attn-4`) through the lockfile. Because no pre-built classic
+Flash Attention 2 wheels exist yet for `torch 2.13 + CUDA 13`, the SGLang Docker image
+also builds `flash-attn` v2 (`v2.8.3.post2`, with `flash_attn/cute` omitted to preserve
+`flash-attn-4`) from source so Hugging Face / FSDP `attn_impl="flash_attention_2"` works
+out of the box. For a custom non-Docker install, install the locked dependencies first:
 
 ```bash
 uv sync --extra cuda
 ```
+
+If you need `attn_impl="flash_attention_2"` outside Docker on torch 2.13 / CUDA 13,
+either build `flash-attn` v2 from source following the
+[Dockerfile](https://github.com/areal-project/AReaL/blob/main/Dockerfile) or select
+another attention backend (such as `sdpa`).
 
 For the separate vLLM environment, Flash Attention v2 wheels are linked against a
 specific PyTorch version at compile time. Install a matching pre-built wheel before

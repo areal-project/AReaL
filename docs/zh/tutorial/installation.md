@@ -109,11 +109,18 @@ uv pip install -r pyproject.vllm.toml --extra cuda
 #### Flash Attention 预编译 Wheel
 
 SGLang 0.5.20（默认 `pyproject.toml`）使用 **torch 2.13 / CUDA 13**，并通过锁文件安装 Flash Attention
-4。 直接安装锁文件中的依赖：
+4（`flash-attn-4`）。由于目前尚无 `torch 2.13 + CUDA 13` 的经典 Flash Attention 2 预编译 wheel，SGLang
+Docker 镜像会同时从源码编译安装 `flash-attn` v2（`v2.8.3.post2`，构建前移除 `flash_attn/cute` 以完整保留
+`flash-attn-4`），从而开箱支持 Hugging Face / FSDP 默认的 `attn_impl="flash_attention_2"`。在非 Docker
+自定义环境中，先安装锁文件中的依赖：
 
 ```bash
 uv sync --extra cuda
 ```
+
+如果在非 Docker 的 torch 2.13 / CUDA 13 环境下需要 `attn_impl="flash_attention_2"`，请参考
+[Dockerfile](https://github.com/areal-project/AReaL/blob/main/Dockerfile) 从源码构建
+`flash-attn` v2，或改用其他注意力后端（如 `sdpa`）。
 
 独立的 vLLM 环境使用 Flash Attention v2。其 wheel 在编译时与特定 PyTorch 版本绑定。为避免从源码编译， 请在运行 `uv sync`
 **之前**安装对应的预编译 wheel。将 `cpXYZ` 替换为 Python 版本（3.11 对应 `cp311`， 3.12 对应 `cp312`）。
