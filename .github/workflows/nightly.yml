@@ -71,36 +71,9 @@ jobs:
       - name: Set up Google Cloud SDK
         uses: google-github-actions/setup-gcloud@v3
 
-      - name: Fetch GitHub runner token
-        id: runner-token
-        uses: actions/github-script@v8
-        env:
-          GH_PAT: ${{ secrets.GH_PAT }}
-        with:
-          github-token: ${{ secrets.GH_PAT }}
-          script: |
-            const pat = process.env.GH_PAT;
-            if (!pat) {
-              core.setFailed('GH_PAT secret is not configured.');
-              return;
-            }
-
-            const tokenResponse = await github.rest.actions.createRegistrationTokenForRepo({
-              owner: context.repo.owner,
-              repo: context.repo.repo,
-              request: {
-                headers: {
-                  authorization: `token ${pat}`,
-                },
-              },
-            });
-
-            core.setOutput('token', tokenResponse.data.token);
-
-      - name: Render startup script and metadata files
+      - name: Render startup script
         env:
           RUNNER_VERSION: ${{ env.RUNNER_VERSION }}
-          TOKEN: ${{ steps.runner-token.outputs.token }}
         run: |
           cat <<'EOF' > startup-script.template
           #!/bin/bash
@@ -131,43 +104,56 @@ jobs:
               -lc "trap : TERM INT; sleep infinity & wait"
           fi
 
-          docker exec "$CONTAINER_NAME" bash -lc "
+          docker exec -i -e RUNNER_VERSION="$RUNNER_VERSION" "$CONTAINER_NAME" bash -s <<'INNER_EOF'
           set -euo pipefail
-          RUNNER_VERSION=\"__RUNNER_VERSION__\"
-          RUNNER_DIR=\"/opt/actions-runner\"
+          RUNNER_DIR="/opt/actions-runner"
+          METADATA_URL="http://metadata.google.internal/computeMetadata/v1/instance/attributes"
+          METADATA_HEADER="Metadata-Flavor: Google"
 
-          REPO=\$(curl -fsSL -H \"Metadata-Flavor: Google\" \"http://metadata.google.internal/computeMetadata/v1/instance/attributes/repo\")
-          TOKEN=\$(curl -fsSL -H \"Metadata-Flavor: Google\" \"http://metadata.google.internal/computeMetadata/v1/instance/attributes/runner_token\")
-          LABELS=\$(curl -fsSL -H \"Metadata-Flavor: Google\" \"http://metadata.google.internal/computeMetadata/v1/instance/attributes/runner_labels\")
+          REPO=$(curl -fsSL -H "$METADATA_HEADER" "$METADATA_URL/repo")
+          LABELS=$(curl -fsSL -H "$METADATA_HEADER" "$METADATA_URL/runner_labels")
 
           apt-get update
           apt-get install -y sudo
 
           if ! id runner >/dev/null 2>&1; then
-            useradd --home-dir \"\${RUNNER_DIR}\" --create-home --shell /bin/bash runner
+            useradd --home-dir "${RUNNER_DIR}" --create-home --shell /bin/bash runner
           fi
 
-          cd \"\${RUNNER_DIR}\"
+          cd "${RUNNER_DIR}"
 
-          curl -sSLO \"https://github.com/actions/runner/releases/download/v\${RUNNER_VERSION}/actions-runner-linux-x64-\${RUNNER_VERSION}.tar.gz\"
-          tar xzf \"actions-runner-linux-x64-\${RUNNER_VERSION}.tar.gz\"
-          chown -R runner:runner \"\${RUNNER_DIR}\"
+          curl -sSLO "https://github.com/actions/runner/releases/download/v${RUNNER_VERSION}/actions-runner-linux-x64-${RUNNER_VERSION}.tar.gz"
+          tar xzf "actions-runner-linux-x64-${RUNNER_VERSION}.tar.gz"
+          chown -R runner:runner "${RUNNER_DIR}"
 
-          sudo -u runner ./config.sh \\
-            --url \"https://github.com/\${REPO}\" \\
-            --token \"\${TOKEN}\" \\
-            --labels \"\${LABELS}\" \\
-            --unattended \\
+          # Wait for the workflow to inject a fresh registration token after VM
+          # creation so long GCP zone stockout retries cannot exhaust its 1h TTL.
+          TOKEN=""
+          for _ in $(seq 1 150); do
+            TOKEN=$(curl -fsSL -H "$METADATA_HEADER" "$METADATA_URL/runner_token" 2>/dev/null || true)
+            if [ -n "$TOKEN" ]; then
+              break
+            fi
+            sleep 2
+          done
+          if [ -z "$TOKEN" ]; then
+            echo "ERROR: Timed out waiting for runner_token instance metadata." >&2
+            exit 1
+          fi
+
+          sudo -u runner ./config.sh \
+            --url "https://github.com/${REPO}" \
+            --token "${TOKEN}" \
+            --labels "${LABELS}" \
+            --unattended \
             --ephemeral
 
           sudo -u runner nohup ./run.sh >/opt/actions-runner/runner.log 2>&1 &
-          "
+          INNER_EOF
           EOF
 
           sed -e "s/__RUNNER_VERSION__/${RUNNER_VERSION}/g" -e "s#__CONTAINER_IMAGE__#${CONTAINER_IMAGE}#g" startup-script.template > startup-script.sh
           rm startup-script.template
-
-          printf '%s' "$TOKEN" > runner-token.txt
 
       - name: Create runner instance
         id: create-instance
@@ -175,7 +161,7 @@ jobs:
           INSTANCE_NAME: ${{ steps.vars.outputs.instance_name }}
         run: |
           set -euo pipefail
-          zones=$(gcloud compute machine-types list --project "$GCP_PROJECT_ID" --filter="name=a2-highgpu-2g" --format="value(zone)")
+          zones=$(gcloud compute machine-types list --project "$GCP_PROJECT_ID" --filter="name=a2-highgpu-2g" --format="value(zone.basename())" | shuf)
           if [ -z "$zones" ]; then
             echo "No zones found supporting a2-highgpu-2g." >&2
             exit 1
@@ -195,7 +181,7 @@ jobs:
               --instance-termination-action DELETE \
               --scopes "https://www.googleapis.com/auth/cloud-platform" \
               --metadata "^::^repo=${{ github.repository }}::runner_labels=${RUNNER_LABELS}" \
-              --metadata-from-file startup-script=startup-script.sh,runner_token=runner-token.txt
+              --metadata-from-file startup-script=startup-script.sh
             then
               echo "Successfully created instance in $zone."
               echo "zone=$zone" >> "$GITHUB_OUTPUT"
@@ -205,6 +191,55 @@ jobs:
           done
 
           echo "Unable to create instance in any available zone." >&2
+          exit 1
+
+      - name: Fetch GitHub runner token
+        id: runner-token
+        uses: actions/github-script@v8
+        env:
+          GH_PAT: ${{ secrets.GH_PAT }}
+        with:
+          github-token: ${{ secrets.GH_PAT }}
+          script: |
+            const pat = process.env.GH_PAT;
+            if (!pat) {
+              core.setFailed('GH_PAT secret is not configured.');
+              return;
+            }
+
+            const tokenResponse = await github.rest.actions.createRegistrationTokenForRepo({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              request: {
+                headers: {
+                  authorization: `token ${pat}`,
+                },
+              },
+            });
+
+            core.setSecret(tokenResponse.data.token);
+            core.setOutput('token', tokenResponse.data.token);
+
+      - name: Inject runner token into instance metadata
+        env:
+          INSTANCE_NAME: ${{ steps.vars.outputs.instance_name }}
+          ZONE: ${{ steps.create-instance.outputs.zone }}
+          TOKEN: ${{ steps.runner-token.outputs.token }}
+        run: |
+          set -euo pipefail
+          printf '%s' "$TOKEN" > runner-token.txt
+          for attempt in 1 2 3; do
+            if gcloud compute instances add-metadata "$INSTANCE_NAME" \
+              --project "$GCP_PROJECT_ID" \
+              --zone "$ZONE" \
+              --metadata-from-file runner_token=runner-token.txt
+            then
+              exit 0
+            fi
+            echo "add-metadata failed (attempt ${attempt}/3), retrying..." >&2
+            sleep 5
+          done
+          echo "Failed to inject runner_token metadata into $INSTANCE_NAME." >&2
           exit 1
 
       - name: Remove local runner artifacts
@@ -254,6 +289,18 @@ jobs:
             }
 
             throw new Error(`Timed out waiting for runner ${instanceName} to come online.`);
+
+      - name: Dump VM serial console output on failure
+        if: failure() && steps.create-instance.outputs.zone != ''
+        env:
+          INSTANCE_NAME: ${{ steps.vars.outputs.instance_name }}
+          ZONE: ${{ steps.create-instance.outputs.zone }}
+        run: |
+          echo "=== Last 200 lines of serial port 1 output for ${INSTANCE_NAME} (${ZONE}) ==="
+          gcloud compute instances get-serial-port-output "$INSTANCE_NAME" \
+            --project "$GCP_PROJECT_ID" \
+            --zone "$ZONE" \
+            --port 1 2>&1 | tail -n 200 || true
 
   nightly-tests:
     name: Run nightly tests

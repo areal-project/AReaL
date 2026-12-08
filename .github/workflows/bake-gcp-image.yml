@@ -143,9 +143,9 @@ jobs:
           set -euo pipefail
           echo "Creating bake instance from base image: $BASE_IMAGE"
 
-          zones=$(gcloud compute zones list --project "$GCP_PROJECT_ID" --filter="status=UP" --format="value(name)")
+          zones=$(gcloud compute machine-types list --project "$GCP_PROJECT_ID" --filter="name=a2-highgpu-2g" --format="value(zone.basename())" | shuf)
           if [ -z "$zones" ]; then
-            echo "No available zones found." >&2
+            echo "No zones found supporting a2-highgpu-2g." >&2
             exit 1
           fi
 
