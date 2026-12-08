@@ -514,3 +514,56 @@ def test_segment_sentinel_and_hard_asserts_and_mutation_probes(monkeypatch):
     # Both mutation probes corrupt alignment and push TV strictly above the P_tail floor.
     assert d_mut_rev["mtp_pos1_loss"] > d_base["mtp_pos1_loss"] + 0.1
     assert d_mut_shift["mtp_pos1_loss"] > d_base["mtp_pos1_loss"] + 0.1
+
+
+def test_tp2_sequence_parallel_hidden_gather_and_align(monkeypatch):
+    import sys
+    import types
+
+    from areal.engine.megatron_utils.softce import engine_patch as ep
+
+    # Simulate TP=2 SP-sharded hidden (128, 1, 8) vs full mask (1, 256).
+    h_rank0 = torch.randn(128, 1, 8, requires_grad=True)
+    h_rank1 = torch.randn(128, 1, 8)
+    mask = torch.ones(1, 256, dtype=torch.long)
+
+    monkeypatch.setattr(ep, "_tp_rank_world", lambda group: (0, 2))
+
+    # 1. Detached teacher gather via dist.all_gather.
+    def fake_all_gather(out_list, src, group=None):
+        out_list[0].copy_(src)
+        out_list[1].copy_(h_rank1)
+
+    monkeypatch.setattr(ep.dist, "all_gather", fake_all_gather)
+    gathered_teacher = ep._gather_sp_hidden_if_needed(
+        h_rank0, mask, tp_group=object(), detach=True
+    )
+    assert gathered_teacher.shape == (256, 1, 8)
+    flat_t, mask_1d, _ = ep._align_hidden_and_mask(gathered_teacher, mask)
+    assert flat_t.shape == (256, 8)
+    assert mask_1d.shape == (256,)
+
+    # 2. Differentiable student gather calls gather_from_sequence_parallel_region
+    # with tensor_parallel_output_grad=False (no 2x reduce_scatter double-count).
+    seen_flags = []
+
+    def fake_sp_gather(src, *, tensor_parallel_output_grad=True, group=None):
+        seen_flags.append(tensor_parallel_output_grad)
+        return torch.cat([src, h_rank1], dim=0)
+
+    fake_tp_mod = types.ModuleType("megatron.core.tensor_parallel")
+    fake_tp_mod.gather_from_sequence_parallel_region = fake_sp_gather
+    fake_core = sys.modules.get("megatron.core") or types.ModuleType("megatron.core")
+    monkeypatch.setitem(sys.modules, "megatron.core", fake_core)
+    monkeypatch.setitem(sys.modules, "megatron.core.tensor_parallel", fake_tp_mod)
+    monkeypatch.setattr(fake_core, "tensor_parallel", fake_tp_mod, raising=False)
+
+    gathered_student = ep._gather_sp_hidden_if_needed(
+        h_rank0, mask, tp_group=object(), detach=False
+    )
+    assert seen_flags == [False]
+    assert gathered_student.shape == (256, 1, 8)
+    dh_full = torch.ones_like(gathered_student)
+    (gathered_student * dh_full).sum().backward()
+    # Exact 1x gradient back to rank 0's local SP shard.
+    torch.testing.assert_close(h_rank0.grad, torch.ones_like(h_rank0))

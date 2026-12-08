@@ -950,6 +950,68 @@ def _compute_surrogate_loss_on_compressed(
     return total_loss, diag
 
 
+_SP_LOGGED = False
+
+
+def _gather_sp_hidden_if_needed(
+    hidden: torch.Tensor,
+    mask: torch.Tensor,
+    *,
+    tp_group: dist.ProcessGroup | None,
+    detach: bool = False,
+) -> torch.Tensor:
+    """Gather sequence-parallel sharded MTP hidden states ``[S/TP, B, H] -> [S, B, H]``.
+
+    Megatron automatically enables sequence parallelism when ``TP > 1``, so
+    ``main_hidden``, ``h1``, and ``h2`` enter ``process_mtp_loss`` with leading
+    length ``S / TP`` while ``loss_mask`` has full length ``S``.
+
+    Important gradient semantics for student tensors (``detach=False``):
+    ``compute_chunk_tv_or_softce_grad_h`` already all-reduces ``dL/dh`` across
+    TP vocab shards so every TP rank receives the identical full ``dh``. We
+    therefore pass ``tensor_parallel_output_grad=False`` to
+    ``gather_from_sequence_parallel_region`` so backward performs a pure
+    ``split_along_first_dim`` (exact 1x gradient per rank, no TP-world-size
+    double-counting).
+    """
+    global _SP_LOGGED
+    hidden_tokens = hidden.numel() // hidden.shape[-1]
+    mask_tokens = mask.numel()
+    if hidden_tokens == mask_tokens:
+        return hidden
+
+    _, tp_world = _tp_rank_world(tp_group)
+    if tp_world <= 1 or hidden_tokens * tp_world != mask_tokens:
+        return hidden
+
+    if not _SP_LOGGED:
+        logger.info(
+            "[T41-SP-SLICE] match=gathered sp_tokens=%d full_tokens=%d tp=%d",
+            hidden_tokens,
+            mask_tokens,
+            tp_world,
+        )
+        _SP_LOGGED = True
+
+    if detach:
+        src = hidden.detach().contiguous()
+        gathered_list = [torch.empty_like(src) for _ in range(tp_world)]
+        dist.all_gather(gathered_list, src, group=tp_group)
+        return torch.cat(gathered_list, dim=0)
+
+    from megatron.core import tensor_parallel
+
+    src = hidden.contiguous()
+    try:
+        return tensor_parallel.gather_from_sequence_parallel_region(
+            src, tensor_parallel_output_grad=False, group=tp_group
+        )
+    except TypeError:
+        return tensor_parallel.gather_from_sequence_parallel_region(
+            src, tensor_parallel_output_grad=False
+        )
+
+
 def _align_hidden_and_mask(
     hidden: torch.Tensor,
     mask: torch.Tensor,
@@ -1017,7 +1079,17 @@ def compute_mtp_softce_or_tv_loss(
     if batch is None:
         raise ValueError("MTP Soft-CE/TV training requires _MTP_BATCH normalization metadata.")
 
-    main_flat, mask_1d, mask_shape = _align_hidden_and_mask(main_hidden, mask)
+    tp_group = getattr(output_layer, "tp_group", None)
+    if tp_group is None and mpu.model_parallel_is_initialized():
+        tp_group = mpu.get_tensor_model_parallel_group()
+
+    # Gather sequence-parallel sharded hidden states [S/TP, B, H] -> [S, B, H]
+    # for loss alignment while keeping original SP-sharded `main_hidden` intact
+    # as the return value for downstream `GPTModel.forward -> output_layer`.
+    main_hidden_full = _gather_sp_hidden_if_needed(
+        main_hidden, mask, tp_group=tp_group, detach=True
+    )
+    main_flat, mask_1d, mask_shape = _align_hidden_and_mask(main_hidden_full, mask)
     seg_id = _build_segment_ids(
         mask_1d.numel(),
         mask_shape=mask_shape,
@@ -1030,10 +1102,6 @@ def compute_mtp_softce_or_tv_loss(
     if getattr(output_layer, "skip_bias_add", False):
         bias = None
     bias_det = bias.detach() if bias is not None else None
-
-    tp_group = getattr(output_layer, "tp_group", None)
-    if tp_group is None and mpu.model_parallel_is_initialized():
-        tp_group = mpu.get_tensor_model_parallel_group()
 
     # Keep consistent global batch scaling with Megatron's microbatch / DDP schedule.
     mtp_weight = cfg.weight if "AREAL_MTP_WEIGHT" in os.environ else float(
@@ -1052,10 +1120,16 @@ def compute_mtp_softce_or_tv_loss(
             pos1_strict_mask=cfg.pos1_strict_mask,
             depth_shift=depth_idx + 1,
         )
-        h1_flat, _, _ = _align_hidden_and_mask(mtp_h1, mask)
+        mtp_h1_full = _gather_sp_hidden_if_needed(
+            mtp_h1, mask, tp_group=tp_group, detach=False
+        )
+        h1_flat, _, _ = _align_hidden_and_mask(mtp_h1_full, mask)
         h2_flat: torch.Tensor | None = None
         if mtp_h2_list is not None and depth_idx < len(mtp_h2_list):
-            h2_flat, _, _ = _align_hidden_and_mask(mtp_h2_list[depth_idx], mask)
+            mtp_h2_full = _gather_sp_hidden_if_needed(
+                mtp_h2_list[depth_idx], mask, tp_group=tp_group, detach=False
+            )
+            h2_flat, _, _ = _align_hidden_and_mask(mtp_h2_full, mask)
 
         trunk_c = main_flat.detach().index_select(0, alignment.pos)
         h1_c = h1_flat.index_select(0, alignment.pos)
