@@ -5,7 +5,9 @@
 from __future__ import annotations
 
 import asyncio
+import random
 import time
+import traceback
 import uuid
 from collections.abc import Awaitable, Callable
 from contextlib import asynccontextmanager
@@ -16,9 +18,14 @@ from typing import TypeVar
 
 import aiohttp
 import requests
+from pydantic import ValidationError
 
 from areal.utils import logging
-from areal.v2.inference_service.router.backend import LeaseResponse, RoutingError
+from areal.v2.inference_service.router.backend import (
+    LeaseResponse,
+    PoolFailure,
+    RoutingError,
+)
 
 logger = logging.getLogger("BackendRouter")
 
@@ -126,7 +133,9 @@ class RouteClient:
                         type(exc).__name__,
                         session.closed,
                     )
-                    raise RoutingError("METADATA_UNCERTAIN") from None
+                    raise RoutingError(
+                        "METADATA_UNCERTAIN", metadata_error=type(exc).__name__
+                    ) from None
                 await asyncio.sleep(0.1)
 
     async def release(
@@ -167,10 +176,39 @@ class RouteClient:
             },
         )
 
-    async def fail_pool(self, session: aiohttp.ClientSession) -> None:
+    async def fail_pool(
+        self,
+        session: aiohttp.ClientSession,
+        *,
+        phase: str | None = None,
+        error: BaseException | None = None,
+        lease: LeaseResponse | None = None,
+    ) -> None:
         with self._lock:
             self._failed = True
             self._paused = True
+        failure = None
+        if phase is not None and error is not None:
+            try:
+                failure = PoolFailure(
+                    phase=phase,
+                    error_type=type(error).__name__,
+                    routing_code=error.code
+                    if isinstance(error, RoutingError)
+                    else None,
+                    metadata_error=error.metadata_error
+                    if isinstance(error, RoutingError)
+                    else None,
+                    http_status=error.status
+                    if isinstance(error, aiohttp.ClientResponseError)
+                    else None,
+                    backend_id=lease.backend_id if lease else None,
+                    lease_id=lease.lease_id if lease else None,
+                ).model_dump(exclude_none=True)
+            except ValidationError:
+                logger.warning(
+                    "Discarding invalid diagnostic fields while failing Router pool"
+                )
         # The data loop/connector may be the reason we are failing. Publish on
         # an independent blocking transport in a thread so that a broken aiohttp
         # session cannot leave the Controller observing a healthy pool.
@@ -203,6 +241,7 @@ class RouteClient:
                             "control_seq": state["control_seq"] + 1,
                             "state": "FAILED",
                             "weight_version": state["weight_version"],
+                            "failure": failure,
                         },
                         headers=self.headers,
                         timeout=min(5.0, remaining),
@@ -275,6 +314,12 @@ class RouteClient:
                     unavailable = None
                     await asyncio.sleep(0.05)
                     continue
+                if exc.code == "CAPACITY_EXHAUSTED":
+                    # The router did not hand out a lease. Retry without a
+                    # health-failure deadline, keeping the session on its backend.
+                    unavailable = None
+                    await asyncio.sleep(random.uniform(0.10, 0.25))
+                    continue
                 if exc.code == "UNAVAILABLE":
                     with self._lock:
                         interrupted = (
@@ -294,12 +339,12 @@ class RouteClient:
                     if unavailable is None or unavailable[0] != seq:
                         unavailable = (seq, now + self.control_timeout)
                     elif now >= unavailable[1]:
-                        await self.fail_pool(session)
+                        await self.fail_pool(session, phase="unavailable", error=exc)
                         raise RoutingError("CONTROL_TIMEOUT") from exc
                     await asyncio.sleep(0.25)
                     continue
                 if exc.code not in ("SESSION_CLOSED", "STALE_RUN", "CLOSED"):
-                    await self.fail_pool(session)
+                    await self.fail_pool(session, phase="acquire", error=exc)
                 raise
             unavailable = None
             with self._lock:
@@ -314,17 +359,21 @@ class RouteClient:
                     or seq != self._control_seq
                 )
                 generation = asyncio.create_task(generate(lease)) if send else None
+            phase = "release_not_sent"
             try:
                 if generation is None:
                     await self.release(session, lease, "not_sent")
                     continue
+                phase = "generate"
                 try:
                     result, outcome = await generation
                 except GenerationRejectedError:
                     # The adapter established that nothing was scheduled. A
                     # release failure still follows the fail-closed path below.
+                    phase = "release_rejected"
                     await self.release(session, lease, "failed")
                     raise
+                phase = "release_terminal"
                 await self.release(session, lease, outcome)
                 return result, lease.weight_version
             except GenerationRejectedError:
@@ -332,7 +381,24 @@ class RouteClient:
             except BaseException as exc:
                 # A timeout/disconnect/5xx or an unparseable response cannot
                 # establish that SGLang has stopped. Do not decrement its lease.
-                await self.fail_pool(session)
+                frames = [
+                    f"{frame.filename.rsplit('/', 1)[-1]}:{frame.lineno}:{frame.name}"
+                    for frame in traceback.extract_tb(exc.__traceback__)
+                ]
+                logger.error(
+                    "ROUTED_EXECUTION_UNCERTAIN phase=%s error_type=%s "
+                    "http_status=%s backend=%s lease=%s version=%d frames=%s",
+                    phase,
+                    type(exc).__name__,
+                    exc.status
+                    if isinstance(exc, aiohttp.ClientResponseError)
+                    else None,
+                    lease.backend_id,
+                    lease.lease_id,
+                    lease.weight_version,
+                    frames,
+                )
+                await self.fail_pool(session, phase=phase, error=exc, lease=lease)
                 if isinstance(exc, asyncio.CancelledError):
                     raise
                 raise RoutingError("EXECUTION_UNCERTAIN") from exc

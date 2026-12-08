@@ -40,6 +40,7 @@ from areal.utils import stats_tracker
 from areal.utils.errors import ModelExecutionTimeoutError
 from areal.v2.inference_service.router.backend import (
     BackendSpec,
+    LeaseResponse,
     RegisterBackends,
     SetPoolState,
 )
@@ -143,7 +144,12 @@ async def test_running_timeout_abort_never_resubmits_and_releases_route(
                 nonlocal calls
                 calls += 1
                 value, outcome = await generate(
-                    SimpleNamespace(backend_addr=addr, weight_version=0)
+                    LeaseResponse(
+                        lease_id="0" * 32,
+                        backend_id="backend",
+                        backend_addr=addr,
+                        weight_version=0,
+                    )
                 )
                 outcomes.append(outcome)  # Real RouteClient releases before returning.
                 return value, 0

@@ -702,7 +702,7 @@ async def test_engine_direct_http_abort_continuation_uses_lease_versions(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "status,body,rejected",
+    "status,body,rejected,proxy_context_overflow",
     [
         (
             400,
@@ -712,6 +712,7 @@ async def test_engine_direct_http_abort_continuation_uses_lease_versions(
                 }
             },
             True,
+            True,
         ),
         (
             400,
@@ -720,6 +721,7 @@ async def test_engine_direct_http_abort_continuation_uses_lease_versions(
                     "message": "The input (262148 tokens) is longer than the model's context length (262144 tokens)."
                 }
             },
+            True,
             True,
         ),
         (
@@ -731,10 +733,27 @@ async def test_engine_direct_http_abort_continuation_uses_lease_versions(
                 }
             },
             True,
+            True,
         ),
-        (400, {"error": {"message": "Unknown scheduler error"}}, False),
-        (400, {"error": {"code": "context_length_exceeded"}}, False),
-        (400, "invalid JSON", False),
+        (
+            400,
+            {"error": {"message": "Image count 67 exceeds limit 64 per request."}},
+            True,
+            False,
+        ),
+        (
+            400,
+            {
+                "error": {
+                    "message": "Image count 67 exceeds limit 64 per request. Details unknown."
+                }
+            },
+            False,
+            False,
+        ),
+        (400, {"error": {"message": "Unknown scheduler error"}}, False, False),
+        (400, {"error": {"code": "context_length_exceeded"}}, False, False),
+        (400, "invalid JSON", False, False),
         (
             500,
             {
@@ -743,11 +762,12 @@ async def test_engine_direct_http_abort_continuation_uses_lease_versions(
                 }
             },
             False,
+            False,
         ),
     ],
 )
 async def test_engine_rejection_releases_only_confirmed_unscheduled_requests(
-    live_client, monkeypatch, status, body, rejected
+    live_client, monkeypatch, status, body, rejected, proxy_context_overflow
 ):
     from areal.api.cli_args import GenerationHyperparameters, InferenceEngineConfig
     from areal.api.io_struct import ModelRequest
@@ -820,7 +840,8 @@ async def test_engine_rejection_releases_only_confirmed_unscheduled_requests(
     if rejected:
         # Preserve the bounded HTTP cause for the proxy's existing overflow
         # disposition, instead of reporting a router/system failure.
-        assert _backend_context_length_message(error.value) == body["error"]["message"]
+        expected = body["error"]["message"] if proxy_context_overflow else None
+        assert _backend_context_length_message(error.value) == expected
         response = await engine.agenerate(request)
         assert response.output_tokens == [4]
         assert (await state.snapshot("reject", "run"))["outstanding"] == 0
@@ -831,11 +852,13 @@ async def test_rejected_generation_release_failure_still_fails_pool(
     live_client, monkeypatch
 ):
     state, route, session, _ = live_client
+    failed_leases = []
 
     async def generate(lease):
         raise GenerationRejectedError("confirmed rejection")
 
-    async def release(*args):
+    async def release(_session, lease, _outcome):
+        failed_leases.append(lease)
         raise TimeoutError("release acknowledgement lost")
 
     monkeypatch.setattr(route, "release", release)
@@ -844,6 +867,13 @@ async def test_rejected_generation_release_failure_still_fails_pool(
     snapshot = await state.snapshot(**IDENTITY)
     assert snapshot["state"] == "FAILED"
     assert snapshot["outstanding"] == 1
+    (lease,) = failed_leases
+    assert snapshot["failure"] == {
+        "phase": "release_rejected",
+        "error_type": "TimeoutError",
+        "backend_id": lease.backend_id,
+        "lease_id": lease.lease_id,
+    }
 
 
 @pytest.mark.asyncio

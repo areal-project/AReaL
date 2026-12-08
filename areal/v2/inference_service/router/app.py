@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import asyncio
 import hmac
+import os
 from contextlib import asynccontextmanager
 from typing import Literal
 
@@ -201,7 +202,9 @@ def create_app(config: RouterConfig) -> FastAPI:
     session_registry = SessionRegistry()
     model_registry = ModelRegistry()
     group_registry = GroupRegistry()
-    backend_registry = BackendRegistry()
+    backend_registry = BackendRegistry(
+        enforce_capacity=os.environ.get("AREAL_ROUTER_ENFORCE_BACKEND_CAPACITY") == "1",
+    )
     strategy = get_strategy(config.routing_strategy)
 
     async def _poll_workers() -> None:
@@ -285,7 +288,10 @@ def create_app(config: RouterConfig) -> FastAPI:
 
     @app.exception_handler(RoutingError)
     async def routing_error_handler(request: Request, exc: RoutingError):
-        status = 503 if exc.code in ("PAUSED", "UNAVAILABLE", "FAILED") else 409
+        if exc.code == "CAPACITY_EXHAUSTED":
+            status = 429
+        else:
+            status = 503 if exc.code in ("PAUSED", "UNAVAILABLE", "FAILED") else 409
         return JSONResponse(status_code=status, content={"detail": {"code": exc.code}})
 
     @app.post("/routing/backends/register", response_model=StatusResponse)

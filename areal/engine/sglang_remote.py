@@ -2,6 +2,7 @@
 
 import json
 import os
+import re
 import subprocess
 import sys
 import uuid
@@ -133,7 +134,7 @@ class SGLangBackend:
 
     @staticmethod
     def is_generation_rejection(status: int, error_body: str) -> bool:
-        """Recognize context validation before SGLang sends to its scheduler.
+        """Recognize input validation before SGLang sends to its scheduler.
 
         Other 400s can originate after scheduling and remain uncertain. A
         truncated or malformed error body cannot establish terminal rejection.
@@ -158,6 +159,11 @@ class SGLangBackend:
                 message.startswith("The input (")
                 and "is longer than the model's context length (" in message
             )
+            or re.fullmatch(
+                r"(?:Image|Video|Audio) count [0-9]+ exceeds limit [0-9]+ per request\.",
+                message,
+            )
+            is not None
         )
 
     @staticmethod

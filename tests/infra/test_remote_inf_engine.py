@@ -17,6 +17,7 @@ from areal.api.cli_args import InferenceEngineConfig
 from areal.infra import remote_inf_engine
 from areal.infra.remote_inf_engine import RemoteInfEngine
 from areal.utils.session_request_ids import SessionRequestIds
+from areal.v2.inference_service.router.backend import LeaseResponse
 
 
 def test_wait_for_server_dead_process_raises_runtime_error_with_returncode():
@@ -63,7 +64,7 @@ def test_launch_server_shuts_down_the_server_on_any_launch_failure(failure):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("routed", [False, True])
 async def test_agenerate_correlates_only_issued_physical_sends(monkeypatch, routed):
-    """Exercise the real retry/resubmit loops with an in-memory HTTP transport."""
+    """Check request correlation and routing headers across physical sends."""
     engine = _make_engine(return_routed_experts=False)
     ids = SessionRequestIds()
     callback = mock.Mock()
@@ -72,9 +73,9 @@ async def test_agenerate_correlates_only_issued_physical_sends(monkeypatch, rout
     monkeypatch.setattr(remote_inf_engine.logger, "debug", dispatch_log)
     sends = []
 
-    def send(url, *, json, timeout):
+    def send(url, *, json, timeout, headers=None):
         rid = json["rid"]
-        sends.append((rid, url))
+        sends.append((rid, url, headers))
         if not routed and len(sends) == 1:
             raise TimeoutError()
         index = len(sends) if routed else len(sends) - 1
@@ -100,9 +101,14 @@ async def test_agenerate_correlates_only_issued_physical_sends(monkeypatch, rout
     )
 
     async def execute(session, session_id, generate):
-        backend = f"lease-{len(sends) + 1}"
+        attempt = len(sends) + 1
         result, _ = await generate(
-            SimpleNamespace(backend_addr=backend, weight_version=0)
+            LeaseResponse(
+                lease_id=f"{attempt:032x}",
+                backend_id=f"backend-{attempt}",
+                backend_addr=f"lease-{attempt}",
+                weight_version=0,
+            )
         )
         return result, 0
 
@@ -112,11 +118,15 @@ async def test_agenerate_correlates_only_issued_physical_sends(monkeypatch, rout
         response = await engine.agenerate(_make_request())
 
     assert len(sends) == (4 if routed else 5)
-    assert len({rid for rid, _ in sends}) == len(sends)
-    for attempt, (rid, url) in enumerate(sends, 1):
+    assert len({rid for rid, _, _ in sends}) == len(sends)
+    for attempt, (rid, url, headers) in enumerate(sends, 1):
         assert re.fullmatch(r"[0-9a-f]{32}", rid)
         backend = f"lease-{attempt}" if routed else engine.addresses[0]
         assert url == f"http://{backend}/generate"
+        expected_headers = (
+            {"X-AReaL-Route-Lease": f"{attempt:032x}"} if routed else None
+        )
+        assert headers == expected_headers
         assert any(
             args[1:] == (rid, ids.session_uuid, 1, attempt, backend)
             for args, _ in dispatch_log.call_args_list

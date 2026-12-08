@@ -6,6 +6,7 @@ import json
 import os
 import tempfile
 from collections.abc import Mapping
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
@@ -88,6 +89,7 @@ def prepare_reward_mapping(
     *,
     client: httpx.Client | None = None,
     stream: Mapping[str, Any] | None = None,
+    validation_workers: int = 1,
 ) -> dict[str, ArenaRewardRefConfig]:
     """Create once from published Env metadata, or validate the frozen snapshot.
 
@@ -97,7 +99,13 @@ def prepare_reward_mapping(
     if client is None:
         with httpx.Client(timeout=arena.timeout) as shared_client:
             return prepare_reward_mapping(
-                arena, stream_id, rows, filename, client=shared_client, stream=stream
+                arena,
+                stream_id,
+                rows,
+                filename,
+                client=shared_client,
+                stream=stream,
+                validation_workers=validation_workers,
             )
     path = Path(filename).expanduser()
     data_ids = [row["data_id"] for row in rows]
@@ -190,11 +198,26 @@ def prepare_reward_mapping(
                 raise ArenaAPIError(
                     f"Frozen Arena Harness binding mismatch for {data_id!r}"
                 )
-    for harness in sorted(set(harnesses.values())):
-        ref = parse_version_ref(harness)
-        arena.get_published_version("harnesses", ref.key, ref.version, client=client)
-    for key, version in sorted({(ref.key, ref.version) for ref in mapping.values()}):
-        arena.get_published_version("rewards", key, version, client=client)
+    references = [
+        ("harnesses", ref.key, ref.version)
+        for ref in map(parse_version_ref, sorted(set(harnesses.values())))
+    ] + [
+        ("rewards", key, version)
+        for key, version in sorted({(ref.key, ref.version) for ref in mapping.values()})
+    ]
+
+    def validate(reference):
+        arena.get_published_version(*reference, client=client)
+
+    if validation_workers > 1:
+        with ThreadPoolExecutor(
+            max_workers=min(validation_workers, len(references))
+        ) as pool:
+            for _ in pool.map(validate, references):
+                pass
+    else:
+        for reference in references:
+            validate(reference)
     if items:
         payload = {"stream_id": stream_id, "count": len(items), "items": items}
         path.parent.mkdir(parents=True, exist_ok=True)

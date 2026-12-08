@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import math
 import os
 import random
 import shutil
@@ -84,8 +85,30 @@ if TYPE_CHECKING:
     from areal.experimental.openai import InteractionWithTokenLogpReward
 
 RID_CACHE_SIZE = 128
+_SAMPLE_PROXY_TIMING = os.getenv("AREAL_PROXY_REQUEST_TIMING") == "1"
 
 logger = logging.getLogger("RemoteInfEngine")
+
+
+def _sglang_server_timing(result):
+    """Use intervals on the SGLang host without comparing host clocks."""
+    meta_info = result.get("meta_info")
+    if not isinstance(meta_info, dict):
+        return None, None
+    received = meta_info.get("request_received_ts")
+    finished = meta_info.get("request_finished_ts")
+    dispatched = meta_info.get("api_server_dispatch_finish_ts")
+    if dispatched is None:
+        dispatched = meta_info.get("request_sent_to_scheduler_ts")
+    if (
+        not all(
+            type(value) in (int, float) and math.isfinite(value)
+            for value in (received, dispatched, finished)
+        )
+        or not received <= dispatched <= finished
+    ):
+        return None, None
+    return dispatched - received, finished - dispatched
 
 
 class GroupedRolloutWorkflow(RolloutWorkflow):
@@ -1320,8 +1343,12 @@ class RemoteInfEngine(InferenceEngine):
 
             # Loop until the generation is complete
             if getattr(self, "route_client", None) is not None:
+                prompt_prepare_s = req.metadata.get("_areal_proxy_prompt_prepare_s")
+                sample_timing = _SAMPLE_PROXY_TIMING and type(prompt_prepare_s) is float
+                route_start = time.perf_counter() if sample_timing else 0.0
 
                 async def generate(lease):
+                    lease_acquired = time.perf_counter() if sample_timing else 0.0
                     routed_request = self.backend.build_generation_request(
                         req,
                         with_lora=self.config.use_lora,
@@ -1330,12 +1357,14 @@ class RemoteInfEngine(InferenceEngine):
                     base = lease.backend_addr.rstrip("/")
                     if not base.startswith(("http://", "https://")):
                         base = "http://" + base
+                    post_start = time.perf_counter() if sample_timing else 0.0
                     async with session.request(
                         routed_request.method,
                         f"{base}/{routed_request.endpoint.lstrip('/')}",
                         json=with_request_id(
                             routed_request.payload, lease.backend_addr
                         ),
+                        headers={"X-AReaL-Route-Lease": lease.lease_id},
                         timeout=aiohttp.ClientTimeout(
                             total=self.config.request_timeout
                         ),
@@ -1376,6 +1405,23 @@ class RemoteInfEngine(InferenceEngine):
                     if not isinstance(result, dict):
                         raise ValueError(
                             f"Expected JSON dict response, got {type(result).__name__}"
+                        )
+                    if sample_timing:
+                        http_s = time.perf_counter() - post_start
+                        tokenizer_s, scheduler_s = _sglang_server_timing(result)
+                        logger.info(
+                            "ROUTED_REQUEST_TIMING rid=%s weight_version=%d "
+                            "proxy_prompt_prepare_s=%.6f route_wait_s=%.6f "
+                            "route_payload_build_s=%.6f http_wall_s=%.6f "
+                            "sglang_intake_to_dispatch_s=%s sglang_dispatch_to_finish_s=%s",
+                            req.rid,
+                            lease.weight_version,
+                            prompt_prepare_s,
+                            lease_acquired - route_start,
+                            post_start - lease_acquired,
+                            http_s,
+                            tokenizer_s,
+                            scheduler_s,
                         )
                     record_server_timing(result)
                     try:

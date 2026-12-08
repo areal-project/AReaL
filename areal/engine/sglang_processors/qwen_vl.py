@@ -1,14 +1,32 @@
 # SPDX-License-Identifier: Apache-2.0
 """Preserve text-domain visual IDs using explicit real-image offsets."""
 
-from dataclasses import replace
+import os
+from collections.abc import Hashable
+from copy import copy
+from hashlib import sha256
 
 import torch
-from sglang.srt.managers.schedule_batch import MultimodalProcessorOutput
+from PIL import Image
+from sglang.srt.managers.schedule_batch import Modality, MultimodalProcessorOutput
+from sglang.srt.multimodal.processors import base_processor
 from sglang.srt.multimodal.processors.qwen_vl import QwenVLImageProcessor
 
-from areal.engine.sglang_processors._tensor_storage import compact_mm_item_storage
+from areal.engine.sglang_processors._tensor_storage import (
+    compact_mm_item_storage,
+    copy_mm_record,
+)
+from areal.utils.qwen_image_features import (
+    ImageCache,
+    _ImageFeatureCache,
+    with_cached_qwen_image_processor,
+    with_qwen_cpu_token_validation,
+)
 from areal.utils.sglang_image import IMAGE_SPANS_KEY, validate_image_spans
+
+_IMAGE_DIGEST_KEY = "areal_inline_image_digest"
+_INLINE_IMAGE_MARKER = object()
+_TRUE = ("true", "1", "yes", "on")
 
 
 class AReaLQwenImageProcessor(QwenVLImageProcessor):
@@ -24,6 +42,106 @@ class AReaLQwenImageProcessor(QwenVLImageProcessor):
         )
     ]
     gpu_image_decode = False
+    _decoded_images = ImageCache[Image.Image]()
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._processor = with_qwen_cpu_token_validation(self._processor)
+        use_cpu_features = (
+            os.getenv("AREAL_SGLANG_CACHE_CPU_IMAGE_FEATURES", "false").strip().lower()
+            in _TRUE
+            and not getattr(base_processor, "SGL_USE_CUDA_IPC", True)
+            and not self.server_args.keep_mm_feature_on_device
+        )
+        self._feature_cache = _ImageFeatureCache() if use_cpu_features else None
+        self._feature_cache_active = False
+
+    def process_mm_data(
+        self, input_text, images=None, videos=None, audios=None, **kwargs
+    ):
+        processor = self
+        if self._feature_cache is not None and images and not videos and not audios:
+            keys: list[Hashable] = []
+            for image in images:
+                if not isinstance(image, Image.Image):
+                    break
+                marker = image.info.get(_IMAGE_DIGEST_KEY)
+                if (
+                    not isinstance(marker, tuple)
+                    or len(marker) != 2
+                    or marker[0] is not _INLINE_IMAGE_MARKER
+                ):
+                    break
+                keys.append((marker[1], image.size))
+            if len(keys) == len(images):
+                wrapped = with_cached_qwen_image_processor(
+                    self._processor, keys, self._feature_cache, return_cpu_features=True
+                )
+                if wrapped is not self._processor:
+                    if not self._feature_cache_active:
+                        base_processor.logger.info(
+                            "AReaL Qwen CPU image feature cache active"
+                        )
+                        self._feature_cache_active = True
+                    processor = copy(self)
+                    processor._processor = wrapped
+        return super(AReaLQwenImageProcessor, processor).process_mm_data(
+            input_text, images=images, videos=videos, audios=audios, **kwargs
+        )
+
+    @classmethod
+    def _load_single_item(
+        cls,
+        data,
+        modality: Modality,
+        frame_count_limit=None,
+        audio_sample_rate=None,
+        discard_alpha_channel=True,
+    ):
+        load = super()._load_single_item
+        cache_decoded = (
+            os.getenv("AREAL_SGLANG_CACHE_DECODED_IMAGES", "false").strip().lower()
+            in _TRUE
+        )
+        cache_features = (
+            os.getenv("AREAL_SGLANG_CACHE_CPU_IMAGE_FEATURES", "false").strip().lower()
+            in _TRUE
+        )
+        if (
+            modality != Modality.IMAGE
+            or not isinstance(data, str)
+            or not data.startswith("data:image/")
+            or not discard_alpha_channel
+            or not (cache_decoded or cache_features)
+        ):
+            return load(
+                data,
+                modality,
+                frame_count_limit,
+                audio_sample_rate,
+                discard_alpha_channel,
+            )
+        key = sha256(data.encode()).digest()
+        cached = cls._decoded_images.lookup([key]).get(key) if cache_decoded else None
+        decoded = (
+            cached.copy()
+            if cached is not None
+            else load(
+                data,
+                modality,
+                frame_count_limit,
+                audio_sample_rate,
+                discard_alpha_channel,
+            )
+        )
+        if isinstance(decoded, Image.Image) and decoded.mode == "RGB":
+            if cache_features:
+                decoded.info[_IMAGE_DIGEST_KEY] = (_INLINE_IMAGE_MARKER, key)
+            if cache_decoded and cached is None:
+                cls._decoded_images.store(
+                    key, decoded.copy(), decoded.width * decoded.height * 3
+                )
+        return decoded
 
     async def process_mm_data_async(
         self, image_data, input_text, request_obj, *args, **kwargs
@@ -35,7 +153,9 @@ class AReaLQwenImageProcessor(QwenVLImageProcessor):
             native = await super().process_mm_data_async(
                 image_data, input_text, request_obj, *args, **kwargs
             )
-            return replace(native, mm_items=compact_mm_item_storage(native.mm_items))
+            return copy_mm_record(
+                native, mm_items=compact_mm_item_storage(native.mm_items)
+            )
         if (
             not isinstance(input_text, list)
             or request_obj.video_data
@@ -67,7 +187,7 @@ class AReaLQwenImageProcessor(QwenVLImageProcessor):
         # Keep offsets request-local: native features/grid may be cached.
         # Compact CPU views below while preserving native hashes and CUDA IPC.
         items = [
-            replace(
+            copy_mm_record(
                 item,
                 offsets=[tuple(span)],
                 model_specific_data=dict(item.model_specific_data),
@@ -84,7 +204,7 @@ class AReaLQwenImageProcessor(QwenVLImageProcessor):
         if rope is None:
             raise ValueError("Real-image spans do not match processed image grids")
         positions, delta = rope
-        return replace(
+        return copy_mm_record(
             native,
             input_ids=list(input_text),
             mm_items=items,
