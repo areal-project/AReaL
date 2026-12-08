@@ -622,6 +622,29 @@ def test_mindspeed_swap_optimizer_param_to_cpu_states_map_and_storage_zero():
     )
     assert sync_called == [True]
 
+    # Also verify 1D flat CPU/main_param -> 2D model_param reshape on copy_ (EZ1007 regression).
+    mtp_2d = nn.Parameter(torch.full((4, 6), 1.0, dtype=torch.bfloat16))
+    main_1d_swapped = torch.empty((24,), dtype=torch.float32)
+    main_1d_swapped.untyped_storage().resize_(0)
+    cpu_1d = torch.full((24,), 1.0, dtype=torch.float32)
+    opt_2d = SimpleNamespace(
+        optimizer=SimpleNamespace(param_to_cpu_states_map={main_1d_swapped: cpu_1d}),
+        model_float16_groups=[[mtp_2d]],
+        shard_fp32_from_float16_groups=[[main_1d_swapped]],
+    )
+    rescaler_2d = MtpDisplacementRescaler(
+        opt_2d, {id(mtp_2d)}, lr_mult=10.0, swap_optimizer=True
+    )
+    rescaler_2d.capture_snapshot()
+    with torch.no_grad():
+        cpu_1d.add_(0.01)
+    delta_2d = rescaler_2d.apply_after_step(update_successful=True)
+    assert delta_2d > 0.0
+    assert mtp_2d.shape == (4, 6)
+    torch.testing.assert_close(
+        mtp_2d.data.float(), torch.full((4, 6), 1.10), rtol=1e-2, atol=1e-2
+    )
+
     # Also verify fallback storage=0 guard when swap_map is missing (no ERR01003 crash).
     fake_sub_opt_no_map = SimpleNamespace(
         model_float16_groups=[[mtp_p]],

@@ -503,7 +503,7 @@ class MtpDisplacementRescaler:
     @torch.no_grad()
     def apply_after_step(self, update_successful: bool) -> float:
         """Apply displacement rescaling after a successful step; return L2 param delta."""
-        if not update_successful or not self._snapshots:
+        if not update_successful:
             self._snapshots.clear()
             self.last_param_delta_norm = 0.0
             return 0.0
@@ -515,7 +515,12 @@ class MtpDisplacementRescaler:
         delta_sq_sum = 0.0
         n_cpu = 0
         n_dev = 0
-        need_ddp_param_sync = False
+        need_ddp_param_sync = (
+            k != 1.0
+            and self.swap_optimizer
+            and hasattr(self.sub_opt, "shard_fp32_from_float16_groups")
+            and bool(self.models)
+        )
         need_non_swap_copy = False
 
         for item in self._snapshots:
@@ -534,18 +539,22 @@ class MtpDisplacementRescaler:
             if cpu_auth is not None and _has_live_storage(cpu_auth) and cpu_auth.numel() == snap.numel():
                 # CPU/Swap mode (Section 9.5):
                 # 1) update fp32 CPU authority copy in-place;
-                # 2) copy back once to device bf16 model param (or DP bf16 shard view).
+                # 2) copy back once (reshaped to dst.shape!) to device bf16 model
+                #    param or DP bf16 shard view.
                 n_cpu += 1
                 cur_fp32 = cpu_auth.detach().float()
+                snap_v = snap.reshape(cur_fp32.shape)
                 if k != 1.0:
-                    new_fp32 = snap + k * (cur_fp32 - snap)
+                    new_fp32 = snap_v + k * (cur_fp32 - snap_v)
                     cpu_auth.copy_(new_fp32.to(dtype=cpu_auth.dtype))
                 else:
                     new_fp32 = cur_fp32
-                delta_sq_sum += float((new_fp32 - snap).pow(2).sum().item())
+                delta_sq_sum += float((new_fp32 - snap_v).pow(2).sum().item())
 
                 if m_p is not cpu_auth and _has_live_storage(m_p) and m_p.numel() == cpu_auth.numel():
-                    m_p.data.copy_(cpu_auth.to(device=m_p.device, dtype=m_p.dtype))
+                    m_p.data.copy_(
+                        cpu_auth.to(device=m_p.device, dtype=m_p.dtype).reshape(m_p.shape)
+                    )
                 elif (
                     k != 1.0
                     and sh_p is not None
@@ -555,30 +564,38 @@ class MtpDisplacementRescaler:
                     # DistributedOptimizer + SwapOptimizer: write this DP rank's
                     # rescaled fp32 shard into its live bf16 DDP buffer view, then
                     # sync DDP buffers (never touch swapped-out main_p storage=0).
-                    sh_p.data.copy_(cpu_auth.to(device=sh_p.device, dtype=sh_p.dtype))
+                    sh_p.data.copy_(
+                        cpu_auth.to(device=sh_p.device, dtype=sh_p.dtype).reshape(sh_p.shape)
+                    )
                     need_ddp_param_sync = True
             else:
                 target = main_p if _has_live_storage(main_p) else m_p
                 if not _has_live_storage(target) or target.numel() != snap.numel():
                     continue
                 n_dev += 1
+                snap_v = snap.reshape(target.shape)
                 if k != 1.0:
                     if target.dtype == torch.float32:
-                        target.data.sub_(snap).mul_(k).add_(snap)
+                        target.data.sub_(snap_v).mul_(k).add_(snap_v)
                         new_fp32 = target.detach()
                     else:
-                        new_fp32 = snap + k * (target.detach().float() - snap)
+                        new_fp32 = snap_v + k * (target.detach().float() - snap_v)
                         target.data.copy_(new_fp32.to(dtype=target.dtype))
                 else:
                     new_fp32 = target.detach().float()
-                delta_sq_sum += float((new_fp32 - snap).pow(2).sum().item())
+                delta_sq_sum += float((new_fp32 - snap_v).pow(2).sum().item())
 
                 if m_p is not target and _has_live_storage(m_p) and m_p.numel() == target.numel():
-                    m_p.data.copy_(target.detach().to(device=m_p.device, dtype=m_p.dtype))
+                    m_p.data.copy_(
+                        target.detach()
+                        .to(device=m_p.device, dtype=m_p.dtype)
+                        .reshape(m_p.shape)
+                    )
                 elif k != 1.0 and m_p is not target and not self.swap_optimizer:
                     need_non_swap_copy = True
 
-        # Sync rescaled bf16 DP shards across ranks without touching swapped-out main_p.
+        # Sync rescaled bf16 DP shards across all DP ranks uniformly (prevents
+        # collective mismatch when an MTP tensor lives wholly on one DP rank).
         if need_ddp_param_sync:
             for model_chunk in self.models:
                 sync_fn = getattr(model_chunk, "start_param_sync", None)
