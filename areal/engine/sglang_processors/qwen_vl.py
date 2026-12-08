@@ -3,12 +3,16 @@
 
 import re
 from copy import copy
-from dataclasses import replace
+from dataclasses import is_dataclass, replace
 from typing import Any
 
 import torch
-from sglang.srt.managers.schedule_batch import MultimodalProcessorOutput
 from sglang.srt.multimodal.processors.qwen_vl import QwenVLImageProcessor
+
+try:
+    from sglang.srt.managers.schedule_batch import MultimodalProcessorOutput
+except ImportError:
+    MultimodalProcessorOutput = None
 
 from areal.engine.sglang_processors._tensor_storage import compact_mm_item_storage
 from areal.engine.sglang_processors._token_counts import (
@@ -20,6 +24,49 @@ from areal.utils.sglang_image import (
     MM_PLACEHOLDER_MISMATCH,
     validate_image_spans,
 )
+
+
+def _get_mm_field(output: Any, key: str) -> Any:
+    if isinstance(output, dict):
+        return output.get(key)
+    return getattr(output, key)
+
+
+def _has_mm_field(output: Any, key: str) -> bool:
+    if isinstance(output, dict):
+        return key in output
+    return hasattr(output, key)
+
+
+def _replace_mm_output(output: Any, **updates: Any) -> Any:
+    if isinstance(output, dict):
+        return {**output, **updates}
+    if is_dataclass(output) and not isinstance(output, type):
+        return replace(output, **updates)
+    result = copy(output)
+    for key, value in updates.items():
+        setattr(result, key, value)
+    return result
+
+
+def _build_padded_input_ids(
+    output: Any, input_ids: list[int], items: list[Any]
+) -> list[int]:
+    if MultimodalProcessorOutput is not None and hasattr(
+        MultimodalProcessorOutput, "build_padded_input_ids"
+    ):
+        return MultimodalProcessorOutput.build_padded_input_ids(input_ids, items)
+    builder = getattr(type(output), "build_padded_input_ids", None)
+    if callable(builder):
+        return builder(input_ids, items)
+    padded = list(input_ids)
+    for item in items:
+        pad_value = getattr(item, "pad_value", None)
+        if pad_value is None:
+            continue
+        for start, end in getattr(item, "offsets", None) or ():
+            padded[start : end + 1] = [pad_value] * (end - start + 1)
+    return padded
 
 
 class AReaLQwenImageProcessor(QwenVLImageProcessor):
@@ -115,9 +162,14 @@ class AReaLQwenImageProcessor(QwenVLImageProcessor):
             native = await super().process_mm_data_async(
                 image_data, input_text, request_obj, *args, **kwargs
             )
-            result = copy(native)
-            result.mm_items = compact_mm_item_storage(native.mm_items)
-            return result
+            if native is None:
+                return None
+            native_items = _get_mm_field(native, "mm_items")
+            if native_items is None:
+                return native
+            return _replace_mm_output(
+                native, mm_items=compact_mm_item_storage(native_items)
+            )
         if (
             not isinstance(input_text, list)
             or request_obj.video_data
@@ -142,18 +194,21 @@ class AReaLQwenImageProcessor(QwenVLImageProcessor):
         native = await super().process_mm_data_async(
             image_data, safe_ids, request_obj, *args, **kwargs
         )
-        if len(native.mm_items) != len(spans) or any(
-            not item.is_image() for item in native.mm_items
+        native_items = _get_mm_field(native, "mm_items") or []
+        if len(native_items) != len(spans) or any(
+            not item.is_image() for item in native_items
         ):
             raise ValueError("Processed image count does not match real-image spans")
         # Keep offsets request-local: native features/grid may be cached.
         # Compact CPU views below while preserving native hashes and CUDA IPC.
-        items = []
-        for item, span in zip(native.mm_items, spans, strict=True):
-            request_item = copy(item)
-            request_item.offsets = [tuple(span)]
-            request_item.model_specific_data = dict(item.model_specific_data)
-            items.append(request_item)
+        items = [
+            _replace_mm_output(
+                item,
+                offsets=[tuple(span)],
+                model_specific_data=dict(item.model_specific_data),
+            )
+            for item, span in zip(native_items, spans, strict=True)
+        ]
         items = compact_mm_item_storage(items)
         rope = self._compute_image_only_mrope_positions_from_offsets(
             input_len=len(input_text),
@@ -164,12 +219,16 @@ class AReaLQwenImageProcessor(QwenVLImageProcessor):
         if rope is None:
             raise ValueError("Real-image spans do not match processed image grids")
         positions, delta = rope
-        result = copy(native)
-        result.input_ids = list(input_text)
-        result.mm_items = items
-        result.padded_input_ids = MultimodalProcessorOutput.build_padded_input_ids(
-            input_text, items
-        )
-        result.mrope_positions = positions.squeeze(1)
-        result.mrope_position_delta = delta
-        return result
+        updates: dict[str, Any] = {
+            "input_ids": list(input_text),
+            "mm_items": items,
+            "mrope_positions": positions.squeeze(1),
+            "mrope_position_delta": delta,
+        }
+        if MultimodalProcessorOutput is not None or _has_mm_field(
+            native, "padded_input_ids"
+        ):
+            updates["padded_input_ids"] = _build_padded_input_ids(
+                native, input_text, items
+            )
+        return _replace_mm_output(native, **updates)

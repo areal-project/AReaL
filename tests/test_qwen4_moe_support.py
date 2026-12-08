@@ -465,3 +465,15 @@ def test_sglang_config_moe_runner_backend_forwarding():
     assert "--moe-runner-backend triton" in SGLangConfig.build_cmd_from_args(
         triton_args
     )
+
+
+def test_qwen4_example_configs_enable_moe_permute_fusion():
+    import yaml
+
+    repo_root = Path(__file__).resolve().parents[1]
+    for rel in (
+        "examples/vlm/qwen4_35b_a3b_megatron_geometry3k_grpo.yaml",
+        "examples/vlm/qwen4_35b_a3b_megatron_geometry3k_grpo_v2.yaml",
+    ):
+        cfg = yaml.safe_load((repo_root / rel).read_text(encoding="utf-8"))
+        assert cfg["actor"]["megatron"]["moe_permute_fusion"] is True

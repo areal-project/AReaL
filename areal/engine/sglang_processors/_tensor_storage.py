@@ -2,6 +2,7 @@
 """Avoid serializing a whole image batch for each split CPU tensor view."""
 
 from copy import copy
+from dataclasses import is_dataclass, replace
 from typing import Any
 
 import torch
@@ -31,6 +32,26 @@ def _compact_cpu_storage(value: Any, memo: dict[int, Any]) -> Any:
     return result
 
 
+def _compact_mm_item(item: Any, memo: dict[int, Any]) -> Any:
+    fields = ("feature", "precomputed_embeddings", "model_specific_data")
+    if is_dataclass(item) and not isinstance(item, type):
+        updates = {
+            field: _compact_cpu_storage(getattr(item, field), memo)
+            for field in fields
+            if hasattr(item, field)
+        }
+        return replace(item, **updates)
+    if any(hasattr(item, field) for field in fields):
+        compact = copy(item)
+        for field in fields:
+            if hasattr(item, field):
+                setattr(
+                    compact, field, _compact_cpu_storage(getattr(item, field), memo)
+                )
+        return compact
+    return item
+
+
 def compact_mm_item_storage(items: list[Any]) -> list[Any]:
     """Copy per-request metadata and compact CPU views without mutating cached items.
 
@@ -40,16 +61,4 @@ def compact_mm_item_storage(items: list[Any]) -> list[Any]:
     already compact tensors, and native CUDA/IPC objects.
     """
     memo: dict[int, Any] = {}
-    compacted = []
-    for item in items:
-        # SGLang 0.5.20 uses msgspec.Struct; older releases use dataclasses.
-        compact = copy(item)
-        compact.feature = _compact_cpu_storage(item.feature, memo)
-        compact.precomputed_embeddings = _compact_cpu_storage(
-            item.precomputed_embeddings, memo
-        )
-        compact.model_specific_data = _compact_cpu_storage(
-            item.model_specific_data, memo
-        )
-        compacted.append(compact)
-    return compacted
+    return [_compact_mm_item(item, memo) for item in items]

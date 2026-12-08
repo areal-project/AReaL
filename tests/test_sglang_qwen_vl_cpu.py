@@ -220,3 +220,160 @@ def test_gdn_protection_is_independent_of_cpu_processor_opt_in(
         patch.patched_source(qwen) if processor_opt_in else qwen
     )
     assert (root / patch.BASE_RELATIVE).read_bytes() == base
+
+
+def test_areal_qwen_image_processor_loads_without_multimodal_processor_output(
+    monkeypatch,
+):
+    import asyncio
+    import importlib
+    import sys
+    from dataclasses import dataclass, field
+    from types import ModuleType
+
+    import torch
+
+    from areal.utils.sglang_image import IMAGE_SPANS_KEY
+
+    class Qwen4ExpForConditionalGeneration:
+        pass
+
+    class Qwen4MoeForConditionalGeneration:
+        pass
+
+    class UnrelatedModel:
+        pass
+
+    @dataclass
+    class FakeMMItem:
+        feature: torch.Tensor
+        model_specific_data: dict[str, object] = field(default_factory=dict)
+        offsets: list[tuple[int, int]] = field(default_factory=list)
+        pad_value: int = 999
+
+        def is_image(self) -> bool:
+            return True
+
+    batch = torch.arange(256, dtype=torch.float32)
+
+    class FakeQwenVLImageProcessor:
+        models = [
+            Qwen4ExpForConditionalGeneration,
+            Qwen4MoeForConditionalGeneration,
+            UnrelatedModel,
+        ]
+        gpu_image_decode = True
+        vision_start_token_id = 10
+        vision_end_token_id = 12
+        mm_tokens = SimpleNamespace(image_token_id=11)
+
+        def __init__(self, return_mode: str = "dict"):
+            self._return_mode = return_mode
+
+        async def process_mm_data_async(
+            self, image_data, input_text, request_obj, *args, **kwargs
+        ):
+            item = FakeMMItem(
+                feature=batch[16:32],
+                model_specific_data={"image_grid_thw": torch.tensor([[1, 2, 2]])},
+                offsets=[(1, 2)],
+            )
+            if self._return_mode == "dict":
+                return {
+                    "input_ids": list(input_text),
+                    "mm_items": [item],
+                    "padded_input_ids": list(input_text),
+                }
+            if self._return_mode == "none":
+                return None
+
+            @dataclass
+            class FakeOutput:
+                input_ids: list[int]
+                mm_items: list[FakeMMItem]
+                mrope_positions: torch.Tensor | None = None
+                mrope_position_delta: int = 0
+
+            return FakeOutput(input_ids=list(input_text), mm_items=[item])
+
+        def _compute_image_only_mrope_positions_from_offsets(
+            self, input_len, mm_items, dtype, device
+        ):
+            return torch.zeros((3, 1, input_len), dtype=dtype, device=device), 0
+
+    sglang_pkg = ModuleType("sglang")
+    srt_pkg = ModuleType("sglang.srt")
+    managers_pkg = ModuleType("sglang.srt.managers")
+    # SGLang 1.0 omits MultimodalProcessorOutput from schedule_batch
+    schedule_batch_mod = ModuleType("sglang.srt.managers.schedule_batch")
+    mm_pkg = ModuleType("sglang.srt.multimodal")
+    processors_pkg = ModuleType("sglang.srt.multimodal.processors")
+    qwen_vl_mod = ModuleType("sglang.srt.multimodal.processors.qwen_vl")
+    qwen_vl_mod.QwenVLImageProcessor = FakeQwenVLImageProcessor
+
+    for name, mod in (
+        ("sglang", sglang_pkg),
+        ("sglang.srt", srt_pkg),
+        ("sglang.srt.managers", managers_pkg),
+        ("sglang.srt.managers.schedule_batch", schedule_batch_mod),
+        ("sglang.srt.multimodal", mm_pkg),
+        ("sglang.srt.multimodal.processors", processors_pkg),
+        ("sglang.srt.multimodal.processors.qwen_vl", qwen_vl_mod),
+    ):
+        monkeypatch.setitem(sys.modules, name, mod)
+    monkeypatch.delitem(
+        sys.modules, "areal.engine.sglang_processors.qwen_vl", raising=False
+    )
+
+    mod = importlib.import_module("areal.engine.sglang_processors.qwen_vl")
+    proc_cls = mod.AReaLQwenImageProcessor
+
+    assert mod.MultimodalProcessorOutput is None
+    assert proc_cls.gpu_image_decode is False
+    assert Qwen4ExpForConditionalGeneration in proc_cls.models
+    assert Qwen4MoeForConditionalGeneration in proc_cls.models
+    assert UnrelatedModel not in proc_cls.models
+
+    # Dict return (SGLang 1.0), normal path without spans
+    proc = proc_cls(return_mode="dict")
+    out = asyncio.run(
+        proc.process_mm_data_async(
+            ["img"], [1, 11, 2], SimpleNamespace(video_data=None, audio_data=None)
+        )
+    )
+    assert isinstance(out, dict)
+    assert out["mm_items"][0].feature.untyped_storage().nbytes() == 16 * 4
+
+    # Dict return (SGLang 1.0), explicit real-image spans path
+    spans_req = SimpleNamespace(
+        video_data=None,
+        audio_data=None,
+        mm_sampling_kwargs={IMAGE_SPANS_KEY: [[1, 2]]},
+    )
+    out_spans = asyncio.run(
+        proc.process_mm_data_async(["img"], [1, 11, 11, 2], spans_req)
+    )
+    assert out_spans["input_ids"] == [1, 11, 11, 2]
+    assert out_spans["padded_input_ids"] == [1, 999, 999, 2]
+    assert out_spans["mm_items"][0].offsets == [(1, 2)]
+    assert out_spans["mrope_positions"].shape == (3, 4)
+
+    # Dataclass return without padded_input_ids field
+    proc_dc = proc_cls(return_mode="dataclass")
+    out_dc = asyncio.run(
+        proc_dc.process_mm_data_async(["img"], [1, 11, 11, 2], spans_req)
+    )
+    assert out_dc.input_ids == [1, 11, 11, 2]
+    assert out_dc.mm_items[0].offsets == [(1, 2)]
+    assert out_dc.mrope_positions.shape == (3, 4)
+
+    # None return passthrough
+    proc_none = proc_cls(return_mode="none")
+    assert (
+        asyncio.run(
+            proc_none.process_mm_data_async(
+                ["img"], [1, 11, 2], SimpleNamespace(video_data=None, audio_data=None)
+            )
+        )
+        is None
+    )
