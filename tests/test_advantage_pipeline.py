@@ -311,20 +311,30 @@ def test_shaped_logical_rewards_use_shaped_reference_units(explicit):
 
 
 @pytest.mark.parametrize("has_original_rewards", [False, True])
-def test_custom_outcome_preserves_original_task_rewards(has_original_rewards):
-    """Task diagnostics preserve producer scores independently of the plugin."""
+@pytest.mark.parametrize("apply_length_penalty", [False, True])
+def test_custom_outcome_preserves_original_task_rewards(
+    has_original_rewards, apply_length_penalty
+):
+    """Task diagnostics keep pre-penalty scores while the plugin uses penalized input."""
     actor = _actor(
-        advantage=AdvantageConfig(outcome_reward_shaping=_spec("scale_outcome"))
+        advantage=AdvantageConfig(outcome_reward_shaping=_spec("scale_outcome")),
+        max_new_tokens=4,
+        overlong_reward_penalty=apply_length_penalty,
+        overlong_tokens=1,
+        overlong_penalty_factor=1.0,
     )
     data = _batch()
-    task_rewards = data["rewards"].clone()
-    original = task_rewards + 0.5 if has_original_rewards else task_rewards
+    task_rewards = data["rewards"]
+    raw_rewards = task_rewards.clone()
+    original = raw_rewards + 0.5 if has_original_rewards else raw_rewards
     if has_original_rewards:
         data["original_rewards"] = original
 
     result = actor._compute_advantages(data)
 
-    torch.testing.assert_close(result["rewards"], task_rewards * 2, rtol=0, atol=0)
+    expected = (raw_rewards - float(apply_length_penalty)) * 2
+    torch.testing.assert_close(result["rewards"], expected, rtol=0, atol=0)
+    torch.testing.assert_close(task_rewards, raw_rewards, rtol=0, atol=0)
     torch.testing.assert_close(result["original_rewards"], original, rtol=0, atol=0)
 
 
