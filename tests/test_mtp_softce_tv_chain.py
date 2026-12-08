@@ -472,6 +472,9 @@ def test_segment_sentinel_and_hard_asserts_and_mutation_probes(monkeypatch):
         install_asserts(bad_fused_engine)
 
     # Mutation probes alter computed TV loss relative to unmutated baseline.
+    # Under global full-vocab denominator (T41_B1_GLOBAL_DENOM=1), perfect
+    # alignment q == p has exact floor L_TV^(K) = 1 - sum_{k in K} p_k = P_tail
+    # (NOT 0, because top-K probabilities are not renormalized inside top-K).
     torch.manual_seed(99)
     trunk = torch.randn(10, 8)
     h1 = trunk.roll(-1, dims=0).clone().requires_grad_(True)
@@ -479,12 +482,35 @@ def test_segment_sentinel_and_hard_asserts_and_mutation_probes(monkeypatch):
     align = build_pos1_pos2_alignment(
         torch.ones(10, dtype=torch.long), torch.zeros(10, dtype=torch.long)
     )
-    base_cfg = MtpSoftceConfig(wiring=True, loss_type="tv", pos2=False, topk=8, col_chunk=16)
-    mut_cfg = MtpSoftceConfig(
-        **{**base_cfg.__dict__, "mutate_reverse": True}
+    base_cfg = MtpSoftceConfig(
+        wiring=True, loss_type="tv", pos2=False, topk=8, col_chunk=16, global_denom=True
     )
-    _, d_base = _compute_surrogate_loss_on_compressed(trunk, h1, None, align, w, None, cfg=base_cfg)
-    _, d_mut = _compute_surrogate_loss_on_compressed(trunk, h1, None, align, w, None, cfg=mut_cfg)
-    # Aligned h1 == trunk[k+1] has ~0 TV; reversed targets spike TV far above 0.
-    assert d_base["mtp_pos1_loss"] < 1e-4
-    assert d_mut["mtp_pos1_loss"] > 0.3
+    mut_rev_cfg = MtpSoftceConfig(**{**base_cfg.__dict__, "mutate_reverse": True})
+    mut_shift_cfg = MtpSoftceConfig(**{**base_cfg.__dict__, "mutate_shift": True})
+
+    p_ref, _, _ = compute_chunk_teacher_distribution(
+        trunk.index_select(0, align.target1_idx),
+        w,
+        topk=8,
+        col_chunk=16,
+        global_denom=True,
+    )
+    valid = align.m1 > 0
+    expected_p_tail = float((1.0 - p_ref.sum(dim=-1))[valid].mean().item())
+
+    _, d_base = _compute_surrogate_loss_on_compressed(
+        trunk, h1, None, align, w, None, cfg=base_cfg
+    )
+    _, d_mut_rev = _compute_surrogate_loss_on_compressed(
+        trunk, h1, None, align, w, None, cfg=mut_rev_cfg
+    )
+    _, d_mut_shift = _compute_surrogate_loss_on_compressed(
+        trunk, h1, None, align, w, None, cfg=mut_shift_cfg
+    )
+
+    # Exact alignment matches the theoretical global-denom floor P_tail (> 0).
+    assert expected_p_tail > 0.0
+    assert abs(d_base["mtp_pos1_loss"] - expected_p_tail) < 1e-5
+    # Both mutation probes corrupt alignment and push TV strictly above the P_tail floor.
+    assert d_mut_rev["mtp_pos1_loss"] > d_base["mtp_pos1_loss"] + 0.1
+    assert d_mut_shift["mtp_pos1_loss"] > d_base["mtp_pos1_loss"] + 0.1
