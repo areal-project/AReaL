@@ -1183,7 +1183,7 @@ class RemoteInfEngine(InferenceEngine):
 
         # Validate n_samples
         gconfig = req.gconfig
-        mask_sampling = self.config._sampling_mask_sampling
+        mask_sampling = getattr(self.config, "_sampling_mask_sampling", None)
         if mask_sampling is not None:
             from areal.infra.sampling_mask.lifetime import (
                 LEASE_KEY,

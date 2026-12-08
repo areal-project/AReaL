@@ -3074,8 +3074,6 @@ class SGLangConfig:
             )
         # Map "all-linear" to "all"
         args: dict = conf_as_dict(sglang_config)
-        if sglang_config.fp8_gemm_runner_backend is None:
-            args.pop("fp8_gemm_runner_backend")
         if args.get("_sampling_mask_top_k") is None:
             for key in (
                 "_sampling_mask_top_k",
@@ -3084,6 +3082,8 @@ class SGLangConfig:
             ):
                 args.pop(key, None)
 
+        if sglang_config.fp8_gemm_runner_backend is None:
+            args.pop("fp8_gemm_runner_backend")
         # build_args also accepts DictConfig, which bypasses __post_init__.
         limits = args.get("limit_mm_data_per_request")
         SGLangConfig._validate_mm_limits(limits)

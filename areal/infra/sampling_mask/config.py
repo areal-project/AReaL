@@ -26,6 +26,11 @@ def configure(config) -> None:
         raise ValueError(
             "sampling_mask_transfer requires the PPO clipped actor objective"
         )
+    if config.actor.losses:
+        raise ValueError(
+            "sampling_mask_transfer requires the built-in clipped PPO objective "
+            "and does not support actor.losses"
+        )
     if config.teacher is not None or config.mopd is not None:
         raise ValueError("sampling_mask_transfer with distillation is not implemented")
     if config.actor.kl_ctl != 0 and config.actor.kl_estimator != "k1":

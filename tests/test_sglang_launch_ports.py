@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 
+from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
@@ -10,7 +11,9 @@ from areal.engine import sglang_remote
 @pytest.fixture(autouse=True)
 def _cuda_device_namespace(monkeypatch):
     monkeypatch.setattr(
-        sglang_remote.current_platform, "device_control_env_var", "CUDA_VISIBLE_DEVICES"
+        sglang_remote,
+        "current_platform",
+        SimpleNamespace(device_control_env_var="CUDA_VISIBLE_DEVICES"),
     )
 
 

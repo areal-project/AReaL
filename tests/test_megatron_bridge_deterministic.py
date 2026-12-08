@@ -82,8 +82,8 @@ def _run_until_provider_finalize(
     freeze_vision_model: bool | None = None,
     freeze_vision_projection: bool | None = None,
     model_type: str | None = None,
-    fp8_config: FP8EngineConfig | None = None,
     attention_backend: str | None = None,
+    fp8_config: FP8EngineConfig | None = None,
 ) -> None:
     pytest.importorskip("mbridge")
     pytest.importorskip("megatron.core")

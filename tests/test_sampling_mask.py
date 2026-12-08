@@ -427,6 +427,7 @@ def test_feature_configuration_anchors_ppo_to_rollout_probability(
         use_score_centering=False,
         use_sapo_loss=False,
         use_cispo_loss=False,
+        losses={},
         prox_logp_method="reuse_train_logp",
         recompute_logprob=True,
         use_decoupled_loss=True,
@@ -446,6 +447,10 @@ def test_feature_configuration_anchors_ppo_to_rollout_probability(
         eval_gconfig=None,
         gconfig=GenerationHyperparameters(top_k=128, top_p=0.95, temperature=0.8),
     )
+    actor.losses = {"entropy": {}}
+    with pytest.raises(ValueError, match=r"actor\.losses"):
+        configure(config)
+    actor.losses = {}
     if kl_ctl != 0 and kl_estimator != "k1":
         with pytest.raises(ValueError, match="kl_estimator='k1'"):
             configure(config)
