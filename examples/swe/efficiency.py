@@ -523,6 +523,17 @@ def validate_efficiency_options(
     return EfficiencyOptions(**kwargs)
 
 
+def efficiency_agent_kwargs(config: PPOActorConfig) -> dict[str, bool]:
+    """Validate the selected efficiency plugin and opt into its binary mask."""
+    shaping = config.advantage.outcome_reward_shaping
+    if shaping is None or shaping.implementation != EFFICIENCY_OUTCOME:
+        return {}
+    options = validate_efficiency_options(config, **shaping.kwargs)
+    if options.reward_composition == "binary":
+        return {"export_reward_validation_mask": True}
+    return {}
+
+
 def efficiency_outcome(inputs: OutcomeRewardInputs, **kwargs: object) -> OutcomeResult:
     """Dotted callable entry point for outcome reward shaping."""
     options = validate_efficiency_options(inputs.config, **kwargs)
