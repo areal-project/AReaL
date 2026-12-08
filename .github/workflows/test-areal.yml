@@ -395,6 +395,7 @@ jobs:
       - name: Delete runner instance
         env:
           INSTANCE_NAME: gcp-runner-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.variant }}
+          UNIT_TESTS_RESULT: ${{ needs.unit-tests.result }}
         run: |
           # Look up instance zone dynamically since matrix job outputs
           # cannot be consumed per-element by downstream matrix jobs.
@@ -413,6 +414,13 @@ jobs:
           fi
 
           if gcloud compute instances describe "$INSTANCE_NAME" --project "$GCP_PROJECT_ID" --zone "$INSTANCE_ZONE" >/dev/null 2>&1; then
+            if [ "${UNIT_TESTS_RESULT:-}" = "failure" ]; then
+              echo "=== Last 200 lines of serial port 1 output for ${INSTANCE_NAME} (${INSTANCE_ZONE}) ==="
+              gcloud compute instances get-serial-port-output "$INSTANCE_NAME" \
+                --project "$GCP_PROJECT_ID" \
+                --zone "$INSTANCE_ZONE" \
+                --port 1 2>&1 | tail -n 200 || true
+            fi
             gcloud compute instances delete "$INSTANCE_NAME" --project "$GCP_PROJECT_ID" --zone "$INSTANCE_ZONE" --quiet
           else
             echo "Instance $INSTANCE_NAME already removed."
