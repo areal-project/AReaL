@@ -103,6 +103,7 @@ class RayBackendWorkerProcessManager:
         env_vars: dict[str, str],
         visible_devices: list[str],
         host: str,
+        owner_fd: int | None,
     ):
         self.role = role
         self.log_file = log_file
@@ -111,6 +112,7 @@ class RayBackendWorkerProcessManager:
         self.env_vars = env_vars
         self.visible_devices = visible_devices
         self.host = host
+        self.owner_fd = owner_fd
         self.backend_worker_processes: dict[tuple[tuple[str, str], str, int], Any] = {}
 
     def start_backend_worker(
@@ -153,7 +155,7 @@ class RayBackendWorkerProcessManager:
             self.merged_log,
             self.role,
             env=env,
-            watch_owner=sys.platform == "linux",
+            owner_fd=self.owner_fd,
         )
         time.sleep(0.1)
         if process.poll() is not None:
@@ -196,8 +198,20 @@ class RayWorkerProcessLauncher:
         self.host = gethostip()
         self.worker_processes: dict[str, Any] = {}
         self._guard_status_files = {}
+        self._owner_pipe_reader = None
+        self._owner_pipe_writer = None
+        if sys.platform == "linux":
+            # Only the launcher keeps the non-inheritable write end. All
+            # supervisors see EOF when the launcher exits, even on SIGKILL.
+            read_fd, write_fd = os.pipe()
+            self._owner_pipe_reader = os.fdopen(read_fd, "rb")
+            self._owner_pipe_writer = os.fdopen(write_fd, "wb")
         self.visible_devices = self._get_visible_devices()
         self.backend_process_manager: RayBackendWorkerProcessManager | None = None
+
+    @property
+    def _owner_fd(self) -> int | None:
+        return self._owner_pipe_reader.fileno() if self._owner_pipe_reader else None
 
     def _get_visible_devices(self) -> list[str]:
         devices = []
@@ -314,7 +328,7 @@ class RayWorkerProcessLauncher:
                     worker["role"],
                     env=worker["env"],
                     status_fd=status_fd,
-                    watch_owner=sys.platform == "linux",
+                    owner_fd=self._owner_fd,
                 )
                 started.append(worker)
 
@@ -391,6 +405,7 @@ class RayWorkerProcessLauncher:
                 self.env_vars,
                 self.visible_devices,
                 self.host,
+                self._owner_fd,
             )
         return self.backend_process_manager.start_backend_worker(
             group_key, backend, server_args
