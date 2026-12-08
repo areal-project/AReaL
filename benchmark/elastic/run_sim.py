@@ -28,6 +28,7 @@ if "areal" not in sys.modules:
     sys.modules["areal"] = _pkg
 
 METHODS = ("fixed_initial", "v0")
+ROLLOUT_CAPACITY_WORKLOADS = ("observed", "mean")
 
 
 def parse_args() -> argparse.Namespace:
@@ -61,6 +62,17 @@ def parse_args() -> argparse.Namespace:
             and shutil.which("cc") is not None
         ),
         help="Use cached Cython replay kernels (default when the build tools are installed)",
+    )
+    parser.add_argument(
+        "--rollout-capacity-workload",
+        choices=ROLLOUT_CAPACITY_WORKLOADS,
+        help="Override the workload's Rollout capacity probe pattern for v0",
+    )
+    parser.add_argument(
+        "--parallel-rollout-scale-out",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Allow v0 to add same-shape Rollout replicas during an Actor DP switch",
     )
     return parser.parse_args()
 
@@ -243,10 +255,25 @@ def run_benchmark(
     output_dir: Path | None,
     *,
     method: str = "v0",
+    rollout_capacity_workload: str | None = None,
+    parallel_rollout_scale_out: bool | None = None,
 ) -> dict[str, Any]:
     if method not in METHODS:
         raise ValueError(f"Unknown simulation method: {method}")
     spec, episodes = load_workload(workload_path)
+    runtime = spec["runtime"]
+    probe = rollout_capacity_workload or runtime.get(
+        "rollout_capacity_workload", "observed"
+    )
+    if probe not in ROLLOUT_CAPACITY_WORKLOADS:
+        raise ValueError(f"Unknown Rollout capacity workload: {probe}")
+    if parallel_rollout_scale_out is not None:
+        spec = dict(
+            spec,
+            runtime=dict(
+                runtime, parallel_rollout_scale_out=parallel_rollout_scale_out
+            ),
+        )
     if output_dir is None:
         workload_id = spec["workload_id"]
         if Path(workload_id).name != workload_id or workload_id in ("", ".", ".."):
@@ -267,7 +294,9 @@ def run_benchmark(
         episodes=episodes,
         profiles=profiles,
         router_fn=route,
-        elastic_policy=ElasticPolicy() if method == "v0" else None,
+        elastic_policy=ElasticPolicy(mean_rollout_capacity=probe == "mean")
+        if method == "v0"
+        else None,
         timeline=timeline,
     )
     summary = sim.run(until_time=spec.get("observation_seconds"))
@@ -302,4 +331,12 @@ def print_table(payload: dict[str, Any]) -> None:
 
 
 if __name__ == "__main__":
-    print_table(run_benchmark(cli.workload, cli.output, method=cli.method))
+    print_table(
+        run_benchmark(
+            cli.workload,
+            cli.output,
+            method=cli.method,
+            rollout_capacity_workload=cli.rollout_capacity_workload,
+            parallel_rollout_scale_out=cli.parallel_rollout_scale_out,
+        )
+    )

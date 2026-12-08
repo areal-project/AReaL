@@ -38,9 +38,10 @@ class ReplayTimeline:
                 "stages": [stage.name for stage in plan.stages],
             }
         )
+        return len(self.switches) - 1
 
-    def record_switch_end(self, now):
-        self.switches[-1]["end"] = now
+    def record_switch_end(self, now, index=-1):
+        self.switches[index]["end"] = now
 
     def record_ppo_update(self, now):
         self.ppo_updates.append(now)
@@ -75,6 +76,10 @@ class ReplayTimeline:
                 if ep.passed_serving(ledger.ttft_slo, ledger.tpot_slo):
                     passed += 1
                     good += ep.trained
+            calls = [call for ep in episodes for call in (ep.calls or [ep])]
+            call_hits = sum(
+                call.passed_serving(ledger.ttft_slo, ledger.tpot_slo) for call in calls
+            )
             return {
                 "offered": offered,
                 "served": served,
@@ -84,6 +89,18 @@ class ReplayTimeline:
                 if served
                 else None,
                 "goodput_pct": round(100 * good / offered, 3) if offered else None,
+                "calls": len(calls),
+                "calls_slo_pct": round(100 * call_hits / len(calls), 3)
+                if calls
+                else None,
+                "tool_waiting": sum(
+                    bool(
+                        ep.calls
+                        and ep.completed_at is None
+                        and ep.calls[-1].completed_at is not None
+                    )
+                    for ep in episodes
+                ),
             }
 
         phase_specs = spec.get("phases", [{"name": name} for name in cohorts])

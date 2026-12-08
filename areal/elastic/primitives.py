@@ -8,10 +8,13 @@ import asyncio
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Literal, Protocol, runtime_checkable
+from typing import TYPE_CHECKING, Any, Literal, Protocol, runtime_checkable
 from uuid import uuid4
 
 from .layout import ExecutionConfig
+
+if TYPE_CHECKING:
+    from .replay.objective import EpisodeSnapshot
 
 ReplicaState = Literal["WARMING", "ACTIVE", "DRAINING", "RELEASING"]
 AwexState = Literal["BOUND", "DETACHED"]
@@ -136,6 +139,7 @@ class ClusterState:
     )
     recent_trajectories: tuple[TrajectoryArrival, ...] = ()
     rollout_concurrency_mode: str = "shared"
+    rollout_per_replica_limit: int | None = None
 
 
 @dataclass(frozen=True)
@@ -180,6 +184,7 @@ class BoundarySnapshot:
     replicas: tuple[SnapshotReplica, ...]
     inflight_calls: tuple[SnapshotInflightCall, ...] = field(default_factory=tuple)
     ready_buffer: tuple[BufferedTrajectorySummary, ...] = field(default_factory=tuple)
+    multiturn_episodes: tuple[EpisodeSnapshot, ...] = field(default_factory=tuple)
 
     @classmethod
     def from_cluster_state(

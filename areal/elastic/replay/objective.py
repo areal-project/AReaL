@@ -6,6 +6,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 
+from .inputs import Turn
+
 
 @dataclass
 class EpisodeRecord:
@@ -20,6 +22,8 @@ class EpisodeRecord:
     reprefill_tokens: int = 0
     trained: bool = False
     stale_dropped: bool = False
+    calls: list[EpisodeRecord] = field(default_factory=list)
+    policy_version: int | None = None
 
     @property
     def ttft(self) -> float | None:
@@ -36,9 +40,20 @@ class EpisodeRecord:
         return (self.completed_at - self.first_token_at) / (self.output_tokens - 1)
 
     def passed_serving(self, ttft_slo: float, tpot_slo: float) -> bool:
+        if self.calls:
+            return self.completed_at is not None and all(
+                call.passed_serving(ttft_slo, tpot_slo) for call in self.calls
+            )
         if self.ttft is None or self.tpot is None:
             return False
         return self.ttft <= ttft_slo and self.tpot <= tpot_slo
+
+
+@dataclass(frozen=True)
+class EpisodeSnapshot:
+    record: EpisodeRecord
+    turns: tuple[Turn, ...]
+    tool_return: tuple[float, int] | None = None
 
 
 @dataclass
@@ -119,11 +134,18 @@ class TraceLedger:
         )
         reprefill_tokens = sum(ep.reprefill_tokens for ep in serving_eps)
 
+        calls = [call for ep in serving_eps for call in (ep.calls or [ep])]
         hits = [
-            ep for ep in serving_eps if ep.passed_serving(self.ttft_slo, self.tpot_slo)
+            call for call in calls if call.passed_serving(self.ttft_slo, self.tpot_slo)
         ]
-        served_tokens = sum(ep.output_tokens for ep in hits)
-        good_tokens = sum(ep.output_tokens for ep in hits if ep.trained)
+        served_tokens = sum(call.output_tokens for call in hits)
+        good_tokens = sum(
+            call.output_tokens
+            for ep in serving_eps
+            if ep.trained
+            for call in (ep.calls or [ep])
+            if call.passed_serving(self.ttft_slo, self.tpot_slo)
+        )
         trained_tokens = sum(
             ep.input_tokens + ep.output_tokens
             for ep in self.episodes.values()
@@ -135,6 +157,10 @@ class TraceLedger:
         return {
             "episodes_total": total,
             "episodes_completed": completed,
+            "episodes_trained": trained,
+            "calls_offered": len(calls),
+            "calls_completed": sum(call.completed_at is not None for call in calls),
+            "calls_slo_pct": round(100 * len(hits) / max(1, len(calls)), 3),
             "actor_utilization_pct": round(100.0 * trained / completed, 3)
             if completed
             else None,

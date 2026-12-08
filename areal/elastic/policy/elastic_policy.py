@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field, replace
+from statistics import mean
 
 from areal.elastic.layout import ExecutionConfig
 from areal.elastic.modeling.profiles import LoadedProfiles
@@ -16,6 +17,7 @@ from areal.elastic.policy.trigger import (
     observed_lengths,
 )
 from areal.elastic.primitives import (
+    ArrivalEvent,
     ClusterState,
     StageStep,
     TransitionPlan,
@@ -36,13 +38,18 @@ class ElasticPolicy:
 
     rollout_reference: tuple[float, int] | None = None
     pending_scale_out: tuple[int, float, int] | None = None
+    mean_rollout_capacity: bool = False
 
-    def trigger(self, s_t: ClusterState) -> TriggerSignal | None:
+    def trigger(
+        self, s_t: ClusterState, *, rollout_busy: bool = False
+    ) -> TriggerSignal | None:
         gate = self.trigger_gate
         old = gate.last_bound_signature
         regular = gate.observe(s_t)
         if s_t.transition_active:
             return None
+        if rollout_busy:
+            return replace(regular, rollout_action="hold") if regular else None
         if self.pending_scale_out:
             target, rate, output = self.pending_scale_out
             if sum(i.state == "ACTIVE" for i in s_t.instances) == target:
@@ -119,7 +126,12 @@ class ElasticPolicy:
         )
 
     def _build_plan_for_target(
-        self, s_t: ClusterState, t_actor: str, t_rollout: str
+        self,
+        s_t: ClusterState,
+        t_actor: str,
+        t_rollout: str,
+        *,
+        peer_copy_while_detached: bool = False,
     ) -> TransitionPlan:
         target = ExecutionConfig(t_actor, t_rollout)
         current = ExecutionConfig(s_t.actor_backend, s_t.rollout_target_backend)
@@ -142,7 +154,7 @@ class ElasticPolicy:
             and launch > 0
             and not retired
             and source is not None
-            and s_t.awex_state == "BOUND"
+            and (s_t.awex_state == "BOUND" or peer_copy_while_detached)
         )
         if actor_changed:
             _, atp, _, cp = target.actor_parallel
@@ -212,6 +224,30 @@ class ElasticPolicy:
             stages.append(attach_awex_step())
         return TransitionPlan(t_actor, t_rollout, tuple(stages), reason="capacity")
 
+    def _rollout_targets(self, state, profiles, rate, arrivals, completed, window):
+        if self.mean_rollout_capacity:
+            prompt_lengths = [
+                event.input_tokens for event in arrivals if event.input_tokens > 0
+            ]
+            responses = _completed_in_window(state, state.now - window)
+            if not responses:
+                responses = _completed_in_window(state, float("-inf"))
+            if rate <= 0 or not prompt_lengths or not responses:
+                yield from (None, None)
+                return
+            inp = round(mean(prompt_lengths))
+            out = round(mean(event.output_tokens for event in responses))
+            # A single zero-offset sample repeats at i / rate.
+            arrivals = (ArrivalEvent("capacity-probe", state.now - window, inp),)
+            lengths = ((inp, out),)
+        else:
+            lengths = observed_lengths(state, completed)
+            if not arrivals or not lengths:
+                raise ValueError(
+                    "Capacity planning needs observed arrivals and call lengths"
+                )
+        yield from rollout_targets(state, profiles, rate, arrivals, lengths, window)
+
     def targets(
         self, s_t: ClusterState, profiles: LoadedProfiles, signal: TriggerSignal
     ):
@@ -226,13 +262,8 @@ class ElasticPolicy:
         sizes = None
         same_shape = None
         if signal.rollout_action != "hold":
-            lengths = observed_lengths(s_t, completed)
-            if not arrivals or not lengths:
-                raise ValueError(
-                    "Capacity planning needs observed arrivals and call lengths"
-                )
-            sizes = rollout_targets(
-                s_t, profiles, signal.arrival_rate, arrivals, lengths, window
+            sizes = self._rollout_targets(
+                s_t, profiles, signal.arrival_rate, arrivals, completed, window
             )
             same_shape = next(sizes)
             current_count = sum(r.state == "ACTIVE" for r in s_t.instances)

@@ -7,6 +7,35 @@ python3 benchmark/elastic/run_sim.py --method v0 --workload spec.json --output r
 python3 benchmark/elastic/run_sim.py --method fixed_initial --workload spec.json --output results/fixed
 ```
 
+Use `--rollout-capacity-workload mean --parallel-rollout-scale-out` with v0 to replay
+uniform, mean-length capacity probes and overlapping same-shape Rollout scale-out. These
+options can also be set in `runtime` as `rollout_capacity_workload: "mean"` and
+`parallel_rollout_scale_out: true`.
+
+## Workload and metrics
+
+An episode can specify `input_tokens` and `output_tokens` for one call, or `turns` for a
+multi-turn task. Each nonfinal turn includes the tool wait after that call, using
+`tool_seconds: 0` for an immediate next call. Omit `tool_seconds` on the last turn.
+
+```json
+{
+  "episode_id": "example",
+  "available_at": 0,
+  "turns": [
+    {"input_tokens": 128, "output_tokens": 64, "tool_seconds": 2},
+    {"input_tokens": 240, "output_tokens": 32}
+  ]
+}
+```
+
+Rollout routes each call separately. Actor collects one trajectory after the last turn
+completes, using the oldest call version for staleness checks. PPO batch size counts
+these trajectories. Whole-task SLO requires every call to meet both thresholds. The
+replay also reports call-level SLO and counts the output tokens of passing calls.
+
+## Planner and admission
+
 Both runs use the workload's initial Actor and Rollout layouts. Set `cluster.pool_mode`
 to `on_demand` to grow the simulated pool by whole nodes when a transition needs
 additional slots. GPU hours include all occupied slots during overlap. Live deployments
@@ -24,25 +53,49 @@ use the devices allocated to the trainer.
 - **Planner.** Homogeneous sizing keeps Rollout TP/PP and Actor TP/PP/CP. Starting at
   the current replica count, double or halve to bracket the boundary, then bisect. Each
   candidate routes one arrival stream across the entire group at the observed rate with
-  0% headroom. For `C = batch_size × max_staleness > 0`, discard the first C completions
-  and require all of the next 4C to satisfy both TTFT and TPOT. Actor selects the
-  smallest DP whose estimated PPO batch throughput meets demand. Single-turn experiments
-  use the task arrival rate. Heterogeneous layout search is disabled by default.
-- **Admission.** `runtime.rollout_concurrency_mode` defaults to `shared`, with C calls
-  across all replicas. `per_replica` gives each replica up to `batch_size` calls. Both
-  the planner probe and the service replay use the selected mode. For live SGLang use
-  `elastic.rollout_concurrency_mode` with the same values.
+  0% headroom. The default probe repeats observed arrival offsets and call lengths. The
+  mean probe uses uniform arrivals and recent mean prompt and output lengths. With a
+  probe budget of C, discard the first C completions and require all of the next 4C to
+  satisfy TTFT and TPOT. Actor selects the smallest DP whose estimated PPO throughput
+  meets the task arrival rate. Heterogeneous layout search is disabled by default.
+- **Admission.** `runtime.rollout_concurrency_mode` defaults to `shared`, with
+  `batch_size × max_staleness` calls across all replicas. In `per_replica` each replica
+  admits up to `runtime.max_batch_sequences` calls, independently of PPO batch size. The
+  probe budget C is the shared call limit in `shared`, or
+  `max_batch_sequences × max_staleness` in `per_replica`. Live SGLang uses
+  `elastic.rollout_concurrency_mode` for admission.
 - **Cutover.** During scale-out, a new Rollout replica receives weights from an active
   replica and enters routing when ready. Requests already running on the source finish
   there. During scale-in, unfinished requests from retired replicas resume with
   re-prefill. A replacement Actor prepares alongside the old Actor and takes over at a
   PPO step boundary with model and optimizer state. Completed trajectories stay in the
   training buffer until consumed or until their policy version falls more than
-  `max_staleness` behind the Actor.
+  `max_staleness` behind the Actor. With parallel scale-out enabled, the replay can add
+  homogeneous Rollout replicas during an Actor-only DP change. Activation waits for the
+  donor's published version.
 
 The output includes summary metrics, per-episode records and the deployment timeline.
 Search latency advances the simulation clock while the previous layout continues to
 serve and train.
+
+## Plotting
+
+The plotting script uses Matplotlib and Pillow to render the Autoscaling dashboard from
+the workload and replay receipts. Repeat `--run` to place panels side by side.
+
+```bash
+python3 benchmark/elastic/plot_timeline.py --run spec.json results/v0 --output timeline.png
+```
+
+To reproduce a panel set in manifest order, use `--directory` with an experiment that
+has a `trace_labels` mapping in `manifest.json`, one `<trace>.json` per trace, and
+matching `results/<trace>/v0/` receipts.
+
+```bash
+python3 benchmark/elastic/plot_timeline.py --directory experiment --output timelines-v0.png
+```
+
+## Live Rollout
 
 On live SGLang 0.5.20 CUDA workers, compatible homogeneous replicas share a Guard-owned
 CPU frontend. Each replica keeps its own HTTP address, scheduler channels, pending

@@ -30,6 +30,13 @@ class RateSample:
     isolated: bool
 
 
+def _rollout_probe_samples(state):
+    batch = state.batch_size
+    if state.rollout_concurrency_mode == "per_replica":
+        batch = state.rollout_per_replica_limit or batch
+    return batch * state.max_staleness
+
+
 def _capacity_runner(state, profiles, tp, pp):
     if find_spec("areal.elastic.replay.capacity_replica") is not None:
         from areal.elastic.replay.capacity_replica import CapacityReplica
@@ -79,7 +86,7 @@ def _capacity_runner(state, profiles, tp, pp):
 
 def _measure(state, profiles, tp, pp, offsets, lengths, rate):
     advance = _capacity_runner(state, profiles, tp, pp)
-    c = state.batch_size * state.max_staleness
+    c = _rollout_probe_samples(state)
     arrivals = []
     completed = []
     while len(completed) < 5 * c:
@@ -178,6 +185,7 @@ def _routed_within_slo(state, profiles, tp, pp, replicas, offsets, lengths, rate
             batch_size=state.batch_size,
             max_staleness=state.max_staleness,
             rollout_concurrency_mode=state.rollout_concurrency_mode,
+            max_batch_sequences=profiles.rollout_template.max_batch_sequences,
             stage_timings=state.stage_timings,
         ),
         objective=dict(
@@ -189,7 +197,7 @@ def _routed_within_slo(state, profiles, tp, pp, replicas, offsets, lengths, rate
     )
     sim = ReplaySimulator(spec, [], profiles, snapshot=snapshot)
     # The concurrency budget belongs to the deployment; route one combined input stream.
-    warmup = state.batch_size * state.max_staleness
+    warmup = _rollout_probe_samples(state)
     issued = 0
     while True:
         block = []
@@ -221,12 +229,12 @@ def _routed_within_slo(state, profiles, tp, pp, replicas, offsets, lengths, rate
 
 def rollout_targets(state, profiles, rate, arrivals, lengths, window):
     """Yield the current shape sized to demand, then the cheapest overall target."""
-    c = state.batch_size * state.max_staleness
+    c = _rollout_probe_samples(state)
     if c <= 0:
-        raise ValueError("Capacity sizing needs positive batch_size × max_staleness")
-    sequence_limit = (
-        state.batch_size if state.rollout_concurrency_mode == "per_replica" else c
-    )
+        raise ValueError("Rollout capacity sizing needs a positive probe window")
+    sequence_limit = c
+    if state.rollout_concurrency_mode == "per_replica":
+        sequence_limit = state.rollout_per_replica_limit or state.batch_size
     profiles = replace(
         profiles,
         rollout_template=replace(

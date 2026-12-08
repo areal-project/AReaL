@@ -6,6 +6,7 @@ from __future__ import annotations
 
 from collections import deque
 from collections.abc import Callable
+from copy import deepcopy
 from dataclasses import dataclass, replace
 from heapq import heapify, heappop, heappush
 from itertools import count
@@ -49,7 +50,7 @@ from areal.elastic.primitives import (
 )
 
 from .inputs import Request, Turn
-from .objective import EpisodeRecord, TraceLedger
+from .objective import EpisodeRecord, EpisodeSnapshot, TraceLedger
 from .sglang_sim import (
     SGLANG_SCHEDULER,
     ReplicaSimState,
@@ -64,8 +65,8 @@ class ReplayRecorder(Protocol):
     ) -> None: ...
     def record_switch_start(
         self, now: float, actor: str, rollout: str, plan: TransitionPlan
-    ) -> None: ...
-    def record_switch_end(self, now: float) -> None: ...
+    ) -> int | None: ...
+    def record_switch_end(self, now: float, index: int = -1) -> None: ...
     def record_ppo_update(self, now: float) -> None: ...
     def record_poll(self, now: float, signal: TriggerSignal | None) -> None: ...
     def record_planner_result(self, started, ready_at, layer, target) -> None: ...
@@ -92,6 +93,12 @@ class ReplicaRuntime:
         return len(self.slots)
 
 
+@dataclass
+class ReplaySchedule(RunningSchedule):
+    actor_only: bool = False
+    switch_index: int | None = None
+
+
 class ReplaySimulator:
     """Event-driven 6-primitive simulator sharing contracts with live AReaL elastic."""
 
@@ -113,6 +120,11 @@ class ReplaySimulator:
         self.router_fn = router_fn
         self.elastic_policy = elastic_policy
         self.poll_interval_s = poll_interval_s
+        self.parallel_rollout_scale_out = (
+            bool(spec["runtime"].get("parallel_rollout_scale_out"))
+            and isinstance(elastic_policy, ElasticPolicy)
+            and not elastic_policy.enable_heterogeneous
+        )
 
         self.gpu_pool: int = int(spec["cluster"]["gpu_pool"])
         self.gpus_per_node: int = int(spec["cluster"].get("gpus_per_node", 8))
@@ -130,16 +142,21 @@ class ReplaySimulator:
             if self.concurrency_mode == "shared"
             else 0
         )
-        per_replica = (
-            self.batch_size
+        self.rollout_per_replica_limit = (
+            spec["runtime"].get("max_batch_sequences", self.batch_size)
             if self.concurrency_mode == "per_replica"
-            else self.max_concurrent_calls
+            else None
         )
-        if per_replica:
+        sequence_limit = (
+            self.max_concurrent_calls
+            if self.rollout_per_replica_limit is None
+            else self.rollout_per_replica_limit
+        )
+        if self.rollout_per_replica_limit is not None or sequence_limit:
             profiles = replace(
                 profiles,
                 rollout_template=replace(
-                    profiles.rollout_template, max_batch_sequences=per_replica
+                    profiles.rollout_template, max_batch_sequences=sequence_limit
                 ),
             )
         self.profiles = profiles
@@ -166,6 +183,8 @@ class ReplaySimulator:
         self._starting_rollouts: list[int] = []
 
         self.shapes: dict[str, tuple[Turn, ...]] = {}
+        self._has_multiturn = False
+        self._tool_returns: dict[str, tuple[float, int]] = {}
         self.waiting: dict[str, SimCall] = {}
         self.active_episodes: set[str] = set()
         self.ready_buffer: deque[tuple[str, int]] = deque()
@@ -183,7 +202,8 @@ class ReplaySimulator:
         self._pending_attach_awex: bool = False
         self._search_in_progress = False
         self._deferred_target = None
-        self._running_schedule: RunningSchedule | None = None
+        self._running_schedule: ReplaySchedule | None = None
+        self._rollout_scale_out: ReplaySchedule | None = None
 
         if snapshot is None:
             init_actor = spec["initial_layout"]["actor"]
@@ -245,9 +265,21 @@ class ReplaySimulator:
         arrivals = []
         for ep in episodes:
             eid = ep["episode_id"]
-            plen, rlen = int(ep["input_tokens"]), int(ep["output_tokens"])
+            if "turns" in ep:
+                turns = tuple(Turn(**turn) for turn in ep["turns"])
+                if (
+                    not turns
+                    or turns[-1].tool_seconds is not None
+                    or any(turn.tool_seconds is None for turn in turns[:-1])
+                ):
+                    raise ValueError(f"Invalid tool waits for {eid}")
+            else:
+                turns = (Turn(int(ep["input_tokens"]), int(ep["output_tokens"])),)
+            self._has_multiturn |= len(turns) > 1
+            plen = sum(turn.input_tokens for turn in turns)
+            rlen = sum(turn.output_tokens for turn in turns)
             at = max(self.now, float(ep["available_at"]))
-            self.shapes[eid] = (Turn(plen, rlen),)
+            self.shapes[eid] = turns
             self.ledger.episodes[eid] = EpisodeRecord(
                 eid, ep.get("phase", "window"), plen, rlen, float(ep["available_at"])
             )
@@ -256,6 +288,53 @@ class ReplaySimulator:
         self._pending_arrivals.extend(sorted(arrivals))
         if self._pending_arrivals:
             heappush(self.events, self._pending_arrivals.popleft())
+
+    def _offer_turn(self, eid: str, index: int, at: float) -> None:
+        turns = self.shapes[eid]
+        turn = turns[index]
+        if len(turns) > 1:
+            ep = self.ledger.episodes[eid]
+            ep.calls.append(
+                EpisodeRecord(
+                    f"{eid}/turn-{index}",
+                    ep.phase,
+                    turn.input_tokens,
+                    turn.output_tokens,
+                    at,
+                )
+            )
+        self.waiting[eid] = SimCall(
+            eid,
+            index,
+            next(self._serial),
+            at,
+            Request(f"turn-{index}", turn.input_tokens, turn.output_tokens),
+        )
+        self.routing_dirty = True
+
+    def _finish_turn(self, eid: str, call: SimCall, version: int) -> None:
+        ep = self.ledger.episodes[eid]
+        if ep.calls:
+            record = ep.calls[-1]
+            record.completed_at = self.now
+            if record.policy_version is None:
+                record.policy_version = version
+        wait = self.shapes[eid][call.index].tool_seconds
+        if wait is not None:
+            at, index = self.now + wait, call.index + 1
+            self._tool_returns[eid] = (at, index)
+            self._push(at, "tool_return", (eid, index))
+        else:
+            ep.completed_at = self.now
+            self.active_episodes.discard(eid)
+            if ep.calls:
+                version = min(
+                    turn.policy_version
+                    for turn in ep.calls
+                    if turn.policy_version is not None
+                )
+            ep.policy_version = version
+            self._enqueue_ready_episode(eid, version)
 
     def _restore_from_snapshot(self, snap: BoundarySnapshot) -> None:
         self.actor_str = snap.actor_backend
@@ -286,28 +365,43 @@ class ReplaySimulator:
             )
         self._next_rid = count(max_rid + 1)
 
+        self._has_multiturn = bool(snap.multiturn_episodes)
+        for episode in snap.multiturn_episodes:
+            eid = episode.record.episode_id
+            self.shapes[eid] = episode.turns
+            self.ledger.episodes[eid] = deepcopy(episode.record)
+            if episode.tool_return is not None:
+                at, index = episode.tool_return
+                self.active_episodes.add(eid)
+                self._tool_returns[eid] = episode.tool_return
+                self._push(at, "tool_return", (eid, index))
+
         for scall in snap.inflight_calls:
             eid = scall.episode_id
-            self.shapes[eid] = (
-                Turn(scall.orig_input_tokens, scall.orig_output_tokens),
-            )
-            self.ledger.episodes[eid] = EpisodeRecord(
-                eid,
-                scall.phase,
-                scall.orig_input_tokens,
-                scall.orig_output_tokens,
-                scall.offered_at,
-                first_token_at=scall.first_token_at,
-                aborts=scall.aborts,
-                reprefill_tokens=scall.reprefill_tokens,
-            )
+            if eid not in self.ledger.episodes:
+                self.shapes[eid] = (
+                    Turn(scall.orig_input_tokens, scall.orig_output_tokens),
+                )
+                self.ledger.episodes[eid] = EpisodeRecord(
+                    eid,
+                    scall.phase,
+                    scall.orig_input_tokens,
+                    scall.orig_output_tokens,
+                    scall.offered_at,
+                    first_token_at=scall.first_token_at,
+                    aborts=scall.aborts,
+                    reprefill_tokens=scall.reprefill_tokens,
+                )
+            index = max(0, len(self.ledger.episodes[eid].calls) - 1)
             self.active_episodes.add(eid)
             self.waiting[eid] = SimCall(
                 eid,
-                0,
+                index,
                 next(self._serial),
                 scall.offered_at,
-                Request("turn-0", scall.cur_input_tokens, scall.cur_output_tokens),
+                Request(
+                    f"turn-{index}", scall.cur_input_tokens, scall.cur_output_tokens
+                ),
                 prefilled=scall.prefilled,
                 generated=scall.generated,
                 retained=scall.retained,
@@ -321,11 +415,11 @@ class ReplaySimulator:
 
         for bitem in snap.ready_buffer:
             eid = bitem.episode_id
+            self.ledger.initial_buffer_ids.add(eid)
             self.shapes.setdefault(
                 eid, (Turn(bitem.input_tokens, bitem.output_tokens),)
             )
             if eid not in self.ledger.episodes:
-                self.ledger.initial_buffer_ids.add(eid)
                 self.ledger.episodes[eid] = EpisodeRecord(
                     eid,
                     "buffered",
@@ -340,6 +434,8 @@ class ReplaySimulator:
         self, eid: str, call: SimCall, rid: int | None
     ) -> SnapshotInflightCall:
         rec = self.ledger.episodes[eid]
+        if rec.calls:
+            rec = rec.calls[-1]
         return SnapshotInflightCall(
             eid,
             rec.phase,
@@ -374,11 +470,26 @@ class ReplaySimulator:
             BufferedTrajectorySummary(
                 eid,
                 ver,
-                self.shapes[eid][0].input_tokens,
-                self.shapes[eid][0].output_tokens,
+                self.ledger.episodes[eid].input_tokens,
+                self.ledger.episodes[eid].output_tokens,
             )
             for eid, ver in self.ready_buffer
         )
+        multiturn = ()
+        if self._has_multiturn:
+            # Keep enough episode history to resume a call, a tool wait, or PPO.
+            episode_ids = [call.episode_id for call in s_calls]
+            episode_ids.extend(self._tool_returns)
+            episode_ids.extend(item.episode_id for item in s_buf)
+            multiturn = tuple(
+                EpisodeSnapshot(
+                    deepcopy(self.ledger.episodes[eid]),
+                    self.shapes[eid],
+                    self._tool_returns.get(eid),
+                )
+                for eid in episode_ids
+                if len(self.shapes[eid]) > 1
+            )
         return BoundarySnapshot(
             self.now,
             self.actor_str,
@@ -390,6 +501,7 @@ class ReplaySimulator:
             s_replicas,
             tuple(s_calls),
             s_buf,
+            multiturn,
         )
 
     # -- Physical GPU slot invariants & views -------------------------------
@@ -487,9 +599,10 @@ class ReplaySimulator:
             for rec in self.ledger.episodes.values()
             if rec.episode_id not in self.ledger.initial_buffer_ids
         ]
+        calls = [call for ep in observed for call in (ep.calls or [ep])]
         arrivals = tuple(
             ArrivalEvent(rec.episode_id, rec.offered_at, rec.input_tokens)
-            for rec in observed
+            for rec in calls
             if self.now - lookback_s <= rec.offered_at <= self.now + 1e-9
         )
         completions = tuple(
@@ -503,7 +616,7 @@ class ReplaySimulator:
                 rec.tpot or 0.0,
                 rec.aborts,
             )
-            for rec in observed
+            for rec in calls
             if rec.completed_at is not None
             and self.now - lookback_s <= rec.completed_at <= self.now + 1e-9
         )
@@ -524,7 +637,7 @@ class ReplaySimulator:
             self.rollout_target_str,
             tuple(sorted(self._free_slot_set())),
             self.awex_state,
-            self._running_schedule is not None,
+            self._running_schedule is not None or self._rollout_scale_out is not None,
             inf.instances,
             len(self.waiting),
             inflight,
@@ -533,11 +646,18 @@ class ReplaySimulator:
             completions,
             snapshot,
             rollout_concurrency_mode=self.concurrency_mode,
+            rollout_per_replica_limit=self.rollout_per_replica_limit,
             recent_trajectories=tuple(
                 TrajectoryArrival(
-                    ev.completed_at, ((ev.input_tokens, ev.output_tokens),)
+                    rec.completed_at,
+                    tuple(
+                        (turn.input_tokens, turn.output_tokens)
+                        for turn in self.shapes[rec.episode_id]
+                    ),
                 )
-                for ev in completions
+                for rec in observed
+                if rec.completed_at is not None
+                and self.now - lookback_s <= rec.completed_at <= self.now + 1e-9
             ),
         )
 
@@ -659,7 +779,9 @@ class ReplaySimulator:
         if not self._pending_attach_awex or self.actor_state != "IDLE":
             return
         replicas = tuple(
-            r for rid, r in self.replicas.items() if rid not in self._attach_exclude
+            r
+            for rid, r in self.replicas.items()
+            if rid not in self._attach_exclude and not r.peer_copy
         )
         if not replicas or any(
             r.state in {"DRAINING", "RELEASING"} or not r.health_ready for r in replicas
@@ -787,8 +909,25 @@ class ReplaySimulator:
 
     # -- TransitionPlan Executor & Event Loop -------------------------------
 
-    def submit_plan(self, plan: TransitionPlan) -> bool:
-        if not plan.stages or self._running_schedule is not None:
+    def submit_plan(
+        self, plan: TransitionPlan, *, rollout_scale_out: bool = False
+    ) -> bool:
+        if not plan.stages:
+            return False
+        actor_only = (
+            plan.reason == "capacity"
+            and plan.target_actor != self.actor_str
+            and plan.target_rollout == self.rollout_target_str
+        )
+        running = self._running_schedule
+        if rollout_scale_out:
+            if self._rollout_scale_out is not None or (
+                running is not None and not running.actor_only
+            ):
+                return False
+        elif running is not None or (
+            self._rollout_scale_out is not None and not actor_only
+        ):
             return False
         pool = self.gpu_pool
         occupied = set(range(pool)) - self._free_slot_set()
@@ -816,21 +955,31 @@ class ReplaySimulator:
                     raise
                 pool = (pool // node + 1) * node
         self.gpu_pool = self.ledger.gpu_pool = pool
+        schedule = ReplaySchedule(plan=plan, actor_only=actor_only)
         if self.timeline is not None:
-            self.timeline.record_switch_start(
+            schedule.switch_index = self.timeline.record_switch_start(
                 self.now, self.actor_str, self.rollout_target_str, plan
             )
         self.rollout_target_str = plan.target_rollout
-        self._running_schedule = RunningSchedule(plan=plan)
+        if rollout_scale_out:
+            self._rollout_scale_out = schedule
+        else:
+            self._running_schedule = schedule
         self.ledger.transitions_triggered += 1
-        self._advance_schedule()
+        self._advance_schedule(rollout_scale_out=rollout_scale_out)
         return True
 
-    def _apply_target(self, target):
-        plan = self.elastic_policy._build_plan_for_target(self.cluster_state(), *target)
+    def _apply_target(self, target, *, rollout_scale_out: bool = False):
+        state = self.cluster_state()
+        if rollout_scale_out:
+            plan = self.elastic_policy._build_plan_for_target(
+                state, *target, peer_copy_while_detached=True
+            )
+        else:
+            plan = self.elastic_policy._build_plan_for_target(state, *target)
         if plan.stages:
             try:
-                self.submit_plan(plan)
+                self.submit_plan(plan, rollout_scale_out=rollout_scale_out)
             except ValueError as exc:
                 import logging
 
@@ -840,13 +989,69 @@ class ReplaySimulator:
 
     submit_schedule = submit_plan
 
-    def _advance_schedule(self) -> None:
-        rs = self._running_schedule
+    def _receive_target(self, kind: str, target: tuple[str, str]) -> None:
+        if self.parallel_rollout_scale_out:
+            if kind == "homogeneous_target":
+                target = (self.actor_str, target[1])
+                current = ExecutionConfig(
+                    self.actor_str, self.rollout_target_str
+                ).rollout_parallel
+                desired = ExecutionConfig(*target).rollout_parallel
+                tp, pp = desired[1:]
+                if (
+                    current[1:] == desired[1:]
+                    and desired[0] > current[0]
+                    and any(
+                        rep.state == "ACTIVE" and (rep.tp, rep.pp) == (tp, pp)
+                        for rep in self.replicas.values()
+                    )
+                ):
+                    self._apply_target(target, rollout_scale_out=True)
+                    return
+            else:
+                # A DP result is scoped to the Actor. A newer Rollout target may
+                # already have started by the time this result arrives.
+                target = (target[0], self.rollout_target_str)
+        if self._running_schedule is None:
+            self._apply_target(target)
+        else:
+            self._deferred_target = target
+
+    def _poll_trigger(self, state):
+        if not self.parallel_rollout_scale_out:
+            return self.elastic_policy.trigger(state)
+        gate = self.elastic_policy.trigger_gate
+        actor_reference = gate.last_bound_signature
+        signal = self.elastic_policy.trigger(
+            replace(state, transition_active=False),
+            rollout_busy=self._rollout_scale_out is not None,
+        )
+        if self._running_schedule is None:
+            return signal
+        # This poll is enabled by an Actor-only plan. Keep its reference until
+        # Actor can plan again, while retaining the new load observations.
+        gate.last_bound_signature = actor_reference
+        if signal is not None and signal.rollout_action != "hold":
+            return replace(
+                signal, rollout_action="out", plan_actor=False, actor_rate=None
+            )
+        return None
+
+    def _advance_schedule(self, *, rollout_scale_out: bool = False) -> None:
+        rs = self._rollout_scale_out if rollout_scale_out else self._running_schedule
         if rs is None:
             return
         while rs.stage_idx < len(rs.plan.stages):
             stage = rs.plan.stages[rs.stage_idx]
             if not rs.stage_issued:
+                # Clones can start while weights are being published. Their
+                # activation waits until the donor's published version is ready.
+                if (
+                    rollout_scale_out
+                    and rs.stage_idx > 0
+                    and self.actor_state == "PUBLISHING"
+                ):
+                    return
                 if (
                     stage.requires_prepared_actor
                     and self._standby_actor_backend is None
@@ -884,8 +1089,14 @@ class ReplaySimulator:
             rs.stage_issued = False
         if not rs.has_pending_barriers:
             if self.timeline is not None:
-                self.timeline.record_switch_end(self.now)
-            self._running_schedule = None
+                if rs.switch_index is None:
+                    self.timeline.record_switch_end(self.now)
+                else:
+                    self.timeline.record_switch_end(self.now, rs.switch_index)
+            if rollout_scale_out:
+                self._rollout_scale_out = None
+            else:
+                self._running_schedule = None
 
     def _choose_active_replica(self, call: SimCall) -> int | None:
         query = RequestRoutingQuery(
@@ -932,6 +1143,9 @@ class ReplaySimulator:
             rec = self.ledger.episodes[key]
             rec.aborts += 1
             rec.reprefill_tokens += wasted
+            if rec.calls:
+                rec.calls[-1].aborts += 1
+                rec.calls[-1].reprefill_tokens += wasted
             self.waiting[key] = call
         rep.inner.rows.clear()
         rep.inner.busy = False
@@ -1132,15 +1346,12 @@ class ReplaySimulator:
                     eid, at = payload
                     self.arrivals_remaining -= 1
                     self.active_episodes.add(eid)
-                    t0 = self.shapes[eid][0]
-                    self.waiting[eid] = SimCall(
-                        eid,
-                        0,
-                        next(self._serial),
-                        at,
-                        Request("turn-0", t0.input_tokens, t0.output_tokens),
-                    )
-                    self.routing_dirty = True
+                    self._offer_turn(eid, 0, at)
+
+                elif kind == "tool_return":
+                    eid, index = payload
+                    self._tool_returns.pop(eid)
+                    self._offer_turn(eid, index, self.now)
 
                 elif kind in ("tokens", "pp_tick"):
                     if kind == "pp_tick":
@@ -1168,7 +1379,12 @@ class ReplaySimulator:
                             continue
                         if call.generated + call.retained == 0 and call.first is None:
                             call.first = self.now
-                            self.ledger.episodes[key].first_token_at = self.now
+                            ep = self.ledger.episodes[key]
+                            if ep.first_token_at is None:
+                                ep.first_token_at = self.now
+                            if ep.calls:
+                                ep.calls[-1].first_token_at = self.now
+                                ep.calls[-1].policy_version = rep.version
                         call.generated += 1
                         if call.generated != call.request.output_tokens:
                             continue
@@ -1178,9 +1394,7 @@ class ReplaySimulator:
                         rep.inner.tracked_kv -= call.kv_tokens
                         del rep.inner.rows[key]
                         self.routing_dirty = True
-                        self.ledger.episodes[key].completed_at = self.now
-                        self.active_episodes.discard(key)
-                        self._enqueue_ready_episode(key, rep.version)
+                        self._finish_turn(key, call, rep.version)
                     if rep.state == "DRAINING" and not rep.inner.rows:
                         self._abort_and_release_replica(rid)
 
@@ -1207,6 +1421,8 @@ class ReplaySimulator:
                         rep.health_ready = True
                         if self._running_schedule is not None:
                             self._running_schedule.pending_warm_rids.discard(payload)
+                        if self._rollout_scale_out is not None:
+                            self._rollout_scale_out.pending_warm_rids.discard(payload)
                         self._try_start_attach()
                         self._sync_ledger()
                         self._advance_schedule()
@@ -1264,6 +1480,7 @@ class ReplaySimulator:
                     for rep in self.replicas.values():
                         if (
                             rep.rid not in self._attach_exclude
+                            and not rep.peer_copy
                             and rep.health_ready
                             and rep.state in {"ACTIVE", "WARMING"}
                         ):
@@ -1333,20 +1550,40 @@ class ReplaySimulator:
                     if kind != "homogeneous_target":
                         self._search_in_progress = False
                     if target is not None:
-                        if self._running_schedule is None:
-                            self._apply_target(target)
-                        else:
-                            self._deferred_target = target
+                        self._receive_target(kind, target)
 
                 elif kind == "poll":
                     if (
                         self.elastic_policy is not None
-                        and self._running_schedule is None
+                        and (
+                            self._running_schedule is None
+                            or (
+                                self.parallel_rollout_scale_out
+                                and self._running_schedule.actor_only
+                            )
+                        )
                         and not self._search_in_progress
                         and self._deferred_target is None
                     ):
                         s_t = self.cluster_state()
-                        signal = self.elastic_policy.trigger(s_t)
+                        signal = self._poll_trigger(s_t)
+                        if (
+                            signal is not None
+                            and signal.plan_actor
+                            and self._has_multiturn
+                            and isinstance(self.elastic_policy, ElasticPolicy)
+                        ):
+                            window = self.elastic_policy.trigger_gate.lookback_s
+                            actor_rate = (
+                                sum(
+                                    self.now - window < ep.offered_at <= self.now
+                                    for ep in self.ledger.episodes.values()
+                                )
+                                / window
+                            )
+                            signal = replace(
+                                signal, actor_rate=actor_rate, plan_actor=actor_rate > 0
+                            )
                         if self.timeline is not None:
                             self.timeline.record_poll(self.now, signal)
                         if signal is not None and isinstance(
@@ -1383,6 +1620,8 @@ class ReplaySimulator:
             if self._deferred_target is not None and self._running_schedule is None:
                 target, self._deferred_target = self._deferred_target, None
                 self._apply_target(target)
+            if self._rollout_scale_out is not None:
+                self._advance_schedule(rollout_scale_out=True)
             self._evict_stale_buffer()
             self._maybe_launch_actor_step()
             self._step_rollout()
@@ -1394,6 +1633,7 @@ class ReplaySimulator:
                 and not self.active_episodes
                 and not self.waiting
                 and self._running_schedule is None
+                and self._rollout_scale_out is None
                 and not self._search_in_progress
                 and self.actor_state == "IDLE"
             ):
@@ -1447,6 +1687,7 @@ def simulate_candidate_plan(
             "batch_size": s_t.batch_size,
             "max_staleness": s_t.max_staleness,
             "rollout_concurrency_mode": s_t.rollout_concurrency_mode,
+            "max_batch_sequences": s_t.rollout_per_replica_limit or s_t.batch_size,
             "stage_timings": dict(s_t.stage_timings),
         },
         "objective": {
