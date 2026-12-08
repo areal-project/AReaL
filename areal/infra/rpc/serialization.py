@@ -13,15 +13,20 @@ Assumptions:
 - Dataclasses are reconstructed with their original types
 """
 
+import atexit
 import base64
 import enum
 import importlib
 import importlib.util
+import inspect
 import io
 import os
+import shutil
 import subprocess
 import tempfile
+import weakref
 import zipfile
+from collections.abc import Callable
 from dataclasses import fields, is_dataclass
 from typing import Any, Literal
 
@@ -321,6 +326,103 @@ class SerializedDataclass(BaseModel):
         return dataclass_type, self.data
 
 
+def _iter_hf_components(objs: tuple[Any, ...]) -> list[Any]:
+    components: list[Any] = []
+    for obj in objs:
+        if obj is None:
+            continue
+        components.append(obj)
+        for attr in (
+            "tokenizer",
+            "image_processor",
+            "video_processor",
+            "feature_extractor",
+        ):
+            sub = getattr(obj, attr, None)
+            if sub is not None:
+                components.append(sub)
+    return components
+
+
+def _has_custom_code(target_dir: str, components: list[Any]) -> bool:
+    for obj in components:
+        if getattr(type(obj), "__module__", "").startswith("transformers_modules."):
+            return True
+    for entry in os.listdir(target_dir):
+        if not entry.endswith("config.json"):
+            continue
+        path = os.path.join(target_dir, entry)
+        if not os.path.isfile(path):
+            continue
+        try:
+            with open(path, encoding="utf-8") as f:
+                if '"auto_map"' in f.read():
+                    return True
+        except OSError:
+            continue
+    return False
+
+
+def _copy_custom_python_modules(
+    source_dir: str | None, target_dir: str, *objs: Any
+) -> None:
+    """Copy sibling ``*.py`` modules needed to reload trust_remote_code HF assets."""
+    components = _iter_hf_components(objs)
+    if not _has_custom_code(target_dir, components):
+        return
+
+    candidate_dirs: list[str] = []
+    if source_dir and os.path.isdir(source_dir):
+        candidate_dirs.append(source_dir)
+    for obj in components:
+        obj_module = getattr(type(obj), "__module__", "")
+        if not obj_module.startswith("transformers_modules."):
+            continue
+        try:
+            module_file = inspect.getsourcefile(type(obj))
+        except TypeError:
+            module_file = None
+        if module_file:
+            module_dir = os.path.dirname(module_file)
+            if os.path.isdir(module_dir) and module_dir not in candidate_dirs:
+                candidate_dirs.append(module_dir)
+
+    for directory in candidate_dirs:
+        from_hf_module_cache = directory != source_dir
+        for entry in os.listdir(directory):
+            if not entry.endswith(".py"):
+                continue
+            if from_hf_module_cache and entry == "__init__.py":
+                continue
+            src = os.path.join(directory, entry)
+            dst = os.path.join(target_dir, entry)
+            if os.path.isfile(src) and not os.path.exists(dst):
+                shutil.copy2(src, dst)
+
+
+def _extract_and_load_hf_archive(blob: bytes, loader: Callable[[str], Any]) -> Any:
+    """Extract a ZIP archive into a temp dir kept alive while the loaded object lives.
+
+    Custom tokenizers (e.g. tiktoken- or SentencePiece-backed slow tokenizers)
+    retain ``self.vocab_file`` pointing into the extracted directory and copy it
+    again when ``save_pretrained`` is later called on the worker.
+    """
+    tmpdir = tempfile.mkdtemp(prefix="areal-rpc-hf-")
+    try:
+        with zipfile.ZipFile(io.BytesIO(blob)) as zf:
+            zf.extractall(tmpdir)
+        loaded = loader(tmpdir)
+    except BaseException:
+        shutil.rmtree(tmpdir, ignore_errors=True)
+        raise
+
+    try:
+        weakref.finalize(loaded, shutil.rmtree, tmpdir, ignore_errors=True)
+    except TypeError:
+        atexit.register(shutil.rmtree, tmpdir, ignore_errors=True)
+    return loaded
+
+
 class SerializedTokenizer(BaseModel):
     """Pydantic model for serialized Hugging Face tokenizers.
 
@@ -346,7 +448,7 @@ class SerializedTokenizer(BaseModel):
         """Create a serialized representation from a Hugging Face tokenizer."""
 
         name_or_path = getattr(tokenizer, "name_or_path", tokenizer.__class__.__name__)
-        blob = cls._archive_tokenizer(tokenizer)
+        blob = cls._archive_tokenizer(tokenizer, name_or_path=name_or_path)
         blob, compression = cls._maybe_compress(blob)
         data_b64 = base64.b64encode(blob).decode("utf-8")
         return cls(name_or_path=name_or_path, data=data_b64, compression=compression)
@@ -358,11 +460,12 @@ class SerializedTokenizer(BaseModel):
         blob = self._maybe_decompress(blob)
         from transformers import AutoTokenizer
 
-        zip_buffer = io.BytesIO(blob)
-        with tempfile.TemporaryDirectory() as tmpdir:
-            with zipfile.ZipFile(zip_buffer) as zf:
-                zf.extractall(tmpdir)
-            tokenizer = AutoTokenizer.from_pretrained(tmpdir)
+        tokenizer = _extract_and_load_hf_archive(
+            blob,
+            lambda tmpdir: AutoTokenizer.from_pretrained(
+                tmpdir, trust_remote_code=True
+            ),
+        )
 
         if hasattr(tokenizer, "name_or_path"):
             tokenizer.name_or_path = self.name_or_path
@@ -371,17 +474,22 @@ class SerializedTokenizer(BaseModel):
     @staticmethod
     def _is_tokenizer(obj: Any) -> bool:
         try:
-            from transformers import PreTrainedTokenizer, PreTrainedTokenizerFast
+            from transformers import PreTrainedTokenizerBase
         except ImportError:  # pragma: no cover - optional dependency
             return False
 
-        return isinstance(obj, (PreTrainedTokenizer, PreTrainedTokenizerFast))
+        return isinstance(obj, PreTrainedTokenizerBase)
 
     @staticmethod
-    def _archive_tokenizer(tokenizer: Any) -> bytes:
+    def _archive_tokenizer(tokenizer: Any, name_or_path: str | None = None) -> bytes:
         zip_buffer = io.BytesIO()
         with tempfile.TemporaryDirectory() as tmpdir:
             tokenizer.save_pretrained(tmpdir)
+            _copy_custom_python_modules(
+                name_or_path or getattr(tokenizer, "name_or_path", None),
+                tmpdir,
+                tokenizer,
+            )
             total_size = sum(
                 os.path.getsize(os.path.join(root, file))
                 for root, _, files in os.walk(tmpdir)
@@ -457,7 +565,7 @@ class SerializedProcessor(BaseModel):
             name_or_path = getattr(
                 tokenizer, "name_or_path", processor.__class__.__name__
             )
-        blob = cls._archive_processor(processor)
+        blob = cls._archive_processor(processor, name_or_path=name_or_path)
         blob, compression = cls._maybe_compress(blob)
         data_b64 = base64.b64encode(blob).decode("utf-8")
         return cls(name_or_path=name_or_path, data=data_b64, compression=compression)
@@ -468,14 +576,18 @@ class SerializedProcessor(BaseModel):
         blob = self._maybe_decompress(blob)
         from transformers import AutoProcessor
 
-        zip_buffer = io.BytesIO(blob)
-        with tempfile.TemporaryDirectory() as tmpdir:
-            with zipfile.ZipFile(zip_buffer) as zf:
-                zf.extractall(tmpdir)
-            processor = AutoProcessor.from_pretrained(tmpdir)
+        processor = _extract_and_load_hf_archive(
+            blob,
+            lambda tmpdir: AutoProcessor.from_pretrained(
+                tmpdir, trust_remote_code=True
+            ),
+        )
 
         if hasattr(processor, "name_or_path"):
             processor.name_or_path = self.name_or_path
+        tokenizer = getattr(processor, "tokenizer", None)
+        if tokenizer is not None and hasattr(tokenizer, "name_or_path"):
+            tokenizer.name_or_path = self.name_or_path
         return processor
 
     @staticmethod
@@ -487,10 +599,17 @@ class SerializedProcessor(BaseModel):
         return isinstance(obj, ProcessorMixin)
 
     @staticmethod
-    def _archive_processor(processor: Any) -> bytes:
+    def _archive_processor(processor: Any, name_or_path: str | None = None) -> bytes:
         zip_buffer = io.BytesIO()
         with tempfile.TemporaryDirectory() as tmpdir:
             processor.save_pretrained(tmpdir)
+            tokenizer = getattr(processor, "tokenizer", None)
+            source_dir = (
+                name_or_path
+                or getattr(processor, "name_or_path", None)
+                or getattr(tokenizer, "name_or_path", None)
+            )
+            _copy_custom_python_modules(source_dir, tmpdir, processor, tokenizer)
             total_size = sum(
                 os.path.getsize(os.path.join(root, file))
                 for root, _, files in os.walk(tmpdir)

@@ -1,13 +1,18 @@
 """Tests for RPC serialization utilities."""
 
+import gc
+import importlib
+import json
+import sys
 from dataclasses import dataclass
 from io import BytesIO
+from pathlib import Path
 
 import numpy as np
 import pytest
 import torch
 from PIL import Image
-from transformers import AutoTokenizer
+from transformers import AutoProcessor, AutoTokenizer
 
 from tests.utils import get_model_path
 
@@ -197,3 +202,206 @@ class TestSerializationRoundTrip:
 
         assert deserialized.device.type == "cpu"
         assert torch.equal(deserialized, original.cpu())
+
+
+def _create_custom_hf_repo(repo_dir: Path) -> Path:
+    """Create a minimal trust_remote_code HF repo with sibling Python modules."""
+    repo_dir.mkdir(parents=True, exist_ok=True)
+    (repo_dir / "dummy.vocab").write_text(
+        "hello 0\nworld 1\n<unk> 2\n", encoding="utf-8"
+    )
+
+    (repo_dir / "encoding_dummy.py").write_text(
+        '"""Helper module imported via relative import by DummyCustomTokenizer."""\n'
+        "\n"
+        "def load_vocab(path: str) -> dict[str, int]:\n"
+        "    vocab: dict[str, int] = {}\n"
+        '    with open(path, encoding="utf-8") as f:\n'
+        "        for line in f:\n"
+        "            token, idx = line.strip().split()\n"
+        "            vocab[token] = int(idx)\n"
+        "    return vocab\n",
+        encoding="utf-8",
+    )
+
+    (repo_dir / "tokenization_dummy.py").write_text(
+        "import os\n"
+        "from shutil import copyfile\n"
+        "from transformers import PreTrainedTokenizer\n"
+        "from .encoding_dummy import load_vocab\n"
+        "\n"
+        "class DummyCustomTokenizer(PreTrainedTokenizer):\n"
+        '    vocab_files_names = {"vocab_file": "dummy.vocab"}\n'
+        "\n"
+        "    def __init__(self, vocab_file, **kwargs):\n"
+        "        self.vocab_file = vocab_file\n"
+        "        self._vocab = load_vocab(vocab_file)\n"
+        "        self._id_to_token = {v: k for k, v in self._vocab.items()}\n"
+        "        super().__init__(**kwargs)\n"
+        "\n"
+        "    @property\n"
+        "    def vocab_size(self) -> int:\n"
+        "        return len(self._vocab)\n"
+        "\n"
+        "    def get_vocab(self) -> dict[str, int]:\n"
+        "        return dict(self._vocab)\n"
+        "\n"
+        "    def _tokenize(self, text: str) -> list[str]:\n"
+        "        return text.split()\n"
+        "\n"
+        "    def _convert_token_to_id(self, token: str) -> int:\n"
+        '        return self._vocab.get(token, self._vocab["<unk>"])\n'
+        "\n"
+        "    def _convert_id_to_token(self, index: int) -> str:\n"
+        '        return self._id_to_token.get(index, "<unk>")\n'
+        "\n"
+        "    def save_vocabulary(self, save_directory, filename_prefix=None):\n"
+        "        os.makedirs(save_directory, exist_ok=True)\n"
+        '        filename = "dummy.vocab"\n'
+        "        if filename_prefix:\n"
+        '            filename = f"{filename_prefix}-{filename}"\n'
+        "        out_path = os.path.join(save_directory, filename)\n"
+        "        if os.path.abspath(self.vocab_file) != os.path.abspath(out_path):\n"
+        "            copyfile(self.vocab_file, out_path)\n"
+        "        return (out_path,)\n",
+        encoding="utf-8",
+    )
+
+    (repo_dir / "processing_dummy.py").write_text(
+        "from transformers import ProcessorMixin\n"
+        "\n"
+        "class DummyCustomProcessor(ProcessorMixin):\n"
+        '    attributes = ["tokenizer"]\n'
+        '    tokenizer_class = "AutoTokenizer"\n'
+        "\n"
+        "    def __init__(self, tokenizer=None, **kwargs):\n"
+        "        super().__init__(tokenizer=tokenizer)\n",
+        encoding="utf-8",
+    )
+
+    (repo_dir / "tokenizer_config.json").write_text(
+        json.dumps(
+            {
+                "auto_map": {
+                    "AutoTokenizer": ["tokenization_dummy.DummyCustomTokenizer", None]
+                },
+                "tokenizer_class": "DummyCustomTokenizer",
+            }
+        ),
+        encoding="utf-8",
+    )
+    (repo_dir / "processor_config.json").write_text(
+        json.dumps(
+            {
+                "auto_map": {"AutoProcessor": "processing_dummy.DummyCustomProcessor"},
+                "processor_class": "DummyCustomProcessor",
+            }
+        ),
+        encoding="utf-8",
+    )
+    return repo_dir
+
+
+class TestTrustRemoteCodeSerialization:
+    """Test RPC serialization of trust_remote_code HF tokenizers and processors."""
+
+    @pytest.fixture(autouse=True)
+    def _isolate_hf_modules_cache(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        import transformers.dynamic_module_utils as dmu
+
+        cache_dir = str(tmp_path / "hf_modules")
+        monkeypatch.setattr(dmu, "HF_MODULES_CACHE", cache_dir)
+        for name in list(sys.modules):
+            if name == "transformers_modules" or name.startswith(
+                "transformers_modules."
+            ):
+                sys.modules.pop(name, None)
+        importlib.invalidate_caches()
+        yield
+        for name in list(sys.modules):
+            if name == "transformers_modules" or name.startswith(
+                "transformers_modules."
+            ):
+                sys.modules.pop(name, None)
+        while cache_dir in sys.path:
+            sys.path.remove(cache_dir)
+        importlib.invalidate_caches()
+
+    def test_custom_code_tokenizer_roundtrip_and_save_pretrained(self, tmp_path: Path):
+        """Custom-code tokenizers preserve sibling modules and vocab_file for re-saving."""
+        repo_dir = _create_custom_hf_repo(tmp_path / "custom_repo")
+        original = AutoTokenizer.from_pretrained(str(repo_dir), trust_remote_code=True)
+
+        serialized = serialize_value(original)
+        assert serialized["type"] == "tokenizer"
+
+        deserialized = deserialize_value(serialized)
+        assert not isinstance(deserialized, dict)
+        assert type(deserialized).__name__ == "DummyCustomTokenizer"
+        assert deserialized.name_or_path == str(repo_dir)
+        assert deserialized.encode("hello world") == original.encode("hello world")
+
+        export_dir = tmp_path / "exported_tokenizer"
+        deserialized.save_pretrained(str(export_dir))
+        assert (export_dir / "dummy.vocab").read_text(encoding="utf-8") == (
+            repo_dir / "dummy.vocab"
+        ).read_text(encoding="utf-8")
+
+        extracted_dir = Path(deserialized.vocab_file).parent
+        assert extracted_dir.is_dir()
+        del deserialized
+        gc.collect()
+        assert not extracted_dir.exists()
+
+    def test_custom_code_processor_roundtrip_and_save_pretrained(self, tmp_path: Path):
+        """Custom-code processors preserve sibling modules and vocab_file for re-saving."""
+        repo_dir = _create_custom_hf_repo(tmp_path / "custom_repo")
+        original = AutoProcessor.from_pretrained(str(repo_dir), trust_remote_code=True)
+
+        serialized = serialize_value(original)
+        assert serialized["type"] == "processor"
+
+        deserialized = deserialize_value(serialized)
+        assert not isinstance(deserialized, dict)
+        assert type(deserialized).__name__ == "DummyCustomProcessor"
+        assert deserialized.tokenizer.name_or_path == str(repo_dir)
+        assert deserialized.tokenizer.encode(
+            "hello world"
+        ) == original.tokenizer.encode("hello world")
+
+        export_dir = tmp_path / "exported_processor"
+        deserialized.save_pretrained(str(export_dir))
+        assert (export_dir / "dummy.vocab").read_text(encoding="utf-8") == (
+            repo_dir / "dummy.vocab"
+        ).read_text(encoding="utf-8")
+
+        extracted_dir = Path(deserialized.tokenizer.vocab_file).parent
+        assert extracted_dir.is_dir()
+        del deserialized
+        gc.collect()
+        assert not extracted_dir.exists()
+
+    def test_custom_code_tokenizer_and_processor_in_same_payload(self, tmp_path: Path):
+        """Deserializing both tokenizer and processor in one payload succeeds (SaveLoadMeta path)."""
+        repo_dir = _create_custom_hf_repo(tmp_path / "custom_repo")
+        original_tok = AutoTokenizer.from_pretrained(
+            str(repo_dir), trust_remote_code=True
+        )
+        original_proc = AutoProcessor.from_pretrained(
+            str(repo_dir), trust_remote_code=True
+        )
+
+        payload = {"tokenizer": original_tok, "processor": original_proc}
+        deserialized = deserialize_value(serialize_value(payload))
+
+        tok = deserialized["tokenizer"]
+        proc = deserialized["processor"]
+        assert type(tok).__name__ == "DummyCustomTokenizer"
+        assert type(proc).__name__ == "DummyCustomProcessor"
+
+        export_dir = tmp_path / "exported_checkpoint"
+        tok.save_pretrained(str(export_dir))
+        proc.save_pretrained(str(export_dir))
+        assert (export_dir / "dummy.vocab").is_file()
