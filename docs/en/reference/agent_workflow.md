@@ -435,8 +435,11 @@ objects keyed by completion ID.
 
 **Key file:** `areal/experimental/openai/cache.py`
 
-**Parent-child resolution**: When a new interaction is added, the cache finds its parent
-by checking if any existing interaction's messages are a prefix of the new one:
+**Parent-child resolution**: The cache looks for the completed interaction with the
+longest input history whose input and output messages form a prefix of the new input.
+When multiple candidates have equally long input histories, echoing a Responses API
+assistant message item ID selects the matching candidate. Without a matching ID, the
+cache selects the earliest inserted candidate at that length.
 
 ```python
 # Parent: [system, user]

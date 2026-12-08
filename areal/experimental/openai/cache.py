@@ -529,7 +529,20 @@ class InteractionCache(OrderedDict[str, InteractionWithTokenLogpReward]):
         key: str,
         value: InteractionWithTokenLogpReward,
     ) -> None:
-        """Add a new interaction to the cache, automatically building parent-child relationships."""
+        self.add_interaction(key, value)
+
+    def add_interaction(
+        self,
+        key: str,
+        value: InteractionWithTokenLogpReward,
+        *,
+        response_message_ids: dict[int, str] | None = None,
+    ) -> None:
+        """Insert an interaction, resolving its parent from the message prefix.
+
+        Responses message IDs are keyed by position in the normalized input.
+        They break ties between equally long prefix matches.
+        """
         if value.messages is None:
             raise ValueError(
                 "Interaction messages must be set to find parent relationship."
@@ -557,9 +570,22 @@ class InteractionCache(OrderedDict[str, InteractionWithTokenLogpReward]):
             }
             return True, diff_a_message, diff_b_message
 
-        # Construct parent-child relationships using longest prefix rule.
+        def _has_echoed_response_id(parent: InteractionWithTokenLogpReward) -> bool:
+            if not response_message_ids or parent.response is None:
+                return False
+            output = parent.response.output
+            return (
+                len(output) == 1
+                and output[0].type == "message"
+                and output[0].id == response_message_ids.get(len(parent.messages))
+            )
+
+        # Keep the longest prefix first. The stable sort preserves insertion order
+        # among candidates with no matching output item ID.
         interactions = sorted(
-            self.values(), key=lambda x: len(x.messages), reverse=True
+            self.values(),
+            key=lambda parent: (len(parent.messages), _has_echoed_response_id(parent)),
+            reverse=True,
         )
         child_msgs = value.messages
 

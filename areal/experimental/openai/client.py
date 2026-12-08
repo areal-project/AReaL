@@ -1773,6 +1773,7 @@ class AsyncResponsesWithReward(BaseAsyncResponses):
 
         # Build a simple messages list compatible with tokenizer chat template
         messages_list: list[dict] = []
+        response_message_ids: dict[int, str] = {}
         if not is_omitted(instructions):
             messages_list = [
                 {"role": "system", "content": instructions},
@@ -1791,7 +1792,16 @@ class AsyncResponsesWithReward(BaseAsyncResponses):
                 input,
             )
             for item in normalized_input:
-                messages_list += _build_messages_list(item)
+                messages = _build_messages_list(item)
+                item_id = item.get("id")
+                if (
+                    messages
+                    and item.get("type") == "message"
+                    and item.get("role") == "assistant"
+                    and isinstance(item_id, str)
+                ):
+                    response_message_ids[len(messages_list)] = item_id
+                messages_list.extend(messages)
         else:
             raise ValueError(
                 "Unsupported Responses input format: "
@@ -1811,11 +1821,15 @@ class AsyncResponsesWithReward(BaseAsyncResponses):
         interaction = InteractionWithTokenLogpReward(
             messages=deepcopy(messages_list),  # Store a copy of the input messages
             chat_template_type=self.chat_template_type,
-            input_data=(
-                deepcopy(input) if not is_omitted(input) else ""
-            ),  # Store a copy of the input data
+            # HTTP validation can leave uncopyable iterators in the raw input.
+            input_data=normalized_input,
         )
-        cache[resp_id] = interaction
+        if response_message_ids and isinstance(cache, InteractionCache):
+            cache.add_interaction(
+                resp_id, interaction, response_message_ids=response_message_ids
+            )
+        else:
+            cache[resp_id] = interaction
 
         # Apply chat template
         tools_list = None
