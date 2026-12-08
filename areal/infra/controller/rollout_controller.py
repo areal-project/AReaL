@@ -7,7 +7,8 @@ import shutil
 import threading
 import traceback
 from collections import defaultdict
-from collections.abc import Callable
+from collections.abc import Callable, Coroutine, Iterable
+from contextlib import suppress
 from dataclasses import asdict, dataclass
 from threading import Lock
 from typing import Any
@@ -430,9 +431,11 @@ class RolloutController:
             if self._confirmed_worker_failure is None:
                 self._confirmed_worker_failure = error
                 for waiter in self._worker_failure_waiters:
-                    waiter.get_loop().call_soon_threadsafe(
-                        self._notify_worker_failure, waiter, error
-                    )
+                    # A caller's event loop can close before its waiter is removed.
+                    with suppress(RuntimeError):
+                        waiter.get_loop().call_soon_threadsafe(
+                            self._notify_worker_failure, waiter, error
+                        )
         self.dispatcher.fail(error)
 
     def _initialize_backend_router(self, server_args: dict) -> None:
@@ -1162,9 +1165,23 @@ class RolloutController:
         *args,
         **kwargs,
     ) -> list[Any]:
+        return await self._run_collective_calls(
+            self.scheduler.async_call_engine(
+                worker_id=worker.id,
+                method=method,
+                engine_name=engine_name_fn(rank),
+                *args,
+                **kwargs,
+            )
+            for rank, worker in enumerate(workers)
+        )
+
+    async def _run_collective_calls(
+        self, worker_calls: Iterable[Coroutine[Any, Any, Any]]
+    ) -> list[Any]:
         router = getattr(self, "_backend_router", None)
         failure = None
-        if router is not None and self._stop_worker_monitor is not None:
+        if getattr(self, "_stop_worker_monitor", None) is not None:
             failure = asyncio.get_running_loop().create_future()
             with self._futures_lock:
                 if self._confirmed_worker_failure is not None:
@@ -1173,23 +1190,15 @@ class RolloutController:
         try:
             if failure is not None and failure.done():
                 raise failure.result()
-            calls = asyncio.gather(
-                *(
-                    self.scheduler.async_call_engine(
-                        worker_id=worker.id,
-                        method=method,
-                        engine_name=engine_name_fn(rank),
-                        *args,
-                        **kwargs,
-                    )
-                    for rank, worker in enumerate(workers)
-                )
-            )
-            if failure is None:
-                return await calls
-            # A confirmed Guard exit must also interrupt a control RPC whose
-            # HTTP transport has not reported the disconnect.
+            tasks = []
+            calls = None
             try:
+                for call in worker_calls:
+                    tasks.append(asyncio.create_task(call))
+                calls = asyncio.gather(*tasks)
+                if failure is None:
+                    return await asyncio.shield(calls)
+                # A confirmed Guard exit can arrive before HTTP sees a disconnect.
                 completed, _ = await asyncio.wait(
                     (calls, failure), return_when=asyncio.FIRST_COMPLETED
                 )
@@ -1197,9 +1206,16 @@ class RolloutController:
                     raise failure.result()
                 return calls.result()
             finally:
-                if not calls.done():
-                    calls.cancel()
-                await asyncio.gather(calls, return_exceptions=True)
+                # A completed gather can still have live siblings after one
+                # RPC raises. Await each Task until its transport cleanup ends.
+                for task in tasks:
+                    if not task.done():
+                        task.cancel()
+                if calls is not None:
+                    tasks_to_drain = [calls, *tasks]
+                else:
+                    tasks_to_drain = tasks
+                await asyncio.gather(*tasks_to_drain, return_exceptions=True)
         except BaseException as exc:
             if router is not None:
                 await asyncio.to_thread(router.fail, exc)
@@ -1735,7 +1751,7 @@ class RolloutController:
         )
 
     async def init_weights_update_group(self, meta: WeightUpdateMeta) -> None:
-        tasks = [
+        await self._run_collective_calls(
             self.scheduler.async_call_engine(
                 worker_id=worker.id,
                 method="init_weights_update_group",
@@ -1744,8 +1760,7 @@ class RolloutController:
                 xccl_group_ranks=[rank],
             )
             for rank, worker in enumerate(self.workers)
-        ]
-        await asyncio.gather(*tasks)
+        )
 
     async def update_weights_from_distributed(
         self, meta: WeightUpdateMeta, param_specs: list[ParamSpec]
