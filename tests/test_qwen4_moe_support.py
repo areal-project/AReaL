@@ -445,3 +445,23 @@ def test_qwen4_vl_image_token_count_compat(monkeypatch):
         [pil_like]
     ) == [99]
     assert len(orig_calls) == 1
+
+
+def test_sglang_config_moe_runner_backend_forwarding():
+    from areal.api.cli_args import SGLangConfig
+
+    default_args = SGLangConfig.build_args(
+        SGLangConfig(model_path="Qwen/Qwen4-35B-A3B"), tp_size=2, base_gpu_id=0
+    )
+    assert "moe_runner_backend" not in default_args
+    assert "--moe-runner-backend" not in SGLangConfig.build_cmd_from_args(default_args)
+
+    triton_args = SGLangConfig.build_args(
+        SGLangConfig(model_path="Qwen/Qwen4-35B-A3B", moe_runner_backend="triton"),
+        tp_size=2,
+        base_gpu_id=0,
+    )
+    assert triton_args["moe_runner_backend"] == "triton"
+    assert "--moe-runner-backend triton" in SGLangConfig.build_cmd_from_args(
+        triton_args
+    )
