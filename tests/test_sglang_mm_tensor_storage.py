@@ -92,3 +92,18 @@ def test_cuda_views_keep_native_storage_and_transport():
     compacted = compact_mm_item_storage([ImageItem(feature=view)])
 
     assert compacted[0].feature is view
+
+
+def test_compact_mm_item_storage_handles_minimal_sglang_1_0_dataclass():
+    @dataclass
+    class MinimalItem:
+        feature: torch.Tensor
+        model_specific_data: dict[str, Any] = field(default_factory=dict)
+
+    batch = torch.arange(128, dtype=torch.float32)
+    item = MinimalItem(feature=batch[8:16])
+
+    compacted = compact_mm_item_storage([item])
+
+    torch.testing.assert_close(compacted[0].feature, batch[8:16], rtol=0, atol=0)
+    assert compacted[0].feature.untyped_storage().nbytes() == 8 * 4

@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Avoid serializing a whole image batch for each split CPU tensor view."""
 
-from dataclasses import replace
+from dataclasses import is_dataclass, replace
 from typing import Any
 
 import torch
@@ -31,6 +31,17 @@ def _compact_cpu_storage(value: Any, memo: dict[int, Any]) -> Any:
     return result
 
 
+def _compact_mm_item(item: Any, memo: dict[int, Any]) -> Any:
+    if not (is_dataclass(item) and not isinstance(item, type)):
+        return item
+    updates = {
+        field: _compact_cpu_storage(getattr(item, field), memo)
+        for field in ("feature", "precomputed_embeddings", "model_specific_data")
+        if hasattr(item, field)
+    }
+    return replace(item, **updates)
+
+
 def compact_mm_item_storage(items: list[Any]) -> list[Any]:
     """Copy per-request metadata and compact CPU views without mutating cached items.
 
@@ -40,14 +51,4 @@ def compact_mm_item_storage(items: list[Any]) -> list[Any]:
     already compact tensors, and native CUDA/IPC objects.
     """
     memo: dict[int, Any] = {}
-    return [
-        replace(
-            item,
-            feature=_compact_cpu_storage(item.feature, memo),
-            precomputed_embeddings=_compact_cpu_storage(
-                item.precomputed_embeddings, memo
-            ),
-            model_specific_data=_compact_cpu_storage(item.model_specific_data, memo),
-        )
-        for item in items
-    ]
+    return [_compact_mm_item(item, memo) for item in items]

@@ -111,6 +111,9 @@ actor:
     recompute_method: uniform
     recompute_num_layers: 1
     moe_token_dispatcher_type: alltoall
+    # Fuse expert-output permutation/merge to avoid nondeterministic BF16
+    # atomic scatter accumulation across consecutive forwards.
+    moe_permute_fusion: true
   max_new_tokens: ${gconfig.max_new_tokens}
   scheduling_spec:
     - task_type: worker
