@@ -1,0 +1,75 @@
+areal/experimental/openai/finalization.py
+  s_a61296fcd2c5ae::t_366af8ff3e170d 5,16-20,86-90,95-109,112,116,122,125,137-139,141-142,145-151,155-156,158-162,165,175
+areal/experimental/openai/proxy/client_session.py
+  s_a61296fcd2c5ae::t_2fb81feb66e4c6 207
+areal/experimental/openai/proxy/proxy_rollout_server.py
+  s_a61296fcd2c5ae::t_a591a81aa8dc99 38,1923,1925-1930,1932-1933
+areal/experimental/openai/proxy/server.py
+  s_a61296fcd2c5ae::t_867980ecc1e52f 120
+areal/experimental/openai/proxy/workflow.py
+  s_a61296fcd2c5ae::t_d745fcec4ddc10 19,924-931,933-934,978-980
+areal/trainer/ppo/actor.py
+  s_a61296fcd2c5ae::t_c08106e4f38889 453,467-471
+areal/trainer/ppo/advantage.py
+  s_a61296fcd2c5ae::t_6200b419bafc11 315,321,327-329
+areal/utils/data.py
+  s_a61296fcd2c5ae::t_c0f88688992279 2122-2168,2193-2195,2217-2220,2222
+docs/en/_toc.yml
+  s_a61296fcd2c5ae::t_c36b7d92ed8774 44
+docs/en/algorithms/rollout_efficiency.md
+  s_a61296fcd2c5ae::t_91199967523a7b 1-97
+docs/en/customization/advantage.md
+  s_a61296fcd2c5ae::t_7835753312ab20 73-77
+docs/zh/_toc.yml
+  s_a61296fcd2c5ae::t_db0611d3773210 44
+docs/zh/algorithms/rollout_efficiency.md
+  s_a61296fcd2c5ae::t_2d09a6145c27a9 1-63
+examples/swe/arena_agent.py
+  s_a61296fcd2c5ae::t_64221a349ee57a 20,54-56,551,556,1734-1742
+examples/swe/efficiency.py
+  s_a61296fcd2c5ae::t_1ab2ee9df319da 1-590
+examples/swe/qwen38_flash_next/train_rl.py
+  s_a61296fcd2c5ae::t_86c296aab4db01 223,233,278
+examples/swe/rl/qwen38_27b/README.md
+  s_a61296fcd2c5ae::t_5c91f08e2e5f4b 87-106
+examples/swe/rl/qwen38_27b/train.sbatch
+  s_a61296fcd2c5ae::t_d4e95a29cb98c4 79-82,86
+examples/swe/rl/qwen38_27b/train_efficiency.yaml
+  s_a61296fcd2c5ae::t_669d331f797e88 1-71
+examples/swe/rl/qwen38_27b/validate_recover_preflight.py
+  s_a61296fcd2c5ae::t_36094e6f47f7cd 10-13,134-145,174
+examples/swe/train_swe_rl.py
+  s_a61296fcd2c5ae::t_b619ed03acc2d8 28,349,414
+tests/experimental/openai/test_arena_episode_reward.py
+  s_a61296fcd2c5ae::t_f5b47114b0f9aa 13,34,462-468,582-585,588,590-591,593-611,616-624,632-767,769-821
+tests/test_advantage_pipeline.py
+  s_a61296fcd2c5ae::t_c3dd2319df5c24 313-340
+tests/test_arena_efficiency_recipe.py
+  s_a61296fcd2c5ae::t_44df02587bb46e 1-219
+tests/test_efficiency_composition.py
+  s_a61296fcd2c5ae::t_4f33557cf22fc7 1-253
+tests/test_efficiency_shaping.py
+  s_a61296fcd2c5ae::t_518750c13033c2 1-306
+tests/test_qwen27_arena_cleanup.py
+  s_a61296fcd2c5ae::t_513bfab844bb52 19-33,43-47,92,98
+tests/test_qwen_flash_next_recovery.py
+  s_a61296fcd2c5ae::t_b71331fa03e1cd 4,8,10,12-14,42,45,49-51,76-83
+tests/test_swe_arena_stream_dispatch.py
+  s_a61296fcd2c5ae::t_96607ed7ce7d9c 12,33
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "1d9dd38d4bd9389d0dc1dbad113f2397e3f0b975",
+  "prompts": {},
+  "sessions": {
+    "s_a61296fcd2c5ae": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a256a3-5a82-7c42-a2a7-c96aade61806",
+        "model": "gpt-6.2-sol"
+      },
+      "human_author": "Xujie Shen <shenxujie.sxj@antgroup.com>"
+    }
+  }
+}
