@@ -561,6 +561,25 @@ def make_mcore_model(
         provider.overlap_p2p_comm = (
             vpp_size > 1 and provider.pipeline_model_parallel_size > 1
         )
+        moe_optional_overrides = (
+            "moe_shared_expert_overlap",
+            "moe_router_bias_update_rate",
+            "moe_router_dtype",
+            "moe_z_loss_coeff",
+        )
+        for name in ("moe_permute_fusion", "moe_router_fusion"):
+            if hasattr(provider, name):
+                setattr(provider, name, getattr(mcore_config, name))
+        for name in moe_optional_overrides:
+            value = getattr(mcore_config, name)
+            if value is not None and hasattr(provider, name):
+                setattr(provider, name, value)
+        if mcore_config.moe_enable_deepep:
+            raise ValueError(
+                "megatron.moe_enable_deepep=True is not supported for "
+                "bridge_type='megatron-bridge' because it forces "
+                "moe_token_dispatcher_type='alltoall' (DeepEP requires 'flex')."
+            )
         if mcore_config.enable_router_replay:
             if bool(getattr(provider, "moe_router_fusion", False)):
                 raise ValueError(
@@ -571,10 +590,18 @@ def make_mcore_model(
             provider.moe_enable_routing_replay = True
 
         # Aligning tf config settings with provider for consistency.
+        tf_config.sequence_parallel = provider.sequence_parallel
         tf_config.variable_seq_lengths = provider.variable_seq_lengths
         tf_config.moe_token_dispatcher_type = provider.moe_token_dispatcher_type
         tf_config.batch_p2p_comm = provider.batch_p2p_comm
         tf_config.overlap_p2p_comm = provider.overlap_p2p_comm
+        for name in (
+            "moe_permute_fusion",
+            "moe_router_fusion",
+            *moe_optional_overrides,
+        ):
+            if hasattr(provider, name):
+                setattr(tf_config, name, getattr(provider, name))
         if mcore_config.enable_router_replay:
             tf_config.moe_enable_routing_replay = True
 
