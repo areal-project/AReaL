@@ -177,6 +177,8 @@ def compute_policy_surrogate(
             pg_reduction=pg_reduction,
         )
 
+    # Rejection metrics compare against the proximal policy actually used.
+    stat["prox_logp"] = prox_logp.detach()
     return loss, stat, loss_mask, prox_logp_gt
 
 
