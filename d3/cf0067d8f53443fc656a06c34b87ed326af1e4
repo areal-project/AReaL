@@ -1,0 +1,24 @@
+tests/test_qwen_flash_next_recovery.py
+  s_b6e91874cc6835::t_8384cbed81fb4a 45
+  s_b6e91874cc6835::t_d8a18547e3f832 4,8,10,12-14,42,49-51,76-83
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "d3cf0067d8f53443fc656a06c34b87ed326af1e4",
+  "prompts": {},
+  "sessions": {
+    "s_b6e91874cc6835": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a12f64-6fa9-7d40-99c2-67c53ed9c724",
+        "model": "gpt-6.2-sol"
+      },
+      "human_author": "Xujie Shen <shenxujie.sxj@antgroup.com>"
+    }
+  },
+  "trace_turns": {
+    "t_8384cbed81fb4a": 175,
+    "t_d8a18547e3f832": 175
+  }
+}
