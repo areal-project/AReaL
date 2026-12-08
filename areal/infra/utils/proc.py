@@ -28,6 +28,7 @@ def build_supervised_cmd(
     python_executable: str = "python",
     *,
     status_fd: int | None = None,
+    watch_owner: bool = False,
 ) -> str:
     """Run the lightweight supervisor using the worker's installed AReaL path."""
     # find_spec on the top-level package does not import it. Running the file
@@ -39,6 +40,9 @@ def build_supervised_cmd(
         "'infra/utils/process_supervisor.py'), run_name='__main__')"
     )
     options = [] if status_fd is None else ["--status-fd", str(status_fd)]
+    if watch_owner:
+        owner = psutil.Process()
+        options.extend(("--owner", str(owner.pid), str(owner.create_time())))
     return shlex.join([python_executable, "-c", bootstrap, *options, "--", *command])
 
 
@@ -89,6 +93,7 @@ def build_streaming_log_cmd(
     env_vars: dict[str, str] | None = None,
     target_env: dict[str, str] | None = None,
     status_fd: int | None = None,
+    watch_owner: bool = False,
 ) -> str:
     """Build a shell command that streams output to stdout and log files.
 
@@ -128,7 +133,7 @@ def build_streaming_log_cmd(
         target_env=target_env,
     )
 
-    if status_fd is not None:
+    if status_fd is not None or watch_owner:
         # Ray passes an argv and an environment. exec keeps the target PID
         # across stdbuf and the worker's entry point.
         if not isinstance(cmd, list):
@@ -137,6 +142,7 @@ def build_streaming_log_cmd(
             ["/bin/bash", "-c", "exec env " + full_cmd],
             sys.executable,
             status_fd=status_fd,
+            watch_owner=watch_owner,
         )
 
     # Build log prefix for merged log
@@ -161,6 +167,7 @@ def run_with_streaming_logs(
     env_vars_in_cmd: dict[str, str] | None = None,
     stdout: IO | None = None,
     status_fd: int | None = None,
+    watch_owner: bool = False,
 ) -> subprocess.Popen:
     """Run a command with streaming output to stdout and log files.
 
@@ -194,6 +201,7 @@ def run_with_streaming_logs(
         env_vars=env_vars_in_cmd,
         target_env=env,
         status_fd=status_fd,
+        watch_owner=watch_owner,
     )
 
     return subprocess.Popen(

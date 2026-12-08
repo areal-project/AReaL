@@ -53,6 +53,54 @@ def _wait_for_file(path):
     raise AssertionError("worker did not publish its PID")
 
 
+def test_supervisor_reaps_worker_tree_when_launcher_is_killed(tmp_path):
+    pid_file = tmp_path / "pids.json"
+    worker = "import os; os.environ['WORKER_PID'] = str(os.getpid());\n" + WORKER
+    launcher = """
+import os, psutil, subprocess, sys, time
+owner = psutil.Process()
+command = [sys.executable, sys.argv[1], "--shutdown-timeout", "0.2",
+           "--owner", str(owner.pid), str(owner.create_time()), "--",
+           sys.executable, "-c", sys.argv[2], sys.argv[3], "wait"]
+supervisor = subprocess.Popen(command)
+print(supervisor.pid, flush=True)
+time.sleep(30)
+"""
+    process = subprocess.Popen(
+        [sys.executable, "-c", launcher, str(SUPERVISOR), worker, str(pid_file)],
+        stdout=subprocess.PIPE,
+        text=True,
+    )
+    pids = {}
+    supervisor = None
+    try:
+        pids = _wait_for_file(pid_file)
+        supervisor = psutil.Process(int(process.stdout.readline()))
+        process.kill()
+        assert process.wait(timeout=5) == -signal.SIGKILL
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline and any(
+            psutil.pid_exists(pid) for pid in pids.values()
+        ):
+            time.sleep(0.02)
+        assert not psutil.pid_exists(pids["orphan"])
+        assert not psutil.pid_exists(pids["worker"])
+    finally:
+        if process.poll() is None:
+            process.kill()
+        process.wait(timeout=5)
+        if supervisor is not None:
+            try:
+                supervisor.terminate()
+            except psutil.NoSuchProcess:
+                pass
+        for pid in pids.values():
+            try:
+                psutil.Process(pid).kill()
+            except psutil.NoSuchProcess:
+                pass
+
+
 @pytest.mark.parametrize("shutdown", ["exit", "worker_kill", "term", "int", "hup"])
 def test_supervisor_cleans_daemonized_descendants_and_preserves_status(
     tmp_path, shutdown
