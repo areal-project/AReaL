@@ -8,6 +8,11 @@ from pathlib import Path
 import pytest
 from omegaconf import OmegaConf
 
+from examples.swe.efficiency import (
+    EFFICIENCY_OUTCOME,
+    efficiency_outcome,
+    validate_efficiency_options,
+)
 from examples.swe.rl.qwen38_27b.validate_recover_preflight import load_recovery_config
 from examples.swe.utils import SWEPPOConfig
 
@@ -49,7 +54,8 @@ def test_arena_efficiency_profile_resolves_from_staged_train_yaml(
     )
     pipeline = resolve_advantage_fn(actor_cfg)
 
-    options = pipeline.outcome.keywords["options"]
+    assert pipeline.outcome.func is efficiency_outcome
+    options = validate_efficiency_options(actor_cfg, **pipeline.outcome.keywords)
     assert options.combine == "min"
     assert options.reward_composition == "reward_weighted"
     assert options.success_threshold == 1e-6
@@ -89,4 +95,7 @@ def test_recovery_preflight_composes_staged_efficiency_profile(
 
     assert config.should_accept_fn is None
     assert config.actor.megatron.use_checkpoint_opt_param_scheduler
-    assert config.actor.advantage.outcome_reward_shaping.implementation == "efficiency"
+    assert (
+        config.actor.advantage.outcome_reward_shaping.implementation
+        == EFFICIENCY_OUTCOME
+    )

@@ -1,6 +1,6 @@
 # Rollout 效率奖励
 
-通过 `actor.advantage.outcome_reward_shaping` 选择 `efficiency`，可以在同一 prompt 组内奖励成本更低的成功 rollout。效率 shaping 在 reward bias、scaling、clipping 和组内中心化之前执行。Loss reduction 和 GAE 各自使用独立配置。
+在 `actor.advantage.outcome_reward_shaping` 中选择 SWE 示例的效率插件，可以在同一 prompt 组内奖励成本更低的成功 rollout。效率 shaping 在 reward bias、scaling、clipping 和组内中心化之前执行。Loss reduction 和 GAE 各自使用独立配置。
 
 ```yaml
 actor:
@@ -11,7 +11,7 @@ actor:
     group_size: 8
   advantage:
     outcome_reward_shaping:
-      implementation: efficiency
+      implementation: examples.swe.efficiency.efficiency_outcome
       kwargs:
         metric: response_tokens
         formula: rational
@@ -27,6 +27,8 @@ actor:
 成功 rollout 先计算 `x = log(cost / median_success_cost)`。启用 dead zone 时，将 `abs(x)` 减去 `relative_dead_zone` 并限制为非负。Rational 因子为 `1 / (1 + strength * (exp(x) - 1))`，power 因子为 `exp(-strength * x)`。启用难度调节时，强度乘以平滑成功率的 `difficulty_exponent` 次方。启用 clipping 时，因子限制在 `factor_min` 到 `factor_max` 之间。
 
 原始任务奖励达到 `success_threshold` 即为成功。失败样本的因子保持为一。默认 `binary` 模式下成功样本使用因子作为奖励，失败样本奖励为零。`reward_weighted` 将原始奖励乘以因子，保留连续和负奖励。单成功组的成功样本因子为一，无成功组的所有因子均为一。
+
+使用 `binary` 时，SWE Arena v1 workflow 会传入与奖励行对齐的 `reward_validation_failed` 布尔 tensor，使成功 episode 中的无效响应仍保留零奖励。其他保留校验失败响应的 workflow 也可以提供该字段。
 
 这个阶段要求只按组做均值中心化，同时关闭 `overlong_reward_penalty`。效率指标包括成功率、因子、成本、参考成本与有效强度，每个保留的逻辑 rollout 对应一次观测。
 
@@ -49,7 +51,7 @@ components:
 
 ## 迁移旧配置
 
-将旧 `actor.efficiency` 参数移入 `actor.advantage.outcome_reward_shaping.kwargs`，省略 `enabled` 并设置 `implementation: efficiency`。将 `actor.default_loss_reduction` 改写为 `actor.loss_aggregation`。旧 turn-only preset 对应 `metric: turns` 和以下配置：
+将旧 `actor.efficiency` 参数移入 `actor.advantage.outcome_reward_shaping.kwargs`，省略 `enabled` 并设置 `implementation: examples.swe.efficiency.efficiency_outcome`。将 `actor.default_loss_reduction` 改写为 `actor.loss_aggregation`。旧 turn-only preset 对应 `metric: turns` 和以下配置：
 
 | 源 preset                            | `formula`  | `reward_composition` | `actor.loss_aggregation` |
 | ------------------------------------ | ---------- | -------------------- | ------------------------ |

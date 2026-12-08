@@ -10,6 +10,7 @@ from pydantic import ValidationError
 
 from examples.swe.arena_agent import ArenaStreamAgentWorkflow
 from examples.swe.arena_client import ArenaTaskFailedError, ArenaTaskResult
+from examples.swe.efficiency import REWARD_VALIDATION_FAILED
 
 from areal.api import ModelResponse
 from areal.experimental.openai.cache import InteractionCache
@@ -639,7 +640,6 @@ async def test_proxy_episode_return_requires_opt_in_and_preserves_prm(
     if invalid_segment:
         expected_rows[0] = 0.0
         assert restored["2"].metadata["reward_validation_error"] == "invalid_tool_call"
-        assert tensors["rollout_group"].reward_validation_failed == (True, False, False)
     assert [leaf.reward for leaf in restored.values()] == expected_rows
     expected_original = [0.0 if reward is None else reward for reward in expected_rows]
     torch.testing.assert_close(
@@ -675,10 +675,14 @@ async def test_filtered_episode_terminal_preserves_prm_and_healthy_sibling(
         "has_content": False,
         "has_tool_calls": False,
     }
+    healthy = _compacted_session((1, 1))
+    healthy["1"].metadata["response_parse"] = dict(
+        incomplete["1"].metadata["response_parse"]
+    )
     sessions = {}
     for session_id, cache in (
         ("incomplete", incomplete),
-        ("healthy", _compacted_session((1,))),
+        ("healthy", healthy),
     ):
         session = SessionData(session_id=session_id)
         session._completions = cache
@@ -732,6 +736,7 @@ async def test_filtered_episode_terminal_preserves_prm_and_healthy_sibling(
     monkeypatch.setattr(workflow, "_grant_capacity", AsyncMock())
     monkeypatch.setattr(workflow, "_afinalize_processor_cache_group", AsyncMock())
     monkeypatch.setattr(workflow, "_run_agent", AsyncMock(return_value=0.8))
+    arena_agent.export_reward_validation_mask = True
     arena_agent._task_result.set(
         ArenaTaskResult(task_id="task", status="OK", score=0.8)
     )
@@ -751,9 +756,15 @@ async def test_filtered_episode_terminal_preserves_prm_and_healthy_sibling(
     assert all(leaf.rollout_reward is None for leaf in branches.values())
     assert all(leaf.metadata["episode_terminal_filtered"] for leaf in branches.values())
     assert branches["1"].metadata["reward_validation_error"] == "invalid_tool_call"
-    assert scorer.await_count == completed_segments + 1
+    assert scorer.await_count == completed_segments + 2
     assert result == exported["healthy"]
-    assert result["1"].reward == result["1"].rollout_reward == 0.8
+    assert result["2"].reward == result["2"].rollout_reward == 0.8
+    torch.testing.assert_close(
+        concat_tensor_interactions(result)[REWARD_VALIDATION_FAILED],
+        torch.tensor([True, False]),
+        rtol=0,
+        atol=0,
+    )
 
 
 @pytest.mark.asyncio

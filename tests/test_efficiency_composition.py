@@ -7,17 +7,17 @@ import math
 import pytest
 import torch
 
+from examples.swe.efficiency import (
+    EfficiencyOptions,
+    combine_efficiency_log_factors,
+    shape_efficiency_outcome,
+)
 from tests.test_efficiency_shaping import DEVICES, _config
 
 from areal.trainer.ppo.advantage import (
     AdvantageInputs,
     OutcomeRewardInputs,
-    efficiency_outcome,
     resolve_advantage_fn,
-)
-from areal.trainer.ppo.efficiency import (
-    EfficiencyOptions,
-    combine_efficiency_log_factors,
 )
 from areal.utils import stats_tracker
 from areal.utils.data import TrajBatchMeta
@@ -114,7 +114,7 @@ def test_rational_component_is_exactly_neutral_at_reference_cost():
     data = {"loss_mask": torch.ones(1, 2, dtype=torch.bool), "rewards": torch.ones(1)}
     inputs = OutcomeRewardInputs(data, _config(), TrajBatchMeta(1, [1], [2]))
 
-    result = efficiency_outcome(inputs, options=options)
+    result = shape_efficiency_outcome(inputs, options=options)
 
     torch.testing.assert_close(result.rewards, torch.ones(1), rtol=0, atol=0)
 
@@ -167,7 +167,7 @@ def test_composite_weights_power_component_before_materializing_factors(costs, r
     }
     inputs = OutcomeRewardInputs(data, _config(), TrajBatchMeta(1, [3], [1000]))
 
-    result = efficiency_outcome(inputs, options=options)
+    result = shape_efficiency_outcome(inputs, options=options)
 
     torch.testing.assert_close(
         result.rewards,
@@ -207,7 +207,7 @@ def test_composite_small_power_weight_prevents_log_factor_overflow(
     monkeypatch.setattr(stats_tracker, "scope", tracker.scope)
     monkeypatch.setattr(stats_tracker, "stat_compact", tracker.stat_compact)
 
-    result = efficiency_outcome(inputs, options=options)
+    result = shape_efficiency_outcome(inputs, options=options)
 
     torch.testing.assert_close(
         result.rewards, torch.tensor([expected, 1.0, 1.0]), rtol=1e-6, atol=0
@@ -240,7 +240,7 @@ def test_composite_power_components_cancel_before_applying_large_strength(weight
     }
     inputs = OutcomeRewardInputs(data, _config(), TrajBatchMeta(1, [3], [16]))
 
-    result = efficiency_outcome(inputs, options=options)
+    result = shape_efficiency_outcome(inputs, options=options)
 
     torch.testing.assert_close(result.rewards, torch.ones(3), rtol=0, atol=0)
 

@@ -1,8 +1,9 @@
 # Rollout Efficiency Rewards
 
-Select the `efficiency` outcome stage to reward low-cost successful rollouts relative
-to other successes for the same prompt. The outcome stage runs before reward bias,
-scaling, clipping and group centering. Loss reduction and GAE keep their own settings.
+Select the SWE example's efficiency outcome plugin to reward low-cost successful
+rollouts relative to other successes for the same prompt. The outcome stage runs before
+reward bias, scaling, clipping and group centering. Loss reduction and GAE keep their
+own settings.
 
 ```yaml
 actor:
@@ -13,7 +14,7 @@ actor:
     group_size: 8
   advantage:
     outcome_reward_shaping:
-      implementation: efficiency
+      implementation: examples.swe.efficiency.efficiency_outcome
       kwargs:
         metric: response_tokens
         formula: rational
@@ -42,6 +43,11 @@ keep a factor of one. With the default `binary` composition, a success receives 
 factor and a failure receives zero. With `reward_weighted`, the factor multiplies the
 raw reward, preserving continuous and negative rewards. A group with a single success
 has a successful factor of one. A group without successes keeps all factors at one.
+
+In binary mode, the SWE Arena v1 workflow supplies a row-aligned
+`reward_validation_failed` tensor so invalid responses keep a zero outcome even in a
+successful episode. Other workflows can supply the same boolean tensor when they
+retain response-validation failures.
 
 Use group mean-only reward normalization with this stage. Disable
 `overlong_reward_penalty` when selecting efficiency shaping. Efficiency metrics include
@@ -74,8 +80,9 @@ combined factor. When `components` is empty, use the single `metric` setting.
 
 Move the settings from the older `actor.efficiency` block into
 `actor.advantage.outcome_reward_shaping.kwargs`, omit `enabled`, and set
-`implementation: efficiency`. Convert `actor.default_loss_reduction` to
-`actor.loss_aggregation`. For recipes that used the turn-only presets, move their
+`implementation: examples.swe.efficiency.efficiency_outcome`. Convert
+`actor.default_loss_reduction` to `actor.loss_aggregation`. For recipes that used the
+turn-only presets, move their
 factor settings into `kwargs`, set `metric: turns`, and select the matching settings:
 
 | Source preset                        | `formula`  | `reward_composition` | `actor.loss_aggregation` |

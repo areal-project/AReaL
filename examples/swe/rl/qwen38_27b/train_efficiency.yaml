@@ -40,7 +40,7 @@ actor:
     group_size: ${gconfig.n_samples}
   advantage:
     outcome_reward_shaping:
-      implementation: efficiency
+      implementation: examples.swe.efficiency.efficiency_outcome
       kwargs:
         formula: rational
         reward_composition: reward_weighted
