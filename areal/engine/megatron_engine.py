@@ -994,6 +994,12 @@ class MegatronEngine(TrainEngine):
                 model_config.param_sync_func = model_config.param_sync_func[0]
         model_config.finalize_model_grads_func = finalize_model_grads
         self._mark_duplicated_params()
+        if self.mcore_config.enable_mtp_training:
+            from areal.engine.megatron_utils.softce.engine_patch import (
+                install_softce_mtp_wiring,
+            )
+
+            install_softce_mtp_wiring(self.model)
         self._create_optimizer(ft_spec)
         self._set_optimizer_grad_scale_func()
         self._initialized = True
@@ -1430,11 +1436,16 @@ class MegatronEngine(TrainEngine):
             update_successful, grad_norm, _ = self.optimizer.step()
         current_lr = self.optimizer.param_groups[0]["lr"]
 
-        return dict(
+        result = dict(
             update_successful=float(update_successful),
             grad_norm=float(grad_norm) if grad_norm is not None else float("nan"),
             lr=current_lr,
         )
+        mtp_opt_stats = getattr(self.optimizer, "_areal_mtp_opt_stats", None)
+        if mtp_opt_stats:
+            for key, value in mtp_opt_stats.items():
+                result[key] = float(value)
+        return result
 
     def lr_scheduler_step(self):
         assert self.lr_scheduler is not None, "LR Scheduler is not initialized."
@@ -1772,6 +1783,10 @@ class MegatronEngine(TrainEngine):
             )
             dist.all_reduce(metrics, group=mpu.get_pipeline_model_parallel_group())
             stats["mtp_loss"] = (metrics[0] / metrics[1].clamp(min=1)).item()
+            softce_diag = mtp_batch.get("softce_diag")
+            if softce_diag:
+                for key, value in softce_diag.items():
+                    stats[key] = float(value)
         return stats
 
     def _compute_loss_totals(
@@ -2553,6 +2568,16 @@ class MegatronEngine(TrainEngine):
         )
 
         self.optimizer = get_megatron_optimizer(mcore_opt_config, self.model)
+        if self.mcore_config.enable_mtp_training:
+            from areal.engine.megatron_utils.mtp_grad_clip import (
+                install_mtp_optimizer_patches,
+            )
+
+            install_mtp_optimizer_patches(
+                self.optimizer,
+                self.model,
+                swap_optimizer=self.mindspeed_config.swap_optimizer,
+            )
 
         warmup_steps_proportion = self.optimizer_config.warmup_steps_proportion
         warmup_steps = int(warmup_steps_proportion * ft_spec.total_train_steps)

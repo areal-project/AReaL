@@ -569,6 +569,34 @@ def _sum_prometheus_counter(text: str, metric: str) -> float | None:
     return total
 
 
+def _sum_prometheus_per_pos_counter(text: str, metric: str) -> dict[int, float]:
+    """Sum a Prometheus counter grouped by its ``position="..."`` label."""
+    per_pos: dict[int, float] = {}
+    for line in text.splitlines():
+        if not line or line[0] == "#":
+            continue
+        head = line.split("{", 1)[0].split(" ", 1)[0]
+        if head != metric and head != metric + "_total":
+            continue
+        marker = 'position="'
+        start = line.find(marker)
+        if start < 0:
+            continue
+        end = line.find('"', start + len(marker))
+        if end < 0:
+            continue
+        pos_str = line[start + len(marker) : end]
+        if not pos_str.isdigit():
+            continue
+        try:
+            value = float(line.rsplit(" ", 1)[1])
+        except (ValueError, IndexError):
+            continue
+        pos = int(pos_str)
+        per_pos[pos] = per_pos.get(pos, 0.0) + value
+    return per_pos
+
+
 class RemotevLLMEngine(InferenceEngine):
     """vLLM remote inference engine.
 
@@ -830,6 +858,7 @@ class RemotevLLMEngine(InferenceEngine):
             return {}
         req = get_metrics()
         totals = {"drafts": 0.0, "draft_tokens": 0.0, "accepted": 0.0}
+        per_pos_totals: dict[int, float] = {}
         found = False
         for addr in self._engine.addresses:
             try:
@@ -849,11 +878,23 @@ class RemotevLLMEngine(InferenceEngine):
                 if value is not None:
                     totals[key] += value
                     found = True
+            for pos, value in _sum_prometheus_per_pos_counter(
+                resp.text, "vllm:spec_decode_num_accepted_tokens_per_pos"
+            ).items():
+                per_pos_totals[pos] = per_pos_totals.get(pos, 0.0) + value
+                found = True
         if not found:
             return {}
 
         prev = self._spec_decode_prev
-        self._spec_decode_prev = totals
+        prev_pos = {
+            int(k[4:]): v for k, v in prev.items() if k.startswith("pos_")
+        }
+        next_prev = dict(totals)
+        for pos, val in per_pos_totals.items():
+            next_prev[f"pos_{pos}"] = val
+        self._spec_decode_prev = next_prev
+
         d_draft_tokens = totals["draft_tokens"] - prev.get("draft_tokens", 0.0)
         d_accepted = totals["accepted"] - prev.get("accepted", 0.0)
         d_drafts = totals["drafts"] - prev.get("drafts", 0.0)
@@ -863,12 +904,29 @@ class RemotevLLMEngine(InferenceEngine):
         # these (it drops keys without a count) and, weighting by the window's
         # draft/draft-token totals, aggregates the per-worker rates into the
         # correct global ratios rather than a plain mean.
-        return {
+        result = {
             "rollout/spec_decode/acceptance_rate": d_accepted / d_draft_tokens,
             "rollout/spec_decode/acceptance_rate__count": d_draft_tokens,
             "rollout/spec_decode/mean_accepted_len": d_accepted / d_drafts,
             "rollout/spec_decode/mean_accepted_len__count": d_drafts,
+            # Document MAL definition = 1 + sum_{j=1}^k p_j (includes bonus token).
+            "rollout/spec_decode/mal_with_bonus": 1.0 + d_accepted / d_drafts,
+            "rollout/spec_decode/mal_with_bonus__count": d_drafts,
         }
+        if per_pos_totals:
+            pos_rates: list[float] = []
+            for pos in sorted(per_pos_totals):
+                d_pos = per_pos_totals[pos] - prev_pos.get(pos, 0.0)
+                rate = d_pos / d_drafts
+                pos_rates.append(rate)
+                result[f"rollout/spec_decode/p{pos + 1}"] = rate
+                result[f"rollout/spec_decode/p{pos + 1}__count"] = d_drafts
+            if pos_rates:
+                result["rollout/spec_decode/avg_pos_acceptance_rate"] = sum(
+                    pos_rates
+                ) / len(pos_rates)
+                result["rollout/spec_decode/avg_pos_acceptance_rate__count"] = d_drafts
+        return result
 
     @classmethod
     def as_controller(cls, config: InferenceEngineConfig, scheduler: Scheduler):

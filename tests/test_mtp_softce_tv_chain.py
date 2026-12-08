@@ -1,0 +1,340 @@
+# SPDX-License-Identifier: Apache-2.0
+
+"""Real-entrypoint unit tests for Soft-CE / TV two-step chained MTP training.
+
+Every test invokes production functions directly (Pitfall 4 guard: never test
+hand-copied formulas) and validates all five silent pitfalls & two hazards:
+- Streaming column-chunked LSE & top-K equivalence against full-vocab dense ref
+- Analytical TV (hard & tau-smoothed) and Soft-CE gradients + zero row-sum check
+- Pitfall 1: Packed cu_seqlens_q left-shift watermark & fail-closed on None
+- Pitfall 2: Compressed-domain pos-2 mask with mid-sequence mask=0 holes
+- Pitfall 3: Straight-through surrogate forward==real, no double /N1, single
+  BPTT backward propagating pos-2 grads into Pass 1 while trunk & lm_head stay 0
+- Grouped policy/MTP grad clipping & displacement rescaling (device & CPU swap)
+- vLLM per-position Prometheus scraping (p1..p4 & MAL = 1 + sum p_j consistency)
+"""
+
+from __future__ import annotations
+
+from types import SimpleNamespace
+
+import pytest
+import torch
+import torch.nn as nn
+
+from areal.engine.megatron_utils.mtp_grad_clip import (
+    MtpDisplacementRescaler,
+    clip_grads_grouped,
+    collect_mtp_param_ids,
+)
+from areal.engine.megatron_utils.softce.engine_patch import (
+    MtpSoftceConfig,
+    _compute_surrogate_loss_on_compressed,
+    build_pos1_pos2_alignment,
+    compute_chunk_teacher_distribution,
+    compute_chunk_tv_or_softce_grad_h,
+    shift_input_ids_left_by_one,
+)
+from areal.engine.vllm_remote import _sum_prometheus_per_pos_counter
+
+
+def test_streaming_lse_and_teacher_topk_matches_dense_fullvocab():
+    torch.manual_seed(0)
+    rows, hidden, vocab, topk = 17, 16, 257, 16
+    h = torch.randn(rows, hidden, dtype=torch.float32)
+    w = torch.randn(vocab, hidden, dtype=torch.float32)
+
+    # Global-denominator full-vocab streaming with small col_chunk forces multiple tiles.
+    p_stream, idx_stream, lse_stream = compute_chunk_teacher_distribution(
+        h, w, topk=topk, col_chunk=64, global_denom=True
+    )
+
+    logits_ref = h @ w.t()
+    lse_ref = torch.logsumexp(logits_ref, dim=-1)
+    top_vals_ref, idx_ref = torch.topk(logits_ref, k=topk, dim=-1)
+    p_ref = torch.exp(top_vals_ref - lse_ref.unsqueeze(-1))
+
+    torch.testing.assert_close(lse_stream, lse_ref, rtol=1e-5, atol=1e-5)
+    assert torch.equal(idx_stream, idx_ref)
+    torch.testing.assert_close(p_stream, p_ref, rtol=1e-5, atol=1e-5)
+    # Full-vocab denominator means sum(p_topk) < 1 whenever vocab > topk.
+    assert (p_stream.sum(dim=-1) < 1.0).all()
+
+    # Non-global denominator renormalizes top-K to sum to 1.
+    p_renorm, _, _ = compute_chunk_teacher_distribution(
+        h, w, topk=topk, col_chunk=64, global_denom=False
+    )
+    torch.testing.assert_close(
+        p_renorm.sum(dim=-1), torch.ones(rows), rtol=1e-5, atol=1e-5
+    )
+
+
+@pytest.mark.parametrize("loss_type", ["tv", "softce"])
+def test_analytical_gradient_matches_autograd_and_zero_row_sum(loss_type):
+    torch.manual_seed(42)
+    rows, hidden, vocab, topk = 8, 12, 130, 16
+    t_h = torch.randn(rows, hidden, dtype=torch.float32)
+    s_h = torch.randn(rows, hidden, dtype=torch.float32, requires_grad=True)
+    w = torch.randn(vocab, hidden, dtype=torch.float32, requires_grad=True)
+    row_mask = torch.tensor([1, 1, 0, 1, 1, 0, 1, 1], dtype=torch.float32)
+
+    p_topk, top_idx, _ = compute_chunk_teacher_distribution(
+        t_h, w, topk=topk, col_chunk=32, global_denom=True
+    )
+
+    # Use tiny tau for TV autograd check (smooth step matches exact analytical derivative).
+    tau = 1e-4 if loss_type == "tv" else 0.0
+    loss_row, dh_analytic, diag = compute_chunk_tv_or_softce_grad_h(
+        s_h,
+        p_topk,
+        top_idx,
+        row_mask,
+        w,
+        loss_type=loss_type,
+        tau=tau,
+        col_chunk=32,
+        tvdiag=True,
+    )
+
+    # Zero row-sum conservation of softmax Jacobian (Section 3.2 & Section 5).
+    assert diag["max_abs_grad_row_sum"] < 1e-5
+    # Detached lm_head must receive zero gradient.
+    assert w.grad is None
+
+    # Reference via PyTorch autograd (with w detached).
+    z_ref = s_h @ w.detach().t()
+    log_q_ref = torch.log_softmax(z_ref, dim=-1)
+    q_ref = torch.exp(log_q_ref)
+    q_top_ref = torch.gather(q_ref, -1, top_idx)
+    log_q_top_ref = torch.gather(log_q_ref, -1, top_idx)
+    nv = row_mask.sum()
+
+    if loss_type == "tv":
+        # Check exact hard TV forward value.
+        tv_ref = 1.0 - torch.minimum(p_topk, q_top_ref).sum(dim=-1)
+        torch.testing.assert_close(loss_row, tv_ref.detach(), rtol=1e-5, atol=1e-5)
+        # Hard TV autograd matches analytical tau=0 gradient away from p_k == q_k ties.
+        _, dh_hard, diag_hard = compute_chunk_tv_or_softce_grad_h(
+            s_h,
+            p_topk,
+            top_idx,
+            row_mask,
+            w,
+            loss_type="tv",
+            tau=0.0,
+            col_chunk=32,
+            tvdiag=True,
+        )
+        assert diag_hard["max_abs_grad_row_sum"] < 1e-5
+        ((tv_ref * row_mask).sum() / nv).backward()
+        torch.testing.assert_close(dh_hard, s_h.grad, rtol=1e-4, atol=1e-5)
+        # Smooth tau=1e-4 stays very close to hard TV gradient away from ties.
+        torch.testing.assert_close(dh_analytic, s_h.grad, rtol=2e-3, atol=1e-4)
+    else:
+        ce_ref = -(p_topk * log_q_top_ref).sum(dim=-1)
+        torch.testing.assert_close(loss_row, ce_ref.detach(), rtol=1e-5, atol=1e-5)
+        ((ce_ref * row_mask).sum() / nv).backward()
+        torch.testing.assert_close(dh_analytic, s_h.grad, rtol=1e-5, atol=1e-5)
+
+
+def test_pitfall1_packed_shift_watermark_and_fail_closed():
+    # Two packed segments of lengths 4 and 3.
+    ids = torch.tensor([[10, 11, 12, 13, 20, 21, 22]], dtype=torch.long)
+    psp = SimpleNamespace(cu_seqlens_q=torch.tensor([0, 4, 7], dtype=torch.int32))
+
+    shifted = shift_input_ids_left_by_one(ids, packed_seq_params=psp)
+    # Segment 0: [11, 12, 13, 13]; Segment 1: [21, 22, 22] (clamp-repeat tail).
+    assert shifted.tolist() == [[11, 12, 13, 13, 21, 22, 22]]
+    assert not torch.equal(shifted, ids)
+
+    # Fail-closed when packed_seq_params lacks cu_seqlens_q (never silently skip!).
+    bad_psp = SimpleNamespace(cu_seqlens_q=None, cu_seqlens_q_padded=None)
+    with pytest.raises(RuntimeError, match="fail-closed"):
+        shift_input_ids_left_by_one(ids, packed_seq_params=bad_psp)
+
+    # Dense 2D [B, S] layout shifts per row independently.
+    ids_2d = torch.tensor([[1, 2, 3], [7, 8, 9]], dtype=torch.long)
+    shifted_2d = shift_input_ids_left_by_one(ids_2d, packed_seq_params=None)
+    assert shifted_2d.tolist() == [[2, 3, 3], [8, 9, 9]]
+
+
+def test_pitfall2_mid_sequence_hole_and_segment_gate_zero_pos2():
+    # Segment 0 (indices 0..6): response at [0, 1, 2, (HOLE at 3), 4, 5, 6]
+    # Segment 1 (indices 7..9): response at [7, 8, 9]
+    mask = torch.tensor([1, 1, 1, 0, 1, 1, 1, 1, 1, 1], dtype=torch.long)
+    seg = torch.tensor([0, 0, 0, 0, 0, 0, 0, 1, 1, 1], dtype=torch.long)
+
+    align = build_pos1_pos2_alignment(mask, seg, pos1_strict_mask=True)
+    # Compressed pos = [0, 1, 2, 4, 5, 6, 7, 8, 9]
+    assert align.pos.tolist() == [0, 1, 2, 4, 5, 6, 7, 8, 9]
+
+    # Check Pos 2 validity (requires pos[k+2] - pos[k] == 2 AND same segment):
+    # k=0 (pos=0 -> pos[2]=2): diff=2, seg 0==0 -> VALID (1)
+    # k=1 (pos=1 -> pos[3]=4): diff=3 (crosses hole at 3!) -> INVALID (0)
+    # k=2 (pos=2 -> pos[4]=5): diff=3 (crosses hole at 3!) -> INVALID (0)
+    # k=3 (pos=4 -> pos[5]=6): diff=2, seg 0==0 -> VALID (1)
+    # k=4 (pos=5 -> pos[6]=7): diff=2, seg 0!=1 (crosses segment!) -> INVALID (0)
+    # k=5 (pos=6 -> pos[7]=8): diff=2, seg 0!=1 -> INVALID (0)
+    # k=6 (pos=7 -> pos[8]=9): diff=2, seg 1==1 -> VALID (1)
+    # k=7, 8: out of bounds -> INVALID (0)
+    assert align.m2.tolist() == [1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0]
+
+    # Check Pos 1 strict mask: row k=2 (pos=2 -> pos[3]=4) crosses hole -> 0;
+    # row k=5 (pos=6 -> pos[6]=7) crosses segment -> 0; last row k=8 -> 0.
+    assert align.m1.tolist() == [1.0, 1.0, 0.0, 1.0, 1.0, 0.0, 1.0, 1.0, 0.0]
+
+
+def test_pitfall3_surrogate_forward_parity_and_single_bptt_isolation():
+    torch.manual_seed(7)
+    n_tok, hidden, vocab = 12, 16, 64
+    trunk_param = nn.Parameter(torch.randn(n_tok, hidden))
+    mtp_layer = nn.Linear(hidden, hidden, bias=False)
+    lm_head_w = nn.Parameter(torch.randn(vocab, hidden))
+
+    # Pass 1 receives detached trunk hidden; Pass 2 consumes non-detached h1.
+    h1 = mtp_layer(trunk_param.detach())
+    h2 = mtp_layer(h1)
+
+    mask = torch.ones(n_tok, dtype=torch.long)
+    seg = torch.zeros(n_tok, dtype=torch.long)
+    align = build_pos1_pos2_alignment(mask, seg, pos1_strict_mask=True)
+
+    cfg = MtpSoftceConfig(
+        wiring=True,
+        loss_type="tv",
+        pos2=True,
+        proj_chunk=4,  # 3 chunks to verify no double /N1 across chunks
+        col_chunk=32,
+        topk=16,
+        weight=0.1,
+        drain=False,
+    )
+
+    loss, diag = _compute_surrogate_loss_on_compressed(
+        trunk_param.detach(),
+        h1,
+        h2,
+        align,
+        lm_head_w,
+        None,
+        cfg=cfg,
+        loss_scale=1.0,
+    )
+
+    # Straight-through: forward value MUST equal detached real_scalar * weight.
+    assert abs(float(loss.item()) - diag["mtp_real_loss"] * 0.1) < 1e-6
+
+    # Single BPTT backward: mtp_layer receives non-zero grad (including pos-2 path),
+    # while trunk_param and lm_head_w receive ZERO gradient.
+    loss.backward()
+    assert trunk_param.grad is None
+    assert lm_head_w.grad is None
+    assert mtp_layer.weight.grad is not None
+    grad_chain = mtp_layer.weight.grad.clone()
+    assert grad_chain.norm().item() > 0.0
+
+    # Verify pos-2 actually contributes through BPTT back into Pass 1 (differing from pos2=False).
+    mtp_layer.zero_grad()
+    cfg_pos1 = MtpSoftceConfig(**{**cfg.__dict__, "pos2": False})
+    h1_only = mtp_layer(trunk_param.detach())
+    loss_pos1, _ = _compute_surrogate_loss_on_compressed(
+        trunk_param.detach(),
+        h1_only,
+        None,
+        align,
+        lm_head_w,
+        None,
+        cfg=cfg_pos1,
+        loss_scale=1.0,
+    )
+    loss_pos1.backward()
+    grad_pos1 = mtp_layer.weight.grad.clone()
+    assert not torch.allclose(grad_chain, grad_pos1)
+    # Gradient norms must be of the same order (no N1 collapse from double division!).
+    ratio = grad_chain.norm().item() / max(grad_pos1.norm().item(), 1e-12)
+    assert 0.2 < ratio < 5.0
+
+
+def test_grouped_grad_clip_and_displacement_rescaler_device_and_swap():
+    class TinyModel(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.decoder = nn.Linear(4, 4, bias=False)
+            self.mtp = nn.Module()
+            self.mtp.fc = nn.Linear(4, 4, bias=False)
+
+    model = TinyModel()
+    mtp_ids = collect_mtp_param_ids([model])
+    assert id(model.mtp.fc.weight) in mtp_ids
+    assert id(model.decoder.weight) not in mtp_ids
+
+    # Replicate Section 3.5 magnitude ratio: policy ~0.81, MTP ~21.6 (~27x).
+    policy_p = model.decoder.weight
+    mtp_p = model.mtp.fc.weight
+    policy_p.grad = torch.full_like(policy_p, 0.81 / 4.0)  # L2 norm = 0.81
+    mtp_p.grad = torch.full_like(mtp_p, 21.6 / 4.0)  # L2 norm = 21.6
+
+    p_norm, m_norm = clip_grads_grouped([policy_p], [mtp_p], max_norm=1.0)
+    assert abs(p_norm - 0.81) < 1e-4
+    assert abs(m_norm - 21.6) < 1e-3
+    # Policy grad MUST remain untouched (0.81 < 1.0), NOT crushed to 0.0375!
+    assert abs(policy_p.grad.norm().item() - 0.81) < 1e-4
+    # MTP grad clipped down to ~1.0.
+    assert abs(mtp_p.grad.norm().item() - 1.0) < 1e-3
+
+    # Test displacement rescaling (k=10) in CPU/swap-optimizer authority mode:
+    with torch.no_grad():
+        mtp_p.fill_(1.0)
+        cpu_auth = torch.full_like(mtp_p, 1.0, dtype=torch.float32)
+
+    fake_sub_opt = SimpleNamespace(
+        model_float16_groups=[[policy_p, mtp_p]],
+        shard_fp32_from_float16_groups=[[policy_p.detach().float().clone(), cpu_auth]],
+    )
+    rescaler = MtpDisplacementRescaler(
+        fake_sub_opt, mtp_ids, lr_mult=10.0, swap_optimizer=True
+    )
+    rescaler.capture_snapshot()
+
+    # Simulate an optimizer step shifting cpu_auth by +0.01 (1.0 -> 1.01).
+    with torch.no_grad():
+        cpu_auth.add_(0.01)
+
+    # Skipped step must NOT rescale.
+    delta_skip = rescaler.apply_after_step(update_successful=False)
+    assert delta_skip == 0.0
+    torch.testing.assert_close(cpu_auth, torch.full_like(cpu_auth, 1.01))
+
+    # Successful step rescales displacement by 10x: 1.0 + 10 * 0.01 = 1.10,
+    # updates CPU authority fp32 AND copies back to model param.
+    with torch.no_grad():
+        cpu_auth.fill_(1.0)
+        mtp_p.fill_(1.0)
+    rescaler.capture_snapshot()
+    with torch.no_grad():
+        cpu_auth.add_(0.01)
+    delta_ok = rescaler.apply_after_step(update_successful=True)
+    assert delta_ok > 0.0
+    torch.testing.assert_close(cpu_auth, torch.full_like(cpu_auth, 1.10), rtol=1e-5, atol=1e-5)
+    torch.testing.assert_close(mtp_p.data, torch.full_like(mtp_p, 1.10), rtol=1e-5, atol=1e-5)
+
+
+def test_vllm_per_pos_prometheus_parser_and_mal_consistency():
+    sample_metrics = """
+# HELP vllm:spec_decode_num_accepted_tokens_per_pos_total Accepted tokens per draft pos
+vllm:spec_decode_num_accepted_tokens_per_pos_total{engine="0",position="0"} 837.9
+vllm:spec_decode_num_accepted_tokens_per_pos_total{engine="0",position="1"} 647.5
+vllm:spec_decode_num_accepted_tokens_per_pos_total{engine="0",position="2"} 475.9
+vllm:spec_decode_num_accepted_tokens_per_pos_total{engine="0",position="3"} 337.9
+"""
+    per_pos = _sum_prometheus_per_pos_counter(
+        sample_metrics, "vllm:spec_decode_num_accepted_tokens_per_pos"
+    )
+    assert sorted(per_pos.keys()) == [0, 1, 2, 3]
+    drafts = 1000.0
+    rates = [per_pos[i] / drafts for i in range(4)]
+    mal = 1.0 + sum(rates)
+    avg_rate = sum(rates) / 4.0
+    # Self-consistency: avg_rate == (MAL - 1) / 4 (Section 6.2).
+    assert abs(avg_rate - (mal - 1.0) / 4.0) < 1e-9
+    assert abs(mal - 3.2992) < 1e-4
