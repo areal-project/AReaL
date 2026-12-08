@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -260,7 +261,9 @@ def test_dist_rollout_coordinator_forwards_reward_group_flags(monkeypatch):
         "_broadcast_and_redistribute_trajectories",
         lambda trajectories, preparation_error=None: trajectories,
     )
-    monkeypatch.setattr(dist_rollout.current_platform, "current_device", lambda: "cpu")
+    monkeypatch.setattr(
+        dist_rollout, "current_platform", SimpleNamespace(current_device=lambda: "cpu")
+    )
     monkeypatch.setattr(dist_rollout, "tensor_container_to", lambda data, device: data)
 
     coordinator.prepare_batch(
@@ -485,3 +488,242 @@ async def test_incomplete_group_metrics_include_complete_groups_in_denominator()
     assert stats["rollout/incomplete_trajectories"] == 0.5
     assert stats["rollout/incomplete_group"] == 0.5
     assert stats["rollout/incomplete_group__count"] == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fifth_usable", [True, False])
+async def test_group_prunes_on_unscored_member_only_below_minimum(fifth_usable):
+    """A zero reward is usable; a missing reward can make eight slots unreachable."""
+    last_seven_started = asyncio.Event()
+    release_seven = asyncio.Event()
+    started = []
+    cancelled = []
+
+    class Member(RolloutWorkflow):
+        async def arun_episode(self, engine, data):
+            index = workflow_context.get().sample_idx
+            if index < 4:
+                interaction = _interaction(0.0)
+                interaction.reward = None
+                return {str(index): interaction}
+            if index == 4:
+                await last_seven_started.wait()
+                interaction = _interaction(0.0)
+                if not fifth_usable:
+                    interaction.reward = None
+                return {str(index): interaction}
+            started.append(index)
+            if len(started) == 7:
+                last_seven_started.set()
+            try:
+                await release_seven.wait()
+            except asyncio.CancelledError:
+                cancelled.append(index)
+                raise
+            return {str(index): _interaction(1.0)}
+
+    group = GroupedRolloutWorkflow(
+        Member(), 12, _Logger(), min_usable_group_size=8, reward_normalization=True
+    )
+    tracker = stats_tracker.get("rollout")
+    tracker.export()
+    task = asyncio.create_task(group.arun_episode(None, {}))
+    try:
+        await asyncio.wait_for(last_seven_started.wait(), 2)
+        if fifth_usable:
+            release_seven.set()
+        result = await asyncio.wait_for(asyncio.shield(task), 2)
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+    stats = tracker.export()
+    assert stats["rollout/incomplete_trajectories"] == (4 if fifth_usable else 5)
+    assert stats["rollout/incomplete_group"] == 1
+    if fifth_usable:
+        assert list(result) == [str(i) for i in range(4, 12)]
+        assert cancelled == []
+    else:
+        assert result is None
+        assert sorted(cancelled) == list(range(5, 12))
+
+
+@pytest.mark.asyncio
+async def test_eight_successes_wait_for_remaining_trainable_members():
+    """A minimum of eight still admits all twelve successes in original order."""
+    first_eight = asyncio.Event()
+    release_tail = asyncio.Event()
+
+    class Member(RolloutWorkflow):
+        async def arun_episode(self, engine, data):
+            index = workflow_context.get().sample_idx
+            if index >= 8:
+                await release_tail.wait()
+            elif index == 7:
+                first_eight.set()
+            return {str(index): _interaction(0.0)}
+
+    group = GroupedRolloutWorkflow(Member(), 12, _Logger(), min_usable_group_size=8)
+    task = asyncio.create_task(group.arun_episode(None, {}))
+    try:
+        await asyncio.wait_for(first_eight.wait(), 2)
+        assert not task.done()
+        release_tail.set()
+        result = await asyncio.wait_for(task, 2)
+        assert list(result) == [str(i) for i in range(12)]
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["online", "subproc", "inline"])
+async def test_proxy_pruning_respects_member_lifetime(mode, monkeypatch):
+    from areal.experimental.openai.proxy.workflow import OpenAIProxyWorkflow
+
+    class Agent:
+        async def run(self, data):
+            return 0.0
+
+    proxy = OpenAIProxyWorkflow(
+        mode, agent=Agent(), proxy_gateway_addr="http://gateway.invalid"
+    )
+    group = GroupedRolloutWorkflow(proxy, 2, _Logger(), drop_incomplete_group=True)
+    finished = asyncio.Event()
+    first_result = asyncio.get_running_loop().create_future()
+    release = asyncio.Event()
+
+    async def episode(engine, data):
+        if workflow_context.get().sample_idx == 0:
+            first_result.set_result(asyncio.current_task())
+            return None
+        await release.wait()
+        finished.set()
+        return {"slow": _interaction(1.0)}
+
+    finalized = []
+
+    async def finalize(context):
+        finalized.append(finished.is_set())
+
+    monkeypatch.setattr(proxy, "arun_episode", episode)
+    monkeypatch.setattr(proxy, "_afinalize_processor_cache_group", finalize)
+    task = asyncio.create_task(group.arun_episode(None, {}))
+    try:
+        await (await first_result)
+        if mode != "inline":
+            # Schedule release after the group sees the first member finish.
+            asyncio.get_running_loop().call_soon(release.set)
+        assert await asyncio.wait_for(task, 2) is None
+        assert finalized == [mode != "inline"]
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_group_recovery_executes_slots_with_one_attempt():
+    from unittest.mock import AsyncMock, Mock
+
+    from areal.infra.group_recovery import GroupRecoveryPolicy
+    from areal.infra.workflow_context import get
+
+    attempts = []
+
+    async def run_group(data, run_attempt):
+        return await run_attempt("attempt-id")
+
+    async def run_slot(data, episode):
+        attempts.append(get().attempt_id)
+        return await episode
+
+    policy = Mock(spec=GroupRecoveryPolicy)
+    policy.run_group = AsyncMock(side_effect=run_group)
+    policy.run_slot = AsyncMock(side_effect=run_slot)
+    workflow = _ListWorkflow([{"a": _interaction(1)}, {"b": _interaction(2)}])
+    workflow.group_recovery = policy
+    group = GroupedRolloutWorkflow(workflow, 2, _Logger(), reward_normalization=True)
+    assert set(await group.arun_episode(None, {})) == {"a", "b"}
+    assert attempts == ["attempt-id", "attempt-id"]
+    policy.run_group.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_external_cancel_drains_slots_and_survives_retirement_failure():
+    import asyncio
+    from unittest.mock import AsyncMock, Mock
+
+    from areal.infra.group_recovery import GroupRecoveryPolicy
+
+    started = asyncio.Event()
+    drained = asyncio.Event()
+
+    async def run_group(data, run_attempt):
+        workflow.group_recovery = None
+        return await run_attempt("attempt-id")
+
+    async def run_slot(data, episode):
+        try:
+            await episode
+        finally:
+            drained.set()
+
+    async def episode(engine, data):
+        started.set()
+        await asyncio.Future()
+
+    policy = Mock(spec=GroupRecoveryPolicy)
+    policy.run_group.side_effect = run_group
+    policy.run_slot.side_effect = run_slot
+    workflow = _ListWorkflow([])
+    workflow.arun_episode = episode
+    workflow.group_recovery = policy
+    workflow._afinalize_processor_cache_group = AsyncMock(
+        side_effect=OSError("proxy closed")
+    )
+    group = GroupedRolloutWorkflow(workflow, 1, Mock())
+    task = asyncio.create_task(group.arun_episode(None, {}))
+    await asyncio.wait_for(started.wait(), timeout=2)
+    task.cancel("trainer stopping")
+    with pytest.raises(asyncio.CancelledError, match="trainer stopping"):
+        await task
+    assert drained.is_set()
+    workflow._afinalize_processor_cache_group.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_recovery_pruning_propagates_cancelled_sibling_contract_error():
+    from unittest.mock import AsyncMock, Mock
+
+    from areal.infra.group_recovery import GroupRecoveryPolicy
+    from areal.infra.workflow_executor import WorkflowContractError
+
+    started = asyncio.Event()
+
+    async def run_group(data, run_attempt):
+        return await run_attempt("attempt-id")
+
+    async def run_slot(data, episode):
+        return await episode
+
+    async def episode(engine, data):
+        if workflow_context.get().sample_idx == 0:
+            await started.wait()
+            return None
+        started.set()
+        try:
+            await asyncio.Future()
+        except asyncio.CancelledError as exc:
+            raise WorkflowContractError("slot cleanup failed") from exc
+
+    policy = Mock(spec=GroupRecoveryPolicy)
+    policy.run_group.side_effect = run_group
+    policy.run_slot.side_effect = run_slot
+    workflow = _ListWorkflow([])
+    workflow.arun_episode = episode
+    workflow.group_recovery = policy
+    workflow._afinalize_processor_cache_group = AsyncMock()
+    group = GroupedRolloutWorkflow(workflow, 2, Mock(), drop_incomplete_group=True)
+
+    with pytest.raises(WorkflowContractError, match="slot cleanup failed"):
+        await asyncio.wait_for(group.arun_episode(None, {}), timeout=2)
+    workflow._afinalize_processor_cache_group.assert_awaited_once()

@@ -16,7 +16,21 @@ def _cleanup_source():
     return source[start : source.index("\nPY\n}", start)]
 
 
-def test_cleanup_cancels_only_recorded_models_across_streams(tmp_path, monkeypatch):
+@pytest.mark.parametrize(
+    "registration,alias",
+    [
+        ("Registered Arena LLM proxy: model_name={alias},", "stream-areal-owned"),
+        (
+            "Registered worker-scoped Arena session gateway: model_id={alias},",
+            "stream-areal-session-0123456789abcdef",
+        ),
+    ],
+    ids=["gateway", "session-gateway"],
+)
+def test_cleanup_cancels_only_recorded_models_across_streams(
+    tmp_path, monkeypatch, registration, alias
+):
+    """Only aliases registered by this trial can select jobs in its Streams."""
     config = tmp_path / "train.yaml"
     config.write_text(
         "econfig:\n  arena_streams:\n"
@@ -26,7 +40,11 @@ def test_cleanup_cancels_only_recorded_models_across_streams(tmp_path, monkeypat
         )
     )
     log = tmp_path / "rollout.log"
-    log.write_text("model_name=stream-areal-owned\n")
+    foreign_alias = "stream-areal-session-abcdef0123456789"
+    log.write_text(
+        registration.format(alias=alias) + "\n"
+        f"Using Arena session gateway route: model_id={foreign_alias},\n"
+    )
     for key, value in {
         "ARENA_CANCEL_ROLLOUT_LOG": str(log),
         "QWEN_CONFIG": str(config),
@@ -71,13 +89,13 @@ def test_cleanup_cancels_only_recorded_models_across_streams(tmp_path, monkeypat
                     {
                         "job": {
                             "job_id": f"{stream}-owned",
-                            "model": {"model_name": "stream-areal-owned"},
+                            "model": {"model_name": alias},
                         }
                     },
                     {
                         "job": {
                             "job_id": f"{stream}-foreign",
-                            "model": {"model_name": "stream-areal-other"},
+                            "model": {"model_name": foreign_alias},
                         }
                     },
                 ],

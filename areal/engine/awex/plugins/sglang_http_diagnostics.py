@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: Apache-2.0
+
 """Record native SGLang generation failures without logging request data."""
 
 import logging

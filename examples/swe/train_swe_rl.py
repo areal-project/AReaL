@@ -26,6 +26,7 @@ from examples.swe.arena_reward_mapping import (
     load_harness_mapping,
     prepare_reward_mapping,
 )
+from examples.swe.efficiency import efficiency_agent_kwargs
 from examples.swe.utils import ArenaRewardRefConfig, ArenaStreamConfig, SWEPPOConfig
 
 from areal.api.cli_args import load_expr_config
@@ -221,16 +222,22 @@ class _ArenaMixtureClient(ArenaOpenAPIClient):
             self._streams[stream_id] = super().resolve_stream(stream_id, client=client)
         return deepcopy(self._streams[stream_id])
 
-    def get_all_dataset_rows(self, stream_id, llm_protocol="chat_completions", *, client=None):
+    def get_all_dataset_rows(
+        self, stream_id, llm_protocol="chat_completions", *, client=None
+    ):
         key = (stream_id, llm_protocol)
         if key not in self._rows:
-            self._rows[key] = super().get_all_dataset_rows(stream_id, llm_protocol, client=client)
+            self._rows[key] = super().get_all_dataset_rows(
+                stream_id, llm_protocol, client=client
+            )
         return [row.copy() for row in self._rows[key]]
 
     def get_published_version(self, kind, key, version, *, client=None):
         ref = (kind, key, version)
         if ref not in self._published:
-            self._published[ref] = super().get_published_version(kind, key, version, client=client)
+            self._published[ref] = super().get_published_version(
+                kind, key, version, client=client
+            )
         return deepcopy(self._published[ref])
 
 
@@ -374,6 +381,7 @@ def main(args):
 
     config, _ = load_expr_config(args, SWEPPOConfig)
     econfig = config.econfig
+    efficiency_kwargs = efficiency_agent_kwargs(config.actor)
 
     # When using Ray scheduler, ensure SWEAgent deps are on all nodes
     if config.scheduler.type == "ray" and econfig.dataset_source == "jsonl":
@@ -438,6 +446,7 @@ def main(args):
         workflow_kwargs["experiment_name"] = (
             f"{config.experiment_name}-{config.trial_name}"
         )
+        workflow_kwargs.update(efficiency_kwargs)
 
     # Eval workflow with lower temperature for deterministic evaluation
     eval_workflow_kwargs = workflow_kwargs.copy()

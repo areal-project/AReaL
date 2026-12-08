@@ -5,8 +5,13 @@ import copy
 import getpass
 import os
 import shlex
+import struct
 import sys
+import tempfile
+import threading
 import time
+from collections.abc import Callable
+from concurrent.futures import Future
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -17,6 +22,7 @@ import ray
 import ray.exceptions
 import requests
 from ray.actor import ActorHandle
+from ray.util.client.common import ClientObjectRef
 from ray.util.placement_group import placement_group, remove_placement_group
 from ray.util.scheduling_strategies import (
     NodeAffinitySchedulingStrategy,
@@ -36,6 +42,7 @@ from areal.infra.scheduler.exceptions import (
     EngineCallError,
     EngineCreationError,
     EngineImportError,
+    LauncherFailedError,
     RPCConnectionError,
     SchedulerError,
     WorkerConfigurationError,
@@ -181,6 +188,7 @@ class RayWorkerProcessLauncher:
         self.env_vars = env_vars or {}
         self.host = gethostip()
         self.worker_processes: dict[str, Any] = {}
+        self._guard_status_files = {}
         self.visible_devices = self._get_visible_devices()
         self.backend_process_manager: RayBackendWorkerProcessManager | None = None
 
@@ -287,12 +295,18 @@ class RayWorkerProcessLauncher:
                     "auto",
                     " ".join(worker["cmd"]),
                 )
+                status_fd = None
+                if sys.platform == "linux":
+                    status_file = tempfile.TemporaryFile()
+                    self._guard_status_files[worker["worker_id"]] = status_file
+                    status_fd = status_file.fileno()
                 worker["process"] = run_with_streaming_logs(
                     worker["cmd"],
                     self.log_file,
                     self.merged_log,
                     worker["role"],
                     env=worker["env"],
+                    status_fd=status_fd,
                 )
                 started.append(worker)
 
@@ -326,6 +340,10 @@ class RayWorkerProcessLauncher:
                             "Failed to stop partially started Ray worker",
                             exc_info=True,
                         )
+            for worker in workers:
+                status_file = self._guard_status_files.pop(worker["worker_id"], None)
+                if status_file is not None:
+                    status_file.close()
             raise
 
     def worker_statuses(self, worker_ids: list[str]) -> dict[str, dict[str, Any]]:
@@ -335,7 +353,20 @@ class RayWorkerProcessLauncher:
             if process is None:
                 statuses[worker_id] = {"exists": False, "returncode": None}
             else:
-                statuses[worker_id] = {"exists": True, "returncode": process.poll()}
+                status_file = self._guard_status_files.get(worker_id)
+                # poll the shell first, then read the definitive target status.
+                returncode = process.poll()
+                record = os.pread(status_file.fileno(), 8, 0) if status_file else b""
+                if len(record) == 8:
+                    pid, returncode = struct.unpack("=ii", record)
+                    statuses[worker_id] = {
+                        "exists": True,
+                        "returncode": returncode,
+                        "pid": pid,
+                    }
+                else:
+                    statuses[worker_id] = {"exists": True, "returncode": returncode}
+
         return statuses
 
     def start_backend_worker(
@@ -394,6 +425,9 @@ class RayWorkerProcessLauncher:
             )
             self._stop_processes(processes)
             self.worker_processes.clear()
+            for status_file in self._guard_status_files.values():
+                status_file.close()
+            self._guard_status_files.clear()
         except Exception:
             logger.warning("Failed to stop Ray launcher processes", exc_info=True)
 
@@ -410,6 +444,111 @@ class RayWorkerInfo:
     task_index: int
     launchers: list[ActorHandle] = field(default_factory=list)
     spec: SchedulingSpec | None = None
+
+
+class _RayWorkerWatch:
+    """One outstanding status RPC per launcher, scoped to one role generation."""
+
+    def __init__(self, groups: list[tuple[ActorHandle, list[str]]]):
+        self.groups = groups
+        self.pending: dict[int, ray.ObjectRef | Future] = {}
+        self.subscribers: dict[object, tuple[str, Callable[[Exception], None]]] = {}
+        self.failure: Exception | None = None
+        self.recheck = threading.Event()
+        self.stopped = threading.Event()
+        self.thread: threading.Thread | None = None
+
+    def poll(self) -> set[int]:
+        """Return indices of launchers with unknown status. Raise on confirmed death."""
+        unknown = set()
+        native_refs = {}
+        ready = {}
+        for index, (launcher, ids) in enumerate(self.groups):
+            try:
+                ref = self.pending.get(index)
+                if ref is None:
+                    ref = launcher.worker_statuses.remote(ids)
+                    self.pending[index] = ref
+                    if isinstance(ref, ClientObjectRef):
+                        # Ray Client's ref destructor waits for the scheduling ID.
+                        # Retain it until Ray replies, even if this watch is stopped.
+                        id_future = ref._id_future
+                        if id_future is not None:
+                            id_future.add_done_callback(
+                                lambda _, hold=[ref]: hold.clear()
+                            )
+                if isinstance(ref, ClientObjectRef):
+                    # Ray Client's binary(), wait(), and future() all resolve the
+                    # scheduling ID synchronously. Skip an unresolved one.
+                    if ref._id_future is not None and not ref._id_future.done():
+                        unknown.add(index)
+                        continue
+                    # The result is delivered on the Client data stream. Avoid the
+                    # synchronous WaitObject RPC, which can retry while reconnecting.
+                    ref = self.pending[index] = ref.future()
+                if isinstance(ref, Future):
+                    if ref.done():
+                        ready[index] = ref
+                    else:
+                        unknown.add(index)
+                else:
+                    native_refs[index] = ref
+            except ray.exceptions.ActorDiedError as exc:
+                raise LauncherFailedError(
+                    f"Ray launcher for {ids} died: {exc}"
+                ) from exc
+            except Exception:
+                self.pending.pop(index, None)
+                logger.debug(
+                    "Launcher status submission failed for %s", ids, exc_info=True
+                )
+                unknown.add(index)
+
+        if native_refs:
+            try:
+                refs = list(native_refs.values())
+                done, _ = ray.wait(refs, num_returns=len(refs), timeout=2)
+            except Exception:
+                # Retry with fresh refs after a transport or invalid-reference error.
+                for index in native_refs:
+                    del self.pending[index]
+                unknown.update(native_refs)
+                logger.debug("Ray status wait failed", exc_info=True)
+            else:
+                done = set(done)
+                for index, ref in native_refs.items():
+                    if ref in done:
+                        ready[index] = ref
+                    else:
+                        unknown.add(index)
+
+        for index, ref in ready.items():
+            del self.pending[index]
+            ids = self.groups[index][1]
+            try:
+                statuses = ref.result() if isinstance(ref, Future) else ray.get(ref)
+            except ray.exceptions.ActorDiedError as exc:
+                raise LauncherFailedError(
+                    f"Ray launcher for {ids} died: {exc}"
+                ) from exc
+            except Exception:
+                logger.debug("Launcher status unavailable for %s", ids, exc_info=True)
+                unknown.add(index)
+                continue
+            for worker_id in ids:
+                status = statuses.get(worker_id)
+                if status is None:
+                    unknown.add(index)
+                elif not status["exists"]:
+                    raise WorkerNotFoundError(worker_id)
+                elif status["returncode"] is not None:
+                    detail = (
+                        f"Guard PID {status['pid']}"
+                        if "pid" in status
+                        else "Worker command exited"
+                    )
+                    raise WorkerFailedError(worker_id, status["returncode"], detail)
+        return unknown
 
 
 def group_colocated_gpus(
@@ -652,6 +791,8 @@ class RayScheduler(Scheduler):
 
         self.startup_timeout = startup_timeout
         self.health_check_interval = health_check_interval
+        self._worker_watches: dict[str, _RayWorkerWatch] = {}
+        self._worker_watches_lock = threading.Lock()
         self.exp_config = exp_config
 
         # Internal state
@@ -725,74 +866,141 @@ class RayScheduler(Scheduler):
             except Exception as e:
                 logger.error(f"Error stopping Ray launcher for role {role}: {e}")
 
-    def _check_worker_process_status(self, role: str) -> None:
-        """Check Ray worker process status and raise if failed."""
-        # For colocated/forked roles, check the target role's process status instead
-        if role in self._colocated_roles:
-            target_role = self._colocated_roles[role]
-            return self._check_worker_process_status(target_role)
+    def _worker_owner_role(self, role: str) -> str:
+        while role in self._colocated_roles:
+            role = self._colocated_roles[role]
+        return role
 
+    def _worker_watch(self, role: str) -> _RayWorkerWatch:
         if role not in self._launchers:
-            raise WorkerNotFoundError(f"Role '{role}' not found")
-
-        workers_by_launcher: list[tuple[ActorHandle, list[RayWorkerInfo]]] = []
-        for worker_info in self._workers.get(role, []):
-            if not worker_info.launchers:
+            raise WorkerNotFoundError(role)
+        groups: list[tuple[ActorHandle, list[str]]] = []
+        for info in self._workers.get(role, []):
+            if not info.launchers:
                 continue
-            head_launcher = worker_info.launchers[0]
-            for launcher, worker_infos in workers_by_launcher:
-                if launcher is head_launcher:
-                    worker_infos.append(worker_info)
+            head = info.launchers[0]
+            for launcher, ids in groups:
+                if launcher is head:
+                    ids.append(info.worker.id)
                     break
             else:
-                workers_by_launcher.append((head_launcher, [worker_info]))
+                groups.append((head, [info.worker.id]))
+        return _RayWorkerWatch(groups)
 
-        refs = []
-        for launcher, worker_infos in workers_by_launcher:
-            refs.append(
-                (
-                    worker_infos,
-                    launcher.worker_statuses.remote(
-                        [worker_info.worker.id for worker_info in worker_infos]
-                    ),
+    def monitor_worker_failures(
+        self, role: str, on_failure: Callable[[Exception], None]
+    ) -> Callable[[], None] | None:
+        # Forked workers are children of another Guard rather than launcher-owned
+        # processes. A parent-only check cannot certify the child's liveness.
+        if sys.platform != "linux" or (
+            role in self._colocated_roles and role in self._workers
+        ):
+            return None
+        owner = self._worker_owner_role(role)
+        token = object()
+        with self._worker_watches_lock:
+            watch = self._worker_watches.get(owner)
+            if watch is None:
+                watch = self._worker_watch(owner)
+                if not watch.groups:
+                    return None
+                self._worker_watches[owner] = watch
+                watch.thread = threading.Thread(
+                    target=self._monitor_worker_watch,
+                    args=(owner, watch),
+                    name=f"WorkerHealth-{owner}",
+                    daemon=True,
                 )
-            )
+                watch.thread.start()
+            watch.subscribers[token] = (role, on_failure)
+            failure = watch.failure
 
-        for worker_infos, ref in refs:
+        if failure is not None:
+            on_failure(failure)
+
+        def stop():
+            thread = None
+            with self._worker_watches_lock:
+                watch.subscribers.pop(token, None)
+                if not watch.subscribers and self._worker_watches.get(owner) is watch:
+                    del self._worker_watches[owner]
+                    watch.stopped.set()
+                    watch.recheck.set()
+                    thread = watch.thread
+            if thread is not None and thread is not threading.current_thread():
+                thread.join(timeout=3)
+
+        return stop
+
+    def _monitor_worker_watch(self, role: str, watch: _RayWorkerWatch) -> None:
+        previous_unknown = set()
+        while not watch.stopped.is_set():
             try:
-                statuses = ray.get(ref, timeout=2)
-            except ray.exceptions.GetTimeoutError:
-                logger.debug(
-                    "Timed out querying Ray worker process status for role %s; "
-                    "status is unknown",
-                    role,
-                )
-                continue
-            except ray.exceptions.RayActorError as e:
-                worker_info = worker_infos[0]
-                logs = self._read_log_tail(role)
-                raise WorkerFailedError(
-                    worker_info.worker.id,
-                    -1,
-                    f"Ray worker process launcher failed: {e}. Logs:\n{logs}",
-                ) from e
+                unknown = watch.poll()
+            except (WorkerFailedError, LauncherFailedError, WorkerNotFoundError) as exc:
+                failure = self._with_worker_log(role, exc)
+                with self._worker_watches_lock:
+                    if watch.stopped.is_set():
+                        return
+                    watch.failure = failure
+                    callbacks = list(watch.subscribers.values())
+                for subscriber, callback in callbacks:
+                    try:
+                        callback(failure)
+                    except Exception:
+                        logger.exception(
+                            "Worker health callback failed for %s", subscriber
+                        )
+                return
+            except Exception as exc:
+                logger.warning("Could not query worker health for %s: %s", role, exc)
+            else:
+                if unknown != previous_unknown:
+                    logger.warning(
+                        "Launchers with unknown status for %s: %s",
+                        role,
+                        [watch.groups[index][1] for index in sorted(unknown)],
+                    )
+                previous_unknown = unknown
+            # Coalesce connection failures to at most one accelerated scan per second.
+            minimum = min(1.0, self.health_check_interval)
+            if watch.stopped.wait(minimum):
+                return
+            watch.recheck.wait(self.health_check_interval - minimum)
+            watch.recheck.clear()
 
-            for worker_info in worker_infos:
-                status = statuses.get(worker_info.worker.id, {})
-                if not status.get("exists"):
-                    logs = self._read_log_tail(role)
-                    raise WorkerFailedError(
-                        worker_info.worker.id,
-                        -1,
-                        f"Ray worker process is missing from launcher. Logs:\n{logs}",
-                    )
-                if status.get("returncode") is not None:
-                    logs = self._read_log_tail(role)
-                    raise WorkerFailedError(
-                        worker_info.worker.id,
-                        status["returncode"],
-                        logs,
-                    )
+    def _with_worker_log(self, role: str, exc: SchedulerError) -> SchedulerError:
+        if not isinstance(exc, (WorkerFailedError, LauncherFailedError)):
+            return exc
+        try:
+            tail = self._read_log_tail(role)
+        except OSError:
+            logger.warning("Could not read worker logs for %s", role, exc_info=True)
+            return exc
+        if not tail:
+            return exc
+        if isinstance(exc, WorkerFailedError):
+            failure = WorkerFailedError(
+                exc.worker_id, exc.exit_code, f"{exc.stderr}\n{tail}"
+            )
+        else:
+            failure = LauncherFailedError(f"{exc}\n{tail}")
+        failure.__cause__ = exc
+        return failure
+
+    def _check_worker_process_status(self, role: str) -> None:
+        owner = self._worker_owner_role(role)
+        watch = self._worker_watches.get(owner)
+        if watch is None:
+            try:
+                self._worker_watch(owner).poll()
+            except (WorkerFailedError, LauncherFailedError) as exc:
+                failure = self._with_worker_log(owner, exc)
+                if failure is exc:
+                    raise
+                raise failure from exc
+        elif watch.failure is not None:
+            raise watch.failure
 
     def _verify_worker_alive(self, worker_id: str) -> RayWorkerInfo:
         """Verify worker exists and job is running."""
@@ -2172,6 +2380,19 @@ class RayScheduler(Scheduler):
                 self.delete_workers(r)
             return
 
+        # Deleting an alias only removes its own subscriptions.
+        owner = self._worker_owner_role(role)
+        with self._worker_watches_lock:
+            watch = self._worker_watches.get(owner)
+            if watch is not None:
+                for token, (subscriber, _) in list(watch.subscribers.items()):
+                    if subscriber == role:
+                        del watch.subscribers[token]
+                if owner == role or not watch.subscribers:
+                    del self._worker_watches[owner]
+                    watch.stopped.set()
+                    watch.recheck.set()
+
         # Handle colocated/forked role
         if role in self._colocated_roles:
             target_role = self._colocated_roles[role]
@@ -2593,6 +2814,11 @@ class RayScheduler(Scheduler):
                 last_error = f"Request timeout: {e}"
                 logger.warning(f"Request timeout on attempt {attempt}/{max_retries}")
             except (aiohttp.ClientConnectionError, aiohttp.ClientConnectorError) as e:
+                watch = self._worker_watches.get(
+                    self._worker_owner_role(worker_info.role)
+                )
+                if watch is not None:
+                    watch.recheck.set()
                 self._check_worker_process_status(worker_info.role)
                 last_error = f"Connection error: {e}"
                 logger.warning(f"Connection error on attempt {attempt}/{max_retries}")

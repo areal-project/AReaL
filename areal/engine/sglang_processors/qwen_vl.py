@@ -153,7 +153,9 @@ class AReaLQwenImageProcessor(QwenVLImageProcessor):
             native = await super().process_mm_data_async(
                 image_data, input_text, request_obj, *args, **kwargs
             )
-            return copy_mm_record(native, mm_items=compact_mm_item_storage(native.mm_items))
+            return copy_mm_record(
+                native, mm_items=compact_mm_item_storage(native.mm_items)
+            )
         if (
             not isinstance(input_text, list)
             or request_obj.video_data

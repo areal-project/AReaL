@@ -63,6 +63,9 @@ class OpenAIProxyClient:
         Unique identifier for this task
     admin_api_key : str
         Admin API key for management operations
+    sampling_seed_identity : str | None
+        Logical task and sample identity used for deterministic request seeds.
+        Defaults to the task ID when omitted.
     processor_cache_group_id : str | None
         Shared processor-cache identity for grouped rollout sessions.
     processor_cache_group_size : int
@@ -100,6 +103,7 @@ class OpenAIProxyClient:
         processor_cache_group_size: int = 1,
         shared_tensor_resolver: SharedTensorResolver | None = None,
         metadata: dict[str, Any] | None = None,
+        sampling_seed_identity: str | None = None,
     ):
         self._session = session
         self.base_url = ensure_end_with_slash(base_url)
@@ -109,6 +113,7 @@ class OpenAIProxyClient:
         self._processor_cache_group_size = processor_cache_group_size
         self._shared_tensor_resolver = shared_tensor_resolver
         self._metadata = metadata
+        self._sampling_seed_identity = sampling_seed_identity
         if processor_cache_group_id is not None and shared_tensor_resolver is None:
             self._shared_tensor_resolver = SharedTensorResolver()
         self.session_id: str | None = None
@@ -199,7 +204,7 @@ class OpenAIProxyClient:
             Route process-reward metrics to the eval-rollout scope.
         episode_reward : float, optional
             Assign an episode return to disjoint concat segments before tensor
-            serialization. Applied only when the proxy has no PRM runner.
+            serialization and optional PRM scoring.
         response_validation_policy : {"final_response", "artifact_reward"}
             Explicitly allow an empty final response for externally scored
             artifacts. Requires a concat episode reward and no PRM runner.
@@ -274,6 +279,7 @@ class OpenAIProxyClient:
             url=f"{self.base_url}{RL_START_SESSION_PATHNAME}",
             payload=StartSessionRequest(
                 task_id=self.task_id,
+                sampling_seed_identity=self._sampling_seed_identity,
                 processor_cache_group_id=self._processor_cache_group_id,
                 processor_cache_group_size=self._processor_cache_group_size,
                 metadata=self._metadata,

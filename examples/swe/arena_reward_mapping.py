@@ -99,7 +99,12 @@ def prepare_reward_mapping(
     if client is None:
         with httpx.Client(timeout=arena.timeout) as shared_client:
             return prepare_reward_mapping(
-                arena, stream_id, rows, filename, client=shared_client, stream=stream,
+                arena,
+                stream_id,
+                rows,
+                filename,
+                client=shared_client,
+                stream=stream,
                 validation_workers=validation_workers,
             )
     path = Path(filename).expanduser()
@@ -205,7 +210,9 @@ def prepare_reward_mapping(
         arena.get_published_version(*reference, client=client)
 
     if validation_workers > 1:
-        with ThreadPoolExecutor(max_workers=min(validation_workers, len(references))) as pool:
+        with ThreadPoolExecutor(
+            max_workers=min(validation_workers, len(references))
+        ) as pool:
             for _ in pool.map(validate, references):
                 pass
     else:

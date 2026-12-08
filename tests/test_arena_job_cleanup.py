@@ -237,6 +237,7 @@ def test_early_rollout_cleanup_failure_still_cancels_arena_job(
         return cleanup
 
     controller = object.__new__(RolloutController)
+    controller._stop_worker_monitor = None
     controller._stop_proxy_gateway = step("gateway")
     controller._dispatcher = SimpleNamespace(destroy=step("dispatcher"))
     controller._stop_callback_server = step("callback")
@@ -373,6 +374,58 @@ async def test_legacy_launch_resolves_job_using_exact_task(monkeypatch):
         with pytest.raises(asyncio.CancelledError):
             await _launch(client, http_client)
     assert len(calls) == 3
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "cancel_again", [False, True], ids=["prune", "prune-and-shutdown"]
+)
+async def test_cancellation_during_job_lookup_finishes_remote_cleanup(
+    cancel_again: bool,
+):
+    """Pruning during job lookup must still cancel the owned job."""
+    lookup_started = asyncio.Event()
+    release_lookup = asyncio.Event()
+    requests = []
+
+    async def handle(request):
+        path = request.url.path
+        requests.append((request.method, path))
+        if path.endswith("/launch_one_task"):
+            return httpx.Response(202, json={"task_id": "task-1", "status": "PENDING"})
+        if path.endswith("/result"):
+            return httpx.Response(400)  # Poll failure starts cleanup.
+        if path == "/openapi/v1/tasks/task-1":
+            lookup_started.set()
+            await release_lookup.wait()
+            return httpx.Response(
+                200, json={"task_id": "task-1", "job_id": "owned-job"}
+            )
+        assert path == "/openapi/v1/jobs/owned-job/cancel"
+        return httpx.Response(200, json={"cancelled_tasks": 1})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as http:
+        member = asyncio.create_task(_launch(_client(), http))
+        try:
+            await asyncio.wait_for(lookup_started.wait(), 2)
+            member.cancel()
+            if cancel_again:
+                # Deliver pruning before the shutdown cancellation.
+                await asyncio.sleep(0)
+                member.cancel()
+        finally:
+            release_lookup.set()
+            (outcome,) = await asyncio.wait_for(
+                asyncio.gather(member, return_exceptions=True), 2
+            )
+
+    assert requests == [
+        ("POST", "/openapi/v1/streams/stream-1/launch_one_task"),
+        ("GET", "/openapi/v1/tasks/task-1/result"),
+        ("GET", "/openapi/v1/tasks/task-1"),
+        ("POST", "/openapi/v1/jobs/owned-job/cancel"),
+    ]
+    assert isinstance(outcome, asyncio.CancelledError)
 
 
 @pytest.mark.asyncio
@@ -556,3 +609,55 @@ async def test_slow_job_cleanup_is_bounded_and_preserves_cancellation(monkeypatc
             await asyncio.wait_for(_launch(client, http_client), timeout=1)
     assert cancel_entered.is_set()
     assert caught.value is original
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("late_status", ["RUNNING", "DONE", "HARNESS_FAILED", None])
+@pytest.mark.parametrize(
+    "cancel_again", [False, True], ids=["prune", "prune-and-timeout"]
+)
+@pytest.mark.parametrize("recovery_enabled", [False, True])
+async def test_cancel_during_launch_recovers_only_the_live_job(
+    late_status, cancel_again, recovery_enabled
+):
+    """A second cancellation must not lose an accepted launch's late receipt."""
+    entered = asyncio.Event()
+    release = asyncio.Event()
+    calls = []
+
+    async def handle(request):
+        calls.append((request.method, request.url.path))
+        if request.url.path.endswith("/cancel"):
+            return httpx.Response(200, json={"cancelled_tasks": 1})
+        entered.set()
+        await release.wait()
+        return httpx.Response(
+            200,
+            json={
+                "job_id": "owned-job",
+                "task_id": "task-1",
+                "status": late_status,
+                "score": 1.0,
+            },
+        )
+
+    client = _client()
+    client.group_recovery_enabled = recovery_enabled
+    client.timeout = 0.1
+    client.request_retries = 3
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as http:
+        task = asyncio.create_task(_launch(client, http))
+        await asyncio.wait_for(entered.wait(), 2)
+        task.cancel()
+        if cancel_again:
+            # Deliver the first cancellation while the POST remains pending.
+            await asyncio.sleep(0)
+            task.cancel()
+        if late_status is not None:
+            release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(task, 2)
+    expected = [("POST", "/openapi/v1/streams/stream-1/launch_one_task")]
+    if late_status == "RUNNING":
+        expected.append(("POST", "/openapi/v1/jobs/owned-job/cancel"))
+    assert calls == expected
