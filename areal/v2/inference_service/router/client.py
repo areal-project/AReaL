@@ -89,6 +89,7 @@ class RouteClient:
         self._failed = False
         self._tasks: set[asyncio.Task] = set()
         self._probe_at: dict[str, float] = {}
+        self._unavailable_until: dict[str, float] = {}
 
     def set_sender_state(self, paused: bool, control_seq: int) -> None:
         with self._lock:
@@ -100,6 +101,7 @@ class RouteClient:
                 raise RoutingError("FAILED")
             if control_seq != self._control_seq:
                 self._probe_at.clear()
+                self._unavailable_until.clear()
             self._paused = paused
             self._control_seq = control_seq
 
@@ -128,23 +130,36 @@ class RouteClient:
         claimed: dict[str, float],
         *,
         retry_key: str | None = None,
-    ) -> None:
+    ) -> bool:
         opened = []
+        timed_out = False
         with self._lock:
-            if seq != self._control_seq:
-                return
+            if seq != self._control_seq or self._paused or self._failed:
+                return False
             for key, due in claimed.items():
                 # A backend-scoped response proves the pool is serving others.
                 if key != retry_key and self._probe_at.get(key) == due:
                     self._probe_at.pop(key)
+                    self._unavailable_until.pop(key, None)
                     opened.append(key)
             deferred = retry_key is not None and retry_key not in self._probe_at
-            if deferred:
-                self._probe_at[retry_key] = time.monotonic() + _ROUTE_PROBE_INTERVAL
+            if retry_key is not None:
+                now = time.monotonic()
+                deadline = self._unavailable_until.setdefault(
+                    retry_key, now + self.control_timeout
+                )
+                timed_out = now >= deadline
+                if deferred:
+                    self._probe_at[retry_key] = min(
+                        now + _ROUTE_PROBE_INTERVAL, deadline
+                    )
+                elif not timed_out:
+                    self._probe_at[retry_key] = min(self._probe_at[retry_key], deadline)
         for key in opened:
             logger.info("Router admission probe reopened scope=%s", key)
         if deferred:
             logger.info("Router admission probe deferred scope=%s", retry_key)
+        return timed_out
 
     async def _post(
         self, session: aiohttp.ClientSession, path: str, body: dict
@@ -210,8 +225,9 @@ class RouteClient:
             # connector. No backend generation was scheduled for this ID.
             async with aiohttp.ClientSession() as metadata_session:
                 await self._post(metadata_session, "/routing/cancel_acquire", request)
-        except RoutingError:
-            await self.fail_pool(session)
+        except RoutingError as exc:
+            if exc.code != "STALE_RUN":
+                await self.fail_pool(session)
             raise
 
     async def release(
@@ -329,7 +345,6 @@ class RouteClient:
         execution: Execution,
         generate: Callable[[LeaseResponse], Awaitable[tuple[T, str]]],
     ) -> tuple[T, int]:
-        unavailable: tuple[int, float] | None = None
         retry_key: str | None = None
         while True:
             with self._lock:
@@ -342,7 +357,6 @@ class RouteClient:
                 raise RoutingError("FAILED")
             if paused:
                 # Intentional training pauses do not consume the health budget.
-                unavailable = None
                 retry_key = None
                 await asyncio.sleep(0.05)
                 continue
@@ -366,17 +380,8 @@ class RouteClient:
                     raise RoutingError("METADATA_UNCERTAIN") from exc
             except RoutingError as exc:
                 if exc.code == "PAUSED":
-                    unavailable = None
                     retry_key = None
                     await asyncio.sleep(0.05)
-                    continue
-                if exc.code == "CAPACITY_EXHAUSTED":
-                    unavailable = None
-                    retry_key = exc.retry_key
-                    if retry_key is not None:
-                        self._record_route_probe(seq, claimed, retry_key=retry_key)
-                    else:
-                        await asyncio.sleep(random.uniform(0.10, 0.25))
                     continue
                 if exc.code == "UNAVAILABLE":
                     with self._lock:
@@ -388,24 +393,16 @@ class RouteClient:
                             or seq != self._control_seq
                         )
                     if interrupted:
-                        unavailable = None
                         retry_key = None
                         continue
-                    # No lease was allocated. Allow health to recover without
-                    # migrating a bound session. Bound continuous unavailability
-                    # per control epoch; pause/resume starts a fresh budget.
-                    now = time.monotonic()
-                    if unavailable is None or unavailable[0] != seq:
-                        unavailable = (seq, now + self.control_timeout)
-                    elif now >= unavailable[1]:
-                        if exc.retry_key in (None, POOL_RETRY_KEY):
+                    # A shared scope budget survives probe rotation between tasks.
+                    retry_key = exc.retry_key or POOL_RETRY_KEY
+                    if self._record_route_probe(seq, claimed, retry_key=retry_key):
+                        if retry_key == POOL_RETRY_KEY:
                             await self.fail_pool(session)
-                        raise RoutingError("CONTROL_TIMEOUT") from exc
-                    retry_key = exc.retry_key
-                    if retry_key is not None:
-                        self._record_route_probe(seq, claimed, retry_key=retry_key)
-                    else:
-                        await asyncio.sleep(random.uniform(0.20, 0.30))
+                        raise RoutingError(
+                            "CONTROL_TIMEOUT", retry_key=retry_key
+                        ) from exc
                     continue
                 if exc.code == "METADATA_UNCERTAIN":
                     await self._cancel_uncertain_acquire(session, request)
@@ -413,7 +410,6 @@ class RouteClient:
                 if exc.code not in ("SESSION_CLOSED", "STALE_RUN", "CLOSED"):
                     await self.fail_pool(session)
                 raise
-            unavailable = None
             self._record_route_probe(seq, claimed)
             with self._lock:
                 # Registration and pause/close are mutually exclusive. Once

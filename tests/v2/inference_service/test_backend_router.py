@@ -3,6 +3,7 @@
 import asyncio
 from collections import Counter
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import httpx
 import pytest
@@ -289,6 +290,52 @@ async def test_route_validates_target_and_preserves_owner_response_and_counts():
         }
 
 
+@pytest.mark.asyncio
+async def test_cancel_acquire_asgi_requires_admin_and_fences_late_route():
+    app = create_app(RouterConfig(admin_api_key="test"))
+    state = app.state.backend_registry
+    await state.register(
+        RegisterBackends(
+            **IDENTITY,
+            weight_version=0,
+            backends=[
+                BackendSpec(backend_id="0", backend_addr="http://backend", capacity=1)
+            ],
+        )
+    )
+    await transition(state, "READY", 0)
+    pending = {**IDENTITY, "request_id": "retired", "target": "backend"}
+    admin = {"Authorization": "Bearer test"}
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://router"
+    ) as client:
+        response = await client.post("/routing/cancel_acquire", json=pending)
+        assert response.status_code == 401
+        response = await client.post(
+            "/routing/cancel_acquire",
+            json=pending,
+            headers={"Authorization": "Bearer invalid"},
+        )
+        assert response.status_code == 403
+        response = await client.post(
+            "/routing/cancel_acquire", json=pending, headers=admin
+        )
+        assert response.status_code == 200
+        assert response.json() == {"status": "ok"}
+        response = await client.post("/route", json=pending, headers=admin)
+        assert response.status_code == 409
+        assert response.json() == {"detail": {"code": "REQUEST_FINISHED"}}
+        await state.update_health("pool", "run", "0", False)
+        response = await client.post(
+            "/route", json={**pending, "request_id": "next"}, headers=admin
+        )
+        assert response.status_code == 503
+        assert response.json() == {
+            "detail": {"code": "UNAVAILABLE", "retry_key": "pool"}
+        }
+    assert (await state.snapshot(**IDENTITY))["outstanding"] == 0
+
+
 @pytest_asyncio.fixture
 async def live_client():
     state = await registry()
@@ -567,6 +614,29 @@ async def test_acquire_cancellation_requires_router_acknowledgement(
 
 
 @pytest.mark.asyncio
+async def test_cancel_uncertain_acquire_preserves_stale_run(live_client, monkeypatch):
+    state, route, session, _ = live_client
+    post = AsyncMock(
+        side_effect=[RoutingError("METADATA_UNCERTAIN"), RoutingError("STALE_RUN")]
+    )
+    monkeypatch.setattr(route, "_post", post)
+    fail_pool = AsyncMock()
+    monkeypatch.setattr(route, "fail_pool", fail_pool)
+    generate = AsyncMock()
+
+    with pytest.raises(RoutingError, match="STALE_RUN"):
+        await route.execute(session, "stale", generate)
+
+    assert [call.args[1] for call in post.await_args_list] == [
+        "/route",
+        "/routing/cancel_acquire",
+    ]
+    fail_pool.assert_not_awaited()
+    generate.assert_not_awaited()
+    assert (await state.snapshot(**IDENTITY))["state"] == "READY"
+
+
+@pytest.mark.asyncio
 async def test_metadata_retry_uses_remaining_total_budget(live_client, monkeypatch):
     from areal.v2.inference_service.router import client as router_client
 
@@ -624,6 +694,47 @@ async def test_pool_outage_shares_a_probe_across_workflows(live_client):
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("pool_outage", [False, True])
+async def test_outage_deadline_survives_probe_caller_rotation(
+    live_client, monkeypatch, pool_outage
+):
+    from areal.v2.inference_service.router import client as router_client
+
+    state, route, session, controls = live_client
+    sticky_session = "sticky"
+    lease = await acquire(state, "bind", sticky_session)
+    await release(state, lease)
+    await state.update_health("pool", "run", lease.backend_id, False)
+    if pool_outage:
+        other = "1" if lease.backend_id == "0" else "0"
+        await state.update_health("pool", "run", other, False)
+    key = "pool" if pool_outage else f"backend:{lease.backend_id}"
+    clock = router_client.time.monotonic()
+    monkeypatch.setattr(router_client, "time", SimpleNamespace(monotonic=lambda: clock))
+    monkeypatch.setattr(router_client, "_ROUTE_PROBE_INTERVAL", 0.05)
+    route.control_timeout = 1.0
+    generate = AsyncMock()
+    first = asyncio.create_task(route.execute(session, sticky_session, generate))
+    try:
+        async with asyncio.timeout(2):
+            while key not in route._probe_at:
+                await asyncio.sleep(0.005)
+        first.cancel()
+        await asyncio.gather(first, return_exceptions=True)
+        clock += 2.0
+        with pytest.raises(RoutingError, match="CONTROL_TIMEOUT") as caught:
+            await asyncio.wait_for(route.execute(session, sticky_session, generate), 2)
+        assert caught.value.retry_key == key
+        assert len(controls["requests"]) == 2
+        generate.assert_not_awaited()
+        expected = "FAILED" if pool_outage else "READY"
+        assert (await state.snapshot(**IDENTITY))["state"] == expected
+    finally:
+        first.cancel()
+        await asyncio.gather(first, return_exceptions=True)
 
 
 @pytest.mark.asyncio
