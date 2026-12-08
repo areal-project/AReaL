@@ -434,9 +434,11 @@ class PPOActor:
             raise RuntimeError("Pure MOPD distillation requires teacher targets")
         data["input_token_loss_mask"] = data["loss_mask"].bool()
         loss_mask = torch.roll(data["loss_mask"].float(), shifts=-1, dims=-1)
-        behavior_logp = torch.roll(data["logprobs"], shifts=-1, dims=-1)
-        data["mopd_behavior_logprobs"] = (behavior_logp * loss_mask).detach()
-        data["logprobs"] = behavior_logp * loss_mask
+        behavior_logp = torch.where(
+            loss_mask.bool(), torch.roll(data["logprobs"], shifts=-1, dims=-1), 0.0
+        )
+        data["mopd_behavior_logprobs"] = behavior_logp.detach()
+        data["logprobs"] = behavior_logp
         data["loss_mask"] = loss_mask
         return data
 
@@ -461,6 +463,7 @@ class PPOActor:
                     "zero_penalty": gvpo_zero_penalty,
                     "zero_eps": gvpo_zero_eps,
                 },
+                reduce_group=getattr(self.engine, "data_parallel_group", None),
             )
         )
         data.update(validate_advantage_result(result, data))
@@ -1136,6 +1139,10 @@ def grpo_loss_fn(
     if teacher_logp is not None and mopd_teacher_logp_sum is not None:
         raise ValueError(
             "teacher_logp and mopd_teacher_logp_sum cannot both be provided"
+        )
+    if teacher_logp is not None:
+        teacher_logp = torch.where(
+            loss_mask.bool(), teacher_logp.detach(), logprobs.detach()
         )
     if mopd_teacher_logp_sum is not None:
         teacher_weight_sum = input_data.get("mopd_teacher_weight_sum")
