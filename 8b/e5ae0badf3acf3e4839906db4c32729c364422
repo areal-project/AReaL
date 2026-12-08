@@ -1,0 +1,57 @@
+docs/en/customization/advantage.md
+  s_b6e91874cc6835::t_a2b201313ac6a4 73-77
+examples/swe/efficiency.py
+  s_b6e91874cc6835::t_92b3e86a3f0df2 11,22-24,30-44,491-495,500-504
+  s_b6e91874cc6835::t_78b11b10c71b65 460
+  s_b6e91874cc6835::t_d4e5e8931cfd1e 1-10,12-14,17-18,20-21,25-27,45-48,50-434,440-446,456-459,464-465,468-471,477-490,496-499,505-508,525,530,532-536,546-579
+  s_b6e91874cc6835::t_bf59bc8b30ce72 15-16,19,28-29,49,435-439,447-455,461-463,466-467,472-476,509-524,526-529,531,537-545
+tests/test_advantage_pipeline.py
+  s_b6e91874cc6835::t_318043e1ab0295 313-330
+tests/experimental/openai/test_response_reward_validation.py
+  s_b6e91874cc6835::t_318043e1ab0295 17
+areal/experimental/openai/proxy/workflow.py
+  s_b6e91874cc6835::t_03c998419c2dea 969-971
+areal/experimental/openai/types.py
+  s_b6e91874cc6835::t_318043e1ab0295 390-392,395
+tests/test_efficiency_shaping.py
+  s_b6e91874cc6835::t_84cdd5db704619 11-22,29-35,139,250,253-306
+areal/trainer/ppo/advantage.py
+  s_b6e91874cc6835::t_318043e1ab0295 276
+examples/swe/train_swe_rl.py
+  s_b6e91874cc6835::t_78b11b10c71b65 419-422
+  s_b6e91874cc6835::t_03c998419c2dea 28,349-354,423
+tests/test_efficiency_composition.py
+  s_b6e91874cc6835::t_84cdd5db704619 10-14,117,170,210,243
+examples/swe/arena_agent.py
+  s_b6e91874cc6835::t_03c998419c2dea 20,54-56,551,556,1734-1741
+  s_b6e91874cc6835::t_40b89fe671c6d2 1742
+areal/utils/data.py
+  s_b6e91874cc6835::t_318043e1ab0295 475,2122-2168,2193-2195,2217-2220,2222
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "8be5ae0badf3acf3e4839906db4c32729c364422",
+  "prompts": {},
+  "sessions": {
+    "s_b6e91874cc6835": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a12f64-6fa9-7d40-99c2-67c53ed9c724",
+        "model": "gpt-6.2-sol"
+      },
+      "human_author": "Xujie Shen <shenxujie.sxj@antgroup.com>"
+    }
+  },
+  "trace_turns": {
+    "t_03c998419c2dea": 170,
+    "t_318043e1ab0295": 170,
+    "t_78b11b10c71b65": 170,
+    "t_7a006e26bf53a6": 170,
+    "t_84cdd5db704619": 170,
+    "t_92b3e86a3f0df2": 170,
+    "t_a2b201313ac6a4": 170,
+    "t_bf59bc8b30ce72": 170,
+    "t_d4e5e8931cfd1e": 170
+  }
+}
