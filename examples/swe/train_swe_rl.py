@@ -25,7 +25,7 @@ from examples.swe.arena_reward_mapping import (
     load_harness_mapping,
     prepare_reward_mapping,
 )
-from examples.swe.efficiency import EFFICIENCY_OUTCOME, validate_efficiency_options
+from examples.swe.efficiency import efficiency_agent_kwargs
 from examples.swe.utils import ArenaRewardRefConfig, ArenaStreamConfig, SWEPPOConfig
 
 from areal.api.cli_args import load_expr_config
@@ -346,12 +346,7 @@ def main(args):
 
     config, _ = load_expr_config(args, SWEPPOConfig)
     econfig = config.econfig
-    shaping = config.actor.advantage.outcome_reward_shaping
-    efficiency_options = (
-        validate_efficiency_options(config.actor, **shaping.kwargs)
-        if shaping is not None and shaping.implementation == EFFICIENCY_OUTCOME
-        else None
-    )
+    efficiency_kwargs = efficiency_agent_kwargs(config.actor)
 
     # When using Ray scheduler, ensure SWEAgent deps are on all nodes
     if config.scheduler.type == "ray" and econfig.dataset_source == "jsonl":
@@ -416,11 +411,7 @@ def main(args):
         workflow_kwargs["experiment_name"] = (
             f"{config.experiment_name}-{config.trial_name}"
         )
-        if (
-            efficiency_options is not None
-            and efficiency_options.reward_composition == "binary"
-        ):
-            workflow_kwargs["export_reward_validation_mask"] = True
+        workflow_kwargs.update(efficiency_kwargs)
 
     # Eval workflow with lower temperature for deterministic evaluation
     eval_workflow_kwargs = workflow_kwargs.copy()
