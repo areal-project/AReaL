@@ -2845,6 +2845,14 @@ class SGLangConfig:
             "help": "SGLang FP8 GEMM backend. Qwen3.5 AWEX block-FP8 supports 'triton' or 'deep_gemm'; packed DeepGEMM scales are rebuilt after each weight update."
         },
     )
+    moe_runner_backend: str | None = field(
+        default=None,
+        metadata={
+            "help": "SGLang MoE runner backend (e.g., 'auto', 'triton', "
+            "'flashinfer_cutlass', 'flashinfer_trtllm'). None omits the flag "
+            "and lets SGLang select its default."
+        },
+    )
     enable_nan_detection: bool = False
     enable_p2p_check: bool = False
     triton_attention_reduce_in_fp32: bool = False
@@ -3041,6 +3049,8 @@ class SGLangConfig:
         args: dict = conf_as_dict(sglang_config)
         if sglang_config.fp8_gemm_runner_backend is None:
             args.pop("fp8_gemm_runner_backend")
+        if sglang_config.moe_runner_backend is None:
+            args.pop("moe_runner_backend", None)
         # build_args also accepts DictConfig, which bypasses __post_init__.
         limits = args.get("limit_mm_data_per_request")
         SGLangConfig._validate_mm_limits(limits)
