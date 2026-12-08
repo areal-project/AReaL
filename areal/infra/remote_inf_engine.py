@@ -1045,7 +1045,10 @@ class RemoteInfEngine(InferenceEngine):
                 )
             resolved = self._wrap_openai_agent(workflow, proxy_addr=proxy_addr)
 
-        if group_size > 1 or group_recovery_for(resolved) is not None:
+        recovery = group_recovery_for(resolved)
+        if getattr(self, "rollout_clock", None) is not None and recovery is not None:
+            raise ValueError("Arena rollout clocks do not support group recovery")
+        if group_size > 1 or recovery is not None:
             resolved = GroupedRolloutWorkflow(
                 resolved,
                 group_size,
@@ -1125,6 +1128,15 @@ class RemoteInfEngine(InferenceEngine):
             self.server_idx = (self.server_idx + 1) % len(self.addresses)
             return server
         raise NotImplementedError("Only round-robin scheduling is implemented.")
+
+    def configure_rollout_clock(self, **kwargs) -> None:
+        from areal.infra.rollout_clock import LaunchClock
+
+        binding = LaunchClock(**kwargs)
+        existing = getattr(self, "rollout_clock", None)
+        if existing is not None and existing != binding:
+            raise RuntimeError("Arena rollout clock cannot change during a run")
+        self.rollout_clock = binding
 
     def configure_backend_routing(self, **kwargs) -> None:
         if self.route_client is not None:

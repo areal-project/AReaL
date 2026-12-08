@@ -18,6 +18,7 @@ from areal.api import RolloutWorkflow
 from areal.api.env_api import EpisodeOutcome, ProxyEndpoint
 from areal.infra import workflow_context
 from areal.infra.group_recovery import group_recovery_for
+from areal.infra.rollout_clock import inline_clock
 from areal.utils import logging, stats_tracker
 from areal.utils.perf_tracer import session_context, trace_session
 from areal.utils.stats_tracker import DistributedStatsTracker, ReduceType
@@ -244,7 +245,8 @@ class OpenAIProxyWorkflow(RolloutWorkflow):
                     http_client=http_client,
                     export_style=self.export_style,
                 )
-                return await self.agent.run_episode(data, proxy)
+                with inline_clock(getattr(worker_runtime, "rollout_clock", None)):
+                    return await self.agent.run_episode(data, proxy)
             extra_kwargs = {
                 "base_url": self.proxy_addr,
                 "http_client": http_client,
@@ -258,7 +260,8 @@ class OpenAIProxyWorkflow(RolloutWorkflow):
                 extra_kwargs["proxy_session_token"] = session_token
             if worker_runtime is not None:
                 extra_kwargs["worker_runtime"] = worker_runtime
-            return await self.agent.run(data, **extra_kwargs)
+            with inline_clock(getattr(worker_runtime, "rollout_clock", None)):
+                return await self.agent.run(data, **extra_kwargs)
         if self.mode == "subproc":
             extra_envs = {
                 "OPENAI_BASE_URL": self.proxy_addr,

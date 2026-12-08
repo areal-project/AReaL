@@ -46,6 +46,7 @@ from areal.experimental.openai.proxy.workflow import HARNESS_OUTCOME_METRIC_CODE
 from areal.experimental.openai.tool_call_parser import InvalidToolCallError
 from areal.infra import workflow_context
 from areal.infra.group_recovery import ScopedRolloutWorkflow
+from areal.infra.rollout_clock import current_launch_clock, wall_timeout
 from areal.utils import logging, stats_tracker
 from areal.utils.dynamic_import import import_from_string
 from areal.utils.errors import ModelExecutionTimeoutError
@@ -2272,7 +2273,13 @@ class ArenaStreamAgentWorkflow(ScopedRolloutWorkflow):
             if stream_config.reward_mapping_file:
                 ref = self._expected_reward_ref(data, stream_config)
                 reward_kwargs["reward"] = f"{ref.key}@{ref.version}"
-            task_deadline = asyncio.timeout(self.timeout)
+            clock = current_launch_clock.get()
+            timeout = (
+                wall_timeout(self.timeout, clock.max_pause_ms)
+                if clock
+                else self.timeout
+            )
+            task_deadline = asyncio.timeout(timeout)
             try:
                 async with task_deadline:
                     task_result_or_score = await self.client.launch_one_task_result(
@@ -2373,10 +2380,10 @@ class ArenaStreamAgentWorkflow(ScopedRolloutWorkflow):
                     "timeout_seconds=%s",
                     launched_task_id or "unknown",
                     data_id,
-                    self.timeout,
+                    timeout,
                 )
                 if launch_recorded and launched_task_id:
-                    raise _ArenaTaskWaitTimeout(launched_task_id, self.timeout) from exc
+                    raise _ArenaTaskWaitTimeout(launched_task_id, timeout) from exc
                 raise
             except Exception:
                 if launch_recorded:
