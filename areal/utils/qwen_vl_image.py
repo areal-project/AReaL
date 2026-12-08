@@ -34,6 +34,14 @@ def sglang_image_alignment_enabled() -> bool:
     return value in ("true", "1", "yes", "y")
 
 
+def sglang_qwen_image_resize_settings() -> tuple[str, str]:
+    """Read the environment values that affect aligned PIL preprocessing."""
+    return (
+        os.environ.get("SGLANG_VLM_QWEN_LIMIT_PIXEL", "false").strip().lower(),
+        os.environ.get("SGLANG_RESIZE_RESAMPLE", ""),
+    )
+
+
 @lru_cache(maxsize=8)
 def _processor_model_type(model_name_or_path: str) -> str | None:
     # Read raw config: Qwen4-Exp need not be registered with AutoConfig here.
@@ -94,9 +102,7 @@ def _image_policy(processor: Any) -> _ImagePolicy | None:
     factor = int(image_processor.patch_size) * int(image_processor.merge_size)
     min_pixels = int(image_processor.size["shortest_edge"])
     max_pixels = int(image_processor.size["longest_edge"])
-    limit_pixels = (
-        os.environ.get("SGLANG_VLM_QWEN_LIMIT_PIXEL", "false").strip().lower()
-    )
+    limit_pixels, resize_filter = sglang_qwen_image_resize_settings()
     if limit_pixels not in ("true", "false", "1", "0", "yes", "no", "y", "n"):
         raise ValueError("Invalid SGLANG_VLM_QWEN_LIMIT_PIXEL boolean value")
     compress_images = limit_pixels in ("true", "1", "yes", "y")
@@ -106,7 +112,7 @@ def _image_policy(processor: Any) -> _ImagePolicy | None:
 
         if max_pixels >= (32 * factor) ** 2:
             max_pixels //= 16
-        resample = getattr(PILImage, os.environ.get("SGLANG_RESIZE_RESAMPLE", ""), None)
+        resample = getattr(PILImage, resize_filter, None)
     if factor <= 0 or not 0 < min_pixels <= max_pixels:
         raise ValueError("Invalid Qwen-VL image factor or pixel bounds")
 

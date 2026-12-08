@@ -4,7 +4,6 @@
 
 from __future__ import annotations
 
-import os
 from collections import OrderedDict
 from collections.abc import Hashable, Mapping, Sequence
 from copy import copy
@@ -14,6 +13,7 @@ from typing import TYPE_CHECKING, Any, Generic, TypeVar
 import torch
 
 from areal.infra.processor_cache import ProcessorCallCache
+from areal.utils.environ import get_bool_env_var
 
 if TYPE_CHECKING:
     from transformers.processing_utils import ProcessorMixin
@@ -27,11 +27,11 @@ T = TypeVar("T")
 
 def with_qwen_cpu_token_validation(processor: ProcessorMixin) -> ProcessorMixin:
     """Keep HF's token count check without iterating over scalar tensors."""
-    if not callable(getattr(processor, "_check_special_mm_tokens", None)):
+    check = getattr(processor, "_check_special_mm_tokens", None)
+    if not callable(check):
         return processor
 
     processor = copy(processor)
-    check = processor._check_special_mm_tokens
 
     def check_token_counts(text, text_inputs, modalities):
         ids = text_inputs.get("input_ids")
@@ -118,13 +118,10 @@ class _CachedImageProcessor:
         processor: Any,
         keys: Sequence[Hashable],
         cache: _ImageFeatureCache,
-        *,
-        return_cpu_features: bool = False,
     ):
         self._processor = processor
         self._keys = keys
         self._cache = cache
-        self._return_cpu_features = return_cpu_features
 
     def __getattr__(self, name: str) -> Any:
         return getattr(self._processor, name)
@@ -147,12 +144,6 @@ class _CachedImageProcessor:
         }
         if missing:
             batch = self._processor(list(missing.values()), **kwargs)
-            if (
-                self._return_cpu_features
-                and batch.keys() == set(_FEATURE_KEYS)
-                and all(torch.is_tensor(tensor) for tensor in batch.values())
-            ):
-                batch = {name: tensor.cpu() for name, tensor in batch.items()}
             split = _split_image_features(batch, len(missing))
             if split is None:
                 if len(missing) == len(images):
@@ -169,12 +160,10 @@ class _CachedImageProcessor:
         }
 
 
-def with_cached_qwen_image_processor(
+def _with_cached_qwen_image_processor(
     processor: ProcessorMixin,
     image_keys: Sequence[Hashable],
     cache: _ImageFeatureCache,
-    *,
-    return_cpu_features: bool = False,
 ) -> ProcessorMixin:
     """Use a request-local processor carrying the ordered image cache keys."""
     import transformers
@@ -195,25 +184,29 @@ def with_cached_qwen_image_processor(
 
     processor = copy(processor)
     processor.image_processor = _CachedImageProcessor(
-        image_processor, image_keys, cache, return_cpu_features=return_cpu_features
+        image_processor, image_keys, cache
     )
     return processor
 
 
 def with_qwen_image_feature_cache(
     processor: ProcessorMixin,
-    image_keys: list[str] | None,
+    image_keys: Sequence[Hashable] | None,
     group_cache: ProcessorCallCache | None,
 ) -> ProcessorMixin:
     """Wrap the verified Qwen fast image path for an explicitly enabled group."""
     if (
         not image_keys
         or group_cache is None
-        or os.getenv("AREAL_VLM_CACHE_IMAGE_FEATURES", "false").strip().lower()
-        not in ("true", "1", "yes", "on")
+        or not get_bool_env_var(
+            "AREAL_VLM_CACHE_IMAGE_FEATURES",
+            truthy_values=("true", "1", "yes", "on"),
+            falsy_values=("false", "0", "no", "off", ""),
+            strip_value=True,
+        )
     ):
         return processor
     cache = group_cache.get_or_compute(
         "openai_qwen_image_feature_cache", _ImageFeatureCache
     )
-    return with_cached_qwen_image_processor(processor, image_keys, cache)
+    return _with_cached_qwen_image_processor(processor, image_keys, cache)
