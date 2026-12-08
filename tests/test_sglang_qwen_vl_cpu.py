@@ -286,6 +286,25 @@ def test_areal_qwen_image_processor_loads_without_multimodal_processor_output(
                 }
             if self._return_mode == "none":
                 return None
+            if self._return_mode == "slotted":
+
+                class SlottedOutput:
+                    __slots__ = (
+                        "input_ids",
+                        "mm_items",
+                        "padded_input_ids",
+                        "mrope_positions",
+                        "mrope_position_delta",
+                    )
+
+                    def __init__(self, input_ids, mm_items):
+                        self.input_ids = input_ids
+                        self.mm_items = mm_items
+                        self.padded_input_ids = list(input_ids)
+                        self.mrope_positions = None
+                        self.mrope_position_delta = 0
+
+                return SlottedOutput(list(input_text), [item])
 
             @dataclass
             class FakeOutput:
@@ -366,6 +385,21 @@ def test_areal_qwen_image_processor_loads_without_multimodal_processor_output(
     assert out_dc.input_ids == [1, 11, 11, 2]
     assert out_dc.mm_items[0].offsets == [(1, 2)]
     assert out_dc.mrope_positions.shape == (3, 4)
+
+    # Slotted non-dataclass output (e.g. SGLang 1.0 MultimodalProcessorOutput)
+    proc_slot = proc_cls(return_mode="slotted")
+    out_slot = asyncio.run(
+        proc_slot.process_mm_data_async(
+            ["img"], [1, 11, 2], SimpleNamespace(video_data=None, audio_data=None)
+        )
+    )
+    assert out_slot.mm_items[0].feature.untyped_storage().nbytes() == 16 * 4
+    out_slot_spans = asyncio.run(
+        proc_slot.process_mm_data_async(["img"], [1, 11, 11, 2], spans_req)
+    )
+    assert out_slot_spans.input_ids == [1, 11, 11, 2]
+    assert out_slot_spans.padded_input_ids == [1, 999, 999, 2]
+    assert out_slot_spans.mm_items[0].offsets == [(1, 2)]
 
     # None return passthrough
     proc_none = proc_cls(return_mode="none")
