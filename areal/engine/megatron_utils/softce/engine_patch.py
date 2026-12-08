@@ -42,12 +42,44 @@ from areal.utils import logging
 
 logger = logging.getLogger("MTPSoftCE")
 
-_MTP_PASS2_HIDDEN: contextvars.ContextVar[torch.Tensor | None] = contextvars.ContextVar(
-    "areal_mtp_pass2_hidden", default=None
+_MTP_PASS2_HIDDEN: contextvars.ContextVar[list[torch.Tensor] | None] = (
+    contextvars.ContextVar("areal_mtp_pass2_hidden", default=None)
 )
 _MTP_LAST_DIAG: contextvars.ContextVar[dict[str, float] | None] = (
     contextvars.ContextVar("areal_mtp_last_diag", default=None)
 )
+_MTP_CHUNKED_BWD_ACTIVE: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "areal_mtp_chunked_bwd_active", default=False
+)
+_MTP_CHUNKED_BWD_QUEUE: contextvars.ContextVar[
+    list[tuple[torch.Tensor, torch.Tensor]] | None
+] = contextvars.ContextVar("areal_mtp_chunked_bwd_queue", default=None)
+
+
+def enter_mtp_chunked_bwd() -> contextvars.Token[bool]:
+    """Mark that the current forward uses chunked LM-head dual-root P3 backward."""
+    return _MTP_CHUNKED_BWD_ACTIVE.set(True)
+
+
+def exit_mtp_chunked_bwd(token: contextvars.Token[bool]) -> None:
+    _MTP_CHUNKED_BWD_ACTIVE.reset(token)
+
+
+def push_mtp_chunked_bwd(
+    mtp_root: torch.Tensor, mtp_grads: torch.Tensor
+) -> None:
+    q = _MTP_CHUNKED_BWD_QUEUE.get()
+    if q is None:
+        q = []
+        _MTP_CHUNKED_BWD_QUEUE.set(q)
+    q.append((mtp_root, mtp_grads))
+
+
+def pop_mtp_chunked_bwd() -> tuple[torch.Tensor, torch.Tensor] | None:
+    q = _MTP_CHUNKED_BWD_QUEUE.get()
+    if not q:
+        return None
+    return q.pop(0)
 
 
 def _env_bool(name: str, default: bool) -> bool:
@@ -100,6 +132,8 @@ class MtpSoftceConfig:
     global_denom: bool = True
     pos1_strict_mask: bool = True
     temperature: float = 1.0
+    mutate_shift: bool = False
+    mutate_reverse: bool = False
 
     @classmethod
     def from_env(cls) -> MtpSoftceConfig:
@@ -128,6 +162,8 @@ class MtpSoftceConfig:
             global_denom=_env_bool("T41_B1_GLOBAL_DENOM", True),
             pos1_strict_mask=_env_bool("T41_MTP_POS1_STRICT_MASK", True),
             temperature=_env_float("T41_MTP_TEMP", 1.0),
+            mutate_shift=_env_bool("T41_MUTATE_SHIFT", False),
+            mutate_reverse=_env_bool("T41_MUTATE_REVERSE", False),
         )
 
 
@@ -149,80 +185,158 @@ def get_last_mtp_diagnostics() -> dict[str, float]:
 
 
 def _extract_cu_seqlens(packed_seq_params: Any) -> torch.Tensor | None:
-    """Read segment boundaries from ``packed_seq_params.cu_seqlens_q``.
+    """Read segment boundaries from ``packed_seq_params`` (B2 fail-closed helper).
 
-    Fail-closed helper: when ``packed_seq_params`` is present, ``cu_seqlens_q``
-    (or ``cu_seqlens_q_padded``) must be non-None. Never silently fall back to
-    an unshifted tensor (Pitfall 1).
+    Checks ``cu_seqlens_q_padded`` and ``cu_seqlens_q``. When ``packed_seq_params``
+    is present, refuses to silently return ``None`` (Pitfall 1 / B2 guard).
     """
     if packed_seq_params is None:
         return None
-    cu = getattr(packed_seq_params, "cu_seqlens_q", None)
+    cu = getattr(packed_seq_params, "cu_seqlens_q_padded", None)
     if cu is None:
-        cu = getattr(packed_seq_params, "cu_seqlens_q_padded", None)
+        cu = getattr(packed_seq_params, "cu_seqlens_q", None)
     if cu is None:
         raise RuntimeError(
-            "Two-step chained MTP shift requires packed_seq_params.cu_seqlens_q "
-            "(fail-closed: refusing to silently skip pos-2 token shift)."
+            "[T41-POS2-SHIFT-GUARD] ids/cus None -- refusing un-shifted pass "
+            "(packed_seq_params lacks cu_seqlens_q_padded/cu_seqlens_q)."
         )
     return cu
 
 
 def shift_input_ids_left_by_one(
-    input_ids: torch.Tensor,
+    input_ids: torch.Tensor | None,
     packed_seq_params: Any = None,
     *,
+    cu_seqlens: torch.Tensor | None = None,
     require_packed_bounds: bool = False,
 ) -> torch.Tensor:
-    """Shift ``input_ids`` left by 1 within each sequence, clamping the last token.
+    """Shift ``input_ids`` left by 1 within each sequence with B2 domain guard.
 
     Combined with MCore's internal ``roll_tensor(shifts=-1)`` inside
     ``MultiTokenPredictionLayer``, this feeds ``ids[i+2]`` into Pass 2 of the
-    chained draft head while repeating the last token of each segment (boundary
-    rows are masked out by ``_ok2`` and ``_no_hole2``).
+    chained draft head while clamp-repeating the last token of each segment
+    (boundary rows are masked out by ``_ok2`` and ``_no_hole2``).
 
-    Raises ``RuntimeError`` (fail-closed) if ``packed_seq_params`` is provided
-    (or ``require_packed_bounds=True``) without ``cu_seqlens_q``.
+    B2 fail-closed guards (``[T41-POS2-SHIFT-GUARD]``):
+    - Raises if ``input_ids is None``.
+    - When packed (or ``require_packed_bounds=True``): raises if ``cu_seqlens``
+      is missing, degenerate (``len < 2``), or domain-misaligned
+      (``cu_seqlens[-1] != input_ids.shape[-1]``).
     """
-    if packed_seq_params is not None or require_packed_bounds:
-        cu_seqlens = _extract_cu_seqlens(packed_seq_params)
-        if cu_seqlens is None:
-            raise RuntimeError(
-                "Two-step chained MTP shift requires packed_seq_params.cu_seqlens_q "
-                "(got packed_seq_params=None with require_packed_bounds=True)."
-            )
-        if cu_seqlens.numel() < 2:
-            raise RuntimeError(
-                f"Invalid packed_seq_params.cu_seqlens_q with numel={cu_seqlens.numel()}."
-            )
-        orig_shape = input_ids.shape
-        flat = input_ids.reshape(-1)
-        total_len = flat.numel()
-        cu_cpu = cu_seqlens.to(device="cpu", dtype=torch.long).tolist()
-        if cu_cpu[-1] > total_len:
-            raise RuntimeError(
-                f"cu_seqlens_q[-1]={cu_cpu[-1]} exceeds input_ids numel={total_len}."
-            )
-        shifted = flat.clone()
-        for seg_idx in range(len(cu_cpu) - 1):
-            start = int(cu_cpu[seg_idx])
-            end = int(cu_cpu[seg_idx + 1])
-            if end <= start:
-                continue
-            if end - start >= 2:
-                shifted[start : end - 1] = flat[start + 1 : end]
-            # Clamp-repeat segment tail token (masked out downstream by _ok2/_no_hole2).
-            shifted[end - 1] = flat[end - 1]
-        return shifted.reshape(orig_shape)
+    if input_ids is None:
+        raise RuntimeError(
+            "[T41-POS2-SHIFT-GUARD] ids/cus None -- refusing un-shifted pass"
+        )
 
-    # Dense [B, S] or [S] layout (non-packed).
+    use_packed = (
+        cu_seqlens is not None
+        or packed_seq_params is not None
+        or require_packed_bounds
+    )
+    if use_packed:
+        cus = (
+            cu_seqlens
+            if cu_seqlens is not None
+            else _extract_cu_seqlens(packed_seq_params)
+        )
+        if cus is None:
+            raise RuntimeError(
+                "[T41-POS2-SHIFT-GUARD] ids/cus None -- refusing un-shifted pass"
+            )
+        if cus.numel() < 2:
+            raise RuntimeError(
+                f"[T41-POS2-SHIFT-GUARD] cus_len={cus.numel()} -- degenerate"
+            )
+        ids_len = int(input_ids.shape[-1])
+        cus_last = int(cus[-1].item())
+        if ids_len != cus_last:
+            raise RuntimeError(
+                f"[T41-POS2-SHIFT-GUARD] misaligned: cu_seqlens[-1]={cus_last} "
+                f"!= input_ids.shape[-1]={ids_len} -- wrong domain, refusing shift"
+            )
+        cu_cpu = cus.to(device="cpu", dtype=torch.long).tolist()
+        shifted = input_ids.clone()
+        for seg_idx in range(len(cu_cpu) - 1):
+            a = int(cu_cpu[seg_idx])
+            b = int(cu_cpu[seg_idx + 1])
+            if b - a > 1:
+                shifted[..., a : b - 1] = input_ids[..., a + 1 : b]
+                shifted[..., b - 1] = input_ids[..., b - 1]
+        return shifted
+
+    # Dense [B, S] or [S] layout (non-packed, only when caller allows dense shift).
     if input_ids.ndim == 0 or input_ids.shape[-1] == 0:
-        raise RuntimeError(f"Cannot left-shift empty input_ids of shape {input_ids.shape}.")
+        raise RuntimeError(
+            f"[T41-POS2-SHIFT-GUARD] empty input_ids shape={input_ids.shape}"
+        )
     shifted = input_ids.clone()
     if input_ids.shape[-1] >= 2:
         shifted[..., :-1] = input_ids[..., 1:]
     shifted[..., -1] = input_ids[..., -1]
     return shifted
+
+
+def shift_pos2_ids(kw: dict[str, Any]) -> torch.Tensor:
+    """Strict B2-guarded packed pos-2 token shift from forward kwargs dict.
+
+    Refuses any un-shifted pass when ``input_ids`` or segment boundaries
+    (``cu_seqlens`` / ``cu_seqlens_q`` / ``packed_seq_params.cu_seqlens_q*``)
+    are missing, degenerate, or domain-misaligned.
+    """
+    ids = kw.get("input_ids")
+    cus = kw.get("cu_seqlens")
+    if cus is None:
+        cus = kw.get("cu_seqlens_q")
+    psp = kw.get("packed_seq_params")
+    return shift_input_ids_left_by_one(
+        ids,
+        packed_seq_params=psp,
+        cu_seqlens=cus,
+        require_packed_bounds=True,
+    )
+
+
+def _resolve_mtp_depth_and_offset(
+    config: Any, vp_stage: int | None = None
+) -> tuple[int, int]:
+    """Return ``(n_layers, vp_offset)`` for config-driven multi-depth MTP extraction."""
+    n_layers = int(getattr(config, "mtp_num_layers", None) or 1)
+    offset = 0
+    try:
+        from megatron.core.transformer.multi_token_prediction import (
+            get_mtp_layer_offset,
+        )
+
+        offset = int(get_mtp_layer_offset(config, vp_stage=vp_stage))
+    except Exception:
+        offset = 0
+    return n_layers, offset
+
+
+def extract_mtp_layer_chunks(
+    captured: torch.Tensor,
+    *,
+    n_layers: int = 1,
+    offset: int = 0,
+) -> tuple[torch.Tensor, list[torch.Tensor]]:
+    """Split concatenated MTP block output into ``(main_hidden, mtp_layer_hiddens)``.
+
+    Uses config-driven ``total_chunks = 1 + offset + n_layers`` instead of
+    hardcoding ``chunk(2)``, returning ``(chunks[0], chunks[-n_layers:])``.
+    For single-layer MTP with ``offset=0``, ``total_chunks == 2`` (exact parity).
+    """
+    if n_layers < 1:
+        raise ValueError(f"mtp_num_layers must be >= 1, got {n_layers}")
+    if offset < 0:
+        raise ValueError(f"mtp layer offset must be >= 0, got {offset}")
+    total_chunks = 1 + offset + n_layers
+    chunks = list(torch.chunk(captured, total_chunks, dim=0))
+    if len(chunks) != total_chunks:
+        raise RuntimeError(
+            f"Expected {total_chunks} MTP chunks (1 + offset={offset} + "
+            f"n_layers={n_layers}), got {len(chunks)} from shape {tuple(captured.shape)}."
+        )
+    return chunks[0], chunks[-n_layers:]
 
 
 def _build_segment_ids(
@@ -275,15 +389,18 @@ def build_pos1_pos2_alignment(
     seg_id_1d: torch.Tensor,
     *,
     pos1_strict_mask: bool = True,
+    depth_shift: int = 1,
 ) -> PosAlignment:
     """Build compressed-domain target index maps and segment/hole-safe masks.
 
     In the compressed domain (rows where ``loss_mask_1d > 0``):
-    - Pos 1 at row ``k`` predicts compressed row ``k + 1``.
-    - Pos 2 at row ``k`` predicts compressed row ``k + 2``, gated by BOTH:
-      1. ``_ok2``: ``seg_pad[2:2+n] == seg_pad[:n]`` (same sequence segment), and
-      2. ``_no_hole2``: ``pos_pad[2:2+n] - pos_pad[:n] == 2`` (no mid-sequence
-         ``mask == 0`` holes between uncompressed index ``pos[k]`` and ``pos[k+2]``).
+    - Depth ``d`` (``depth_shift = d + 1``, default 1) at row ``k`` predicts
+      compressed row ``k + depth_shift`` (pos 1 for ``depth_shift=1``).
+    - Chained next position predicts compressed row ``k + depth_shift + 1``
+      (pos 2 for ``depth_shift=1``), gated by BOTH:
+      1. ``_ok2``: ``seg_pad[s2:s2+n] == seg_pad[:n]`` (same sequence segment), and
+      2. ``_no_hole2``: ``pos_pad[s2:s2+n] - pos_pad[:n] == s2`` (no mid-sequence
+         ``mask == 0`` holes between uncompressed index ``pos[k]`` and ``pos[k+s2]``).
     """
     device = loss_mask_1d.device
     pos = torch.nonzero(loss_mask_1d > 0, as_tuple=False).squeeze(-1).to(torch.long)
@@ -300,28 +417,36 @@ def build_pos1_pos2_alignment(
         )
 
     seg_c = seg_id_1d.index_select(0, pos)
-    sentinel_pos = torch.tensor([-10, -10], dtype=torch.long, device=device)
-    sentinel_seg = torch.tensor([-1, -1], dtype=torch.long, device=device)
+    if int(seg_c.min().item()) < 0:
+        raise RuntimeError(
+            f"[T41-POS2-SEG-SENTINEL] negative segment id ({int(seg_c.min().item())}) "
+            "detected in compressed response domain."
+        )
+
+    s1 = int(depth_shift)
+    s2 = s1 + 1
+    sentinel_pos = torch.full((s2,), -10 * s2, dtype=torch.long, device=device)
+    sentinel_seg = torch.full((s2,), -1, dtype=torch.long, device=device)
     pos_pad = torch.cat([pos, sentinel_pos], dim=0)
     seg_pad = torch.cat([seg_c, sentinel_seg], dim=0)
 
     ar = torch.arange(n, dtype=torch.long, device=device)
-    target1_idx = (ar + 1).clamp_max(n - 1)
-    target2_idx = (ar + 2).clamp_max(n - 1)
+    target1_idx = (ar + s1).clamp_max(n - 1)
+    target2_idx = (ar + s2).clamp_max(n - 1)
 
-    # Pos 1 valid mask: row k+1 exists; optionally require contiguous + same segment.
-    in_bounds1 = (ar + 1) < n
+    # Pos 1 (depth shift s1) valid mask.
+    in_bounds1 = (ar + s1) < n
     if pos1_strict_mask:
-        ok1 = (seg_pad[1 : 1 + n] == seg_pad[:n]) & (seg_pad[1 : 1 + n] >= 0)
-        no_hole1 = (pos_pad[1 : 1 + n] - pos_pad[:n]) == 1
+        ok1 = (seg_pad[s1 : s1 + n] == seg_pad[:n]) & (seg_pad[s1 : s1 + n] >= 0)
+        no_hole1 = (pos_pad[s1 : s1 + n] - pos_pad[:n]) == s1
         m1 = (in_bounds1 & ok1 & no_hole1).float()
     else:
         m1 = in_bounds1.float()
 
-    # Pos 2 valid mask (Pitfall 2): segment gate * no-hole gate.
-    in_bounds2 = (ar + 2) < n
-    ok2 = (seg_pad[2 : 2 + n] == seg_pad[:n]) & (seg_pad[2 : 2 + n] >= 0)
-    no_hole2 = (pos_pad[2 : 2 + n] - pos_pad[:n]) == 2
+    # Pos 2 (chained shift s2) valid mask (Pitfall 2): segment gate * no-hole gate.
+    in_bounds2 = (ar + s2) < n
+    ok2 = (seg_pad[s2 : s2 + n] == seg_pad[:n]) & (seg_pad[s2 : s2 + n] >= 0)
+    no_hole2 = (pos_pad[s2 : s2 + n] - pos_pad[:n]) == s2
     m2 = (in_bounds2 & ok2 & no_hole2).float()
 
     return PosAlignment(
@@ -669,13 +794,35 @@ def _compute_surrogate_loss_on_compressed(
         }
 
     use_pos2 = cfg.pos2 and h2_c is not None
+    if use_pos2 and h2_c is not None and (
+        h2_c.shape[0] != h1_c.shape[0] or h2_c.shape[0] != trunk_c.shape[0]
+    ):
+        raise RuntimeError(
+            f"[T41-POS2-ALIGN] row count mismatch: trunk={trunk_c.shape[0]}, "
+            f"h1={h1_c.shape[0]}, h2={h2_c.shape[0]}"
+        )
+
+    # Mutation probes (Section 6 / default off): intentionally corrupt teacher
+    # alignment so smoke/acceptance tests can prove monitors catch misalignment.
+    eff_trunk_c = trunk_c.flip(0) if cfg.mutate_reverse else trunk_c
+    eff_t1_idx = (
+        (alignment.target1_idx + 1).clamp_max(n - 1)
+        if cfg.mutate_shift
+        else alignment.target1_idx
+    )
+    eff_t2_idx = (
+        (alignment.target2_idx + 1).clamp_max(n - 1)
+        if cfg.mutate_shift
+        else alignment.target2_idx
+    )
+
     teacher_cache: dict[int, tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = {}
     chunk_size = cfg.proj_chunk
 
     def _get_teacher_chunk(target_indices: torch.Tensor, cache_key: int):
         if cfg.use_teacher_cache and cache_key in teacher_cache:
             return teacher_cache[cache_key]
-        t_h = trunk_c.index_select(0, target_indices)
+        t_h = eff_trunk_c.index_select(0, target_indices)
         res = compute_chunk_teacher_distribution(
             t_h,
             weight_local,
@@ -706,7 +853,7 @@ def _compute_surrogate_loss_on_compressed(
         is_last = chunk_idx == num_chunks - 1
 
         m1_chunk = alignment.m1[s0:s1]
-        t1_idx = alignment.target1_idx[s0:s1]
+        t1_idx = eff_t1_idx[s0:s1]
         h1_chunk = h1_c[s0:s1]
 
         p_t1, idx_t1, _ = _get_teacher_chunk(t1_idx, cache_key=chunk_idx * 2)
@@ -732,7 +879,7 @@ def _compute_surrogate_loss_on_compressed(
         if use_pos2:
             assert h2_c is not None
             m2_chunk = alignment.m2[s0:s1]
-            t2_idx = alignment.target2_idx[s0:s1]
+            t2_idx = eff_t2_idx[s0:s1]
             h2_chunk = h2_c[s0:s1]
 
             p_t2, idx_t2, _ = _get_teacher_chunk(t2_idx, cache_key=chunk_idx * 2 + 1)
@@ -857,8 +1004,11 @@ def compute_mtp_softce_or_tv_loss(
     )
 
     cfg = MtpSoftceConfig.from_env()
-    main_hidden, mtp_h1 = torch.chunk(hidden_states, 2, dim=0)
-    mtp_h2 = _MTP_PASS2_HIDDEN.get() if cfg.pos2 else None
+    n_layers, vp_offset = _resolve_mtp_depth_and_offset(config)
+    main_hidden, mtp_h1_list = extract_mtp_layer_chunks(
+        hidden_states, n_layers=n_layers, offset=vp_offset
+    )
+    mtp_h2_list = _MTP_PASS2_HIDDEN.get() if cfg.pos2 else None
 
     mask = _MTP_TRAIN_LOSS_MASK.get()
     if mask is None:
@@ -868,27 +1018,12 @@ def compute_mtp_softce_or_tv_loss(
         raise ValueError("MTP Soft-CE/TV training requires _MTP_BATCH normalization metadata.")
 
     main_flat, mask_1d, mask_shape = _align_hidden_and_mask(main_hidden, mask)
-    h1_flat, _, _ = _align_hidden_and_mask(mtp_h1, mask)
-    h2_flat: torch.Tensor | None = None
-    if mtp_h2 is not None:
-        h2_flat, _, _ = _align_hidden_and_mask(mtp_h2, mask)
-
     seg_id = _build_segment_ids(
         mask_1d.numel(),
         mask_shape=mask_shape,
         packed_seq_params=packed_seq_params,
         device=mask_1d.device,
     )
-    alignment = build_pos1_pos2_alignment(
-        mask_1d,
-        seg_id,
-        pos1_strict_mask=cfg.pos1_strict_mask,
-    )
-
-    # Gather compressed teacher (detached) and student (attached!) hiddens.
-    trunk_c = main_flat.detach().index_select(0, alignment.pos)
-    h1_c = h1_flat.index_select(0, alignment.pos)
-    h2_c = h2_flat.index_select(0, alignment.pos) if h2_flat is not None else None
 
     weight_det = _detach_mtp_output_weight(output_layer, output_weight)
     bias = getattr(output_layer, "bias", None)
@@ -905,35 +1040,66 @@ def compute_mtp_softce_or_tv_loss(
         getattr(config, "mtp_loss_scaling_factor", cfg.weight)
     )
     effective_cfg = MtpSoftceConfig(
-        **{**cfg.__dict__, "weight": mtp_weight},
+        **{**cfg.__dict__, "weight": mtp_weight / max(n_layers, 1)},
     )
 
-    loss_scalar, diag = _compute_surrogate_loss_on_compressed(
-        trunk_c,
-        h1_c,
-        h2_c,
-        alignment,
-        weight_det,
-        bias_det,
-        cfg=effective_cfg,
-        tp_group=tp_group,
-        loss_scale=batch["scale"],
-    )
+    depth_losses: list[torch.Tensor] = []
+    agg_diag: dict[str, float] = {}
+    for depth_idx, mtp_h1 in enumerate(mtp_h1_list):
+        alignment = build_pos1_pos2_alignment(
+            mask_1d,
+            seg_id,
+            pos1_strict_mask=cfg.pos1_strict_mask,
+            depth_shift=depth_idx + 1,
+        )
+        h1_flat, _, _ = _align_hidden_and_mask(mtp_h1, mask)
+        h2_flat: torch.Tensor | None = None
+        if mtp_h2_list is not None and depth_idx < len(mtp_h2_list):
+            h2_flat, _, _ = _align_hidden_and_mask(mtp_h2_list[depth_idx], mask)
 
-    _MTP_LAST_DIAG.set(diag)
+        trunk_c = main_flat.detach().index_select(0, alignment.pos)
+        h1_c = h1_flat.index_select(0, alignment.pos)
+        h2_c = h2_flat.index_select(0, alignment.pos) if h2_flat is not None else None
+
+        d_loss, d_diag = _compute_surrogate_loss_on_compressed(
+            trunk_c,
+            h1_c,
+            h2_c,
+            alignment,
+            weight_det,
+            bias_det,
+            cfg=effective_cfg,
+            tp_group=tp_group,
+            loss_scale=batch["scale"],
+        )
+        depth_losses.append(d_loss)
+        if depth_idx == 0:
+            agg_diag.update(d_diag)
+        else:
+            for k_d, v_d in d_diag.items():
+                agg_diag[f"d{depth_idx + 1}_{k_d}"] = v_d
+
+    loss_scalar = torch.stack(depth_losses).sum()
+
+    _MTP_LAST_DIAG.set(agg_diag)
     if is_training:
-        p1_toks = max(diag.get("mtp_valid_tokens_p1", 0.0), 0.0)
+        p1_toks = max(agg_diag.get("mtp_valid_tokens_p1", 0.0), 0.0)
         batch["metrics"].add_(
             torch.tensor(
-                [diag.get("mtp_real_loss", 0.0) * p1_toks, p1_toks],
+                [agg_diag.get("mtp_real_loss", 0.0) * p1_toks, p1_toks],
                 dtype=torch.float32,
                 device=batch["metrics"].device,
             )
         )
         batch.setdefault("softce_diag", {})
-        batch["softce_diag"].update(diag)
+        batch["softce_diag"].update(agg_diag)
 
     if cfg.drain:
+        return main_hidden
+    if _MTP_CHUNKED_BWD_ACTIVE.get():
+        # Stash MTP root for chunked LM-head P3 dual-root backward
+        # (torch.autograd.backward([hidden_unpad, mtp_root], [hidden_grad, mtp_grads])).
+        push_mtp_chunked_bwd(loss_scalar, torch.ones_like(loss_scalar))
         return main_hidden
     return MTPLossAutoScaler.apply(main_hidden, loss_scalar)
 
@@ -972,48 +1138,169 @@ def _patch_mtp_block_for_two_step_chain() -> None:
         if not (is_softce_active(cfg) and cfg.pos2 and _MTP_TRAIN_LABELS.get() is not None):
             return out
 
-        # Original block returns cat([main_hidden, h1], dim=0) for 1 MTP layer.
-        chunks = torch.chunk(out, 2, dim=0)
-        h1 = chunks[1]
+        # Config-driven multi-depth extraction (total_chunks = 1 + offset + n_layers).
+        n_layers, vp_offset = _resolve_mtp_depth_and_offset(
+            getattr(self, "config", None), getattr(self, "vp_stage", None)
+        )
+        _, h1_list = extract_mtp_layer_chunks(
+            out, n_layers=n_layers, offset=vp_offset
+        )
 
         # Build Pass 2 inputs via signature binding so positional/keyword order
         # stays safe across Megatron-Core versions. Reuse position_ids,
         # rotary_pos_emb, packed_seq_params, attention_mask; override only
-        # hidden_states=h1 (non-detached!) and shifted input_ids.
+        # hidden_states=h1 (non-detached!) and B2-guarded shifted input_ids.
         sig = inspect.signature(orig_forward)
         bound = sig.bind(self, *args, **kwargs)
         packed_seq_params = bound.arguments.get("packed_seq_params", None)
+        cu_seqlens = bound.arguments.get("cu_seqlens", None) or bound.arguments.get(
+            "cu_seqlens_q", None
+        )
 
         raw_ids = bound.arguments.get("input_ids", None)
         if not isinstance(raw_ids, torch.Tensor):
             raise RuntimeError(
-                "Two-step chained MTP Pass 2 could not locate input_ids tensor in "
-                "MultiTokenPredictionBlock.forward arguments."
+                "[T41-POS2-SHIFT-GUARD] ids/cus None -- refusing un-shifted pass"
             )
         bound.arguments["input_ids"] = shift_input_ids_left_by_one(
             raw_ids,
             packed_seq_params=packed_seq_params,
-            require_packed_bounds=packed_seq_params is not None,
+            cu_seqlens=cu_seqlens,
+            require_packed_bounds=(packed_seq_params is not None or cu_seqlens is not None),
         )
         if "hidden_states" not in bound.arguments:
             raise RuntimeError(
                 "Two-step chained MTP Pass 2 could not locate hidden_states in "
                 "MultiTokenPredictionBlock.forward arguments."
             )
-        bound.arguments["hidden_states"] = h1
 
+        h2_list: list[torch.Tensor] = []
         token = _MTP_IN_CHAIN_PASS2.set(True)
         try:
-            out2 = orig_forward(*bound.args, **bound.kwargs)
+            for d_idx, h1_d in enumerate(h1_list):
+                bound.arguments["hidden_states"] = h1_d
+                out2 = orig_forward(*bound.args, **bound.kwargs)
+                _, out2_layers = extract_mtp_layer_chunks(
+                    out2, n_layers=n_layers, offset=vp_offset
+                )
+                h2_list.append(out2_layers[d_idx])
         finally:
             _MTP_IN_CHAIN_PASS2.reset(token)
 
-        h2 = torch.chunk(out2, 2, dim=0)[1]
-        _MTP_PASS2_HIDDEN.set(h2)
+        _MTP_PASS2_HIDDEN.set(h2_list)
         return out
 
     MultiTokenPredictionBlock.forward = _chained_block_forward
     MultiTokenPredictionBlock._areal_softce_chain_patched = True
+
+
+def install_asserts(engine: Any) -> None:
+    """Hard fail-closed environment/config preconditions for Soft-CE / TV MTP.
+
+    Verifies:
+    - CP == 1 (reads ``mpu._CONTEXT_PARALLEL_GROUP`` to avoid TP fallback misreads)
+    - PP == 1
+    - ``fused_linear_cross_entropy`` disabled
+    - ``hidden_dropout == 0`` and ``attention_dropout == 0``
+    - When ``AREAL_MTP_SOFTCE_NATIVE=1``: positive ``AREAL_MTP_WEIGHT`` and
+      explicitly zeroes ``mtp_loss_scaling_factor`` on every model chunk so
+      native hard-CE MTP cannot stack silently.
+    """
+    cfg = MtpSoftceConfig.from_env()
+    if not is_softce_active(cfg):
+        return
+
+    try:
+        from megatron.core import parallel_state as mpu
+
+        cp_group = getattr(mpu, "_CONTEXT_PARALLEL_GROUP", None)
+        cp_world = cp_group.size() if cp_group is not None else 1
+        pp_world = (
+            mpu.get_pipeline_model_parallel_world_size()
+            if mpu.model_parallel_is_initialized()
+            else 1
+        )
+    except ImportError:
+        cp_world = 1
+        pp_world = 1
+
+    if cp_world != 1:
+        raise RuntimeError(
+            f"[T41-SOFTCE-ASSERT] soft-CE/TV MTP does not support CP>1 (got cp_world={cp_world}): "
+            "teacher/label roll is CP-unaware."
+        )
+    if pp_world != 1:
+        raise RuntimeError(
+            f"[T41-SOFTCE-ASSERT] soft-CE/TV MTP does not support PP>1 (got pp_world={pp_world}): "
+            "MTP lives on last stage while re-embed ids layout is stage-0 local."
+        )
+
+    mcore_cfg = getattr(engine, "mcore_config", None)
+    if mcore_cfg is not None and getattr(mcore_cfg, "fused_linear_cross_entropy", False):
+        raise RuntimeError(
+            "[T41-SOFTCE-ASSERT] fused_linear_cross_entropy=True is incompatible with "
+            "Soft-CE/TV MTP distillation."
+        )
+
+    models = getattr(engine, "model", None) or []
+    model_chunks = list(models)
+    for chunk in model_chunks:
+        inner = getattr(chunk, "module", chunk)
+        lm = getattr(inner, "language_model", inner)
+        tcfg = getattr(lm, "config", None) or getattr(inner, "config", None)
+        if tcfg is not None:
+            h_drop = getattr(tcfg, "hidden_dropout", 0.0) or 0.0
+            a_drop = getattr(tcfg, "attention_dropout", 0.0) or 0.0
+            if h_drop != 0.0 or a_drop != 0.0:
+                raise RuntimeError(
+                    f"[T41-SOFTCE-ASSERT] MTP replay requires dropout=0, got "
+                    f"hidden_dropout={h_drop}, attention_dropout={a_drop}."
+                )
+
+    if cfg.native:
+        if cfg.weight <= 0.0:
+            raise RuntimeError(
+                f"[T41-SOFTCE-ASSERT] AREAL_MTP_WEIGHT must be > 0, got {cfg.weight}."
+            )
+        zeroed_chunks = 0
+        for chunk in model_chunks:
+            inner = getattr(chunk, "module", chunk)
+            lm = getattr(inner, "language_model", inner)
+            tcfg = getattr(lm, "config", None) or getattr(inner, "config", None)
+            if tcfg is not None and hasattr(tcfg, "mtp_loss_scaling_factor"):
+                tcfg.mtp_loss_scaling_factor = 0.0
+                if tcfg.mtp_loss_scaling_factor != 0.0:
+                    raise RuntimeError(
+                        "[T41-SOFTCE-ASSERT] Failed to zero mtp_loss_scaling_factor."
+                    )
+                zeroed_chunks += 1
+        logger.info(
+            "[T41-SOFTCE-INSTALL] native_hard_scale=0 chunks=%d", zeroed_chunks
+        )
+
+
+def install_lazy_asserts(engine: Any) -> bool:
+    """Attach ``install_asserts`` to run once on the first ``engine.train_batch``."""
+    cfg = MtpSoftceConfig.from_env()
+    if not is_softce_active(cfg):
+        return False
+    if getattr(engine, "_areal_softce_lazy_asserts_installed", False):
+        return True
+
+    orig_train_batch = engine.train_batch
+    done = {"ran": False}
+
+    @wraps(orig_train_batch)
+    def _guarded_train_batch(*args, **kwargs):
+        if not done["ran"]:
+            install_asserts(engine)
+            done["ran"] = True
+            logger.info("hard asserts passed (first train_batch)")
+        return orig_train_batch(*args, **kwargs)
+
+    engine.train_batch = _guarded_train_batch
+    engine._areal_softce_lazy_asserts_installed = True
+    return True
 
 
 def install_softce_mtp_wiring(models: list[Any] | None = None) -> bool:
@@ -1026,7 +1313,7 @@ def install_softce_mtp_wiring(models: list[Any] | None = None) -> bool:
     logger.info(
         "Installed MTP Soft-CE/TV wiring: loss_type=%s, pos2=%s, tau=%s, "
         "proj_chunk=%d, col_chunk=%d, topk=%d, global_denom=%s, fullvocab=%s, "
-        "drain=%s, weight=%s",
+        "drain=%s, weight=%s, mutate_shift=%s, mutate_reverse=%s",
         cfg.loss_type,
         cfg.pos2,
         cfg.tau,
@@ -1037,5 +1324,7 @@ def install_softce_mtp_wiring(models: list[Any] | None = None) -> bool:
         cfg.fullvocab_teacher,
         cfg.drain,
         cfg.weight,
+        cfg.mutate_shift,
+        cfg.mutate_reverse,
     )
     return True

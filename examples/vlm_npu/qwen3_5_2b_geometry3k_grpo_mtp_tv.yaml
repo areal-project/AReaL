@@ -107,6 +107,8 @@ actor:
     enable_mtp_training: true
     # Must be 0 when enable_mtp_training=true (mutually exclusive in cli_args.py).
     lm_head_loss_chunk_size: 0
+    # Three-stage chunked LM Head (P1/P2/P3) compatible with MTP + VLM + NPU.
+    chunked_lm_head_size: 1024
     mtp_loss_scaling_factor: 0.1
   max_new_tokens: ${gconfig.max_new_tokens}
   scheduling_spec:

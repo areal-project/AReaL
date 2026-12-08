@@ -22,6 +22,7 @@ import pytest
 import torch
 import torch.nn as nn
 
+from areal.api.cli_args import MegatronEngineConfig
 from areal.engine.megatron_utils.mtp_grad_clip import (
     MtpDisplacementRescaler,
     clip_grads_grouped,
@@ -33,9 +34,14 @@ from areal.engine.megatron_utils.softce.engine_patch import (
     build_pos1_pos2_alignment,
     compute_chunk_teacher_distribution,
     compute_chunk_tv_or_softce_grad_h,
+    extract_mtp_layer_chunks,
+    install_asserts,
+    install_lazy_asserts,
     shift_input_ids_left_by_one,
+    shift_pos2_ids,
 )
 from areal.engine.vllm_remote import _sum_prometheus_per_pos_counter
+from areal.utils.functional.loss_aggregation import PolicyGradientReduction
 
 
 def test_streaming_lse_and_teacher_topk_matches_dense_fullvocab():
@@ -149,10 +155,28 @@ def test_pitfall1_packed_shift_watermark_and_fail_closed():
 
     # Fail-closed when packed_seq_params lacks cu_seqlens_q (never silently skip!).
     bad_psp = SimpleNamespace(cu_seqlens_q=None, cu_seqlens_q_padded=None)
-    with pytest.raises(RuntimeError, match="fail-closed"):
+    with pytest.raises(RuntimeError, match="T41-POS2-SHIFT-GUARD"):
         shift_input_ids_left_by_one(ids, packed_seq_params=bad_psp)
 
-    # Dense 2D [B, S] layout shifts per row independently.
+    # B2 domain-consistency guard: unpadded shorter cu_seqlens against padded ids MUST raise!
+    short_cu_psp = SimpleNamespace(
+        cu_seqlens_q=torch.tensor([0, 3, 5], dtype=torch.int32),
+        cu_seqlens_q_padded=None,
+    )
+    with pytest.raises(RuntimeError, match="misaligned"):
+        shift_pos2_ids({"input_ids": ids, "packed_seq_params": short_cu_psp})
+
+    # Degenerate cu_seqlens (len < 2) MUST raise.
+    with pytest.raises(RuntimeError, match="degenerate"):
+        shift_pos2_ids(
+            {"input_ids": ids, "cu_seqlens": torch.tensor([7], dtype=torch.int32)}
+        )
+
+    # Strict shift_pos2_ids refuses None cus (no silent dense fallback).
+    with pytest.raises(RuntimeError, match="ids/cus None"):
+        shift_pos2_ids({"input_ids": ids})
+
+    # Dense 2D [B, S] layout shifts per row independently when explicitly non-packed.
     ids_2d = torch.tensor([[1, 2, 3], [7, 8, 9]], dtype=torch.long)
     shifted_2d = shift_input_ids_left_by_one(ids_2d, packed_seq_params=None)
     assert shifted_2d.tolist() == [[2, 3, 3], [8, 9, 9]]
@@ -338,3 +362,129 @@ vllm:spec_decode_num_accepted_tokens_per_pos_total{engine="0",position="3"} 337.
     # Self-consistency: avg_rate == (MAL - 1) / 4 (Section 6.2).
     assert abs(avg_rate - (mal - 1.0) / 4.0) < 1e-9
     assert abs(mal - 3.2992) < 1e-4
+
+
+def test_chunked_lm_head_cli_args_and_denominator_override_equivalence():
+    # Compatible with enable_mtp_training=True; rejects negative & lm_head_loss_chunk_size>0.
+    cfg = MegatronEngineConfig(
+        bridge_type="megatron-bridge",
+        enable_mtp_training=True,
+        lm_head_loss_chunk_size=0,
+        chunked_lm_head_size=1024,
+    )
+    assert cfg.chunked_lm_head_size == 1024
+
+    with pytest.raises(ValueError, match="chunked_lm_head_size must be non-negative"):
+        MegatronEngineConfig(chunked_lm_head_size=-1)
+
+    with pytest.raises(ValueError, match="mutually exclusive"):
+        MegatronEngineConfig(
+            enable_chunked_logits=True,
+            lm_head_loss_chunk_size=512,
+            chunked_lm_head_size=1024,
+        )
+
+    # Numerical equivalence: sum of chunk means with full denominator_override == full mean.
+    torch.manual_seed(11)
+    losses = torch.randn(23, dtype=torch.float32)
+    mask = torch.tensor([1, 0, 1, 1, 0, 1, 1, 1, 0, 0, 1, 1, 1, 0, 1, 1, 0, 1, 1, 1, 0, 1, 1])
+    red = PolicyGradientReduction(mode="token-mean")
+    full_mean = red.aggregate(losses, mask)
+    full_denom = mask.bool().count_nonzero().clamp_min(1)
+    chunk_sum = sum(
+        red.aggregate(losses[i : i + 5], mask[i : i + 5], denominator_override=full_denom)
+        for i in range(0, 23, 5)
+    )
+    torch.testing.assert_close(chunk_sum, full_mean, rtol=1e-6, atol=1e-6)
+
+    # Non-token-mean mode rejects denominator_override.
+    with pytest.raises(ValueError, match="token-mean"):
+        PolicyGradientReduction(mode="seq-mean").aggregate(
+            losses, mask, denominator_override=full_denom
+        )
+
+
+def test_multi_depth_chunk_extraction_with_vp_offset():
+    # n_layers=1, offset=0 -> exact parity with chunk(2).
+    x2 = torch.arange(20, dtype=torch.float32).reshape(4, 5)
+    main1, mtps1 = extract_mtp_layer_chunks(x2, n_layers=1, offset=0)
+    ref_main, ref_mtp = torch.chunk(x2, 2, dim=0)
+    assert len(mtps1) == 1
+    assert torch.equal(main1, ref_main)
+    assert torch.equal(mtps1[0], ref_mtp)
+
+    # n_layers=2, offset=2 -> total_chunks = 1 + 2 + 2 = 5, returns chunks[-2:].
+    x5 = torch.arange(50, dtype=torch.float32).reshape(10, 5)
+    main5, mtps5 = extract_mtp_layer_chunks(x5, n_layers=2, offset=2)
+    chunks5 = list(torch.chunk(x5, 5, dim=0))
+    assert len(mtps5) == 2
+    assert torch.equal(main5, chunks5[0])
+    assert torch.equal(mtps5[0], chunks5[3])
+    assert torch.equal(mtps5[1], chunks5[4])
+
+
+def test_segment_sentinel_and_hard_asserts_and_mutation_probes(monkeypatch):
+    # Negative segment id in compressed domain triggers [T41-POS2-SEG-SENTINEL].
+    mask = torch.tensor([1, 1, 1], dtype=torch.long)
+    bad_seg = torch.tensor([0, -1, 0], dtype=torch.long)
+    with pytest.raises(RuntimeError, match="T41-POS2-SEG-SENTINEL"):
+        build_pos1_pos2_alignment(mask, bad_seg)
+
+    # Hard asserts & lazy install (Section 6).
+    monkeypatch.setenv("AREAL_MTP_WIRING", "1")
+    monkeypatch.setenv("AREAL_MTP_SOFTCE_NATIVE", "1")
+    monkeypatch.setenv("AREAL_MTP_WEIGHT", "0.1")
+    monkeypatch.setenv("T41_MTP_LOSS_TYPE", "tv")
+
+    chunk_cfg = SimpleNamespace(
+        hidden_dropout=0.0,
+        attention_dropout=0.0,
+        mtp_loss_scaling_factor=0.1,
+    )
+    calls = []
+    engine = SimpleNamespace(
+        mcore_config=SimpleNamespace(fused_linear_cross_entropy=False),
+        model=[SimpleNamespace(config=chunk_cfg)],
+        train_batch=lambda *a, **k: calls.append(1) or {"ok": 1.0},
+    )
+    assert install_lazy_asserts(engine) is True
+    # Assert hasn't run before first train_batch.
+    assert chunk_cfg.mtp_loss_scaling_factor == 0.1
+    engine.train_batch()
+    # First train_batch zeroes native hard-CE scaling factor.
+    assert chunk_cfg.mtp_loss_scaling_factor == 0.0
+    assert calls == [1]
+
+    # Non-zero dropout fails closed.
+    bad_drop_engine = SimpleNamespace(
+        mcore_config=SimpleNamespace(fused_linear_cross_entropy=False),
+        model=[SimpleNamespace(config=SimpleNamespace(hidden_dropout=0.1, attention_dropout=0.0))],
+    )
+    with pytest.raises(RuntimeError, match="dropout=0"):
+        install_asserts(bad_drop_engine)
+
+    # fused_linear_cross_entropy=True fails closed.
+    bad_fused_engine = SimpleNamespace(
+        mcore_config=SimpleNamespace(fused_linear_cross_entropy=True),
+        model=[],
+    )
+    with pytest.raises(RuntimeError, match="fused_linear_cross_entropy"):
+        install_asserts(bad_fused_engine)
+
+    # Mutation probes alter computed TV loss relative to unmutated baseline.
+    torch.manual_seed(99)
+    trunk = torch.randn(10, 8)
+    h1 = trunk.roll(-1, dims=0).clone().requires_grad_(True)
+    w = torch.randn(32, 8)
+    align = build_pos1_pos2_alignment(
+        torch.ones(10, dtype=torch.long), torch.zeros(10, dtype=torch.long)
+    )
+    base_cfg = MtpSoftceConfig(wiring=True, loss_type="tv", pos2=False, topk=8, col_chunk=16)
+    mut_cfg = MtpSoftceConfig(
+        **{**base_cfg.__dict__, "mutate_reverse": True}
+    )
+    _, d_base = _compute_surrogate_loss_on_compressed(trunk, h1, None, align, w, None, cfg=base_cfg)
+    _, d_mut = _compute_surrogate_loss_on_compressed(trunk, h1, None, align, w, None, cfg=mut_cfg)
+    # Aligned h1 == trunk[k+1] has ~0 TV; reversed targets spike TV far above 0.
+    assert d_base["mtp_pos1_loss"] < 1e-4
+    assert d_mut["mtp_pos1_loss"] > 0.3

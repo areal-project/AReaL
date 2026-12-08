@@ -990,6 +990,15 @@ class MegatronEngineConfig:
             "text actor models without MTP; 0 disables it."
         },
     )
+    chunked_lm_head_size: int = field(
+        default=0,
+        metadata={
+            "help": "Row chunk size (e.g. 1024) for pure-PyTorch/Ascend-compatible "
+            "three-stage chunked LM Head backward (P1/P2/P3) that works alongside "
+            "enable_mtp_training=True and VLM inputs without materializing [S, V] "
+            "policy logits. 0 disables it."
+        },
+    )
     enable_fp32_lm_head: bool = field(
         default=False,
         metadata={
@@ -1102,6 +1111,15 @@ class MegatronEngineConfig:
             raise ValueError(
                 "lm_head_loss_chunk_size must be non-negative, got "
                 f"{self.lm_head_loss_chunk_size}"
+            )
+        if self.chunked_lm_head_size < 0:
+            raise ValueError(
+                "chunked_lm_head_size must be non-negative, got "
+                f"{self.chunked_lm_head_size}"
+            )
+        if self.chunked_lm_head_size > 0 and self.lm_head_loss_chunk_size > 0:
+            raise ValueError(
+                "chunked_lm_head_size and lm_head_loss_chunk_size are mutually exclusive"
             )
         if self.lm_head_loss_chunk_size > 0 and not self.enable_chunked_logits:
             raise ValueError(
