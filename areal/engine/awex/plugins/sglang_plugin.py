@@ -1196,6 +1196,11 @@ def register_awex_plugin() -> None:
     _orig_init = Scheduler.__init__
 
     def _patched_init(self, *args, **kwargs):
+        from areal.engine.sglang_qwen4_kv_quant import (
+            install_qwen4_kv_fp4_quant_opt_out,
+        )
+
+        install_qwen4_kv_fp4_quant_opt_out()
         logger.info(
             "[AWEX] Scheduler.__init__ entering "
             "(pid=%s, CUDA_VISIBLE_DEVICES=%s, AWEX_META_SERVER_ADDR=%s)",
@@ -1300,6 +1305,11 @@ def awex_run_scheduler_process(*args, **kwargs):
         logger.info(
             "[AWEX] No AWEX_META_SERVER_ADDR, skipping plugin registration",
         )
+    from areal.engine.sglang_qwen4_kv_quant import (
+        install_qwen4_kv_fp4_quant_opt_out,
+    )
+
+    install_qwen4_kv_fp4_quant_opt_out()
     from sglang.srt.managers.scheduler import run_scheduler_process
 
     try:

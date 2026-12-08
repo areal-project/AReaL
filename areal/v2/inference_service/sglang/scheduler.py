@@ -284,6 +284,11 @@ def _areal_run_scheduler_process_legacy(
     # Create a scheduler and run the event loop
     try:
         # ---- BEGIN AREAL ----
+        from areal.engine.sglang_qwen4_kv_quant import (
+            install_qwen4_kv_fp4_quant_opt_out,
+        )
+
+        install_qwen4_kv_fp4_quant_opt_out()
         if server_args.enable_return_routed_experts:
             apply_sglang_routed_experts_token_cache_patch()
         # ---- END AREAL ----
