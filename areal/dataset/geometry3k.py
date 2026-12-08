@@ -72,6 +72,10 @@ def convert_image(
         and fixed_height is not None
         and (image.width != fixed_width or image.height != fixed_height)
     ):
+        if image.width > fixed_width or image.height > fixed_height:
+            # Fit the entire diagram before padding so labels near the edges survive.
+            image = image.convert("RGB")
+            image.thumbnail((fixed_width, fixed_height))
         preprocess = transforms.Compose(
             [
                 transforms.CenterCrop((fixed_width, fixed_height)),  # <─ 核心操作
@@ -118,7 +122,9 @@ def get_geometry3k_sft_dataset(
         )
         processed_images = []
         for image in images:
-            processed_images.append(convert_image(image, 512, 512))
+            processed_images.append(
+                convert_image(image, fixed_width=512, fixed_height=512)
+            )
         example["images"] = processed_images
         example["seq"], example["response_length"] = _format_sft_conversation(
             tokenizer,
@@ -189,7 +195,8 @@ def get_geometry3k_rl_dataset(
 
     def process(sample):
         processed_images = [
-            convert_image(image, 448, 448) for image in sample["images"]
+            convert_image(image, fixed_width=448, fixed_height=448)
+            for image in sample["images"]
         ]
         image_processor_type = processor.image_processor.image_processor_type.lower()
         if "qwen" in image_processor_type:
