@@ -233,7 +233,8 @@ def test_explicit_kl_loss_sanitizes_masked_nonfinite_entries(kl_loss_type):
 
 
 @pytest.mark.parametrize("kl_loss_type", ["low_var_kl", "k2"])
-def test_explicit_kl_loss_clamps_extreme_log_ratios(kl_loss_type):
+@pytest.mark.parametrize("kl_loss_clip", [10.0, None])
+def test_explicit_kl_loss_clamps_extreme_log_ratios(kl_loss_type, kl_loss_clip):
     student = [[-100.0, 50.0]]
     ref = [[100.0, -50.0]]
     data = _rl_input_data(student, ref)
@@ -244,6 +245,7 @@ def test_explicit_kl_loss_clamps_extreme_log_ratios(kl_loss_type):
         use_kl_loss=True,
         kl_loss_coef=0.1,
         kl_loss_type=kl_loss_type,
+        kl_loss_clip=kl_loss_clip,
     )
 
     assert torch.isfinite(loss)
@@ -435,12 +437,28 @@ def test_explicit_kl_loss_validates_inputs():
             kl_loss_type="k1",
         )
 
+    for bad_clip in (0.0, -1.0, float("nan"), float("inf"), True, False):
+        with pytest.raises(ValueError, match="finite positive"):
+            _loss_and_grad(
+                STUDENT,
+                _rl_input_data(STUDENT, REF),
+                use_kl_loss=True,
+                kl_loss_clip=bad_clip,
+            )
+
 
 def test_ppo_actor_and_ppo_config_explicit_kl_validation():
     default_actor = PPOActorConfig()
     assert default_actor.use_kl_loss is False
     assert default_actor.kl_loss_coef == 0.0
     assert default_actor.kl_loss_type == "low_var_kl"
+    assert default_actor.kl_loss_clip == 10.0
+
+    assert PPOActorConfig(kl_loss_clip=None).kl_loss_clip is None
+    assert PPOActorConfig(kl_loss_clip=50.0).kl_loss_clip == 50.0
+    for bad_clip in (0.0, -5.0, float("nan"), float("inf"), True, False):
+        with pytest.raises(ValueError, match="finite positive"):
+            PPOActorConfig(kl_loss_clip=bad_clip)
 
     with pytest.raises(ValueError, match="explicit named actor.losses"):
         PPOActorConfig(
@@ -537,6 +555,66 @@ def test_requires_reference_model_and_mopd_plan():
     plan_kl_loss = MOPDExecutionPlan.from_config(pure_mopd_with_kl_loss)
     assert plan_kl_loss is not None
     assert plan_kl_loss.requires_ref is True
+
+    # MOPD with both teacher scoring and reference scoring requires v1 ref.
+    with pytest.raises(ValueError, match="requires ref._version='v1'"):
+        _ppo_config(
+            mopd=_mopd_config(
+                loss=MOPDLossConfig(rl_coefficient=0.0, distillation_coefficient=1.0)
+            ),
+            actor=PPOActorConfig(
+                backend=MEGATRON_BACKEND,
+                weight_update_mode="awex",
+                scheduling_spec=(SchedulingSpec(port_count=3),),
+                kl_ctl=0.0,
+                use_kl_loss=True,
+                kl_loss_coef=0.01,
+            ),
+            ref=PPOActorConfig(backend=MEGATRON_BACKEND, _version="v2"),
+        )
+
+    with pytest.raises(ValueError, match="requires ref._version='v1'"):
+        _ppo_config(
+            mopd=_mopd_config(
+                loss=MOPDLossConfig(rl_coefficient=1.0, distillation_coefficient=1.0)
+            ),
+            actor=PPOActorConfig(
+                backend=MEGATRON_BACKEND,
+                weight_update_mode="awex",
+                scheduling_spec=(SchedulingSpec(port_count=3),),
+                kl_ctl=0.01,
+            ),
+            ref=PPOActorConfig(backend=MEGATRON_BACKEND, _version="v2"),
+        )
+
+    # Inactive ref (Pure MOPD without explicit KL) or inactive teacher (pure RL)
+    # should still allow a v2 ref config.
+    pure_mopd_unused_v2_ref = _ppo_config(
+        mopd=_mopd_config(
+            loss=MOPDLossConfig(rl_coefficient=0.0, distillation_coefficient=1.0)
+        ),
+        ref=PPOActorConfig(backend=MEGATRON_BACKEND, _version="v2"),
+    )
+    assert MOPDExecutionPlan.from_config(pure_mopd_unused_v2_ref).requires_ref is False
+
+    pure_rl_mopd_v2_ref = _ppo_config(
+        mopd=_mopd_config(
+            loss=MOPDLossConfig(rl_coefficient=1.0, distillation_coefficient=0.0)
+        ),
+        actor=PPOActorConfig(
+            backend=MEGATRON_BACKEND,
+            weight_update_mode="awex",
+            scheduling_spec=(SchedulingSpec(port_count=3),),
+            kl_ctl=0.0,
+            use_kl_loss=True,
+            kl_loss_coef=0.01,
+        ),
+        ref=PPOActorConfig(backend=MEGATRON_BACKEND, _version="v2"),
+    )
+    plan_pure_rl = MOPDExecutionPlan.from_config(pure_rl_mopd_v2_ref)
+    assert plan_pure_rl is not None
+    assert plan_pure_rl.requires_teacher_scoring is False
+    assert plan_pure_rl.requires_ref is True
 
 
 def test_advantage_pipeline_with_kl_ctl_zero_preserves_ref_logp():
@@ -684,4 +762,90 @@ def test_explicit_kl_loss_respects_rejection_sampling_mask(path):
         (0.5 * (student_t - ref_t).square())[expected_mask].mean().item()
     )
     assert stats["explicit_kl_loss/avg"] == pytest.approx(expected_stat_avg, rel=1e-5)
+    assert stats["explicit_kl_clip_ratio/avg"] == pytest.approx(0.0, abs=1e-7)
     assert stats["kl_loss_coef"] == pytest.approx(0.4, rel=1e-6)
+
+
+@pytest.mark.parametrize("pure_mopd", [False, True])
+def test_explicit_kl_loss_k3_clip_config_and_clip_ratio(pure_mopd):
+    """kl_loss_clip caps k3 output/gradient, None disables capping, and clip ratio ignores masked tokens."""
+    # r = ref - student = [0.2, 1.0, 3.0, 5.0]:
+    # token 2 has k3 = exp(3) - 4 ~= 16.086 > 10.0; token 3 is masked out.
+    student = [[-1.0, -2.0, -4.0, -6.0]]
+    ref = [[-0.8, -1.0, -1.0, -1.0]]
+    mask = torch.tensor([[True, True, True, False]])
+    student_t = _tensor(student, dtype=torch.float32)
+    ref_t = _tensor(ref, dtype=torch.float32)
+    data = _rl_input_data(student, ref, dtype=torch.float32, loss_mask=mask)
+    kwargs = {}
+    if pure_mopd:
+        data.update(
+            mopd_teacher_logp_sum=_tensor(TEACHER, dtype=torch.float32),
+            mopd_teacher_weight_sum=torch.ones_like(student_t),
+            mopd_behavior_logprobs=student_t.clone(),
+        )
+        kwargs["mopd_loss_config"] = MOPDLossConfig(
+            rl_coefficient=0.0, distillation_coefficient=1.0
+        )
+
+    base_loss, base_grad = _loss_and_grad(
+        student, data, dtype=torch.float32, use_kl_loss=False, **kwargs
+    )
+
+    def _run(kl_loss_clip):
+        tracker = DistributedStatsTracker()
+        logprobs = student_t.clone().requires_grad_()
+        with patch("areal.trainer.ppo.actor.stats_tracker", tracker):
+            total_loss = grpo_loss_fn(
+                logprobs=logprobs,
+                entropy=torch.zeros_like(logprobs),
+                input_data=data,
+                eps_clip=0.2,
+                eps_clip_higher=None,
+                c_clip=None,
+                use_kl_loss=True,
+                kl_loss_coef=0.3,
+                kl_loss_type="low_var_kl",
+                kl_loss_clip=kl_loss_clip,
+                **kwargs,
+            )
+        (total_grad,) = torch.autograd.grad(total_loss, logprobs)
+        return total_loss.detach() - base_loss, total_grad - base_grad, tracker.export()
+
+    r = ref_t - student_t
+    raw_k3 = torch.exp(r) - r - 1.0
+    raw_grad = (0.3 / 3.0) * (1.0 - torch.exp(r))
+
+    # Default clip=10.0: token 2 is capped at 10.0 and receives zero KL gradient.
+    loss_capped, grad_capped, stats_capped = _run(10.0)
+    expected_capped = torch.where(mask, torch.clamp(raw_k3, max=10.0), 0.0)
+    expected_grad_capped = torch.where(
+        mask & (raw_k3 <= 10.0), raw_grad, torch.zeros_like(raw_grad)
+    )
+    torch.testing.assert_close(
+        loss_capped, 0.3 * expected_capped.sum() / 3.0, rtol=1e-5, atol=1e-6
+    )
+    torch.testing.assert_close(grad_capped, expected_grad_capped, rtol=1e-5, atol=1e-6)
+    assert grad_capped[0, 2].item() == 0.0
+    assert stats_capped["explicit_kl_clip_ratio/avg"] == pytest.approx(
+        1.0 / 3.0, rel=1e-5
+    )
+
+    # clip=None: output cap is disabled, token 2 keeps full k3 value and gradient.
+    loss_uncapped, grad_uncapped, stats_uncapped = _run(None)
+    expected_uncapped = torch.where(mask, raw_k3, 0.0)
+    expected_grad_uncapped = torch.where(mask, raw_grad, torch.zeros_like(raw_grad))
+    torch.testing.assert_close(
+        loss_uncapped, 0.3 * expected_uncapped.sum() / 3.0, rtol=1e-5, atol=1e-6
+    )
+    torch.testing.assert_close(
+        grad_uncapped, expected_grad_uncapped, rtol=1e-5, atol=1e-6
+    )
+    assert grad_uncapped[0, 2].item() < -1.0
+    assert stats_uncapped["explicit_kl_clip_ratio/avg"] == pytest.approx(0.0, abs=1e-7)
+
+    # clip=20.0: above token 2's 16.086, so nothing clips.
+    loss_high, grad_high, stats_high = _run(20.0)
+    torch.testing.assert_close(loss_high, loss_uncapped, rtol=1e-5, atol=1e-6)
+    torch.testing.assert_close(grad_high, grad_uncapped, rtol=1e-5, atol=1e-6)
+    assert stats_high["explicit_kl_clip_ratio/avg"] == pytest.approx(0.0, abs=1e-7)

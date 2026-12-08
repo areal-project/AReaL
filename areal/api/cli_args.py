@@ -2274,6 +2274,16 @@ class PPOActorConfig(TrainEngineConfig):
             "choices": ["low_var_kl", "k3", "k2", "mse"],
         },
     )
+    kl_loss_clip: float | None = field(
+        default=10.0,
+        metadata={
+            "help": "Upper cap applied to per-token k3/low_var_kl explicit KL loss "
+            "output before reduction (tokens exceeding the cap receive zero KL "
+            "gradient). Defaults to 10.0; set to null to disable output capping "
+            "(the internal pre-exp log-ratio clamp remains active). Ignored for "
+            "k2/mse."
+        },
+    )
 
     # SAPO (Soft Adaptive Policy Optimization) - https://arxiv.org/abs/2511.20347
     use_sapo_loss: bool = field(
@@ -2576,6 +2586,16 @@ class PPOActorConfig(TrainEngineConfig):
             raise ValueError(
                 "kl_loss_coef must be a finite non-negative number, "
                 f"got {self.kl_loss_coef!r}."
+            )
+        if self.kl_loss_clip is not None and (
+            isinstance(self.kl_loss_clip, bool)
+            or not isinstance(self.kl_loss_clip, int | float)
+            or not math.isfinite(self.kl_loss_clip)
+            or self.kl_loss_clip <= 0
+        ):
+            raise ValueError(
+                "kl_loss_clip must be None or a finite positive number, "
+                f"got {self.kl_loss_clip!r}."
             )
         if self.use_kl_loss:
             if self.losses:
@@ -4873,6 +4893,15 @@ class PPOConfig(BaseExperimentConfig):
             raise ValueError("mopd.teacher_engine backend must be Megatron")
         if teacher_engine._version != "v1":
             raise ValueError("mopd.teacher_engine currently requires _version='v1'")
+        requires_rl = self.mopd.loss.rl_coefficient > 0
+        requires_ref = self.ref is not None and (
+            (requires_rl and self.actor.kl_ctl > 0) or self.actor.use_kl_loss
+        )
+        if requires_ref and self.ref._version != "v1":
+            raise ValueError(
+                "mopd with both teacher scoring and reference scoring currently "
+                "requires ref._version='v1'"
+            )
         if not self.rollout.backend.startswith("sglang:"):
             raise ValueError("mopd requires an SGLang rollout backend")
         if self.actor.weight_update_mode != "awex":
