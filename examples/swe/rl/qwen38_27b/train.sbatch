@@ -76,9 +76,14 @@ log_path = Path(os.environ["ARENA_CANCEL_ROLLOUT_LOG"])
 config_path = Path(os.environ["QWEN_CONFIG"])
 model_names = set()
 model_pattern = re.compile(rb"model_name=(stream-areal-[a-z0-9-]+)")
+session_model_pattern = re.compile(
+    rb"Registered worker-scoped Arena session gateway: "
+    rb"model_id=(stream-areal-session-[0-9a-f]{16}),"
+)
 with log_path.open("rb") as log_file:
     for line in log_file:
         model_names.update(model_pattern.findall(line))
+        model_names.update(session_model_pattern.findall(line))
 stream_ids = re.findall(r"^    stream_id: ([^\s'\"]+)", config_path.read_text(), re.MULTILINE)
 if not model_names:
     print("Arena child cleanup: no registered Arena models in this trial", flush=True)

@@ -16,6 +16,7 @@ import torch
 
 from areal.api import RolloutWorkflow
 from areal.api.env_api import EpisodeOutcome, ProxyEndpoint
+from areal.experimental.openai.finalization import EPISODE_TERMINAL_FILTERED
 from areal.infra import workflow_context
 from areal.infra.group_recovery import group_recovery_for
 from areal.utils import logging, stats_tracker
@@ -920,9 +921,17 @@ class OpenAIProxyWorkflow(RolloutWorkflow):
         )
         self._configure_r3_interactions(interactions)
 
-        if not interactions:
+        if not interactions or (
+            "episode_reward" in export_kwargs
+            and all(leaf.rollout_reward is None for leaf in interactions.values())
+            and any(
+                leaf.metadata.get(EPISODE_TERMINAL_FILTERED)
+                for leaf in interactions.values()
+            )
+        ):
             logger.warning(
-                "Task %s exported no usable interactions; trajectory will be rejected.",
+                "Task %s exported no usable interactions or episode reward; "
+                "trajectory will be rejected.",
                 task_id,
             )
             self._record_episode_outcome_metrics(episode_outcome)
@@ -966,4 +975,7 @@ class OpenAIProxyWorkflow(RolloutWorkflow):
             self._record_episode_outcome_metrics(episode_outcome)
             self.record_episode_metrics(data, last_reward)
 
+        # Let the agent attach tensor fields while each exported interaction
+        # still carries its response-validation and episode metadata.
+        await self._call_agent_hook("augment_exported_interactions", interactions)
         return interactions

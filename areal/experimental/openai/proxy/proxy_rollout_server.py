@@ -35,6 +35,7 @@ from areal.experimental.openai.anthropic import (
     translate_anthropic_stream,
 )
 from areal.experimental.openai.client import ArealOpenAI, ContextLengthExceededError
+from areal.experimental.openai.finalization import EpisodeRewardError
 from areal.experimental.openai.tool_call_parser import InvalidToolCallError
 from areal.experimental.openai.types import InteractionWithTokenLogpReward
 from areal.infra.processor_cache import ProcessorCacheRegistry
@@ -1919,20 +1920,17 @@ async def export_trajectories(
                 detail="Artifact reward policy requires an episode reward and no PRM",
             )
         export_kwargs["response_validation_policy"] = request.response_validation_policy
-    if request.episode_reward is not None and _prm_runner is None:
+    if request.episode_reward is not None:
         export_kwargs["episode_reward"] = request.episode_reward
-    elif request.episode_reward is not None:
-        logger.warning(
-            "Session %s requested episode reward assignment with PRM enabled; "
-            "preserving process-reward semantics.",
-            session_id,
+    try:
+        interactions = session_data.export_interactions(
+            discount=request.discount,
+            style=request.style,
+            drop_retry_orphans=request.drop_retry_orphans,
+            **export_kwargs,
         )
-    interactions = session_data.export_interactions(
-        discount=request.discount,
-        style=request.style,
-        drop_retry_orphans=request.drop_retry_orphans,
-        **export_kwargs,
-    )
+    except EpisodeRewardError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     if _prm_runner is not None and interactions:
         try:
