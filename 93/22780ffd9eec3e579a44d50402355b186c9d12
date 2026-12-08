@@ -1,0 +1,282 @@
+docs/en/algorithms/rollout_efficiency.md
+  s_a61296fcd2c5ae::t_bff00407dcc884 1-97
+examples/swe/efficiency.py
+  s_a61296fcd2c5ae::t_bff00407dcc884 1-590
+examples/swe/train_swe_rl.py
+  s_a61296fcd2c5ae::t_bff00407dcc884 29,225-227,230-232,238-240,384,449
+tests/test_qwen35_fp8.py
+  s_a61296fcd2c5ae::t_bff00407dcc884 299-300
+tests/test_qwen_flash_next_recovery.py
+  s_a61296fcd2c5ae::t_bff00407dcc884 4,8,10,12-14,42,45,49-51,76-83
+examples/math/README.md
+  s_a61296fcd2c5ae::t_bff00407dcc884 76-111,142
+areal/trainer/ppo/policy_loss.py
+  s_a61296fcd2c5ae::t_bff00407dcc884 1-429
+tests/test_arena_attempt_metrics.py
+  s_a61296fcd2c5ae::t_bff00407dcc884 6,10,22-25,582-709
+areal/trainer/ppo/loss_functions.py
+  s_a61296fcd2c5ae::t_bff00407dcc884 1-186
+tests/test_workflow_recovery_clock.py
+  s_a61296fcd2c5ae::t_bff00407dcc884 1-29
+tests/test_turn_ids_engine_inputs.py
+  s_a61296fcd2c5ae::t_bff00407dcc884 1-2,8,10,21-24,34-39,41-46,48-57,59-71,74-77
+areal/infra/remote_inf_engine.py
+  s_a61296fcd2c5ae::t_bff00407dcc884 15,46,48,101-107,147-155,168-169,175-192,194-211,213-222,224-232,235-264,266,277,287,298-304,1069
+areal/utils/data.py
+  s_a61296fcd2c5ae::t_bff00407dcc884 2122-2168,2193-2195,2217-2220,2222
+areal/engine/fsdp_utils/attn_impl.py
+  s_a61296fcd2c5ae::t_bff00407dcc884 3-4,6,16-25,41-128
+docs/en/customization/advantage.md
+  s_a61296fcd2c5ae::t_bff00407dcc884 73-77
+pyproject.toml
+  s_a61296fcd2c5ae::t_bff00407dcc884 11
+areal/infra/group_recovery.py
+  s_a61296fcd2c5ae::t_bff00407dcc884 1-123
+areal/trainer/ppo/loss.py
+  s_a61296fcd2c5ae::t_bff00407dcc884 1-481
+areal/infra/scheduler/exceptions.py
+  s_a61296fcd2c5ae::t_bff00407dcc884 47-50
+areal/infra/rollout_group.py
+  s_a61296fcd2c5ae::t_bff00407dcc884 1-54
+docs/zh/cli_reference.md
+  s_a61296fcd2c5ae::t_bff00407dcc884 84,408,412,435-436,439,1236-1255,1492-1494,1515-1522
+tests/test_gsm8k_rl_dataset.py
+  s_a61296fcd2c5ae::t_bff00407dcc884 1-31
+tests/test_qwen27_arena_cleanup.py
+  s_a61296fcd2c5ae::t_bff00407dcc884 19-33,43-47,92,98
+examples/skypilot/ray_cluster.sky.yaml
+  s_a61296fcd2c5ae::t_bff00407dcc884 4
+tests/test_prompt_mean_loss.py
+  s_a61296fcd2c5ae::t_bff00407dcc884 265,269-272,289
+areal/infra/controller/rollout_controller.py
+  s_a61296fcd2c5ae::t_bff00407dcc884 41-47,50-53,237,413-415,668-670,1259-1270,1277,1295-1302,1338-1351
+docs/zh/algorithms/grpo_series.md
+  s_a61296fcd2c5ae::t_bff00407dcc884 77,136,143-144
+  s_a61296fcd2c5ae::t_2dba1481be60b8 145
+examples/skypilot/single_node.sky.yaml
+  s_a61296fcd2c5ae::t_bff00407dcc884 11
+areal/trainer/mopd/loss.py
+  s_a61296fcd2c5ae::t_bff00407dcc884 4,34-43,52-53,63-65,138
+tests/test_env_api.py
+  s_a61296fcd2c5ae::t_bff00407dcc884 1-421
+areal/reward/clevr_count_70k.py
+  s_a61296fcd2c5ae::t_bff00407dcc884 11-19,34
+areal/experimental/openai/proxy/workflow.py
+  s_a61296fcd2c5ae::t_bff00407dcc884 18,21,26,47-48,105,108-129,172-177,179-180,182-184,186-187,192,203-208,231-248,255,259,269-270,440,443-450,461-495,533-547,604-613,622,627-630,682-683,699,702-703,707,716-719,721-725,731-769,795-805,847,866,937,947-956,971-972,975
+  s_a61296fcd2c5ae::t_357f8fb18883e1 19,924-931,933-934,978-980
+tests/test_ray_scheduler.py
+  s_a61296fcd2c5ae::t_bff00407dcc884 5,42-43,776-1091
+tests/v2/inference_service/test_sglang_launch_server_rocm.py
+  s_a61296fcd2c5ae::t_bff00407dcc884 38
+docs/zh/reference/metrics_tracking.md
+  s_a61296fcd2c5ae::t_bff00407dcc884 338-347
+areal/experimental/openai/finalization.py
+  s_a61296fcd2c5ae::t_bff00407dcc884 5,16-20,86-90,95-109,112,116,122,125,137-139,141-142,145-151,155-156,158-162,165,175
+examples/swe/arena_client.py
+  s_a61296fcd2c5ae::t_bff00407dcc884 8,11,30-74,181-182,366-380,461,463-466,952-953,1043-1200,1208-1210,1213-1235,1239-1244,1389-1390,1420-1422,1436,1537-1538,1553-1554,1581-1582,1591
+areal/experimental/engine/archon_engine.py
+  s_a61296fcd2c5ae::t_bff00407dcc884 38-43,1036,1489-1490
+examples/swe/rl/qwen38_27b/train_efficiency.yaml
+  s_a61296fcd2c5ae::t_bff00407dcc884 1-71
+tests/experimental/openai/test_vlm_trajectory.py
+  s_a61296fcd2c5ae::t_bff00407dcc884 542-543
+docs/en/customization/dataset.md
+  s_a61296fcd2c5ae::t_bff00407dcc884 128-129,154-157
+tests/test_deterministic_sampling.py
+  s_a61296fcd2c5ae::t_bff00407dcc884 481-554
+areal/trainer/ppo/advantage.py
+  s_a61296fcd2c5ae::t_bff00407dcc884 25,315,321,327-329,401
+areal/engine/megatron_engine.py
+  s_a61296fcd2c5ae::t_bff00407dcc884 4232,4259
+areal/engine/awex/plugins/sglang_http_diagnostics.py
+  s_a61296fcd2c5ae::t_b7a576ff247828 1-2
+docs/en/algorithms/grpo_series.md
+  s_a61296fcd2c5ae::t_bff00407dcc884 83-84,159,167-170
+  s_a61296fcd2c5ae::t_d8503443836da3 171
+tests/experimental/openai/test_proxy_rollout_server.py
+  s_a61296fcd2c5ae::t_bff00407dcc884 10,20,31,33,754-755,840-1192
+  s_a61296fcd2c5ae::t_a8b8de5c58dcfd 1193-1194
+tests/test_score_centering_parallel.py
+  s_a61296fcd2c5ae::t_bff00407dcc884 38,57-60,62-70,85-90,124
+tests/test_score_centering_tis.py
+  s_a61296fcd2c5ae::t_bff00407dcc884 138
+areal/trainer/rl_trainer.py
+  s_a61296fcd2c5ae::t_bff00407dcc884 9,53,209,916-928,1476,1478-1484
+areal/trainer/mopd/execution.py
+  s_a61296fcd2c5ae::t_bff00407dcc884 28-39,44
+tests/test_packed_attention_vlm.py
+  s_a61296fcd2c5ae::t_bff00407dcc884 1-161
+areal/dataset/gsm8k.py
+  s_a61296fcd2c5ae::t_bff00407dcc884 5-6,57-60
+areal/trainer/ppo/loss_reduction.py
+  s_a61296fcd2c5ae::t_bff00407dcc884 14,24,28-29,76,115,119,136,159-164,185,213-216
+tests/infra/test_proc.py
+  s_a61296fcd2c5ae::t_bff00407dcc884 5-6,9-10,14-15,248-292
+examples/swe/rl/qwen38_27b/train.sbatch
+  s_a61296fcd2c5ae::t_bff00407dcc884 79-82,86
+docs/en/_toc.yml
+  s_a61296fcd2c5ae::t_bff00407dcc884 36,44
+areal/utils/score_centering.py
+  s_a61296fcd2c5ae::t_bff00407dcc884 5-6,227,230-252,279,294,306-359,361,364
+tests/test_score_centering_megatron.py
+  s_a61296fcd2c5ae::t_bff00407dcc884 134,153-165,180-185,227
+areal/api/__init__.py
+  s_a61296fcd2c5ae::t_bff00407dcc884 27-31,58-62
+tests/test_actor_loss_distributed.py
+  s_a61296fcd2c5ae::t_bff00407dcc884 1-76
+tests/test_train_controller.py
+  s_a61296fcd2c5ae::t_bff00407dcc884 618,657
+tests/test_score_centering_vocab_parallel.py
+  s_a61296fcd2c5ae::t_bff00407dcc884 17,29-37
+examples/swe/arena_agent.py
+  s_a61296fcd2c5ae::t_bff00407dcc884 20,27-28,36,48,54-56,277,287-291,295-296,372-374,532,535-536,549,551,556,645,648-660,1734-1742,2609,2615
+tests/test_mopd_config.py
+  s_a61296fcd2c5ae::t_bff00407dcc884 11,19,136-184
+  s_a61296fcd2c5ae::t_0df4b932d29349 185-186
+tests/test_actor_loss_plugins.py
+  s_a61296fcd2c5ae::t_bff00407dcc884 1-883
+tests/test_ppo_stats.py
+  s_a61296fcd2c5ae::t_bff00407dcc884 6,59-93,271,351
+docs/zh/customization/actor_losses.md
+  s_a61296fcd2c5ae::t_bff00407dcc884 1-87
+areal/experimental/openai/proxy/proxy_rollout_server.py
+  s_a61296fcd2c5ae::t_bff00407dcc884 21,37,129,132,136,580-595,616,631-635,640-643,661-664,669-671,684,688,693,698-700,708-715,746-749,759,812-846,1335-1336,1815-1820,1836,1838-1843,1845-1846,1878,1880-1884
+areal/infra/workflow_executor.py
+  s_a61296fcd2c5ae::t_bff00407dcc884 414-421,694,756
+areal/utils/functional/functional.py
+  s_a61296fcd2c5ae::t_bff00407dcc884 503-504
+examples/swe/qwen38_flash_next/train_rl.py
+  s_a61296fcd2c5ae::t_bff00407dcc884 223,233,278
+tests/test_efficiency_shaping.py
+  s_a61296fcd2c5ae::t_bff00407dcc884 1-306
+tests/test_mopd_loss.py
+  s_a61296fcd2c5ae::t_bff00407dcc884 554-555,620-621
+tests/test_arena_service_recovery.py
+  s_a61296fcd2c5ae::t_bff00407dcc884 1-745
+tests/test_proxy_attempt_retirement.py
+  s_a61296fcd2c5ae::t_bff00407dcc884 1-65
+examples/vlm/clevr_count_70k_grpo.py
+  s_a61296fcd2c5ae::t_bff00407dcc884 3,7-11
+examples/swe/arena_recovery.py
+  s_a61296fcd2c5ae::t_bff00407dcc884 1-352
+docs/zh/customization/dataset.md
+  s_a61296fcd2c5ae::t_bff00407dcc884 114-115,140-143
+tests/test_teacher_rtensor_cleanup.py
+  s_a61296fcd2c5ae::t_bff00407dcc884 113
+docs/zh/algorithms/rollout_efficiency.md
+  s_a61296fcd2c5ae::t_bff00407dcc884 1-63
+areal/api/loss.py
+  s_a61296fcd2c5ae::t_bff00407dcc884 11,13,23-35,71-88
+tests/test_rollout_controller_arena_streams.py
+  s_a61296fcd2c5ae::t_bff00407dcc884 286-363
+examples/skypilot/README.md
+  s_a61296fcd2c5ae::t_bff00407dcc884 28,81
+areal/trainer/ppo/gae.py
+  s_a61296fcd2c5ae::t_bff00407dcc884 12,64,66-67,157
+docs/en/customization/actor_losses.md
+  s_a61296fcd2c5ae::t_bff00407dcc884 1-117
+areal/api/env_api.py
+  s_a61296fcd2c5ae::t_bff00407dcc884 1-183
+tests/test_clevr_reward.py
+  s_a61296fcd2c5ae::t_bff00407dcc884 1-2,4,19-45
+areal/api/cli_args.py
+  s_a61296fcd2c5ae::t_bff00407dcc884 9,14,39-46,1781-1783,1820-1821,2020-2105,2117-2123,2144,2284,2288-2294,2300,2322,2412-2435,2552,2558,2560-2570,2578,2583,2585,2587,2640,2642,2644
+docs/en/reference/metrics_tracking.md
+  s_a61296fcd2c5ae::t_bff00407dcc884 357-368
+docs/zh/_toc.yml
+  s_a61296fcd2c5ae::t_bff00407dcc884 36,44
+tests/test_efficiency_composition.py
+  s_a61296fcd2c5ae::t_bff00407dcc884 1-253
+tests/test_score_centering.py
+  s_a61296fcd2c5ae::t_bff00407dcc884 10,60,79-87,397-399,401-404,412-420,424,428,458-475,497,505-509,517-519
+tests/test_swe_arena_stream_dispatch.py
+  s_a61296fcd2c5ae::t_bff00407dcc884 12,33
+areal/utils/functional/loss_aggregation.py
+  s_a61296fcd2c5ae::t_bff00407dcc884 14-16,232-252
+tests/test_trainer_eval_before_train.py
+  s_a61296fcd2c5ae::t_bff00407dcc884 161,562-630
+areal/infra/scheduler/ray.py
+  s_a61296fcd2c5ae::t_bff00407dcc884 8,10-11,13-14,25,45,191,298-302,309,343-346,356-369,428-430,449-553,794-795,869-872,874,876-879,881-884,887-912,914-984,986-989,991-994,996-1003,2383-2395,2817-2821
+tests/test_grouped_rollout_workflow.py
+  s_a61296fcd2c5ae::t_bff00407dcc884 6,264-266,491-729
+docs/zh/tutorial/installation.md
+  s_a61296fcd2c5ae::t_bff00407dcc884 27,41,45,52
+areal/experimental/openai/proxy/server.py
+  s_a61296fcd2c5ae::t_bff00407dcc884 72,86-87,119
+.github/workflows/tag-release-image.yml
+  s_a61296fcd2c5ae::t_bff00407dcc884 9
+tests/experimental/openai/test_arena_episode_reward.py
+  s_a61296fcd2c5ae::t_bff00407dcc884 13,34,462-468,582-585,588,590-591,593-611,616-624,632-767,769-821
+tests/test_score_centering_icepop.py
+  s_a61296fcd2c5ae::t_bff00407dcc884 1-246
+docs/en/cli_reference.md
+  s_a61296fcd2c5ae::t_bff00407dcc884 86,410,414,437-438,441,1238-1257,1494-1496,1517-1524
+tests/test_rollout_controller.py
+  s_a61296fcd2c5ae::t_bff00407dcc884 2,713-763
+tests/test_arena_efficiency_recipe.py
+  s_a61296fcd2c5ae::t_bff00407dcc884 1-219
+tests/test_packed_attention_engine.py
+  s_a61296fcd2c5ae::t_bff00407dcc884 1-246
+examples/swe/rl/qwen38_27b/validate_recover_preflight.py
+  s_a61296fcd2c5ae::t_bff00407dcc884 10-13,134-145,174
+tests/test_packed_attention_mask.py
+  s_a61296fcd2c5ae::t_bff00407dcc884 1-176
+tests/test_arena_job_cleanup.py
+  s_a61296fcd2c5ae::t_bff00407dcc884 240,379-430,612-663
+examples/swe/README_arena.md
+  s_a61296fcd2c5ae::t_bff00407dcc884 174-180,229-232,239-241,609-635
+docs/en/tutorial/installation.md
+  s_a61296fcd2c5ae::t_bff00407dcc884 27,46,50,58
+pyproject.vllm.toml
+  s_a61296fcd2c5ae::t_bff00407dcc884 27
+areal/engine/fsdp_engine.py
+  s_a61296fcd2c5ae::t_bff00407dcc884 64-69,95-100,246,254,305-312,880-896,904-908,1519-1540,2254-2262,2318,2449,2478,2603-2604
+tests/test_advantage_pipeline.py
+  s_a61296fcd2c5ae::t_bff00407dcc884 313-340
+areal/experimental/openai/proxy/client_session.py
+  s_a61296fcd2c5ae::t_bff00407dcc884 66-68,106,116,207,282
+areal/trainer/ppo/turn_utils.py
+  s_a61296fcd2c5ae::t_bff00407dcc884 1-80
+areal/trainer/ppo/actor.py
+  s_a61296fcd2c5ae::t_bff00407dcc884 23,36-38,43-57,62,85,99-100,118-129,166,181-182,189-200,203-204,220-228,453,467-471,507-516,560-565,697-708,746-769,1059,1104-1116,1118-1123,1126-1129,1173,1222,1233,1238-1251
+.github/workflows/nightly.yml
+  s_a61296fcd2c5ae::t_bff00407dcc884 5-6,8-21,24,29-30,51-52,56-59,61-65,74-103,105-106,109,111-131,134-180,184-214,217,222-223,260,263,265-266,272,292-293,295-296,298,309-312,316-329,331-338,342-343,345,347-581
+areal/infra/utils/proc.py
+  s_a61296fcd2c5ae::t_bff00407dcc884 26-31,41-42,91,131-141,163,196,206
+examples/swe/rl/qwen38_27b/README.md
+  s_a61296fcd2c5ae::t_bff00407dcc884 87-106
+areal/api/scheduler_api.py
+  s_a61296fcd2c5ae::t_bff00407dcc884 4,52-56
+  s_a61296fcd2c5ae::t_5baaac3af2c367 57
+.github/workflows/bake-gcp-image.yml
+  s_a61296fcd2c5ae::t_bff00407dcc884 280
+areal/infra/workflow_context.py
+  s_a61296fcd2c5ae::t_bff00407dcc884 43-46,54-55
+areal/infra/utils/process_supervisor.py
+  s_a61296fcd2c5ae::t_bff00407dcc884 17,88-90,109-124,149,157
+areal/engine/sglang_processors/qwen_vl.py
+  s_a61296fcd2c5ae::t_fd47c057c8ebb0 156-158
+examples/swe/arena_reward_mapping.py
+  s_a61296fcd2c5ae::t_5cdeb697248cdd 102-107,213-215
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "9322780ffd9eec3e579a44d50402355b186c9d12",
+  "prompts": {},
+  "sessions": {
+    "s_a61296fcd2c5ae": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a256a3-5a82-7c42-a2a7-c96aade61806",
+        "model": "gpt-6.2-sol"
+      },
+      "human_author": "Xujie Shen <shenxujie.sxj@antgroup.com>"
+    }
+  },
+  "trace_turns": {
+    "t_357f8fb18883e1": 4,
+    "t_b7a576ff247828": 4,
+    "t_bff00407dcc884": 4
+  }
+}
