@@ -2,8 +2,7 @@
 """Preserve text-domain visual IDs using explicit real-image offsets."""
 
 import re
-from copy import copy
-from dataclasses import is_dataclass, replace
+from dataclasses import replace
 from typing import Any
 
 import torch
@@ -14,7 +13,10 @@ try:
 except ImportError:
     MultimodalProcessorOutput = None
 
-from areal.engine.sglang_processors._tensor_storage import compact_mm_item_storage
+from areal.engine.sglang_processors._tensor_storage import (
+    clone_with_updates,
+    compact_mm_item_storage,
+)
 from areal.engine.sglang_processors._token_counts import (
     resolve_qwen_vl_image_token_counts,
 )
@@ -36,17 +38,6 @@ def _has_mm_field(output: Any, key: str) -> bool:
     if isinstance(output, dict):
         return key in output
     return hasattr(output, key)
-
-
-def _replace_mm_output(output: Any, **updates: Any) -> Any:
-    if isinstance(output, dict):
-        return {**output, **updates}
-    if is_dataclass(output) and not isinstance(output, type):
-        return replace(output, **updates)
-    result = copy(output)
-    for key, value in updates.items():
-        setattr(result, key, value)
-    return result
 
 
 def _build_padded_input_ids(
@@ -167,7 +158,7 @@ class AReaLQwenImageProcessor(QwenVLImageProcessor):
             native_items = _get_mm_field(native, "mm_items")
             if native_items is None:
                 return native
-            return _replace_mm_output(
+            return clone_with_updates(
                 native, mm_items=compact_mm_item_storage(native_items)
             )
         if (
@@ -202,7 +193,7 @@ class AReaLQwenImageProcessor(QwenVLImageProcessor):
         # Keep offsets request-local: native features/grid may be cached.
         # Compact CPU views below while preserving native hashes and CUDA IPC.
         items = [
-            _replace_mm_output(
+            clone_with_updates(
                 item,
                 offsets=[tuple(span)],
                 model_specific_data=dict(item.model_specific_data),
@@ -231,4 +222,4 @@ class AReaLQwenImageProcessor(QwenVLImageProcessor):
             updates["padded_input_ids"] = _build_padded_input_ids(
                 native, input_text, items
             )
-        return _replace_mm_output(native, **updates)
+        return clone_with_updates(native, **updates)

@@ -1,11 +1,53 @@
 # SPDX-License-Identifier: Apache-2.0
 """Avoid serializing a whole image batch for each split CPU tensor view."""
 
-from copy import copy
+import copy
 from dataclasses import is_dataclass, replace
 from typing import Any
 
 import torch
+
+
+def clone_with_updates(obj: Any, **updates: Any) -> Any:
+    """Return a shallow copy of ``obj`` with updated fields.
+
+    Supports dicts, dataclasses, NamedTuples, Pydantic models, plain/slotted
+    classes, and frozen msgspec/attrs structs across SGLang versions.
+    """
+    if isinstance(obj, dict):
+        return {**obj, **updates}
+    if is_dataclass(obj) and not isinstance(obj, type):
+        return replace(obj, **updates)
+    replace_method = getattr(obj, "_replace", None)
+    if callable(replace_method):
+        return replace_method(**updates)
+    model_copy = getattr(obj, "model_copy", None)
+    if callable(model_copy):
+        return model_copy(update=updates)
+    try:
+        copied = copy.copy(obj)
+        for key, value in updates.items():
+            setattr(copied, key, value)
+        return copied
+    except (AttributeError, TypeError):
+        pass
+    try:
+        import msgspec
+
+        if isinstance(obj, msgspec.Struct):
+            return msgspec.structs.replace(obj, **updates)
+    except ImportError:
+        pass
+    try:
+        import attr
+
+        if attr.has(type(obj)):
+            return attr.evolve(obj, **updates)
+    except ImportError:
+        pass
+    raise TypeError(
+        f"Unsupported multimodal processor object type: {type(obj).__name__}"
+    )
 
 
 def _compact_cpu_storage(value: Any, memo: dict[int, Any]) -> Any:
@@ -33,23 +75,14 @@ def _compact_cpu_storage(value: Any, memo: dict[int, Any]) -> Any:
 
 
 def _compact_mm_item(item: Any, memo: dict[int, Any]) -> Any:
-    fields = ("feature", "precomputed_embeddings", "model_specific_data")
-    if is_dataclass(item) and not isinstance(item, type):
-        updates = {
-            field: _compact_cpu_storage(getattr(item, field), memo)
-            for field in fields
-            if hasattr(item, field)
-        }
-        return replace(item, **updates)
-    if any(hasattr(item, field) for field in fields):
-        compact = copy(item)
-        for field in fields:
-            if hasattr(item, field):
-                setattr(
-                    compact, field, _compact_cpu_storage(getattr(item, field), memo)
-                )
-        return compact
-    return item
+    updates = {
+        field: _compact_cpu_storage(getattr(item, field), memo)
+        for field in ("feature", "precomputed_embeddings", "model_specific_data")
+        if hasattr(item, field)
+    }
+    if not updates:
+        return item
+    return clone_with_updates(item, **updates)
 
 
 def compact_mm_item_storage(items: list[Any]) -> list[Any]:
