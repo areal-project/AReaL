@@ -291,10 +291,11 @@ CMD ["/bin/bash"]
 FROM ${SGLANG_BASE_IMAGE} AS sglang-deps
 WORKDIR /
 
+# Keep NVIDIA_REQUIRE_CUDA inherited from the base image so NVIDIA Container
+# Toolkit allows cuda-compat-13-0 forward compatibility on R535-R575 hosts.
 ENV DEBIAN_FRONTEND=noninteractive \
     CUDA_HOME=/usr/local/cuda-13.0 \
     CUDA_VERSION=13.0.3 \
-    NVIDIA_REQUIRE_CUDA="cuda>=13.0" \
     VIRTUAL_ENV=/opt/.venv \
     UV_INDEX_URL=https://pypi.org/simple \
     UV_HTTP_TIMEOUT=300 \
