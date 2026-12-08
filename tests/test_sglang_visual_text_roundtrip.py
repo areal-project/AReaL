@@ -69,6 +69,25 @@ def qwen_runtime():
 
 
 @pytest.mark.slow
+def test_cpu_image_token_count_keeps_native_validation(qwen_runtime):
+    native, sglang = qwen_runtime
+    token = native.image_token
+    token_id = native.image_token_id
+    ids = torch.tensor([[token_id, token_id], [0, token_id]])
+    inputs = {"input_ids": ids}
+    text = [token * 2, token]
+
+    sglang._processor._check_special_mm_tokens(text, inputs, ["image"])
+    assert inputs["input_ids"] is ids
+
+    with pytest.raises(ValueError) as want:
+        native._check_special_mm_tokens([token, token], inputs, ["image"])
+    with pytest.raises(ValueError) as actual:
+        sglang._processor._check_special_mm_tokens([token, token], inputs, ["image"])
+    assert str(actual.value) == str(want.value)
+
+
+@pytest.mark.slow
 @pytest.mark.parametrize(
     "literal",
     ["<|image_pad|>", "<|video_pad|>", "<|vision_start|><|image_pad|><|vision_end|>"],
@@ -313,3 +332,41 @@ async def _continue_after_sampling_image_pad(qwen_runtime, api, template):
         ) + len(sampled)
     finally:
         await client.close()
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+def test_sglang_inline_rgb_decode_cache_is_opt_in_and_owns_images(monkeypatch, enabled):
+    pytest.importorskip("sglang.srt.multimodal.processors.qwen_vl")
+    from sglang.srt.managers.schedule_batch import Modality
+    from sglang.srt.multimodal.processors.qwen_vl import QwenVLImageProcessor
+
+    from areal.engine.sglang_processors.qwen_vl import AReaLQwenImageProcessor
+    from areal.utils.qwen_image_features import ImageCache
+
+    calls = []
+
+    def load(cls, data, *args):
+        calls.append(data)
+        return Image.new("RGB", (2, 3), (10, 20, 30))
+
+    monkeypatch.setattr(QwenVLImageProcessor, "_load_single_item", classmethod(load))
+    monkeypatch.setattr(AReaLQwenImageProcessor, "_decoded_images", ImageCache())
+    monkeypatch.setenv("AREAL_SGLANG_CACHE_DECODED_IMAGES", str(enabled))
+    if not enabled:
+
+        def reject_hash(*args):
+            pytest.fail("Disabled decode cache must not hash inline image data")
+
+        monkeypatch.setattr(
+            "areal.engine.sglang_processors.qwen_vl.sha256", reject_hash
+        )
+    source = "data:image/jpeg;base64,inline"
+
+    first = AReaLQwenImageProcessor._load_single_item(source, Modality.IMAGE)
+    first.putpixel((0, 0), (0, 0, 0))
+    second = AReaLQwenImageProcessor._load_single_item(source, Modality.IMAGE)
+    third = AReaLQwenImageProcessor._load_single_item(source, Modality.IMAGE)
+    second.putpixel((0, 0), (1, 2, 3))
+
+    assert third.getpixel((0, 0)) == (10, 20, 30)
+    assert calls == [source] * (1 if enabled else 3)

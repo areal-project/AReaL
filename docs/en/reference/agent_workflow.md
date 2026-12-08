@@ -86,6 +86,20 @@ python -c 'import os; from areal.engine.sglang_model_patches import apply_model_
 Ship the resulting SGLang package read-only; startup validates both files and does not
 write again. Keep the AReaL processor package importable in SGLang's tokenizer workers.
 
+### Image preprocessing performance
+
+Set these opt-in environment variables before starting the proxy or SGLang workers.
+
+| Variable                            | Default | Scope and behavior                                                                                                                                                                                                                                                                                          |
+| ----------------------------------- | ------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `AREAL_PROXY_IMAGE_WORKERS`         | `0`     | A positive value sets the size of a dedicated image preprocessing thread pool per proxy process. Zero and blank values use the default executor.                                                                                                                                                            |
+| `AREAL_VLM_CACHE_IMAGE_FEATURES`    | `false` | Enable on the proxy with SGLang image alignment and a rollout-group processor cache. For supported Qwen3-VL/Qwen3.5 models with the HF torchvision image processor, it reuses CPU `pixel_values` and `image_grid_thw` across turns. The feature cache has a 128 MiB budget per group in each proxy process. |
+| `AREAL_SGLANG_CACHE_DECODED_IMAGES` | `false` | Enable on the SGLang server with the AReaL Qwen external processor. The legacy inline RGB loading path reuses decoded images within each processor process, with a 128 MiB budget per process.                                                                                                              |
+
+Where the installed SGLang version supports `--mm-preprocess-cache-size-mb`, that flag
+sets the capacity of its native media preprocessing cache independently. Requests
+handled by the native media-artifact path bypass the AReaL inline RGB cache.
+
 ## Relationship with RolloutWorkflow
 
 Agent workflows are not a separate abstraction—they are automatically wrapped into

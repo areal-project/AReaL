@@ -2,12 +2,16 @@
 """Preserve text-domain visual IDs using explicit real-image offsets."""
 
 from dataclasses import replace
+from hashlib import sha256
 
 import torch
-from sglang.srt.managers.schedule_batch import MultimodalProcessorOutput
+from PIL import Image
+from sglang.srt.managers.schedule_batch import Modality, MultimodalProcessorOutput
 from sglang.srt.multimodal.processors.qwen_vl import QwenVLImageProcessor
 
+import areal.utils.qwen_image_features as image_features
 from areal.engine.sglang_processors._tensor_storage import compact_mm_item_storage
+from areal.utils.environ import get_bool_env_var
 from areal.utils.sglang_image import IMAGE_SPANS_KEY, validate_image_spans
 
 
@@ -24,6 +28,58 @@ class AReaLQwenImageProcessor(QwenVLImageProcessor):
         )
     ]
     gpu_image_decode = False
+    _decoded_images = image_features.ImageCache[Image.Image]()
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._processor = image_features.with_qwen_cpu_token_validation(self._processor)
+
+    @classmethod
+    def _load_single_item(
+        cls,
+        data,
+        modality: Modality,
+        frame_count_limit=None,
+        audio_sample_rate=None,
+        discard_alpha_channel=True,
+    ):
+        load = super()._load_single_item
+        if (
+            modality != Modality.IMAGE
+            or not isinstance(data, str)
+            or not data.startswith("data:image/")
+            or not discard_alpha_channel
+            or not get_bool_env_var(
+                "AREAL_SGLANG_CACHE_DECODED_IMAGES",
+                truthy_values=("true", "1", "yes", "on"),
+                falsy_values=("false", "0", "no", "off", ""),
+                strip_value=True,
+            )
+        ):
+            return load(
+                data,
+                modality,
+                frame_count_limit,
+                audio_sample_rate,
+                discard_alpha_channel,
+            )
+
+        key = sha256(data.encode()).digest()
+        cached = cls._decoded_images.lookup([key]).get(key)
+        if cached is not None:
+            return cached.copy()
+        decoded = load(
+            data,
+            modality,
+            frame_count_limit,
+            audio_sample_rate,
+            discard_alpha_channel,
+        )
+        if isinstance(decoded, Image.Image) and decoded.mode == "RGB":
+            cls._decoded_images.store(
+                key, decoded.copy(), decoded.width * decoded.height * 3
+            )
+        return decoded
 
     async def process_mm_data_async(
         self, image_data, input_text, request_obj, *args, **kwargs
