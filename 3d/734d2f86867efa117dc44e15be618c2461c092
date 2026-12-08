@@ -1,0 +1,24 @@
+areal/trainer/ppo/actor.py
+  s_a61296fcd2c5ae::t_71bf7859e9024f 1240
+areal/trainer/ppo/policy_loss.py
+  s_a61296fcd2c5ae::t_71bf7859e9024f 180-181
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "3d734d2f86867efa117dc44e15be618c2461c092",
+  "prompts": {},
+  "sessions": {
+    "s_a61296fcd2c5ae": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a256a3-5a82-7c42-a2a7-c96aade61806",
+        "model": "gpt-6.2-sol"
+      },
+      "human_author": "Xujie Shen <shenxujie.sxj@antgroup.com>"
+    }
+  },
+  "trace_turns": {
+    "t_71bf7859e9024f": 5
+  }
+}
