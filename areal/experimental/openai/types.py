@@ -380,7 +380,6 @@ def concat_tensor_interactions(
     batches = []
     counts: list[int] = []
     rewards: list[float | None] = []
-    validation_failures: list[bool] = []
     members: dict[int, list[InteractionWithTokenLogpReward]] = {}
     for interaction in interactions.values():
         index = (
@@ -388,24 +387,12 @@ def concat_tensor_interactions(
         )
         members.setdefault(index, []).append(interaction)
     for member in members.values():
-        row_count = 0
-        for interaction in member:
-            tensors = interaction.to_tensor_dict()
-            rows = get_batch_size(tensors)
-            row_count += rows
-            batches.append(tensors)
-            failed = "reward_validation_error" in (interaction.metadata or {})
-            validation_failures.extend([failed] * rows)
-        counts.append(row_count)
+        tensors = [v.to_tensor_dict() for v in member]
+        batches.extend(tensors)
+        counts.append(sum(get_batch_size(t) for t in tensors))
         rewards.append(_interaction_rollout_reward(member))
     result = concat_padded_tensors(batches)
-    result["rollout_group"] = RolloutGroup(
-        tuple(counts),
-        tuple(rewards),
-        reward_validation_failed=(
-            tuple(validation_failures) if any(validation_failures) else ()
-        ),
-    )
+    result["rollout_group"] = RolloutGroup(tuple(counts), tuple(rewards))
     return result
 
 
