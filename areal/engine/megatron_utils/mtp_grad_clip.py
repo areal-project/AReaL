@@ -254,21 +254,69 @@ def clip_grads_grouped(
     return policy_norm, mtp_norm
 
 
+def _has_live_storage(tensor: torch.Tensor | None) -> bool:
+    """Return True iff ``tensor`` has non-zero elements AND allocated storage."""
+    if tensor is None or tensor.numel() == 0:
+        return False
+    try:
+        return tensor.untyped_storage().size() > 0
+    except Exception:
+        return False
+
+
 def _synchronize_swap_optimizer(sub_opt: Any) -> None:
     """Wait for any pending MindSpeed swap-optimizer events before touching CPU master weights."""
-    for attr in ("swap_event", "swap_out_event", "swap_in_event", "event"):
-        ev = getattr(sub_opt, attr, None)
-        if ev is not None and hasattr(ev, "synchronize"):
-            ev.synchronize()
-    swap_events = getattr(sub_opt, "swap_events", None)
-    if isinstance(swap_events, (list, tuple)):
-        for ev in swap_events:
+    targets = [sub_opt]
+    inner_opt = getattr(sub_opt, "optimizer", None)
+    if inner_opt is not None and inner_opt is not sub_opt:
+        targets.append(inner_opt)
+    for obj in targets:
+        for attr in ("swap_event", "swap_out_event", "swap_in_event", "event"):
+            ev = getattr(obj, attr, None)
             if ev is not None and hasattr(ev, "synchronize"):
                 ev.synchronize()
+        for attr in ("swap_events", "swap_out_events", "swap_in_events"):
+            evs = getattr(obj, attr, None)
+            if isinstance(evs, (list, tuple)):
+                for ev in evs:
+                    if ev is not None and hasattr(ev, "synchronize"):
+                        ev.synchronize()
     try:
         current_platform.synchronize()
     except Exception:
         pass
+
+
+def _extract_cpu_param_tensor(entry: Any) -> torch.Tensor | None:
+    """Extract the CPU fp32 parameter tensor from a MindSpeed swap-map entry."""
+    if isinstance(entry, torch.Tensor):
+        return entry if (entry.device.type == "cpu" and _has_live_storage(entry)) else None
+    if isinstance(entry, dict):
+        for key in (
+            "param",
+            "cpu_param",
+            "fp32_param",
+            "main_param",
+            "master_param",
+            "fp32_from_fp16",
+            "data",
+            "weight",
+            "tensor",
+        ):
+            val = entry.get(key)
+            if isinstance(val, torch.Tensor) and val.device.type == "cpu" and _has_live_storage(val):
+                return val
+        return None
+    if isinstance(entry, (list, tuple)) and entry:
+        first = entry[0]
+        if isinstance(first, torch.Tensor) and first.device.type == "cpu" and _has_live_storage(first):
+            return first
+        return None
+    for attr in ("param", "cpu_param", "fp32_param", "data"):
+        val = getattr(entry, attr, None)
+        if isinstance(val, torch.Tensor) and val.device.type == "cpu" and _has_live_storage(val):
+            return val
+    return None
 
 
 def _find_cpu_authority_tensor(
@@ -276,28 +324,114 @@ def _find_cpu_authority_tensor(
     model_param: torch.Tensor,
     main_param: torch.Tensor | None,
 ) -> torch.Tensor | None:
-    """Locate the CPU fp32 authority tensor when ``swap_optimizer=True``."""
-    # Case 1: main_param itself lives on CPU (standard MindSpeed SwapOptimizer layout).
-    if main_param is not None and main_param.device.type == "cpu" and main_param.numel() > 0:
+    """Locate the CPU fp32 authority tensor when ``swap_optimizer=True``.
+
+    Supports MindSpeed's ``param_to_cpu_states_map`` (both on ``sub_opt`` and on
+    ``sub_opt.optimizer``), direct CPU master params, per-param attributes, and
+    legacy ``param_to_cpu_param`` mappings.
+    """
+    # Case 1: main_param itself lives on CPU with live storage.
+    if main_param is not None and main_param.device.type == "cpu" and _has_live_storage(main_param):
         return main_param
-    # Case 2: MindSpeed SwapOptimizer may store CPU backup on param or optimizer dict.
+
+    # Case 2: CPU backup attached directly on main_param.
     for attr in ("cpu_data", "cpu_param", "_cpu_tensor"):
         t = getattr(main_param, attr, None) if main_param is not None else None
-        if isinstance(t, torch.Tensor) and t.device.type == "cpu":
+        if isinstance(t, torch.Tensor) and t.device.type == "cpu" and _has_live_storage(t):
             return t
-    swap_map = getattr(sub_opt, "param_to_cpu_param", None)
-    if isinstance(swap_map, dict):
-        if main_param is not None and main_param in swap_map:
-            return swap_map[main_param]
-        if model_param in swap_map:
-            return swap_map[model_param]
+
+    # Case 3: MindSpeed SwapOptimizer mapping (param_to_cpu_states_map on sub_opt or inner optimizer).
+    owners = [sub_opt]
+    inner_opt = getattr(sub_opt, "optimizer", None)
+    if inner_opt is not None and inner_opt is not sub_opt:
+        owners.append(inner_opt)
+
+    for owner in owners:
+        for map_attr in (
+            "param_to_cpu_states_map",
+            "param_to_cpu_param",
+            "cpu_states_map",
+        ):
+            swap_map = getattr(owner, map_attr, None)
+            if not isinstance(swap_map, dict):
+                continue
+            for key in (main_param, model_param):
+                if key is not None and key in swap_map:
+                    tensor = _extract_cpu_param_tensor(swap_map[key])
+                    if tensor is not None:
+                        return tensor
     return None
+
+
+def _extract_model_main_shard_triples(
+    sub_opt: Any,
+) -> list[tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]]:
+    """Return ``(model_param, main_param, shard_float16_param)`` triples for ``sub_opt``."""
+    triples: list[tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]] = []
+
+    model_f16 = getattr(sub_opt, "model_float16_groups", None)
+    main_f16 = getattr(sub_opt, "shard_fp32_from_float16_groups", None)
+    if main_f16 is None:
+        main_f16 = getattr(sub_opt, "fp32_from_float16_groups", None)
+    shard_f16 = getattr(sub_opt, "shard_float16_groups", None)
+    if model_f16 is not None:
+        for g_idx, m_group in enumerate(model_f16):
+            fp32_group = (
+                main_f16[g_idx]
+                if (main_f16 is not None and g_idx < len(main_f16))
+                else None
+            )
+            sh_group = (
+                shard_f16[g_idx]
+                if (shard_f16 is not None and g_idx < len(shard_f16))
+                else None
+            )
+            for p_idx, m_p in enumerate(m_group):
+                fp32_p = (
+                    fp32_group[p_idx]
+                    if (fp32_group is not None and p_idx < len(fp32_group))
+                    else None
+                )
+                sh_p = (
+                    sh_group[p_idx]
+                    if (sh_group is not None and p_idx < len(sh_group))
+                    else None
+                )
+                triples.append((m_p, fp32_p, sh_p))
+
+    model_f32 = getattr(sub_opt, "model_fp32_groups", None)
+    main_f32 = getattr(sub_opt, "shard_fp32_groups", None)
+    if main_f32 is None:
+        main_f32 = getattr(sub_opt, "fp32_from_fp32_groups", None)
+    if model_f32 is not None:
+        for g_idx, m_group in enumerate(model_f32):
+            fp32_group = (
+                main_f32[g_idx]
+                if (main_f32 is not None and g_idx < len(main_f32))
+                else None
+            )
+            for p_idx, m_p in enumerate(m_group):
+                fp32_p = (
+                    fp32_group[p_idx]
+                    if (fp32_group is not None and p_idx < len(fp32_group))
+                    else None
+                )
+                triples.append((m_p, fp32_p, None))
+
+    if triples:
+        return triples
+
+    for group in getattr(sub_opt, "param_groups", []):
+        for p in group.get("params", []):
+            triples.append((p, p, None))
+    return triples
 
 
 @dataclass
 class _MtpParamSnapshot:
     model_param: torch.Tensor
     main_param: torch.Tensor | None
+    shard_f16_param: torch.Tensor | None
     cpu_authority: torch.Tensor | None
     snap_fp32: torch.Tensor
 
@@ -315,20 +449,24 @@ class MtpDisplacementRescaler:
         sub_opt: Any,
         mtp_model_param_ids: set[int],
         *,
+        models: list[torch.nn.Module] | None = None,
         lr_mult: float = 1.0,
         swap_optimizer: bool = False,
     ) -> None:
         self.sub_opt = sub_opt
         self.mtp_model_param_ids = mtp_model_param_ids
+        self.models = list(models) if models is not None else []
         self.lr_mult = float(lr_mult)
         self.swap_optimizer = swap_optimizer
         self._snapshots: list[_MtpParamSnapshot] = []
         self.last_param_delta_norm: float = 0.0
 
-    def _mtp_pairs(self) -> list[tuple[torch.Tensor, torch.Tensor | None]]:
+    def _mtp_triples(
+        self,
+    ) -> list[tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]]:
         return [
-            (m_p, main_p)
-            for m_p, main_p in _extract_model_to_main_pairs(self.sub_opt)
+            (m_p, main_p, sh_p)
+            for m_p, main_p, sh_p in _extract_model_main_shard_triples(self.sub_opt)
             if id(m_p) in self.mtp_model_param_ids
         ]
 
@@ -337,22 +475,26 @@ class MtpDisplacementRescaler:
         self._snapshots.clear()
         if self.swap_optimizer:
             _synchronize_swap_optimizer(self.sub_opt)
-        for m_p, main_p in self._mtp_pairs():
+        for m_p, main_p, sh_p in self._mtp_triples():
             cpu_auth = (
                 _find_cpu_authority_tensor(self.sub_opt, m_p, main_p)
                 if self.swap_optimizer
                 else None
             )
-            if cpu_auth is not None:
+            if cpu_auth is not None and _has_live_storage(cpu_auth):
                 snap = cpu_auth.detach().float().clone()
-            elif main_p is not None and main_p.numel() > 0:
+            elif _has_live_storage(main_p):
+                assert main_p is not None
                 snap = main_p.detach().float().clone()
-            else:
+            elif _has_live_storage(m_p):
                 snap = m_p.detach().float().clone()
+            else:
+                continue
             self._snapshots.append(
                 _MtpParamSnapshot(
                     model_param=m_p,
                     main_param=main_p,
+                    shard_f16_param=sh_p,
                     cpu_authority=cpu_auth,
                     snap_fp32=snap,
                 )
@@ -371,10 +513,15 @@ class MtpDisplacementRescaler:
 
         k = self.lr_mult
         delta_sq_sum = 0.0
+        n_cpu = 0
+        n_dev = 0
+        need_ddp_param_sync = False
+        need_non_swap_copy = False
 
         for item in self._snapshots:
             m_p = item.model_param
             main_p = item.main_param
+            sh_p = item.shard_f16_param
             snap = item.snap_fp32
 
             # Re-check CPU authority after swap-out in case tensor was re-bound.
@@ -384,10 +531,11 @@ class MtpDisplacementRescaler:
                 else item.cpu_authority
             )
 
-            if cpu_auth is not None:
+            if cpu_auth is not None and _has_live_storage(cpu_auth) and cpu_auth.numel() == snap.numel():
                 # CPU/Swap mode (Section 9.5):
                 # 1) update fp32 CPU authority copy in-place;
-                # 2) single copy back to device bf16 model parameter.
+                # 2) copy back once to device bf16 model param (or DP bf16 shard view).
+                n_cpu += 1
                 cur_fp32 = cpu_auth.detach().float()
                 if k != 1.0:
                     new_fp32 = snap + k * (cur_fp32 - snap)
@@ -396,20 +544,24 @@ class MtpDisplacementRescaler:
                     new_fp32 = cur_fp32
                 delta_sq_sum += float((new_fp32 - snap).pow(2).sum().item())
 
-                if (
-                    m_p is not cpu_auth
-                    and m_p.numel() == cpu_auth.numel()
-                    and m_p.untyped_storage().size() > 0
-                ):
+                if m_p is not cpu_auth and _has_live_storage(m_p) and m_p.numel() == cpu_auth.numel():
                     m_p.data.copy_(cpu_auth.to(device=m_p.device, dtype=m_p.dtype))
+                elif (
+                    k != 1.0
+                    and sh_p is not None
+                    and _has_live_storage(sh_p)
+                    and sh_p.numel() == cpu_auth.numel()
+                ):
+                    # DistributedOptimizer + SwapOptimizer: write this DP rank's
+                    # rescaled fp32 shard into its live bf16 DDP buffer view, then
+                    # sync DDP buffers (never touch swapped-out main_p storage=0).
+                    sh_p.data.copy_(cpu_auth.to(device=sh_p.device, dtype=sh_p.dtype))
+                    need_ddp_param_sync = True
             else:
-                target = (
-                    main_p
-                    if (main_p is not None and main_p.numel() > 0 and main_p.untyped_storage().size() > 0)
-                    else m_p
-                )
-                if target.numel() == 0 or target.untyped_storage().size() == 0:
+                target = main_p if _has_live_storage(main_p) else m_p
+                if not _has_live_storage(target) or target.numel() != snap.numel():
                     continue
+                n_dev += 1
                 if k != 1.0:
                     if target.dtype == torch.float32:
                         target.data.sub_(snap).mul_(k).add_(snap)
@@ -421,34 +573,32 @@ class MtpDisplacementRescaler:
                     new_fp32 = target.detach().float()
                 delta_sq_sum += float((new_fp32 - snap).pow(2).sum().item())
 
-                if (
-                    m_p is not target
-                    and m_p.numel() == target.numel()
-                    and m_p.untyped_storage().size() > 0
-                ):
+                if m_p is not target and _has_live_storage(m_p) and m_p.numel() == target.numel():
                     m_p.data.copy_(target.detach().to(device=m_p.device, dtype=m_p.dtype))
+                elif k != 1.0 and m_p is not target and not self.swap_optimizer:
+                    need_non_swap_copy = True
 
-        # Trigger distributed-optimizer param all-gather when main params are sharded
-        # across DP ranks so every rank's bf16 model param reflects the rescaled fp32 shard.
-        if k != 1.0:
+        # Sync rescaled bf16 DP shards across ranks without touching swapped-out main_p.
+        if need_ddp_param_sync:
+            for model_chunk in self.models:
+                sync_fn = getattr(model_chunk, "start_param_sync", None)
+                if callable(sync_fn):
+                    sync_fn(force_sync=True)
+        elif need_non_swap_copy:
             copy_fn = getattr(self.sub_opt, "_copy_main_params_to_model_params", None)
             if callable(copy_fn):
-                has_sharded = any(
-                    (
-                        (it.cpu_authority is not None and it.cpu_authority.numel() != it.model_param.numel())
-                        or (
-                            it.main_param is not None
-                            and it.main_param is not it.model_param
-                            and it.main_param.numel() != it.model_param.numel()
-                        )
-                    )
-                    for it in self._snapshots
-                )
-                if has_sharded:
-                    copy_fn()
+                copy_fn()
 
         self._snapshots.clear()
         self.last_param_delta_norm = math.sqrt(delta_sq_sum)
+        logger.info(
+            "[T41-MTP-RESCALE] k=%.2f delta_l2=%.6e n_cpu=%d n_dev=%d ddp_sync=%s",
+            k,
+            self.last_param_delta_norm,
+            n_cpu,
+            n_dev,
+            need_ddp_param_sync,
+        )
         return self.last_param_delta_norm
 
 
@@ -513,6 +663,7 @@ def install_mtp_optimizer_patches(
             rescaler = MtpDisplacementRescaler(
                 sub_opt,
                 mtp_param_ids,
+                models=models,
                 lr_mult=cfg.lr_mult,
                 swap_optimizer=swap_optimizer,
             )

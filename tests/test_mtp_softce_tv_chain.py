@@ -567,3 +567,69 @@ def test_tp2_sequence_parallel_hidden_gather_and_align(monkeypatch):
     (gathered_student * dh_full).sum().backward()
     # Exact 1x gradient back to rank 0's local SP shard.
     torch.testing.assert_close(h_rank0.grad, torch.ones_like(h_rank0))
+
+
+def test_mindspeed_swap_optimizer_param_to_cpu_states_map_and_storage_zero():
+    """Verify MindSpeed SwapOptimizer lookup & storage=0 safety in capture/apply."""
+    mtp_p = nn.Parameter(torch.full((8,), 1.0, dtype=torch.bfloat16))
+    # Simulate MindSpeed SwapOptimizer: main_p storage has been resized to 0,
+    # while CPU fp32 authority lives inside optimizer.param_to_cpu_states_map.
+    main_p_swapped = torch.empty((4,), dtype=torch.float32)
+    main_p_swapped.untyped_storage().resize_(0)
+    assert main_p_swapped.untyped_storage().size() == 0
+
+    cpu_auth = torch.full((4,), 1.0, dtype=torch.float32)
+    shard_f16 = torch.full((4,), 1.0, dtype=torch.bfloat16)
+
+    sync_called = []
+    fake_model_chunk = SimpleNamespace(
+        start_param_sync=lambda force_sync=False: sync_called.append(force_sync)
+    )
+    inner_opt = SimpleNamespace(
+        param_to_cpu_states_map={main_p_swapped: {"param": cpu_auth, "exp_avg": torch.zeros(4)}}
+    )
+    fake_sub_opt = SimpleNamespace(
+        optimizer=inner_opt,
+        model_float16_groups=[[mtp_p]],
+        shard_fp32_from_float16_groups=[[main_p_swapped]],
+        shard_float16_groups=[[shard_f16]],
+        _copy_main_params_to_model_params=lambda: (_ for _ in ()).throw(
+            AssertionError("Must NOT call _copy_main_params_to_model_params when swapped out!")
+        ),
+    )
+
+    rescaler = MtpDisplacementRescaler(
+        fake_sub_opt,
+        {id(mtp_p)},
+        models=[fake_model_chunk],
+        lr_mult=10.0,
+        swap_optimizer=True,
+    )
+    # Must NOT crash on main_p_swapped with storage=0!
+    rescaler.capture_snapshot()
+
+    # Simulate optimizer step shifting CPU fp32 shard by +0.01 (1.0 -> 1.01).
+    with torch.no_grad():
+        cpu_auth.add_(0.01)
+
+    delta = rescaler.apply_after_step(update_successful=True)
+    assert delta > 0.0
+    # CPU fp32 authority updated to 1.0 + 10 * 0.01 = 1.10.
+    torch.testing.assert_close(cpu_auth, torch.full((4,), 1.10), rtol=1e-5, atol=1e-5)
+    # Live bf16 shard view updated to ~1.10 and DDP param sync triggered!
+    torch.testing.assert_close(
+        shard_f16.float(), torch.full((4,), 1.10), rtol=1e-2, atol=1e-2
+    )
+    assert sync_called == [True]
+
+    # Also verify fallback storage=0 guard when swap_map is missing (no ERR01003 crash).
+    fake_sub_opt_no_map = SimpleNamespace(
+        model_float16_groups=[[mtp_p]],
+        shard_fp32_from_float16_groups=[[main_p_swapped]],
+    )
+    rescaler_fallback = MtpDisplacementRescaler(
+        fake_sub_opt_no_map, {id(mtp_p)}, lr_mult=10.0, swap_optimizer=True
+    )
+    rescaler_fallback.capture_snapshot()
+    assert len(rescaler_fallback._snapshots) == 1
+    assert rescaler_fallback._snapshots[0].snap_fp32.numel() == mtp_p.numel()
