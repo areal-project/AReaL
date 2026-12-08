@@ -20,13 +20,20 @@ from urllib.parse import urlsplit
 
 from pydantic import BaseModel, Field, field_validator
 
+from areal.utils import logging
+
+logger = logging.getLogger("InferenceRouter")
+
 PoolState = Literal["PAUSED", "READY", "FAILED", "CLOSED"]
 ReleaseOutcome = Literal["completed", "aborted", "failed", "not_sent"]
 
 
 class RoutingError(Exception):
-    def __init__(self, code: str, message: str = ""):
+    def __init__(
+        self, code: str, message: str = "", *, metadata_error: str | None = None
+    ):
         self.code = code
+        self.metadata_error = metadata_error
         super().__init__(message or code)
 
 
@@ -85,12 +92,38 @@ class CloseSession(PoolIdentity):
     session_id: str = Field(min_length=1)
 
 
+class PoolFailure(BaseModel):
+    phase: Literal[
+        "acquire",
+        "unavailable",
+        "generate",
+        "release_not_sent",
+        "release_rejected",
+        "release_terminal",
+        "controller",
+        "drain",
+    ]
+    error_type: str = Field(max_length=80, pattern=r"^[A-Za-z0-9_]+$")
+    routing_code: str | None = Field(
+        default=None, max_length=80, pattern=r"^[A-Z0-9_]+$"
+    )
+    metadata_error: str | None = Field(
+        default=None, max_length=80, pattern=r"^[A-Za-z0-9_]+$"
+    )
+    http_status: int | None = Field(default=None, ge=100, le=599)
+    backend_id: str | None = Field(
+        default=None, max_length=80, pattern=r"^[A-Za-z0-9_.-]+$"
+    )
+    lease_id: str | None = Field(default=None, pattern=r"^[a-f0-9]{32}$")
+
+
 class SetPoolState(BaseModel):
     run_id: str = Field(min_length=1)
     control_seq: int = Field(ge=0)
     state: PoolState
     weight_version: int = Field(ge=0)
     old_processes_stopped: bool = False
+    failure: PoolFailure | None = None
 
 
 @dataclass
@@ -114,6 +147,7 @@ class Pool:
     control_seq: int = -1
     version: int = 0
     last_command: SetPoolState | None = None
+    failure: PoolFailure | None = None
     sessions: dict[str, str] = field(default_factory=dict)
     closed_sessions: set[str] = field(default_factory=set)
     session_outstanding: dict[str, int] = field(default_factory=dict)
@@ -128,7 +162,8 @@ class Pool:
 
 
 class BackendRegistry:
-    def __init__(self):
+    def __init__(self, *, enforce_capacity: bool = False):
+        self._enforce_capacity = enforce_capacity
         self._lock = asyncio.Lock()
         self._pools: dict[str, Pool] = {}
 
@@ -187,10 +222,21 @@ class BackendRegistry:
                 backend = pool.backends[bound]
                 if not backend.healthy:
                     raise RoutingError("UNAVAILABLE")
+                if (
+                    self._enforce_capacity
+                    and backend.outstanding >= backend.spec.capacity
+                ):
+                    raise RoutingError("CAPACITY_EXHAUSTED")
             else:
                 candidates = [b for b in pool.backends.values() if b.healthy]
                 if not candidates:
                     raise RoutingError("UNAVAILABLE")
+                if self._enforce_capacity:
+                    candidates = [
+                        b for b in candidates if b.outstanding < b.spec.capacity
+                    ]
+                    if not candidates:
+                        raise RoutingError("CAPACITY_EXHAUSTED")
                 minimum = min(b.outstanding / b.spec.capacity for b in candidates)
                 backend = random.choice(
                     [
@@ -301,6 +347,21 @@ class BackendRegistry:
                 pool.sessions.clear()
                 pool.closed_sessions.clear()
                 pool.session_outstanding.clear()
+            if request.state == "FAILED" and pool.state != "FAILED":
+                # Record the initiating failure in the Router process even if
+                # the worker that sent it has already lost its log transport.
+                pool.failure = request.failure
+                logger.error(
+                    "ROUTER_POOL_FAILED pool=%s from_state=%s version=%d "
+                    "outstanding=%d failure=%s",
+                    pool_id,
+                    pool.state,
+                    request.weight_version,
+                    pool.outstanding,
+                    pool.failure.model_dump_json(exclude_none=True)
+                    if pool.failure
+                    else None,
+                )
             pool.state = request.state
             pool.version = request.weight_version
             pool.control_seq = request.control_seq
@@ -309,7 +370,7 @@ class BackendRegistry:
     async def snapshot(self, pool_id: str, run_id: str) -> dict:
         async with self._lock:
             pool = self._pool(pool_id, run_id)
-            return {
+            result = {
                 "state": pool.state,
                 "control_seq": pool.control_seq,
                 "weight_version": pool.version,
@@ -325,6 +386,9 @@ class BackendRegistry:
                     for key, b in pool.backends.items()
                 },
             }
+            if pool.failure is not None:
+                result["failure"] = pool.failure.model_dump(exclude_none=True)
+            return result
 
     async def health_targets(self) -> list[tuple[str, str, str, str, int]]:
         async with self._lock:

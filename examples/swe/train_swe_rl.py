@@ -4,6 +4,7 @@ import json
 import sys
 import warnings
 from collections import Counter
+from copy import deepcopy
 from dataclasses import asdict, replace
 from pathlib import Path
 from typing import Any
@@ -177,6 +178,7 @@ def _resolve_arena_stream(
             rows,
             configured.reward_mapping_file,
             stream=stream,
+            validation_workers=8,
         )
         if configured.reward_mapping_file
         else {}
@@ -205,13 +207,40 @@ def _resolve_arena_stream(
     return resolved, rows
 
 
+class _ArenaMixtureClient(ArenaOpenAPIClient):
+    """Reuse identical startup reads across logical variants of one Stream."""
+
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+        self._streams = {}
+        self._rows = {}
+        self._published = {}
+
+    def resolve_stream(self, stream_id="", *, client=None):
+        if stream_id not in self._streams:
+            self._streams[stream_id] = super().resolve_stream(stream_id, client=client)
+        return deepcopy(self._streams[stream_id])
+
+    def get_all_dataset_rows(self, stream_id, llm_protocol="chat_completions", *, client=None):
+        key = (stream_id, llm_protocol)
+        if key not in self._rows:
+            self._rows[key] = super().get_all_dataset_rows(stream_id, llm_protocol, client=client)
+        return [row.copy() for row in self._rows[key]]
+
+    def get_published_version(self, kind, key, version, *, client=None):
+        ref = (kind, key, version)
+        if ref not in self._published:
+            self._published[ref] = super().get_published_version(kind, key, version, client=client)
+        return deepcopy(self._published[ref])
+
+
 def get_arena_mixture_dataset(
     econfig,
     *,
     size_multiple: int = 1,
 ) -> tuple[Dataset, list[ArenaStreamConfig]]:
     """Load and deterministically mix prompt rows from configured Arena Streams."""
-    client = ArenaOpenAPIClient(
+    client = _ArenaMixtureClient(
         base_url=econfig.arena_base_url,
         timeout=econfig.arena_request_timeout,
         request_retries=econfig.arena_request_retries,

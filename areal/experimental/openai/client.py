@@ -1,6 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
 
-import asyncio
 import datetime
 import json
 import os
@@ -9,6 +8,7 @@ import uuid
 from collections.abc import AsyncGenerator, Iterable, Mapping
 from copy import deepcopy
 from dataclasses import dataclass
+from time import perf_counter
 from typing import TYPE_CHECKING, Any, Literal, Protocol, TypeVar, cast, overload
 
 import torch
@@ -68,9 +68,14 @@ from areal.experimental.openai.tool_call_parser import (
     split_reasoning,
 )
 from areal.experimental.openai.types import InteractionWithTokenLogpReward
-from areal.infra.processor_cache import ProcessorCallCache
+from areal.infra.processor_cache import ProcessorCallCache, run_processor_call
+from areal.infra.utils.concurrent import get_executor
 from areal.utils import logging
 from areal.utils.hf_utils import apply_chat_template
+from areal.utils.qwen_image_features import (
+    with_qwen_cpu_token_validation,
+    with_qwen_image_feature_cache,
+)
 from areal.utils.qwen_vl_image import (
     prepare_sglang_qwen_images,
     sglang_image_alignment_enabled,
@@ -123,6 +128,7 @@ os.environ["OPENAI_API_KEY"] = os.environ.get("OPENAI_API_KEY", "none")
 os.environ["OPENAI_BASE_URL"] = os.environ.get("OPENAI_BASE_URL", "none")
 
 logger = logging.getLogger("OpenAIClient")
+_SAMPLE_PROXY_TIMING = os.getenv("AREAL_PROXY_REQUEST_TIMING") == "1"
 
 
 class ContextLengthExceededError(ValueError):
@@ -269,6 +275,11 @@ def _process_multimodal_prompt(
     text_processor, prompt_text, restore_ids = protect_vision_tokens(
         processor, tokenizer, messages, tools, chat_template_kwargs, prompt_text
     )
+    text_processor = with_qwen_image_feature_cache(
+        text_processor, wire_image_data, processor_cache
+    )
+    if image_kwargs is not None:
+        text_processor = with_qwen_cpu_token_validation(text_processor)
     processed = text_processor(
         text=[prompt_text],
         images=images,
@@ -948,8 +959,14 @@ async def _prepare_prompt(
                 )
             return prompt
 
+        image_workers = int(os.environ.get("AREAL_PROXY_IMAGE_WORKERS", "0"))
+        executor = (
+            get_executor("openai_images", max_workers=image_workers)
+            if image_workers > 0
+            else None
+        )
         if processor_cache is None:
-            processed_prompt = await asyncio.to_thread(process_prompt)
+            processed_prompt = await run_processor_call(process_prompt, executor)
         else:
             cache_key = processor_cache.make_key(
                 "openai_multimodal",
@@ -970,6 +987,7 @@ async def _prepare_prompt(
             cached_prompt = await processor_cache.aget_or_compute(
                 cache_key,
                 process_prompt,
+                executor=executor,
             )
             processed_prompt = cached_prompt.copy_for_consumer()
 
@@ -1300,6 +1318,9 @@ class AsyncCompletionsWithReward(BaseAsyncCompletions):
         if has_images:
             _, concat_messages, _ = _extract_images_from_messages(concat_messages)
         concat_messages = _parse_tool_call_arguments(concat_messages)
+        request_id = uuid.uuid4()
+        sample_timing = _SAMPLE_PROXY_TIMING and request_id.int % 32 == 0
+        prompt_start = perf_counter() if sample_timing else None
         prepared_prompt = await _prepare_prompt(
             tokenizer=self.tokenizer,
             processor=self.processor,
@@ -1313,6 +1334,9 @@ class AsyncCompletionsWithReward(BaseAsyncCompletions):
             require_multimodal_processor=self.require_multimodal_processor,
             processor_cache=processor_cache,
             align_sglang_images=_is_sglang_backend(self.engine),
+        )
+        prompt_prepare_s = (
+            perf_counter() - prompt_start if prompt_start is not None else None
         )
         prompt_token_ids = prepared_prompt.input_ids
         if interaction is not None and self.processor is not None:
@@ -1426,10 +1450,14 @@ class AsyncCompletionsWithReward(BaseAsyncCompletions):
             else None,
             self.processor,
         )
+        if _SAMPLE_PROXY_TIMING:
+            request_metadata.pop("_areal_proxy_prompt_prepare_s", None)
+            if prompt_prepare_s is not None:
+                request_metadata["_areal_proxy_prompt_prepare_s"] = prompt_prepare_s
         model_request = ModelRequest(
             input_ids=prompt_token_ids,
             gconfig=gconfig,
-            rid=str(uuid.uuid4()),
+            rid=str(request_id),
             metadata=request_metadata,
             tokenizer=self.tokenizer,
             processor=self.processor,
@@ -1839,6 +1867,9 @@ class AsyncResponsesWithReward(BaseAsyncResponses):
         if has_images:
             _, concat_messages, _ = _extract_images_from_messages(concat_messages)
         concat_messages = _parse_tool_call_arguments(concat_messages)
+        request_id = uuid.uuid4()
+        sample_timing = _SAMPLE_PROXY_TIMING and request_id.int % 32 == 0
+        prompt_start = perf_counter() if sample_timing else None
         prepared_prompt = await _prepare_prompt(
             tokenizer=self.tokenizer,
             processor=self.processor,
@@ -1852,6 +1883,9 @@ class AsyncResponsesWithReward(BaseAsyncResponses):
             require_multimodal_processor=self.require_multimodal_processor,
             processor_cache=processor_cache,
             align_sglang_images=_is_sglang_backend(self.engine),
+        )
+        prompt_prepare_s = (
+            perf_counter() - prompt_start if prompt_start is not None else None
         )
         prompt_token_ids = prepared_prompt.input_ids
         if self.processor is not None:
@@ -1922,10 +1956,14 @@ class AsyncResponsesWithReward(BaseAsyncResponses):
             else None,
             self.processor,
         )
+        if _SAMPLE_PROXY_TIMING:
+            request_metadata.pop("_areal_proxy_prompt_prepare_s", None)
+            if prompt_prepare_s is not None:
+                request_metadata["_areal_proxy_prompt_prepare_s"] = prompt_prepare_s
         model_request = ModelRequest(
             input_ids=prompt_token_ids,
             gconfig=gconfig,
-            rid=str(uuid.uuid4()),
+            rid=str(request_id),
             metadata=request_metadata,
             tokenizer=self.tokenizer,
             processor=self.processor,

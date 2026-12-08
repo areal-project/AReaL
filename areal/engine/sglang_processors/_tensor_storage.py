@@ -1,10 +1,25 @@
 # SPDX-License-Identifier: Apache-2.0
 """Avoid serializing a whole image batch for each split CPU tensor view."""
 
-from dataclasses import replace
-from typing import Any
+from copy import copy
+from dataclasses import is_dataclass, replace
+from typing import Any, TypeVar
 
 import torch
+
+
+T = TypeVar("T")
+
+
+def copy_mm_record(record: T, **changes: Any) -> T:
+    """Copy a multimodal record without changing its runtime type."""
+    if is_dataclass(record):
+        return replace(record, **changes)
+    # SGLang 0.5.20 uses mutable native records for multimodal data.
+    updated = copy(record)
+    for name, value in changes.items():
+        setattr(updated, name, value)
+    return updated
 
 
 def _compact_cpu_storage(value: Any, memo: dict[int, Any]) -> Any:
@@ -41,7 +56,7 @@ def compact_mm_item_storage(items: list[Any]) -> list[Any]:
     """
     memo: dict[int, Any] = {}
     return [
-        replace(
+        copy_mm_record(
             item,
             feature=_compact_cpu_storage(item.feature, memo),
             precomputed_embeddings=_compact_cpu_storage(

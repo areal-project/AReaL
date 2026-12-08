@@ -5,12 +5,23 @@ from __future__ import annotations
 import asyncio
 import time
 from collections.abc import Callable, Hashable
-from concurrent.futures import Future
+from concurrent.futures import Executor, Future
+from contextvars import copy_context
 from dataclasses import dataclass
 from threading import Lock
 from typing import Any, TypeVar, cast
 
 T = TypeVar("T")
+
+
+async def run_processor_call(
+    factory: Callable[[], T], executor: Executor | None = None
+) -> T:
+    if executor is None:
+        return await asyncio.to_thread(factory)
+    return await asyncio.get_running_loop().run_in_executor(
+        executor, copy_context().run, factory
+    )
 
 
 class ProcessorCallCache:
@@ -77,16 +88,22 @@ class ProcessorCallCache:
         self._publish_result(key, future, generation, result)
         return result
 
-    async def aget_or_compute(self, key: Hashable, factory: Callable[[], T]) -> T:
+    async def aget_or_compute(
+        self,
+        key: Hashable,
+        factory: Callable[[], T],
+        *,
+        executor: Executor | None = None,
+    ) -> T:
         """Asynchronously compute once without occupying threads for waiters."""
         future, is_owner, generation = self._claim(key)
         if future is None:
-            return await asyncio.to_thread(factory)
+            return await run_processor_call(factory, executor)
         if not is_owner:
             return cast(T, await asyncio.shield(asyncio.wrap_future(future)))
 
         try:
-            result = await asyncio.to_thread(factory)
+            result = await run_processor_call(factory, executor)
         except BaseException as exc:
             self._publish_exception(key, future, exc)
             raise

@@ -21,7 +21,7 @@ from areal.api.cli_args import BackendRoutingConfig
 from areal.infra.utils.proc import kill_process_tree
 from areal.utils import logging
 from areal.utils.network import find_free_ports, format_hostport, gethostip
-from areal.v2.inference_service.router.backend import RoutingError
+from areal.v2.inference_service.router.backend import PoolFailure, RoutingError
 
 logger = logging.getLogger("BackendRouter")
 
@@ -69,6 +69,7 @@ class BackendRouterService:
                     "--port",
                     str(port),
                 ],
+                cwd=Path(__file__).resolve().parents[2],
                 env=env,
                 stdout=self.log_file,
                 stderr=subprocess.STDOUT,
@@ -145,21 +146,30 @@ class BackendRouterService:
             control_timeout=self.config.control_timeout,
         )
 
-    def set_state(self, state: str, version: int | None = None) -> None:
+    def set_state(
+        self,
+        state: str,
+        version: int | None = None,
+        *,
+        failure: PoolFailure | None = None,
+    ) -> None:
         with self._lock:
             self.check_health()
             version = self.version if version is None else version
             seq = self.control_seq + 1
+            body = {
+                "run_id": self.run_id,
+                "control_seq": seq,
+                "state": state,
+                "weight_version": version,
+            }
+            if failure is not None:
+                body["failure"] = failure.model_dump(exclude_none=True)
             try:
                 self._request(
                     "POST",
                     f"/routing/pools/{self.pool_id}/state",
-                    {
-                        "run_id": self.run_id,
-                        "control_seq": seq,
-                        "state": state,
-                        "weight_version": version,
-                    },
+                    body,
                 )
             except Exception as exc:
                 # The Router may have applied the transition before the reply
@@ -187,7 +197,10 @@ class BackendRouterService:
             if state["outstanding"] == 0:
                 return
             if time.monotonic() >= deadline:
-                self.set_state("FAILED")
+                self.set_state(
+                    "FAILED",
+                    failure=PoolFailure(phase="drain", error_type="TimeoutError"),
+                )
                 raise TimeoutError(
                     f"Router still owns {state['outstanding']} executions"
                 )
@@ -220,6 +233,10 @@ class BackendRouterService:
                         "control_seq": state["control_seq"] + 1,
                         "state": "FAILED",
                         "weight_version": state["weight_version"],
+                        "failure": {
+                            "phase": "controller",
+                            "error_type": type(error).__name__,
+                        },
                     },
                 )
             except Exception:
