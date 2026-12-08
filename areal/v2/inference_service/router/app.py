@@ -40,6 +40,7 @@ from areal.v2.inference_service.router.elastic_router import (
     AcquireSegmentResponse,
     ElasticInstanceRouter,
     ReleaseSegmentRequest,
+    ReleaseSessionRequest,
     UpdateInstanceStateRequest,
     UpsertInstanceRequest,
 )
@@ -210,7 +211,7 @@ def create_app(config: RouterConfig) -> FastAPI:
     model_registry = ModelRegistry()
     group_registry = GroupRegistry()
     backend_registry = BackendRegistry()
-    elastic_router = ElasticInstanceRouter(config.max_concurrent_calls)
+    elastic_router = ElasticInstanceRouter(config.max_concurrent_sessions)
     strategy = get_strategy(config.routing_strategy)
 
     async def _poll_workers() -> None:
@@ -335,6 +336,12 @@ def create_app(config: RouterConfig) -> FastAPI:
     async def release_elastic_segment(body: ReleaseSegmentRequest, request: Request):
         _require_admin_key(request, config.admin_api_key)
         await elastic_router.release_segment(body.lease_id)
+        return StatusResponse(status="ok")
+
+    @app.post("/elastic/release_session", response_model=StatusResponse)
+    async def release_elastic_session(body: ReleaseSessionRequest, request: Request):
+        _require_admin_key(request, config.admin_api_key)
+        await elastic_router.release_sessions(body.session_ids)
         return StatusResponse(status="ok")
 
     @app.get("/elastic/state")
@@ -575,6 +582,8 @@ def create_app(config: RouterConfig) -> FastAPI:
         session_ids = await group_registry.revoke(body.group_id)
         for sid in session_ids:
             await session_registry.revoke_session(sid)
+        if session_ids:
+            await elastic_router.release_sessions(session_ids)
         return RemoveSessionResponse(
             status="ok",
             removed=len(session_ids) > 0,

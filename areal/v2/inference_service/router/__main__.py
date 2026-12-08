@@ -48,9 +48,9 @@ def main():
         help="Log level",
     )
     parser.add_argument(
-        "--max-concurrent-calls",
+        "--max-concurrent-sessions",
         type=int,
-        help="Shared elastic Rollout admission limit",
+        help="Shared elastic Rollout session admission limit",
     )
     args, _ = parser.parse_known_args()
 
@@ -73,7 +73,7 @@ def main():
         backend_health_timeout=args.backend_health_timeout,
         routing_strategy=args.routing_strategy,
         log_level=args.log_level,
-        max_concurrent_calls=args.max_concurrent_calls,
+        max_concurrent_sessions=args.max_concurrent_sessions,
     )
 
     import uvicorn

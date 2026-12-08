@@ -7,9 +7,10 @@ python3 benchmark/elastic/run_sim.py --method v0 --workload spec.json --output r
 python3 benchmark/elastic/run_sim.py --method fixed_initial --workload spec.json --output results/fixed
 ```
 
-Use `--rollout-capacity-workload mean --parallel-rollout-scale-out` with v0 to replay
-uniform, mean-length capacity probes and overlapping same-shape Rollout scale-out. These
-options can also be set in `runtime` as `rollout_capacity_workload: "mean"` and
+Use `--rollout-capacity-workload {mean,poisson} --parallel-rollout-scale-out` with v0 to
+replay uniform or deterministic-Poisson mean-length capacity probes and overlapping
+same-shape Rollout scale-out. These options can also be set in `runtime` as
+`rollout_capacity_workload: "mean"` (or `"poisson"`) and
 `parallel_rollout_scale_out: true`.
 
 ## Workload and metrics
@@ -47,23 +48,25 @@ use the devices allocated to the trainer.
   sizing. Both must rise at least 15% or drop at least 20% against the Rollout reference
   and agree within 5%. A drop in output length requires completed samples in both
   windows. When this check misses, two consecutive 10-second windows at least 15% above
-  the reference can trigger scale-out on rate or output length. The short-window
-  reference advances when the requested replica count is active. The regular
-  input-length and Actor trigger uses the 15% stable-change test.
+  the reference can trigger scale-out on rate, input length or output length. The
+  short-window reference advances when the requested replica count is active. The
+  regular input-length and Actor trigger uses the 15% stable-change test.
 - **Planner.** Homogeneous sizing keeps Rollout TP/PP and Actor TP/PP/CP. Starting at
   the current replica count, double or halve to bracket the boundary, then bisect. Each
   candidate routes one arrival stream across the entire group at the observed rate with
   0% headroom. The default probe repeats observed arrival offsets and call lengths. The
-  mean probe uses uniform arrivals and recent mean prompt and output lengths. With a
-  probe budget of C, discard the first C completions and require all of the next 4C to
-  satisfy TTFT and TPOT. Actor selects the smallest DP whose estimated PPO throughput
-  meets the task arrival rate. Heterogeneous layout search is disabled by default.
+  mean probe uses uniform arrivals and recent mean prompt and output lengths; the
+  poisson probe uses deterministic-seed Poisson arrivals with recent mean lengths and a
+  99% pass threshold over the 4C evaluation cohort. With a probe budget of C, discard
+  the first C completions and evaluate the next 4C against TTFT and TPOT. Actor selects
+  the smallest DP whose estimated PPO throughput meets the task arrival rate.
+  Heterogeneous layout search is disabled by default.
 - **Admission.** `runtime.rollout_concurrency_mode` defaults to `shared`, with
-  `batch_size × max_staleness` calls across all replicas. In `per_replica` each replica
-  admits up to `runtime.max_batch_sequences` calls, independently of PPO batch size. The
-  probe budget C is the shared call limit in `shared`, or
-  `max_batch_sequences × max_staleness` in `per_replica`. Live SGLang uses
-  `elastic.rollout_concurrency_mode` for admission.
+  `batch_size × max_staleness` active sessions across all replicas (retained across tool
+  waits until the final turn completes). In `per_replica` each replica admits up to
+  `runtime.max_batch_sequences` calls, independently of PPO batch size. The probe budget
+  C is the shared session limit in `shared`, or `max_batch_sequences × max_staleness` in
+  `per_replica`. Live SGLang uses `elastic.rollout_concurrency_mode` for admission.
 - **Cutover.** During scale-out, a new Rollout replica receives weights from an active
   replica and enters routing when ready. Requests already running on the source finish
   there. During scale-in, unfinished requests from retired replicas resume with

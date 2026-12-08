@@ -205,6 +205,7 @@ class InfBridge:
         input_tokens: int,
         remaining_tokens: int,
         resumed: bool,
+        session_id: str | None = None,
         generated_prefix_tokens: int = 0,
         call_started: float | None = None,
     ) -> tuple[str | None, str, int]:
@@ -221,6 +222,7 @@ class InfBridge:
                 f"{self.router_addr}/elastic/acquire",
                 json={
                     "request_id": request_id,
+                    "session_id": session_id,
                     "input_tokens": max(1, input_tokens),
                     "remaining_output_tokens": max(1, remaining_tokens),
                     "is_resumed_prefix": resumed,
@@ -338,8 +340,10 @@ class InfBridge:
                     remaining,
                 )
 
+                session_id = req.metadata.get("areal_session_id")
                 lease_id, seg_addr, seg_version = await self._acquire_router_segment(
                     request_id=str(req.rid),
+                    session_id=str(session_id) if session_id is not None else None,
                     input_tokens=len(req.input_ids) + len(accumulated_tokens),
                     remaining_tokens=remaining,
                     resumed=bool(accumulated_tokens),
@@ -352,7 +356,11 @@ class InfBridge:
                 segment_started = True
                 request_version = seg_version if self.router_addr else self._version
                 sent = time.monotonic() - t0
-                data = await self._send_request(http_req, target_addr=seg_addr)
+                data = (
+                    await self._send_request(http_req, target_addr=seg_addr)
+                    if self.router_addr
+                    else await self._send_request(http_req)
+                )
                 result = self.backend.parse_generation_response(data)
 
                 if requested_routing and result.routed_experts is None:

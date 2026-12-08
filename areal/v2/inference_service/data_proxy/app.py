@@ -332,18 +332,43 @@ async def _post_online_ready_callback(
         return False
 
 
+async def _release_router_sessions(app: FastAPI, session_ids: list[str]) -> None:
+    cfg: DataProxyConfig = app.state.config
+    if not cfg.router_addr or not session_ids:
+        return
+    url = f"{cfg.router_addr.rstrip('/')}/elastic/release_session"
+    headers = (
+        {"Authorization": f"Bearer {cfg.admin_api_key}"} if cfg.admin_api_key else {}
+    )
+    try:
+        if app.state.http_client is not None:
+            await app.state.http_client.post(
+                url, json={"session_ids": session_ids}, headers=headers, timeout=5.0
+            )
+        else:
+            async with create_httpx_client(timeout=5.0) as c:
+                await c.post(
+                    url, json={"session_ids": session_ids}, headers=headers, timeout=5.0
+                )
+    except httpx.HTTPError:
+        pass
+
+
 async def _flush_ready_trajectories(app: FastAPI) -> None:
     store: SessionStore = app.state.session_store
     config: DataProxyConfig = app.state.config
-    http_client: httpx.AsyncClient | None = getattr(app.state, "http_client", None)
+    http_client: httpx.AsyncClient | None = app.state.http_client
 
-    for ready_result in store.finalize_rewarded_trajectories():
+    finalized = store.finalize_rewarded_trajectories()
+    for ready_result in finalized:
         logger.info(
             "Trajectory ready: session=%s trajectory=%s interactions=%s",
             ready_result.session_id,
             ready_result.trajectory_id,
             ready_result.interaction_count,
         )
+    if finalized:
+        await _release_router_sessions(app, [r.session_id for r in finalized])
 
     pending_notifications = store.pending_online_callbacks()
 
@@ -471,6 +496,7 @@ def create_app(config: DataProxyConfig) -> FastAPI:
 
     app = FastAPI(title="AReaL Data Proxy", lifespan=lifespan)
     app.state.prm_runner = None
+    app.state.http_client = None
     _registered_models: dict[str, dict[str, str | None]] = {}
 
     async def _create_internal_chat_result(
@@ -700,6 +726,7 @@ def create_app(config: DataProxyConfig) -> FastAPI:
             except ValueError as exc:
                 raise HTTPException(status_code=409, detail=str(exc)) from exc
             store.remove_session(session.session_id, expected_session=session)
+            await _release_router_sessions(app, [session.session_id])
             return SetRewardResponse(
                 message="execution_failed",
                 interaction_count=0,
@@ -725,6 +752,8 @@ def create_app(config: DataProxyConfig) -> FastAPI:
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
+        if reward_result.ready_transition:
+            await _release_router_sessions(app, [reward_result.session_id])
         return SetRewardResponse(
             message="success",
             interaction_count=reward_result.interaction_count,

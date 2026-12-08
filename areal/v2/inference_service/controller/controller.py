@@ -586,7 +586,7 @@ class RolloutControllerV2:
             and self._ring_buffer.max_staleness > 0
         ):
             router_cmd += [
-                "--max-concurrent-calls",
+                "--max-concurrent-sessions",
                 str(self._ring_buffer.batch_size * self._ring_buffer.max_staleness),
             ]
         router_task = asyncio.ensure_future(

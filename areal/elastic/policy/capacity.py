@@ -6,7 +6,7 @@ from bisect import bisect_right
 from dataclasses import dataclass, replace
 from importlib.util import find_spec
 from itertools import cycle, islice
-from math import prod
+from math import ceil, prod
 
 from areal.elastic.layout import (
     ExecutionConfig,
@@ -158,7 +158,9 @@ def _replica_count(current, limit, fits):
     return high
 
 
-def _routed_within_slo(state, profiles, tp, pp, replicas, offsets, lengths, rate):
+def _routed_within_slo(
+    state, profiles, tp, pp, replicas, offsets, lengths, rate, *, min_pass_ratio=1.0
+):
     """Route the observed burst pattern through the entire candidate deployment."""
     from areal.elastic.replay.simulator import ReplaySimulator
 
@@ -198,6 +200,8 @@ def _routed_within_slo(state, profiles, tp, pp, replicas, offsets, lengths, rate
     sim = ReplaySimulator(spec, [], profiles, snapshot=snapshot)
     # The concurrency budget belongs to the deployment; route one combined input stream.
     warmup = _rollout_probe_samples(state)
+    total = 4 * warmup
+    allowed_failures = total - ceil(min_pass_ratio * total)
     issued = 0
     while True:
         block = []
@@ -221,13 +225,18 @@ def _routed_within_slo(state, profiles, tp, pp, replicas, offsets, lengths, rate
             key=lambda r: r.completed_at,
         )
         cohort = done[warmup : 5 * warmup]
-        if any(not r.passed_serving(state.ttft_slo, state.tpot_slo) for r in cohort):
+        failures = sum(
+            not r.passed_serving(state.ttft_slo, state.tpot_slo) for r in cohort
+        )
+        if failures > allowed_failures:
             return False
-        if len(cohort) == 4 * warmup:
+        if len(cohort) == total:
             return True
 
 
-def rollout_targets(state, profiles, rate, arrivals, lengths, window):
+def rollout_targets(
+    state, profiles, rate, arrivals, lengths, window, *, min_pass_ratio=1.0
+):
     """Yield the current shape sized to demand, then the cheapest overall target."""
     c = _rollout_probe_samples(state)
     if c <= 0:
@@ -261,7 +270,15 @@ def rollout_targets(state, profiles, rate, arrivals, lengths, window):
 
         def fits(count):
             return _routed_within_slo(
-                state, profiles, tp, pp, count, offsets, lengths, rate
+                state,
+                profiles,
+                tp,
+                pp,
+                count,
+                offsets,
+                lengths,
+                rate,
+                min_pass_ratio=min_pass_ratio,
             )
 
         n = _replica_count(current[0], c, fits)

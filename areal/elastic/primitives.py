@@ -104,6 +104,7 @@ class TriggerSignal:
     waiting_requests: int = 0
     buffer_depth: int = 0
     rollout_action: str = "both"
+    short_input_window: bool = False
     short_output_window: bool = False
     plan_actor: bool = True
     actor_rate: float | None = None

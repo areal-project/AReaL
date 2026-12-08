@@ -46,6 +46,7 @@ class UpdateInstanceStateRequest(BaseModel):
 
 class AcquireSegmentRequest(BaseModel):
     request_id: str = Field(min_length=1)
+    session_id: str | None = None
     input_tokens: int = Field(ge=1)
     remaining_output_tokens: int = Field(ge=1)
     generated_prefix_tokens: int = Field(default=0, ge=0)
@@ -64,6 +65,10 @@ class ReleaseSegmentRequest(BaseModel):
     lease_id: str
 
 
+class ReleaseSessionRequest(BaseModel):
+    session_ids: list[str]
+
+
 @dataclass
 class _LeaseEntry:
     request_id: str
@@ -71,6 +76,7 @@ class _LeaseEntry:
     remaining_output_tokens: int
     reserved_tokens: int
     first_seen: float
+    session_id: str | None = None
     generated_prefix_tokens: int = 0
     is_resumed_prefix: bool = False
 
@@ -96,12 +102,14 @@ class ElasticInstanceRouter:
     """Thread-safe local routing table backing ``Router`` (pi_theta^router)."""
 
     _WAITING_TTL_S = 3.0
+    _SESSION_TTL_S = 3600.0
 
-    def __init__(self, max_concurrent_calls: int | None = None) -> None:
-        self.max_concurrent_calls = max_concurrent_calls
+    def __init__(self, max_concurrent_sessions: int | None = None) -> None:
+        self.max_concurrent_sessions = max_concurrent_sessions
         self._lock = asyncio.Lock()
         self._instances: dict[int, _InstanceEntry] = {}
         self._leases: dict[str, int] = {}  # lease_id -> instance_id
+        self._active_sessions: dict[str, float] = {}
         self._waiting_requests: dict[str, tuple[float, _LeaseEntry]] = {}
         self._seq: int = 0
 
@@ -110,6 +118,15 @@ class ElasticInstanceRouter:
         stale = [rid for rid, (ts, _) in self._waiting_requests.items() if ts < cutoff]
         for rid in stale:
             self._waiting_requests.pop(rid, None)
+        if self._active_sessions:
+            leased = {
+                le.session_id or le.request_id
+                for inst in self._instances.values()
+                for le in inst.active_leases.values()
+            }
+            for sid, ts in list(self._active_sessions.items()):
+                if now - ts > self._SESSION_TTL_S and sid not in leased:
+                    self._active_sessions.pop(sid, None)
 
     async def upsert_instance(self, req: UpsertInstanceRequest) -> None:
         addr = req.backend_addr.rstrip("/")
@@ -154,8 +171,10 @@ class ElasticInstanceRouter:
             inst = self._instances.pop(instance_id, None)
             if inst is None:
                 return False
-            for lid in inst.active_leases:
+            for lid, entry in inst.active_leases.items():
                 self._leases.pop(lid, None)
+                if entry.session_id is None:
+                    self._active_sessions.pop(entry.request_id, None)
             return True
 
     def _build_inference_state_unlocked(self) -> InferenceState:
@@ -193,6 +212,7 @@ class ElasticInstanceRouter:
             waiting = self._waiting_requests.get(req.request_id)
             entry = _LeaseEntry(
                 request_id=req.request_id,
+                session_id=req.session_id,
                 input_tokens=req.input_tokens,
                 remaining_output_tokens=req.remaining_output_tokens,
                 reserved_tokens=req.input_tokens + req.remaining_output_tokens - 1,
@@ -200,9 +220,11 @@ class ElasticInstanceRouter:
                 first_seen=waiting[1].first_seen if waiting else now - req.age_seconds,
                 is_resumed_prefix=req.is_resumed_prefix,
             )
+            session_key = req.session_id or req.request_id
             if (
-                self.max_concurrent_calls is not None
-                and len(self._leases) >= self.max_concurrent_calls
+                self.max_concurrent_sessions is not None
+                and session_key not in self._active_sessions
+                and len(self._active_sessions) >= self.max_concurrent_sessions
             ):
                 self._waiting_requests[req.request_id] = (now, entry)
                 return None
@@ -214,6 +236,7 @@ class ElasticInstanceRouter:
                 return None
 
             self._waiting_requests.pop(req.request_id, None)
+            self._active_sessions[session_key] = now
             self._seq += 1
             lease_id = f"seg-{self._seq}"
             chosen.active_leases[lease_id] = entry
@@ -230,8 +253,18 @@ class ElasticInstanceRouter:
         async with self._lock:
             iid = self._leases.pop(lease_id, None)
             if iid is not None and iid in self._instances:
-                if self._instances[iid].active_leases.pop(lease_id, None) is not None:
+                entry = self._instances[iid].active_leases.pop(lease_id, None)
+                if entry is not None:
                     self._instances[iid].completed_segments += 1
+                    if entry.session_id is None:
+                        self._active_sessions.pop(entry.request_id, None)
+                    elif entry.session_id in self._active_sessions:
+                        self._active_sessions[entry.session_id] = time.monotonic()
+
+    async def release_sessions(self, session_ids: list[str]) -> None:
+        async with self._lock:
+            for sid in session_ids:
+                self._active_sessions.pop(sid, None)
 
     async def snapshot(self) -> dict:
         async with self._lock:
@@ -260,6 +293,7 @@ class ElasticInstanceRouter:
                 for iid, lease_id, req in requests
             ]
             return {
+                "active_sessions": len(self._active_sessions),
                 "waiting_count": len(self._waiting_requests),
                 "inflight_requests": inflight_requests,
                 "instances": [

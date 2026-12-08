@@ -28,7 +28,7 @@ if "areal" not in sys.modules:
     sys.modules["areal"] = _pkg
 
 METHODS = ("fixed_initial", "v0")
-ROLLOUT_CAPACITY_WORKLOADS = ("observed", "mean")
+ROLLOUT_CAPACITY_WORKLOADS = ("observed", "mean", "poisson")
 
 
 def parse_args() -> argparse.Namespace:
@@ -294,7 +294,10 @@ def run_benchmark(
         episodes=episodes,
         profiles=profiles,
         router_fn=route,
-        elastic_policy=ElasticPolicy(mean_rollout_capacity=probe == "mean")
+        elastic_policy=ElasticPolicy(
+            mean_rollout_capacity=probe == "mean",
+            poisson_rollout_capacity=probe == "poisson",
+        )
         if method == "v0"
         else None,
         timeline=timeline,

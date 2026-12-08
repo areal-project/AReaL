@@ -4,12 +4,17 @@
 
 from __future__ import annotations
 
+import random
 from dataclasses import dataclass, field, replace
 from statistics import mean
 
 from areal.elastic.layout import ExecutionConfig
 from areal.elastic.modeling.profiles import LoadedProfiles
-from areal.elastic.policy.capacity import actor_target, rollout_targets
+from areal.elastic.policy.capacity import (
+    _rollout_probe_samples,
+    actor_target,
+    rollout_targets,
+)
 from areal.elastic.policy.trigger import (
     WorkloadTrigger,
     _arrivals_in_window,
@@ -36,37 +41,58 @@ class ElasticPolicy:
     trigger_gate: WorkloadTrigger = field(default_factory=WorkloadTrigger)
     enable_heterogeneous: bool = False
 
-    rollout_reference: tuple[float, int] | None = None
-    pending_scale_out: tuple[int, float, int] | None = None
+    rollout_reference: tuple[float, int, int] | None = None
+    pending_scale_out: tuple[int, float, int, int] | None = None
     mean_rollout_capacity: bool = False
+    poisson_rollout_capacity: bool = False
+    rollout_probe_pass_ratio: float | None = None
 
     def trigger(
-        self, s_t: ClusterState, *, rollout_busy: bool = False
+        self,
+        s_t: ClusterState,
+        *,
+        rollout_busy: bool = False,
+        scale_out_only: bool = False,
     ) -> TriggerSignal | None:
         gate = self.trigger_gate
         old = gate.last_bound_signature
         regular = gate.observe(s_t)
+        if self.pending_scale_out:
+            target, rate, inp, output = self.pending_scale_out
+            if sum(i.state == "ACTIVE" for i in s_t.instances) == target:
+                self.rollout_reference = (rate, inp, output)
+                self.pending_scale_out = None
+            elif not rollout_busy and not s_t.transition_active:
+                self.pending_scale_out = None
         if s_t.transition_active:
             return None
         if rollout_busy:
             return replace(regular, rollout_action="hold") if regular else None
-        if self.pending_scale_out:
-            target, rate, output = self.pending_scale_out
-            if sum(i.state == "ACTIVE" for i in s_t.instances) == target:
-                self.rollout_reference = (rate, output)
-            self.pending_scale_out = None
         if self.rollout_reference is None or (
-            regular and old and old[1] != gate.last_bound_signature[1]
+            regular
+            and old
+            and (
+                gate.last_bound_signature[1] > old[1]
+                or (not scale_out_only and gate.last_bound_signature[1] < old[1])
+            )
         ):
             return regular
         now = s_t.now
-        base_rate, base_output = self.rollout_reference
+        base_rate, base_input, base_output = self.rollout_reference
 
         def rate(end, width):
             return (
                 sum(end - width < ev.offered_at <= end for ev in s_t.recent_arrivals)
                 / width
             )
+
+        def input_mean(end, width):
+            vals = [
+                ev.input_tokens
+                for ev in s_t.recent_arrivals
+                if end - width < ev.offered_at <= end and ev.input_tokens > 0
+            ]
+            return round(mean(vals)) if vals else None
 
         def rising(first, second, reference):
             return (
@@ -84,43 +110,51 @@ class ElasticPolicy:
 
         w = gate.lookback_s
         prior, current = rate(now - w, w), rate(now, w)
+        prior_input, current_input = input_mean(now - w, w), input_mean(now, w)
         output = gate.output_at(now)
         prior_output = gate.output_at(now - w)
+        allow_drop = not scale_out_only
         if now >= 2 * w and (
-            stable(prior, current, base_rate, True)
+            stable(prior, current, base_rate, allow_drop)
+            or stable(prior_input, current_input, base_input, False)
             or stable(
                 prior_output.mean,
                 output.mean,
                 base_output,
-                output.has_completions and prior_output.has_completions,
+                allow_drop and output.has_completions and prior_output.has_completions,
             )
         ):
-            action, demand, short = "both", (current + prior) / 2, False
+            action, demand, short_in, short_out = (
+                "both",
+                (current + prior) / 2,
+                False,
+                False,
+            )
         else:
-            short = rising(
+            short_in = rising(input_mean(now - 10, 10), input_mean(now, 10), base_input)
+            short_out = rising(
                 gate.output_at(now - 10).short_mean, output.short_mean, base_output
             )
             demand = rate(now, 10)
-            if not (short or rising(rate(now - 10, 10), demand, base_rate)):
+            if not (
+                short_in or short_out or rising(rate(now - 10, 10), demand, base_rate)
+            ):
                 return replace(regular, rollout_action="hold") if regular else None
             action = "out"
-        inputs = [
-            ev.input_tokens
-            for ev in s_t.recent_arrivals
-            if now - w < ev.offered_at <= now and ev.input_tokens > 0
-        ]
-        selected_output = output.short_mean if short else output.mean
-        if demand <= 0 or not inputs or not selected_output:
+        selected_input = input_mean(now, 10) if short_in else current_input
+        selected_output = output.short_mean if short_out else output.mean
+        if demand <= 0 or not selected_input or not selected_output:
             return regular
         return TriggerSignal(
             "stable_workload_shift" if action == "both" else "rollout_scale_out",
             demand,
-            round(sum(inputs) / len(inputs)),
+            selected_input,
             selected_output,
             s_t.waiting_count,
             len(s_t.ready_buffer),
             rollout_action=action,
-            short_output_window=short,
+            short_input_window=short_in,
+            short_output_window=short_out,
             plan_actor=regular is not None,
             actor_rate=regular.arrival_rate if regular else None,
         )
@@ -224,12 +258,26 @@ class ElasticPolicy:
             stages.append(attach_awex_step())
         return TransitionPlan(t_actor, t_rollout, tuple(stages), reason="capacity")
 
-    def _rollout_targets(self, state, profiles, rate, arrivals, completed, window):
-        if self.mean_rollout_capacity:
+    def _rollout_targets(
+        self,
+        state,
+        profiles,
+        rate,
+        arrivals,
+        completed,
+        arrival_window,
+        completion_window,
+    ):
+        pass_ratio = (
+            self.rollout_probe_pass_ratio
+            if self.rollout_probe_pass_ratio is not None
+            else (0.99 if self.poisson_rollout_capacity else 1.0)
+        )
+        if self.mean_rollout_capacity or self.poisson_rollout_capacity:
             prompt_lengths = [
                 event.input_tokens for event in arrivals if event.input_tokens > 0
             ]
-            responses = _completed_in_window(state, state.now - window)
+            responses = _completed_in_window(state, state.now - completion_window)
             if not responses:
                 responses = _completed_in_window(state, float("-inf"))
             if rate <= 0 or not prompt_lengths or not responses:
@@ -237,8 +285,23 @@ class ElasticPolicy:
                 return
             inp = round(mean(prompt_lengths))
             out = round(mean(event.output_tokens for event in responses))
-            # A single zero-offset sample repeats at i / rate.
-            arrivals = (ArrivalEvent("capacity-probe", state.now - window, inp),)
+            start = state.now - arrival_window
+            if self.poisson_rollout_capacity:
+                rng = random.Random(20261209)
+                n_samples = max(64, 5 * _rollout_probe_samples(state))
+                gaps = [rng.expovariate(1.0) for _ in range(n_samples)]
+                scale = arrival_window / sum(gaps)
+                acc = 0.0
+                probe_arrivals = []
+                for idx, g in enumerate(gaps):
+                    probe_arrivals.append(
+                        ArrivalEvent(f"capacity-probe-{idx}", start + acc, inp)
+                    )
+                    acc += g * scale
+                arrivals = tuple(probe_arrivals)
+            else:
+                # A single zero-offset sample repeats at i / rate.
+                arrivals = (ArrivalEvent("capacity-probe", start, inp),)
             lengths = ((inp, out),)
         else:
             lengths = observed_lengths(state, completed)
@@ -246,24 +309,40 @@ class ElasticPolicy:
                 raise ValueError(
                     "Capacity planning needs observed arrivals and call lengths"
                 )
-        yield from rollout_targets(state, profiles, rate, arrivals, lengths, window)
+        yield from rollout_targets(
+            state,
+            profiles,
+            rate,
+            arrivals,
+            lengths,
+            arrival_window,
+            min_pass_ratio=pass_ratio,
+        )
 
     def targets(
         self, s_t: ClusterState, profiles: LoadedProfiles, signal: TriggerSignal
     ):
         """Yield Rollout sizing first, then include Actor sizing for the selected mode."""
         window = self.trigger_gate.lookback_s
-        arrivals = _arrivals_in_window(s_t, s_t.now - window)
-        completed = _completed_in_window(
-            s_t, s_t.now - self.trigger_gate.completion_lookback_s
+        arrival_window = 10 if signal.short_input_window else window
+        completion_window = (
+            10
+            if signal.short_output_window
+            else self.trigger_gate.completion_lookback_s
         )
-        if signal.short_output_window:
-            completed = [e for e in completed if e.completed_at > s_t.now - 10]
+        arrivals = _arrivals_in_window(s_t, s_t.now - arrival_window)
+        completed = _completed_in_window(s_t, s_t.now - completion_window)
         sizes = None
         same_shape = None
         if signal.rollout_action != "hold":
             sizes = self._rollout_targets(
-                s_t, profiles, signal.arrival_rate, arrivals, completed, window
+                s_t,
+                profiles,
+                signal.arrival_rate,
+                arrivals,
+                completed,
+                arrival_window,
+                completion_window,
             )
             same_shape = next(sizes)
             current_count = sum(r.state == "ACTIVE" for r in s_t.instances)
@@ -279,10 +358,15 @@ class ElasticPolicy:
                     self.pending_scale_out = (
                         target_count,
                         signal.arrival_rate,
+                        signal.rep_input_tokens,
                         signal.rep_output_tokens,
                     )
             else:
-                self.rollout_reference = (signal.arrival_rate, signal.rep_output_tokens)
+                self.rollout_reference = (
+                    signal.arrival_rate,
+                    signal.rep_input_tokens,
+                    signal.rep_output_tokens,
+                )
         if same_shape and (
             not self.enable_heterogeneous or target_count > current_count
         ):

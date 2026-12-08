@@ -218,7 +218,7 @@ def decorate_panel(fig, layout, spec, result, timeline, peak_gpus, phases):
     batch_size = runtime["batch_size"]
     if runtime.get("rollout_concurrency_mode", "shared") == "shared":
         slots = batch_size * runtime["max_staleness"]
-        concurrency = f"{slots:,} shared call slots"
+        concurrency = f"{slots:,} shared session slots"
     else:
         slots = runtime.get("max_batch_sequences", batch_size)
         concurrency = f"{slots:,} call slots per replica"

@@ -137,7 +137,7 @@ class ReplaySimulator:
             raise ValueError(
                 f"Unknown rollout_concurrency_mode: {self.concurrency_mode}"
             )
-        self.max_concurrent_calls = (
+        self.max_concurrent_sessions = (
             self.batch_size * self.max_staleness
             if self.concurrency_mode == "shared"
             else 0
@@ -148,7 +148,7 @@ class ReplaySimulator:
             else None
         )
         sequence_limit = (
-            self.max_concurrent_calls
+            self.max_concurrent_sessions
             if self.rollout_per_replica_limit is None
             else self.rollout_per_replica_limit
         )
@@ -187,6 +187,7 @@ class ReplaySimulator:
         self._tool_returns: dict[str, tuple[float, int]] = {}
         self.waiting: dict[str, SimCall] = {}
         self.active_episodes: set[str] = set()
+        self._admitted_episodes: set[str] = set()
         self.ready_buffer: deque[tuple[str, int]] = deque()
         self.routing_dirty: bool = True
 
@@ -327,6 +328,7 @@ class ReplaySimulator:
         else:
             ep.completed_at = self.now
             self.active_episodes.discard(eid)
+            self._admitted_episodes.discard(eid)
             if ep.calls:
                 version = min(
                     turn.policy_version
@@ -373,6 +375,7 @@ class ReplaySimulator:
             if episode.tool_return is not None:
                 at, index = episode.tool_return
                 self.active_episodes.add(eid)
+                self._admitted_episodes.add(eid)
                 self._tool_returns[eid] = episode.tool_return
                 self._push(at, "tool_return", (eid, index))
 
@@ -394,6 +397,14 @@ class ReplaySimulator:
                 )
             index = max(0, len(self.ledger.episodes[eid].calls) - 1)
             self.active_episodes.add(eid)
+            if (
+                index > 0
+                or scall.prefilled
+                or scall.generated
+                or scall.retained
+                or scall.aborts
+            ):
+                self._admitted_episodes.add(eid)
             self.waiting[eid] = SimCall(
                 eid,
                 index,
@@ -1025,6 +1036,7 @@ class ReplaySimulator:
         signal = self.elastic_policy.trigger(
             replace(state, transition_active=False),
             rollout_busy=self._rollout_scale_out is not None,
+            scale_out_only=self._running_schedule is not None,
         )
         if self._running_schedule is None:
             return signal
@@ -1121,6 +1133,7 @@ class ReplaySimulator:
         return None
 
     def _admit_to_replica(self, key: str, rid: int) -> None:
+        self._admitted_episodes.add(key)
         rep = self.replicas[rid]
         call = self.waiting.pop(key)
         rep.inner.rows[key] = call
@@ -1219,10 +1232,13 @@ class ReplaySimulator:
                 self.router_fn is None or self.router_fn is default_route
             )
             capacity = self._max_available_kv() if use_default_router else None
-            running = sum(len(r.inner.rows) for r in self.replicas.values())
             for key in list(self.waiting):
-                if self.max_concurrent_calls and running >= self.max_concurrent_calls:
-                    break
+                if (
+                    self.max_concurrent_sessions
+                    and key not in self._admitted_episodes
+                    and len(self._admitted_episodes) >= self.max_concurrent_sessions
+                ):
+                    continue
                 call = self.waiting[key]
                 if capacity is not None:
                     if capacity < 0:
@@ -1235,7 +1251,6 @@ class ReplaySimulator:
                 rid = self._choose_active_replica(call)
                 if rid is not None:
                     self._admit_to_replica(key, rid)
-                    running += 1
                     if use_default_router:
                         capacity = self._max_available_kv()
             self.routing_dirty = False

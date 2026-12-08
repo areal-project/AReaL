@@ -4473,7 +4473,7 @@ class ElasticConfig:
         default="shared",
         metadata={
             "choices": ["shared", "per_replica"],
-            "help": "Rollout admission: shared (batch_size × max_staleness across replicas) or per_replica (batch_size per replica).",
+            "help": "Rollout admission: shared (batch_size × max_staleness active sessions across replicas) or per_replica (batch_size per replica).",
         },
     )
 
