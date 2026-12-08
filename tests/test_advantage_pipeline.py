@@ -310,6 +310,24 @@ def test_shaped_logical_rewards_use_shaped_reference_units(explicit):
     )
 
 
+@pytest.mark.parametrize("has_original_rewards", [False, True])
+def test_custom_outcome_preserves_original_task_rewards(has_original_rewards):
+    """Task diagnostics preserve producer scores independently of the plugin."""
+    actor = _actor(
+        advantage=AdvantageConfig(outcome_reward_shaping=_spec("scale_outcome"))
+    )
+    data = _batch()
+    task_rewards = data["rewards"].clone()
+    original = task_rewards + 0.5 if has_original_rewards else task_rewards
+    if has_original_rewards:
+        data["original_rewards"] = original
+
+    result = actor._compute_advantages(data)
+
+    torch.testing.assert_close(result["rewards"], task_rewards * 2, rtol=0, atol=0)
+    torch.testing.assert_close(result["original_rewards"], original, rtol=0, atol=0)
+
+
 def test_custom_shaping_rejects_untransformed_explicit_references():
     """Raw references cannot silently normalize rewards in different units."""
     meta = TrajBatchMeta(1, [3], [5], [RolloutGroup((2, 1), (1.0, 3.0))])

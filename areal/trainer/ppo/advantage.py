@@ -20,14 +20,6 @@ from areal.trainer.ppo.advantage_algorithms import (
     token_gae,
     turn_gae,
 )
-from areal.trainer.ppo.efficiency import (
-    EfficiencyBatch,
-    EfficiencyOptions,
-    collect_efficiency_costs,
-    combine_efficiency_log_factors,
-    compute_efficiency_factors,
-    record_efficiency_stats,
-)
 from areal.trainer.ppo.lambda_fn import resolve_gae_lambda_fn
 from areal.trainer.ppo.stats import log_train_inference_stats
 from areal.trainer.ppo.turn_utils import align_turn_ids
@@ -101,48 +93,6 @@ PROCESS_COMPOSERS = {
 
 def identity_outcome(inputs: OutcomeRewardInputs) -> OutcomeResult:
     return OutcomeResult(rewards=inputs.data["rewards"])
-
-
-def efficiency_outcome(
-    inputs: OutcomeRewardInputs, *, options: EfficiencyOptions
-) -> OutcomeResult:
-    """Shape raw task rewards using the response cost of each logical rollout."""
-    data = inputs.data
-    batch = EfficiencyBatch.from_rows(data["rewards"], inputs.meta)
-    components = options.resolved_components
-    log_factors = []
-    metrics = {}
-    for weight, component in components or ((1.0, options),):
-        costs = collect_efficiency_costs(
-            data["loss_mask"], data.get("turn_ids"), component.metric
-        )
-        result = compute_efficiency_factors(
-            batch.rewards,
-            batch.rollout_costs(costs),
-            batch.group_sizes,
-            component,
-        )
-        log_factors.append((weight, result.log_factor_scale, result.log_factors))
-        prefix = f"efficiency_{component.metric}" if components else "efficiency"
-        metrics.update(
-            {
-                f"{prefix}_cost": result.costs,
-                f"{prefix}_reference_cost": result.reference_costs,
-                f"{prefix}_effective_strength": result.effective_strengths.clamp_max(
-                    torch.finfo(torch.float32).max
-                ),
-            }
-        )
-        if components:
-            metrics[f"{prefix}_factor"] = result.diagnostic_factors
-    factors = (
-        combine_efficiency_log_factors(log_factors, options)
-        if components
-        else result.factors
-    )
-    record_efficiency_stats(factors, result.success, **metrics)
-    rewards, references = batch.shape_rewards(factors, options)
-    return OutcomeResult(rewards, references)
 
 
 def _resolve_function(
@@ -323,24 +273,9 @@ class AdvantagePipeline:
         self.outcome = resolve(
             options.outcome_reward_shaping,
             "identity",
-            {"identity": identity_outcome, "efficiency": efficiency_outcome},
+            {"identity": identity_outcome},
             "outcome_reward_shaping",
         )
-        if self.outcome.func is efficiency_outcome:
-            if config.overlong_reward_penalty:
-                raise ValueError(
-                    "efficiency is incompatible with overlong_reward_penalty"
-                )
-            if self.reward_norm is None or (
-                self.reward_norm.mean_level != "group"
-                or self.reward_norm.std_level is not None
-            ):
-                raise ValueError(
-                    "efficiency requires group mean-only reward normalization"
-                )
-            self.outcome = partial(
-                efficiency_outcome, options=EfficiencyOptions(**self.outcome.keywords)
-            )
         self.estimator = resolve(
             options.estimator,
             f"{config.gae_timestep_unit}_gae",

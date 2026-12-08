@@ -8,23 +8,45 @@ import math
 import sys
 from collections.abc import Mapping, Sequence
 from dataclasses import InitVar, dataclass, field, fields, replace
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 
 import torch
 
+from areal.api.cli_args import PPOActorConfig
+from areal.trainer.ppo.advantage import OutcomeResult, OutcomeRewardInputs
 from areal.trainer.ppo.turn_utils import turn_start_mask
 from areal.utils import stats_tracker
-from areal.utils.data import TrajBatchMeta
+from areal.utils.data import TrajBatchMeta, resolve_logical_rollout_rewards
 from areal.utils.stats_tracker import ReduceType
+
+if TYPE_CHECKING:
+    from areal.experimental.openai.types import InteractionWithTokenLogpReward
 
 CostMetric = Literal["turns", "response_tokens"]
 FactorFormula = Literal["rational", "power"]
 RewardComposition = Literal["binary", "reward_weighted"]
+EFFICIENCY_OUTCOME = "examples.swe.efficiency.efficiency_outcome"
+REWARD_VALIDATION_FAILED = "reward_validation_failed"
+
+
+def add_reward_validation_mask(
+    interactions: Mapping[str, InteractionWithTokenLogpReward],
+) -> None:
+    """Keep rejected outcomes distinct from valid discounted rows in binary mode."""
+    for interaction in interactions.values():
+        if not interaction.has_tensor_data:
+            continue
+        tensors = interaction.to_tensor_dict()
+        tensors[REWARD_VALIDATION_FAILED] = torch.full_like(
+            tensors["rewards"],
+            "reward_validation_error" in (interaction.metadata or {}),
+            dtype=torch.bool,
+        )
 
 
 @dataclass(frozen=True)
 class EfficiencyOptions:
-    """Options for the efficiency outcome stage, validated on worker startup."""
+    """Options for weighting a rollout's task result by its generation cost."""
 
     metric: CostMetric = "turns"
     formula: FactorFormula = "rational"
@@ -410,7 +432,11 @@ class EfficiencyBatch:
 
     @classmethod
     def from_rows(
-        cls, rewards: torch.Tensor, meta: TrajBatchMeta | None
+        cls,
+        rewards: torch.Tensor,
+        meta: TrajBatchMeta | None,
+        *,
+        validation_failed: torch.Tensor | None = None,
     ) -> EfficiencyBatch:
         if meta is None:
             raise ValueError(
@@ -418,53 +444,36 @@ class EfficiencyBatch:
             )
         if rewards.ndim != 1:
             raise ValueError("efficiency requires one scalar reward per retained row")
+        if validation_failed is not None and (
+            not isinstance(validation_failed, torch.Tensor)
+            or validation_failed.dtype != torch.bool
+            or validation_failed.shape != rewards.shape
+            or validation_failed.device != rewards.device
+        ):
+            raise ValueError(
+                "reward_validation_failed must be a bool tensor aligned with rewards"
+            )
         rewards = rewards.float()
         if meta.rollout_groups is None or all(
             group is None for group in meta.rollout_groups
         ):
-            return cls(rewards, rewards, meta.traj_group_sizes, None)
+            return cls(rewards, rewards, meta.traj_group_sizes, None, validation_failed)
 
-        counts: list[int] = []
-        references: list[float | None] = []
-        validation_failures: list[bool] = []
-        for group, rows in zip(meta.rollout_groups, meta.traj_group_sizes, strict=True):
-            counts.extend([1] * rows if group is None else group.row_counts)
-            references.extend([None] * rows if group is None else group.rewards)
-            validation_failures.extend(
-                group.reward_validation_failed
-                if group is not None and group.reward_validation_failed
-                else [False] * rows
-            )
-        repeats = torch.tensor(counts, device=rewards.device, dtype=torch.long)
-        starts = repeats.cumsum(0) - repeats
-        supplied = torch.tensor(
-            [reward is not None for reward in references], device=rewards.device
-        )
-        rollout_rewards = torch.where(
-            supplied,
-            rewards.new_tensor(
-                [reward if reward is not None else 0.0 for reward in references]
-            ),
-            rewards[starts],
-        )
-        row_to_rollout = torch.repeat_interleave(
-            torch.arange(len(counts), device=rewards.device),
-            repeats,
-            output_size=rewards.numel(),
-        )
+        layout = resolve_logical_rollout_rewards(rewards, meta)
+        row_to_rollout = layout.row_to_rollout
         torch._assert_async(
             torch.all(
-                supplied[row_to_rollout] | (rewards == rollout_rewards[row_to_rollout])
+                layout.explicit[row_to_rollout]
+                | (rewards == layout.references[row_to_rollout])
             ),
             "split rollouts with differing row rewards require rollout_reward for efficiency",
         )
-        failed = (
-            torch.tensor(validation_failures, device=rewards.device, dtype=torch.bool)
-            if any(validation_failures)
-            else None
-        )
         return cls(
-            rewards, rollout_rewards, meta.logical_group_sizes, row_to_rollout, failed
+            rewards,
+            layout.references,
+            meta.logical_group_sizes,
+            row_to_rollout,
+            validation_failed,
         )
 
     def rollout_costs(self, row_costs: torch.Tensor) -> torch.Tensor:
@@ -478,16 +487,93 @@ class EfficiencyBatch:
         self, factors: torch.Tensor, options: EfficiencyOptions
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         rollout_rewards = compose_efficiency_rewards(self.rewards, factors, options)
-        if self.row_to_rollout is None:
-            return rollout_rewards, None
         if options.reward_composition == "binary":
-            row_rewards = rollout_rewards[self.row_to_rollout]
+            row_rewards = (
+                rollout_rewards
+                if self.row_to_rollout is None
+                else rollout_rewards[self.row_to_rollout]
+            )
             if self.reward_validation_failed is not None:
                 row_rewards = row_rewards.masked_fill(
                     self.reward_validation_failed, 0.0
                 )
-            return row_rewards, rollout_rewards
+            return row_rewards, (
+                None if self.row_to_rollout is None else rollout_rewards
+            )
+        if self.row_to_rollout is None:
+            return rollout_rewards, None
         row_rewards = compose_efficiency_rewards(
             self.row_rewards, factors[self.row_to_rollout], options
         )
         return row_rewards, rollout_rewards
+
+
+def validate_efficiency_options(
+    config: PPOActorConfig, **kwargs: object
+) -> EfficiencyOptions:
+    """Check that the selected actor normalization matches the efficiency objective."""
+    if config.overlong_reward_penalty:
+        raise ValueError("efficiency is incompatible with overlong_reward_penalty")
+    if (
+        config.reward_norm is None
+        or config.reward_norm.mean_level != "group"
+        or config.reward_norm.std_level is not None
+    ):
+        raise ValueError("efficiency requires group mean-only reward normalization")
+    return EfficiencyOptions(**kwargs)
+
+
+def efficiency_outcome(inputs: OutcomeRewardInputs, **kwargs: object) -> OutcomeResult:
+    """Dotted callable entry point for outcome reward shaping."""
+    options = validate_efficiency_options(inputs.config, **kwargs)
+    return shape_efficiency_outcome(inputs, options=options)
+
+
+def shape_efficiency_outcome(
+    inputs: OutcomeRewardInputs, *, options: EfficiencyOptions
+) -> OutcomeResult:
+    """Shape raw task rewards using the response cost of each logical rollout."""
+    data = inputs.data
+    batch = EfficiencyBatch.from_rows(
+        data["rewards"],
+        inputs.meta,
+        validation_failed=(
+            data.get(REWARD_VALIDATION_FAILED)
+            if options.reward_composition == "binary"
+            else None
+        ),
+    )
+    components = options.resolved_components
+    log_factors = []
+    metrics = {}
+    for weight, component in components or ((1.0, options),):
+        costs = collect_efficiency_costs(
+            data["loss_mask"], data.get("turn_ids"), component.metric
+        )
+        result = compute_efficiency_factors(
+            batch.rewards,
+            batch.rollout_costs(costs),
+            batch.group_sizes,
+            component,
+        )
+        log_factors.append((weight, result.log_factor_scale, result.log_factors))
+        prefix = f"efficiency_{component.metric}" if components else "efficiency"
+        metrics.update(
+            {
+                f"{prefix}_cost": result.costs,
+                f"{prefix}_reference_cost": result.reference_costs,
+                f"{prefix}_effective_strength": result.effective_strengths.clamp_max(
+                    torch.finfo(torch.float32).max
+                ),
+            }
+        )
+        if components:
+            metrics[f"{prefix}_factor"] = result.diagnostic_factors
+    factors = (
+        combine_efficiency_log_factors(log_factors, options)
+        if components
+        else result.factors
+    )
+    record_efficiency_stats(factors, result.success, **metrics)
+    rewards, references = batch.shape_rewards(factors, options)
+    return OutcomeResult(rewards, references)

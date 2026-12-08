@@ -327,15 +327,6 @@ def test_concat_revalidates_rpc_restored_metadata():
         concat_batch([trajectory])
 
 
-def test_concat_rejects_misaligned_reward_validation_flags():
-    trajectory = _interaction(1.0).to_tensor_dict()
-    wire = serialize_value(RolloutGroup((1,)))
-    wire["data"]["reward_validation_failed"] = [False, True]
-    trajectory["rollout_group"] = deserialize_value(wire)
-    with pytest.raises(ValueError, match="one bool per row"):
-        concat_batch([trajectory])
-
-
 @pytest.mark.asyncio
 @pytest.mark.parametrize("cache_dtype", [torch.float32, torch.float64])
 async def test_constant_nonbinary_reward_normalizes_to_zero_with_or_without_cache(

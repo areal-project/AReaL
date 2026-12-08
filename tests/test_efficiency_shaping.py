@@ -8,20 +8,33 @@ from statistics import median
 import pytest
 import torch
 
+from examples.swe.efficiency import (
+    EFFICIENCY_OUTCOME,
+    REWARD_VALIDATION_FAILED,
+    EfficiencyOptions,
+    add_reward_validation_mask,
+    collect_efficiency_costs,
+    compose_efficiency_rewards,
+    compute_efficiency_factors,
+    validate_efficiency_options,
+)
+from tests.experimental.openai.test_response_reward_validation import _interaction
+
 from areal.api.cli_args import (
     AdvantageConfig,
     AdvantageFunctionConfig,
     NormConfig,
     PPOActorConfig,
 )
+from areal.experimental.openai.proxy.server import (
+    SessionData,
+    deserialize_interactions,
+    serialize_interactions,
+)
+from areal.experimental.openai.types import concat_tensor_interactions
+from areal.infra.rpc.serialization import deserialize_value, serialize_value
 from areal.trainer.ppo.actor import PPOActor
 from areal.trainer.ppo.advantage import AdvantageInputs, resolve_advantage_fn
-from areal.trainer.ppo.efficiency import (
-    EfficiencyOptions,
-    collect_efficiency_costs,
-    compose_efficiency_rewards,
-    compute_efficiency_factors,
-)
 from areal.utils.data import RolloutGroup, TrajBatchMeta
 
 DEVICES = [
@@ -123,35 +136,10 @@ def _config(**kwargs):
         reward_norm=NormConfig(mean_level="group", std_level=None, group_size=2),
         advantage=AdvantageConfig(
             outcome_reward_shaping=AdvantageFunctionConfig(
-                implementation="efficiency", kwargs=kwargs
+                implementation=EFFICIENCY_OUTCOME, kwargs=kwargs
             )
         ),
     )
-
-
-@pytest.mark.parametrize("has_original_rewards", [False, True])
-def test_efficiency_actor_preserves_original_task_rewards(has_original_rewards):
-    """Binary shaping keeps raw task scores available to training diagnostics."""
-    raw = torch.tensor([0.5, 1.0])
-    data = {
-        "attention_mask": torch.ones(2, 3, dtype=torch.bool),
-        "input_ids": torch.ones(2, 3, dtype=torch.long),
-        "is_truncated": torch.zeros(2, dtype=torch.bool),
-        "logprobs": torch.zeros(2, 3),
-        "loss_mask": torch.tensor([[0, 1, 1], [0, 1, 1]]),
-        "rewards": raw,
-    }
-    original = torch.tensor([0.25, 1.0]) if has_original_rewards else raw
-    if has_original_rewards:
-        data["original_rewards"] = original
-
-    actor = PPOActor(_config(metric="response_tokens"), engine=None)
-    (processed,) = actor.compute_advantages([data])
-
-    torch.testing.assert_close(
-        processed["rewards"], torch.tensor([0.0, 1.0]), rtol=0, atol=0
-    )
-    torch.testing.assert_close(processed["original_rewards"], original, rtol=0, atol=0)
 
 
 @pytest.mark.parametrize("device", DEVICES)
@@ -259,7 +247,60 @@ def test_efficiency_rejects_success_without_retained_actions():
         ({"unknown_option": True}, "unknown_option"),
     ],
 )
-def test_efficiency_rejects_invalid_options_at_pipeline_resolution(kwargs, error):
+def test_efficiency_rejects_invalid_plugin_options(kwargs, error):
     """Unknown keys and invalid numeric settings fail before the first batch."""
     with pytest.raises((ValueError, TypeError), match=error):
-        resolve_advantage_fn(_config(**kwargs))
+        validate_efficiency_options(_config(), **kwargs)
+
+
+@pytest.mark.parametrize("early_reward", [0.0, 0.9])
+def test_binary_efficiency_distinguishes_rejected_and_discounted_rows(early_reward):
+    """The plugin's row tensor survives proxy serialization and actor batching."""
+    success = SessionData(session_id="success")
+    cache = success.completions
+    for name in ("invalid", "early", "terminal"):
+        cache[name] = _interaction(
+            name,
+            messages=[{"role": "user", "content": name}],
+            error="invalid_tool_call" if name == "invalid" else None,
+        )
+    cache.set_reward("invalid", 0.8)
+    cache.set_reward("early", early_reward)
+    cache.set_last_reward(1.0)
+    successful_rows = success.export_interactions(
+        discount=0.9, style="concat", episode_reward=1.0
+    )
+    failure = SessionData(session_id="failure")
+    failure.completions["failed"] = _interaction("failed")
+    failure.completions.set_last_reward(0.0)
+    failed_rows = failure.export_interactions(discount=0.9, style="concat")
+    for row in failed_rows.values():
+        row.rollout_index = 1
+
+    exported = deserialize_interactions(
+        serialize_interactions({**successful_rows, **failed_rows})
+    )
+    add_reward_validation_mask(exported)
+    batch = deserialize_value(serialize_value(concat_tensor_interactions(exported)))
+    torch.testing.assert_close(
+        batch["rewards"], torch.tensor([0.0, early_reward, 1.0, 0.0]), rtol=0, atol=0
+    )
+    torch.testing.assert_close(
+        batch[REWARD_VALIDATION_FAILED],
+        torch.tensor([True, False, False, False]),
+        rtol=0,
+        atol=0,
+    )
+    config = _config(metric="response_tokens", reward_composition="binary")
+    config.gae_timestep_unit = "turn"
+    config.adv_norm = None
+    (shaped,) = PPOActor(config, engine=None).compute_advantages([batch])
+    torch.testing.assert_close(
+        shaped["rewards"], torch.tensor([0.0, 1.0, 1.0, 0.0]), rtol=0, atol=0
+    )
+    torch.testing.assert_close(
+        shaped["advantages"][shaped["loss_mask"].bool()],
+        torch.tensor([-0.5, 0.5, 0.5, -0.5]).repeat_interleave(2),
+        rtol=0,
+        atol=1e-7,
+    )
