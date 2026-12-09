@@ -1853,6 +1853,10 @@ class RolloutControllerV2:
             online_kwargs = dict(workflow_kwargs or {})
             online_kwargs.pop("controller", None)
             online_kwargs.setdefault(
+                "generation_http_pool_count",
+                self._agent_config.generation_http_pool_count,
+            )
+            online_kwargs.setdefault(
                 "drop_retry_orphans", self._agent_config.drop_retry_orphans
             )
             if self._agent_config.prm.enabled and self._agent_config.prm.scorers:

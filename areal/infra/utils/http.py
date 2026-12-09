@@ -47,11 +47,26 @@ def get_default_httpx_limits() -> httpx.Limits:
     )
 
 
-def create_httpx_client(timeout: float | None = 120.0, **kwargs) -> httpx.AsyncClient:
+def validate_generation_http_pool_count(count: int) -> None:
+    """Require a reusable connection in every generation pool."""
+    maximum = min(HTTPX_MAX_CONNECTIONS, HTTPX_MAX_KEEPALIVE_CONNECTIONS)
+    if (
+        isinstance(count, bool)
+        or not isinstance(count, int)
+        or not 1 <= count <= maximum
+    ):
+        raise ValueError(
+            f"generation_http_pool_count must be an integer between 1 and {maximum}"
+        )
+
+
+def create_httpx_client(
+    timeout: float | None = 120.0, *, limits: httpx.Limits | None = None, **kwargs
+) -> httpx.AsyncClient:
     """Create an httpx.AsyncClient with shared pool limits and transport-level retries."""
     transport = httpx.AsyncHTTPTransport(
         retries=HTTPX_RETRIES,
-        limits=get_default_httpx_limits(),
+        limits=limits if limits is not None else get_default_httpx_limits(),
     )
     return httpx.AsyncClient(timeout=timeout, transport=transport, **kwargs)
 

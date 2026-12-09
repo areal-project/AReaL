@@ -131,6 +131,7 @@ class TestControllerWorkflowResolution:
             agent=AgentConfig(
                 agent_cls_path="tests.experimental.openai.utils.SimpleAgent",
                 drop_retry_orphans=True,
+                generation_http_pool_count=3,
             ),
         )
         scheduler = MagicMock(n_gpus_per_node=8)
@@ -147,6 +148,7 @@ class TestControllerWorkflowResolution:
         assert resolved.agent is None
         assert resolved.timeout == 3.0
         assert resolved.drop_retry_orphans is True
+        assert resolved.generation_http_pool_count == 3
 
     def test_resolve_workflow_agent_class_creates_offline_workflow(self):
         cfg = InferenceEngineConfig(
@@ -155,6 +157,7 @@ class TestControllerWorkflowResolution:
             agent=AgentConfig(
                 agent_cls_path="tests.experimental.openai.utils.SimpleAgent",
                 drop_retry_orphans=True,
+                generation_http_pool_count=16,
             ),
         )
         scheduler = MagicMock(n_gpus_per_node=8)
@@ -174,6 +177,7 @@ class TestControllerWorkflowResolution:
         assert resolved.agent is not None
         assert isinstance(resolved.agent, MockAgent)
         assert resolved.drop_retry_orphans is True
+        assert resolved.generation_http_pool_count == 16
 
     @pytest.mark.parametrize("prm_enabled", [False, True])
     def test_online_workflow_uses_configured_prm_export_settings(self, prm_enabled):
@@ -819,7 +823,6 @@ class TestInferenceServiceWorkflow:
             mock_http_session = AsyncMock()
             mock_wf_ctx.get_aiohttp_session = AsyncMock(return_value=mock_http_session)
             mock_wf_ctx.get.return_value = MagicMock(task_id=42)
-            mock_wf_ctx.get_httpx_client = AsyncMock(return_value=MagicMock())
             mock_wf_ctx.stat_scope.return_value = "rollout"
             mock_st.get.return_value = tracker
 
@@ -994,7 +997,6 @@ class TestInferenceServiceWorkflow:
             mock_http_session = AsyncMock()
             mock_wf_ctx.get_aiohttp_session = AsyncMock(return_value=mock_http_session)
             mock_wf_ctx.get.return_value = MagicMock(task_id=42)
-            mock_wf_ctx.get_httpx_client = AsyncMock(return_value=MagicMock())
             mock_wf_ctx.stat_scope.return_value = "rollout"
             mock_st.get.return_value = MagicMock()
 
@@ -1039,7 +1041,6 @@ class TestInferenceServiceWorkflow:
         ):
             context.get_aiohttp_session = AsyncMock(return_value=AsyncMock())
             context.get.return_value = MagicMock(task_id=42)
-            context.get_httpx_client = AsyncMock(return_value=MagicMock())
             context.stat_scope.return_value = "rollout"
 
             result = await workflow.arun_episode(engine=MagicMock(), data={})
@@ -1094,7 +1095,6 @@ class TestInferenceServiceWorkflow:
         ) as context:
             context.get_aiohttp_session = AsyncMock(return_value=AsyncMock())
             context.get.return_value = MagicMock(task_id=42)
-            context.get_httpx_client = AsyncMock(return_value=MagicMock())
             result = await workflow.arun_episode(engine=MagicMock(), data={})
 
         assert result is None

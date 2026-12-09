@@ -3239,12 +3239,9 @@ class AgentConfig:
     def __post_init__(self) -> None:
         if not self.agent_cls_path:
             raise ValueError("agent_cls_path must be a non-empty import path")
-        from areal.infra.utils.http import HTTPX_MAX_CONNECTIONS
+        from areal.infra.utils.http import validate_generation_http_pool_count
 
-        if not 1 <= self.generation_http_pool_count <= HTTPX_MAX_CONNECTIONS:
-            raise ValueError(
-                f"generation_http_pool_count must be between 1 and {HTTPX_MAX_CONNECTIONS}"
-            )
+        validate_generation_http_pool_count(self.generation_http_pool_count)
         if (
             not self.tool_call_parser_allow_recovery
             and self.tool_call_parser != "qwen3_coder"

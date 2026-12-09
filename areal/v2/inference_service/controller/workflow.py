@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import weakref
 from itertools import cycle
 from typing import TYPE_CHECKING, Any
 
@@ -17,9 +18,10 @@ from areal.infra.rpc.serialization import deserialize_value
 from areal.infra.utils.concurrent import register_loop_cleanup
 from areal.infra.utils.http import (
     DEFAULT_REQUEST_TIMEOUT,
-    HTTPX_RETRIES,
     async_http_retry,
+    create_httpx_client,
     get_default_httpx_limits,
+    validate_generation_http_pool_count,
 )
 from areal.utils import logging, stats_tracker
 
@@ -49,12 +51,16 @@ _CONNECTION_ERROR_TYPES: tuple[type[BaseException], ...] = (
 )
 
 
+_generation_client_rings: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
+
+
 def _generation_clients_for_group(
     size: int, count: int
 ) -> tuple[httpx.AsyncClient, ...]:
     """Assign session-bound clients without sharing one contended HTTP pool."""
+    validate_generation_http_pool_count(count)
     loop = asyncio.get_running_loop()
-    cached = getattr(loop, "_areal_generation_client_ring", None)
+    cached = _generation_client_rings.get(loop)
     if cached is None:
         limits = get_default_httpx_limits()
 
@@ -64,28 +70,33 @@ def _generation_clients_for_group(
             return total // count + int(index < total % count)
 
         clients = tuple(
-            httpx.AsyncClient(
+            create_httpx_client(
                 timeout=DEFAULT_REQUEST_TIMEOUT,
-                transport=httpx.AsyncHTTPTransport(
-                    retries=HTTPX_RETRIES,
-                    limits=httpx.Limits(
-                        max_connections=share(limits.max_connections, i),
-                        max_keepalive_connections=share(
-                            limits.max_keepalive_connections, i
-                        ),
-                        keepalive_expiry=limits.keepalive_expiry,
+                limits=httpx.Limits(
+                    max_connections=share(limits.max_connections, i),
+                    max_keepalive_connections=share(
+                        limits.max_keepalive_connections, i
                     ),
+                    keepalive_expiry=limits.keepalive_expiry,
                 ),
             )
             for i in range(count)
         )
 
         async def close():
-            await asyncio.gather(*(client.aclose() for client in clients))
+            results = await asyncio.gather(
+                *(client.aclose() for client in clients), return_exceptions=True
+            )
+            for result in results:
+                if isinstance(result, BaseException):
+                    logger.warning(
+                        "Generation HTTP client cleanup failed: %s",
+                        type(result).__name__,
+                    )
 
         register_loop_cleanup(close, loop=loop)
         ring = cycle(clients)
-        setattr(loop, "_areal_generation_client_ring", (count, ring))
+        _generation_client_rings[loop] = (count, ring)
     else:
         existing_count, ring = cached
         if existing_count != count:
@@ -114,6 +125,7 @@ class InferenceServiceWorkflow(RolloutWorkflow):
         min_usable_group_size: int = 1,
         generation_http_pool_count: int = 8,
     ):
+        validate_generation_http_pool_count(generation_http_pool_count)
         self.controller = controller
         self.agent = agent
         self.gateway_addr = gateway_addr.rstrip("/") if gateway_addr else ""
@@ -260,9 +272,6 @@ class InferenceServiceWorkflow(RolloutWorkflow):
         )
 
         assert self.agent is not None
-        generation_clients = _generation_clients_for_group(
-            len(sessions), self.generation_http_pool_count
-        )
 
         async def _run_one(
             member_index: int,
@@ -281,10 +290,16 @@ class InferenceServiceWorkflow(RolloutWorkflow):
                 execution_mode,
             )
             try:
+                # Assign at execution time: serialized groups must not reserve
+                # a full ring and send all concurrently running first members
+                # to the same pool. Keep this client for the whole session.
+                generation_client = _generation_clients_for_group(
+                    1, self.generation_http_pool_count
+                )[0]
                 rewards = await self.agent.run(
                     data,
                     base_url=self.gateway_addr,
-                    http_client=generation_clients[member_index],
+                    http_client=generation_client,
                     api_key=session_api_key,
                 )
                 step_rewards: dict[str, float] | None = None
