@@ -24,8 +24,6 @@ import httpx
 
 from examples.swe.arena_client import (
     ArenaAPIError,
-    ArenaConfigurationError,
-    ArenaNotFound,
     ArenaOpenAPIClient,
     ArenaTaskFailedError,
     ArenaTaskResult,
@@ -33,7 +31,6 @@ from examples.swe.arena_client import (
     infer_llm_protocol_from_harness,
 )
 from examples.swe.arena_config import load_arena_stream_configs
-from examples.swe.arena_recovery import training_kwargs
 from examples.swe.arena_reward_breakdown import arena_reward_metrics
 from examples.swe.arena_reward_mapping import load_harness_mapping, load_reward_mapping
 from examples.swe.arena_types import ArenaRewardRefConfig, ArenaStreamConfig
@@ -45,7 +42,6 @@ from areal.experimental.openai.finalization import (
 from areal.experimental.openai.proxy.workflow import HARNESS_OUTCOME_METRIC_CODES
 from areal.experimental.openai.tool_call_parser import InvalidToolCallError
 from areal.infra import workflow_context
-from areal.infra.group_recovery import ScopedRolloutWorkflow
 from areal.utils import logging, stats_tracker
 from areal.utils.dynamic_import import import_from_string
 from areal.utils.errors import ModelExecutionTimeoutError
@@ -274,7 +270,6 @@ class _WorkerSessionGatewayRegistry:
             return
 
         model_name = entry.target[1]
-        missing_error = None
         try:
             exists = await asyncio.wait_for(
                 entry.client.llm_proxy_exists_async(
@@ -284,16 +279,9 @@ class _WorkerSessionGatewayRegistry:
                 ),
                 timeout=entry.registration_timeout,
             )
-        except ArenaNotFound as exc:
-            # Restore the worker-owned route for its other users. This caller
-            # still receives the original exhausted 404 after restoration.
-            missing_error = exc
-            exists = False
         except asyncio.CancelledError:
             raise
         except Exception:
-            if getattr(entry.client, "group_recovery_enabled", False) is True:
-                raise
             # The probe is advisory unless Arena explicitly confirms a 404.
             # Throttle failures too, otherwise task concurrency can become a
             # control-plane request storm during an Arena outage.
@@ -368,9 +356,6 @@ class _WorkerSessionGatewayRegistry:
             model_name,
             key[1],
         )
-
-        if missing_error is not None:
-            raise missing_error
 
     async def _probe_while_active(
         self,
@@ -529,10 +514,8 @@ class _ArenaTaskWaitTimeout(TimeoutError):
         )
 
 
-class ArenaStreamAgentWorkflow(ScopedRolloutWorkflow):
+class ArenaStreamAgentWorkflow:
     """Launch an Arena online task and use its returned reward for RL."""
-
-    training_kwargs = staticmethod(training_kwargs)
 
     _SYSTEM_FAILURE_STATUSES = ArenaOpenAPIClient.FAILED_TASK_STATUSES - {
         "HARNESS_FAILED",
@@ -546,7 +529,6 @@ class ArenaStreamAgentWorkflow(ScopedRolloutWorkflow):
         gen_args: dict[str, Any] | None = None,
         timeout: float = 3600.0,
         reject_terminal_task_failures: bool = False,
-        recovery_directory: str | None = None,
         experiment_name: str = "",
         export_reward_validation_mask: bool = False,
     ) -> None:
@@ -642,21 +624,7 @@ class ArenaStreamAgentWorkflow(ScopedRolloutWorkflow):
             timeout=self.timeout,
             poll_interval=float(self.econfig.get("arena_poll_interval", 5.0)),
             request_retries=int(self.econfig.get("arena_request_retries", 3)),
-            group_recovery_enabled=bool(recovery_directory),
         )
-
-        self.group_recovery = None
-        if recovery_directory:
-            from examples.swe.arena_recovery import ArenaRecovery
-
-            self.group_recovery = ArenaRecovery(
-                recovery_directory,
-                self.client,
-                stream_ids={
-                    name: stream.stream_id
-                    for name, stream in self.stream_configs.items()
-                },
-            )
 
     def record_group_metrics(
         self,
@@ -2606,13 +2574,13 @@ class ArenaStreamAgentWorkflow(ScopedRolloutWorkflow):
             )
             actual = stream.get("default_reward_ref")
             if not isinstance(actual, dict):
-                raise ArenaConfigurationError(
+                raise ArenaAPIError(
                     f"Arena Stream {stream_config.name!r} has no default_reward_ref"
                 )
             actual_key = actual.get("key")
             actual_version = actual.get("version")
             if (actual_key, actual_version) != (expected.key, expected.version):
-                raise ArenaConfigurationError(
+                raise ArenaAPIError(
                     f"Arena Stream {stream_config.name!r} reward_ref drifted before "
                     f"launch: expected {expected.key}@{expected.version}, got "
                     f"{actual_key}@{actual_version}"
