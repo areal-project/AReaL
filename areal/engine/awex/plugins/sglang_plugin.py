@@ -424,7 +424,7 @@ class AwexSchedulerPlugin:
         if callable(original_flush):
             cache_module = (
                 "sglang.srt.managers.mm_schedule"
-                if pkg_version.get_version("sglang") == "0.5.20"
+                if pkg_version.is_version_greater_or_equal("sglang", "0.5.20")
                 else "sglang.srt.managers.mm_utils"
             )
 

@@ -33,7 +33,7 @@ def _mock_sglang_embedding_cache(monkeypatch, version, cache):
 
     cache_module = (
         "sglang.srt.managers.mm_schedule"
-        if version == "0.5.20"
+        if plugin_module.pkg_version.compare_versions(version, "0.5.20") >= 0
         else "sglang.srt.managers.mm_utils"
     )
     monkeypatch.setattr(plugin_module.pkg_version, "get_version", lambda name: version)
@@ -272,7 +272,7 @@ def test_memory_transitions_are_idempotent(monkeypatch):
     ]
 
 
-@pytest.mark.parametrize("sglang_version", ["0.5.10.post1", "0.5.20"])
+@pytest.mark.parametrize("sglang_version", ["0.5.10.post1", "0.5.20", "0.5.21"])
 @pytest.mark.parametrize("separate_updater", [False, True])
 @pytest.mark.parametrize("frozen_visual", [False, True])
 def test_successful_flush_reencodes_images_after_weight_update(
@@ -296,7 +296,8 @@ def test_successful_flush_reencodes_images_after_weight_update(
         scheduler.weight_updater = owner
     else:
         scheduler = owner
-    if sglang_version == "0.5.20":
+    has_flush_wrapper = sglang_version != "0.5.10.post1"
+    if has_flush_wrapper:
         scheduler.flush_wrapper = SimpleNamespace(_flush_cache=flush_cache)
     scheduler._request_dispatcher = SimpleNamespace(_mapping={"flush": flush_cache})
     plugin = AwexSchedulerPlugin(scheduler)
@@ -323,7 +324,7 @@ def test_successful_flush_reencodes_images_after_weight_update(
     assert embeddings == {}
     assert image_embedding() == 59
     version = 100
-    if sglang_version == "0.5.20":
+    if has_flush_wrapper:
         assert scheduler.flush_wrapper._flush_cache is patched_flush
         assert scheduler.flush_wrapper._flush_cache(empty_cache=False)
     else:
@@ -340,7 +341,7 @@ def test_successful_flush_reencodes_images_after_weight_update(
     assert owner.flush_cache is scheduler.flush_cache
 
 
-@pytest.mark.parametrize("sglang_version", ["0.5.10.post1", "0.5.20"])
+@pytest.mark.parametrize("sglang_version", ["0.5.10.post1", "0.5.20", "0.5.21"])
 @pytest.mark.parametrize("raises", [False, True])
 def test_unsuccessful_flush_preserves_image_embeddings(
     monkeypatch, raises, sglang_version
@@ -369,7 +370,7 @@ def test_unsuccessful_flush_preserves_image_embeddings(
     assert embeddings == before
 
 
-@pytest.mark.parametrize("sglang_version", ["0.5.10.post1", "0.5.20"])
+@pytest.mark.parametrize("sglang_version", ["0.5.10.post1", "0.5.20", "0.5.21"])
 def test_successful_flush_accepts_uninitialized_image_cache(
     monkeypatch, sglang_version
 ):
