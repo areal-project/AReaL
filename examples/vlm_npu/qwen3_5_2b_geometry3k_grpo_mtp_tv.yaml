@@ -1,5 +1,5 @@
 experiment_name: geometry3k-grpo-mtp-tv
-trial_name: chain2_tv_x10
+trial_name: trial1
 
 seed: 1
 enable_offload: false
@@ -63,11 +63,8 @@ actor:
   disable_dropout: true
   gradient_checkpointing: true
   dtype: bfloat16
-  # Chunk size for vocab-parallel logprobs/entropy computation (safe with MTP).
   logprobs_chunk_size: 1024
   mb_spec:
-    # Matches Section 8.2 / 9.6 (25600 fits 64 GiB NPU with ~11.6 GiB devfree min).
-    # If running tighter HBM, 12288 or 16384 still avoids truncating 8192 responses.
     max_tokens_per_mb: 25600
   optimizer:
     type: adam
@@ -105,12 +102,22 @@ actor:
     bridge_type: megatron-bridge
     use_bridge_for_update_weights: true
     enable_mtp_training: true
-    # Must be 0 when enable_mtp_training=true (mutually exclusive in cli_args.py).
+    # Must be 0 when enable_mtp_training=true; use chunked_lm_head_size instead.
     lm_head_loss_chunk_size: 0
-    # Three-stage chunked LM Head (P1/P2/P3) compatible with MTP + VLM + NPU.
     chunked_lm_head_size: 1024
     mtp_loss_scaling_factor: 0.1
-    # Explicit absolute LR for MTP param_group (decoupled from actor.optimizer.lr).
+    mtp_loss_type: tv
+    mtp_tv_two_step_chain: true
+    mtp_tv_topk: 64
+    mtp_tv_proj_chunk_size: 512
+    mtp_tv_col_chunk_size: 16384
+    mtp_tv_tau: 0.0
+    mtp_tv_global_denom: true
+    mtp_tv_fullvocab_teacher: true
+    mtp_tv_use_teacher_cache: true
+    mtp_tv_drain: false
+    mtp_tv_diagnostics: false
+    mtp_grad_clip_mode: grouped
     mtp_lr: 5.0e-6
   max_new_tokens: ${gconfig.max_new_tokens}
   scheduling_spec:
@@ -130,24 +137,6 @@ actor:
         HCCL_CONNECT_TIMEOUT: "7200"
         PYTORCH_NPU_ALLOC_CONF: "expandable_segments:True"
         TORCH_COMPILE_DISABLE: "1"
-        # --- Two-step chained TV MTP switches (Section 8.2) ---
-        AREAL_MTP_SKIP_SOFTCE: "0"
-        AREAL_MTP_SOFTCE_NATIVE: "1"
-        AREAL_MTP_SOFTCE_NEED_GRAPH: "1"
-        AREAL_MTP_DRAIN: "0"
-        AREAL_MTP_WEIGHT: "0.1"
-        AREAL_MTP_WIRING: "1"
-        AREAL_MTP_GRAD_CLIP: "grouped"
-        AREAL_MTP_PROJ_CHUNK: "512"
-        T41_FULLVOCAB_TEACHER: "1"
-        T41_USE_TEACHER_CACHE: "1"
-        T41_TVDIAG: "0"
-        # Legacy relative multiplier disabled because megatron.mtp_lr sets absolute LR directly.
-        T41_MTP_LR_MULT: "1"
-        T41_MTP_LOSS_TYPE: "tv"
-        T41_MTP_POS2: "1"
-        T41_MTP_TAU: "0"
-        T41_B1_GLOBAL_DENOM: "1"
 
 ref:
   backend: ${actor.backend}

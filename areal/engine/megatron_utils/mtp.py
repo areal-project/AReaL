@@ -45,9 +45,7 @@ def _wrap_forward_for_mtp_kwargs(model_cls) -> None:
             _MTP_TRAIN_LABELS.reset(labels_token)
             _MTP_BATCH.reset(batch_token)
             try:
-                from areal.engine.megatron_utils.softce.engine_patch import (
-                    _MTP_PASS2_HIDDEN,
-                )
+                from areal.engine.megatron_utils.mtp_tv import _MTP_PASS2_HIDDEN
 
                 _MTP_PASS2_HIDDEN.set(None)
             except Exception:
@@ -233,13 +231,13 @@ def patch_mtp_training() -> None:
     def process_loss(*args, **kwargs):
         if _MTP_TRAIN_LABELS.get() is None:
             return original_loss(*args, **kwargs)
-        from areal.engine.megatron_utils.softce.engine_patch import (
-            compute_mtp_softce_or_tv_loss,
-            is_softce_active,
+        from areal.engine.megatron_utils.mtp_tv import (
+            compute_mtp_tv_loss,
+            is_mtp_tv_active,
         )
 
-        if is_softce_active():
-            return compute_mtp_softce_or_tv_loss(*args, **kwargs)
+        if is_mtp_tv_active():
+            return compute_mtp_tv_loss(*args, **kwargs)
         return _mtp_loss(*args, **kwargs)
 
     original_embeddings = MultiTokenPredictionLayer._get_embeddings

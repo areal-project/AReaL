@@ -995,16 +995,19 @@ class MegatronEngine(TrainEngine):
         model_config.finalize_model_grads_func = finalize_model_grads
         self._mark_duplicated_params()
         if self.mcore_config.enable_mtp_training:
-            from areal.engine.megatron_utils.softce.engine_patch import (
-                install_lazy_asserts,
-                install_softce_mtp_wiring,
+            from areal.engine.megatron_utils.mtp_tv import (
+                install_lazy_mtp_tv_asserts,
+                install_mtp_tv_wiring,
             )
 
-            install_softce_mtp_wiring(self.model)
-            install_lazy_asserts(self)
+            install_mtp_tv_wiring(
+                self.mcore_config,
+                temperature=self.config.temperature,
+            )
+            install_lazy_mtp_tv_asserts(self)
         if self._chunked_lm_head_active():
             self.logger.info(
-                "[CHUNKED] active chunked_lm_head_size=%d",
+                "[MTP-CHUNKED] Active chunked_lm_head_size=%d",
                 self.mcore_config.chunked_lm_head_size,
             )
         self._create_optimizer(ft_spec)
@@ -1566,9 +1569,7 @@ class MegatronEngine(TrainEngine):
 
             mtp_bwd_ctx_token = None
             if use_chunked_policy_lm_head and not forward_only:
-                from areal.engine.megatron_utils.softce.engine_patch import (
-                    enter_mtp_chunked_bwd,
-                )
+                from areal.engine.megatron_utils.mtp_tv import enter_mtp_chunked_bwd
 
                 mtp_bwd_ctx_token = enter_mtp_chunked_bwd()
             try:
@@ -1592,9 +1593,7 @@ class MegatronEngine(TrainEngine):
                 )
             finally:
                 if mtp_bwd_ctx_token is not None:
-                    from areal.engine.megatron_utils.softce.engine_patch import (
-                        exit_mtp_chunked_bwd,
-                    )
+                    from areal.engine.megatron_utils.mtp_tv import exit_mtp_chunked_bwd
 
                     exit_mtp_chunked_bwd(mtp_bwd_ctx_token)
 
@@ -1844,9 +1843,9 @@ class MegatronEngine(TrainEngine):
             )
             dist.all_reduce(metrics, group=mpu.get_pipeline_model_parallel_group())
             stats["mtp_loss"] = (metrics[0] / metrics[1].clamp(min=1)).item()
-            softce_diag = mtp_batch.get("softce_diag")
-            if softce_diag:
-                for key, value in softce_diag.items():
+            mtp_tv_diag = mtp_batch.get("mtp_tv_diag")
+            if mtp_tv_diag:
+                for key, value in mtp_tv_diag.items():
                     stats[key] = float(value)
         return stats
 
@@ -2633,10 +2632,9 @@ class MegatronEngine(TrainEngine):
         if self.mcore_config.enable_mtp_training:
             from areal.engine.megatron_utils.mtp_grad_clip import (
                 build_mtp_optimizer_kwargs,
-                resolve_mtp_absolute_lr,
             )
 
-            self._mtp_absolute_lr = resolve_mtp_absolute_lr(self.mcore_config.mtp_lr)
+            self._mtp_absolute_lr = self.mcore_config.mtp_lr
             if self._mtp_absolute_lr is not None:
                 opt_extra_kwargs = build_mtp_optimizer_kwargs(
                     get_megatron_optimizer,
@@ -2657,7 +2655,7 @@ class MegatronEngine(TrainEngine):
             install_mtp_optimizer_patches(
                 self.optimizer,
                 self.model,
-                swap_optimizer=self.mindspeed_config.swap_optimizer,
+                grad_clip_mode=self.mcore_config.mtp_grad_clip_mode,
                 mtp_lr=self._mtp_absolute_lr,
                 mtp_weight_decay=self.mcore_config.mtp_weight_decay,
             )
@@ -3947,9 +3945,7 @@ class MegatronEngine(TrainEngine):
         P3: Single dual-root ``torch.autograd.backward([hidden_unpad, mtp_root],
             [hidden_grad, mtp_grads])`` followed by detached full-microbatch stats pass.
         """
-        from areal.engine.megatron_utils.softce.engine_patch import (
-            pop_mtp_chunked_bwd,
-        )
+        from areal.engine.megatron_utils.mtp_tv import pop_mtp_chunked_bwd
 
         chunk_size = self.mcore_config.chunked_lm_head_size
         gpt_model = self._last_model_chunk()
@@ -4121,9 +4117,7 @@ class MegatronEngine(TrainEngine):
             token_count = self._per_token_count(inputs, local_weight)
         if local_weight == 0:
             if self._chunked_lm_head_active():
-                from areal.engine.megatron_utils.softce.engine_patch import (
-                    pop_mtp_chunked_bwd,
-                )
+                from areal.engine.megatron_utils.mtp_tv import pop_mtp_chunked_bwd
 
                 pop_mtp_chunked_bwd()
             connected_output = (

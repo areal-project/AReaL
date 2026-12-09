@@ -909,7 +909,7 @@ class RemotevLLMEngine(InferenceEngine):
             "rollout/spec_decode/acceptance_rate__count": d_draft_tokens,
             "rollout/spec_decode/mean_accepted_len": d_accepted / d_drafts,
             "rollout/spec_decode/mean_accepted_len__count": d_drafts,
-            # Document MAL definition = 1 + sum_{j=1}^k p_j (includes bonus token).
+            # Mean accepted tokens per step including the bonus token (1 + sum_j p_j).
             "rollout/spec_decode/mal_with_bonus": 1.0 + d_accepted / d_drafts,
             "rollout/spec_decode/mal_with_bonus__count": d_drafts,
         }

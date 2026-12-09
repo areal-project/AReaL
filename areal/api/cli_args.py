@@ -993,10 +993,9 @@ class MegatronEngineConfig:
     chunked_lm_head_size: int = field(
         default=0,
         metadata={
-            "help": "Row chunk size (e.g. 1024) for pure-PyTorch/Ascend-compatible "
-            "three-stage chunked LM Head backward (P1/P2/P3) that works alongside "
-            "enable_mtp_training=True and VLM inputs without materializing [S, V] "
-            "policy logits. 0 disables it."
+            "help": "Row chunk size (e.g. 1024) for three-stage chunked LM Head "
+            "backward that works alongside enable_mtp_training=True and VLM inputs "
+            "without materializing full [S, V] policy logits. 0 disables it."
         },
     )
     enable_fp32_lm_head: bool = field(
@@ -1087,13 +1086,115 @@ class MegatronEngineConfig:
         metadata={"help": "Non-negative finite weight of the auxiliary MTP loss."},
     )
 
+    mtp_loss_type: str = field(
+        default="hard_ce",
+        metadata={
+            "help": "MTP draft-head training objective: 'hard_ce' (default token-ID "
+            "cross-entropy) or 'tv' (full-vocab streaming-LSE Total Variation "
+            "distillation aligned with rejection-sampling speculative decoding).",
+            "choices": ["hard_ce", "tv"],
+        },
+    )
+
+    mtp_tv_two_step_chain: bool = field(
+        default=False,
+        metadata={
+            "help": "When mtp_loss_type='tv', replay the shared MTP head a second "
+            "time on shifted token IDs and non-detached Pass-1 hidden states with "
+            "single-graph BPTT to train depth-2 draft predictions."
+        },
+    )
+
+    mtp_tv_topk: int = field(
+        default=64,
+        metadata={
+            "help": "Number of teacher top-K vocabulary entries tracked per token "
+            "for TV distillation."
+        },
+    )
+
+    mtp_tv_proj_chunk_size: int = field(
+        default=512,
+        metadata={
+            "help": "Row chunk size for teacher/student LM-head projection in TV "
+            "distillation."
+        },
+    )
+
+    mtp_tv_col_chunk_size: int = field(
+        default=16384,
+        metadata={
+            "help": "Column tile width for streaming FP32 log-sum-exp in TV "
+            "distillation."
+        },
+    )
+
+    mtp_tv_tau: float = field(
+        default=0.0,
+        metadata={
+            "help": "Sigmoid smoothing temperature for the TV indicator "
+            "1[q_j <= p_j]; 0.0 uses the exact hard step indicator."
+        },
+    )
+
+    mtp_tv_global_denom: bool = field(
+        default=True,
+        metadata={
+            "help": "Normalize teacher top-K probabilities by the exact full-vocab "
+            "global LSE denominator (True) rather than renormalizing inside top-K."
+        },
+    )
+
+    mtp_tv_fullvocab_teacher: bool = field(
+        default=True,
+        metadata={
+            "help": "Gather teacher top-K candidates across tensor-parallel ranks "
+            "within each row chunk to select the exact global top-K."
+        },
+    )
+
+    mtp_tv_use_teacher_cache: bool = field(
+        default=True,
+        metadata={
+            "help": "Cache computed teacher top-K distributions per chunk within "
+            "a microbatch."
+        },
+    )
+
+    mtp_tv_drain: bool = field(
+        default=False,
+        metadata={
+            "help": "Drain analytical TV gradients chunk-by-chunk via "
+            "torch.autograd.backward instead of accumulating a single inline "
+            "straight-through surrogate scalar."
+        },
+    )
+
+    mtp_tv_diagnostics: bool = field(
+        default=False,
+        metadata={
+            "help": "Collect additional TV diagnostics (truncation upper bound and "
+            "softmax-Jacobian zero row-sum check)."
+        },
+    )
+
+    mtp_grad_clip_mode: str = field(
+        default="global",
+        metadata={
+            "help": "Gradient clipping strategy when enable_mtp_training=True: "
+            "'global' (shared norm across policy and MTP) or 'grouped' (clip "
+            "policy and MTP parameter groups independently so large MTP gradients "
+            "do not suppress policy updates).",
+            "choices": ["global", "grouped"],
+        },
+    )
+
     mtp_lr: float | None = field(
         default=None,
         metadata={
-            "help": "Optional absolute learning rate for the MTP draft head "
-            "(decoupled from actor.optimizer.lr and its LR scheduler). When set, "
-            "MTP parameters are placed in dedicated optimizer param_groups and "
-            "legacy post-step displacement rescaling is bypassed."
+            "help": "Optional absolute learning rate for the MTP draft head, "
+            "decoupled from actor.optimizer.lr and its LR scheduler via dedicated "
+            "optimizer param_groups."
         },
     )
 
@@ -1156,6 +1257,29 @@ class MegatronEngineConfig:
             or self.mtp_loss_scaling_factor < 0
         ):
             raise ValueError("mtp_loss_scaling_factor must be finite and non-negative")
+        if self.mtp_loss_type not in ("hard_ce", "tv"):
+            raise ValueError(
+                f"mtp_loss_type must be 'hard_ce' or 'tv', got {self.mtp_loss_type!r}"
+            )
+        if self.mtp_grad_clip_mode not in ("global", "grouped"):
+            raise ValueError(
+                "mtp_grad_clip_mode must be 'global' or 'grouped', got "
+                f"{self.mtp_grad_clip_mode!r}"
+            )
+        if self.mtp_tv_topk < 1:
+            raise ValueError(f"mtp_tv_topk must be >= 1, got {self.mtp_tv_topk}")
+        if self.mtp_tv_proj_chunk_size < 1:
+            raise ValueError(
+                f"mtp_tv_proj_chunk_size must be >= 1, got {self.mtp_tv_proj_chunk_size}"
+            )
+        if self.mtp_tv_col_chunk_size < 1:
+            raise ValueError(
+                f"mtp_tv_col_chunk_size must be >= 1, got {self.mtp_tv_col_chunk_size}"
+            )
+        if not math.isfinite(self.mtp_tv_tau) or self.mtp_tv_tau < 0:
+            raise ValueError(
+                f"mtp_tv_tau must be finite and non-negative, got {self.mtp_tv_tau}"
+            )
         if self.mtp_lr is not None and (
             not math.isfinite(self.mtp_lr) or self.mtp_lr < 0
         ):
