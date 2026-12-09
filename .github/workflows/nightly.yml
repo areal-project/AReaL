@@ -183,14 +183,41 @@ jobs:
               );
               const tailLines = relevant.slice(-40);
 
-              const parts = [];
-              if (errorLines.length > 0) {
-                parts.push('--- Errors & failed tests ---', ...errorLines.slice(-25));
-              }
-              parts.push('--- Tail of failed job log ---', ...tailLines);
+              const MAX_TOTAL = 4500;
+              const MAX_ERRORS = 2000;
+              const sanitize = (s) => s.replace(/```/g, '` ` `');
+              const fitTailLines = (header, sectionLines, budget) => {
+                const marker = '... (truncated)';
+                const kept = [];
+                let used = header.length + 1 + marker.length + 1;
+                let truncated = false;
+                for (let i = sectionLines.length - 1; i >= 0; i--) {
+                  const line = sanitize(sectionLines[i]);
+                  if (used + line.length + 1 > budget) {
+                    if (kept.length === 0) {
+                      const room = Math.max(0, budget - used - 4);
+                      if (room > 0) kept.push(`... ${line.slice(-room)}`);
+                    }
+                    truncated = true;
+                    break;
+                  }
+                  kept.unshift(line);
+                  used += line.length + 1;
+                }
+                return [header, ...(truncated ? [marker] : []), ...kept].join('\n');
+              };
 
-              const text = parts.join('\n').replace(/```/g, '` ` `');
-              return text.length > 4500 ? `... (truncated)\n${text.slice(-4500)}` : text;
+              const sections = [];
+              let remaining = MAX_TOTAL;
+              if (errorLines.length > 0) {
+                const errSection = fitTailLines('--- Errors & failed tests ---', errorLines.slice(-25), MAX_ERRORS);
+                sections.push(errSection);
+                remaining -= errSection.length + 1;
+              }
+              if (tailLines.length > 0) {
+                sections.push(fitTailLines('--- Tail of failed job log ---', tailLines, remaining));
+              }
+              return sections.join('\n');
             };
 
             const jobs = await github.paginate(github.rest.actions.listJobsForWorkflowRunAttempt, {
