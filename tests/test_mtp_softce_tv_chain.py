@@ -659,7 +659,7 @@ def test_mindspeed_swap_optimizer_param_to_cpu_states_map_and_storage_zero():
 
 
 def test_chained_optimizer_grouped_clip_is_live_not_dead_code():
-    """Verify ChainedOptimizer.clip_grad_norm is patched directly and separates policy/MTP."""
+    """Verify ChainedOptimizer.step() (which inlines clipping in MCore) runs grouped clip."""
     from areal.engine.megatron_utils.mtp_grad_clip import (
         MtpOptPatchConfig,
         install_mtp_optimizer_patches,
@@ -676,30 +676,36 @@ def test_chained_optimizer_grouped_clip_is_live_not_dead_code():
     policy_p = model.decoder.weight
     mtp_p = model.mtp.fc.weight
     policy_p.grad = torch.full_like(policy_p, 0.81 / 4.0)  # norm = 0.81
-    mtp_p.grad = torch.full_like(mtp_p, 10.0 / 4.0)  # norm = 10.0
+    mtp_p.grad = torch.full_like(mtp_p, 35.0 / 4.0)  # norm = 35.0
+
+    order = []
 
     class FakeSubOpt:
         def __init__(self):
+            self.config = SimpleNamespace(clip_grad=1.0, log_num_zeros_in_grad=False)
             self.model_float16_groups = [[policy_p, mtp_p]]
             self.shard_fp32_from_float16_groups = [[policy_p, mtp_p]]
 
-        def clip_grad_norm(self, clip_grad):
-            raise AssertionError("ChainedOptimizer.step() calls outer clip_grad_norm, not sub_opt")
-
         def step_with_ready_grads(self):
+            order.append("step_with_ready_grads")
             return True
 
     class FakeChainedOptimizer:
+        """Models MCore optimizer.py:1451 where step() inlines clipping & never calls clip_grad_norm."""
+
         def __init__(self, sub):
             self.chained_optimizers = [sub]
+            self.config = sub.config
 
-        def clip_grad_norm(self, clip_grad):
-            raise AssertionError("Unpatched global clip_grad_norm should have been replaced!")
+        def prepare_grads(self):
+            order.append("prepare_grads")
+            return False
+
+        def step_with_ready_grads(self):
+            return self.chained_optimizers[0].step_with_ready_grads()
 
         def step(self):
-            gn = self.clip_grad_norm(1.0)
-            ok = self.chained_optimizers[0].step_with_ready_grads()
-            return ok, gn, 0
+            raise AssertionError("Unpatched inline-clipping step() should have been replaced!")
 
     chained = FakeChainedOptimizer(FakeSubOpt())
     cfg = MtpOptPatchConfig(grad_clip_mode="grouped", lr_mult=1.0)
@@ -707,14 +713,15 @@ def test_chained_optimizer_grouped_clip_is_live_not_dead_code():
 
     ok, returned_norm, _ = chained.step()
     assert ok is True
-    # Returned grad_norm tracks policy_norm (0.81), NOT MTP norm (10.0).
+    assert order == ["prepare_grads", "step_with_ready_grads"]
+    # Returned grad_norm tracks policy_norm (0.81), NOT global/MTP norm (35.0).
     assert abs(returned_norm - 0.81) < 1e-4
-    # Policy grad MUST remain untouched (0.81), NOT crushed to 0.081 by MTP!
+    # Policy grad MUST remain untouched (0.81), NOT crushed 35x by MTP!
     assert abs(policy_p.grad.norm().item() - 0.81) < 1e-4
     # MTP grad clipped independently to ~1.0.
     assert abs(mtp_p.grad.norm().item() - 1.0) < 1e-3
     assert abs(chained._areal_mtp_opt_stats["policy_grad_norm"] - 0.81) < 1e-4
-    assert abs(chained._areal_mtp_opt_stats["mtp_grad_norm"] - 10.0) < 1e-3
+    assert abs(chained._areal_mtp_opt_stats["mtp_grad_norm"] - 35.0) < 1e-3
 
 
 def test_decoupled_absolute_mtp_lr_param_group_mode(monkeypatch):

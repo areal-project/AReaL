@@ -859,86 +859,57 @@ def install_mtp_optimizer_patches(
     stats_store: dict[str, float] = {}
     optimizer._areal_mtp_opt_stats = stats_store
     sub_opts = _iter_sub_optimizers(optimizer)
-    is_chained = getattr(optimizer, "chained_optimizers", None) is not None
 
-    # 1a. Patch outer ChainedOptimizer.clip_grad_norm directly!
-    # In Megatron-Core, ChainedOptimizer.step() calls self.clip_grad_norm(...)
-    # across all sub-optimizers and NEVER calls sub_opt.clip_grad_norm(...).
-    if cfg.grad_clip_mode == "grouped" and is_chained and hasattr(optimizer, "clip_grad_norm"):
-        orig_outer_clip = optimizer.clip_grad_norm
-
-        @wraps(orig_outer_clip)
-        def _chained_grouped_clip_grad_norm(clip_grad: float, *args, **kwargs):
-            del args, kwargs
-            all_policy: list[torch.Tensor] = []
-            all_mtp: list[torch.Tensor] = []
-            seen_ids: set[int] = set()
-            for _sub in sub_opts:
-                p_list, m_list = _split_main_params(_sub, mtp_param_ids)
-                for p in p_list:
-                    if id(p) not in seen_ids:
-                        seen_ids.add(id(p))
-                        all_policy.append(p)
-                for p in m_list:
-                    if id(p) not in seen_ids:
-                        seen_ids.add(id(p))
-                        all_mtp.append(p)
-            stats_sub = sub_opts[0] if sub_opts else optimizer
-            policy_norm, mtp_norm = clip_grads_grouped(
-                all_policy,
-                all_mtp,
-                max_norm=clip_grad,
-                sub_opt=stats_sub,
-            )
-            stats_store["policy_grad_norm"] = policy_norm
-            stats_store["mtp_grad_norm"] = mtp_norm
-            logger.info(
-                "[T41-MTP-CLIP] policy_norm=%.4f mtp_norm=%.4f max_norm=%.2f "
-                "n_policy=%d n_mtp=%d",
-                policy_norm,
+    def _run_grouped_clip(clip_grad: float) -> tuple[float, float]:
+        all_policy: list[torch.Tensor] = []
+        all_mtp: list[torch.Tensor] = []
+        seen_ids: set[int] = set()
+        for _sub in sub_opts:
+            p_list, m_list = _split_main_params(_sub, mtp_param_ids)
+            for p in p_list:
+                if id(p) not in seen_ids:
+                    seen_ids.add(id(p))
+                    all_policy.append(p)
+            for p in m_list:
+                if id(p) not in seen_ids:
+                    seen_ids.add(id(p))
+                    all_mtp.append(p)
+        stats_sub = sub_opts[0] if sub_opts else optimizer
+        policy_norm, mtp_norm = clip_grads_grouped(
+            all_policy,
+            all_mtp,
+            max_norm=clip_grad,
+            sub_opt=stats_sub,
+        )
+        # If MTP grad is non-finite while policy is finite, zero MTP grads so
+        # NaN/Inf cannot poison MTP weights while policy still updates cleanly.
+        if not math.isfinite(mtp_norm):
+            logger.warning(
+                "[T41-MTP-CLIP] Non-finite mtp_norm=%s; zeroing MTP grads for this step.",
                 mtp_norm,
-                clip_grad,
-                len(all_policy),
-                len(all_mtp),
             )
-            # Skip-update & returned grad_norm track ONLY policy_norm (Section 9.5).
-            return policy_norm
-
-        optimizer.clip_grad_norm = _chained_grouped_clip_grad_norm
+            for p in all_mtp:
+                g = _get_param_grad(p)
+                if _has_live_storage(g):
+                    assert g is not None
+                    g.detach().zero_()
+        stats_store["policy_grad_norm"] = policy_norm
+        stats_store["mtp_grad_norm"] = mtp_norm
+        logger.info(
+            "[T41-MTP-CLIP] policy_norm=%.4f mtp_norm=%.4f max_norm=%.2f "
+            "n_policy=%d n_mtp=%d",
+            policy_norm,
+            mtp_norm,
+            clip_grad,
+            len(all_policy),
+            len(all_mtp),
+        )
+        return policy_norm, mtp_norm
 
     for sub_opt in sub_opts:
         sub_opt._areal_mtp_opt_stats = stats_store
 
-        # 1b. Also patch sub_opt.clip_grad_norm for non-Chained single optimizers.
-        if cfg.grad_clip_mode == "grouped" and not is_chained and hasattr(sub_opt, "clip_grad_norm"):
-            orig_clip = sub_opt.clip_grad_norm
-
-            @wraps(orig_clip)
-            def _grouped_clip_grad_norm(clip_grad: float, *args, _sub=sub_opt, **kwargs):
-                del args, kwargs
-                policy_params, mtp_params = _split_main_params(_sub, mtp_param_ids)
-                policy_norm, mtp_norm = clip_grads_grouped(
-                    policy_params,
-                    mtp_params,
-                    max_norm=clip_grad,
-                    sub_opt=_sub,
-                )
-                stats_store["policy_grad_norm"] = policy_norm
-                stats_store["mtp_grad_norm"] = mtp_norm
-                logger.info(
-                    "[T41-MTP-CLIP] policy_norm=%.4f mtp_norm=%.4f max_norm=%.2f "
-                    "n_policy=%d n_mtp=%d",
-                    policy_norm,
-                    mtp_norm,
-                    clip_grad,
-                    len(policy_params),
-                    len(mtp_params),
-                )
-                return policy_norm
-
-            sub_opt.clip_grad_norm = _grouped_clip_grad_norm
-
-        # 2. Legacy post-step displacement rescaling (disabled when mtp_lr param_group is active).
+        # Legacy post-step displacement rescaling (disabled when mtp_lr param_group is active).
         if use_displacement_rescaler:
             rescaler = MtpDisplacementRescaler(
                 sub_opt,
@@ -955,7 +926,7 @@ def install_mtp_optimizer_patches(
             orig_step = getattr(sub_opt, step_attr)
 
             @wraps(orig_step)
-            def _wrapped_step(*args, _orig=orig_step, _rescaler=rescaler, **kwargs):
+            def _wrapped_sub_step(*args, _orig=orig_step, _rescaler=rescaler, **kwargs):
                 _rescaler.capture_snapshot()
                 result = _orig(*args, **kwargs)
                 if isinstance(result, tuple):
@@ -968,7 +939,57 @@ def install_mtp_optimizer_patches(
                 stats_store["mtp_param_delta"] = delta
                 return result
 
-            setattr(sub_opt, step_attr, _wrapped_step)
+            setattr(sub_opt, step_attr, _wrapped_sub_step)
+
+    # 1. Grouped gradient clipping: patch optimizer.step() directly!
+    # In Megatron-Core (optimizer.py:ChainedOptimizer.step), clipping is inlined
+    # via get_grad_norm() + clip_grad_by_total_norm_fp32() inside step() and
+    # NEVER invokes clip_grad_norm(). Wrapping step() with prepare_grads() ->
+    # grouped clip -> step_with_ready_grads() intercepts the real hot path.
+    if cfg.grad_clip_mode == "grouped":
+        if hasattr(optimizer, "prepare_grads") and hasattr(
+            optimizer, "step_with_ready_grads"
+        ):
+            orig_opt_step = optimizer.step
+
+            @wraps(orig_opt_step)
+            @torch.no_grad()
+            def _grouped_optimizer_step(*args, **kwargs):
+                del args, kwargs
+                found_inf = optimizer.prepare_grads()
+                if found_inf:
+                    return False, None, None
+
+                opt_cfg = getattr(optimizer, "config", None) or (
+                    getattr(sub_opts[0], "config", None) if sub_opts else None
+                )
+                clip_grad = float(getattr(opt_cfg, "clip_grad", 0.0) or 0.0)
+                policy_norm, _ = _run_grouped_clip(clip_grad)
+
+                # Skip-update checks ONLY policy_norm (Section 9.5).
+                if not math.isfinite(policy_norm):
+                    return False, policy_norm, None
+
+                num_zeros = (
+                    optimizer.count_zeros()
+                    if getattr(opt_cfg, "log_num_zeros_in_grad", False)
+                    and hasattr(optimizer, "count_zeros")
+                    else None
+                )
+                update_successful = optimizer.step_with_ready_grads()
+                return update_successful, policy_norm, num_zeros
+
+            optimizer.step = _grouped_optimizer_step
+        elif hasattr(optimizer, "clip_grad_norm"):
+            orig_outer_clip = optimizer.clip_grad_norm
+
+            @wraps(orig_outer_clip)
+            def _fallback_grouped_clip(clip_grad: float, *args, **kwargs):
+                del args, kwargs
+                policy_norm, _ = _run_grouped_clip(clip_grad)
+                return policy_norm
+
+            optimizer.clip_grad_norm = _fallback_grouped_clip
 
     optimizer._areal_mtp_opt_patched = True
     logger.info(
