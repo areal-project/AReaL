@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import dataclasses
 import logging
+import os
 import types
 from collections.abc import Callable, Iterator
 from typing import TYPE_CHECKING, Any
@@ -18,9 +19,36 @@ import torch
 import torch.distributed as dist
 
 from areal.engine.core.model import is_qwen4_model
+from areal.utils import logging as areal_logging
 
 if TYPE_CHECKING:
     from transformers import PretrainedConfig
+
+logger = areal_logging.getLogger("MCoreBridgeAdapter")
+
+MEGATRON_ATTENTION_BACKEND_ENV = "AREAL_MEGATRON_ATTENTION_BACKEND"
+_VALID_ATTENTION_BACKENDS = ("auto", "flash", "fused", "unfused", "local")
+
+
+def resolve_attention_backend_from_env() -> Any | None:
+    """Resolve optional Megatron ``AttnBackend`` override from environment."""
+    raw = os.environ.get(MEGATRON_ATTENTION_BACKEND_ENV)
+    if raw is None or not raw.strip():
+        return None
+    name = raw.strip().lower()
+    if name not in _VALID_ATTENTION_BACKENDS:
+        raise ValueError(
+            f"Unsupported {MEGATRON_ATTENTION_BACKEND_ENV}={raw!r}; "
+            f"expected one of {_VALID_ATTENTION_BACKENDS}."
+        )
+    from megatron.core.transformer.enums import AttnBackend
+
+    backend = getattr(AttnBackend, name, None)
+    if backend is None:
+        raise ValueError(
+            f"Installed megatron.core AttnBackend does not support {name!r}."
+        )
+    return backend
 
 
 def _validate_config_fields(config_cls: type, config_kwargs: dict[str, Any]) -> None:
@@ -251,6 +279,18 @@ class MCoreBridgeAdapter:
             config_kwargs["apply_rope_fusion"] = False
         if transformer_config_overrides:
             config_kwargs.update(transformer_config_overrides)
+        if not (
+            transformer_config_overrides
+            and "attention_backend" in transformer_config_overrides
+        ):
+            env_attention_backend = resolve_attention_backend_from_env()
+            if env_attention_backend is not None:
+                config_kwargs["attention_backend"] = env_attention_backend
+                logger.info(
+                    "Overriding Megatron attention_backend to %s via %s.",
+                    env_attention_backend,
+                    MEGATRON_ATTENTION_BACKEND_ENV,
+                )
         if (
             is_qwen4_model(self.hf_config.model_type)
             and config_kwargs["apply_rope_fusion"]
