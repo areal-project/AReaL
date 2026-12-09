@@ -477,3 +477,6 @@ def test_qwen4_example_configs_enable_moe_permute_fusion():
     ):
         cfg = yaml.safe_load((repo_root / rel).read_text(encoding="utf-8"))
         assert cfg["actor"]["megatron"]["moe_permute_fusion"] is True
+        assert cfg["sglang"]["kv_cache_dtype"] == "bfloat16"
+        env_vars = cfg["actor"]["scheduling_spec"][0]["env_vars"]
+        assert env_vars["AREAL_DISABLE_QWEN4_KV_FP4_QUANT"] == "1"
