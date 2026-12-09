@@ -70,6 +70,7 @@ from areal.experimental.openai.types import InteractionWithTokenLogpReward
 from areal.infra.processor_cache import ProcessorCallCache, run_processor_call
 from areal.infra.utils.concurrent import get_executor
 from areal.utils import logging
+from areal.utils.environ import get_int_env_var
 from areal.utils.hf_utils import apply_chat_template
 from areal.utils.qwen_image_features import (
     with_qwen_cpu_token_validation,
@@ -79,6 +80,7 @@ from areal.utils.qwen_vl_image import (
     prepare_sglang_qwen_images,
     sglang_image_alignment_enabled,
     sglang_qwen_image_kwargs,
+    sglang_qwen_image_resize_settings,
 )
 
 if TYPE_CHECKING:
@@ -273,9 +275,13 @@ def _process_multimodal_prompt(
     text_processor, prompt_text, restore_ids = protect_vision_tokens(
         processor, tokenizer, messages, tools, chat_template_kwargs, prompt_text
     )
-    text_processor = with_qwen_image_feature_cache(
-        text_processor, wire_image_data, processor_cache
-    )
+    if wire_image_data is not None:
+        resize_settings = sglang_qwen_image_resize_settings()
+        text_processor = with_qwen_image_feature_cache(
+            text_processor,
+            [(resize_settings, encoded_image) for encoded_image in wire_image_data],
+            processor_cache,
+        )
     if image_kwargs is not None:
         text_processor = with_qwen_cpu_token_validation(text_processor)
     processed = text_processor(
@@ -957,7 +963,7 @@ async def _prepare_prompt(
                 )
             return prompt
 
-        image_workers = int(os.environ.get("AREAL_PROXY_IMAGE_WORKERS", "0"))
+        image_workers = get_int_env_var("AREAL_PROXY_IMAGE_WORKERS", 0)
         executor = (
             get_executor("openai_images", max_workers=image_workers)
             if image_workers > 0
@@ -969,12 +975,7 @@ async def _prepare_prompt(
             cache_key = processor_cache.make_key(
                 "openai_multimodal",
                 align_sglang_images,
-                (
-                    os.environ.get("SGLANG_VLM_QWEN_LIMIT_PIXEL", "false"),
-                    os.environ.get("SGLANG_RESIZE_RESAMPLE", ""),
-                )
-                if align_sglang_images
-                else None,
+                sglang_qwen_image_resize_settings() if align_sglang_images else None,
                 id(processor),
                 id(tokenizer),
                 tokenizer_messages,

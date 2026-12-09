@@ -65,6 +65,19 @@ python -c 'import os; from areal.engine.sglang_model_patches import apply_model_
 
 将处理后的 SGLang 包打入只读镜像；启动时会校验两个文件，不会再次写入。同时需确保 SGLang 的 tokenizer worker 能导入 AReaL 处理器包。
 
+### 图片预处理性能
+
+启动 Proxy 或 SGLang worker 前，按需设置以下环境变量。
+
+| 变量                                | 默认值  | 作用范围                                                                                                                                                                                                                                          |
+| ----------------------------------- | ------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `AREAL_PROXY_IMAGE_WORKERS`         | `0`     | 正整数指定每个 Proxy 进程的独立图片预处理线程池大小。设为 0 或留空时使用默认 executor。                                                                                                                                                           |
+| `AREAL_VLM_CACHE_IMAGE_FEATURES`    | `false` | 在 Proxy 侧启用，要求开启 SGLang 图片对齐并使用 rollout group 的 processor cache。对使用 HF torchvision 图片处理器的 Qwen3-VL/Qwen3.5 模型，跨轮复用 CPU 上的 `pixel_values` 和 `image_grid_thw`。每个 Proxy 进程内每组的特征缓存上限为 128 MiB。 |
+| `AREAL_SGLANG_CACHE_DECODED_IMAGES` | `false` | 在 SGLang 服务端启用，要求加载 AReaL Qwen 外部处理器。走原有内联 RGB 加载路径时，复用已解码的图片。每个处理器进程的缓存上限为 128 MiB。                                                                                                           |
+
+如果所用 SGLang 版本支持 `--mm-preprocess-cache-size-mb`，可以用它单独配置原生多媒体预处理缓存容量。走原生 media artifact
+路径的请求会绕过 AReaL 内联 RGB 缓存。
+
 ## 与 RolloutWorkflow 的关系
 
 代理工作流不是单独的抽象——它们通过 `OpenAIProxyWorkflow` 自动包装为 `RolloutWorkflow`：

@@ -391,3 +391,46 @@ async def test_changed_text_prompt_reuses_decoded_history(
         rtol=0,
         atol=0,
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("value", "expected_workers"), [("", None), ("  ", None), ("2", 2)]
+)
+async def test_proxy_image_worker_environment(
+    monkeypatch, processor, value, expected_workers
+):
+    monkeypatch.setenv("AREAL_PROXY_IMAGE_WORKERS", value)
+    buffer = BytesIO()
+    Image.new("RGB", (64, 64), "red").save(buffer, format="PNG")
+    with (
+        patch(
+            "areal.experimental.openai.client.apply_chat_template",
+            return_value="prompt",
+        ),
+        patch("areal.experimental.openai.client.get_executor") as executor,
+        patch("areal.experimental.openai.client.run_processor_call") as run,
+    ):
+
+        async def run_inline(call, pool):
+            return call()
+
+        run.side_effect = run_inline
+        await _prepare_prompt(
+            processor=processor,
+            tokenizer=SimpleNamespace(eos_token_id=2),
+            tokenizer_messages=[],
+            concat_messages=[],
+            image_data=[base64.b64encode(buffer.getvalue()).decode()],
+            parent=None,
+            chat_template_type="hf",
+            tools=None,
+            extra_body={},
+        )
+
+    if expected_workers is None:
+        executor.assert_not_called()
+        assert run.await_args.args[1] is None
+    else:
+        executor.assert_called_once_with("openai_images", max_workers=expected_workers)
+        assert run.await_args.args[1] is executor.return_value
