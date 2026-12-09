@@ -81,6 +81,28 @@ The output includes summary metrics, per-episode records and the deployment time
 Search latency advances the simulation clock while the previous layout continues to
 serve and train.
 
+## Retained Actor workers
+
+Run the Megatron benchmark on one node with eight visible GPUs and a dense BF16
+checkpoint supported by Megatron-Bridge.
+
+```bash
+python -m benchmark.elastic.run_actor_resize --model "$MODEL_PATH" --output results/actor-resize
+```
+
+The benchmark loads a `DP2×TP2` Actor, then starts four additional workers on demand. It
+preserves the original model objects and TP groups, creates the expanded DP groups, and
+copies weights into the joining workers. Both directions repartition the distributed
+Adam state over NCCL. Scale-in retains the original four workers and releases the four
+added workers. Joining workers reuse compilation artifacts created by the source group.
+
+`result.json` records launch and switch timings, bytes sent and copied locally, and the
+duration of each first update after resizing. Per-rank receipts record optimizer
+progress. The benchmark uses synthetic gradients with native Megatron optimizer
+collectives. Its two bootstrap process groups stay separate. Online PPO, AWEX
+publication, and checkpoint save/restore require integration with the online training
+service's global ranks.
+
 ## Plotting
 
 The plotting script uses Matplotlib and Pillow to render the Autoscaling dashboard from
