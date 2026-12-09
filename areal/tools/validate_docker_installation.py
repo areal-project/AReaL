@@ -36,7 +36,7 @@ class DockerInstallationValidator(BaseInstallationValidator):
         "grouped_gemm": ["grouped_gemm"],
         "apex": ["apex.optimizers", "apex.normalization"],
         "transformer_engine": ["transformer_engine.pytorch"],
-        "flash_attn_3": ["flash_attn_3"],
+        "flash_attn_3": ["flash_attn_3", "flash_attn_interface"],
         "vllm": ["vllm._C"],
         "sglang": ["sgl_kernel", "sgl_kernel.flash_attn"],
         "megatron-core": [
@@ -100,6 +100,7 @@ class DockerInstallationValidator(BaseInstallationValidator):
         if has_sglang:
             self.add_additional_package("flash-attn-4", ">=4.0.0b18", required=True)
             self.add_additional_package("flash-attn", ">=2.8.3", required=True)
+            self.add_additional_package("flash_attn_3", ">=3.0.0", required=True)
             self.CRITICAL_PACKAGES = {*self.CRITICAL_PACKAGES, "flash-attn-4"}
         elif has_vllm:
             # The vLLM Dockerfile installs the Flash Attention 2 wheel.
@@ -248,6 +249,7 @@ class DockerInstallationValidator(BaseInstallationValidator):
         # Test flash_attn_3 if available
         try:
             import flash_attn_3  # noqa: F401
+            import flash_attn_interface  # noqa: F401
 
             print("✓ Flash Attention 3 (Hopper) imported successfully")
         except ImportError:

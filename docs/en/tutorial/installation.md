@@ -127,20 +127,22 @@ uv pip install -r pyproject.vllm.toml --extra cuda
 #### Flash Attention Pre-built Wheels
 
 SGLang 0.5.20 (the default `pyproject.toml`) uses **torch 2.13 / CUDA 13** and resolves
-Flash Attention 4 (`flash-attn-4`) through the lockfile. Because no pre-built classic
-Flash Attention 2 wheels exist yet for `torch 2.13 + CUDA 13`, the SGLang Docker image
-also builds `flash-attn` v2 (`v2.8.3.post2`, with `flash_attn/cute` omitted to preserve
-`flash-attn-4`) from source so Hugging Face / FSDP `attn_impl="flash_attention_2"` works
-out of the box. For a custom non-Docker install, install the locked dependencies first:
+Flash Attention 4 (`flash-attn-4`) through the lockfile. The SGLang Docker image also
+installs pre-built Flash Attention 2 (`flash-attn` 2.8.3, omitting `flash_attn/cute` so
+`flash-attn-4` stays intact) and Flash Attention 3 (`flash-attn-3` 3.0.0) wheels from
+`mjun0812/flash-attention-prebuild-wheels` (`v0.9.47`), so `flash_attention_2`,
+`flash_attention_3`, and `flash_attention_4` all work out of the box.
+
+For a custom non-Docker SGLang install on torch 2.13 / CUDA 13, install the locked
+dependencies first and then add the pre-built FA2 / FA3 wheels with `--no-deps`:
 
 ```bash
 uv sync --extra cuda
+# Python 3.12 (add FA2 and FA3 alongside locked FA4)
+uv pip install --no-deps \
+  "https://github.com/mjun0812/flash-attention-prebuild-wheels/releases/download/v0.9.47/flash_attn-2.8.3+cu130torch2.13-cp312-cp312-linux_x86_64.whl" \
+  "https://github.com/mjun0812/flash-attention-prebuild-wheels/releases/download/v0.9.47/flash_attn_3-3.0.0+cu130torch2.13gite2743ab-cp39-abi3-linux_x86_64.whl"
 ```
-
-If you need `attn_impl="flash_attention_2"` outside Docker on torch 2.13 / CUDA 13,
-either build `flash-attn` v2 from source following the
-[Dockerfile](https://github.com/areal-project/AReaL/blob/main/Dockerfile) or select
-another attention backend (such as `sdpa`).
 
 For the separate vLLM environment, Flash Attention v2 wheels are linked against a
 specific PyTorch version at compile time. Install a matching pre-built wheel before
@@ -217,7 +219,7 @@ fused Adam kernel), install them manually after running `uv sync --extra cuda`:
 | grouped_gemm      | MoE model support in Megatron            | `uv pip install --no-build-isolation git+https://github.com/fanshiqing/grouped_gemm@v1.1.4`                                                                       |
 | NVIDIA apex       | Fused Adam, etc. in Megatron             | `NVCC_APPEND_FLAGS="--threads 4" APEX_PARALLEL_BUILD=8 APEX_CPP_EXT=1 APEX_CUDA_EXT=1 uv pip install --no-build-isolation git+https://github.com/NVIDIA/apex.git` |
 | TransformerEngine | FP8 training, optimized GEMM in Megatron | `uv pip install --no-build-isolation git+https://github.com/NVIDIA/TransformerEngine.git@stable`                                                                  |
-| flash-attn-3      | Flash Attention v3 (Hopper)              | Built from source, see [Dockerfile](https://github.com/areal-project/AReaL/blob/main/Dockerfile)                                                                  |
+| flash-attn-3      | Flash Attention v3 (Ampere / Hopper)     | Pre-built wheel, see [Dockerfile](https://github.com/areal-project/AReaL/blob/main/Dockerfile)                                                                    |
 
 **Important**: These packages require `--no-build-isolation` because they need access to
 the already-installed PyTorch for CUDA compilation. Install PyTorch first via

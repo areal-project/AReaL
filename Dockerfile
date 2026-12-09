@@ -351,8 +351,6 @@ FROM sglang-inference AS sglang-runtime
 ARG MAX_JOBS=32
 ARG NVCC_THREADS=4
 ARG APEX_PARALLEL_BUILD=8
-ARG FLASH_ATTN_CUDA_ARCHS="80;90"
-ARG FLASH_ATTN_MAX_JOBS=""
 
 ENV NVTE_WITH_USERBUFFERS=1 \
     NVTE_FRAMEWORK=pytorch \
@@ -429,23 +427,40 @@ RUN git clone https://github.com/Dao-AILab/causal-conv1d -b v1.6.0 /causal-conv1
     && uv pip install . --no-build-isolation --no-cache-dir \
     && rm -rf /causal-conv1d
 
-# Build classic Flash Attention 2 from source for Torch 2.13 / CUDA 13 (no prebuilt
-# cu13+torch2.13 wheels are published yet). Remove flash_attn/cute before building so
-# flash-attn-4's CuTe package installed from uv.lock is preserved intact.
-# When FLASH_ATTN_MAX_JOBS is empty, flash-attn's setup.py auto-sizes MAX_JOBS from
-# available RAM (~9 GB per job) to avoid OOM kills under CUDA 13 compilation.
-RUN git clone --depth 1 --branch v2.8.3.post2 https://github.com/Dao-AILab/flash-attention.git /flash-attn \
-    && cd /flash-attn \
-    && git submodule update --init --recursive csrc/cutlass \
-    && rm -rf flash_attn/cute \
-    && FLASH_ATTENTION_FORCE_BUILD=TRUE \
-       FLASH_ATTN_CUDA_ARCHS="${FLASH_ATTN_CUDA_ARCHS}" \
-       MAX_JOBS="${FLASH_ATTN_MAX_JOBS}" \
-       NVCC_THREADS="${NVCC_THREADS}" \
-       uv pip install . --no-build-isolation --no-cache-dir \
-    && rm -rf /flash-attn \
-    && python -c 'import importlib.metadata as m; assert m.version("flash-attn").startswith("2.8.3"); assert m.version("flash-attn-4")' \
-    && test -f "${VIRTUAL_ENV}/lib/python3.12/site-packages/flash_attn/cute/__init__.py"
+# Install pre-built Flash Attention 2 and 3 wheels for Torch 2.13 / CUDA 13
+# alongside flash-attn-4 from uv.lock so FA2, FA3, and FA4 all coexist cleanly.
+# The v0.9.47 FA2 wheel omits flash_attn/cute, preserving flash-attn-4 intact;
+# the FA3 wheel provides top-level flash_attn_interface.py plus flash_attn_3/_C,
+# and we mirror flash_attn_interface.py into flash_attn_3/ for package imports.
+RUN set -ex \
+    && FA_RELEASE="v0.9.47" \
+    && FA2_WHL="flash_attn-2.8.3+cu130torch2.13-cp312-cp312-linux_x86_64.whl" \
+    && FA3_WHL="flash_attn_3-3.0.0+cu130torch2.13gite2743ab-cp39-abi3-linux_x86_64.whl" \
+    && BASE_URL="https://github.com/mjun0812/flash-attention-prebuild-wheels/releases/download/${FA_RELEASE}" \
+    && curl -fSL --retry 3 -o "/tmp/${FA2_WHL}" "${BASE_URL}/${FA2_WHL}" \
+    && curl -fSL --retry 3 -o "/tmp/${FA3_WHL}" "${BASE_URL}/${FA3_WHL}" \
+    && uv pip install --no-deps --no-build-isolation --no-cache-dir \
+       "/tmp/${FA2_WHL}" "/tmp/${FA3_WHL}" \
+    && rm -f "/tmp/${FA2_WHL}" "/tmp/${FA3_WHL}" \
+    && SITE_PKG="${VIRTUAL_ENV}/lib/python3.12/site-packages" \
+    && cp "${SITE_PKG}/flash_attn_interface.py" "${SITE_PKG}/flash_attn_3/flash_attn_interface.py" \
+    && touch "${SITE_PKG}/flash_attn_3/__init__.py" \
+    && python -c 'import importlib.metadata as m, importlib.util as u; \
+        assert m.version("flash-attn").startswith("2.8.3"); \
+        assert m.version("flash-attn-3").startswith("3.0.0"); \
+        assert m.version("flash-attn-4"); \
+        dist_map = m.packages_distributions(); \
+        fa_dists = {p.replace("_", "-") for p in dist_map.get("flash_attn", [])}; \
+        fa3_dists = {p.replace("_", "-") for p in dist_map.get("flash_attn_interface", [])}; \
+        assert {"flash-attn", "flash-attn-4"}.issubset(fa_dists), fa_dists; \
+        assert "flash-attn-3" in fa3_dists, fa3_dists; \
+        assert u.find_spec("flash_attn") is not None; \
+        assert u.find_spec("flash_attn_2_cuda") is not None; \
+        assert u.find_spec("flash_attn_3") is not None; \
+        assert u.find_spec("flash_attn_interface") is not None' \
+    && test -f "${SITE_PKG}/flash_attn/cute/__init__.py" \
+    && test -f "${SITE_PKG}/flash_attn_3/_C.abi3.so" \
+    && test -f "${SITE_PKG}/flash_attn_3/flash_attn_interface.py"
 
 # The clean venv no longer contains the editable AReaL install from the base.
 # Copy the current checkout and install it after compiling CUDA extensions so

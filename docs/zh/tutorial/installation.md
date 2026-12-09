@@ -109,18 +109,22 @@ uv pip install -r pyproject.vllm.toml --extra cuda
 #### Flash Attention 预编译 Wheel
 
 SGLang 0.5.20（默认 `pyproject.toml`）使用 **torch 2.13 / CUDA 13**，并通过锁文件安装 Flash Attention
-4（`flash-attn-4`）。由于目前尚无 `torch 2.13 + CUDA 13` 的经典 Flash Attention 2 预编译 wheel，SGLang
-Docker 镜像会同时从源码编译安装 `flash-attn` v2（`v2.8.3.post2`，构建前移除 `flash_attn/cute` 以完整保留
-`flash-attn-4`），从而开箱支持 Hugging Face / FSDP 默认的 `attn_impl="flash_attention_2"`。在非 Docker
-自定义环境中，先安装锁文件中的依赖：
+4（`flash-attn-4`）。SGLang Docker 镜像还会从
+`mjun0812/flash-attention-prebuild-wheels`（`v0.9.47`） 安装预编译的 Flash Attention
+2（`flash-attn` 2.8.3，不包含 `flash_attn/cute` 以完整保留 `flash-attn-4`）和 Flash Attention
+3（`flash-attn-3` 3.0.0）wheel，从而开箱同时支持 `flash_attention_2`、`flash_attention_3` 和
+`flash_attention_4`。
+
+在非 Docker 的 torch 2.13 / CUDA 13 环境中，先安装锁文件中的依赖，再使用 `--no-deps` 安装对应的预编译 FA2 / FA3
+wheel：
 
 ```bash
 uv sync --extra cuda
+# Python 3.12（在锁定的 FA4 基础上补充安装 FA2 和 FA3）
+uv pip install --no-deps \
+  "https://github.com/mjun0812/flash-attention-prebuild-wheels/releases/download/v0.9.47/flash_attn-2.8.3+cu130torch2.13-cp312-cp312-linux_x86_64.whl" \
+  "https://github.com/mjun0812/flash-attention-prebuild-wheels/releases/download/v0.9.47/flash_attn_3-3.0.0+cu130torch2.13gite2743ab-cp39-abi3-linux_x86_64.whl"
 ```
-
-如果在非 Docker 的 torch 2.13 / CUDA 13 环境下需要 `attn_impl="flash_attention_2"`，请参考
-[Dockerfile](https://github.com/areal-project/AReaL/blob/main/Dockerfile) 从源码构建
-`flash-attn` v2，或改用其他注意力后端（如 `sdpa`）。
 
 独立的 vLLM 环境使用 Flash Attention v2。其 wheel 在编译时与特定 PyTorch 版本绑定。为避免从源码编译， 请在运行 `uv sync`
 **之前**安装对应的预编译 wheel。将 `cpXYZ` 替换为 Python 版本（3.11 对应 `cp311`， 3.12 对应 `cp312`）。
@@ -180,12 +184,12 @@ actor:
 Docker 镜像包含 `pyproject.toml` 中没有的额外编译包。这些包需要 CUDA，必须从源码编译。如果使用自定义环境（非
 Docker）且需要这些包的优化（例如 FP8 训练、融合 Adam 内核），请在运行 `uv sync --extra cuda` 后手动安装：
 
-| 包                | 用途                              | 安装命令                                                                                                                                                          |
-| ----------------- | --------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| grouped_gemm      | Megatron 中的 MoE 模型支持        | `uv pip install --no-build-isolation git+https://github.com/fanshiqing/grouped_gemm@v1.1.4`                                                                       |
-| NVIDIA apex       | Megatron 中的融合 Adam 等         | `NVCC_APPEND_FLAGS="--threads 4" APEX_PARALLEL_BUILD=8 APEX_CPP_EXT=1 APEX_CUDA_EXT=1 uv pip install --no-build-isolation git+https://github.com/NVIDIA/apex.git` |
-| TransformerEngine | Megatron 中的 FP8 训练、优化 GEMM | `uv pip install --no-build-isolation git+https://github.com/NVIDIA/TransformerEngine.git@stable`                                                                  |
-| flash-attn-3      | Flash Attention v3（Hopper）      | 从源码构建，请参阅 [Dockerfile](https://github.com/areal-project/AReaL/blob/main/Dockerfile)                                                                      |
+| 包                | 用途                                  | 安装命令                                                                                                                                                          |
+| ----------------- | ------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| grouped_gemm      | Megatron 中的 MoE 模型支持            | `uv pip install --no-build-isolation git+https://github.com/fanshiqing/grouped_gemm@v1.1.4`                                                                       |
+| NVIDIA apex       | Megatron 中的融合 Adam 等             | `NVCC_APPEND_FLAGS="--threads 4" APEX_PARALLEL_BUILD=8 APEX_CPP_EXT=1 APEX_CUDA_EXT=1 uv pip install --no-build-isolation git+https://github.com/NVIDIA/apex.git` |
+| TransformerEngine | Megatron 中的 FP8 训练、优化 GEMM     | `uv pip install --no-build-isolation git+https://github.com/NVIDIA/TransformerEngine.git@stable`                                                                  |
+| flash-attn-3      | Flash Attention v3（Ampere / Hopper） | 预编译 wheel，请参阅 [Dockerfile](https://github.com/areal-project/AReaL/blob/main/Dockerfile)                                                                    |
 
 **重要**：这些包需要 `--no-build-isolation`，因为它们需要访问已安装的 PyTorch 进行 CUDA 编译。先通过
 `uv sync --extra cuda` 安装 PyTorch，然后再尝试安装这些包。
