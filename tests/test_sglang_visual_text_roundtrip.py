@@ -3,6 +3,7 @@
 
 import asyncio
 import base64
+import contextlib
 import os
 import pickle
 from io import BytesIO
@@ -27,7 +28,6 @@ def qwen_runtime():
     if not path:
         pytest.skip("Set AREAL_TEST_QWEN_MODEL_PATH to the local native Qwen model")
     pytest.importorskip("sglang.srt.multimodal.processors.qwen_vl")
-    from sglang.srt import server_args
     from sglang.srt.multimodal.processors import base_processor
     from transformers import AutoConfig, AutoProcessor
 
@@ -36,7 +36,7 @@ def qwen_runtime():
     hf = AutoProcessor.from_pretrained(path, local_files_only=True, use_fast=True)
     sg_hf = AutoProcessor.from_pretrained(path, local_files_only=True, use_fast=True)
     config = AutoConfig.from_pretrained(path, local_files_only=True)
-    args = SimpleNamespace(
+    args_kwargs = dict(
         model_path=path,
         device="cpu",
         mm_feature_transport="cpu",
@@ -51,9 +51,20 @@ def qwen_runtime():
         skip_tokenizer_init=False,
         rl_on_policy_target=None,
     )
-    with pytest.MonkeyPatch.context() as patch:
-        patch.setattr(server_args, "_global_server_args", args)
+    with contextlib.ExitStack() as stack:
+        patch = stack.enter_context(pytest.MonkeyPatch.context())
         patch.setattr(base_processor, "_is_cpu", True)
+        try:
+            from sglang.srt.runtime_context import get_context
+        except ImportError:
+            from sglang.srt import server_args
+
+            args = SimpleNamespace(**args_kwargs)
+            patch.setattr(server_args, "_global_server_args", args)
+        else:
+            args = stack.enter_context(
+                get_context().override_server_args(**args_kwargs)
+            )
         processor = AReaLQwenImageProcessor(
             config, args, sg_hf, transport_mode="default", skip_mm_pool=True
         )
