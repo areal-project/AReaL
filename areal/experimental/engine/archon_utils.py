@@ -17,10 +17,12 @@ from torch.distributed.pipelining.schedules import (
 from transformers import (
     PretrainedConfig,
     get_constant_schedule_with_warmup,
-    get_linear_schedule_with_warmup,
 )
 
-from areal.engine.fsdp_utils import get_cosine_schedule_with_warmup
+from areal.engine.fsdp_utils import (
+    get_cosine_schedule_with_warmup,
+    get_linear_schedule_with_warmup,
+)
 from areal.experimental.models.archon.activation_checkpoint import (
     ActivationCheckpointConfig,
 )
@@ -91,6 +93,7 @@ def create_lr_scheduler(
             optimizer,
             num_warmup_steps,
             total_train_steps,
+            min_lr_ratio=optimizer_config.min_lr_ratio,
         )
     elif optimizer_config.lr_scheduler_type == "constant":
         return get_constant_schedule_with_warmup(
