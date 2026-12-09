@@ -124,6 +124,9 @@ actor:
       env_vars:
         PYTORCH_ALLOC_CONF: "expandable_segments:True"
         PLE_CPU_OFFLOAD: "0"
+        # Disable SGLang 1.0's forced FP4 KV fake-quantization on Qwen4 full-attention
+        # layers so SGLang K/V stays in native BF16 and matches Megatron training.
+        AREAL_DISABLE_QWEN4_KV_FP4_QUANT: "1"
 
 ref:
   backend: ${actor.backend}
@@ -152,6 +155,9 @@ sglang:
   random_seed: ${seed}
   skip_tokenizer_init: true
   dtype: ${actor.dtype}
+  # Keep KV cache in BF16 (SGLang 1.0 defaults to fp4_e4m3_block16 on Blackwell
+  # when kv_cache_dtype=auto), paired with AREAL_DISABLE_QWEN4_KV_FP4_QUANT=1.
+  kv_cache_dtype: bfloat16
   max_running_requests: 64
   context_length: 32768
   mem_fraction_static: 0.8
