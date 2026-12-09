@@ -12,22 +12,18 @@ on:
         type: string
         default: 'dev'
       variant:
-        description: 'Image variant to use'
+        description: 'Image variant to test'
         required: false
         type: choice
         options:
+          - both
           - sglang
           - vllm
-        default: 'sglang'
+        default: 'both'
 
 concurrency:
   group: nightly-ci-${{ github.ref }}
   cancel-in-progress: true
-
-env:
-  GCP_PROJECT_ID: ${{ secrets.GCP_PROJECT_ID }}
-  RUNNER_VERSION: '2.332.0'
-  GCP_OS_IMAGE: areal-cicd-test-20261008-454
 
 jobs:
   guard:
@@ -48,357 +44,21 @@ jobs:
               core.setFailed(`User ${context.actor} has '${permission}' permission; admin required for manual dispatch.`);
             }
 
-  provision-runner:
-    name: Provision GCP runner
+  run-ci:
+    name: Run AReaL CI
     needs: guard
-    runs-on: ubuntu-latest
-    outputs:
-      zone: ${{ steps.create-instance.outputs.zone }}
-    env:
-      CONTAINER_IMAGE: ghcr.io/areal-project/areal-runtime:${{ inputs.image_tag || 'dev' }}-${{ inputs.variant || 'sglang' }}
-      RUNNER_LABELS: areal-nightly-run-${{ github.run_id }}-${{ github.run_attempt }}
-    steps:
-      - name: Set instance variables
-        id: vars
-        run: |
-          echo "instance_name=areal-nightly-${{ github.run_id }}-${{ github.run_attempt }}" >> "$GITHUB_OUTPUT"
-
-      - name: Authenticate to Google Cloud
-        uses: google-github-actions/auth@v3
-        with:
-          credentials_json: ${{ secrets.GCP_SERVICE_ACCOUNT_KEY }}
-
-      - name: Set up Google Cloud SDK
-        uses: google-github-actions/setup-gcloud@v3
-
-      - name: Render startup script
-        env:
-          RUNNER_VERSION: ${{ env.RUNNER_VERSION }}
-        run: |
-          cat <<'EOF' > startup-script.template
-          #!/bin/bash
-          set -euo pipefail
-
-          exec > >(tee /var/log/github-runner-startup.log) 2>&1
-
-          RUNNER_VERSION="__RUNNER_VERSION__"
-          CONTAINER_NAME="areal-cicd"
-          CONTAINER_IMAGE="__CONTAINER_IMAGE__"
-          RUNNER_DIR="/opt/actions-runner"
-
-          if ! docker ps --format '{{.Names}}' | grep -qx "$CONTAINER_NAME"; then
-            docker run --name "$CONTAINER_NAME" -d -it \
-              -e LC_ALL=C.UTF-8 \
-              -e LANG=C.UTF-8 \
-              --ulimit nofile=1048576:1048576 \
-              --shm-size="58205394001.92b" \
-              --runtime=nvidia \
-              --gpus all \
-              --net=host \
-              --cap-add=SYS_ADMIN \
-              --device=/dev/fuse \
-              --security-opt=apparmor:unconfined \
-              -v /storage:/storage \
-              --entrypoint=/bin/bash \
-              "$CONTAINER_IMAGE" \
-              -lc "trap : TERM INT; sleep infinity & wait"
-          fi
-
-          docker exec -i -e RUNNER_VERSION="$RUNNER_VERSION" "$CONTAINER_NAME" bash -s <<'INNER_EOF'
-          set -euo pipefail
-          RUNNER_DIR="/opt/actions-runner"
-          METADATA_URL="http://metadata.google.internal/computeMetadata/v1/instance/attributes"
-          METADATA_HEADER="Metadata-Flavor: Google"
-
-          REPO=$(curl -fsSL -H "$METADATA_HEADER" "$METADATA_URL/repo")
-          LABELS=$(curl -fsSL -H "$METADATA_HEADER" "$METADATA_URL/runner_labels")
-
-          apt-get update
-          apt-get install -y sudo
-
-          if ! id runner >/dev/null 2>&1; then
-            useradd --home-dir "${RUNNER_DIR}" --create-home --shell /bin/bash runner
-          fi
-
-          cd "${RUNNER_DIR}"
-
-          curl -sSLO "https://github.com/actions/runner/releases/download/v${RUNNER_VERSION}/actions-runner-linux-x64-${RUNNER_VERSION}.tar.gz"
-          tar xzf "actions-runner-linux-x64-${RUNNER_VERSION}.tar.gz"
-          chown -R runner:runner "${RUNNER_DIR}"
-
-          # Wait for the workflow to inject a fresh registration token after VM
-          # creation so long GCP zone stockout retries cannot exhaust its 1h TTL.
-          TOKEN=""
-          for _ in $(seq 1 150); do
-            TOKEN=$(curl -fsSL -H "$METADATA_HEADER" "$METADATA_URL/runner_token" 2>/dev/null || true)
-            if [ -n "$TOKEN" ]; then
-              break
-            fi
-            sleep 2
-          done
-          if [ -z "$TOKEN" ]; then
-            echo "ERROR: Timed out waiting for runner_token instance metadata." >&2
-            exit 1
-          fi
-
-          sudo -u runner ./config.sh \
-            --url "https://github.com/${REPO}" \
-            --token "${TOKEN}" \
-            --labels "${LABELS}" \
-            --unattended \
-            --ephemeral
-
-          sudo -u runner nohup ./run.sh >/opt/actions-runner/runner.log 2>&1 &
-          INNER_EOF
-          EOF
-
-          sed -e "s/__RUNNER_VERSION__/${RUNNER_VERSION}/g" -e "s#__CONTAINER_IMAGE__#${CONTAINER_IMAGE}#g" startup-script.template > startup-script.sh
-          rm startup-script.template
-
-      - name: Create runner instance
-        id: create-instance
-        env:
-          INSTANCE_NAME: ${{ steps.vars.outputs.instance_name }}
-        run: |
-          set -euo pipefail
-          zones=$(gcloud compute machine-types list --project "$GCP_PROJECT_ID" --filter="name=a2-highgpu-2g" --format="value(zone.basename())" | shuf)
-          if [ -z "$zones" ]; then
-            echo "No zones found supporting a2-highgpu-2g." >&2
-            exit 1
-          fi
-
-          for zone in $zones; do
-            echo "Attempting to create instance in $zone..."
-            if gcloud compute instances create "$INSTANCE_NAME" \
-              --project "$GCP_PROJECT_ID" \
-              --zone "$zone" \
-              --machine-type "a2-highgpu-2g" \
-              --image "$GCP_OS_IMAGE" \
-              --boot-disk-size 2000GB \
-              --maintenance-policy TERMINATE \
-              --restart-on-failure \
-              --max-run-duration "9h" \
-              --instance-termination-action DELETE \
-              --scopes "https://www.googleapis.com/auth/cloud-platform" \
-              --metadata "^::^repo=${{ github.repository }}::runner_labels=${RUNNER_LABELS}" \
-              --metadata-from-file startup-script=startup-script.sh
-            then
-              echo "Successfully created instance in $zone."
-              echo "zone=$zone" >> "$GITHUB_OUTPUT"
-              exit 0
-            fi
-            echo "Failed to create instance in $zone, trying next zone." >&2
-          done
-
-          echo "Unable to create instance in any available zone." >&2
-          exit 1
-
-      - name: Fetch GitHub runner token
-        id: runner-token
-        uses: actions/github-script@v8
-        env:
-          GH_PAT: ${{ secrets.GH_PAT }}
-        with:
-          github-token: ${{ secrets.GH_PAT }}
-          script: |
-            const pat = process.env.GH_PAT;
-            if (!pat) {
-              core.setFailed('GH_PAT secret is not configured.');
-              return;
-            }
-
-            const tokenResponse = await github.rest.actions.createRegistrationTokenForRepo({
-              owner: context.repo.owner,
-              repo: context.repo.repo,
-              request: {
-                headers: {
-                  authorization: `token ${pat}`,
-                },
-              },
-            });
-
-            core.setSecret(tokenResponse.data.token);
-            core.setOutput('token', tokenResponse.data.token);
-
-      - name: Inject runner token into instance metadata
-        env:
-          INSTANCE_NAME: ${{ steps.vars.outputs.instance_name }}
-          ZONE: ${{ steps.create-instance.outputs.zone }}
-          TOKEN: ${{ steps.runner-token.outputs.token }}
-        run: |
-          set -euo pipefail
-          printf '%s' "$TOKEN" > runner-token.txt
-          for attempt in 1 2 3; do
-            if gcloud compute instances add-metadata "$INSTANCE_NAME" \
-              --project "$GCP_PROJECT_ID" \
-              --zone "$ZONE" \
-              --metadata-from-file runner_token=runner-token.txt
-            then
-              exit 0
-            fi
-            echo "add-metadata failed (attempt ${attempt}/3), retrying..." >&2
-            sleep 5
-          done
-          echo "Failed to inject runner_token metadata into $INSTANCE_NAME." >&2
-          exit 1
-
-      - name: Remove local runner artifacts
-        if: always()
-        run: rm -f startup-script.sh runner-token.txt
-
-      - name: Wait for runner to register
-        uses: actions/github-script@v8
-        env:
-          INSTANCE_NAME: ${{ steps.vars.outputs.instance_name }}
-          GH_PAT: ${{ secrets.GH_PAT }}
-        with:
-          github-token: ${{ secrets.GH_PAT }}
-          script: |
-            const instanceName = process.env.INSTANCE_NAME;
-            const maxAttempts = 200;
-            const delayMs = 15000;
-
-            const pat = process.env.GH_PAT;
-            if (!pat) {
-              core.setFailed('GH_PAT secret is not configured.');
-              return;
-            }
-
-            const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
-
-            for (let attempt = 1; attempt <= maxAttempts; attempt++) {
-              const response = await github.rest.actions.listSelfHostedRunnersForRepo({
-                owner: context.repo.owner,
-                repo: context.repo.repo,
-                per_page: 100,
-                request: {
-                  headers: {
-                    authorization: `token ${pat}`,
-                  },
-                },
-              });
-
-              const found = response.data.runners.find((runner) => runner.name === instanceName);
-              if (found && found.status === 'online') {
-                core.info(`Runner ${instanceName} is online.`);
-                return;
-              }
-
-              core.info(`Runner ${instanceName} not ready yet (attempt ${attempt}/${maxAttempts}).`);
-              await wait(delayMs);
-            }
-
-            throw new Error(`Timed out waiting for runner ${instanceName} to come online.`);
-
-      - name: Dump VM serial console output on failure
-        if: failure() && steps.create-instance.outputs.zone != ''
-        env:
-          INSTANCE_NAME: ${{ steps.vars.outputs.instance_name }}
-          ZONE: ${{ steps.create-instance.outputs.zone }}
-        run: |
-          echo "=== Last 200 lines of serial port 1 output for ${INSTANCE_NAME} (${ZONE}) ==="
-          gcloud compute instances get-serial-port-output "$INSTANCE_NAME" \
-            --project "$GCP_PROJECT_ID" \
-            --zone "$ZONE" \
-            --port 1 2>&1 | tail -n 200 || true
-
-  nightly-tests:
-    name: Run nightly tests
-    needs: provision-runner
-    runs-on:
-      - self-hosted
-      - "areal-nightly-run-${{ github.run_id }}-${{ github.run_attempt }}"
-    timeout-minutes: 480
-    env:
-      VIRTUAL_ENV: /opt/.venv
-    steps:
-      - uses: actions/checkout@v6
-
-      - name: System info
-        run: |
-          export PATH="/opt/.venv/bin:$PATH"
-          echo "=== GPU info ==="
-          nvidia-smi
-          echo ""
-          echo "=== Python ==="
-          python --version || python3 --version
-          echo ""
-          echo "=== Disk ==="
-          df -h
-          echo ""
-          echo "=== Memory ==="
-          free -h
-
-      - name: Dummy test (placeholder)
-        run: |
-          echo "Nightly CI running on $(hostname) at $(date -u)"
-          echo "TODO: Replace with actual long-running tests"
-          sleep 10
-          echo "Dummy test completed successfully."
-
-  cleanup:
-    name: Tear down GCP runner
-    needs:
-      - guard
-      - provision-runner
-      - nightly-tests
-    if: always() && needs.guard.result == 'success' && needs.provision-runner.result != 'skipped'
-    runs-on: ubuntu-latest
-    steps:
-      - name: Authenticate to Google Cloud
-        uses: google-github-actions/auth@v3
-        with:
-          credentials_json: ${{ secrets.GCP_SERVICE_ACCOUNT_KEY }}
-
-      - name: Set up Google Cloud SDK
-        uses: google-github-actions/setup-gcloud@v3
-
-      - name: Delete runner instance
-        env:
-          INSTANCE_NAME: areal-nightly-${{ github.run_id }}-${{ github.run_attempt }}
-          PROVISIONED_ZONE: ${{ needs.provision-runner.outputs.zone }}
-        run: |
-          set -euo pipefail
-
-          INSTANCE_ZONE="$PROVISIONED_ZONE"
-          if [ -z "$INSTANCE_ZONE" ]; then
-            lookup_ok=false
-            for attempt in 1 2 3; do
-              if INSTANCE_ZONE=$(gcloud compute instances list \
-                --project "$GCP_PROJECT_ID" \
-                --filter="name=$INSTANCE_NAME" \
-                --format="value(zone)"); then
-                lookup_ok=true
-                break
-              fi
-              echo "gcloud lookup failed (attempt ${attempt}/3), retrying..." >&2
-              sleep 5
-            done
-
-            if [ "$lookup_ok" != "true" ]; then
-              echo "Error: Failed to look up zone for $INSTANCE_NAME after 3 attempts; instance may need manual cleanup." >&2
-              exit 1
-            fi
-          fi
-
-          if [ -z "$INSTANCE_ZONE" ]; then
-            echo "Instance $INSTANCE_NAME not found; skipping cleanup."
-            exit 0
-          fi
-
-          if gcloud compute instances describe "$INSTANCE_NAME" --project "$GCP_PROJECT_ID" --zone "$INSTANCE_ZONE" >/dev/null 2>&1; then
-            gcloud compute instances delete "$INSTANCE_NAME" --project "$GCP_PROJECT_ID" --zone "$INSTANCE_ZONE" --quiet
-          else
-            echo "Instance $INSTANCE_NAME already removed."
-          fi
+    uses: ./.github/workflows/test-areal.yml
+    with:
+      image_tag: ${{ inputs.image_tag || 'dev' }}
+      variant: ${{ inputs.variant || 'both' }}
+    secrets: inherit
 
   report:
     name: Report nightly status
     needs:
       - guard
-      - provision-runner
-      - nightly-tests
-    if: always() && needs.guard.result == 'success' && needs.provision-runner.result != 'skipped'
+      - run-ci
+    if: always() && needs.guard.result == 'success' && needs.run-ci.result != 'skipped'
     runs-on: ubuntu-latest
     permissions:
       actions: read
@@ -408,29 +68,27 @@ jobs:
       - name: Create, update, or close tracking issue
         uses: actions/github-script@v8
         env:
-          PROVISION_RESULT: ${{ needs.provision-runner.result }}
-          TESTS_RESULT: ${{ needs.nightly-tests.result }}
+          CI_RESULT: ${{ needs.run-ci.result }}
           IMAGE_TAG: ${{ inputs.image_tag || 'dev' }}
-          VARIANT: ${{ inputs.variant || 'sglang' }}
+          VARIANT: ${{ inputs.variant || 'both' }}
           RUN_ATTEMPT: ${{ github.run_attempt }}
         with:
           script: |
             const { owner, repo } = context.repo;
-            const provisionResult = process.env.PROVISION_RESULT;
-            const testsResult = process.env.TESTS_RESULT;
+            const ciResult = process.env.CI_RESULT;
             const imageTag = process.env.IMAGE_TAG;
             const variant = process.env.VARIANT;
             const runAttempt = Number.parseInt(process.env.RUN_ATTEMPT || '1', 10);
 
-            if (provisionResult === 'cancelled' || testsResult === 'cancelled') {
+            if (ciResult === 'cancelled') {
               core.info('Nightly CI run was cancelled; skipping status report.');
               return;
             }
 
-            const isFailure = provisionResult === 'failure' || testsResult === 'failure';
-            const isSuccess = provisionResult === 'success' && testsResult === 'success';
+            const isFailure = ciResult === 'failure';
+            const isSuccess = ciResult === 'success';
             if (!isFailure && !isSuccess) {
-              core.info(`Unexpected job states (provision=${provisionResult}, tests=${testsResult}); skipping.`);
+              core.info(`Unexpected CI result (${ciResult}); skipping.`);
               return;
             }
 
@@ -460,12 +118,12 @@ jobs:
               }
 
               const recoveryComment = [
-                `### Nightly CI Recovered`,
+                '### Nightly CI Recovered',
                 '',
                 `- **Time (UTC)**: ${timestamp}`,
                 `- **Run**: [#${context.runId}](${runUrl}) (attempt ${runAttempt}, event: \`${context.eventName}\`)`,
                 `- **Commit**: [\`${shortSha}\`](${commitUrl})`,
-                `- **Image**: \`${imageTag}-${variant}\``,
+                `- **Image**: \`${imageTag}\` (variant: \`${variant}\`)`,
                 '',
                 'Closing this tracking issue automatically.',
               ].join('\n');
@@ -512,30 +170,37 @@ jobs:
                 .map(stripTimestamp)
                 .filter((line) => line.trim().length > 0);
 
-              const cleanupIdx = lines.findIndex((line) => line.startsWith('Post job cleanup.'));
+              const cleanupIdx = lines.findIndex(
+                (line) =>
+                  line.startsWith('Post job cleanup.') ||
+                  line.startsWith('##[group]Post Run actions/checkout') ||
+                  line.startsWith('Post Run actions/checkout'),
+              );
               const relevant = cleanupIdx > 0 ? lines.slice(0, cleanupIdx) : lines;
 
-              const errorLines = relevant.filter((line) => line.includes('##[error]'));
-              const tailLines = relevant.slice(-30);
+              const errorLines = relevant.filter(
+                (line) => line.includes('##[error]') || /^(FAILED|ERROR)\s+tests\//.test(line),
+              );
+              const tailLines = relevant.slice(-40);
 
               const parts = [];
               if (errorLines.length > 0) {
-                parts.push('--- Error annotations ---', ...errorLines.slice(-15));
+                parts.push('--- Errors & failed tests ---', ...errorLines.slice(-25));
               }
               parts.push('--- Tail of failed job log ---', ...tailLines);
 
               const text = parts.join('\n').replace(/```/g, '` ` `');
-              return text.length > 3500 ? `... (truncated)\n${text.slice(-3500)}` : text;
+              return text.length > 4500 ? `... (truncated)\n${text.slice(-4500)}` : text;
             };
 
-            const jobsResp = await github.rest.actions.listJobsForWorkflowRunAttempt({
+            const jobs = await github.paginate(github.rest.actions.listJobsForWorkflowRunAttempt, {
               owner,
               repo,
               run_id: context.runId,
               attempt_number: runAttempt,
               per_page: 100,
             });
-            const failedJobs = jobsResp.data.jobs.filter((job) => job.conclusion === 'failure');
+            const failedJobs = jobs.filter((job) => job.conclusion === 'failure');
 
             const failureSections = [];
             for (const job of failedJobs) {
@@ -570,14 +235,13 @@ jobs:
             }
 
             const summaryTable = [
-              `| Field | Value |`,
-              `| --- | --- |`,
+              '| Field | Value |',
+              '| --- | --- |',
               `| **Time (UTC)** | ${timestamp} |`,
               `| **Run** | [#${context.runId}](${runUrl}) (attempt ${runAttempt}, event: \`${context.eventName}\`) |`,
               `| **Commit** | [\`${shortSha}\`](${commitUrl}) |`,
-              `| **Image** | \`${imageTag}-${variant}\` |`,
-              `| **Provision** | \`${provisionResult}\` |`,
-              `| **Tests** | \`${testsResult}\` |`,
+              `| **Image** | \`${imageTag}\` (variant: \`${variant}\`) |`,
+              `| **CI Result** | \`${ciResult}\` |`,
             ].join('\n');
 
             const failureDetails =
