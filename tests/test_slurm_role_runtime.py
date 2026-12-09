@@ -122,7 +122,11 @@ def test_supervision_preserves_python_script_and_env_wrapper(
     if interpreter != "absolute":
         runtime = tmp_path / "runtime"
         runtime.mkdir()
-        (runtime / "python3").symlink_to(sys.executable)
+        wrapper = runtime / "python3"
+        # Use an exec wrapper rather than a bare symlink so PEP 405 virtual
+        # environment activation (pyvenv.cfg next to sys.executable) is preserved.
+        wrapper.write_text(f'#!/bin/sh\nexec {shlex.quote(sys.executable)} "$@"\n')
+        wrapper.chmod(0o755)
         executable = "$WORKER_RUNTIME/python3"
         if interpreter == "quoted_variable":
             executable = '"$WORKER_RUNTIME/python3"'
