@@ -40,6 +40,52 @@ def normalize_rocm_attention_backend(server_args) -> bool:
     return True
 
 
+def normalize_sm8x_attention_backend(server_args) -> bool:
+    """Replace fa3 with triton on CUDA SM8x GPUs with SGLang >= 0.5.20.
+
+    SGLang 0.5.20 precomputes FA3 scheduler_metadata during decode CUDA graph
+    capture with max_seqlen_k=1 (num_splits=1 -> no semaphore on arch < 90),
+    whereas forward_decode infers seqlen_k from page_table (num_splits > 1 ->
+    semaphore required), triggering a shape mismatch (sgl-project/sglang#22800).
+    """
+    import torch
+
+    from areal.utils import logging, pkg_version
+
+    if (
+        torch.version.hip is not None
+        or getattr(server_args, "attention_backend", None) != "fa3"
+        or not pkg_version.is_version_greater_or_equal("sglang", "0.5.20")
+        or not torch.cuda.is_available()
+    ):
+        return False
+
+    device_id = getattr(server_args, "base_gpu_id", 0) or 0
+    try:
+        major, minor = torch.cuda.get_device_capability(device_id)
+    except Exception:
+        major, minor = torch.cuda.get_device_capability(0)
+
+    if major != 8:
+        return False
+
+    server_args.attention_backend = "triton"
+    logging.getLogger("SGLangLaunchServer").info(
+        "attention_backend='fa3' hits a decode CUDA graph scheduler_metadata "
+        "shape mismatch on SM%d%d with SGLang >= 0.5.20; using 'triton' instead.",
+        major,
+        minor,
+    )
+    return True
+
+
+def normalize_attention_backend(server_args) -> bool:
+    """Normalize SGLang attention backend defaults for the current device."""
+    return normalize_rocm_attention_backend(
+        server_args
+    ) or normalize_sm8x_attention_backend(server_args)
+
+
 # ---- END AREAL ----
 
 
@@ -52,7 +98,7 @@ def areal_launch_server(server_args) -> None:
 
     # ---- BEGIN AREAL ----
     normalize_routed_experts_server_args(server_args)
-    normalize_rocm_attention_backend(server_args)
+    normalize_attention_backend(server_args)
     # ---- END AREAL ----
 
     from sglang.srt.entrypoints.engine import Engine, init_tokenizer_manager
