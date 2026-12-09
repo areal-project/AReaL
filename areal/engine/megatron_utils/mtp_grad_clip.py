@@ -183,10 +183,13 @@ def clip_param_group_fp32(
     Uses Megatron-Core's distributed ``clip_grad_by_total_norm_fp32`` when
     available on ``sub_opt``; falls back to pure-PyTorch FP32 norm clipping for
     standalone unit tests or plain PyTorch optimizers.
-    """
-    if not params:
-        return 0.0
 
+    IMPORTANT (multi-DP deadlock guard): when ``sub_opt`` exposes
+    ``get_grad_stats_parallel_group()``, every rank MUST enter
+    ``get_grad_norm_fp32`` even if its local ``params`` / ``grads_for_norm`` list
+    is empty (e.g. a DP rank that owns 0 MTP shards), so collective all-reduces
+    stay in lockstep across all DP/TP/PP ranks.
+    """
     # Prefer Megatron-Core distributed clipping when running inside Megatron.
     if sub_opt is not None and hasattr(sub_opt, "get_grad_stats_parallel_group"):
         try:
@@ -195,20 +198,24 @@ def clip_param_group_fp32(
                 get_grad_norm_fp32,
             )
 
-            grads_for_norm = [
-                _get_param_grad(p) for p in params if _get_param_grad(p) is not None
-            ]
-            if not grads_for_norm:
-                return 0.0
+            params_with_grad: list[torch.Tensor] = []
+            grads_for_norm: list[torch.Tensor] = []
+            for p in params:
+                g = _get_param_grad(p)
+                if _has_live_storage(g):
+                    params_with_grad.append(p)
+                    assert g is not None
+                    grads_for_norm.append(g)
+
             grad_stats_group = sub_opt.get_grad_stats_parallel_group()
             total_norm = get_grad_norm_fp32(
                 grads_for_norm,
                 norm_type=norm_type,
                 grad_stats_parallel_group=grad_stats_group,
             )
-            if max_norm > 0.0:
+            if max_norm > 0.0 and params_with_grad:
                 clip_grad_by_total_norm_fp32(
-                    params,
+                    params_with_grad,
                     max_norm=max_norm,
                     total_norm=total_norm,
                 )
@@ -216,8 +223,16 @@ def clip_param_group_fp32(
         except ImportError:
             pass
 
+    if not params:
+        return 0.0
+
     # Pure PyTorch FP32 fallback (also used for unit testing).
-    grads = [_get_param_grad(p) for p in params if _get_param_grad(p) is not None]
+    grads = [
+        g
+        for p in params
+        for g in (_get_param_grad(p),)
+        if _has_live_storage(g)
+    ]
     if not grads:
         return 0.0
     if norm_type == float("inf"):
@@ -649,19 +664,65 @@ def install_mtp_optimizer_patches(
 
     stats_store: dict[str, float] = {}
     optimizer._areal_mtp_opt_stats = stats_store
+    sub_opts = _iter_sub_optimizers(optimizer)
+    is_chained = getattr(optimizer, "chained_optimizers", None) is not None
 
-    for sub_opt in _iter_sub_optimizers(optimizer):
+    # 1a. Patch outer ChainedOptimizer.clip_grad_norm directly!
+    # In Megatron-Core, ChainedOptimizer.step() calls self.clip_grad_norm(...)
+    # across all sub-optimizers and NEVER calls sub_opt.clip_grad_norm(...).
+    if cfg.grad_clip_mode == "grouped" and is_chained and hasattr(optimizer, "clip_grad_norm"):
+        orig_outer_clip = optimizer.clip_grad_norm
+
+        @wraps(orig_outer_clip)
+        def _chained_grouped_clip_grad_norm(clip_grad: float, *args, **kwargs):
+            del args, kwargs
+            all_policy: list[torch.Tensor] = []
+            all_mtp: list[torch.Tensor] = []
+            seen_ids: set[int] = set()
+            for _sub in sub_opts:
+                p_list, m_list = _split_main_params(_sub, mtp_param_ids)
+                for p in p_list:
+                    if id(p) not in seen_ids:
+                        seen_ids.add(id(p))
+                        all_policy.append(p)
+                for p in m_list:
+                    if id(p) not in seen_ids:
+                        seen_ids.add(id(p))
+                        all_mtp.append(p)
+            stats_sub = sub_opts[0] if sub_opts else optimizer
+            policy_norm, mtp_norm = clip_grads_grouped(
+                all_policy,
+                all_mtp,
+                max_norm=clip_grad,
+                sub_opt=stats_sub,
+            )
+            stats_store["policy_grad_norm"] = policy_norm
+            stats_store["mtp_grad_norm"] = mtp_norm
+            logger.info(
+                "[T41-MTP-CLIP] policy_norm=%.4f mtp_norm=%.4f max_norm=%.2f "
+                "n_policy=%d n_mtp=%d",
+                policy_norm,
+                mtp_norm,
+                clip_grad,
+                len(all_policy),
+                len(all_mtp),
+            )
+            # Skip-update & returned grad_norm track ONLY policy_norm (Section 9.5).
+            return policy_norm
+
+        optimizer.clip_grad_norm = _chained_grouped_clip_grad_norm
+
+    for sub_opt in sub_opts:
         sub_opt._areal_mtp_opt_stats = stats_store
 
-        # 1. Grouped gradient clipping (replaces sub_opt.clip_grad_norm).
-        if cfg.grad_clip_mode == "grouped" and hasattr(sub_opt, "clip_grad_norm"):
+        # 1b. Also patch sub_opt.clip_grad_norm for non-Chained single optimizers.
+        if cfg.grad_clip_mode == "grouped" and not is_chained and hasattr(sub_opt, "clip_grad_norm"):
             orig_clip = sub_opt.clip_grad_norm
 
             @wraps(orig_clip)
-            def _grouped_clip_grad_norm(clip_grad: float, _sub=sub_opt):
+            def _grouped_clip_grad_norm(clip_grad: float, *args, _sub=sub_opt, **kwargs):
+                del args, kwargs
                 policy_params, mtp_params = _split_main_params(_sub, mtp_param_ids)
-                if not mtp_params:
-                    return orig_clip(clip_grad)
                 policy_norm, mtp_norm = clip_grads_grouped(
                     policy_params,
                     mtp_params,
@@ -670,7 +731,15 @@ def install_mtp_optimizer_patches(
                 )
                 stats_store["policy_grad_norm"] = policy_norm
                 stats_store["mtp_grad_norm"] = mtp_norm
-                # Skip-update / Megatron return norm tracks ONLY policy_norm (Section 9.5).
+                logger.info(
+                    "[T41-MTP-CLIP] policy_norm=%.4f mtp_norm=%.4f max_norm=%.2f "
+                    "n_policy=%d n_mtp=%d",
+                    policy_norm,
+                    mtp_norm,
+                    clip_grad,
+                    len(policy_params),
+                    len(mtp_params),
+                )
                 return policy_norm
 
             sub_opt.clip_grad_norm = _grouped_clip_grad_norm

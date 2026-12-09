@@ -656,3 +656,62 @@ def test_mindspeed_swap_optimizer_param_to_cpu_states_map_and_storage_zero():
     rescaler_fallback.capture_snapshot()
     assert len(rescaler_fallback._snapshots) == 1
     assert rescaler_fallback._snapshots[0].snap_fp32.numel() == mtp_p.numel()
+
+
+def test_chained_optimizer_grouped_clip_is_live_not_dead_code():
+    """Verify ChainedOptimizer.clip_grad_norm is patched directly and separates policy/MTP."""
+    from areal.engine.megatron_utils.mtp_grad_clip import (
+        MtpOptPatchConfig,
+        install_mtp_optimizer_patches,
+    )
+
+    class TinyModel(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.decoder = nn.Linear(4, 4, bias=False)
+            self.mtp = nn.Module()
+            self.mtp.fc = nn.Linear(4, 4, bias=False)
+
+    model = TinyModel()
+    policy_p = model.decoder.weight
+    mtp_p = model.mtp.fc.weight
+    policy_p.grad = torch.full_like(policy_p, 0.81 / 4.0)  # norm = 0.81
+    mtp_p.grad = torch.full_like(mtp_p, 10.0 / 4.0)  # norm = 10.0
+
+    class FakeSubOpt:
+        def __init__(self):
+            self.model_float16_groups = [[policy_p, mtp_p]]
+            self.shard_fp32_from_float16_groups = [[policy_p, mtp_p]]
+
+        def clip_grad_norm(self, clip_grad):
+            raise AssertionError("ChainedOptimizer.step() calls outer clip_grad_norm, not sub_opt")
+
+        def step_with_ready_grads(self):
+            return True
+
+    class FakeChainedOptimizer:
+        def __init__(self, sub):
+            self.chained_optimizers = [sub]
+
+        def clip_grad_norm(self, clip_grad):
+            raise AssertionError("Unpatched global clip_grad_norm should have been replaced!")
+
+        def step(self):
+            gn = self.clip_grad_norm(1.0)
+            ok = self.chained_optimizers[0].step_with_ready_grads()
+            return ok, gn, 0
+
+    chained = FakeChainedOptimizer(FakeSubOpt())
+    cfg = MtpOptPatchConfig(grad_clip_mode="grouped", lr_mult=1.0)
+    assert install_mtp_optimizer_patches(chained, [model], cfg=cfg) is True
+
+    ok, returned_norm, _ = chained.step()
+    assert ok is True
+    # Returned grad_norm tracks policy_norm (0.81), NOT MTP norm (10.0).
+    assert abs(returned_norm - 0.81) < 1e-4
+    # Policy grad MUST remain untouched (0.81), NOT crushed to 0.081 by MTP!
+    assert abs(policy_p.grad.norm().item() - 0.81) < 1e-4
+    # MTP grad clipped independently to ~1.0.
+    assert abs(mtp_p.grad.norm().item() - 1.0) < 1e-3
+    assert abs(chained._areal_mtp_opt_stats["policy_grad_norm"] - 0.81) < 1e-4
+    assert abs(chained._areal_mtp_opt_stats["mtp_grad_norm"] - 10.0) < 1e-3

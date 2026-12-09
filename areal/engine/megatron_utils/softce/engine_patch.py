@@ -1135,6 +1135,11 @@ def compute_mtp_softce_or_tv_loss(
         h1_c = h1_flat.index_select(0, alignment.pos)
         h2_c = h2_flat.index_select(0, alignment.pos) if h2_flat is not None else None
 
+        # Do NOT multiply by batch["scale"] (= dp_cp_size * num_mb / mtp_tokens):
+        # batch["scale"] is for Megatron's un-normalized sum hard-CE loss, while
+        # compute_chunk_tv_or_softce_grad_h already normalizes each chunk by
+        # nv_chunk. Multiplying by batch["scale"] double-divides by mtp_tokens
+        # (~1.3e4x under-scaling, Pitfall 3).
         d_loss, d_diag = _compute_surrogate_loss_on_compressed(
             trunk_c,
             h1_c,
@@ -1144,7 +1149,7 @@ def compute_mtp_softce_or_tv_loss(
             bias_det,
             cfg=effective_cfg,
             tp_group=tp_group,
-            loss_scale=batch["scale"],
+            loss_scale=1.0,
         )
         depth_losses.append(d_loss)
         if depth_idx == 0:
