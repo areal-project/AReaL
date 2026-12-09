@@ -1087,6 +1087,24 @@ class MegatronEngineConfig:
         metadata={"help": "Non-negative finite weight of the auxiliary MTP loss."},
     )
 
+    mtp_lr: float | None = field(
+        default=None,
+        metadata={
+            "help": "Optional absolute learning rate for the MTP draft head "
+            "(decoupled from actor.optimizer.lr and its LR scheduler). When set, "
+            "MTP parameters are placed in dedicated optimizer param_groups and "
+            "legacy post-step displacement rescaling is bypassed."
+        },
+    )
+
+    mtp_weight_decay: float | None = field(
+        default=None,
+        metadata={
+            "help": "Optional independent weight decay for MTP draft head "
+            "param_groups when mtp_lr is set. None inherits actor.optimizer.weight_decay."
+        },
+    )
+
     vision_dp_when_cp: bool = field(
         default=False,
         metadata={
@@ -1138,6 +1156,17 @@ class MegatronEngineConfig:
             or self.mtp_loss_scaling_factor < 0
         ):
             raise ValueError("mtp_loss_scaling_factor must be finite and non-negative")
+        if self.mtp_lr is not None and (
+            not math.isfinite(self.mtp_lr) or self.mtp_lr < 0
+        ):
+            raise ValueError(f"mtp_lr must be finite and non-negative, got {self.mtp_lr}")
+        if self.mtp_weight_decay is not None and (
+            not math.isfinite(self.mtp_weight_decay) or self.mtp_weight_decay < 0
+        ):
+            raise ValueError(
+                "mtp_weight_decay must be finite and non-negative, got "
+                f"{self.mtp_weight_decay}"
+            )
         if self.enable_mtp_training and self.bridge_type != "megatron-bridge":
             raise ValueError(
                 "enable_mtp_training requires bridge_type='megatron-bridge'"

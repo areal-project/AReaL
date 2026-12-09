@@ -110,6 +110,8 @@ actor:
     # Three-stage chunked LM Head (P1/P2/P3) compatible with MTP + VLM + NPU.
     chunked_lm_head_size: 1024
     mtp_loss_scaling_factor: 0.1
+    # Explicit absolute LR for MTP param_group (decoupled from actor.optimizer.lr).
+    mtp_lr: 5.0e-6
   max_new_tokens: ${gconfig.max_new_tokens}
   scheduling_spec:
     - task_type: worker
@@ -140,7 +142,8 @@ actor:
         T41_FULLVOCAB_TEACHER: "1"
         T41_USE_TEACHER_CACHE: "1"
         T41_TVDIAG: "0"
-        T41_MTP_LR_MULT: "10"
+        # Legacy relative multiplier disabled because megatron.mtp_lr sets absolute LR directly.
+        T41_MTP_LR_MULT: "1"
         T41_MTP_LOSS_TYPE: "tv"
         T41_MTP_POS2: "1"
         T41_MTP_TAU: "0"

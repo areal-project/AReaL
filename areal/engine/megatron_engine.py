@@ -1439,15 +1439,35 @@ class MegatronEngine(TrainEngine):
             model.zero_grad_buffer()
 
     def optimizer_step(self):
+        mtp_abs_lr = getattr(self, "_mtp_absolute_lr", None)
+        if mtp_abs_lr is not None:
+            from areal.engine.megatron_utils.mtp_grad_clip import (
+                apply_mtp_absolute_lr,
+            )
+
+            apply_mtp_absolute_lr(
+                self.optimizer,
+                mtp_abs_lr,
+                self.mcore_config.mtp_weight_decay,
+            )
         with trace_scope("megatron_engine.step"):
             update_successful, grad_norm, _ = self.optimizer.step()
-        current_lr = self.optimizer.param_groups[0]["lr"]
+        policy_groups = [
+            g for g in self.optimizer.param_groups if not g.get("is_mtp", False)
+        ]
+        current_lr = (
+            policy_groups[0]["lr"]
+            if policy_groups
+            else self.optimizer.param_groups[0]["lr"]
+        )
 
         result = dict(
             update_successful=float(update_successful),
             grad_norm=float(grad_norm) if grad_norm is not None else float("nan"),
             lr=current_lr,
         )
+        if mtp_abs_lr is not None:
+            result["mtp_lr"] = float(mtp_abs_lr)
         mtp_opt_stats = getattr(self.optimizer, "_areal_mtp_opt_stats", None)
         if mtp_opt_stats:
             for key, value in mtp_opt_stats.items():
@@ -1457,6 +1477,17 @@ class MegatronEngine(TrainEngine):
     def lr_scheduler_step(self):
         assert self.lr_scheduler is not None, "LR Scheduler is not initialized."
         self.lr_scheduler.step(1)
+        mtp_abs_lr = getattr(self, "_mtp_absolute_lr", None)
+        if mtp_abs_lr is not None:
+            from areal.engine.megatron_utils.mtp_grad_clip import (
+                apply_mtp_absolute_lr,
+            )
+
+            apply_mtp_absolute_lr(
+                self.optimizer,
+                mtp_abs_lr,
+                self.mcore_config.mtp_weight_decay,
+            )
 
     def forward_backward_batch(
         self,
@@ -2597,7 +2628,27 @@ class MegatronEngine(TrainEngine):
             exp_avg_sq_dtype=getattr(torch, self.mcore_config.exp_avg_sq_dtype),
         )
 
-        self.optimizer = get_megatron_optimizer(mcore_opt_config, self.model)
+        self._mtp_absolute_lr: float | None = None
+        opt_extra_kwargs: dict[str, Any] = {}
+        if self.mcore_config.enable_mtp_training:
+            from areal.engine.megatron_utils.mtp_grad_clip import (
+                build_mtp_optimizer_kwargs,
+                resolve_mtp_absolute_lr,
+            )
+
+            self._mtp_absolute_lr = resolve_mtp_absolute_lr(self.mcore_config.mtp_lr)
+            if self._mtp_absolute_lr is not None:
+                opt_extra_kwargs = build_mtp_optimizer_kwargs(
+                    get_megatron_optimizer,
+                    mcore_opt_config,
+                    self.model,
+                    mtp_lr=self._mtp_absolute_lr,
+                    mtp_weight_decay=self.mcore_config.mtp_weight_decay,
+                )
+
+        self.optimizer = get_megatron_optimizer(
+            mcore_opt_config, self.model, **opt_extra_kwargs
+        )
         if self.mcore_config.enable_mtp_training:
             from areal.engine.megatron_utils.mtp_grad_clip import (
                 install_mtp_optimizer_patches,
@@ -2607,6 +2658,8 @@ class MegatronEngine(TrainEngine):
                 self.optimizer,
                 self.model,
                 swap_optimizer=self.mindspeed_config.swap_optimizer,
+                mtp_lr=self._mtp_absolute_lr,
+                mtp_weight_decay=self.mcore_config.mtp_weight_decay,
             )
 
         warmup_steps_proportion = self.optimizer_config.warmup_steps_proportion
@@ -2634,6 +2687,16 @@ class MegatronEngine(TrainEngine):
             wd_incr_style="constant",
         )
         self.lr_scheduler = lr_scheduler
+        if self._mtp_absolute_lr is not None:
+            from areal.engine.megatron_utils.mtp_grad_clip import (
+                apply_mtp_absolute_lr,
+            )
+
+            apply_mtp_absolute_lr(
+                self.optimizer,
+                self._mtp_absolute_lr,
+                self.mcore_config.mtp_weight_decay,
+            )
 
         # MegatronCheckpointManager now only support distributed optimizer which lora does not support
         if not self.lora_mode:

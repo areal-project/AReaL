@@ -22,6 +22,8 @@ Motivation (Section 3.5 & 9.5):
 
 from __future__ import annotations
 
+import copy
+import inspect
 import math
 import os
 from dataclasses import dataclass
@@ -35,6 +37,161 @@ from areal.infra.platforms import current_platform
 from areal.utils import logging
 
 logger = logging.getLogger("MTPGradClip")
+
+
+def resolve_mtp_absolute_lr(cfg_mtp_lr: float | None = None) -> float | None:
+    """Resolve explicit decoupled absolute MTP learning rate from YAML or ``AREAL_MTP_LR``."""
+    val = cfg_mtp_lr
+    if val is None:
+        raw = os.environ.get("AREAL_MTP_LR")
+        if raw is not None and raw.strip() != "":
+            val = float(raw.strip())
+    if val is None:
+        return None
+    if not math.isfinite(val) or val < 0.0:
+        raise ValueError(f"mtp_lr must be finite and non-negative, got {val}.")
+    return float(val)
+
+
+def build_mtp_optimizer_kwargs(
+    get_optimizer_fn: Any,
+    mcore_opt_config: Any,
+    models: list[torch.nn.Module],
+    *,
+    mtp_lr: float,
+    mtp_weight_decay: float | None = None,
+) -> dict[str, Any]:
+    """Build native Megatron ``get_megatron_optimizer`` kwargs to isolate MTP ``param_groups``.
+
+    Supports both Megatron-Core's classic ``scale_lr_cond`` / ``lr_mult`` API
+    (keeps a single ``DistributedOptimizer`` + ``SwapOptimizer`` with dedicated
+    MTP param groups) and newer ``config_overrides`` (``ParamKey``) API.
+    """
+    sig_params = inspect.signature(get_optimizer_fn).parameters
+
+    # Priority 1: single-optimizer native param_group separation via scale_lr_cond.
+    if "scale_lr_cond" in sig_params:
+        policy_lr = float(getattr(mcore_opt_config, "lr", 0.0) or 0.0)
+        if policy_lr > 0.0 and abs(mtp_lr - policy_lr) > 1e-12:
+            init_mult = mtp_lr / policy_lr
+        else:
+            # Non-1.0 sentinel guarantees Megatron separates MTP into its own
+            # param_group even when policy_lr == 0 or mtp_lr == policy_lr;
+            # apply_mtp_absolute_lr overwrites group["lr"] immediately after init.
+            init_mult = 1.0001
+
+        def _mtp_scale_lr_cond(name: str, param: torch.Tensor) -> bool:
+            del param
+            return is_mtp_key(name)
+
+        kwargs: dict[str, Any] = {"scale_lr_cond": _mtp_scale_lr_cond}
+        if "lr_mult" in sig_params:
+            kwargs["lr_mult"] = init_mult
+        return kwargs
+
+    # Priority 2: newer Megatron-Core config_overrides API using ParamKey(attr=...).
+    if "config_overrides" in sig_params:
+        for model in models:
+            for name, param in model.named_parameters():
+                if is_mtp_key(name):
+                    setattr(param, "_areal_is_mtp_param", True)
+        try:
+            from megatron.core.optimizer.optimizer_config import ParamKey
+        except ImportError:
+            from megatron.core.optimizer import ParamKey  # type: ignore[attr-defined]
+
+        mtp_opt_cfg = copy.deepcopy(mcore_opt_config)
+        mtp_opt_cfg.lr = float(mtp_lr)
+        if hasattr(mtp_opt_cfg, "min_lr"):
+            mtp_opt_cfg.min_lr = float(mtp_lr)
+        if mtp_weight_decay is not None and hasattr(mtp_opt_cfg, "weight_decay"):
+            mtp_opt_cfg.weight_decay = float(mtp_weight_decay)
+        return {"config_overrides": {ParamKey(attr="_areal_is_mtp_param"): mtp_opt_cfg}}
+
+    raise RuntimeError(
+        "[T41-MTP-OPT-GROUP] get_megatron_optimizer supports neither "
+        "'scale_lr_cond' nor 'config_overrides'; available params: "
+        f"{sorted(sig_params.keys())}"
+    )
+
+
+def mark_and_validate_mtp_param_groups(
+    optimizer: Any,
+    models: list[torch.nn.Module],
+) -> tuple[int, int]:
+    """Tag MTP vs policy ``param_groups`` and fail closed if any group mixes both.
+
+    Returns ``(num_mtp_groups, num_policy_groups)``.
+    """
+    mtp_model_ids = collect_mtp_param_ids(models)
+    num_mtp_groups = 0
+    num_policy_groups = 0
+    seen_groups: set[int] = set()
+
+    for sub_opt in _iter_sub_optimizers(optimizer):
+        policy_main, mtp_main = _split_main_params(sub_opt, mtp_model_ids)
+        policy_main_ids = {id(p) for p in policy_main}
+        mtp_main_ids = {id(p) for p in mtp_main}
+
+        group_lists: list[list[dict[str, Any]]] = []
+        if hasattr(sub_opt, "param_groups"):
+            group_lists.append(list(sub_opt.param_groups))
+        inner_opt = getattr(sub_opt, "optimizer", None)
+        if inner_opt is not None and hasattr(inner_opt, "param_groups"):
+            group_lists.append(list(inner_opt.param_groups))
+
+        for groups in group_lists:
+            for group in groups:
+                if id(group) in seen_groups:
+                    continue
+                seen_groups.add(id(group))
+                g_params = group.get("params", [])
+                n_mtp = sum(1 for p in g_params if id(p) in mtp_main_ids)
+                n_pol = sum(1 for p in g_params if id(p) in policy_main_ids)
+                if n_mtp > 0 and n_pol > 0:
+                    raise RuntimeError(
+                        "[T41-MTP-OPT-GROUP] MTP and policy parameters are mixed "
+                        f"in the same optimizer param_group (n_mtp={n_mtp}, n_policy={n_pol})."
+                    )
+                is_mtp_group = n_mtp > 0 or (
+                    len(g_params) == 0 and group.get("lr_mult", 1.0) != 1.0
+                )
+                group["is_mtp"] = is_mtp_group
+                if is_mtp_group:
+                    num_mtp_groups += 1
+                else:
+                    num_policy_groups += 1
+
+    return num_mtp_groups, num_policy_groups
+
+
+def apply_mtp_absolute_lr(
+    optimizer: Any,
+    mtp_lr: float,
+    mtp_weight_decay: float | None = None,
+) -> int:
+    """Enforce exact absolute ``mtp_lr`` on MTP ``param_groups`` without touching policy groups."""
+    updated = 0
+    seen_groups: set[int] = set()
+
+    group_sources: list[Any] = [optimizer, *_iter_sub_optimizers(optimizer)]
+    for sub in list(group_sources):
+        inner = getattr(sub, "optimizer", None)
+        if inner is not None and inner is not sub:
+            group_sources.append(inner)
+
+    for src in group_sources:
+        for group in getattr(src, "param_groups", []):
+            if id(group) in seen_groups:
+                continue
+            seen_groups.add(id(group))
+            if not group.get("is_mtp", False):
+                continue
+            group["lr"] = float(mtp_lr)
+            if mtp_weight_decay is not None and group.get("wd_mult", 1.0) != 0.0:
+                group["weight_decay"] = float(mtp_weight_decay)
+            updated += 1
+    return updated
 
 
 def _env_str(name: str, default: str) -> str:
@@ -640,13 +797,22 @@ def install_mtp_optimizer_patches(
     *,
     swap_optimizer: bool = False,
     cfg: MtpOptPatchConfig | None = None,
+    mtp_lr: float | None = None,
+    mtp_weight_decay: float | None = None,
 ) -> bool:
-    """Patch Megatron optimizer for grouped clipping and MTP displacement rescaling.
+    """Patch Megatron optimizer for grouped clipping and MTP LR decoupling.
 
-    No-op when ``AREAL_MTP_GRAD_CLIP=global`` and ``T41_MTP_LR_MULT=1.0``.
+    Two LR modes:
+    1. **Decoupled absolute ``mtp_lr`` (recommended)**: when ``mtp_lr`` is set
+       (via YAML ``megatron.mtp_lr`` or ``AREAL_MTP_LR``), MTP parameters live
+       in dedicated ``param_groups`` with exact absolute ``lr = mtp_lr``; legacy
+       post-step displacement rescaling is automatically disabled so we never
+       double-scale or touch ``SwapOptimizer`` CPU authority internals.
+    2. **Legacy relative multiplier**: when ``mtp_lr is None`` and
+       ``T41_MTP_LR_MULT != 1.0``, uses ``MtpDisplacementRescaler``.
     """
     cfg = cfg or MtpOptPatchConfig.from_env()
-    if cfg.grad_clip_mode != "grouped" and cfg.lr_mult == 1.0:
+    if cfg.grad_clip_mode != "grouped" and cfg.lr_mult == 1.0 and mtp_lr is None:
         return False
 
     if getattr(optimizer, "_areal_mtp_opt_patched", False):
@@ -655,12 +821,40 @@ def install_mtp_optimizer_patches(
     mtp_param_ids = collect_mtp_param_ids(models)
     if not mtp_param_ids:
         logger.warning(
-            "MTP optimizer patch requested (clip=%s, lr_mult=%s) but no MTP "
+            "MTP optimizer patch requested (clip=%s, mtp_lr=%s, lr_mult=%s) but no MTP "
             "parameters matched is_mtp_key(); skipping.",
             cfg.grad_clip_mode,
+            mtp_lr,
             cfg.lr_mult,
         )
         return False
+
+    if mtp_lr is not None:
+        n_mtp_groups, n_pol_groups = mark_and_validate_mtp_param_groups(
+            optimizer, models
+        )
+        apply_mtp_absolute_lr(optimizer, mtp_lr, mtp_weight_decay)
+        if cfg.lr_mult != 1.0:
+            logger.warning(
+                "[T41-MTP-OPT-GROUP] Both mtp_lr=%.3e and T41_MTP_LR_MULT=%.2f are set; "
+                "using decoupled param_group mtp_lr and disabling post-step displacement rescaler "
+                "to prevent double-scaling.",
+                mtp_lr,
+                cfg.lr_mult,
+            )
+        logger.info(
+            "[T41-MTP-OPT-GROUP] mode=param_group mtp_lr=%.3e mtp_wd=%s "
+            "mtp_groups=%d policy_groups=%d mtp_params=%d",
+            mtp_lr,
+            mtp_weight_decay,
+            n_mtp_groups,
+            n_pol_groups,
+            len(mtp_param_ids),
+        )
+
+    use_displacement_rescaler = mtp_lr is None and (
+        cfg.lr_mult != 1.0 or cfg.grad_clip_mode == "grouped"
+    )
 
     stats_store: dict[str, float] = {}
     optimizer._areal_mtp_opt_stats = stats_store
@@ -744,8 +938,8 @@ def install_mtp_optimizer_patches(
 
             sub_opt.clip_grad_norm = _grouped_clip_grad_norm
 
-        # 2. Post-step displacement rescaling (hooks step_with_ready_grads or step).
-        if cfg.lr_mult != 1.0 or cfg.grad_clip_mode == "grouped":
+        # 2. Legacy post-step displacement rescaling (disabled when mtp_lr param_group is active).
+        if use_displacement_rescaler:
             rescaler = MtpDisplacementRescaler(
                 sub_opt,
                 mtp_param_ids,
@@ -778,10 +972,12 @@ def install_mtp_optimizer_patches(
 
     optimizer._areal_mtp_opt_patched = True
     logger.info(
-        "Installed MTP optimizer patches: grad_clip=%s, lr_mult=%s, "
-        "swap_optimizer=%s, mtp_params=%d",
+        "Installed MTP optimizer patches: grad_clip=%s, mtp_lr=%s, lr_mult=%s, "
+        "displacement_rescaler=%s, swap_optimizer=%s, mtp_params=%d",
         cfg.grad_clip_mode,
+        mtp_lr,
         cfg.lr_mult,
+        use_displacement_rescaler,
         swap_optimizer,
         len(mtp_param_ids),
     )

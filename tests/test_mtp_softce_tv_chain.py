@@ -715,3 +715,143 @@ def test_chained_optimizer_grouped_clip_is_live_not_dead_code():
     assert abs(mtp_p.grad.norm().item() - 1.0) < 1e-3
     assert abs(chained._areal_mtp_opt_stats["policy_grad_norm"] - 0.81) < 1e-4
     assert abs(chained._areal_mtp_opt_stats["mtp_grad_norm"] - 10.0) < 1e-3
+
+
+def test_decoupled_absolute_mtp_lr_param_group_mode(monkeypatch):
+    """Verify decoupled absolute mtp_lr via dedicated optimizer param_groups."""
+    from areal.engine.megatron_utils.mtp_grad_clip import (
+        MtpOptPatchConfig,
+        apply_mtp_absolute_lr,
+        build_mtp_optimizer_kwargs,
+        install_mtp_optimizer_patches,
+        mark_and_validate_mtp_param_groups,
+        resolve_mtp_absolute_lr,
+    )
+
+    # 1. CLI config validation.
+    cfg_ok = MegatronEngineConfig(
+        bridge_type="megatron-bridge",
+        enable_mtp_training=True,
+        mtp_lr=5.0e-6,
+        mtp_weight_decay=0.02,
+    )
+    assert cfg_ok.mtp_lr == 5.0e-6
+    assert cfg_ok.mtp_weight_decay == 0.02
+    with pytest.raises(ValueError, match="mtp_lr must be finite and non-negative"):
+        MegatronEngineConfig(mtp_lr=-1e-6)
+    with pytest.raises(ValueError, match="mtp_weight_decay must be finite and non-negative"):
+        MegatronEngineConfig(mtp_weight_decay=-0.1)
+
+    # Env fallback when YAML mtp_lr is None.
+    monkeypatch.setenv("AREAL_MTP_LR", "7.5e-6")
+    assert resolve_mtp_absolute_lr(None) == 7.5e-6
+    assert resolve_mtp_absolute_lr(5.0e-6) == 5.0e-6
+
+    class TinyModel(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.decoder = nn.Linear(4, 4, bias=False)
+            self.mtp = nn.Module()
+            self.mtp.fc = nn.Linear(4, 4, bias=False)
+            self.mtp.norm = nn.LayerNorm(4)
+
+    model = TinyModel()
+
+    # 2. build_mtp_optimizer_kwargs: scale_lr_cond works even when policy_lr == 0.0!
+    def fake_get_opt_classic(config, model_chunks, scale_lr_cond=None, lr_mult=1.0):
+        return None
+
+    kw = build_mtp_optimizer_kwargs(
+        fake_get_opt_classic,
+        SimpleNamespace(lr=0.0),
+        [model],
+        mtp_lr=5.0e-6,
+    )
+    assert "scale_lr_cond" in kw and kw["lr_mult"] != 1.0
+    assert kw["scale_lr_cond"]("mtp.fc.weight", model.mtp.fc.weight) is True
+    assert kw["scale_lr_cond"]("decoder.weight", model.decoder.weight) is False
+
+    # 3. Fail-closed when policy and MTP params are mixed in one param_group.
+    mixed_opt = SimpleNamespace(
+        param_groups=[{"params": [model.decoder.weight, model.mtp.fc.weight], "lr": 5e-7}],
+        model_float16_groups=[[model.decoder.weight, model.mtp.fc.weight]],
+        shard_fp32_from_float16_groups=[[model.decoder.weight, model.mtp.fc.weight]],
+    )
+    with pytest.raises(RuntimeError, match="mixed in the same optimizer param_group"):
+        mark_and_validate_mtp_param_groups(mixed_opt, [model])
+
+    # 4. Clean separation: policy lr decays to 0 while MTP stays at exact 5e-6;
+    #    wd_mult=0.0 (LayerNorm) keeps weight_decay=0.0 while wd_mult=1.0 gets mtp_wd;
+    #    and displacement rescaler is disabled even if T41_MTP_LR_MULT=10 is set!
+    pol_p = model.decoder.weight
+    mtp_w = model.mtp.fc.weight
+    mtp_ln = model.mtp.norm.weight
+    pol_p.grad = torch.full_like(pol_p, 0.8 / 4.0)
+    mtp_w.grad = torch.full_like(mtp_w, 12.0 / 4.0)
+    mtp_ln.grad = torch.zeros_like(mtp_ln)
+
+    step_calls = []
+
+    class FakeSubOpt:
+        def __init__(self):
+            self.model_float16_groups = [[pol_p], [mtp_w], [mtp_ln]]
+            self.shard_fp32_from_float16_groups = [[pol_p], [mtp_w], [mtp_ln]]
+            self.param_groups = [
+                {"params": [pol_p], "lr": 5e-7, "wd_mult": 1.0, "weight_decay": 0.01},
+                {"params": [mtp_w], "lr": 5e-7, "wd_mult": 1.0, "weight_decay": 0.01, "lr_mult": 10.0},
+                {"params": [mtp_ln], "lr": 5e-7, "wd_mult": 0.0, "weight_decay": 0.0, "lr_mult": 10.0},
+            ]
+
+        def step_with_ready_grads(self):
+            step_calls.append("step")
+            with torch.no_grad():
+                mtp_w.add_(0.01)
+            return True
+
+    class FakeChainedOpt:
+        def __init__(self, sub):
+            self.chained_optimizers = [sub]
+            self.param_groups = sub.param_groups
+
+        def clip_grad_norm(self, clip_grad):
+            raise AssertionError("Should be patched")
+
+        def step(self):
+            gn = self.clip_grad_norm(1.0)
+            ok = self.chained_optimizers[0].step_with_ready_grads()
+            return ok, gn, 0
+
+    sub = FakeSubOpt()
+    chained = FakeChainedOpt(sub)
+    # Deliberately pass lr_mult=10.0 alongside mtp_lr=5e-6 to verify NO double-scaling!
+    cfg_both = MtpOptPatchConfig(grad_clip_mode="grouped", lr_mult=10.0)
+    assert (
+        install_mtp_optimizer_patches(
+            chained, [model], cfg=cfg_both, mtp_lr=5.0e-6, mtp_weight_decay=0.02
+        )
+        is True
+    )
+    assert sub.param_groups[0]["is_mtp"] is False
+    assert sub.param_groups[1]["is_mtp"] is True
+    assert sub.param_groups[2]["is_mtp"] is True
+    assert sub.param_groups[0]["lr"] == 5e-7
+    assert sub.param_groups[1]["lr"] == 5.0e-6
+    assert sub.param_groups[1]["weight_decay"] == 0.02
+    assert sub.param_groups[2]["lr"] == 5.0e-6
+    assert sub.param_groups[2]["weight_decay"] == 0.0
+
+    # Simulate policy scheduler decaying ALL groups to 0.0, then re-enforcing mtp_lr.
+    for g in chained.param_groups:
+        g["lr"] = 0.0
+    updated = apply_mtp_absolute_lr(chained, 5.0e-6, 0.02)
+    assert updated == 2
+    assert sub.param_groups[0]["lr"] == 0.0
+    assert sub.param_groups[1]["lr"] == 5.0e-6
+    assert sub.param_groups[2]["lr"] == 5.0e-6
+
+    # Verify grouped clip still works AND displacement rescaler did NOT multiply +0.01 by 10!
+    before = mtp_w.detach().clone()
+    ok, gn, _ = chained.step()
+    assert ok is True
+    assert abs(gn - 0.8) < 1e-4
+    torch.testing.assert_close(mtp_w.detach() - before, torch.full_like(mtp_w, 0.01))
