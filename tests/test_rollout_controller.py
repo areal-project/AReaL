@@ -25,6 +25,7 @@ from areal.infra.controller.rollout_controller import (
     _merge_worker_stats,
     _RolloutResult,
 )
+from areal.infra.scheduler.exceptions import WorkerFailedError
 from areal.infra.scheduler.local import LocalScheduler
 from areal.infra.workflow_executor import (
     WorkflowContractError,
@@ -1763,6 +1764,211 @@ class TestRolloutControllerCollectiveRPC:
         assert len(test_calls) == 3
 
         controller.destroy()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("during_rpc", [False, True])
+async def test_router_collective_rpc_stops_on_confirmed_worker_exit(during_rpc):
+    scheduler = MockScheduler()
+    controller = RolloutController(
+        inf_engine=MockInferenceEngine,
+        config=create_test_config(),
+        scheduler=scheduler,
+    )
+    worker = Worker(id="rollout/0", ip="127.0.0.1", worker_ports=[], engine_ports=[])
+    controller.workers = [worker]
+    controller._worker_role = "rollout"
+    controller._backend_router = Mock()
+    controller._dispatcher = Mock()
+    controller._stop_worker_monitor = Mock()
+    started = asyncio.Event()
+    cancelled = asyncio.Event()
+
+    async def call_engine(**kwargs):
+        started.set()
+        try:
+            await asyncio.Future()
+        finally:
+            cancelled.set()
+
+    scheduler.async_call_engine = call_engine
+    failure = WorkerFailedError(worker.id, -9)
+    if not during_rpc:
+        await asyncio.to_thread(controller._on_worker_failure, failure)
+    rpc = asyncio.create_task(controller._collective_rpc_async("pause_generation"))
+    if during_rpc:
+        await asyncio.wait_for(started.wait(), timeout=2)
+        await asyncio.to_thread(controller._on_worker_failure, failure)
+
+    with pytest.raises(WorkerFailedError) as caught:
+        await asyncio.wait_for(rpc, timeout=2)
+    assert caught.value is failure
+    assert started.is_set() == during_rpc
+    assert cancelled.is_set() == during_rpc
+    controller._backend_router.fail.assert_called_once_with(failure)
+    controller._dispatcher.fail.assert_called_once_with(failure)
+    assert not controller._worker_failure_waiters
+
+
+@pytest.mark.asyncio
+async def test_router_collective_rpc_leaves_healthy_worker_call_active():
+    scheduler = MockScheduler()
+    controller = RolloutController(
+        inf_engine=MockInferenceEngine,
+        config=create_test_config(),
+        scheduler=scheduler,
+    )
+    worker = Worker(id="rollout/0", ip="127.0.0.1", worker_ports=[], engine_ports=[])
+    controller.workers = [worker]
+    controller._worker_role = "rollout"
+    controller._backend_router = Mock()
+    controller._stop_worker_monitor = Mock()
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def call_engine(**kwargs):
+        started.set()
+        await release.wait()
+        return "paused"
+
+    scheduler.async_call_engine = call_engine
+    rpc = asyncio.create_task(controller._collective_rpc_async("pause_generation"))
+    await asyncio.wait_for(started.wait(), timeout=2)
+    assert not rpc.done()
+    release.set()
+    assert await asyncio.wait_for(rpc, timeout=2) == ["paused"]
+    controller._backend_router.fail.assert_not_called()
+    assert not controller._worker_failure_waiters
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure_source", ["guard", "rpc", "both"])
+async def test_collective_rpc_drains_every_worker_on_failure(failure_source):
+    scheduler = MockScheduler()
+    controller = RolloutController(
+        inf_engine=MockInferenceEngine,
+        config=create_test_config(),
+        scheduler=scheduler,
+    )
+    controller.workers = [
+        Worker(id=f"rollout/{rank}", ip="127.0.0.1", worker_ports=[], engine_ports=[])
+        for rank in range(2)
+    ]
+    controller._worker_role = "rollout"
+    controller._stop_worker_monitor = Mock()
+    controller._dispatcher = Mock()
+    started = [asyncio.Event(), asyncio.Event()]
+    trigger_rpc_error = asyncio.Event()
+    sibling_cleaning = asyncio.Event()
+    finish_cleanup = asyncio.Event()
+    sibling_drained = asyncio.Event()
+    transport_error = OSError("control connection lost")
+    guard_error = WorkerFailedError(controller.workers[0].id, -9)
+
+    async def call_engine(worker_id, **kwargs):
+        rank = int(worker_id.rsplit("/", 1)[1])
+        started[rank].set()
+        if rank == 0:
+            await trigger_rpc_error.wait()
+            raise transport_error
+        try:
+            await asyncio.Future()
+        finally:
+            sibling_cleaning.set()
+            await finish_cleanup.wait()
+            sibling_drained.set()
+
+    scheduler.async_call_engine = call_engine
+    rpc = asyncio.create_task(controller._collective_rpc_async("pause_generation"))
+    try:
+        await asyncio.wait_for(
+            asyncio.gather(*(event.wait() for event in started)), timeout=2
+        )
+        if failure_source != "guard":
+            trigger_rpc_error.set()
+        if failure_source != "rpc":
+            controller._on_worker_failure(guard_error)
+        await asyncio.wait_for(sibling_cleaning.wait(), timeout=2)
+        assert not rpc.done()
+        finish_cleanup.set()
+
+        expected = transport_error if failure_source == "rpc" else guard_error
+        with pytest.raises(type(expected)) as caught:
+            await asyncio.wait_for(rpc, timeout=2)
+        assert caught.value is expected
+        assert sibling_drained.is_set()
+        assert not controller._worker_failure_waiters
+    finally:
+        finish_cleanup.set()
+        if not rpc.done():
+            rpc.cancel()
+        await asyncio.gather(rpc, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_weight_group_init_preserves_ranks_and_interrupts_on_worker_exit():
+    scheduler = MockScheduler()
+    controller = RolloutController(
+        inf_engine=MockInferenceEngine,
+        config=create_test_config(),
+        scheduler=scheduler,
+    )
+    controller.workers = [
+        Worker(id=f"rollout/{rank}", ip="127.0.0.1", worker_ports=[], engine_ports=[])
+        for rank in range(2)
+    ]
+    controller._worker_role = "rollout"
+    controller._backend_router = Mock()
+    controller._dispatcher = Mock()
+    controller._stop_worker_monitor = Mock()
+    started = asyncio.Event()
+    calls = {}
+    meta = WeightUpdateMeta(type="disk", path="/tmp/test")
+
+    async def call_engine(worker_id, method, **kwargs):
+        assert method == "init_weights_update_group"
+        assert kwargs["meta"] is meta
+        calls[worker_id] = kwargs["xccl_group_ranks"]
+        if len(calls) == 2:
+            started.set()
+        await asyncio.Future()
+
+    scheduler.async_call_engine = call_engine
+    rpc = asyncio.create_task(controller.init_weights_update_group(meta))
+    try:
+        await asyncio.wait_for(started.wait(), timeout=2)
+        failure = WorkerFailedError(controller.workers[0].id, -9)
+        await asyncio.to_thread(controller._on_worker_failure, failure)
+        with pytest.raises(WorkerFailedError) as caught:
+            await asyncio.wait_for(rpc, timeout=2)
+        assert caught.value is failure
+        controller._backend_router.fail.assert_called_once_with(failure)
+        assert calls == {"rollout/0": [0], "rollout/1": [1]}
+    finally:
+        if not rpc.done():
+            rpc.cancel()
+        await asyncio.gather(rpc, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_worker_failure_notifies_live_waiter_and_dispatcher_with_closed_loop():
+    controller = RolloutController(
+        inf_engine=MockInferenceEngine,
+        config=create_test_config(),
+        scheduler=MockScheduler(),
+    )
+    controller._dispatcher = Mock()
+    loop = asyncio.new_event_loop()
+    closed_waiter = loop.create_future()
+    loop.close()
+    live_waiter = asyncio.get_running_loop().create_future()
+    controller._worker_failure_waiters.update((closed_waiter, live_waiter))
+    failure = WorkerFailedError("rollout/0", -9)
+
+    await asyncio.to_thread(controller._on_worker_failure, failure)
+
+    assert await asyncio.wait_for(live_waiter, timeout=2) is failure
+    controller._dispatcher.fail.assert_called_once_with(failure)
 
 
 if __name__ == "__main__":
