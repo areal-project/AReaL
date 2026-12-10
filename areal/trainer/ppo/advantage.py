@@ -312,17 +312,21 @@ class AdvantagePipeline:
         unpenalized_rewards = None
         # Reward Penalty on length
         if self.config.overlong_reward_penalty:
+            task_rewards = data["rewards"]
             if (
                 self.reward_norm
                 and meta is not None
                 and meta.rollout_groups is not None
             ):
-                unpenalized_rewards = data["rewards"].clone()
+                unpenalized_rewards = task_rewards
             overlong_tokens = self.config.overlong_tokens
             overlong_penalty_factor = self.config.overlong_penalty_factor
 
             assert overlong_tokens is not None
             assert overlong_penalty_factor is not None
+            # The penalty updates its input in place. Keep the raw scores
+            # available to reward normalization and actor diagnostics.
+            data["rewards"] = task_rewards.clone()
             data = reward_overlong_penalty(
                 data,
                 overlong_tokens=overlong_tokens,
@@ -493,6 +497,9 @@ class AdvantagePipeline:
         else:
             values = data["values"]
         bootstrap_values = values[batch_indices, seqlens - 1]
+        # A truncated trajectory whose graded reward is kept is already terminal;
+        # bootstrap from its final value only when truncation masked out the reward.
+        seq_bootstrap_mask = seq_truncated_mask & bool(self.mask_no_eos_with_zero)
         temporal_inputs = TemporalInputs(
             rewards=gae_outcome_rewards,
             kl_rewards=gae_kl_rewards,
@@ -500,7 +507,7 @@ class AdvantagePipeline:
             values=values,
             loss_mask=loss_mask,
             turn_ids=turn_ids,
-            seq_no_eos_mask=seq_truncated_mask,
+            seq_no_eos_mask=seq_bootstrap_mask,
             bootstrap_values=bootstrap_values,
             discount=self.discount,
             gae_lambda=self.gae_lambda_fn

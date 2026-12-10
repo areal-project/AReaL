@@ -40,6 +40,52 @@ def normalize_rocm_attention_backend(server_args) -> bool:
     return True
 
 
+def normalize_sm8x_attention_backend(server_args) -> bool:
+    """Replace fa3 with triton on CUDA SM8x GPUs with SGLang >= 0.5.20.
+
+    SGLang 0.5.20 precomputes FA3 scheduler_metadata during decode CUDA graph
+    capture with max_seqlen_k=1 (num_splits=1 -> no semaphore on arch < 90),
+    whereas forward_decode infers seqlen_k from page_table (num_splits > 1 ->
+    semaphore required), triggering a shape mismatch (sgl-project/sglang#22800).
+    """
+    import torch
+
+    from areal.utils import logging, pkg_version
+
+    if (
+        torch.version.hip is not None
+        or getattr(server_args, "attention_backend", None) != "fa3"
+        or not pkg_version.is_version_greater_or_equal("sglang", "0.5.20")
+        or not torch.cuda.is_available()
+    ):
+        return False
+
+    device_id = getattr(server_args, "base_gpu_id", 0) or 0
+    try:
+        major, minor = torch.cuda.get_device_capability(device_id)
+    except Exception:
+        major, minor = torch.cuda.get_device_capability(0)
+
+    if major != 8:
+        return False
+
+    server_args.attention_backend = "triton"
+    logging.getLogger("SGLangLaunchServer").info(
+        "attention_backend='fa3' hits a decode CUDA graph scheduler_metadata "
+        "shape mismatch on SM%d%d with SGLang >= 0.5.20; using 'triton' instead.",
+        major,
+        minor,
+    )
+    return True
+
+
+def normalize_attention_backend(server_args) -> bool:
+    """Normalize SGLang attention backend defaults for the current device."""
+    return normalize_rocm_attention_backend(
+        server_args
+    ) or normalize_sm8x_attention_backend(server_args)
+
+
 # ---- END AREAL ----
 
 
@@ -52,7 +98,7 @@ def areal_launch_server(server_args) -> None:
 
     # ---- BEGIN AREAL ----
     normalize_routed_experts_server_args(server_args)
-    normalize_rocm_attention_backend(server_args)
+    normalize_attention_backend(server_args)
     # ---- END AREAL ----
 
     from sglang.srt.entrypoints.engine import Engine, init_tokenizer_manager
@@ -61,6 +107,7 @@ def areal_launch_server(server_args) -> None:
         _setup_and_run_http_server,
         app,
     )
+    from sglang.srt.environ import envs
     from sglang.srt.managers.detokenizer_manager import run_detokenizer_process
 
     # ---- BEGIN AREAL ----
@@ -74,6 +121,13 @@ def areal_launch_server(server_args) -> None:
     )
     # ---- END AREAL ----
 
+    # AReaL's AWEX endpoints are registered on the Python HTTP app. The Rust
+    # server bypasses that app and cannot serve these endpoints.
+    if envs.SGLANG_RUST_SERVER.get():
+        raise RuntimeError(
+            "AReaL's SGLang AWEX endpoints require the Python HTTP server"
+        )
+
     # ---- BEGIN AREAL ----
     result_ipc = create_result_ipc()
     # ---- END AREAL ----
@@ -84,6 +138,7 @@ def areal_launch_server(server_args) -> None:
         port_args,
         scheduler_init_result,
         subprocess_watchdog,
+        weight_cache_daemon_procs,
     ) = Engine._launch_subprocesses(
         server_args=server_args,
         init_tokenizer_manager_func=init_tokenizer_manager,
@@ -93,17 +148,16 @@ def areal_launch_server(server_args) -> None:
         run_detokenizer_process_func=run_detokenizer_process,
     )
 
-    # ---- BEGIN AREAL ----
     if tokenizer_manager is None:
-        return
-    # ---- END AREAL ----
+        Engine._terminate_weight_cache_daemons(weight_cache_daemon_procs)
+        raise RuntimeError("SGLang did not create a Python tokenizer manager")
 
-    # ---- BEGIN AREAL ----
-    rpc_proxy = RpcProxy(port_args, result_ipc)
-    register_awex_endpoints(app, rpc_proxy)
-    # ---- END AREAL ----
-
+    rpc_proxy = None
     try:
+        # ---- BEGIN AREAL ----
+        rpc_proxy = RpcProxy(port_args, result_ipc)
+        register_awex_endpoints(app, rpc_proxy)
+        # ---- END AREAL ----
         _setup_and_run_http_server(
             server_args,
             tokenizer_manager,
@@ -115,7 +169,9 @@ def areal_launch_server(server_args) -> None:
         )
     finally:
         # ---- BEGIN AREAL ----
-        rpc_proxy.close()
+        if rpc_proxy is not None:
+            rpc_proxy.close()
+        Engine._terminate_weight_cache_daemons(weight_cache_daemon_procs)
         # ---- END AREAL ----
 
 
