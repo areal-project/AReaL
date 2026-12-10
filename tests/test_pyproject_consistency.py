@@ -58,6 +58,32 @@ def test_default_transformers_can_differ_but_qwen_group_must_match():
     assert _Checker("sglang", "vllm").run(a, b) == 1
 
 
+def test_backend_optional_deps_and_prerelease_can_differ_but_shared_deps_match():
+    a = {
+        "project": {
+            "optional-dependencies": {
+                "kernels": ["kernels>=0.14.1,<0.15"],
+                "tms": ["torch_memory_saver>=0.0.9.post1"],
+                "cuda-train": ["areal[kernels]", "shared-package==1"],
+            }
+        },
+        "tool": {"uv": {"prerelease": "allow"}},
+    }
+    # Backend-specific optional deps and the prerelease policy may differ.
+    b = deepcopy(a)
+    b["project"]["optional-dependencies"]["kernels"] = ["kernels==0.12.2"]
+    b["project"]["optional-dependencies"]["tms"] = ["torch_memory_saver==0.0.9"]
+    del b["tool"]["uv"]["prerelease"]
+    assert _Checker("sglang", "vllm").run(a, b) == 0
+
+    # A shared, non-escapable dependency must still match.
+    b["project"]["optional-dependencies"]["cuda-train"] = [
+        "areal[kernels]",
+        "shared-package==2",
+    ]
+    assert _Checker("sglang", "vllm").run(a, b) == 1
+
+
 def _torch_uv(cuda: str) -> dict:
     index = f"pytorch-{cuda}"
     return {
@@ -81,6 +107,27 @@ def _torch_uv(cuda: str) -> dict:
 
 def test_torch_index_can_differ_between_backends():
     assert _Checker("sglang", "vllm").run(_torch_uv("cu129"), _torch_uv("cu130")) == 0
+
+
+def test_escapable_only_index_can_differ_regardless_of_name():
+    # The exemption depends on which packages use the index, not on its name.
+    a, b = _torch_uv("cu129"), _torch_uv("cu130")
+    for cfg, cuda in ((a, "cu129"), (b, "cu130")):
+        uv = cfg["tool"]["uv"]
+        name = f"flashinfer-{cuda}"
+        uv["index"].append(
+            {"name": name, "url": f"https://example.invalid/{cuda}", "explicit": True}
+        )
+        uv["sources"]["flashinfer-python"] = [{"index": name}]
+    assert _Checker("sglang", "vllm").run(a, b) == 0
+
+
+def test_shared_index_mismatch_is_reported_once():
+    a, b = _torch_uv("cu129"), _torch_uv("cu129")
+    b["tool"]["uv"]["index"].append({"name": "extra", "url": "https://example.invalid"})
+    checker = _Checker("sglang", "vllm")
+    assert checker.run(a, b) == 1
+    assert len([e for e in checker.errors if "tool.uv.index" in e]) == 1
 
 
 def test_shared_index_must_match_even_when_torch_uses_it():
