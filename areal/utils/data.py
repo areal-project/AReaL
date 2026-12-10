@@ -2119,6 +2119,53 @@ def cycle_dataloader(dataloader: StatefulDataLoader, num_cycles: int = -1):
             break
 
 
+@dataclass(frozen=True)
+class LogicalRolloutRewards:
+    """Raw references and row indices for a batch of logical rollouts."""
+
+    references: torch.Tensor
+    explicit: torch.Tensor
+    row_to_rollout: torch.Tensor
+    first_rows: torch.Tensor
+
+
+def resolve_logical_rollout_rewards(
+    row_rewards: torch.Tensor, meta: TrajBatchMeta
+) -> LogicalRolloutRewards:
+    """Use the explicit reference or first row of each logical rollout.
+
+    Callers decide whether they can consume differing row scores without an
+    explicit reference. Pass floating-point row rewards to preserve fractional
+    references.
+    """
+    counts: list[int] = []
+    references: list[float | None] = []
+    groups = meta.rollout_groups or [None] * meta.n_trajs
+    for group, rows in zip(groups, meta.traj_group_sizes, strict=True):
+        counts.extend(group.row_counts if group is not None else [1] * rows)
+        references.extend(group.rewards if group is not None else [None] * rows)
+    repeats = torch.tensor(counts, device=row_rewards.device, dtype=torch.long)
+    first_rows = repeats.cumsum(0) - repeats
+    row_to_rollout = torch.repeat_interleave(
+        torch.arange(len(counts), device=row_rewards.device),
+        repeats,
+        output_size=row_rewards.shape[0],
+    )
+    explicit = torch.tensor(
+        [reward is not None for reward in references],
+        device=row_rewards.device,
+        dtype=torch.bool,
+    )
+    rewards = torch.where(
+        explicit,
+        row_rewards.new_tensor(
+            [reward if reward is not None else 0.0 for reward in references]
+        ),
+        row_rewards[first_rows],
+    )
+    return LogicalRolloutRewards(rewards, explicit, row_to_rollout, first_rows)
+
+
 def normalize_rollout_rewards(
     row_rewards: torch.Tensor,
     norm: "Normalization",
@@ -2143,27 +2190,9 @@ def normalize_rollout_rewards(
     )
     if norm.mean_level is None and norm.std_level is None:
         return scores.float()
-    counts: list[int] = []
-    explicit: list[float | None] = []
-    groups = meta.rollout_groups or [None] * meta.n_trajs
-    for group, rows in zip(groups, meta.traj_group_sizes):
-        counts.extend(group.row_counts if group is not None else [1] * rows)
-        explicit.extend(group.rewards if group is not None else [None] * rows)
-    repeats = torch.tensor(counts, device=row_rewards.device, dtype=torch.long)
-    starts = repeats.cumsum(0) - repeats
-    member = torch.repeat_interleave(
-        torch.arange(len(counts), device=row_rewards.device),
-        repeats,
-        output_size=row_rewards.shape[0],
-    )
-    supplied = torch.tensor(
-        [r is not None for r in explicit], device=row_rewards.device, dtype=torch.bool
-    )
-    reference = torch.where(
-        supplied,
-        scores.new_tensor([r if r is not None else 0.0 for r in explicit]),
-        row_rewards[starts],
-    )
+    layout = resolve_logical_rollout_rewards(row_rewards.to(scores.dtype), meta)
+    reference = layout.references
+    member = layout.row_to_rollout
     if normalization_rewards is not None:
         if not isinstance(normalization_rewards, torch.Tensor):
             raise TypeError("normalization_rewards must be a tensor")
@@ -2185,10 +2214,12 @@ def normalize_rollout_rewards(
     else:
         equal_rows = row_rewards == reference[member]
         if unpenalized_rewards is not None:
-            equal_rows &= unpenalized_rewards == unpenalized_rewards[starts][member]
-        invalid_reference = torch.any(~supplied[member] & ~equal_rows)
+            equal_rows &= (
+                unpenalized_rewards == unpenalized_rewards[layout.first_rows][member]
+            )
+        invalid_reference = torch.any(~layout.explicit[member] & ~equal_rows)
         if require_shaped_references:
-            invalid_reference |= supplied.any()
+            invalid_reference |= layout.explicit.any()
     if dist.is_initialized() and (
         norm.mean_level == "batch" or norm.std_level == "batch"
     ):
