@@ -4,11 +4,15 @@
 # Usage:
 #   docker build -t areal-runtime:dev-sglang .                          # default (sglang)
 #   docker build --build-arg VARIANT=vllm -t areal-runtime:dev-vllm .    # vllm variant
+ARG VARIANT=sglang
+ARG SGLANG_BASE_IMAGE=lmsysorg/sglang:v0.5.20-cu130-runtime
 
 # ============================================================
 # BUILDER STAGE: compile C++ extensions and install all deps
 # ============================================================
-FROM lmsysorg/sglang:v0.5.10.post1-runtime AS builder
+# vLLM 0.33 and its torch +cu130 build need CUDA 13 to run and to compile the
+# C++ extensions below, so the vLLM stages use the cu130 base image.
+FROM lmsysorg/sglang:v0.5.10.post1-cu130-runtime AS vllm-builder
 
 ARG VARIANT
 
@@ -210,7 +214,7 @@ RUN uv pip install --no-cache-dir -U setuptools nvidia-ml-py
 # RUNTIME STAGE: lean final image (no build tools, no source
 # checkouts, no intermediate compilation artifacts)
 # ============================================================
-FROM lmsysorg/sglang:v0.5.10.post1-runtime
+FROM lmsysorg/sglang:v0.5.10.post1-cu130-runtime AS vllm-final
 
 ARG VARIANT
 
