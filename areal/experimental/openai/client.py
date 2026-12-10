@@ -1388,29 +1388,36 @@ class AsyncCompletionsWithReward(BaseAsyncCompletions):
             if "sglang" in type(self.engine).__name__.lower():
                 tools_list = _align_tools_with_sglang(tools_list)
 
-        tokenizer_messages = messages_for_tokenizer if has_images else messages_list
-        tokenizer_messages = _parse_tool_call_arguments(tokenizer_messages)
-        concat_messages = (
-            interaction.remaining_messages if interaction is not None else messages_list
-        )
-        if has_images:
-            _, concat_messages, _ = _extract_images_from_messages(concat_messages)
-        concat_messages = _parse_tool_call_arguments(concat_messages)
-        prepared_prompt = await _prepare_prompt(
-            tokenizer=self.tokenizer,
-            processor=self.processor,
-            tokenizer_messages=tokenizer_messages,
-            concat_messages=concat_messages,
-            image_data=image_data,
-            parent=interaction.parent if interaction is not None else None,
-            chat_template_type=self.chat_template_type,
-            tools=tools_list,
-            extra_body=extra_body,
-            require_multimodal_processor=self.require_multimodal_processor,
-            processor_cache=processor_cache,
-            align_sglang_images=_is_sglang_backend(self.engine),
-            image_pixel_bounds=getattr(self.engine, "image_pixel_bounds", None),
-        )
+        try:
+            tokenizer_messages = messages_for_tokenizer if has_images else messages_list
+            tokenizer_messages = _parse_tool_call_arguments(tokenizer_messages)
+            concat_messages = (
+                interaction.remaining_messages
+                if interaction is not None
+                else messages_list
+            )
+            if has_images:
+                _, concat_messages, _ = _extract_images_from_messages(concat_messages)
+            concat_messages = _parse_tool_call_arguments(concat_messages)
+            prepared_prompt = await _prepare_prompt(
+                tokenizer=self.tokenizer,
+                processor=self.processor,
+                tokenizer_messages=tokenizer_messages,
+                concat_messages=concat_messages,
+                image_data=image_data,
+                parent=interaction.parent if interaction is not None else None,
+                chat_template_type=self.chat_template_type,
+                tools=tools_list,
+                extra_body=extra_body,
+                require_multimodal_processor=self.require_multimodal_processor,
+                processor_cache=processor_cache,
+                align_sglang_images=_is_sglang_backend(self.engine),
+                image_pixel_bounds=getattr(self.engine, "image_pixel_bounds", None),
+            )
+        except Exception:
+            if interaction is not None and cache is not None and completion_id in cache:
+                del cache[completion_id]
+            raise
         prompt_token_ids = prepared_prompt.input_ids
         if interaction is not None and self.processor is not None:
             interaction.prompt_token_ids = list(prompt_token_ids)
