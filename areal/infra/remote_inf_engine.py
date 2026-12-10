@@ -9,7 +9,7 @@ import shutil
 import subprocess
 import time
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from concurrent.futures import Future
 from dataclasses import replace
 from datetime import datetime
@@ -1944,6 +1944,16 @@ class RemoteInfEngine(InferenceEngine):
             should_accept_fn=resolved_should_accept_fn,
             dynamic_bs=dynamic_bs,
         )
+
+    def get_pending_prompts(self) -> list[Any]:
+        """Return prompts pulled by ``prepare_batch`` that have not yet been consumed."""
+        if self._workflow_executor is None:
+            return []
+        return self._workflow_executor.get_pending_prompts()
+
+    def load_pending_prompts(self, prompts: Sequence[Any]) -> None:
+        """Restore unconsumed prompts to be submitted first on ``prepare_batch``."""
+        self.workflow_executor.load_pending_prompts(prompts)
 
     @trace_perf("remote_inf_engine.pause_generation", category="misc")
     def pause_generation(self):

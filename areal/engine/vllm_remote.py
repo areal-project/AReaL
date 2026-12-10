@@ -4,7 +4,7 @@ import os
 import subprocess
 import sys
 import uuid
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import Future
 from typing import Any
 
@@ -548,6 +548,12 @@ class RemotevLLMEngine(InferenceEngine):
             reward_normalization_use_std=reward_normalization_use_std,
             drop_incomplete_group=drop_incomplete_group,
         )
+
+    def get_pending_prompts(self) -> list[Any]:
+        return self._engine.get_pending_prompts()
+
+    def load_pending_prompts(self, prompts: Sequence[Any]) -> None:
+        return self._engine.load_pending_prompts(prompts)
 
     def compute_logp(self, data: list[dict[str, Any]]) -> list[torch.Tensor]:
         return self._engine.compute_logp(data)

@@ -20,7 +20,7 @@ import time
 import traceback
 import uuid
 from collections import deque
-from collections.abc import AsyncGenerator, Callable
+from collections.abc import AsyncGenerator, Callable, Sequence
 from dataclasses import dataclass
 from threading import Lock
 from typing import TYPE_CHECKING, Any, cast
@@ -1457,6 +1457,16 @@ class RolloutControllerV2:
         )
         # Return list of trajectories (matching RolloutController API)
         return [r for r in results if r is not None]
+
+    def get_pending_prompts(self) -> list[Any]:
+        """Return prompts pulled by ``prepare_batch`` that have not yet been consumed."""
+        if self._workflow_executor is None:
+            return []
+        return self._workflow_executor.get_pending_prompts()
+
+    def load_pending_prompts(self, prompts: Sequence[Any]) -> None:
+        """Restore unconsumed prompts to be submitted first on ``prepare_batch``."""
+        self.workflow_executor.load_pending_prompts(prompts)
 
     async def chat_completion(
         self,

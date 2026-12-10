@@ -52,6 +52,7 @@ class RecoverInfo:
     stats_logger_info: dict
     dataloader_info: dict | list[dict]
     checkpoint_info: dict
+    rollout_info: dict | list[dict] = dataclasses.field(default_factory=dict)
 
     def dump(self, dump_dir: str):
         # Dumps the recover info to multiple files in `dump_dir`:
@@ -59,17 +60,21 @@ class RecoverInfo:
         # 2. *_info.json or *_info.pkl: contains other informantion required for recover.
 
         if dist.is_initialized():
-            # Since dataloader state is different across distributed ranks,
-            # we need to all gather the dataloader state from all ranks.
-            # In this situation, saved dataloader_info is a list of states from all ranks.
+            # Since dataloader/rollout state is different across distributed ranks,
+            # we need to all gather them from all ranks.
+            # In this situation, saved dataloader_info / rollout_info is a list of states from all ranks.
             dataloader_info = [None for _ in range(dist.get_world_size())]
             dist.all_gather_object(dataloader_info, self.dataloader_info)
+
+            rollout_info = [None for _ in range(dist.get_world_size())]
+            dist.all_gather_object(rollout_info, self.rollout_info)
 
             # To avoid contention, do not dump on multiple ranks
             if dist.get_rank() != 0:
                 return
         else:
             dataloader_info = self.dataloader_info
+            rollout_info = self.rollout_info
 
         os.makedirs(dump_dir, exist_ok=True)
         step_info_path = os.path.join(dump_dir, "step_info.json")
@@ -95,6 +100,10 @@ class RecoverInfo:
         dataloader_info_path = os.path.join(dump_dir, "dataloader_info.pkl")
         with open(dataloader_info_path, "wb") as f:
             pickle.dump(dataloader_info, f)
+
+        rollout_info_path = os.path.join(dump_dir, "rollout_info.pkl")
+        with open(rollout_info_path, "wb") as f:
+            pickle.dump(rollout_info, f)
 
     @classmethod
     def load(cls, load_dir: str):
@@ -139,6 +148,20 @@ class RecoverInfo:
                         )
                         dataloader_info = dataloader_info[dist.get_rank()]
 
+            rollout_info_path = os.path.join(load_dir, "rollout_info.pkl")
+            if os.path.exists(rollout_info_path):
+                with open(rollout_info_path, "rb") as f:
+                    rollout_info = pickle.load(f)
+                    if isinstance(rollout_info, list):
+                        if dist.is_initialized():
+                            assert dist.get_world_size() == len(rollout_info), (
+                                f"Rollout info list length {len(rollout_info)} does not match "
+                                f"the world size {dist.get_world_size()}."
+                            )
+                            rollout_info = rollout_info[dist.get_rank()]
+            else:
+                rollout_info = {}
+
             return cls(
                 last_step_info=last_step_info,
                 saver_info=saver_info,
@@ -146,6 +169,7 @@ class RecoverInfo:
                 stats_logger_info=stats_logger_info,
                 dataloader_info=dataloader_info,
                 checkpoint_info=checkpoint_info,
+                rollout_info=rollout_info,
             )
         except Exception as e:
             logger.error(f"Failed to load recover info from {load_dir}: {e}")
@@ -290,6 +314,24 @@ class RecoverHandler:
             and bool(getattr(megatron_config, "async_save", False))
         )
 
+    @staticmethod
+    def _get_pending_prompts(inference_engine: Any) -> list[Any]:
+        if inference_engine is None:
+            return []
+        getter = getattr(inference_engine, "get_pending_prompts", None)
+        if not callable(getter):
+            return []
+        prompts = getter()
+        return list(prompts) if isinstance(prompts, (list, tuple)) else []
+
+    @staticmethod
+    def _load_pending_prompts(inference_engine: Any, prompts: list[Any]) -> None:
+        if inference_engine is None or not prompts:
+            return
+        loader = getattr(inference_engine, "load_pending_prompts", None)
+        if callable(loader):
+            loader(prompts)
+
     def dump(
         self,
         engine: TrainEngine
@@ -303,6 +345,7 @@ class RecoverHandler:
         tokenizer: PreTrainedTokenizerFast | None = None,
         processor: AutoProcessor | None = None,
         base_model_path: str | None = None,
+        inference_engine: InferenceEngine | Any | None = None,
     ):
         if self.config.mode in ("disabled", "off"):
             return
@@ -321,6 +364,8 @@ class RecoverHandler:
         sampler = getattr(dataloader, "sampler", None)
         if isinstance(sampler, DistributedSampler):
             dataloader_info[self._SAMPLER_EPOCH_KEY] = sampler.epoch
+        pending_prompts = self._get_pending_prompts(inference_engine)
+        rollout_info = {"pending_prompts": pending_prompts} if pending_prompts else {}
 
         recover_info = RecoverInfo(
             last_step_info=self.last_step_info,
@@ -329,6 +374,7 @@ class RecoverHandler:
             stats_logger_info=stats_logger.state_dict(),
             dataloader_info=dataloader_info,
             checkpoint_info=self.freq_ctl.state_dict(),
+            rollout_info=rollout_info,
         )
         save_root = Saver.get_save_root(
             self.config.experiment_name,
@@ -502,6 +548,11 @@ class RecoverHandler:
 
             if inference_engine is not None:
                 assert weight_update_meta is not None
+                pending_prompts = (
+                    recover_info.rollout_info.get("pending_prompts", [])
+                    if isinstance(recover_info.rollout_info, dict)
+                    else []
+                )
                 update_engine = normalized_engine[inference_engine_update_from]
                 versioned_meta = weight_update_meta.with_version(recovery_version)
                 update_engine.connect_engine(inference_engine, versioned_meta)
@@ -540,6 +591,12 @@ class RecoverHandler:
                         inference_engine.onload(tags=["cuda_graph"])
                         inference_engine.onload(tags=["kv_cache"])
                         call_maybe_async(inference_engine.continue_generation)
+                    if pending_prompts:
+                        self._load_pending_prompts(inference_engine, pending_prompts)
+                        logger.info(
+                            "Restored %d pending in-flight rollout prompt(s) from checkpoint.",
+                            len(pending_prompts),
+                        )
                     can_resume_inference = True
                 finally:
                     # Do not admit work with partially restored/published weights.

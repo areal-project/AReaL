@@ -8,10 +8,9 @@ import os
 import random
 import threading
 import time
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Generator, Iterator, Sequence
 from dataclasses import dataclass, replace
-from typing import TYPE_CHECKING, Any, Generic, TypeVar, Protocol
-from collections.abc import Generator
+from typing import TYPE_CHECKING, Any, Generic, Protocol, TypeVar
 from collections import deque
 import torch
 import requests
@@ -345,6 +344,76 @@ def _select_results(
     return selected, pending
 
 
+class PendingPromptTracker:
+    """Track unconsumed ``prepare_batch`` prompts across prefetch and recovery.
+
+    Every prompt pulled from the dataloader via ``prepare_batch`` belongs to
+    exactly one of four disjoint states:
+
+    1. Already consumed by ``wait_results`` / ``wait_for_task``.
+    2. Submitted to the dispatcher (queued, running, or awaiting collection)
+       in ``_in_flight`` (preserving submission order).
+    3. Restored from a prior checkpoint in ``_restored`` (awaiting submission).
+    4. Buffered from the most recently pulled dataloader batch in
+       ``_batch_buffer`` (not yet yielded to the dispatcher).
+
+    Snapshots return ``_in_flight + _restored + _batch_buffer``, preserving
+    chronological dataloader order across arbitrary repeated recoveries.
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._restored: deque[Any] = deque()
+        self._in_flight: dict[int, Any] = {}
+        self._batch_buffer: deque[Any] = deque()
+
+    def acquire(self, task_id: int, batch_iter: Iterator[Any]) -> Any:
+        """Pop the next prompt (restored first, then buffered/dataloader) and track it."""
+        while True:
+            with self._lock:
+                if self._restored:
+                    item = self._restored.popleft()
+                    self._in_flight[task_id] = item
+                    return item
+                if self._batch_buffer:
+                    item = self._batch_buffer.popleft()
+                    self._in_flight[task_id] = item
+                    return item
+            batch = list(next(batch_iter))
+            if batch:
+                with self._lock:
+                    self._batch_buffer.extend(batch)
+
+    def release(self, task_id: int) -> None:
+        """Untrack a task that failed before submission."""
+        with self._lock:
+            self._in_flight.pop(task_id, None)
+
+    def on_consumed(self, task_id: int) -> None:
+        """Untrack a task once its result has been consumed."""
+        with self._lock:
+            self._in_flight.pop(task_id, None)
+
+    def get_pending_prompts(self) -> list[Any]:
+        """Return all unconsumed prompts in chronological order."""
+        with self._lock:
+            return (
+                list(self._in_flight.values())
+                + list(self._restored)
+                + list(self._batch_buffer)
+            )
+
+    def load_pending_prompts(self, prompts: Sequence[Any]) -> None:
+        """Stage prompts recovered from a checkpoint to be submitted first."""
+        with self._lock:
+            if self._in_flight:
+                raise RuntimeError(
+                    "Cannot load pending prompts while rollout tasks are already in flight."
+                )
+            self._restored = deque(prompts)
+            self._batch_buffer.clear()
+
+
 class BatchTaskDispatcher(Generic[TInput, TResult]):
     """Generic dispatcher for asynchronous task execution with staleness control.
 
@@ -358,6 +427,8 @@ class BatchTaskDispatcher(Generic[TInput, TResult]):
     - Main thread: submit_task_input() enqueues, wait_results() polls results
     """
 
+    on_task_consumed: Callable[[int], None] | None = None
+
     def __init__(
         self,
         max_queue_size: int,
@@ -368,6 +439,7 @@ class BatchTaskDispatcher(Generic[TInput, TResult]):
         deterministic_order: bool = False,
         consume_result: Callable[[TResult | None], TResult | None] | None = None,
         health_check: Callable[[], None] | None = None,
+        on_task_consumed: Callable[[int], None] | None = None,
     ):
         self.runner = AsyncTaskRunner(
             max_queue_size=max_queue_size,
@@ -380,6 +452,7 @@ class BatchTaskDispatcher(Generic[TInput, TResult]):
         self.terminal_error_fn = terminal_error_fn
         self.deterministic_order = deterministic_order
         self.health_check = health_check
+        self.on_task_consumed = on_task_consumed
         self.logger: Logger
 
         # Unbounded deques for producer/consumer pattern
@@ -726,6 +799,11 @@ class BatchTaskDispatcher(Generic[TInput, TResult]):
                 self._active_task_ids.discard(r.task_id)
                 self._task_callbacks.pop(r.task_id, None)
 
+        on_task_consumed = getattr(self, "on_task_consumed", None)
+        if on_task_consumed is not None:
+            for r in selected:
+                on_task_consumed(r.task_id)
+
         return [self.consume_result(r.data) for r in selected]
 
     def wait_for_task(
@@ -773,6 +851,9 @@ class BatchTaskDispatcher(Generic[TInput, TResult]):
             self._task_callbacks.pop(task_id, None)
             self._result_cv.notify_all()
             result = found_result.data
+        on_task_consumed = getattr(self, "on_task_consumed", None)
+        if on_task_consumed is not None:
+            on_task_consumed(task_id)
         return self.consume_result(result) if consume else result
 
     def _pop_terminal_error_locked(
@@ -793,6 +874,9 @@ class BatchTaskDispatcher(Generic[TInput, TResult]):
             self._pending_results.pop(pending_task_id)
             self._active_task_ids.discard(pending_task_id)
             self._task_callbacks.pop(pending_task_id, None)
+            on_task_consumed = getattr(self, "on_task_consumed", None)
+            if on_task_consumed is not None:
+                on_task_consumed(pending_task_id)
             self._result_cv.notify_all()
             return error
         return None
@@ -944,6 +1028,7 @@ class WorkflowExecutor:
         ) = None
 
         self._task_id_generator = TaskIdGenerator()
+        self._pending_prompt_tracker = PendingPromptTracker()
 
         # Lazy-loaded tokenizer for trajectory dumping
         self._tokenizer = None
@@ -1277,6 +1362,7 @@ class WorkflowExecutor:
             enable_tracing=self.config.enable_rollout_tracing,
             terminal_error_fn=get_workflow_result_error,
             deterministic_order=getattr(self.config, "deterministic_sampling", False),
+            on_task_consumed=self._pending_prompt_tracker.on_consumed,
         )
 
         # Initialize the dispatcher's async task runner
@@ -1746,17 +1832,18 @@ class WorkflowExecutor:
         """
 
         def task_input_generator():
-            for data in cycle_dataloader(dataloader):
-                for item in data:
-                    # Workflow is already resolved by RemoteInfEngine
-                    task_id = self._task_id_generator.next()
-                    perf_tracer.register_task(task_id)
-                    yield _RolloutTaskInput(
-                        data=item,
-                        workflow=workflow,
-                        should_accept_fn=should_accept_fn,
-                        task_id=task_id,
-                    )
+            batch_iter = cycle_dataloader(dataloader)
+            while True:
+                task_id = self._task_id_generator.next()
+                item = self._pending_prompt_tracker.acquire(task_id, batch_iter)
+                # Workflow is already resolved by RemoteInfEngine
+                perf_tracer.register_task(task_id)
+                yield _RolloutTaskInput(
+                    data=item,
+                    workflow=workflow,
+                    should_accept_fn=should_accept_fn,
+                    task_id=task_id,
+                )
 
         if not hasattr(self, "data_generator"):
             self.data_generator = task_input_generator()
@@ -1774,6 +1861,14 @@ class WorkflowExecutor:
 
         # Return list of trajectory dicts (filter out None)
         return [r.trajectory for r in results if r is not None]
+
+    def get_pending_prompts(self) -> list[Any]:
+        """Return prompts pulled by ``prepare_batch`` that have not yet been consumed."""
+        return self._pending_prompt_tracker.get_pending_prompts()
+
+    def load_pending_prompts(self, prompts: Sequence[Any]) -> None:
+        """Restore unconsumed prompts to be submitted first on ``prepare_batch``."""
+        self._pending_prompt_tracker.load_pending_prompts(prompts)
 
     def pause(self):
         """Pause request submission for async rollout.
