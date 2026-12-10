@@ -324,7 +324,8 @@ image tag exists before committing, and check that both `VARIANT=sglang` and
 `VARIANT=vllm` resolve to the intended final stage.
 
 **No Dockerfile changes needed** for: `megatron-core`, `megatron-bridge`,
-`transformers`, `peft`, `vllm`, `torchao`. These are installed via
+`transformers`, `peft`, `vllm`, `torchao` — unless the upgrade also moves torch (a
+`vllm` upgrade usually does; vLLM pins an exact torch). These are installed via
 `uv pip install -r pyproject.toml` in Stage 3, which reads the updated pyproject
 automatically.
 
