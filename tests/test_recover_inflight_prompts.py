@@ -896,3 +896,169 @@ def test_pending_prompt_tracker_unit_invariants_and_remote_inf_delegation():
     engine._workflow_executor = fake_executor
     engine.load_pending_prompts([{"id": 7}, {"id": 8}])
     assert engine.get_pending_prompts() == [{"id": 7}, {"id": 8}]
+
+
+def _gloo_multiprocess_recover_worker(
+    rank: int,
+    world_size: int,
+    store_path: str,
+    phase: str,
+    ckpt1_dir: str,
+    ckpt2_dir: str,
+    legacy_dir: str,
+):
+    import os
+    import pickle
+
+    import torch.distributed as dist
+
+    from areal.utils.recover import RecoverInfo
+
+    store = dist.FileStore(store_path, world_size)
+    dist.init_process_group(
+        backend="gloo", store=store, rank=rank, world_size=world_size
+    )
+    try:
+        base_id = 1 if rank == 0 else 101
+        if phase == "phase1_dump":
+            tracker = PendingPromptTracker()
+            batch_iter = iter(
+                [[{"id": base_id}, {"id": base_id + 1}, {"id": base_id + 2}]]
+            )
+            assert tracker.acquire(0, batch_iter) == {"id": base_id}
+            assert tracker.acquire(1, batch_iter) == {"id": base_id + 1}
+            assert tracker.acquire(2, batch_iter) == {"id": base_id + 2}
+            info = RecoverInfo(
+                last_step_info=StepInfo(
+                    epoch=0, epoch_step=0, global_step=0, steps_per_epoch=4
+                ),
+                saver_info={},
+                evaluator_info={},
+                stats_logger_info={},
+                dataloader_info={"rank": rank, "cursor": 3},
+                checkpoint_info={},
+                rollout_info={"pending_prompts": tracker.get_pending_prompts()},
+            )
+            info.dump(ckpt1_dir)
+            dist.barrier()
+            if rank == 0:
+                with open(os.path.join(ckpt1_dir, "rollout_info.pkl"), "rb") as f:
+                    saved = pickle.load(f)
+                assert [
+                    [p["id"] for p in entry["pending_prompts"]] for entry in saved
+                ] == [[1, 2, 3], [101, 102, 103]]
+
+        elif phase == "phase2_recover_consume_and_dump":
+            loaded = RecoverInfo.load(ckpt1_dir)
+            assert loaded.dataloader_info == {"rank": rank, "cursor": 3}
+            restored = loaded.rollout_info["pending_prompts"]
+            assert [p["id"] for p in restored] == [base_id, base_id + 1, base_id + 2]
+
+            tracker = PendingPromptTracker()
+            tracker.load_pending_prompts(restored)
+            empty_iter = iter([])
+            first = tracker.acquire(10, empty_iter)
+            assert first == {"id": base_id}
+            tracker.release(10)
+
+            info2 = RecoverInfo(
+                last_step_info=StepInfo(
+                    epoch=0, epoch_step=1, global_step=1, steps_per_epoch=4
+                ),
+                saver_info={},
+                evaluator_info={},
+                stats_logger_info={},
+                dataloader_info={"rank": rank, "cursor": 3},
+                checkpoint_info={},
+                rollout_info={"pending_prompts": tracker.get_pending_prompts()},
+            )
+            info2.dump(ckpt2_dir)
+            dist.barrier()
+            if rank == 0:
+                with open(os.path.join(ckpt2_dir, "rollout_info.pkl"), "rb") as f:
+                    saved2 = pickle.load(f)
+                assert [
+                    [p["id"] for p in entry["pending_prompts"]] for entry in saved2
+                ] == [[2, 3], [102, 103]]
+
+        elif phase == "phase3_drain_and_legacy":
+            loaded2 = RecoverInfo.load(ckpt2_dir)
+            assert loaded2.dataloader_info == {"rank": rank, "cursor": 3}
+            tracker = PendingPromptTracker()
+            tracker.load_pending_prompts(loaded2.rollout_info["pending_prompts"])
+
+            fresh_iter = iter([[{"id": base_id + 3}, {"id": base_id + 4}]])
+            drained_ids = []
+            for tid in range(4):
+                item = tracker.acquire(tid, fresh_iter)
+                assert item is not None
+                drained_ids.append(item["id"])
+                tracker.release(tid)
+            assert drained_ids == [
+                base_id + 1,
+                base_id + 2,
+                base_id + 3,
+                base_id + 4,
+            ]
+            assert tracker.get_pending_prompts() == []
+
+            legacy = RecoverInfo.load(legacy_dir)
+            assert legacy.dataloader_info == {"rank": rank, "cursor": 3}
+            assert legacy.rollout_info == {}
+    finally:
+        dist.destroy_process_group()
+
+
+def test_multiprocess_gloo_recover_preserves_per_rank_pending_prompts(tmp_path):
+    """Real 2-process Gloo collective roundtrip across fresh process restarts."""
+    import shutil
+
+    import torch.multiprocessing as mp
+
+    ckpt1_dir = str(tmp_path / "ckpt1")
+    ckpt2_dir = str(tmp_path / "ckpt2")
+    legacy_dir = str(tmp_path / "legacy_ckpt")
+
+    mp.spawn(
+        _gloo_multiprocess_recover_worker,
+        args=(
+            2,
+            str(tmp_path / "store_phase1"),
+            "phase1_dump",
+            ckpt1_dir,
+            ckpt2_dir,
+            legacy_dir,
+        ),
+        nprocs=2,
+        join=True,
+    )
+    mp.spawn(
+        _gloo_multiprocess_recover_worker,
+        args=(
+            2,
+            str(tmp_path / "store_phase2"),
+            "phase2_recover_consume_and_dump",
+            ckpt1_dir,
+            ckpt2_dir,
+            legacy_dir,
+        ),
+        nprocs=2,
+        join=True,
+    )
+
+    shutil.copytree(ckpt2_dir, legacy_dir)
+    os.remove(os.path.join(legacy_dir, "rollout_info.pkl"))
+
+    mp.spawn(
+        _gloo_multiprocess_recover_worker,
+        args=(
+            2,
+            str(tmp_path / "store_phase3"),
+            "phase3_drain_and_legacy",
+            ckpt1_dir,
+            ckpt2_dir,
+            legacy_dir,
+        ),
+        nprocs=2,
+        join=True,
+    )
