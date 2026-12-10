@@ -1,0 +1,42 @@
+# Intel XPU counterpart of Dockerfile, vLLM inference backend only.
+#
+# Usage:
+#   docker build -f Dockerfile.xpu -t areal-runtime:dev-xpu-vllm .
+#
+# Builds on vLLM's official XPU image and keeps its XPU builds of torch, vLLM, triton and
+# oneCCL: pyproject.vllm.toml pins a CUDA torch, so every package below is installed
+# --no-deps. Validated on 4 x Intel Arc Pro B60 (24 GB).
+
+ARG BASE_IMAGE=vllm/vllm-openai-xpu:v0.33.0@sha256:be3a9aea234be64ffc2816ac561c597e0f0b1f44a61a7f4912780e4d77450086
+FROM ${BASE_IMAGE}
+
+SHELL ["/bin/bash", "-o", "pipefail", "-c"]
+
+# The base image ships torch 2.14.0+xpu, vLLM 0.33.0+xpu, vllm-xpu-kernels, oneCCL 2022.1
+# and xpu-smi in /opt/venv, and sets LD_LIBRARY_PATH=/opt/venv/lib so oneCCL finds its
+# plugins (libccl.so.1, libccl_legacy.so).
+ENV VIRTUAL_ENV=/opt/venv
+
+##############################################################
+# Python dependencies (pure-Python delta versus the base image)
+##############################################################
+
+COPY requirements-xpu.txt /tmp/requirements-xpu.txt
+RUN uv pip install --no-deps --no-cache -r /tmp/requirements-xpu.txt \
+    && rm /tmp/requirements-xpu.txt
+
+##############################################################
+# Install AReaL from local source (last for fast iteration)
+##############################################################
+
+COPY . /AReaL
+RUN uv pip install --no-deps --no-cache -e /AReaL
+
+# Fail the build if the XPU torch was replaced or AReaL's vLLM server does not import.
+RUN cd / && python -c "import torch, vllm, areal, kernels; \
+    import areal.engine.vllm_ext.areal_vllm_server; \
+    assert torch.version.xpu, torch.__version__; print('OK', torch.__version__, vllm.__version__)"
+
+WORKDIR /AReaL
+ENTRYPOINT []
+CMD ["/bin/bash"]
