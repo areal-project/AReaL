@@ -524,6 +524,18 @@ class InteractionCache(OrderedDict[str, InteractionWithTokenLogpReward]):
                     }
         return dict(**self)
 
+    def put_with_parent(
+        self,
+        key: str,
+        value: InteractionWithTokenLogpReward,
+        parent: InteractionWithTokenLogpReward | None,
+    ) -> None:
+        """Store an interaction with an explicitly resolved parent."""
+        if value.messages is None:
+            raise ValueError("Interaction messages must be set to store interaction.")
+        value.parent = parent
+        super().__setitem__(key, value)
+
     def __setitem__(
         self,
         key: str,

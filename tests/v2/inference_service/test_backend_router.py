@@ -355,7 +355,7 @@ async def live_client():
 
     async def handler(request):
         path = request.path
-        if path == "/generate":
+        if path in ("/generate", "/v1/completions"):
             return await controls["generate"](request)
         body = await request.json() if request.method == "POST" else {}
         try:
@@ -1286,6 +1286,178 @@ async def test_routed_generation_only_releases_confirmed_connect_failures(
     assert snapshot["state"] == ("READY" if failure == "connect" else "FAILED")
     assert snapshot["outstanding"] == (0 if failure == "connect" else 1)
     assert len(calls) == (0 if failure == "connect" else 1)
+
+
+_VLLM_CTX_MSG = (
+    "This model's maximum context length is 4096 tokens. "
+    "However, you requested 5000 tokens."
+)
+_VLLM_ERR = {
+    "object": "error",
+    "message": _VLLM_CTX_MSG,
+    "type": "BadRequestError",
+    "code": 400,
+}
+
+
+async def _make_routed_vllm_engine(live_client, monkeypatch, pool_id: str, generate):
+    from areal.api.cli_args import InferenceEngineConfig
+    from areal.engine.vllm_remote import VLLMBackend
+    from areal.infra import workflow_context
+    from areal.infra.remote_inf_engine import RemoteInfEngine
+
+    state, _, http, controls = live_client
+    await state.register(
+        RegisterBackends(
+            pool_id=pool_id,
+            run_id="run",
+            weight_version=0,
+            backends=[
+                BackendSpec(
+                    backend_id="b", backend_addr=controls["address"], capacity=2
+                )
+            ],
+        )
+    )
+    await state.set_state(
+        pool_id,
+        SetPoolState(run_id="run", control_seq=0, state="READY", weight_version=0),
+    )
+    route = RouteClient(controls["address"], pool_id, "run", "test", metadata_timeout=2)
+    route.set_sender_state(False, 0)
+    engine = RemoteInfEngine(InferenceEngineConfig(backend="vllm:d1"), VLLMBackend())
+    engine.route_client = route
+    engine._workflow_executor = SimpleNamespace(is_paused=lambda: False)
+
+    async def get_http():
+        return http
+
+    controls["generate"] = generate
+    monkeypatch.setattr(workflow_context, "get_aiohttp_session", get_http)
+    return state, engine
+
+
+def _vllm_ok(tokens: list[str], text: str = "ok"):
+    return web.json_response(
+        {
+            "choices": [
+                {
+                    "text": text,
+                    "finish_reason": "stop",
+                    "logprobs": {
+                        "tokens": tokens,
+                        "token_logprobs": [-0.1] * len(tokens),
+                    },
+                }
+            ]
+        }
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "status,body,rejected",
+    [
+        (400, {"error": _VLLM_ERR}, True),
+        (400, _VLLM_ERR, True),
+        (400, {"error": {"message": "Unknown scheduler error"}}, False),
+        (400, "invalid JSON", False),
+        (500, {"error": {"message": _VLLM_CTX_MSG}}, False),
+    ],
+)
+async def test_vllm_engine_rejection_releases_only_confirmed_context_overflow(
+    live_client, monkeypatch, status, body, rejected
+):
+    from areal.api.cli_args import GenerationHyperparameters
+    from areal.api.io_struct import ModelRequest
+    from areal.experimental.openai.proxy.proxy_rollout_server import (
+        _backend_context_length_message,
+    )
+
+    calls = []
+
+    async def generate(request):
+        calls.append(await request.json())
+        if len(calls) == 1:
+            return (
+                web.Response(status=status, text=body)
+                if isinstance(body, str)
+                else web.json_response(body, status=status)
+            )
+        return _vllm_ok(["token_id:4"])
+
+    state, engine = await _make_routed_vllm_engine(
+        live_client, monkeypatch, "vllm-reject", generate
+    )
+    request = ModelRequest(
+        input_ids=[1, 2, 3],
+        gconfig=GenerationHyperparameters(n_samples=1, max_new_tokens=5, max_tokens=16),
+    )
+    with pytest.raises(GenerationRejectedError if rejected else RoutingError) as error:
+        await engine.agenerate(request)
+    assert len(calls) == 1
+    snapshot = await state.snapshot("vllm-reject", "run")
+    assert snapshot["state"] == ("READY" if rejected else "FAILED")
+    assert snapshot["outstanding"] == (0 if rejected else 1)
+    if rejected:
+        assert _backend_context_length_message(error.value) == _VLLM_CTX_MSG
+        assert (await engine.agenerate(request)).output_tokens == [4]
+        assert (await state.snapshot("vllm-reject", "run"))["outstanding"] == 0
+
+
+@pytest.mark.asyncio
+async def test_vllm_router_responses_previous_response_id_overflow_falls_back(
+    live_client, monkeypatch
+):
+    from tokenizers import Tokenizer
+    from tokenizers.models import WordLevel
+    from tokenizers.pre_tokenizers import WhitespaceSplit
+    from transformers import PreTrainedTokenizerFast
+
+    from areal.experimental.openai.client import ArealOpenAI
+
+    vocab = {
+        w: i
+        for i, w in enumerate("[UNK] [EOS] user assistant first next reply".split())
+    }
+    backend_tok = Tokenizer(WordLevel(vocab, unk_token="[UNK]"))
+    backend_tok.pre_tokenizer = WhitespaceSplit()
+    tokenizer = PreTrainedTokenizerFast(
+        tokenizer_object=backend_tok, unk_token="[UNK]", eos_token="[EOS]"
+    )
+    tokenizer.chat_template = (
+        "{% for m in messages %}{{ m.role }} {{ m.content }} [EOS] {% endfor %}"
+        "{% if add_generation_prompt %}assistant {% endif %}"
+    )
+    seen_prompt_lens = []
+
+    async def generate(request):
+        seen_prompt_lens.append(len((await request.json())["prompt"]))
+        if len(seen_prompt_lens) == 2:
+            return web.json_response({"error": _VLLM_ERR}, status=400)
+        return _vllm_ok(["token_id:6", "token_id:1"], text="reply")
+
+    state, engine = await _make_routed_vllm_engine(
+        live_client, monkeypatch, "vllm-responses", generate
+    )
+    client = ArealOpenAI(
+        engine=engine,
+        tokenizer=tokenizer,
+        reasoning_parser="",
+        api_key="test",
+        base_url="http://test.invalid/v1",
+    )
+    try:
+        r1 = await client.responses.create(input="first", max_output_tokens=4)
+        r2 = await client.responses.create(
+            previous_response_id=r1.id, input="next", max_output_tokens=4
+        )
+        assert len(seen_prompt_lens) == 3 and seen_prompt_lens[1] > seen_prompt_lens[2]
+        assert r2.previous_response_id is None
+        snapshot = await state.snapshot("vllm-responses", "run")
+        assert snapshot["state"] == "READY" and snapshot["outstanding"] == 0
+    finally:
+        await client.close()
 
 
 @pytest.mark.asyncio
