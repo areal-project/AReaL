@@ -8,7 +8,7 @@ import threading
 import time
 import traceback
 from collections import defaultdict
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import asdict, dataclass
 from threading import Lock
 from typing import Any
@@ -67,6 +67,7 @@ from areal.utils.session_request_ids import SessionRequestIds
 from ..staleness_manager import StalenessManager
 from ..workflow_executor import (
     BatchTaskDispatcher,
+    PendingPromptTracker,
     TaskIdGenerator,
     WorkflowContractFailure,
     WorkflowTaskResult,
@@ -213,6 +214,7 @@ class RolloutController:
         self._routing_active = True
 
         self._task_id_generator = TaskIdGenerator()
+        self._pending_prompt_tracker = PendingPromptTracker()
         self._mopd_routing_enabled = False
 
         # Use provided staleness manager or create a default one
@@ -406,6 +408,7 @@ class RolloutController:
             health_check=self._backend_router.check_health
             if self._backend_router
             else None,
+            on_task_consumed=self._pending_prompt_tracker.on_consumed,
         )
         # Initialize the dispatcher's async task runner
         self._dispatcher.initialize(logger=logger)
@@ -1530,16 +1533,18 @@ class RolloutController:
         )
 
         def task_input_generator():
-            base_items = (
-                item for data in cycle_dataloader(dataloader) for item in data
+            batch_iter = (
+                None
+                if arena_stream_dataloader is not None
+                else cycle_dataloader(dataloader)
             )
             while True:
                 task_id = self._task_id_generator.next()
-                item = (
-                    arena_stream_dataloader.next_arena_rollout(task_id)
-                    if arena_stream_dataloader is not None
-                    else next(base_items)
-                )
+                if arena_stream_dataloader is not None:
+                    item = arena_stream_dataloader.next_arena_rollout(task_id)
+                else:
+                    assert batch_iter is not None
+                    item = self._pending_prompt_tracker.acquire(task_id, batch_iter)
                 try:
                     workflow_data, mopd_route = self._extract_mopd_route(
                         item, required=self._mopd_routing_enabled
@@ -1562,6 +1567,8 @@ class RolloutController:
                 except BaseException:
                     if arena_stream_dataloader is not None:
                         arena_stream_dataloader.complete_arena_rollout(task_id, None)
+                    else:
+                        self._pending_prompt_tracker.release(task_id)
                     raise
                 yield task
 
@@ -1582,6 +1589,14 @@ class RolloutController:
         # Return list of trajectories
         trajectories = [r.trajectory if r is not None else None for r in results]
         return [t for t in trajectories if t is not None]
+
+    def get_pending_prompts(self) -> list[Any]:
+        """Return prompts pulled by ``prepare_batch`` that have not yet been consumed."""
+        return self._pending_prompt_tracker.get_pending_prompts()
+
+    def load_pending_prompts(self, prompts: Sequence[Any]) -> None:
+        """Restore unconsumed prompts to be submitted first on ``prepare_batch``."""
+        self._pending_prompt_tracker.load_pending_prompts(prompts)
 
     def compute_logp(self, data: list[dict[str, Any]]) -> list[Any]:
         """Compute token log-probabilities for trajectories via remote workers."""
