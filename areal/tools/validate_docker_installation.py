@@ -36,7 +36,7 @@ class DockerInstallationValidator(BaseInstallationValidator):
         "grouped_gemm": ["grouped_gemm"],
         "apex": ["apex.optimizers", "apex.normalization"],
         "transformer_engine": ["transformer_engine.pytorch"],
-        "flash_attn_3": ["flash_attn_3"，"flash_attn_interface"],
+        "flash_attn_3": ["flash_attn_3", "flash_attn_interface"],
         "vllm": ["vllm._C_stable_libtorch"],
         "sglang": ["sgl_kernel", "sgl_kernel.flash_attn"],
         "megatron-core": [
