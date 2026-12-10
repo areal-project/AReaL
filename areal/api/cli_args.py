@@ -1283,7 +1283,9 @@ class MegatronEngineConfig:
         if self.mtp_lr is not None and (
             not math.isfinite(self.mtp_lr) or self.mtp_lr < 0
         ):
-            raise ValueError(f"mtp_lr must be finite and non-negative, got {self.mtp_lr}")
+            raise ValueError(
+                f"mtp_lr must be finite and non-negative, got {self.mtp_lr}"
+            )
         if self.mtp_weight_decay is not None and (
             not math.isfinite(self.mtp_weight_decay) or self.mtp_weight_decay < 0
         ):

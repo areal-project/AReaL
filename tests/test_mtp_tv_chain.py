@@ -411,7 +411,9 @@ def test_chunked_lm_head_cli_args_and_denominator_override_equivalence():
     full_mean = red.aggregate(losses, mask)
     full_denom = mask.bool().count_nonzero().clamp_min(1)
     chunk_sum = sum(
-        red.aggregate(losses[i : i + 5], mask[i : i + 5], denominator_override=full_denom)
+        red.aggregate(
+            losses[i : i + 5], mask[i : i + 5], denominator_override=full_denom
+        )
         for i in range(0, 23, 5)
     )
     torch.testing.assert_close(chunk_sum, full_mean, rtol=1e-6, atol=1e-6)

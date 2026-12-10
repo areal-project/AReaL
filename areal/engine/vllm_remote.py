@@ -887,9 +887,7 @@ class RemotevLLMEngine(InferenceEngine):
             return {}
 
         prev = self._spec_decode_prev
-        prev_pos = {
-            int(k[4:]): v for k, v in prev.items() if k.startswith("pos_")
-        }
+        prev_pos = {int(k[4:]): v for k, v in prev.items() if k.startswith("pos_")}
         next_prev = dict(totals)
         for pos, val in per_pos_totals.items():
             next_prev[f"pos_{pos}"] = val

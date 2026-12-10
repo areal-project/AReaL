@@ -203,9 +203,7 @@ def shift_input_ids_left_by_one(
         )
 
     use_packed = (
-        cu_seqlens is not None
-        or packed_seq_params is not None
-        or require_packed_bounds
+        cu_seqlens is not None or packed_seq_params is not None or require_packed_bounds
     )
     if use_packed:
         cus = (
@@ -347,7 +345,9 @@ class PosAlignment:
     target1_idx: torch.Tensor  # [N] compressed indices for depth_shift
     target2_idx: torch.Tensor  # [N] compressed indices for depth_shift + 1
     m1: torch.Tensor  # [N] float32 mask for pass-1 target
-    m2: torch.Tensor  # [N] float32 mask for pass-2 target (segment gate * contiguity gate)
+    m2: (
+        torch.Tensor
+    )  # [N] float32 mask for pass-2 target (segment gate * contiguity gate)
 
 
 def build_pos1_pos2_alignment(
@@ -491,7 +491,9 @@ def _streaming_lse_and_optional_topk(
             k_blk = min(topk, c1 - c0)
             b_vals, b_pos = torch.topk(z_blk, k=k_blk, dim=-1)
             b_global_idx = b_pos.to(torch.long) + (vocab_offset + c0)
-            top_vals, top_idx = _merge_topk(top_vals, top_idx, b_vals, b_global_idx, topk)
+            top_vals, top_idx = _merge_topk(
+                top_vals, top_idx, b_vals, b_global_idx, topk
+            )
 
     if tp_world > 1:
         m_glob = m_loc.clone()
@@ -726,8 +728,10 @@ def _compute_tv_surrogate_loss(
         }
 
     use_pos2 = cfg.two_step_chain and h2_c is not None
-    if use_pos2 and h2_c is not None and (
-        h2_c.shape[0] != h1_c.shape[0] or h2_c.shape[0] != trunk_c.shape[0]
+    if (
+        use_pos2
+        and h2_c is not None
+        and (h2_c.shape[0] != h1_c.shape[0] or h2_c.shape[0] != trunk_c.shape[0])
     ):
         raise RuntimeError(
             f"[MTP-TV] Compressed row count mismatch: trunk={trunk_c.shape[0]}, "
@@ -925,12 +929,22 @@ def _align_hidden_and_mask(
     if hidden.ndim == 3:
         s_dim, b_dim, h_dim = hidden.shape
         if mask.ndim == 2 and mask.shape == (b_dim, s_dim):
-            h_aligned = hidden.transpose(0, 1).contiguous().reshape(b_dim * s_dim, h_dim)
+            h_aligned = (
+                hidden.transpose(0, 1).contiguous().reshape(b_dim * s_dim, h_dim)
+            )
             return h_aligned, mask.reshape(-1), (b_dim, s_dim)
         if mask.ndim == 2 and mask.shape == (s_dim, b_dim):
-            return hidden.reshape(s_dim * b_dim, h_dim), mask.reshape(-1), (s_dim, b_dim)
+            return (
+                hidden.reshape(s_dim * b_dim, h_dim),
+                mask.reshape(-1),
+                (s_dim, b_dim),
+            )
         if mask.numel() == s_dim * b_dim:
-            return hidden.reshape(s_dim * b_dim, h_dim), mask.reshape(-1), (b_dim, s_dim)
+            return (
+                hidden.reshape(s_dim * b_dim, h_dim),
+                mask.reshape(-1),
+                (b_dim, s_dim),
+            )
     elif hidden.ndim == 2:
         t_dim, h_dim = hidden.shape
         if mask.numel() == t_dim:
@@ -955,7 +969,13 @@ def compute_mtp_tv_loss(
     scale_logits_fn: Any = None,
 ) -> torch.Tensor:
     """Drop-in replacement for ``_mtp_loss`` running streaming-LSE TV distillation."""
-    del labels, loss_mask, runtime_gather_output, compute_language_model_loss, scale_logits_fn
+    del (
+        labels,
+        loss_mask,
+        runtime_gather_output,
+        compute_language_model_loss,
+        scale_logits_fn,
+    )
     from megatron.core import parallel_state as mpu
     from megatron.core.transformer.multi_token_prediction import MTPLossAutoScaler
 
@@ -967,7 +987,9 @@ def compute_mtp_tv_loss(
 
     cfg = _ACTIVE_MTP_TV_CONFIG
     if cfg is None or not cfg.enabled:
-        raise RuntimeError("[MTP-TV] compute_mtp_tv_loss called while MTP TV is inactive.")
+        raise RuntimeError(
+            "[MTP-TV] compute_mtp_tv_loss called while MTP TV is inactive."
+        )
 
     n_layers, vp_offset = _resolve_mtp_depth_and_offset(config)
     main_hidden, mtp_h1_list = extract_mtp_layer_chunks(
@@ -977,7 +999,9 @@ def compute_mtp_tv_loss(
 
     mask = _MTP_TRAIN_LOSS_MASK.get()
     if mask is None:
-        raise ValueError("MTP TV training requires a loss mask in _MTP_TRAIN_LOSS_MASK.")
+        raise ValueError(
+            "MTP TV training requires a loss mask in _MTP_TRAIN_LOSS_MASK."
+        )
     batch = _MTP_BATCH.get()
     if batch is None:
         raise ValueError("MTP TV training requires _MTP_BATCH normalization metadata.")
@@ -1198,7 +1222,9 @@ def validate_mtp_tv_preconditions(engine: Any) -> None:
         )
 
     mcore_cfg = getattr(engine, "mcore_config", None)
-    if mcore_cfg is not None and getattr(mcore_cfg, "fused_linear_cross_entropy", False):
+    if mcore_cfg is not None and getattr(
+        mcore_cfg, "fused_linear_cross_entropy", False
+    ):
         raise RuntimeError(
             "[MTP-TV] fused_linear_cross_entropy=True is incompatible with TV MTP distillation."
         )
@@ -1234,7 +1260,9 @@ def validate_mtp_tv_preconditions(engine: Any) -> None:
                     "[MTP-TV] Failed to zero native hard-CE mtp_loss_scaling_factor."
                 )
             zeroed_chunks += 1
-    logger.info("[MTP-TV] Zeroed native hard-CE scale on %d model chunk(s).", zeroed_chunks)
+    logger.info(
+        "[MTP-TV] Zeroed native hard-CE scale on %d model chunk(s).", zeroed_chunks
+    )
 
 
 def install_lazy_mtp_tv_asserts(engine: Any) -> bool:
@@ -1260,9 +1288,7 @@ def install_lazy_mtp_tv_asserts(engine: Any) -> bool:
     return True
 
 
-def install_mtp_tv_wiring(
-    mcore_config: Any, *, temperature: float = 1.0
-) -> bool:
+def install_mtp_tv_wiring(mcore_config: Any, *, temperature: float = 1.0) -> bool:
     """Activate streaming-LSE TV distillation & two-step chain wiring from config."""
     cfg = MtpTVConfig.from_mcore_config(mcore_config, temperature=temperature)
     if not cfg.enabled:

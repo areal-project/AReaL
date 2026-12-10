@@ -430,6 +430,7 @@ def install_mtp_optimizer_patches(
         sub_opt._areal_mtp_opt_stats = stats_store
 
     if grad_clip_mode == "grouped":
+
         def _run_grouped_clip(clip_grad: float) -> tuple[float, float]:
             all_policy: list[torch.Tensor] = []
             all_mtp: list[torch.Tensor] = []

@@ -1549,7 +1549,10 @@ class MegatronEngine(TrainEngine):
                 and is_pipeline_last_stage
             )
             use_chunked_policy_lm_head = (
-                self._chunked_lm_head_active() and is_pipeline_last_stage
+                getattr(self.mcore_config, "chunked_lm_head_size", 0) > 0
+                and not self.config.is_critic
+                and not self.enable_tree_training
+                and is_pipeline_last_stage
             )
             has_vision_inputs = any(
                 _is_multi_modal_payload_key(key) for key in mb_input.padded_mb
@@ -3747,9 +3750,9 @@ class MegatronEngine(TrainEngine):
 
     def _chunked_lm_head_active(self) -> bool:
         return (
-            self.mcore_config.chunked_lm_head_size > 0
-            and not self.config.is_critic
-            and not self.enable_tree_training
+            getattr(getattr(self, "mcore_config", None), "chunked_lm_head_size", 0) > 0
+            and not getattr(getattr(self, "config", None), "is_critic", False)
+            and not getattr(self, "enable_tree_training", False)
         )
 
     def _last_model_chunk(self):
@@ -3851,7 +3854,17 @@ class MegatronEngine(TrainEngine):
         inputs: dict[str, Any],
         *,
         compute_entropy: bool = False,
-    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    ) -> (
+        torch.Tensor
+        | tuple[
+            torch.Tensor,
+            torch.Tensor,
+            torch.Tensor,
+            torch.Tensor,
+            torch.Tensor,
+            torch.Tensor,
+        ]
+    ):
         """No-grad chunked projection for forward_batch / eval_batch (never materializes [L, V])."""
         chunk_size = self.mcore_config.chunked_lm_head_size
         gpt_model = self._last_model_chunk()
@@ -3987,9 +4000,7 @@ class MegatronEngine(TrainEngine):
                 vmax,
                 vmean,
                 vnorm,
-            ) = self._chunked_lm_head_gather(
-                hidden_unpad, inputs, compute_entropy=True
-            )
+            ) = self._chunked_lm_head_gather(hidden_unpad, inputs, compute_entropy=True)
             loss = self._call_loss_fn_chunked(
                 loss_fn,
                 logprobs,
@@ -4026,9 +4037,7 @@ class MegatronEngine(TrainEngine):
             all_vmax.append(logits_c.detach().max(-1).values.float())
             all_vmean.append(logits_c.detach().mean(-1, dtype=torch.float32))
             all_vnorm.append(
-                torch.linalg.vector_norm(
-                    logits_c.detach(), dim=-1, dtype=torch.float32
-                )
+                torch.linalg.vector_norm(logits_c.detach(), dim=-1, dtype=torch.float32)
             )
             lp_c, en_c = gather_logprobs_entropy(
                 logits_c,
@@ -4051,11 +4060,7 @@ class MegatronEngine(TrainEngine):
             scaled_c = loss_c * loss_scale
             if scaled_c.requires_grad:
                 scaled_c.backward()
-            grad_c = (
-                h_c.grad.clone()
-                if h_c.grad is not None
-                else torch.zeros_like(h_c)
-            )
+            grad_c = h_c.grad.clone() if h_c.grad is not None else torch.zeros_like(h_c)
             chunk_grads.append(grad_c)
             chunk_losses.append(loss_c.detach())
             all_lp.append(lp_c.detach())
@@ -4092,7 +4097,10 @@ class MegatronEngine(TrainEngine):
         # Return a detached value attached to a 0-cost dummy leaf so Megatron's
         # outer backward_step completes without double-backwarding the freed graph.
         dummy_leaf = torch.zeros(
-            (), dtype=total_loss_val.dtype, device=total_loss_val.device, requires_grad=True
+            (),
+            dtype=total_loss_val.dtype,
+            device=total_loss_val.device,
+            requires_grad=True,
         )
         safe_loss = total_loss_val.detach() + dummy_leaf * 0.0
         if per_token_loss:
@@ -4112,11 +4120,16 @@ class MegatronEngine(TrainEngine):
         loss_multiplier: float | torch.Tensor = 1.0,
         per_token_loss: bool = False,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+        chunked_lm_head_active = (
+            getattr(getattr(self, "mcore_config", None), "chunked_lm_head_size", 0) > 0
+            and not getattr(getattr(self, "config", None), "is_critic", False)
+            and not getattr(self, "enable_tree_training", False)
+        )
         local_weight = loss_weight_fn(inputs)
         if per_token_loss:
             token_count = self._per_token_count(inputs, local_weight)
         if local_weight == 0:
-            if self._chunked_lm_head_active():
+            if chunked_lm_head_active:
                 from areal.engine.megatron_utils.mtp_tv import pop_mtp_chunked_bwd
 
                 pop_mtp_chunked_bwd()
@@ -4171,7 +4184,7 @@ class MegatronEngine(TrainEngine):
                     chunk_size=self.config.logprobs_chunk_size,
                 )
             else:
-                if self._chunked_lm_head_active() and not isinstance(
+                if chunked_lm_head_active and not isinstance(
                     output, ChunkedLMHeadOutput
                 ):
                     return self._chunked_train_backward(
@@ -4339,7 +4352,9 @@ class MegatronEngine(TrainEngine):
         if not self.config.is_critic:
             if isinstance(output, ChunkedLMHeadOutput):
                 return self._reassemble_cp_forward_scalars(output.logprobs, inputs)
-            if self._chunked_lm_head_active():
+            if getattr(
+                getattr(self, "mcore_config", None), "chunked_lm_head_size", 0
+            ) > 0 and not getattr(self, "enable_tree_training", False):
                 logprobs = self._chunked_lm_head_gather(
                     output, inputs, compute_entropy=False
                 )
