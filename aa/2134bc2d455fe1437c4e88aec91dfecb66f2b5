@@ -1,0 +1,30 @@
+examples/swe/rollout_efficiency_zh.md
+  s_b6e91874cc6835::t_3c108ba724a5ac 3-4,8,13-17,20,24,59,78
+  s_b6e91874cc6835::t_d37586e4284ca6 5-7,9-10,36-38,42-45,47-49,51-52,54-55,72-74,76-77
+examples/swe/rl/qwen38_27b/README.md
+  s_b6e91874cc6835::t_d37586e4284ca6 103-104
+  s_b6e91874cc6835::t_3c108ba724a5ac 105
+examples/swe/rollout_efficiency.md
+  s_b6e91874cc6835::t_d37586e4284ca6 10-11,40-41,54-58,62-63,94-95
+  s_b6e91874cc6835::t_3c108ba724a5ac 3-4,12-14,16-20,23,27,72-73,93,96-97
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "aa2134bc2d455fe1437c4e88aec91dfecb66f2b5",
+  "prompts": {},
+  "sessions": {
+    "s_b6e91874cc6835": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a12f64-6fa9-7d40-99c2-67c53ed9c724",
+        "model": "gpt-6.2-sol"
+      },
+      "human_author": "Xujie Shen <shenxujie.sxj@antgroup.com>"
+    }
+  },
+  "trace_turns": {
+    "t_3c108ba724a5ac": 178,
+    "t_d37586e4284ca6": 178
+  }
+}
