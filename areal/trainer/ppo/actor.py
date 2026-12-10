@@ -182,8 +182,13 @@ class PPOActor:
         unpenalized_rewards = None
         # Reward Penalty on length
         if self.config.overlong_reward_penalty:
+            # The penalty mutates rewards in place. Keep the task grades for logging.
+            task_rewards = data["rewards"]
+            if data.get("original_rewards") is None:
+                data["original_rewards"] = task_rewards
+            data["rewards"] = task_rewards.clone()
             if self.reward_norm and data.get("begin_of_trajectory") is not None:
-                unpenalized_rewards = data["rewards"].clone()
+                unpenalized_rewards = task_rewards
             overlong_tokens = self.config.overlong_tokens
             overlong_penalty_factor = self.config.overlong_penalty_factor
 
@@ -357,7 +362,7 @@ class PPOActor:
     ) -> None:
         attn_mask = data["attention_mask"]
         loss_mask = data["loss_mask"]
-        reward_score = data["rewards"]
+        reward_score = data.pop("original_rewards", data["rewards"])
         seqlens = attn_mask.sum(-1)
 
         ########## Logging code starts ##########

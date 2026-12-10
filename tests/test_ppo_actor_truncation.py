@@ -176,6 +176,7 @@ def test_critic_update_does_not_forward_truncation_metadata():
         "loss_mask": torch.tensor([[0, 1, 1], [0, 1, 0]], dtype=torch.bool),
         "values": torch.zeros((2, 3), dtype=torch.float32),
         "returns": torch.zeros((2, 3), dtype=torch.float32),
+        "original_rewards": torch.tensor([1.0, 0.0]),
         "is_truncated": torch.tensor([False, True], dtype=torch.bool),
     }
 
@@ -185,6 +186,52 @@ def test_critic_update_does_not_forward_truncation_metadata():
     engine.train_batch.assert_called()
     for call in engine.train_batch.call_args_list:
         assert "is_truncated" not in call.args[0]
+        assert "original_rewards" not in call.args[0]
+
+
+@pytest.mark.parametrize("apply_penalty", [False, True])
+def test_overlong_penalty_preserves_task_diagnostics(apply_penalty):
+    engine = MagicMock()
+    engine.train_batch.return_value = {}
+    actor = PPOActor(
+        PPOActorConfig(
+            backend="fsdp:d1",
+            ppo_n_minibatches=1,
+            kl_ctl=0.0,
+            max_new_tokens=4,
+            overlong_reward_penalty=apply_penalty,
+            overlong_tokens=1,
+            overlong_penalty_factor=1.0,
+        ),
+        engine,
+    )
+    outputs = actor.compute_advantages(
+        [
+            _make_trajectory(
+                prompt_len=2,
+                completion_len=length,
+                reward=grade,
+                bootstrap_value=0.0,
+                is_truncated=False,
+            )
+            for length, grade in [(4, 1.0), (2, 0.0)]
+        ]
+    )
+    batch = concat_padded_tensors(outputs)
+    expected_rewards = torch.tensor([0.0 if apply_penalty else 1.0, 0.0])
+    torch.testing.assert_close(batch["tot_rewards"].sum(-1), expected_rewards)
+    with patch("areal.trainer.ppo.actor.stats_tracker") as tracker:
+        actor._ppo_update(batch)
+
+    task_scores = next(
+        call.kwargs["task_reward"]
+        for call in tracker.stat.call_args_list
+        if "task_reward" in call.kwargs
+    )
+    torch.testing.assert_close(task_scores, torch.tensor([1.0, 0.0]))
+    masks = tracker.denominator.call_args_list[0].kwargs
+    assert masks["correct_n_seqs"].tolist() == [True, False]
+    assert masks["incorrect_n_seqs"].tolist() == [False, True]
 
 
 def test_ppo_update_logs_explicit_truncation_metadata():
