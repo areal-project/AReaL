@@ -129,6 +129,10 @@ class ContextLengthExceededError(ValueError):
     """Raised before generation when the prompt exhausts the context window."""
 
 
+class MultimodalPromptProcessingError(ValueError):
+    """Raised when local multimodal prompt processing fails before generation."""
+
+
 @dataclass
 class _PreparedPrompt:
     input_ids: list[int]
@@ -631,10 +635,27 @@ def _validate_multimodal_agent_backend(
     # v2 InfBridge keeps the concrete backend on .backend, without engine.config.
     backend_impl = getattr(engine, "backend", None)
     if "vllm" in backend_name or "vllm" in type(backend_impl).__name__.lower():
-        raise ValueError(
+        raise MultimodalPromptProcessingError(
             "Multimodal agent trajectories are currently supported only with "
             "the SGLang rollout backend; vLLM support is deferred."
         )
+
+
+def client_accepts_images(client: Any) -> bool:
+    """Return whether an ArealOpenAI-like client can process inline images."""
+    completions = getattr(getattr(client, "chat", None), "completions", None)
+    if completions is None:
+        return False
+    processor = getattr(completions, "processor", None)
+    engine = getattr(completions, "engine", None)
+    if processor is None or engine is None:
+        return False
+    if getattr(completions, "require_multimodal_processor", False):
+        try:
+            _validate_multimodal_agent_backend(engine, ["probe"], True)
+        except ValueError:
+            return False
+    return True
 
 
 def _convert_tool_output_format(
@@ -922,7 +943,7 @@ async def _prepare_prompt(
     chat_template_kwargs = extra_body.get("chat_template_kwargs", {})
     processed_prompt: _PreparedPrompt | None = None
     if image_data and processor is None and require_multimodal_processor:
-        raise ValueError(
+        raise MultimodalPromptProcessingError(
             "Image inputs require a multimodal processor, but no processor is "
             "available for this rollout model."
         )
@@ -1280,6 +1301,12 @@ class AsyncCompletionsWithReward(BaseAsyncCompletions):
         tools_list = None
         if not is_omitted(tools):
             if not isinstance(tools, Iterable):
+                if (
+                    interaction is not None
+                    and cache is not None
+                    and completion_id in cache
+                ):
+                    del cache[completion_id]
                 raise TypeError("tools must be an iterable of ChatCompletionToolParam")
             tools_list = list(tools)
             # FIXME: alignment targets sglang's rendering, so it is only
@@ -1292,28 +1319,39 @@ class AsyncCompletionsWithReward(BaseAsyncCompletions):
             if "sglang" in type(self.engine).__name__.lower():
                 tools_list = _align_tools_with_sglang(tools_list)
 
-        tokenizer_messages = messages_for_tokenizer if has_images else messages_list
-        tokenizer_messages = _parse_tool_call_arguments(tokenizer_messages)
-        concat_messages = (
-            interaction.remaining_messages if interaction is not None else messages_list
-        )
-        if has_images:
-            _, concat_messages, _ = _extract_images_from_messages(concat_messages)
-        concat_messages = _parse_tool_call_arguments(concat_messages)
-        prepared_prompt = await _prepare_prompt(
-            tokenizer=self.tokenizer,
-            processor=self.processor,
-            tokenizer_messages=tokenizer_messages,
-            concat_messages=concat_messages,
-            image_data=image_data,
-            parent=interaction.parent if interaction is not None else None,
-            chat_template_type=self.chat_template_type,
-            tools=tools_list,
-            extra_body=extra_body,
-            require_multimodal_processor=self.require_multimodal_processor,
-            processor_cache=processor_cache,
-            align_sglang_images=_is_sglang_backend(self.engine),
-        )
+        try:
+            tokenizer_messages = messages_for_tokenizer if has_images else messages_list
+            tokenizer_messages = _parse_tool_call_arguments(tokenizer_messages)
+            concat_messages = (
+                interaction.remaining_messages
+                if interaction is not None
+                else messages_list
+            )
+            if has_images:
+                _, concat_messages, _ = _extract_images_from_messages(concat_messages)
+            concat_messages = _parse_tool_call_arguments(concat_messages)
+            prepared_prompt = await _prepare_prompt(
+                tokenizer=self.tokenizer,
+                processor=self.processor,
+                tokenizer_messages=tokenizer_messages,
+                concat_messages=concat_messages,
+                image_data=image_data,
+                parent=interaction.parent if interaction is not None else None,
+                chat_template_type=self.chat_template_type,
+                tools=tools_list,
+                extra_body=extra_body,
+                require_multimodal_processor=self.require_multimodal_processor,
+                processor_cache=processor_cache,
+                align_sglang_images=_is_sglang_backend(self.engine),
+            )
+        except Exception as exc:
+            if interaction is not None and cache is not None and completion_id in cache:
+                del cache[completion_id]
+            if has_images and not isinstance(
+                exc, (MultimodalPromptProcessingError, ContextLengthExceededError)
+            ):
+                raise MultimodalPromptProcessingError(str(exc)) from exc
+            raise
         prompt_token_ids = prepared_prompt.input_ids
         if interaction is not None and self.processor is not None:
             interaction.prompt_token_ids = list(prompt_token_ids)

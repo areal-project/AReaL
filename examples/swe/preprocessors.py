@@ -43,6 +43,15 @@ class NormalizeSystemReminder:
             content = msg.get("content")
             if isinstance(content, str) and "currentDate" in content:
                 msg["content"] = self._PATTERN.sub("", content)
+            elif isinstance(content, list):
+                for part in content:
+                    if (
+                        isinstance(part, dict)
+                        and part.get("type") == "text"
+                        and isinstance(part.get("text"), str)
+                        and "currentDate" in part["text"]
+                    ):
+                        part["text"] = self._PATTERN.sub("", part["text"])
         return messages
 
 
@@ -56,6 +65,24 @@ class StripAllSystemReminders:
             content = msg.get("content")
             if isinstance(content, str) and "<system-reminder>" in content:
                 msg["content"] = self._PATTERN.sub("", content)
+            elif isinstance(content, list):
+                new_parts = []
+                changed = False
+                for part in content:
+                    if (
+                        isinstance(part, dict)
+                        and part.get("type") == "text"
+                        and isinstance(part.get("text"), str)
+                        and "<system-reminder>" in part["text"]
+                    ):
+                        cleaned = self._PATTERN.sub("", part["text"])
+                        changed = True
+                        if cleaned:
+                            new_parts.append({**part, "text": cleaned})
+                    else:
+                        new_parts.append(part)
+                if changed:
+                    msg["content"] = new_parts
         return messages
 
 
@@ -91,6 +118,11 @@ class StripAnthropicCacheFields:
         for msg in messages:
             msg.pop("cache_control", None)
             msg.pop("thinking_blocks", None)
+            content = msg.get("content")
+            if isinstance(content, list):
+                for part in content:
+                    if isinstance(part, dict):
+                        part.pop("cache_control", None)
             if "tool_calls" in msg:
                 for tc in msg["tool_calls"]:
                     if isinstance(tc, dict):
