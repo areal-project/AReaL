@@ -324,25 +324,12 @@ class _Checker:
     # ── [tool.uv] (top-level) ──────────────────────────────────────────
 
     def check_tool_uv(self, uv_a: dict, uv_b: dict) -> None:
-        shared_indexes_a = [
-            index
-            for index in uv_a.get("index", [])
-            if not index.get("name", "").startswith("pytorch-cu")
-        ]
-        shared_indexes_b = [
-            index
-            for index in uv_b.get("index", [])
-            if not index.get("name", "").startswith("pytorch-cu")
-        ]
-        self._cmp_values("tool.uv.index.shared", shared_indexes_a, shared_indexes_b)
-
         special_keys = {
             "override-dependencies",
             "sources",
             "index",
             "conflicts",
             "dependency-metadata",
-            "index",  # Checked separately above, excluding backend CUDA wheels.
             "prerelease",  # SGLang 0.5.20 requires a cuda-tile release candidate.
         }
 

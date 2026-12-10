@@ -19,8 +19,8 @@ The following hardware configuration has been extensively tested:
 | Component                |                                                                                                Version                                                                                                 |
 | ------------------------ | :----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------: |
 | Operating System         |                                                                  CentOS 7 / Ubuntu 22.04 or any system meeting the requirements below                                                                  |
-| NVIDIA Driver            |                                                                               550.127.08 (SGLang); ≥ 580 (vLLM, CUDA 13)                                                                               |
-| CUDA                     |                                                                                       12.8 (SGLang); 13.0 (vLLM)                                                                                       |
+| NVIDIA Driver            |                                                ≥ 580 (CUDA 13, SGLang and vLLM); the SGLang Docker image also runs on R535–R575 via `cuda-compat-13-0`                                                 |
+| CUDA                     |                                                                                         13.0 (SGLang and vLLM)                                                                                         |
 | Git LFS                  | Required for downloading models, datasets, and AReaL code. See [installation guide](https://docs.github.com/en/repositories/working-with-files/managing-large-files/installing-git-large-file-storage) |
 | Docker                   |                                                                                                 27.5.1                                                                                                 |
 | NVIDIA Container Toolkit |                                         See [installation guide](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/install-guide.html)                                          |
@@ -104,8 +104,9 @@ virtual environment.
 
 This installs CUDA-dependent training packages (Megatron, Torch Memory Saver) plus
 **SGLang** as the default inference backend. These packages require Linux x86_64 with
-CUDA 12.x and compatible NVIDIA drivers. The vLLM variant below uses CUDA 13 and needs
-NVIDIA driver **580 or newer**.
+CUDA 13 and NVIDIA driver **580 or newer**: SGLang 0.5.20 uses torch 2.13 and vLLM 0.33
+uses torch 2.14, both built for CUDA 13 (`+cu130`). Only the SGLang Docker image also
+supports older R535–R575 host drivers, through `cuda-compat-13-0`.
 
 #### Using vLLM Instead of SGLang
 

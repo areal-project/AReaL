@@ -19,8 +19,8 @@
 | 组件                     |                                                                                  版本                                                                                  |
 | ------------------------ | :--------------------------------------------------------------------------------------------------------------------------------------------------------------------: |
 | 操作系统                 |                                                            CentOS 7 / Ubuntu 22.04 或满足以下要求的任何系统                                                            |
-| NVIDIA 驱动              |                                                              550.127.08（SGLang）；≥ 580（vLLM，CUDA 13）                                                              |
-| CUDA                     |                                                                      12.8（SGLang）；13.0（vLLM）                                                                      |
+| NVIDIA 驱动              |                                  ≥ 580（CUDA 13，SGLang 与 vLLM）；SGLang Docker 镜像还可通过 `cuda-compat-13-0` 在 R535–R575 上运行                                   |
+| CUDA                     |                                                                         13.0（SGLang 与 vLLM）                                                                         |
 | Git LFS                  | 用于下载模型、数据集和 AReaL 代码。请参阅[安装指南](https://docs.github.com/en/repositories/working-with-files/managing-large-files/installing-git-large-file-storage) |
 | Docker                   |                                                                                 27.5.1                                                                                 |
 | NVIDIA Container Toolkit |                             请参阅[安装指南](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/install-guide.html)                              |
@@ -86,8 +86,10 @@ uv sync --extra cuda
 # uv sync --group dev
 ```
 
-这将安装 CUDA 依赖的训练包（Megatron、Torch Memory Saver）以及 **SGLang** 作为默认推理后端。这些包需要 Linux x86_64 和
-CUDA 12.x 及兼容的 NVIDIA 驱动。下文的 vLLM 版本使用 CUDA 13，需要 NVIDIA 驱动 **580 或更高版本**。
+这将安装 CUDA 依赖的训练包（Megatron、Torch Memory Saver）以及 **SGLang** 作为默认推理后端。这些包需要 Linux x86_64、
+CUDA 13 及 NVIDIA 驱动 **580 或更高版本**：SGLang 0.5.20 使用 torch 2.13，vLLM 0.33 使用 torch
+2.14，二者均基于 CUDA 13 （`+cu130`）构建。仅 SGLang Docker 镜像可通过 `cuda-compat-13-0` 额外支持较旧的
+R535–R575 主机驱动。
 
 #### 使用 vLLM 替代 SGLang
 
