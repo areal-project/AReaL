@@ -2,6 +2,7 @@
 
 """Triton-based tree attention kernel with sparse block iteration."""
 
+import os
 from dataclasses import dataclass
 
 import torch
@@ -417,6 +418,391 @@ if TRITON_AVAILABLE:
             N=N,
             HEAD_DIM=D,
             GQA_GROUP_SIZE=gqa_group_size,
+        )
+
+        return output, lse
+
+    @triton.jit
+    def _tree_attn_fwd_splitk_partial_triton(
+        Q,
+        K,
+        V,
+        PM,
+        PL,
+        PACC,
+        packed_mask,
+        kv_indices,
+        kv_offsets,
+        sm_scale,
+        stride_qb,
+        stride_qh,
+        stride_qn,
+        stride_qd,
+        stride_kb,
+        stride_kh,
+        stride_kn,
+        stride_kd,
+        stride_vb,
+        stride_vh,
+        stride_vn,
+        stride_vd,
+        stride_mask_b,
+        stride_mask_q,
+        stride_mask_k,
+        stride_off_b,
+        stride_off_q,
+        stride_pm_bh,
+        stride_pm_q,
+        stride_pm_s,
+        stride_pacc_bh,
+        stride_pacc_q,
+        stride_pacc_s,
+        stride_pacc_m,
+        stride_pacc_d,
+        H: tl.constexpr,
+        N: tl.constexpr,
+        HEAD_DIM: tl.constexpr,
+        BLOCK_M: tl.constexpr,
+        BLOCK_N: tl.constexpr,
+        GQA_GROUP_SIZE: tl.constexpr,
+        SPLIT: tl.constexpr,
+    ):
+        """KV-split forward: each program handles a slice of the KV blocks.
+
+        Writes per-split ``(m, l, acc)`` online-softmax partials so the combine
+        kernel can merge them. Softmax math is base-2 (as in the fused kernel).
+        """
+        pid_m = tl.program_id(0)
+        pid_bh = tl.program_id(1)
+        pid_s = tl.program_id(2)
+        off_b = pid_bh // H
+        off_h = pid_bh % H
+        off_h_kv = off_h // GQA_GROUP_SIZE
+
+        qo_offset = off_b * stride_qb + off_h * stride_qh
+        kv_offset = off_b * stride_kb + off_h_kv * stride_kh
+
+        offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+        offs_d = tl.arange(0, HEAD_DIM)
+        row = tl.arange(0, BLOCK_M)
+
+        q_ptrs = (
+            Q + qo_offset + offs_m[:, None] * stride_qn + offs_d[None, :] * stride_qd
+        )
+        q = tl.load(q_ptrs, mask=offs_m[:, None] < N, other=0.0)
+
+        kv_start_idx = tl.load(
+            kv_offsets + off_b * stride_off_b + pid_m * stride_off_q
+        )
+        kv_end_idx = tl.load(
+            kv_offsets + off_b * stride_off_b + (pid_m + 1) * stride_off_q
+        )
+        num_kv = kv_end_idx - kv_start_idx
+        chunk = (num_kv + (SPLIT - 1)) // SPLIT
+        split_start = tl.minimum(pid_s * chunk, num_kv)
+        split_end = tl.minimum(num_kv, split_start + chunk)
+
+        m_i = tl.full([BLOCK_M], float("-inf"), dtype=tl.float32)
+        l_i = tl.zeros([BLOCK_M], dtype=tl.float32)
+        acc = tl.zeros([BLOCK_M, HEAD_DIM], dtype=tl.float32)
+        qk_scale = sm_scale * 1.44269504
+
+        for i in range(split_end - split_start):
+            kv_block_idx = tl.load(kv_indices + kv_start_idx + split_start + i)
+            n_start = kv_block_idx * BLOCK_N
+            offs_n = n_start + tl.arange(0, BLOCK_N)
+
+            k_ptrs = (
+                K
+                + kv_offset
+                + offs_n[:, None] * stride_kn
+                + offs_d[None, :] * stride_kd
+            )
+            k = tl.load(k_ptrs, mask=offs_n[:, None] < N, other=0.0)
+            v_ptrs = (
+                V
+                + kv_offset
+                + offs_n[:, None] * stride_vn
+                + offs_d[None, :] * stride_vd
+            )
+            v = tl.load(v_ptrs, mask=offs_n[:, None] < N, other=0.0)
+
+            qk = tl.dot(q, tl.trans(k))
+
+            mask_ptrs = (
+                packed_mask
+                + off_b * stride_mask_b
+                + offs_m * stride_mask_q
+                + kv_block_idx * stride_mask_k
+            )
+            mask_word = tl.load(mask_ptrs, mask=offs_m < N, other=0)
+            bit_indices = tl.arange(0, BLOCK_N)
+            mask = ((mask_word[:, None] >> bit_indices[None, :]) & 1) != 0
+            valid_mask = (offs_m[:, None] < N) & (offs_n[None, :] < N)
+            mask = mask & valid_mask
+            qk = tl.where(mask, qk * qk_scale, -16384.0)
+
+            m_ij = tl.max(qk, axis=1)
+            m_new = tl.maximum(m_i, m_ij)
+            alpha = tl.math.exp2(m_i - m_new)
+            acc = acc * alpha[:, None]
+            l_i = l_i * alpha
+            p = tl.math.exp2(qk - m_new[:, None])
+            l_ij = tl.sum(p, axis=1)
+            l_i = l_i + l_ij
+            p = p.to(v.dtype)
+            acc = acc + tl.dot(p, v)
+            m_i = m_new
+
+        pm_base = pid_bh * stride_pm_bh + pid_m * stride_pm_q + pid_s * stride_pm_s
+        tl.store(PM + pm_base + row, m_i, mask=offs_m < N)
+        tl.store(PL + pm_base + row, l_i, mask=offs_m < N)
+        pacc_base = (
+            pid_bh * stride_pacc_bh
+            + pid_m * stride_pacc_q
+            + pid_s * stride_pacc_s
+        )
+        tl.store(
+            PACC
+            + pacc_base
+            + row[:, None] * stride_pacc_m
+            + offs_d[None, :] * stride_pacc_d,
+            acc,
+            mask=offs_m[:, None] < N,
+        )
+
+    @triton.jit
+    def _tree_attn_fwd_splitk_combine_triton(
+        o,
+        LSE,
+        PM,
+        PL,
+        PACC,
+        stride_ob,
+        stride_oh,
+        stride_on,
+        stride_od,
+        stride_lse_b,
+        stride_lse_h,
+        stride_lse_n,
+        stride_pm_bh,
+        stride_pm_q,
+        stride_pm_s,
+        stride_pacc_bh,
+        stride_pacc_q,
+        stride_pacc_s,
+        stride_pacc_m,
+        stride_pacc_d,
+        H: tl.constexpr,
+        N: tl.constexpr,
+        HEAD_DIM: tl.constexpr,
+        BLOCK_M: tl.constexpr,
+        SPLIT: tl.constexpr,
+    ):
+        """Merge KV-split online-softmax partials into output and LSE."""
+        pid_m = tl.program_id(0)
+        pid_bh = tl.program_id(1)
+        off_b = pid_bh // H
+        off_h = pid_bh % H
+
+        offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+        offs_d = tl.arange(0, HEAD_DIM)
+        row = tl.arange(0, BLOCK_M)
+
+        m = tl.full([BLOCK_M], float("-inf"), dtype=tl.float32)
+        for s in range(SPLIT):
+            pm_base = pid_bh * stride_pm_bh + pid_m * stride_pm_q + s * stride_pm_s
+            ms = tl.load(
+                PM + pm_base + row,
+                mask=offs_m < N,
+                other=float("-inf"),
+            )
+            m = tl.maximum(m, ms)
+
+        l = tl.zeros([BLOCK_M], dtype=tl.float32)
+        acc = tl.zeros([BLOCK_M, HEAD_DIM], dtype=tl.float32)
+        for s in range(SPLIT):
+            base = pid_bh * stride_pm_bh + pid_m * stride_pm_q + s * stride_pm_s
+            ms = tl.load(PM + base + row, mask=offs_m < N, other=float("-inf"))
+            ls = tl.load(PL + base + row, mask=offs_m < N, other=0.0)
+            scale = tl.where(offs_m < N, tl.math.exp2(ms - m), 0.0)
+            l = l + ls * scale
+            pacc_base = (
+                pid_bh * stride_pacc_bh
+                + pid_m * stride_pacc_q
+                + s * stride_pacc_s
+            )
+            a = tl.load(
+                PACC
+                + pacc_base
+                + row[:, None] * stride_pacc_m
+                + offs_d[None, :] * stride_pacc_d,
+                mask=offs_m[:, None] < N,
+                other=0.0,
+            )
+            acc = acc + a * scale[:, None]
+
+        out = acc / l[:, None]
+        o_ptrs = (
+            o
+            + off_b * stride_ob
+            + off_h * stride_oh
+            + offs_m[:, None] * stride_on
+            + offs_d[None, :] * stride_od
+        )
+        tl.store(o_ptrs, out.to(o.dtype.element_ty), mask=offs_m[:, None] < N)
+
+        lse = m + tl.math.log2(l)
+        lse_ptrs = (
+            LSE + off_b * stride_lse_b + off_h * stride_lse_h + offs_m * stride_lse_n
+        )
+        tl.store(lse_ptrs, lse, mask=offs_m < N)
+
+    def tree_attn_splitk_num_splits(bh: int, n_tok: int, block_m: int = 128) -> int:
+        """Pick a KV-split factor that fills the SMs when the grid underfills.
+
+        Splitting the per-block KV loop only helps when ``n_q_blocks * B * H`` is
+        smaller than the SM count (otherwise padding the grid with empty splits just
+        adds work). The result is clamped to ``[1, 8]``.
+        """
+        try:
+            sm_count = torch.cuda.get_device_properties(
+                torch.cuda.current_device()
+            ).multi_processor_count
+        except Exception:
+            sm_count = 132
+        n_q_blocks = (n_tok + block_m - 1) // block_m
+        grid = max(1, n_q_blocks * max(1, bh))
+        if grid >= sm_count:
+            return 1
+        return max(1, min(8, (sm_count + grid - 1) // grid))
+
+    def tree_attention_triton_splitk(
+        query: torch.Tensor,
+        key: torch.Tensor,
+        value: torch.Tensor,
+        packed_mask: torch.Tensor,
+        kv_indices: torch.Tensor,
+        kv_offsets: torch.Tensor,
+        sm_scale: float | None = None,
+        num_splits: int = 4,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Split-K variant of :func:`tree_attention_triton` for decode shapes.
+
+        Returns ``(output, lse)`` compatible with the fused path, so the existing
+        backward pass can consume it unchanged.
+        """
+        B, H, N, D = query.shape
+        H_kv = key.shape[1]
+        assert key.shape[0] == B and key.shape[2] == N and key.shape[3] == D
+        assert H % H_kv == 0, f"Query heads {H} must be divisible by KV heads {H_kv}"
+        gqa_group_size = H // H_kv
+
+        BLOCK_M = 128
+        BLOCK_N = 64
+        num_splits = max(1, int(num_splits))
+
+        if sm_scale is None:
+            sm_scale = 1.0 / (D**0.5)
+
+        packed_mask = packed_mask.to(query.device).contiguous()
+        kv_indices = kv_indices.to(query.device).contiguous()
+        kv_offsets = kv_offsets.to(query.device).contiguous()
+        query = query.contiguous()
+        key = key.contiguous()
+        value = value.contiguous()
+
+        n_q_blocks = (N + BLOCK_M - 1) // BLOCK_M
+        bh = B * H
+
+        pm = torch.empty(
+            (bh, n_q_blocks, num_splits, BLOCK_M),
+            device=query.device,
+            dtype=torch.float32,
+        )
+        pl = torch.empty_like(pm)
+        pacc = torch.empty(
+            (bh, n_q_blocks, num_splits, BLOCK_M, D),
+            device=query.device,
+            dtype=torch.float32,
+        )
+
+        output = torch.empty_like(query)
+        lse = torch.empty(B, H, N, device=query.device, dtype=torch.float32)
+
+        grid = (n_q_blocks, bh, num_splits)
+        _tree_attn_fwd_splitk_partial_triton[grid](
+            query,
+            key,
+            value,
+            pm,
+            pl,
+            pacc,
+            packed_mask,
+            kv_indices,
+            kv_offsets,
+            sm_scale,
+            query.stride(0),
+            query.stride(1),
+            query.stride(2),
+            query.stride(3),
+            key.stride(0),
+            key.stride(1),
+            key.stride(2),
+            key.stride(3),
+            value.stride(0),
+            value.stride(1),
+            value.stride(2),
+            value.stride(3),
+            packed_mask.stride(0),
+            packed_mask.stride(1),
+            packed_mask.stride(2),
+            kv_offsets.stride(0),
+            kv_offsets.stride(1),
+            pm.stride(0),
+            pm.stride(1),
+            pm.stride(2),
+            pacc.stride(0),
+            pacc.stride(1),
+            pacc.stride(2),
+            pacc.stride(3),
+            pacc.stride(4),
+            H=H,
+            N=N,
+            HEAD_DIM=D,
+            BLOCK_M=BLOCK_M,
+            BLOCK_N=BLOCK_N,
+            GQA_GROUP_SIZE=gqa_group_size,
+            SPLIT=num_splits,
+        )
+
+        grid_combine = (n_q_blocks, bh)
+        _tree_attn_fwd_splitk_combine_triton[grid_combine](
+            output,
+            lse,
+            pm,
+            pl,
+            pacc,
+            output.stride(0),
+            output.stride(1),
+            output.stride(2),
+            output.stride(3),
+            lse.stride(0),
+            lse.stride(1),
+            lse.stride(2),
+            pm.stride(0),
+            pm.stride(1),
+            pm.stride(2),
+            pacc.stride(0),
+            pacc.stride(1),
+            pacc.stride(2),
+            pacc.stride(3),
+            pacc.stride(4),
+            H=H,
+            N=N,
+            HEAD_DIM=D,
+            BLOCK_M=BLOCK_M,
+            SPLIT=num_splits,
         )
 
         return output, lse
@@ -945,9 +1331,42 @@ if TRITON_AVAILABLE:
             q_offsets,
             sm_scale,
         ):
-            output, lse = tree_attention_triton(
-                query, key, value, packed_mask, kv_indices, kv_offsets, sm_scale
-            )
+            split_env = os.environ.get("AREAL_TREE_ATTN_SPLITK", "0")
+            if split_env != "0":
+                bh = query.shape[0] * query.shape[1]
+                n_tok = query.shape[2]
+                if split_env == "auto":
+                    num_splits = tree_attn_splitk_num_splits(bh, n_tok)
+                else:
+                    try:
+                        num_splits = int(split_env)
+                    except ValueError:
+                        num_splits = 4
+                if num_splits > 1:
+                    output, lse = tree_attention_triton_splitk(
+                        query,
+                        key,
+                        value,
+                        packed_mask,
+                        kv_indices,
+                        kv_offsets,
+                        sm_scale,
+                        num_splits=num_splits,
+                    )
+                else:
+                    output, lse = tree_attention_triton(
+                        query,
+                        key,
+                        value,
+                        packed_mask,
+                        kv_indices,
+                        kv_offsets,
+                        sm_scale,
+                    )
+            else:
+                output, lse = tree_attention_triton(
+                    query, key, value, packed_mask, kv_indices, kv_offsets, sm_scale
+                )
             ctx.save_for_backward(
                 query,
                 key,
