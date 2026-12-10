@@ -4,7 +4,9 @@
 
 from dataclasses import dataclass
 
+import numpy as np
 import torch
+import torch.nn.functional as F
 
 try:
     import triton
@@ -41,18 +43,54 @@ def compute_packed_mask(fa: torch.Tensor) -> torch.Tensor:
     """
     B, N = fa.shape
     num_words = (N + 63) >> 6
-    packed = torch.zeros(B, N, num_words, dtype=torch.int64)
+    if B == 0 or N == 0:
+        return torch.zeros(B, N, num_words, dtype=torch.int64)
+
+    fa_np = fa.detach().cpu().numpy()
+    packed_u64 = np.zeros((B, N, num_words), dtype=np.uint64)
+    bit_masks = np.uint64(1) << np.arange(64, dtype=np.uint64)
 
     for b in range(B):
+        fa_b = fa_np[b]
+        pk_b = packed_u64[b]
         for i in range(N):
-            parent = fa[b, i].item()
+            parent = int(fa_b[i])
             if parent >= 0:
-                parent_word = parent >> 6
-                packed[b, i, : parent_word + 1] |= packed[b, parent, : parent_word + 1]
-            bit_val = torch.tensor(1, dtype=torch.int64) << (i & 63)
-            packed[b, i, i >> 6] |= bit_val
+                pw = (parent >> 6) + 1
+                pk_b[i, :pw] |= pk_b[parent, :pw]
+            pk_b[i, i >> 6] |= bit_masks[i & 63]
 
-    return packed
+    return torch.from_numpy(packed_u64.view(np.int64))
+
+
+def _compute_block_activity(packed_mask: torch.Tensor, BLOCK_M: int) -> torch.Tensor:
+    """Compute (B, num_q_blocks, num_kv_blocks) boolean block activity mask on CPU."""
+    B, size_q, num_kv_blocks = packed_mask.shape
+    num_q_blocks = (size_q + BLOCK_M - 1) // BLOCK_M
+    if B == 0 or size_q == 0 or num_kv_blocks == 0:
+        return torch.zeros((B, num_q_blocks, num_kv_blocks), dtype=torch.bool)
+
+    nonzero = packed_mask.detach().to(device="cpu") != 0
+    rem = size_q % BLOCK_M
+    if rem != 0:
+        nonzero = F.pad(nonzero, (0, 0, 0, BLOCK_M - rem))
+    return nonzero.reshape(B, num_q_blocks, BLOCK_M, num_kv_blocks).any(dim=2)
+
+
+def _csr_from_activity(active: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Convert (B, num_rows, num_cols) boolean activity mask to batched CSR arrays."""
+    B, num_rows, num_cols = active.shape
+    offsets = torch.zeros((B, num_rows + 1), dtype=torch.int32)
+    if B == 0 or num_rows == 0 or num_cols == 0:
+        return torch.empty((0,), dtype=torch.int32), offsets
+
+    counts = active.sum(dim=2, dtype=torch.int32)
+    flat_end = counts.reshape(-1).cumsum(dim=0, dtype=torch.int32).reshape(B, num_rows)
+    offsets[:, 1:] = flat_end
+    if B > 1:
+        offsets[1:, 0] = flat_end[:-1, -1]
+    indices = torch.nonzero(active, as_tuple=False)[:, 2].to(torch.int32).contiguous()
+    return indices, offsets
 
 
 def compute_kv_indices_packed(
@@ -70,27 +108,8 @@ def compute_kv_indices_packed(
         kv_indices: 1D tensor of KV block indices (all batches concatenated)
         kv_offsets: (B, num_q_blocks + 1) tensor of absolute offsets into kv_indices
     """
-    B, size_q, num_kv_blocks = packed_mask.shape
-    num_q_blocks = (size_q + BLOCK_M - 1) // BLOCK_M
-
-    all_indices = []
-    offsets = torch.zeros(B, num_q_blocks + 1, dtype=torch.int32)
-
-    for b in range(B):
-        for qb in range(num_q_blocks):
-            offsets[b, qb] = len(all_indices)
-            q_start = qb * BLOCK_M
-            q_end = min((qb + 1) * BLOCK_M, size_q)
-
-            for kvb in range(num_kv_blocks):
-                if packed_mask[b, q_start:q_end, kvb].any():
-                    all_indices.append(kvb)
-
-        offsets[b, num_q_blocks] = len(all_indices)
-
-    kv_indices = torch.tensor(all_indices, dtype=torch.int32)
-
-    return kv_indices, offsets
+    block_active = _compute_block_activity(packed_mask, BLOCK_M)
+    return _csr_from_activity(block_active)
 
 
 def compute_q_indices_packed(
@@ -112,28 +131,9 @@ def compute_q_indices_packed(
         q_indices: 1D tensor of Q block indices (all batches concatenated)
         q_offsets: (B, num_kv_blocks + 1) tensor of absolute offsets into q_indices
     """
-    B, size_q, num_kv_blocks = packed_mask.shape
-    num_q_blocks = (size_q + BLOCK_M - 1) // BLOCK_M
-
-    all_indices = []
-    offsets = torch.zeros(B, num_kv_blocks + 1, dtype=torch.int32)
-
-    for b in range(B):
-        for kvb in range(num_kv_blocks):
-            offsets[b, kvb] = len(all_indices)
-
-            for qb in range(num_q_blocks):
-                q_start = qb * BLOCK_M
-                q_end = min((qb + 1) * BLOCK_M, size_q)
-
-                if packed_mask[b, q_start:q_end, kvb].any():
-                    all_indices.append(qb)
-
-        offsets[b, num_kv_blocks] = len(all_indices)
-
-    q_indices = torch.tensor(all_indices, dtype=torch.int32)
-
-    return q_indices, offsets
+    del BLOCK_N
+    block_active = _compute_block_activity(packed_mask, BLOCK_M)
+    return _csr_from_activity(block_active.transpose(1, 2).contiguous())
 
 
 def precompute_tree_attention_data(
@@ -153,9 +153,11 @@ def precompute_tree_attention_data(
     Returns:
         TreeAttentionData object containing all precomputed tensors.
     """
+    del BLOCK_N
     packed_mask = compute_packed_mask(fa)
-    kv_indices, kv_offsets = compute_kv_indices_packed(packed_mask, BLOCK_M)
-    q_indices, q_offsets = compute_q_indices_packed(packed_mask, BLOCK_M, BLOCK_N)
+    block_active = _compute_block_activity(packed_mask, BLOCK_M)
+    kv_indices, kv_offsets = _csr_from_activity(block_active)
+    q_indices, q_offsets = _csr_from_activity(block_active.transpose(1, 2).contiguous())
     return TreeAttentionData(
         packed_mask=packed_mask,
         kv_indices=kv_indices,
