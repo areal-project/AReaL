@@ -5,6 +5,7 @@ import json
 import math
 import os
 import re
+import sys
 import warnings
 from collections.abc import Mapping
 from dataclasses import MISSING as dataclass_missing
@@ -2664,7 +2665,7 @@ class PPOCriticConfig(TrainEngineConfig):
 
 def get_py_cmd(module: str, args: dict[str, Any]):
     # convert to flags
-    cmd = ["python3", "-m", module]
+    cmd = [sys.executable, "-m", module]
     for k, v in args.items():
         if v is None or v is False or v == "" or (isinstance(v, list) and not v):
             continue
