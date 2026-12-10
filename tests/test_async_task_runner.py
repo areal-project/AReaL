@@ -185,6 +185,35 @@ class TestAsyncTaskRunnerTimeout:
 
         runner.destroy()
 
+    def test_wait_timeout_keeps_received_results(self):
+        """Test that results received before a timeout are returned by the next wait()."""
+        runner = AsyncTaskRunner[int](max_queue_size=50, poll_sleep_time=0.05)
+        runner.initialize()
+        time.sleep(0.1)  # Give thread time to start
+
+        async def fast_task(x: int) -> int:
+            await asyncio.sleep(0.01)
+            return x
+
+        async def slow_task(x: int) -> int:
+            await asyncio.sleep(1.5)
+            return x
+
+        for i in range(3):
+            runner.submit(fast_task, i, task_id=i)
+        for i in range(2):
+            runner.submit(slow_task, i + 100, task_id=i + 100)
+
+        with pytest.raises(TimeoutError, match="only received 3"):
+            runner.wait(count=5, timeout=0.5)
+        assert runner.get_output_queue_size() == 3
+
+        assert set(runner.wait(count=3, timeout=1.0)) == {0, 1, 2}
+        assert set(runner.wait(count=2, timeout=5.0)) == {100, 101}
+        assert runner.get_output_queue_size() == 0
+
+        runner.destroy()
+
 
 class TestAsyncTaskRunnerConcurrency:
     """Test concurrent task execution."""
