@@ -66,7 +66,7 @@ from areal.utils import logging, perf_tracer, seeding, stats_tracker
 from areal.utils.cleanup import run_batch_cleanups
 from areal.utils.dataloader import create_dataloader
 from areal.utils.dte import apply_dte_config_envvars
-from areal.utils.environ import is_single_controller
+from areal.utils.environ import is_single_controller, weftmoe_enabled
 from areal.utils.evaluator import Evaluator
 from areal.utils.hf_utils import load_hf_processor_and_tokenizer
 from areal.utils.perf_tracer import Category
@@ -1607,7 +1607,9 @@ class PPOTrainer:
 
         # Disable some environ for NCCL weight update.
         for spec in self.config.actor.scheduling_spec:
-            spec.env_vars["NCCL_CUMEM_ENABLE"] = "0"
+            spec.env_vars["NCCL_CUMEM_ENABLE"] = (
+                "1" if weftmoe_enabled(spec.env_vars) else "0"
+            )
             spec.env_vars["NCCL_NVLS_ENABLE"] = "0"
 
     def _amend_deterministic_envvar(self):

@@ -180,6 +180,7 @@ from areal.utils.constants import (
     DIST_GROUP_DEFAULT_TIMEOUT,
 )
 from areal.utils.data import (
+    N_TOKENS_PER_PAGE,
     TRANSPORT_DUMMY_KEY,
     MicroBatchItem,
     MicroBatchList,
@@ -194,6 +195,7 @@ from areal.utils.data import (
     tensor_container_to,
     unpad_logits,
 )
+from areal.utils.environ import weftmoe_enabled, weftmoe_fp8_enabled
 from areal.utils.functional import gather_logprobs, gather_logprobs_entropy
 from areal.utils.hf_utils import (
     finalize_hf_export,
@@ -212,6 +214,7 @@ from areal.utils.training_metrics import export_training_metrics, record_trainin
 
 if TYPE_CHECKING:
     from megatron.bridge.peft.lora import LoRA as MegatronBridgeLoRA
+    from weftmoe.megatron import MegatronAdapter
 
     from areal.api import Scheduler
     from areal.api.cli_args import (
@@ -384,6 +387,8 @@ class _MegatronModelList(list):
 
 
 class MegatronEngine(TrainEngine):
+    _weftmoe_adapter: MegatronAdapter | None = None
+
     # Trainers use this capability flag to release RPC/full-batch GPU payloads
     # before constructing optimizer microbatches.
     stream_microbatches_from_cpu = True
@@ -727,6 +732,17 @@ class MegatronEngine(TrainEngine):
                         )
 
         self.model = _MegatronModelList(models)
+        # Model construction leaves temporary allocations in the PyTorch cache.
+        # Native communication allocations (including NCCL cuMem) cannot reclaim
+        # that cache when loading a large checkpoint.
+        current_platform.empty_cache()
+        if weftmoe_enabled():
+            from weftmoe.megatron import MegatronAdapter
+
+            self._weftmoe_adapter = MegatronAdapter(
+                self.model, max_tokens=self._weftmoe_token_capacity()
+            )
+            self._weftmoe_adapter.prepare()
         _warn_if_areal_lm_head_entropy_is_nondifferentiable(
             self.logger,
             global_rank=self.rank,
@@ -1156,6 +1172,9 @@ class MegatronEngine(TrainEngine):
         return self._cpu_group
 
     def destroy(self):
+        if self._weftmoe_adapter is not None:
+            self._weftmoe_adapter.close()
+            self._weftmoe_adapter = None
         if hasattr(self, "_moe_metrics"):
             self._moe_metrics.close()
         self._initialized = False
@@ -1296,6 +1315,36 @@ class MegatronEngine(TrainEngine):
             drop_incomplete_group=drop_incomplete_group,
         )
 
+    def _weftmoe_token_capacity(self) -> int:
+        if weftmoe_fp8_enabled() and (
+            self.optimizer_config is None
+            or self.optimizer_config.type != "adam"
+            or not self.mcore_config.cpu_staged_offload.enabled
+            or not self.mcore_config.ddp.use_distributed_optimizer
+            or self.config.use_lora
+        ):
+            raise ValueError(
+                "WeftMoE FP8 requires a trainable actor with distributed CPU-staged AdamW"
+            )
+        budget = self.config.mb_spec.max_tokens_per_mb
+        if budget is None or budget <= 0:
+            raise ValueError("WeftMoE requires a positive mb_spec.max_tokens_per_mb")
+        if (
+            self.config.pad_to_maximum
+            and self.sequence_packing_mode != SequencePackingMode.WRAPPER_THD
+        ):
+            raise ValueError(
+                "WeftMoE pad_to_maximum requires wrapper-owned THD packing"
+            )
+        tp = mpu.get_tensor_model_parallel_world_size()
+        cp = mpu.get_context_parallel_world_size()
+        alignment = math.lcm(N_TOKENS_PER_PAGE, tp * (2 * cp if cp > 1 else 1))
+        if self.enable_fp8:
+            alignment = math.lcm(alignment, DEFAULT_VECTORIZED_ALIGNMENT_BYTES)
+        padded = ((budget + alignment - 1) // alignment) * alignment
+        sequence_parallel = get_model_config(self.model[0]).sequence_parallel
+        return padded // (cp * (tp if sequence_parallel else 1))
+
     def update_weights(self, meta: WeightUpdateMeta):
         self._check_rollout_engine_connected()
         if meta.type == "awex":
@@ -1327,7 +1376,7 @@ class MegatronEngine(TrainEngine):
 
             dist.barrier(group=self.cpu_group)
             return
-        with self._offload_aware_context():
+        with self._offload_aware_context(), self._materialized_weftmoe_weights():
             if meta.type == "xccl":
                 assert self.weight_update_group_initialized
                 self._update_weights_from_distributed(meta)
@@ -1410,7 +1459,10 @@ class MegatronEngine(TrainEngine):
                 if finalize_fn is not None:
                     save_kwargs["finalize_fn"] = finalize_fn
                 self.checkpointer.save_checkpoint(meta.path, **save_kwargs)
-                if meta.wait_for_async_save:
+                if meta.wait_for_async_save or (
+                    self._weftmoe_adapter is not None
+                    and self._weftmoe_adapter.master_weights is not None
+                ):
                     self.checkpointer.wait_async_saves()
             else:
                 raise ValueError(f"Unknown weight format {meta.weight_format}. ")
@@ -1420,7 +1472,7 @@ class MegatronEngine(TrainEngine):
         if binder is not None:
             binder.invalidate()
         with self._checkpoint_aware_context(
-            with_model=True, with_optimizer=meta.with_optim
+            with_model=True, with_optimizer=meta.with_optim, loading=True
         ):
             if meta.weight_format == "hf":
                 if meta.with_optim:
@@ -1445,22 +1497,57 @@ class MegatronEngine(TrainEngine):
                 )
             else:
                 raise ValueError(f"Unknown weight format {meta.weight_format}. ")
+            if self._weftmoe_adapter is not None:
+                if self._weftmoe_adapter.master_weights is not None:
+                    self._weftmoe_adapter.master_weights.refresh()
+                else:
+                    self._weftmoe_adapter.weights_updated()
 
     @contextmanager
-    def _checkpoint_aware_context(self, *, with_model: bool, with_optimizer: bool):
+    def _checkpoint_aware_context(
+        self, *, with_model: bool, with_optimizer: bool, loading: bool = False
+    ):
         """Lease AWEX-released resources without onloading managed state."""
-        if self._weight_residency is None:
-            with self._offload_aware_context():
-                yield
-            return
-
-        lease = self._weight_residency.checkpoint_residency(
-            with_model=with_model, with_optimizer=with_optimizer
+        lease = (
+            self._offload_aware_context()
+            if self._weight_residency is None
+            else self._weight_residency.checkpoint_residency(
+                with_model=with_model, with_optimizer=with_optimizer
+            )
         )
-        with lease:
-            if with_model:
+        with (
+            lease,
+            (
+                self._materialized_weftmoe_weights(loading=loading)
+                if with_model
+                else nullcontext()
+            ),
+        ):
+            if with_model and self._weight_residency is not None:
                 self._assert_checkpoint_model_resident()
             yield
+
+    @contextmanager
+    def _materialized_weftmoe_weights(self, *, loading: bool = False):
+        adapter = self._weftmoe_adapter
+        if adapter is None:
+            yield
+            return
+        adapter.restore_bf16_weights()
+        try:
+            yield
+        except BaseException:
+            if loading and adapter.master_weights is not None:
+                # A failed checkpoint load may have modified only some masters.
+                # Drop the temporary BF16 view without publishing partial FP8 weights.
+                adapter.master_weights.discard_materialized()
+            raise
+        finally:
+            if (
+                adapter.master_weights is not None
+                and adapter.master_weights.materialized
+            ):
+                adapter.release_bf16_weights()
 
     def _assert_checkpoint_model_resident(self) -> None:
         """Reject checkpoint access to AWEX-resized model storage."""
@@ -1508,6 +1595,8 @@ class MegatronEngine(TrainEngine):
                 param_group["_areal_last_step_lr"] = float(param_group["lr"])
         with trace_scope("megatron_engine.step"):
             update_successful, grad_norm, _ = self.optimizer.step()
+        if self._weftmoe_adapter is not None:
+            self._weftmoe_adapter.weights_updated()
         # MTP-only pipeline stages without an MTP block have no parameter
         # groups. Their stub optimizer must still step for global grad stats.
         current_lr = (
@@ -1989,6 +2078,8 @@ class MegatronEngine(TrainEngine):
         gather_cp_output: bool = False,
     ) -> None:
         self._ensure_ready()
+        if self._weftmoe_adapter is not None:
+            self._weftmoe_adapter.release_bf16_weights()
         validate_transport_padding(
             mb_list,
             has_internal_objectives=bool(self.tf_config.num_moe_experts)
@@ -2734,6 +2825,11 @@ class MegatronEngine(TrainEngine):
             self.is_offload = True
             return
 
+        # Explicit residency drains the adapter in release_memory(), including
+        # direct AWEX calls. Only the TMS fallback needs the hook here.
+        if self._weftmoe_adapter is not None:
+            self._weftmoe_adapter.suspend()
+
         if not is_tms_enabled():
             raise RuntimeError(
                 "torch_memory_saver requires `enable_offload=True` in yaml config."
@@ -3092,6 +3188,8 @@ class MegatronEngine(TrainEngine):
             self.optimizer = get_megatron_optimizer_with_gpu_staged_adamw(
                 mcore_opt_config, self.model, staged_adamw_config, **optimizer_kwargs
             )
+            if self._weftmoe_adapter is not None:
+                self._weftmoe_adapter.bind_fp32_masters(self.optimizer)
         if mcore_opt_config.optimizer_cpu_offload:
             from areal.engine.megatron_utils.hybrid_optimizer import (
                 install_hybrid_optimizer_checkpoint_compat,

@@ -274,6 +274,7 @@ def test_deepgemm_legacy_conversion_completes_after_receive(monkeypatch):
         finish_update=lambda: events.append("convert"),
     )
     instance._ensure_reader = lambda: SimpleNamespace(
+        wire_parameter_provider=None,
         update_weights=lambda step_id: events.append(("receive", step_id)),
     )
     monkeypatch.setattr(adapter_module, "_reapply_aiter_moe_layout", lambda model: 0)

@@ -8,15 +8,18 @@ import gc
 import math
 import os
 import time
+from collections.abc import Callable
 from typing import Any
 
 import httpx
 import torch
 import torch.distributed as dist
 
+from areal.engine.awex.adapters.weftmoe_fp8 import convert_fp8
 from areal.engine.awex.memory_saver import patch_tms_hook_mode
 from areal.engine.awex.metadata import serialize_metadata_gc
 from areal.engine.awex.parallel import resolve_scheduler_parallel_attr
+from areal.utils.environ import weftmoe_fp8_enabled
 
 # AWEX imports model converters eagerly; preserve the main-branch memory-saver
 # hook before importing the registry.
@@ -78,6 +81,8 @@ logger = logging.getLogger("AwexSGLangAdapter")
 class _DeviceBoundWeightsReader(NCCLWorkerWeightsReader):
     """Bind colocate communication to the model's logical CUDA device."""
 
+    wire_parameter_provider: Callable[[], dict[str, torch.Tensor]] | None = None
+
     def __init__(self, *args, model: torch.nn.Module, **kwargs):
         device = next(model.parameters()).device
         if device.type != "cuda" or device.index is None:
@@ -93,6 +98,20 @@ class _DeviceBoundWeightsReader(NCCLWorkerWeightsReader):
         return BoundedMemoryNcclColocateStreamBatchTransport(
             self.transfer_rank, self.infer_world_size
         )
+
+    def initialize(self):
+        provider = self.wire_parameter_provider
+        if provider is None:
+            return super().initialize()
+        from areal.engine.awex.adapters.weftmoe_fp8 import WireConverter, WireModel
+
+        original_model, original_converter = self.model, self.weight_converter
+        try:
+            self.model = WireModel(original_model, provider())
+            self.weight_converter = WireConverter()
+            return super().initialize()
+        finally:
+            self.model, self.weight_converter = original_model, original_converter
 
     def _set_device(self) -> None:
         torch.cuda.set_device(self._model_device)
@@ -321,7 +340,7 @@ class AwexSGLangAdapter(AwexInferenceAdapter):
         self._infer_to_train_device_mapping: dict | None = None
         self._dte_config = DTERuntimeConfig.from_env()
         self._legacy_meta_server_client = None
-        self._legacy_reader: NCCLWorkerWeightsReader | None = None
+        self._legacy_reader: _DeviceBoundWeightsReader | None = None
         self._legacy_transfer_rank: int | None = None
         self._legacy_local_gpu_id: int | None = None
         self._legacy_infer_world_size: int | None = None
@@ -594,6 +613,15 @@ class AwexSGLangAdapter(AwexInferenceAdapter):
         for_export: bool = False,
     ):
         """Yield parameters in the canonical layout selected by training."""
+        fp8_parameters = {}
+        if weftmoe_fp8_enabled():
+            from weftmoe.sglang import fp8_parameter_map
+
+            fp8_parameters = fp8_parameter_map(self._get_model())
+            if self._parameter_layout == "hf":
+                raise ValueError(
+                    "WeftMoE FP8 requires the AWEX canonical converter layout"
+                )
         if self._parameter_layout == "hf":
             for name, param in self._get_model().named_parameters():
                 yield from self._unfuse_params(name, param.data)
@@ -614,6 +642,9 @@ class AwexSGLangAdapter(AwexInferenceAdapter):
                 )
             )
         for name, param in parameters:
+            if id(param) in fp8_parameters:
+                yield from convert_fp8(converter, name, *fp8_parameters[id(param)])
+                continue
             for hf_name, hf_tensor in converter.convert_param(name, param.data):
                 converted_names.add(hf_name)
                 if hf_name == "model.embed_tokens.weight":
@@ -630,9 +661,9 @@ class AwexSGLangAdapter(AwexInferenceAdapter):
             yield "lm_head.weight", embed_tensor
 
     def _compute_legacy_local_raw_meta(self) -> dict:
-        if self._qwen35_fp8_receiver is not None:
-            # AWEX's resolver discovers parameters from the runtime model. Packed
-            # DeepGEMM scales instead describe plain receive buffers on the wire.
+        if weftmoe_fp8_enabled() or self._qwen35_fp8_receiver is not None:
+            # AWEX's resolver discovers parameters from the runtime model. WeftMoE and
+            # DeepGEMM expose distinct weight and scale buffers on the wire.
             rank_info = get_sglang_rank_info(
                 self._get_model_context(), engine_rank=self._legacy_engine_rank or 0
             )
@@ -926,6 +957,10 @@ class AwexSGLangAdapter(AwexInferenceAdapter):
         num_engines: int,
         timeout_s: float = 300.0,
     ) -> None:
+        if weftmoe_fp8_enabled():
+            raise NotImplementedError(
+                "WeftMoE FP8 requires the v1 PPOTrainer colocated AWEX path"
+            )
         if self._dte_config.enabled:
             validate_dte_world_size(world_size, infer_world_size, train_world_size)
 
@@ -1210,14 +1245,14 @@ class AwexSGLangAdapter(AwexInferenceAdapter):
         self._get_legacy_weight_metadata()
 
         model_runner = self._scheduler.tp_worker.model_runner
-        parallelism = self.get_parallelism()
         awex_hf_config = _get_legacy_awex_hf_config(self._get_model(), model_runner)
         infer_conf = {
             "engine_name": "sglang",
-            "infer_atten_tp_size": parallelism["tp_size"],
+            "infer_atten_tp_size": self._get_model_context()["attn_tp_size"],
             "infer_world_size": infer_world_size,
             "hf_config": awex_hf_config,
             "router_dtype": _get_router_dtype(awex_hf_config),
+            "weftmoe_fp8_primary": weftmoe_fp8_enabled(),
         }
         if self._qwen4_frozen_contract is not None:
             infer_conf["qwen4_exp_frozen_contract"] = (
@@ -1241,7 +1276,7 @@ class AwexSGLangAdapter(AwexInferenceAdapter):
             timeout_s,
         )
 
-    def _ensure_reader(self) -> NCCLWorkerWeightsReader:
+    def _ensure_reader(self) -> _DeviceBoundWeightsReader:
         if self._legacy_reader is not None:
             return self._legacy_reader
         if self._legacy_meta_server_client is None:
@@ -1267,6 +1302,8 @@ class AwexSGLangAdapter(AwexInferenceAdapter):
         reader.meta_server_client = _PhysicalDeviceMetaServerClient(
             reader.meta_server_client, self._legacy_local_gpu_id
         )
+        if weftmoe_fp8_enabled():
+            reader.wire_parameter_provider = self.get_local_shard_parameters
         reader.initialize()
         if self._qwen4_frozen_contract is not None:
             self._qwen4_parameter_identity = tuple(
@@ -1276,6 +1313,14 @@ class AwexSGLangAdapter(AwexInferenceAdapter):
         self._legacy_reader = reader
         return reader
 
+    def release_fp8_bindings(self) -> None:
+        """Drop receive views before FP8 allocations are moved to host."""
+        if weftmoe_fp8_enabled():
+            if self._legacy_reader is not None:
+                self._legacy_reader.parameters.clear()
+            if self._parameters is not None:
+                self._parameters.clear()
+
     @torch.no_grad()
     def update_weights(self, version: int) -> None:
         """Execute one v1 native AWEX colocate reader update."""
@@ -1284,6 +1329,11 @@ class AwexSGLangAdapter(AwexInferenceAdapter):
         if self._qwen35_fp8_receiver is not None:
             self._qwen35_fp8_receiver.validate_storage(self._get_model())
         reader = self._ensure_reader()
+        wire_provider = reader.wire_parameter_provider
+        if wire_provider is not None:
+            # Offload/onload replaces FP8 allocations. Rebind every weight and
+            # scale view before transport uses them; plans contain only metadata.
+            reader.parameters = wire_provider()
         if self._qwen4_frozen_contract is not None:
             identity = tuple(
                 (name, id(parameter))
@@ -1295,6 +1345,10 @@ class AwexSGLangAdapter(AwexInferenceAdapter):
                 )
             reader.weight_converter.refresh_frozen_contract()
         reader.update_weights(step_id=version)
+        if weftmoe_fp8_enabled() and wire_provider is not None:
+            from weftmoe.sglang import commit_fp8_weights
+
+            commit_fp8_weights(version)
         self._finish_qwen35_fp8_update(version)
         self._rebuild_derived_weights()
         logger.info("Legacy SGLang weight update completed: version=%d", version)
@@ -1382,6 +1436,10 @@ class AwexSGLangAdapter(AwexInferenceAdapter):
         admin_api_key: str = "areal-admin-key",
         timeout_s: float = 120.0,
     ) -> None:
+        if weftmoe_fp8_enabled():
+            raise NotImplementedError(
+                "WeftMoE FP8 requires the v1 PPOTrainer colocated AWEX path"
+            )
         if infer_world_size != train_world_size:
             raise ValueError(
                 f"Colocate mode requires infer_world_size == train_world_size. "
