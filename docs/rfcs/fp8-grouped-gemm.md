@@ -1,6 +1,6 @@
 # RFC: FP8 grouped GEMM for Archon MoE experts (issue #2118)
 
-Status: design / scaffolding
+Status: primitive implemented, H100-validated (expert forward integration pending)
 Branch: `feat/fp8-grouped-gemm`
 
 ## Background
@@ -62,6 +62,29 @@ Integration in `GroupedExperts.forward`:
 - Extend `tests/experimental/archon/fp8/test_moe_dispatch.py` (single SM90 GPU).
 - Benchmark: current loop (with `.tolist()` sync) vs grouped path — launch count,
   sync stalls, and end-to-end MoE forward.
+
+### Prototype results (H100 PCIe)
+
+`areal/experimental/models/archon/moe/grouped_fp8.py` implements
+`grouped_fp8_gemm` plus `quantize_act_per_token_128` / `quantize_weight_128`.
+A single Triton kernel maps each 128-token tile to its expert using on-device
+cumulative offsets (no `.tolist()`), loops K in 128 chunks, and applies
+`a_scale * w_scale * dot(a_fp8, w_fp8)`.
+
+Parity vs a dequantized fp32 per-expert matmul (relative L2):
+
+| tokens | E | N | K | relL2 |
+|---|---|---|---|---|
+| [128,256,128,384] | 4 | 256 | 256 | 1.3e-4 |
+| [0,128,0,128] | 4 | 128 | 128 | 1.3e-4 |
+| [128]*8 | 8 | 128 | 512 | 1.3e-4 |
+| [128,128] | 2 | 128 | 128 | 1.3e-4 |
+
+Test: `tests/experimental/archon/fp8/test_grouped_fp8_gemm.py`.
+
+Still pending: wiring into `GroupedExperts.forward` (quantize weights once /
+cache across updates, run `w1`, `w3`, SwiGLU, `w2`) and an end-to-end
+sync/launch benchmark.
 
 ## Risks / follow-ups
 
