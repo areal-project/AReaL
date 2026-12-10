@@ -347,3 +347,121 @@ def test_megatron_bridge_enables_native_mtp_gradient_isolation():
         )
 
     assert provider.mtp_detach_heads is True
+
+
+def _run_megatron_bridge_with_mocks(
+    provider: _FakeProvider,
+    mcore_config: MegatronEngineConfig,
+    tf_config: SimpleNamespace,
+    *,
+    tp_size: int = 1,
+) -> None:
+    pytest.importorskip("mbridge")
+    pytest.importorskip("megatron.core")
+    from areal.models.mcore.registry import make_mcore_model
+
+    with mock.patch.multiple(
+        "areal.models.mcore.registry.mpu",
+        get_tensor_model_parallel_world_size=mock.DEFAULT,
+        get_pipeline_model_parallel_world_size=mock.DEFAULT,
+        get_context_parallel_world_size=mock.DEFAULT,
+        get_expert_model_parallel_world_size=mock.DEFAULT,
+        get_expert_tensor_parallel_world_size=mock.DEFAULT,
+    ) as mpu_mocks:
+        for getter in mpu_mocks.values():
+            getter.return_value = 1
+        mpu_mocks["get_tensor_model_parallel_world_size"].return_value = tp_size
+        make_mcore_model(
+            hf_config=SimpleNamespace(),
+            tf_config=tf_config,
+            mcore_config=mcore_config,
+            bridge=_FakeBridge(provider),
+            bridge_type="megatron-bridge",
+        )
+
+
+@pytest.mark.parametrize("tp_size", [1, 4])
+def test_megatron_bridge_syncs_sequence_parallel_to_tf_config(tp_size):
+    """tf_config.sequence_parallel must match provider.sequence_parallel."""
+    provider = _make_provider(attention_backend=object())
+    tf_config = SimpleNamespace(params_dtype=None, sequence_parallel=False)
+    cfg = _make_mcore_config(deterministic=False)
+    with pytest.raises(_FinalizeReached):
+        _run_megatron_bridge_with_mocks(provider, cfg, tf_config, tp_size=tp_size)
+    assert provider.sequence_parallel is (tp_size > 1)
+    assert tf_config.sequence_parallel is (tp_size > 1)
+
+
+def test_megatron_bridge_forwards_moe_overrides_and_preserves_none_defaults():
+    """MoE overrides reach provider and tf_config while None preserves defaults."""
+    provider = _make_provider(attention_backend=object())
+    provider.__dict__.update(
+        moe_permute_fusion=False,
+        moe_router_fusion=False,
+        moe_shared_expert_overlap=True,
+        moe_router_bias_update_rate=1e-4,
+        moe_router_dtype="fp32",
+        moe_z_loss_coeff=None,
+    )
+    tf_config = SimpleNamespace(params_dtype=None)
+    cfg = MegatronEngineConfig(
+        moe_permute_fusion=True,
+        moe_router_fusion=False,
+        moe_shared_expert_overlap=None,
+        moe_router_bias_update_rate=None,
+        moe_router_dtype=None,
+        moe_z_loss_coeff=1e-3,
+    )
+    with pytest.raises(_FinalizeReached):
+        _run_megatron_bridge_with_mocks(provider, cfg, tf_config)
+
+    expected = {
+        "moe_permute_fusion": True,
+        "moe_router_fusion": False,
+        "moe_shared_expert_overlap": True,
+        "moe_router_bias_update_rate": pytest.approx(1e-4),
+        "moe_router_dtype": "fp32",
+        "moe_z_loss_coeff": pytest.approx(1e-3),
+    }
+    for target in (provider, tf_config):
+        for name, value in expected.items():
+            assert getattr(target, name) == value
+
+
+def test_megatron_bridge_rejects_deepep_with_forced_alltoall_dispatcher():
+    """DeepEP requires flex dispatcher, so megatron-bridge rejects enabling it."""
+    provider = _make_provider(attention_backend=object())
+    tf_config = SimpleNamespace(params_dtype=None)
+    cfg = MegatronEngineConfig(moe_enable_deepep=True)
+    with pytest.raises(ValueError, match="moe_enable_deepep=True is not supported"):
+        _run_megatron_bridge_with_mocks(provider, cfg, tf_config)
+
+
+@pytest.mark.parametrize(
+    "provider_fusion,config_fusion,expect_error",
+    [(True, False, False), (False, True, True)],
+)
+def test_megatron_bridge_router_fusion_override_applies_before_router_replay(
+    provider_fusion, config_fusion, expect_error
+):
+    """Router fusion overrides must take effect before router replay validation."""
+    provider = _make_provider(attention_backend=object())
+    provider.moe_router_fusion = provider_fusion
+    tf_config = SimpleNamespace(params_dtype=None, moe_router_fusion=provider_fusion)
+    cfg = _make_mcore_config(deterministic=False)
+    cfg.moe_router_fusion = config_fusion
+    cfg.enable_router_replay = True
+
+    expected_exc = (
+        pytest.raises(ValueError, match="moe_router_fusion=True")
+        if expect_error
+        else pytest.raises(_FinalizeReached)
+    )
+    with expected_exc:
+        _run_megatron_bridge_with_mocks(provider, cfg, tf_config)
+
+    if not expect_error:
+        assert provider.moe_router_fusion is False
+        assert tf_config.moe_router_fusion is False
+        assert provider.moe_enable_routing_replay is True
+        assert tf_config.moe_enable_routing_replay is True
