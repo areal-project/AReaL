@@ -461,6 +461,13 @@ class InteractionCache(OrderedDict[str, InteractionWithTokenLogpReward]):
             )
         return list(orphan_ids)
 
+    @staticmethod
+    def _is_complete(interaction: InteractionWithTokenLogpReward) -> bool:
+        return (
+            interaction.interaction_id is not None
+            and interaction.output_message_list is not None
+        )
+
     def apply_reward_discount(
         self, turn_discount: float = 1.0
     ) -> dict[str, InteractionWithTokenLogpReward]:
@@ -495,7 +502,11 @@ class InteractionCache(OrderedDict[str, InteractionWithTokenLogpReward]):
         if self._apply_reward_discount_called:
             raise RuntimeError("apply_reward_discount should only be called once.")
         self._apply_reward_discount_called = True
-        reversed_interactions = list(reversed(self.values()))
+        reversed_interactions = [
+            interaction
+            for interaction in reversed(self.values())
+            if self._is_complete(interaction)
+        ]
 
         if reversed_interactions:
             current_reward = 0.0
@@ -730,10 +741,7 @@ class InteractionCache(OrderedDict[str, InteractionWithTokenLogpReward]):
         # that are still in-flight when the main user request completes.
         complete_cache = {}
         for id, interaction in self.items():
-            if (
-                interaction.interaction_id is None
-                or interaction.output_message_list is None
-            ):
+            if not self._is_complete(interaction):
                 logger.warning(
                     f"Skipping incomplete interaction during export: cache_key={id}, "
                     f"messages={interaction.messages[:1] if interaction.messages else []}..."
