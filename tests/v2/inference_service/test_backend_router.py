@@ -303,7 +303,7 @@ async def live_client():
 
     async def handler(request):
         path = request.path
-        if path == "/generate":
+        if path in ("/generate", "/v1/completions"):
             return await controls["generate"](request)
         body = await request.json() if request.method == "POST" else {}
         try:
@@ -824,6 +824,260 @@ async def test_engine_rejection_releases_only_confirmed_unscheduled_requests(
         response = await engine.agenerate(request)
         assert response.output_tokens == [4]
         assert (await state.snapshot("reject", "run"))["outstanding"] == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "status,body,rejected",
+    [
+        (
+            400,
+            {
+                "error": {
+                    "object": "error",
+                    "message": (
+                        "This model's maximum context length is 4096 tokens. "
+                        "However, you requested 5000 tokens."
+                    ),
+                    "type": "BadRequestError",
+                    "code": 400,
+                }
+            },
+            True,
+        ),
+        (
+            400,
+            {
+                "object": "error",
+                "message": (
+                    "This model's maximum context length is 4096 tokens. "
+                    "However, you requested 5000 tokens."
+                ),
+                "type": "BadRequestError",
+                "code": 400,
+            },
+            True,
+        ),
+        (400, {"error": {"message": "Unknown scheduler error"}}, False),
+        (400, "invalid JSON", False),
+        (
+            500,
+            {
+                "error": {
+                    "message": "This model's maximum context length is 4096 tokens."
+                }
+            },
+            False,
+        ),
+    ],
+)
+async def test_vllm_engine_rejection_releases_only_confirmed_context_overflow(
+    live_client, monkeypatch, status, body, rejected
+):
+    from areal.api.cli_args import GenerationHyperparameters, InferenceEngineConfig
+    from areal.api.io_struct import ModelRequest
+    from areal.engine.vllm_remote import VLLMBackend
+    from areal.experimental.openai.proxy.proxy_rollout_server import (
+        _backend_context_length_message,
+    )
+    from areal.infra import workflow_context
+    from areal.infra.remote_inf_engine import RemoteInfEngine
+
+    state, _, http, controls = live_client
+    await state.register(
+        RegisterBackends(
+            pool_id="vllm-reject",
+            run_id="run",
+            weight_version=0,
+            backends=[
+                BackendSpec(
+                    backend_id="b", backend_addr=controls["address"], capacity=2
+                )
+            ],
+        )
+    )
+    await state.set_state(
+        "vllm-reject",
+        SetPoolState(run_id="run", control_seq=0, state="READY", weight_version=0),
+    )
+    route = RouteClient(
+        controls["address"], "vllm-reject", "run", "test", metadata_timeout=2
+    )
+    route.set_sender_state(False, 0)
+    engine = RemoteInfEngine(InferenceEngineConfig(backend="vllm:d1"), VLLMBackend())
+    engine.route_client = route
+    engine._workflow_executor = SimpleNamespace(is_paused=lambda: False)
+    calls = []
+
+    async def generate(request):
+        calls.append(await request.json())
+        if len(calls) == 1:
+            if isinstance(body, str):
+                return web.Response(status=status, text=body)
+            return web.json_response(body, status=status)
+        return web.json_response(
+            {
+                "choices": [
+                    {
+                        "text": "ok",
+                        "finish_reason": "stop",
+                        "logprobs": {
+                            "tokens": ["token_id:4"],
+                            "token_logprobs": [-0.1],
+                        },
+                    }
+                ]
+            }
+        )
+
+    async def get_http():
+        return http
+
+    controls["generate"] = generate
+    monkeypatch.setattr(workflow_context, "get_aiohttp_session", get_http)
+    request = ModelRequest(
+        input_ids=[1, 2, 3],
+        gconfig=GenerationHyperparameters(n_samples=1, max_new_tokens=5, max_tokens=16),
+    )
+    error_type = GenerationRejectedError if rejected else RoutingError
+    with pytest.raises(error_type) as error:
+        await engine.agenerate(request)
+    assert len(calls) == 1
+    snapshot = await state.snapshot("vllm-reject", "run")
+    assert snapshot["state"] == ("READY" if rejected else "FAILED")
+    assert snapshot["outstanding"] == (0 if rejected else 1)
+    if rejected:
+        expected_msg = body["error"]["message"] if "error" in body else body["message"]
+        assert _backend_context_length_message(error.value) == expected_msg
+        response = await engine.agenerate(request)
+        assert response.output_tokens == [4]
+        assert (await state.snapshot("vllm-reject", "run"))["outstanding"] == 0
+
+
+@pytest.mark.asyncio
+async def test_vllm_router_responses_previous_response_id_overflow_falls_back(
+    live_client, monkeypatch
+):
+    from tokenizers import Tokenizer
+    from tokenizers.models import WordLevel
+    from tokenizers.pre_tokenizers import WhitespaceSplit
+    from transformers import PreTrainedTokenizerFast
+
+    from areal.api.cli_args import InferenceEngineConfig
+    from areal.engine.vllm_remote import VLLMBackend
+    from areal.experimental.openai.client import ArealOpenAI
+    from areal.infra import workflow_context
+    from areal.infra.remote_inf_engine import RemoteInfEngine
+
+    backend_tok = Tokenizer(
+        WordLevel(
+            {
+                "[UNK]": 0,
+                "[EOS]": 1,
+                "user": 2,
+                "assistant": 3,
+                "first": 4,
+                "next": 5,
+                "reply": 6,
+            },
+            unk_token="[UNK]",
+        )
+    )
+    backend_tok.pre_tokenizer = WhitespaceSplit()
+    tokenizer = PreTrainedTokenizerFast(
+        tokenizer_object=backend_tok, unk_token="[UNK]", eos_token="[EOS]"
+    )
+    tokenizer.chat_template = (
+        "{% for m in messages %}{{ m.role }} {{ m.content }} [EOS] {% endfor %}"
+        "{% if add_generation_prompt %}assistant {% endif %}"
+    )
+
+    state, _, http, controls = live_client
+    await state.register(
+        RegisterBackends(
+            pool_id="vllm-responses",
+            run_id="run",
+            weight_version=0,
+            backends=[
+                BackendSpec(
+                    backend_id="b", backend_addr=controls["address"], capacity=2
+                )
+            ],
+        )
+    )
+    await state.set_state(
+        "vllm-responses",
+        SetPoolState(run_id="run", control_seq=0, state="READY", weight_version=0),
+    )
+    route = RouteClient(
+        controls["address"], "vllm-responses", "run", "test", metadata_timeout=2
+    )
+    route.set_sender_state(False, 0)
+    engine = RemoteInfEngine(InferenceEngineConfig(backend="vllm:d1"), VLLMBackend())
+    engine.route_client = route
+    engine._workflow_executor = SimpleNamespace(is_paused=lambda: False)
+    seen_prompt_lens = []
+
+    async def generate(request):
+        payload = await request.json()
+        seen_prompt_lens.append(len(payload["prompt"]))
+        # Reject the replayed turn-2 prompt with vLLM 0.19.1's 400 error.
+        if len(seen_prompt_lens) == 2:
+            return web.json_response(
+                {
+                    "error": {
+                        "object": "error",
+                        "message": (
+                            "This model's maximum context length is 8 tokens. "
+                            "However, you requested 12 tokens."
+                        ),
+                        "type": "BadRequestError",
+                        "code": 400,
+                    }
+                },
+                status=400,
+            )
+        return web.json_response(
+            {
+                "choices": [
+                    {
+                        "text": "reply",
+                        "finish_reason": "stop",
+                        "logprobs": {
+                            "tokens": ["token_id:6", "token_id:1"],
+                            "token_logprobs": [-0.1, -0.05],
+                        },
+                    }
+                ]
+            }
+        )
+
+    async def get_http():
+        return http
+
+    controls["generate"] = generate
+    monkeypatch.setattr(workflow_context, "get_aiohttp_session", get_http)
+
+    client = ArealOpenAI(
+        engine=engine,
+        tokenizer=tokenizer,
+        reasoning_parser="",
+        api_key="test",
+        base_url="http://test.invalid/v1",
+    )
+    try:
+        r1 = await client.responses.create(input="first", max_output_tokens=4)
+        r2 = await client.responses.create(
+            previous_response_id=r1.id, input="next", max_output_tokens=4
+        )
+        assert len(seen_prompt_lens) == 3
+        assert seen_prompt_lens[1] > seen_prompt_lens[2]
+        assert r2.previous_response_id is None
+        snapshot = await state.snapshot("vllm-responses", "run")
+        assert snapshot["state"] == "READY"
+        assert snapshot["outstanding"] == 0
+    finally:
+        await client.close()
 
 
 @pytest.mark.asyncio

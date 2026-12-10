@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 
+import json
 import os
 import subprocess
 import sys
@@ -43,6 +44,32 @@ logger = logging.getLogger("vLLMEngine")
 
 class VLLMBackend:
     """vLLM-specific backend implementation for remote inference."""
+
+    @staticmethod
+    def is_generation_rejection(status: int, error_body: str) -> bool:
+        """Recognize context validation before vLLM schedules a request.
+
+        Other 400s can originate after scheduling and remain uncertain. A
+        truncated or malformed error body cannot establish terminal rejection.
+        """
+        if status != 400:
+            return False
+        try:
+            payload = json.loads(error_body)
+        except (ValueError, TypeError):
+            return False
+        if not isinstance(payload, dict):
+            return False
+        error = payload.get("error")
+        if isinstance(error, dict):
+            message = error.get("message")
+        elif payload.get("object") == "error":
+            message = payload.get("message")
+        else:
+            message = None
+        return isinstance(message, str) and message.startswith(
+            "This model's maximum context length is"
+        )
 
     @staticmethod
     def build_server_env(env: Mapping[str, str]) -> dict[str, str]:
