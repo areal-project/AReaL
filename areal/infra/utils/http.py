@@ -163,6 +163,7 @@ async def arequest_with_retry(
     generation_error: Callable[[int, str], Exception | None] | None = None,
     on_retry_error: Callable[[Exception], None] | None = None,
     payload_factory: Callable[[], dict[str, Any]] | None = None,
+    headers: dict[str, str] | None = None,
 ) -> dict | str | bytes:
     if timeout is None:
         timeout = DEFAULT_REQUEST_TIMEOUT
@@ -174,6 +175,7 @@ async def arequest_with_retry(
     except ValueError:
         base_url = f"http://{addr}"
     url = f"{base_url}{endpoint}"
+    request_options = {"headers": headers, "allow_redirects": False} if headers else {}
 
     timeo = aiohttp.ClientTimeout(
         total=timeout,
@@ -198,13 +200,19 @@ async def arequest_with_retry(
                 if verbose:
                     logger.info("enter client session, start sending requests")
                 if method.upper() == "GET":
-                    ctx = _session.get(url, timeout=timeo)
+                    ctx = _session.get(url, timeout=timeo, **request_options)
                 elif method.upper() == "POST":
-                    ctx = _session.post(url, json=attempt_payload, timeout=timeo)
+                    ctx = _session.post(
+                        url, json=attempt_payload, timeout=timeo, **request_options
+                    )
                 elif method.upper() == "PUT":
-                    ctx = _session.put(url, json=attempt_payload, timeout=timeo)
+                    ctx = _session.put(
+                        url, json=attempt_payload, timeout=timeo, **request_options
+                    )
                 elif method.upper() == "DELETE":
-                    ctx = _session.delete(url, json=attempt_payload, timeout=timeo)
+                    ctx = _session.delete(
+                        url, json=attempt_payload, timeout=timeo, **request_options
+                    )
                 else:
                     raise ValueError(f"Unsupported HTTP method: {method}")
                 async with ctx as response:

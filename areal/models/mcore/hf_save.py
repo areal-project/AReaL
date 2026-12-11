@@ -78,6 +78,7 @@ def _maybe_convert_to_torch_fp8_params(
     converted_params: list,
     quantization_config,
     fp8_direct_convert: bool,
+    bridge=None,
 ):
     """Convert HF-format parameters to PyTorch FP8 format if quantization is configured.
 
@@ -98,6 +99,9 @@ def _maybe_convert_to_torch_fp8_params(
     """
     if quantization_config is None:
         return converted_names, converted_params
+
+    if not fp8_direct_convert and hasattr(bridge, "quantize_hf_weights"):
+        return bridge.quantize_hf_weights(converted_names, converted_params)
 
     if fp8_direct_convert:
         # Direct FP8 conversion: convert FP8BlockwiseTensorHelper to PyTorch FP8
@@ -315,6 +319,7 @@ def _emit_stacked_moe_expert_sd(
             last_converted_params,
             quantization_config,
             fp8_direct_convert,
+            bridge=bridge,
         )
         # Only ep_rank==0 contributes to the on-disk shard; other EP ranks
         # discard so their expert_sd stays empty (collectives have already
@@ -369,6 +374,7 @@ def _emit_per_expert_flat_expert_sd(
             converted_params,
             quantization_config,
             fp8_direct_convert,
+            bridge=bridge,
         )
         for n, p in zip(converted_names, converted_params):
             assert n not in expert_sd, n
@@ -604,6 +610,7 @@ def save_weights_to_hf_with_mbridge_fast(
             converted_params,
             quantization_config,
             fp8_direct_convert,
+            bridge=bridge,
         )
         for n, p in zip(converted_names, converted_params):
             assert n not in non_expert_sd, n
@@ -778,11 +785,20 @@ def save_weights_to_hf_with_mbridge_fast(
     if dist.get_rank() == 0:
         with open(os.path.join(weights_path, "model.safetensors.index.json"), "w") as f:
             json.dump(bin_index, f, indent=4)
+        config = getattr(bridge, "vl_config", bridge.hf_config)
         finalize_hf_export(
-            bridge.hf_config,
+            config,
             weights_path,
-            source_model_path=base_model_path,
+            source_model_path=(
+                base_model_path or config.name_or_path
+                if config.model_type == "bailing_moe_v3_vl"
+                else base_model_path
+            ),
         )
+        if config.model_type == "bailing_moe_v3_vl":
+            from areal.utils.mtp_checkpoint import restore_frozen_mtp_weights
+
+            restore_frozen_mtp_weights(config.name_or_path, weights_path)
 
 
 def save_critic_value_head(models, weights_path):

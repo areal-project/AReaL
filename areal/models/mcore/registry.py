@@ -352,7 +352,7 @@ def make_hf_and_mcore_config(
     bridge_type: str = "mbridge",
 ) -> tuple[PretrainedConfig, TransformerConfig]:
     if bridge is not None and bridge_type == "mbridge":
-        hf_config = bridge.hf_config
+        hf_config = getattr(bridge, "vl_config", bridge.hf_config)
         hf_config._name_or_path = hf_path
         return hf_config, bridge.config
     elif bridge is not None and bridge_type == "megatron-bridge":

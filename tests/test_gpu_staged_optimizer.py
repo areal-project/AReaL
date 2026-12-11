@@ -41,6 +41,7 @@ def test_auto_backend_balances_foreach_speed_and_fused_memory() -> None:
     assert _resolve_adamw_update_backend(config, 32) == "foreach"
 
 
+@pytest.mark.skipif(not CUDA_AVAILABLE, reason="CUDA is required for pinned allocation")
 def test_cpu_slabs_are_contiguous_pinned_and_zero_initialized() -> None:
     """Each state kind occupies one flat pinned allocation."""
     slabs = AdamWCPUSlabs.allocate(37)
@@ -130,7 +131,8 @@ def test_bind_builds_cpu_state_views_and_bounded_units() -> None:
 
 
 @pytest.mark.skipif(not CUDA_AVAILABLE, reason="CUDA is required for staged AdamW")
-def test_multiple_steps_match_fp32_master_adamw() -> None:
+@pytest.mark.parametrize("moment_dtype", [torch.float32, torch.bfloat16])
+def test_multiple_steps_match_fp32_master_adamw(moment_dtype) -> None:
     """DP=1 shard updates match ordinary FP32-master AdamW over many steps."""
     torch.manual_seed(1234)
     initial = torch.randn(41, device="cuda", dtype=torch.bfloat16)
@@ -143,7 +145,11 @@ def test_multiple_steps_match_fp32_master_adamw() -> None:
         "weight_decay": 0.07,
     }
     staged = GPUStagedAdamW(
-        [staged_param], staged_config=_tiny_config(bucket_numel=9), **kwargs
+        [staged_param],
+        staged_config=_tiny_config(bucket_numel=9),
+        exp_avg_dtype=moment_dtype,
+        exp_avg_sq_dtype=moment_dtype,
+        **kwargs,
     )
     staged.bind_owned_params(staged.param_groups)
     baseline = torch.optim.AdamW([baseline_param], **kwargs)
@@ -158,15 +164,20 @@ def test_multiple_steps_match_fp32_master_adamw() -> None:
 
         state = staged.state[staged_param]
         baseline_state = baseline.state[baseline_param]
+        for name in ("exp_avg", "exp_avg_sq"):
+            baseline_state[name].copy_(baseline_state[name].to(moment_dtype))
         torch.testing.assert_close(
             state["master_param"], baseline_param.detach().cpu(), rtol=2e-6, atol=2e-6
         )
         torch.testing.assert_close(
-            state["exp_avg"], baseline_state["exp_avg"].cpu(), rtol=2e-6, atol=2e-6
+            state["exp_avg"],
+            baseline_state["exp_avg"].to(moment_dtype).cpu(),
+            rtol=2e-6,
+            atol=2e-6,
         )
         torch.testing.assert_close(
             state["exp_avg_sq"],
-            baseline_state["exp_avg_sq"].cpu(),
+            baseline_state["exp_avg_sq"].to(moment_dtype).cpu(),
             rtol=2e-6,
             atol=2e-6,
         )

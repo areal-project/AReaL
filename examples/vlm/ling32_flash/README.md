@@ -1,0 +1,263 @@
+# Ling-3.2-flash with AReaL
+
+## Geometry3K GRPO with Megatron FP8
+
+The training recipe uses native `PPOTrainer` on two eight-GPU B300 nodes. Megatron
+splits the decoder across two pipeline stages, with TP1, attention DP8 and expert EP8.
+BF16 training parameters feed TransformerEngine's blockwise hybrid FP8 compute. Each
+node also hosts one TP8 SGLang replica. The trainer alternates generation and
+optimization on the same GPUs, exports the updated policy to the shared filesystem, then
+refreshes both replicas. Use the released FP8 checkpoint as `actor.path`.
+
+From the AReaL environment on the Ray head, with `RAY_ADDRESS` set and both workers
+registered, run:
+
+```bash
+python examples/vlm/geometry3k_grpo.py \
+  --config examples/vlm/ling32_flash/geometry3k_grpo.yaml
+```
+
+Set the shared model, dataset, log and name-resolver paths in the YAML for your cluster.
+On both workers, `AREAL_SGLANG_PYTHON` and `AREAL_SGLANG_PYTHONPATH` select the Ling
+SGLang runtime. The controller and the serving workers need the same
+`SGLANG_ADMIN_API_KEY` for weight refresh. Supply `WANDB_API_KEY` in the training
+environment for online metrics.
+
+The two runtimes used for this experiment have different package versions.
+
+| Runtime               | Verified versions                                                                                                    |
+| --------------------- | -------------------------------------------------------------------------------------------------------------------- |
+| AReaL training        | PyTorch 2.13.0+cu130, TransformerEngine 2.20.2, Megatron Core 0.19.0, mbridge 0.15.1                                 |
+| Native SGLang rollout | SGLang commit `11249fb587ad0d909e34990020a59767751e98da`, PyTorch 2.14.1+cu130, Triton 3.8.0, FlashInfer 0.7.6.post1 |
+
+Each update uses 16 Geometry3K prompts and four sampled answers per image. Track
+`ppo_actor/task_reward/avg` for the unnormalized task score,
+`ppo_actor/train_infer/logp_abs_diff/avg` for agreement on sampled tokens, and
+`ppo_actor/update/lr` for the learning rate used by the optimizer. The recipe runs 64
+updates with an 8192-token serving context and up to 2048 generated tokens per answer.
+
+### Colocated AWEX weight transfer
+
+The three-step Geometry3K recipe uses the same two nodes and sets
+`actor.weight_update_mode=awex`. Megatron converts locally owned experts to the
+block-FP8 layout of the destination TP ranks. Each SGLang replica loads the initial
+checkpoint at startup and receives subsequent policy versions through the AWEX colocated
+writer and reader.
+
+Ling readers pack adjacent expert weights and scales into aligned byte buffers. This
+preserves FIFO order while combining interleaved FP8 and FP32 tensors.
+`AWEX_EXPERT_PACK_OPS` and `AWEX_EXPERT_PACK_MB` bound each packet, with the AWEX
+defaults of 64 operations and 64 MiB. Every rollout rank validates the same packing
+protocol before transferring weights.
+
+Use the AReaL worktree and the native Ling Python and SGLang source on both nodes. The
+native interpreter needs to import AReaL and AWEX as well. In the AIS image with the
+Ling runtime under `/tmp/ling-oci`, start the trainer from the worktree root with the
+same Ray and W&B settings as above.
+
+```bash
+ling_runtime=/tmp/ling-oci
+ling_python="$ling_runtime/opt/sglang/bin/python"
+ling_source="$ling_runtime/sgl-workspace/sglang/python"
+ling_packages="$ling_runtime/opt/sglang/lib/python3.12/site-packages"
+train_packages=/opt/.venv/lib/python3.12/site-packages
+processor_deps=/storage/users/dh183333/ling3.2/processor-deps
+
+python examples/vlm/geometry3k_grpo.py \
+  --config examples/vlm/ling32_flash/geometry3k_grpo_awex.yaml \
+  +rollout.scheduling_spec.0.env_vars.AREAL_SGLANG_PYTHON="$ling_python" \
+  +rollout.scheduling_spec.0.env_vars.AREAL_SGLANG_PYTHONPATH="$PWD:$ling_source:$ling_packages:$train_packages:$processor_deps"
+```
+
+### Routed-expert FP8 and FP32 logits
+
+The 64-step `geometry3k_grpo_awex_asystem.yaml` recipe selects blockwise E4M3 GEMMs for
+the routed experts' two linear layers. The B300 TransformerEngine kernel requires
+power-of-two block scale factors, selected with `NVTE_FP8_BLOCK_SCALING_FP32_SCALES=0`.
+The asystem repository's FP8 feature sets this variable to `1`; the B300 recipe uses `0`
+because the installed TransformerEngine kernel rejects unrestricted scale factors. The
+shared experts, dense MLPs, attention and vision projections retain their higher
+precision. Both Megatron and SGLang set `enable_fp32_lm_head: true`. For the dense LM
+head on B300, native SGLang's CUDA path with BF16 hidden states and BF16 weights
+requests FP32 logits via `torch.mm(..., out_dtype=torch.float32)`. The rollout
+configuration disables shared-expert fusion so that shared and routed weights can use
+their respective dtypes on each TP rank. With the Ling runtime at commit `11249fb5`, the
+shared MLP's FP8 TP-tail setup must be gated on
+`isinstance(self.down_proj.quant_method, Fp8LinearMethod)` in
+`sglang/srt/models/bailing_moe_v3.py`. BF16 projections do not define its FP8-specific
+`orig_dtype` field. The adapted native source includes this fix.
+
+For the initial rollout, prepare the checkpoint from the released model and a matching
+BF16 copy. The preparer retains the routed experts and their scales, uses BF16 copies of
+the other released FP8 matrices, and links unchanged shards. Keep both input checkpoints
+accessible from every node.
+
+```bash
+python examples/vlm/ling32_flash/prepare_routed_fp8.py \
+  /storage/models/Ling-3.2-flash \
+  /storage/users/dh183333/ling3.2/bf16 \
+  /storage/users/dh183333/ling3.2/routed-fp8
+```
+
+Use the colocated launcher above with
+`--config examples/vlm/ling32_flash/geometry3k_grpo_awex_asystem.yaml`. The existing
+checkpoint at the configured path can be reused across runs.
+
+### Context parallel training
+
+`geometry3k_grpo_cp.yaml` runs the routed-FP8 recipe with PP2, TP1, CP2, attention DP4
+and expert EP8 on the same sixteen GPUs. The two rollout replicas each use TP8. Use this
+configuration with the colocated launcher above.
+
+The Ling bridge computes vision features and multimodal positions from full input rows.
+It then packs each sequence and partitions the decoder embeddings across context ranks
+in zigzag order. Each pipeline stage computes the full packed M-RoPE angles for MLA. KDA
+exchanges sequence and head partitions and uses the packed sequence boundaries for its
+convolution and recurrent state. The verified Megatron Core 0.19.0 runtime handles
+per-sequence offsets in packed RoPE with `apply_rope_fusion=False`. The Ling MLA bridge
+preserves the released Q/K head dimension of 192 and V head dimension of 128 when
+calling fused attention. Padding V to 192 in the generic MLA path is incompatible with
+the installed cuDNN THD kernel.
+
+The GPU regression compares CP1 and CP2 logits, loss and parameter gradients with
+activation recomputation. It includes two images, different sequence lengths, image
+tokens across CP boundaries, and a text-only case. It also compares packed CP1 outputs
+with the padded forward path. Run it on two visible GPUs in the training environment.
+
+```bash
+LING32_TEST_CP=1 LING32_TEST_MODEL="$MODEL_PATH" \
+  python -m pytest tests/test_ling32_cp.py -q
+```
+
+## Standalone inference
+
+Use the published Ling SGLang runtime for the server and the AReaL environment for the
+rollout client. The client uses `RemoteSGLangEngine.agenerate` and checks that every
+generated token has a finite log probability.
+
+On a node with four visible B300 GPUs, run the server from the worktree with the
+checkpoint mounted at `MODEL_PATH`. Use the environment from
+`lmsysorg/sglang:ling-3.2-flash` (linux/amd64 manifest
+`sha256:eb8cfa5c52178f0b877ea6ff22bce2aec53b9fada5e11e08c74dc5411daf711a`). The
+following settings are for a short single-request smoke test.
+
+```bash
+export MODEL_PATH=/path/to/Ling-3.2-flash
+CUDA_VISIBLE_DEVICES=0,1,2,3 TP_SIZE=4 PORT=30000 \
+  bash examples/vlm/ling32_flash/serve.sh \
+    --context-length 8192 --mem-fraction-static 0.85 --max-running-requests 4 \
+    --disable-decode-cuda-graph --disable-prefill-cuda-graph \
+    --moe-runner-backend triton --moe-a2a-backend none
+```
+
+For a single eight-GPU node and a 262144-token context, use standard decoding with the
+Cookbook memory fraction and the Blackwell BF16 GEMM setting:
+
+```bash
+CUDA_VISIBLE_DEVICES=0,1,2,3,4,5,6,7 TP_SIZE=8 PORT=30000 \
+  bash examples/vlm/ling32_flash/serve.sh \
+    --context-length 262144 --mem-fraction-static 0.85
+```
+
+Set `LING32_TEST_256K=1` for the additional full-window retrieval test.
+
+From the same node, use the AReaL Python environment to send a request. Pass `--prompt`
+to change the question. The server stays running after the request.
+
+```bash
+python -m examples.vlm.ling32_flash.request \
+  --model-path "$MODEL_PATH" --address 127.0.0.1:30000
+```
+
+Pass `--image /path/to/input.png --prompt "What is shown in the image?"` to send an
+image through the same AReaL client. To run the text and visual regression tests against
+the live service, use:
+
+```bash
+LING32_TEST_MODEL="$MODEL_PATH" LING32_TEST_ADDRESS=127.0.0.1:30000 \
+  python -m pytest -v tests/test_ling32_flash_inference.py
+```
+
+## BF16 routing and log-probability comparison
+
+Convert the released FP8 checkpoint once. Each shard must fit in the host memory
+available to the conversion process. The final pass verifies the output shards and
+writes their index and model configuration.
+
+```bash
+python -m examples.vlm.ling32_flash.convert_fp8 "$FP8_MODEL" "$BF16_MODEL"
+python -m examples.vlm.ling32_flash.convert_fp8 "$FP8_MODEL" "$BF16_MODEL" --finalize
+```
+
+Start a TP8 SGLang service with the weight precision under test and enable
+`--enable-return-routed-experts`. The comparison run used `--disable-radix-cache`, an
+8192-token window and one 64-token completion per prompt. Capture the trajectories on
+the service node and run the BF16 actor on a separate eight-GPU node with access to the
+same files.
+
+```bash
+mkdir -p "$OUT"
+python -m examples.vlm.ling32_flash.measure_alignment capture \
+  --address "$SERVER_URL" --model "$BF16_MODEL" --cases "$OUT/text.json"
+python -m examples.vlm.ling32_flash.measure_alignment capture \
+  --address "$SERVER_URL" --model "$BF16_MODEL" --cases "$OUT/geometry.json" \
+  --geometry-parquet "$GEOMETRY_TRAIN_PARQUET"
+python -m examples.vlm.ling32_flash.measure_alignment measure \
+  --model "$BF16_MODEL" --cases "$OUT/text.json" --result "$OUT/text.alignment.json" \
+  --additional-cases "$OUT/geometry.json"
+```
+
+The actor scores the exact generated token IDs. The first four decoder layers are dense.
+For each of the following 68 layers the report gives the mean size of the intersection
+of the two sets of eight routed experts. The logp metric is the mean absolute difference
+between the natural log probabilities assigned to generated tokens.
+
+## Earlier BF16 FSDP experiment
+
+Use the converted BF16 checkpoint for the FSDP actor and SGLang rollout to match weight
+precision. The distributed run uses three nodes of eight B300s with a data-parallel FSDP
+group of 24, CPU parameter offload, BF16 compute and FP32 AdamW. Its SGLang rollout
+service uses TP8 on one of those nodes. This layout runs one image trajectory per FSDP
+microbatch so the model can derive image positions and start each recurrent attention
+state from zero.
+
+The actor settings for this layout are:
+
+```yaml
+backend: fsdp:d24p1t1
+dtype: bfloat16
+optimizer_dtype: float32
+attn_impl: eager
+gradient_checkpointing: true
+fsdp:
+  memory_efficient_load: true
+  offload_params: true
+  per_layer_optim_step: false
+optimizer:
+  type: adam
+  lr: 1.0e-6
+  weight_decay: 0.01
+```
+
+Collect four answers per image with `VisionRLVRWorkflow`. Keep them in a single group
+when passing trajectories to the actor. Recompute log probabilities on the sampled token
+IDs, place them on the same device as the rollout batch and call `compute_advantages`
+followed by `ppo_update`.
+
+For a shared-filesystem BF16 snapshot, every actor rank can call the example exporter
+after the update. It writes the local FSDP rows and copies the inference-only MTP
+weights from the initial BF16 checkpoint. Supply a new destination directory for each
+snapshot.
+
+```python
+from examples.vlm.ling32_flash.export_fsdp import export
+
+actor.model.reshard()
+export(
+    actor.model,
+    source=initial_bf16_checkpoint,
+    target=updated_checkpoint,
+    group=actor.cpu_group,
+    first_draft_layer=actor.model.config.text_config.num_hidden_layers,
+)
+```

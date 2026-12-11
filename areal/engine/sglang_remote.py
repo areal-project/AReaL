@@ -339,6 +339,12 @@ class SGLangBackend:
             )
         return all_logprobs[-target_len:]
 
+    @staticmethod
+    def _admin_request(**kwargs) -> HttpRequest:
+        key = os.environ.get("SGLANG_ADMIN_API_KEY")
+        headers = {"Authorization": f"Bearer {key}"} if key else {}
+        return HttpRequest(headers=headers, **kwargs)
+
     def build_disk_weight_update_requests(
         self, meta: WeightUpdateMeta
     ) -> WeightUpdateRequests:
@@ -352,7 +358,7 @@ class SGLangBackend:
             # Load new LoRA (best_effort: if already registered, SGLang
             # returns 400 which is silently ignored).
             requests = [
-                HttpRequest(
+                self._admin_request(
                     endpoint="/load_lora_adapter",
                     payload={"lora_name": lora_name, "lora_path": str(meta.path)},
                     best_effort=True,
@@ -369,7 +375,7 @@ class SGLangBackend:
                     meta.lora_name, meta.version - keep
                 )
                 requests.append(
-                    HttpRequest(
+                    self._admin_request(
                         endpoint="/unload_lora_adapter",
                         payload={"lora_name": stale_name},
                         best_effort=True,
@@ -380,7 +386,7 @@ class SGLangBackend:
             # Full model update
             return WeightUpdateRequests(
                 requests=[
-                    HttpRequest(
+                    self._admin_request(
                         endpoint="/update_weights_from_disk",
                         payload={
                             "model_path": str(meta.path),
@@ -405,7 +411,7 @@ class SGLangBackend:
             )
         return WeightUpdateRequests(
             requests=[
-                HttpRequest(
+                self._admin_request(
                     endpoint="/update_weights_from_distributed",
                     payload={
                         "names": [pspec.name for pspec in param_specs],
@@ -514,12 +520,14 @@ class SGLangBackend:
             # Native Theta validates this field as an integer with msgspec.
             payload["master_port"] = int(meta.nccl_master_port)
 
-        return HttpRequest(endpoint="/init_weights_update_group", payload=payload)
+        return self._admin_request(
+            endpoint="/init_weights_update_group", payload=payload
+        )
 
     def get_pause_request(self, mode: str | None = None) -> HttpRequest:
         """Get SGLang pause request."""
         payload = {} if mode is None else {"mode": mode}
-        return HttpRequest(endpoint="/pause_generation", payload=payload)
+        return self._admin_request(endpoint="/pause_generation", payload=payload)
 
     def get_pause_requests(self) -> list[HttpRequest]:
         """Pause in two steps so memory can be released safely.
@@ -545,11 +553,13 @@ class SGLangBackend:
 
     def get_resume_request(self) -> HttpRequest:
         """Get SGLang resume request."""
-        return HttpRequest(endpoint="/continue_generation", payload={})
+        return self._admin_request(endpoint="/continue_generation", payload={})
 
     def get_abort_all_request(self) -> HttpRequest:
         """Get SGLang abort all requests."""
-        return HttpRequest(endpoint="/abort_request", payload={"abort_all": True})
+        return self._admin_request(
+            endpoint="/abort_request", payload={"abort_all": True}
+        )
 
     def get_health_check_request(self) -> HttpRequest:
         """Get SGLang readiness check request."""
@@ -558,7 +568,9 @@ class SGLangBackend:
     def get_offload_request(self, tags: list[str] | None = None) -> HttpRequest:
         """Get SGLang offload request."""
         payload = {"tags": tags} if tags is not None else {}
-        return HttpRequest(endpoint="/release_memory_occupation", payload=payload)
+        return self._admin_request(
+            endpoint="/release_memory_occupation", payload=payload
+        )
 
     def get_onload_request(self, tags: list[str] | None = None) -> HttpRequest:
         """Get SGLang onload request.
@@ -569,7 +581,9 @@ class SGLangBackend:
             Available tags for multi-stage resume: weights, kv_cache, cuda_graph
         """
         payload = {"tags": tags} if tags is not None else {}
-        return HttpRequest(endpoint="/resume_memory_occupation", payload=payload)
+        return self._admin_request(
+            endpoint="/resume_memory_occupation", payload=payload
+        )
 
     def launch_server(self, server_args: dict[str, Any]) -> subprocess.Popen:
         """Launch SGLang server subprocess."""
@@ -715,6 +729,22 @@ class SGLangBackend:
                 for c in cmd
             ]
             logger.info("Theta mode: using native SGLang entry, cmd=%s", cmd[:4])
+
+        # A model-specific SGLang release can require a different native
+        # runtime from the Megatron/RPC workers in the same allocation.
+        native_python = _env.get("AREAL_SGLANG_PYTHON")
+        if native_python:
+            entry = (
+                "areal.engine.awex.plugins.sglang_plugin"
+                if awex_colocate or awex_meta_addr
+                else "sglang.launch_server"
+            )
+            cmd[:3] = [native_python, "-m", entry]
+            if native_path := _env.get("AREAL_SGLANG_PYTHONPATH"):
+                _env["PYTHONPATH"] = native_path
+            _env["PATH"] = os.path.dirname(native_python) + os.pathsep + _env["PATH"]
+            _env["VIRTUAL_ENV"] = os.path.dirname(os.path.dirname(native_python))
+            return subprocess.Popen(cmd, env=_env, stdout=sys.stdout, stderr=sys.stdout)
 
         from areal.engine.sglang_model_patches import wrap_server_command
 

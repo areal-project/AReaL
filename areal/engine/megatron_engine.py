@@ -727,6 +727,31 @@ class MegatronEngine(TrainEngine):
                         )
 
         self.model = _MegatronModelList(models)
+        if self.enable_fp8 and self.fp8_config.only_routed_experts_fp8:
+            routed_linears = 0
+            high_precision_linears = 0
+            for model in models:
+                for name, module in model.named_modules():
+                    if not hasattr(module, "te_quant_params"):
+                        continue
+                    params = module.te_quant_params
+                    routed = ".mlp.experts." in name and name.endswith(
+                        (".linear_fc1", ".linear_fc2")
+                    )
+                    if (
+                        params is None
+                        or params.training_recipe.override_quantized_autocast == routed
+                    ):
+                        raise RuntimeError(f"Unexpected routed FP8 recipe for {name}")
+                    if routed:
+                        routed_linears += 1
+                    else:
+                        high_precision_linears += 1
+            self.logger.info(
+                "Verified TransformerEngine recipes on %d routed FP8 and %d high-precision linears",
+                routed_linears,
+                high_precision_linears,
+            )
         _warn_if_areal_lm_head_entropy_is_nondifferentiable(
             self.logger,
             global_rank=self.rank,
@@ -936,7 +961,15 @@ class MegatronEngine(TrainEngine):
                 self.config.path, trust_remote_code=True
             )
             architectures = getattr(hf_config, "architectures", None) or []
-            if "BailingMoeV3ForCausalLM" in architectures:
+            if "BailingMoeV3VLForConditionalGeneration" in architectures:
+                from transformers import AutoConfig
+
+                from areal.models.mcore.ling_vl_bridge import LingVLBridge
+
+                self.bridge = LingVLBridge(
+                    AutoConfig.from_pretrained(self.config.path, trust_remote_code=True)
+                )
+            elif "BailingMoeV3ForCausalLM" in architectures:
                 if self.mcore_config.enable_mtp:
                     raise ValueError(
                         "BailingMoeV3 mbridge does not support enable_mtp; "
@@ -957,6 +990,8 @@ class MegatronEngine(TrainEngine):
                     self.config.path, trust_remote_code=True
                 )
             self.bridge.dtype = self.dtype
+            if self.mcore_config.disable_parameter_transpose_cache:
+                self.bridge.set_extra_args(disable_parameter_transpose_cache=True)
             if self.config.gradient_checkpointing:
                 self.bridge.set_extra_args(
                     recompute_granularity=self.mcore_config.recompute_granularity,
@@ -3046,7 +3081,14 @@ class MegatronEngine(TrainEngine):
             use_distributed_optimizer=use_distributed_optimizer,
             params_dtype=self.dtype,
             clip_grad=self.optimizer_config.gradient_clipping,
-            fp8_recipe=(self.fp8_config.recipe if self.enable_fp8 else None),
+            # MCore uses this optimizer field to select FP8 parameter storage
+            # and allocate GPU master shards. Compute-only FP8 leaves staged
+            # AdamW owning the FP32 master and receiving BF16 shard gradients.
+            fp8_recipe=(
+                self.fp8_config.recipe
+                if self.enable_fp8 and (not staged or self.fp8_config.param)
+                else None
+            ),
             overlap_param_gather_with_optimizer_step=(
                 self.mcore_config.overlap_param_gather_with_optimizer_step
             ),
@@ -3060,16 +3102,8 @@ class MegatronEngine(TrainEngine):
                 if staged_adamw_config is not None
                 else getattr(torch, self.mcore_config.main_params_dtype)
             ),
-            exp_avg_dtype=(
-                torch.float32
-                if staged_adamw_config is not None
-                else getattr(torch, self.mcore_config.exp_avg_dtype)
-            ),
-            exp_avg_sq_dtype=(
-                torch.float32
-                if staged_adamw_config is not None
-                else getattr(torch, self.mcore_config.exp_avg_sq_dtype)
-            ),
+            exp_avg_dtype=getattr(torch, self.mcore_config.exp_avg_dtype),
+            exp_avg_sq_dtype=getattr(torch, self.mcore_config.exp_avg_sq_dtype),
         )
 
         optimizer_kwargs = {}

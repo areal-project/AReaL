@@ -1,0 +1,7 @@
+defaults:
+  - geometry3k_grpo_awex_asystem
+  - _self_
+
+trial_name: megatron-routed-fp8-awex-cp2
+actor:
+  backend: megatron:(attn:d4p2t1c2|ffn:d1p2t1e8)

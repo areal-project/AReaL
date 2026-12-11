@@ -202,7 +202,11 @@ class AwexMegatronAdapter(AwexTrainingAdapter):
 
             infer_conf["hf_config"] = SimpleNamespace(**infer_conf["hf_config"])
 
+        from areal.engine.awex import ling32
         from areal.engine.awex.qwen3_5_fp8 import Qwen35FP8Policy
+
+        if self._engine.hf_config.architectures == [ling32.ARCH]:
+            ling32.register(engine=self._engine)
 
         fp8_policy = None
         if self._engine.hf_config.architectures[0] in Qwen35FP8Policy.architectures:

@@ -1,0 +1,26 @@
+defaults:
+  - geometry3k_grpo
+  - _self_
+
+trial_name: megatron-fp8-awex-b300-16
+total_train_steps: 3
+actor:
+  weight_update_mode: awex
+  scheduling_spec:
+    - task_type: worker
+      port_count: 2
+      gpu: 1
+      cpu: 4
+      mem: 32
+      cmd: python3 -m areal.infra.rpc.rpc_server
+      env_vars:
+        # Keep large CPU optimizer slabs and DDP backups close to their requested size.
+        PYTORCH_ALLOC_CONF: "expandable_segments:True,pinned_max_round_threshold_mb:128,pinned_max_cached_size_mb:128"
+        TMS_INIT_ENABLE: "0"
+        TMS_INIT_ENABLE_CPU_BACKUP: "0"
+sglang:
+  # AWEX refreshes the entire target model before generation resumes.
+  enable_weights_cpu_backup: false
+stats_logger:
+  wandb:
+    name: ${trial_name}

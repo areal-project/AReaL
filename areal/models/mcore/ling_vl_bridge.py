@@ -1,0 +1,313 @@
+# SPDX-License-Identifier: Apache-2.0
+
+"""Ling 3.2 vision tower and gated KDA/MLA decoder for AReaL's Megatron actor."""
+
+import copy
+import json
+import math
+import sys
+from functools import cached_property
+from pathlib import Path
+from types import MethodType
+
+import torch
+import transformer_engine.pytorch as te
+from megatron.core import tensor_parallel
+from megatron.core.extensions.transformer_engine import TEColumnParallelLinear
+from megatron.core.models.gpt import GPTModel
+from megatron.core.transformer.attention import Attention
+from torch import nn
+
+from areal.engine.megatron_utils.packed_context_parallel import (
+    split_packed_seqs_for_context_parallel,
+)
+from areal.models.mcore.bailing_v3_bridge import BailingV3Bridge
+from areal.models.mcore.bailing_v3_mla import BailingV3MLASelfAttention
+from areal.models.mcore.ling_vl_rope import ling_mrope_angles
+from areal.models.transformers.ling3_2 import load_model_class
+
+
+class LingClippedSwiGLU(nn.Module):
+    def __init__(self, limit):
+        super().__init__()
+        self.limit = limit
+
+    def forward(self, hidden):
+        gate, up = hidden.chunk(2, dim=-1)
+        return torch.nn.functional.silu(gate).clamp(max=self.limit) * up.clamp(
+            min=-self.limit, max=self.limit
+        )
+
+
+class LingGateLinear(TEColumnParallelLinear):
+    """The published model excludes KDA beta and MLA gate projections from FP8."""
+
+    def forward(self, *args, **kwargs):
+        with te.autocast(enabled=False):
+            return super().forward(*args, **kwargs)
+
+
+class LingVLMLASelfAttention(BailingV3MLASelfAttention):
+    gate_linear_type = LingGateLinear
+
+    def _run_core_attention(
+        self,
+        query,
+        key,
+        value,
+        attention_mask,
+        packed_seq_params=None,
+        attn_mask_type=None,
+        **kwargs,
+    ):
+        # cuDNN supports Ling's Q/K=192, V=128 THD attention directly.
+        # MCore's generic MLA workaround pads V to 192, which cuDNN rejects.
+        return Attention._run_core_attention(
+            self,
+            query,
+            key,
+            value,
+            attention_mask,
+            packed_seq_params=packed_seq_params,
+            attn_mask_type=self.attn_mask_type
+            if attn_mask_type is None
+            else attn_mask_type,
+            **kwargs,
+        )
+
+    def forward(self, hidden_states, *args, rotary_pos_emb=None, **kwargs):
+        # MCore's MLA constructs its own 1D RoPE internally. Supply the phases
+        # that the pipeline stage computed for this microbatch instead.
+        if rotary_pos_emb is None:
+            raise ValueError("Ling MLA requires the microbatch's multimodal RoPE")
+        hook = self.rotary_pos_emb.register_forward_hook(
+            lambda _module, _args, _result: rotary_pos_emb
+        )
+        try:
+            return super().forward(hidden_states, *args, **kwargs)
+        finally:
+            hook.remove()
+
+
+class LingVLGPTModel(GPTModel):
+    def __init__(self, *args, vl_config, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._vl_config = vl_config
+        for layer in self.decoder.layers:
+            index = layer.layer_number - 1
+            for module_name, limits in (
+                ("experts", vl_config.text_config.expert_swiglu_limit_list),
+                (
+                    "shared_experts",
+                    vl_config.text_config.share_expert_swiglu_limit_list,
+                ),
+            ):
+                if not limits[index]:
+                    continue
+                experts = getattr(layer.mlp, module_name)
+                if getattr(experts, "_with_fused_impl", False):
+                    raise ValueError(
+                        "Ling clipped SwiGLU needs the grouped GEMM activation path"
+                    )
+                # MCore's callable GLU path preserves routing weights, expert
+                # padding and FP8 GEMMs on either side of the activation.
+                experts.config = copy.copy(experts.config)
+                experts.config.use_te_activation_func = True
+                experts.activation_func = LingClippedSwiGLU(limits[index])
+        remote = sys.modules[
+            load_model_class(vl_config.name_or_path, vl_config).__module__
+        ]
+        self.get_vision_position_ids = MethodType(
+            remote.BailingMoeV3VLModel.get_vision_position_ids, self
+        )
+        self.get_rope_index = MethodType(
+            remote.BailingMoeV3VLModel.get_rope_index, self
+        )
+        text = vl_config.text_config
+        if self.pre_process:
+            vision = vl_config.vision_config
+            self.visual = remote.BailingMoeV3VLVisionModel._from_config(vision)
+            width = (
+                vision.hidden_size * vision.spatial_merge_size**2
+                if getattr(vision, "disable_merger_proj", False)
+                else vision.out_hidden_size
+            )
+            self.linear_proj = nn.Sequential(
+                nn.Linear(width, text.hidden_size),
+                nn.GELU(),
+                nn.Linear(text.hidden_size, text.hidden_size),
+            )
+
+    def _preprocess(self, input_ids, position_ids, *args, **kwargs):
+        prepared = super()._preprocess(input_ids, position_ids[0], *args, **kwargs)
+        # Derive angles in FP32 even when the enclosing module has been cast to BF16.
+        width = self._vl_config.text_config.qk_rope_head_dim
+        inv_freq = 1.0 / (
+            self._vl_config.text_config.rope_theta
+            ** (torch.arange(0, width, 2, device=position_ids.device).float() / width)
+        )
+        angles = ling_mrope_angles(
+            position_ids, inv_freq, self._vl_config.text_config.mrope_section
+        )
+        return (prepared[0], angles, *prepared[2:])
+
+    def forward(
+        self,
+        input_ids,
+        position_ids,
+        attention_mask,
+        *,
+        pixel_values=None,
+        image_grid_thw=None,
+        pixel_values_videos=None,
+        video_grid_thw=None,
+        mm_token_type_ids=None,
+        packed_seq_params=None,
+        **kwargs,
+    ):
+        image_mask = input_ids == self._vl_config.image_token_id
+        video_mask = input_ids == self._vl_config.video_token_id
+        types = image_mask.int() + 2 * video_mask.int()
+        positions, _ = self.get_rope_index(
+            input_ids, types, image_grid_thw, video_grid_thw
+        )
+        decoder_input = None
+        if self.pre_process:
+            hidden = self.embedding(input_ids, positions[0])
+            if self.config.sequence_parallel:
+                hidden = tensor_parallel.gather_from_sequence_parallel_region(
+                    hidden, tensor_parallel_output_grad=False
+                )
+            for pixels, grid, mask in (
+                (pixel_values, image_grid_thw, image_mask),
+                (pixel_values_videos, video_grid_thw, video_mask),
+            ):
+                if pixels is None:
+                    continue
+                features = self.linear_proj(
+                    self.visual(pixels.to(self.visual.dtype), grid_thw=grid)
+                )
+                if features.shape[0] != mask.sum().item():
+                    raise ValueError(
+                        "Ling vision feature count differs from placeholder count"
+                    )
+                hidden = (
+                    hidden.transpose(0, 1)
+                    .masked_scatter(mask.unsqueeze(-1), features.to(hidden.dtype))
+                    .transpose(0, 1)
+                    .contiguous()
+                )
+            decoder_input = hidden
+
+        if packed_seq_params is not None:
+            # Every PP/CP rank receives full image grids and token rows. Compute
+            # visual positions before slicing, so a CP boundary can bisect images.
+            cu_seqlens = packed_seq_params.cu_seqlens_q
+            lengths = cu_seqlens[1:] - cu_seqlens[:-1]
+            valid = torch.arange(input_ids.size(1), device=input_ids.device)[None, :]
+            valid = valid < lengths[:, None]
+            packed_ids = input_ids[valid]
+            input_ids = split_packed_seqs_for_context_parallel(
+                packed_ids, cu_seqlens
+            ).unsqueeze(0)
+            # MLA's THD RoPE selects per-sample CP slices from global angles.
+            positions = positions.permute(1, 2, 0)[valid].T.unsqueeze(1)
+            if decoder_input is not None:
+                packed_hidden = decoder_input.transpose(0, 1)[valid]
+                decoder_input = split_packed_seqs_for_context_parallel(
+                    packed_hidden, cu_seqlens
+                ).unsqueeze(1)
+        if decoder_input is not None and self.config.sequence_parallel:
+            decoder_input = tensor_parallel.scatter_to_sequence_parallel_region(
+                decoder_input
+            )
+        return super().forward(
+            input_ids,
+            positions,
+            None,
+            decoder_input=decoder_input,
+            packed_seq_params=packed_seq_params,
+            **kwargs,
+        )
+
+
+class LingVLBridge(BailingV3Bridge):
+    def __init__(self, config):
+        self.vl_config = config
+        text_config = copy.copy(config.text_config)
+        # Reuse the text bridge's KDA component order and expert TP slicing.
+        text_config.architectures = ["BailingMoeV3ForCausalLM"]
+        if getattr(config, "quantization_config", None):
+            text_config.quantization_config = config.quantization_config
+        super().__init__(text_config)
+
+    def _weight_name_mapping_mcore_to_hf(self, name):
+        if name.startswith("visual."):
+            return ["model." + name]
+        if name.startswith("linear_proj."):
+            return [name]
+        return super()._weight_name_mapping_mcore_to_hf(name)
+
+    @cached_property
+    def _fp8_weight_names(self):
+        index = Path(self.vl_config.name_or_path) / "model.safetensors.index.json"
+        return {
+            name.removesuffix("_scale_inv")
+            for name in json.loads(index.read_text())["weight_map"]
+            if name.endswith(".weight_scale_inv")
+        }
+
+    def quantize_hf_weights(self, names, tensors):
+        from areal.engine.megatron_utils.fp8.kernels import blockwise_cast_to_fp8_triton
+
+        result = []
+        for name, tensor in zip(names, tensors, strict=True):
+            if name in self._fp8_weight_names:
+                weight, scale = blockwise_cast_to_fp8_triton(
+                    tensor.contiguous(),
+                    self.vl_config.quantization_config["weight_block_size"],
+                )
+                result.extend(((name, weight), (name + "_scale_inv", scale.float())))
+            elif name.endswith((".attention.A_log", ".attention.dt_bias")):
+                result.append((name, tensor.float()))
+            else:
+                result.append((name, tensor))
+        return [n for n, _ in result], [t for _, t in result]
+
+    def _model_provider(self, post_model_creation_callbacks):
+        def provide(pre_process, post_process, vp_stage=None):
+            spec = self._get_transformer_layer_spec(vp_stage)
+            for layer in spec.layer_specs:
+                attention = layer.submodules.self_attention
+                if hasattr(attention.submodules, "beta_proj"):
+                    attention.submodules.beta_proj = LingGateLinear
+                if attention.module in (
+                    BailingV3MLASelfAttention,
+                    LingVLMLASelfAttention,
+                ):
+                    attention.module = LingVLMLASelfAttention
+            args = self._get_gptmodel_args()
+            self.vocab_size = args["vocab_size"]
+            multiple = self.make_vocab_size_divisible_by or 1
+            self.padded_vocab_size = math.ceil(self.vocab_size / multiple) * multiple
+            args["vocab_size"] = self.padded_vocab_size
+            model = LingVLGPTModel(
+                config=self.config,
+                vl_config=self.vl_config,
+                transformer_layer_spec=spec,
+                pre_process=pre_process,
+                post_process=post_process,
+                share_embeddings_and_output_weights=False,
+                **args,
+            )
+            for callback in post_model_creation_callbacks:
+                callback(
+                    model,
+                    pre_process=pre_process,
+                    post_process=post_process,
+                    config=self.config,
+                    hf_config=self.hf_config,
+                )
+            return model
+
+        return provide

@@ -432,7 +432,20 @@ class FSDPEngine(TrainEngine):
         if is_tms_enabled():
             torch_memory_saver.hook_mode = "preload"
 
-        # Create device model
+        # Loading Ling from a local sharded checkpoint lets every data-parallel
+        # rank materialize just its optimizer shard, including rank zero.
+        self._load_ling_local_shards = (
+            self.model_config.model_type == "bailing_moe_v3_vl"
+            and self.config.fsdp.memory_efficient_load
+            and self.config.fsdp.offload_params
+            and not self.config.init_from_scratch
+            and not self.config.use_lora
+            and self.parallel_helper.tp_size == self.parallel_helper.sp_size == 1
+            and current_platform.device_type == "cuda"
+            and os.path.isfile(
+                os.path.join(self.config.path, "model.safetensors.index.json")
+            )
+        )
         self._create_device_model()
 
         if self.enable_tree_training and self.parallel_helper.sp_size > 1:
@@ -454,7 +467,9 @@ class FSDPEngine(TrainEngine):
         # sharding_strategy = ShardingStrategy.FULL_SHARD
         # Simple auto wrap policy
         self.cpu_offload = (
-            CPUOffloadPolicy() if self.config.fsdp.offload_params else None
+            CPUOffloadPolicy(pin_memory=not self._load_ling_local_shards)
+            if self.config.fsdp.offload_params
+            else None
         )
         tik = time.perf_counter()
 
@@ -467,7 +482,13 @@ class FSDPEngine(TrainEngine):
             and not self.is_vision_model
         )
 
-        if is_llm_cpu_load or self.config.use_lora:
+        ling_cpu_load = (
+            self.config.fsdp.memory_efficient_load
+            and self.model_config.model_type == "bailing_moe_v3_vl"
+        )
+        if (
+            is_llm_cpu_load or ling_cpu_load or self.config.use_lora
+        ) and not self._load_ling_local_shards:
             need_broadcast = True
             if dist.get_rank() == 0:
                 if is_llm_cpu_load:
@@ -502,7 +523,12 @@ class FSDPEngine(TrainEngine):
             wrap_policy=self.config.fsdp.wrap_policy,
         )
 
-        if need_broadcast:
+        if self._load_ling_local_shards:
+            from areal.models.transformers.ling3_2 import load_local_fsdp_shards
+
+            self.logger.info("Loading local optimizer shards from the Ling checkpoint")
+            load_local_fsdp_shards(self.model, self.config.path)
+        elif need_broadcast:
             broadcast_tik = time.perf_counter()
             fsdp2_load_full_state_dict(
                 self.model,
@@ -510,6 +536,8 @@ class FSDPEngine(TrainEngine):
                 self.cpu_offload,
                 tie_word_embeddings=self.model_config.tie_word_embeddings,
             )
+            # Drop the unsharded CPU tensors before allocating Adam moments.
+            del full_state
             self.logger.info(
                 f"Broadcasting model weights took {time.perf_counter() - broadcast_tik:.2f} seconds"
             )
@@ -1281,12 +1309,37 @@ class FSDPEngine(TrainEngine):
             tik = time.perf_counter()
             # VLM: Use from_pretrained() on loading_device.
             with torch.device(loading_device):
-                model = AutoModelForImageTextToText.from_pretrained(
-                    pretrained_model_name_or_path=self.config.path,
-                    trust_remote_code=True,
-                    dtype=dtype,
-                    attn_implementation=self.config.attn_impl,
-                )
+                if self.model_config.model_type == "bailing_moe_v3_vl":
+                    from areal.models.transformers.ling3_2 import (
+                        load_model_class,
+                        prepare_ling_model,
+                    )
+
+                    model_class = load_model_class(self.config.path, self.model_config)
+                    if self._load_ling_local_shards or (
+                        self.config.fsdp.memory_efficient_load and dist.get_rank() != 0
+                    ):
+                        with torch.device("meta"):
+                            model = model_class._from_config(
+                                self.model_config,
+                                dtype=dtype,
+                                attn_implementation=self.config.attn_impl,
+                            )
+                    else:
+                        model = model_class.from_pretrained(
+                            self.config.path,
+                            config=self.model_config,
+                            dtype=dtype,
+                            attn_implementation=self.config.attn_impl,
+                        )
+                    prepare_ling_model(model)
+                else:
+                    model = AutoModelForImageTextToText.from_pretrained(
+                        pretrained_model_name_or_path=self.config.path,
+                        trust_remote_code=True,
+                        dtype=dtype,
+                        attn_implementation=self.config.attn_impl,
+                    )
                 if self.config.disable_dropout:
                     disable_dropout_in_model(model)
             if is_qwen_vl_model(self.model_config.model_type):
@@ -1399,8 +1452,13 @@ class FSDPEngine(TrainEngine):
                 weight_decay=weight_decay,
                 betas=(beta1, beta2),
                 eps=eps,
-                # VLM with tensor parallelism is incompatible with fused AdamW
-                fused=not (self.is_vision_model and self.parallel_helper.tp_enabled),
+                # For Ling's offloaded expert shards, the fused DTensor path
+                # scans the full parameter list once per output tensor.
+                foreach=False if self._load_ling_local_shards else None,
+                fused=not (
+                    self._load_ling_local_shards
+                    or (self.is_vision_model and self.parallel_helper.tp_enabled)
+                ),
             )
         elif self.optimizer_config.type == "adam_bf16":
             self.optimizer = AnyPrecisionAdamW(
@@ -2199,9 +2257,16 @@ class FSDPEngine(TrainEngine):
         else:
             input_ = amend_position_ids(input_)
 
+        mb_spec = self.config.mb_spec
+        if self.model_config.model_type == "bailing_moe_v3_vl":
+            # Ling's recurrent attention cannot reset at AReaL packed boundaries.
+            # Keep each trajectory in a separate microbatch.
+            mb_spec = dataclasses.replace(
+                mb_spec, n_mbs=len(input_["input_ids"]), granularity=1
+            )
         mb_list = split_padded_tensor_dict_into_mb_list(
             input_,
-            self.config.mb_spec,
+            mb_spec,
             allow_transport_padding=allow_transport_padding,
             sync_mbs=False,
         )
@@ -2260,6 +2325,16 @@ class FSDPEngine(TrainEngine):
                     padded_mb[PACKED_SEQ_BOUNDS_KWARG] = tuple(
                         padded_mb["cu_seqlens"].tolist()
                     )
+            if self.model_config.model_type == "bailing_moe_v3_vl":
+                for item in (mb, padded_mb):
+                    item["attention_mask"] = None
+                    # The Ling processor encodes spatial positions in the image grid.
+                    # Let the model build M-RoPE positions on the expanded sequence.
+                    item.pop("position_ids", None)
+                    ids = item["input_ids"]
+                    item["mm_token_type_ids"] = (
+                        ids == self.model_config.image_token_id
+                    ).int() + 2 * (ids == self.model_config.video_token_id).int()
             _prepare_multimodal_forward_inputs(mb, padded_mb)
         _drop_multimodal_payloads(mb_list.data)
         return mb_list

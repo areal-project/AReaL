@@ -15,6 +15,7 @@ VALID_VISION_MODELS = [
     "qwen3_5_moe",
     "qwen4_exp",
     "gemma3",
+    "bailing_moe_v3_vl",
 ]
 # This registry is used to check if a model is a vision model that we have checked it works with AReaL.
 # As different vision models vary in their image processing, special tokens and keys, etc.
@@ -151,6 +152,8 @@ def validate_model_packed_seq_dependencies(
 
 def supports_model_packed_seq(model_type: str, bridge_type: str) -> bool:
     """Whether the bridge model owns BSHD-to-THD packing internally."""
+    if bridge_type == "mbridge" and model_type == "bailing_moe_v3_vl":
+        return True
     return bridge_type == "megatron-bridge" and (
         is_qwen3_vl_model(model_type) or model_type in ("qwen3_5", "qwen3_5_moe")
     )

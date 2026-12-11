@@ -657,6 +657,9 @@ class TrainController:
         # Register a callback engine on train engines
         # RolloutCallback is a dataclass and can be serialized
         engine = RolloutCallback(controller_addr=rollout.callback_addr)
+        if meta.type == "disk":
+            # The callback waits for both checkpoint export and SGLang reload.
+            engine.request_timeout = rollout.config.request_timeout
         self._custom_function_call("connect_engine", engine=engine, meta=meta)
 
     def export_stats(self):

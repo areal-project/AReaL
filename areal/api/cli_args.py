@@ -933,6 +933,11 @@ class FP8EngineConfig:
         },
     )
 
+    only_routed_experts_fp8: bool = field(
+        default=False,
+        metadata={"help": "Run only routed MoE expert FC1 and FC2 GEMMs in FP8."},
+    )
+
     def apply_to(self, transformer_config: Any) -> None:
         """Apply the same precision settings to MCore and Bridge providers."""
         unprefixed = {
@@ -941,9 +946,41 @@ class FP8EngineConfig:
             "num_layers_at_start_in_bf16",
             "num_layers_at_end_in_bf16",
         }
+        if self.only_routed_experts_fp8:
+            if self.param or self.multi_head_attention or self.dot_product_attention:
+                raise ValueError(
+                    "Routed-expert FP8 requires high-precision parameters and attention"
+                )
+            if not hasattr(transformer_config, "quant_recipe"):
+                raise ValueError(
+                    "Routed-expert FP8 requires Megatron Core per-module quantization"
+                )
+            from megatron.core.quantization.quant_config import (
+                GlobMatcher,
+                RecipeConfig,
+            )
+
+            # Retain the model's outer FP8 context and MoE token padding. Every
+            # other TE linear overrides that context for its own GEMM.
+            kind = {"transformer_engine_config_type": "TEQuantizationParams"}
+            transformer_config.quant_recipe = RecipeConfig(
+                [
+                    GlobMatcher("*.mlp.experts.linear_fc[12]", "routed"),
+                    GlobMatcher(
+                        "*.mlp.experts.local_experts.*.linear_fc[12]", "routed"
+                    ),
+                    GlobMatcher("*", "high_precision"),
+                ],
+                {
+                    "routed": {
+                        **kind,
+                        "training_recipe": {"override_quantized_autocast": False},
+                    },
+                    "high_precision": {**kind, "training_recipe": {}},
+                },
+            )
         for option in fields(self):
-            if option.name == "direct_convert":
-                # AReaL's export policy, not a TransformerEngine option.
+            if option.name in {"direct_convert", "only_routed_experts_fp8"}:
                 continue
             target = (
                 "fp8"
@@ -1199,6 +1236,13 @@ class MegatronEngineConfig:
             "weight sync to bridge.export_hf_weights instead of the hand-rolled "
             "convert_to_hf registry. Required for models without a registry entry "
             "(e.g. Qwen3.5). FP8 paths fall back to the registry automatically.",
+        },
+    )
+
+    disable_parameter_transpose_cache: bool = field(
+        default=False,
+        metadata={
+            "help": "Requantize mbridge TE weights per microbatch to reduce GPU memory."
         },
     )
 
@@ -2852,6 +2896,9 @@ class SGLangConfig:
     num_continuous_decode_steps: int = 1
     load_format: str = "auto"
     enable_memory_saver: bool = False
+    disable_shared_experts_fusion: bool = False
+    enable_fp32_lm_head: bool = False
+    enable_weights_cpu_backup: bool = False
     allow_auto_truncate: bool = False
     attention_backend: str | None = "fa3"
     mm_attention_backend: str | None = None
@@ -2891,6 +2938,10 @@ class SGLangConfig:
     sampling_backend: str | None = None
     context_length: int | None = 32768
     mem_fraction_static: float | None = 0.9
+    max_total_tokens: int | None = None
+    bf16_gemm_backend: str | None = None
+    moe_runner_backend: str | None = None
+    disable_decode_cuda_graph: bool | None = None
     max_running_requests: int | None = None
     # NOTE: chunked_prefill_size is by default 8192 on GPUs with 80GB mem in SGLang,
     # but we disable it to avoid precision issues
