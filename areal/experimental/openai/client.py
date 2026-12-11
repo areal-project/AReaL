@@ -11,8 +11,9 @@ from copy import deepcopy
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal, Protocol, TypeVar, cast, overload
 
+import aiohttp
 import torch
-from openai import AsyncOpenAI
+from openai import AsyncOpenAI, BadRequestError
 from openai._types import NOT_GIVEN, Body, NotGiven
 from openai.resources.chat.completions.completions import (
     AsyncCompletions as BaseAsyncCompletions,
@@ -127,6 +128,88 @@ logger = logging.getLogger("OpenAIClient")
 
 class ContextLengthExceededError(ValueError):
     """Raised before generation when the prompt exhausts the context window."""
+
+
+def _extract_context_length_message_from_payload(payload: Any) -> str | None:
+    """Extract a recognized context-length error message from a 400 JSON payload."""
+    if not isinstance(payload, dict):
+        return None
+    error = payload.get("error")
+    if isinstance(error, dict):
+        detail = error
+    elif payload.get("object") == "error":
+        detail = payload
+    else:
+        return None
+    message = detail.get("message")
+    if (
+        detail.get("code") == "context_length_exceeded"
+        or detail.get("type") == "context_length_exceeded"
+    ):
+        if isinstance(message, str) and message:
+            return message
+        return "context_length_exceeded"
+    if not isinstance(message, str):
+        return None
+    if (
+        message.startswith(
+            "Requested token count exceeds the model's maximum context length"
+        )
+        or message.startswith(
+            "Multimodal prompt is too long after expanding multimodal tokens. "
+            "After expanding len(req.origin_input_ids_unpadded)="
+        )
+        or (
+            message.startswith("The input (")
+            and "is longer than the model's context length (" in message
+        )
+        or message.startswith("This model's maximum context length is")
+    ):
+        return message
+    return None
+
+
+def backend_context_length_message(error: BaseException) -> str | None:
+    """Recognize a bounded backend length rejection without model attribution."""
+    seen: set[int] = set()
+    cause: BaseException | None = error
+    while cause is not None and id(cause) not in seen:
+        seen.add(id(cause))
+        if isinstance(cause, aiohttp.ClientResponseError):
+            if cause.status != 400:
+                return None
+            # arequest_with_retry retains the bounded response body on the
+            # chained HTTP error. Do not classify arbitrary outer error text.
+            _, separator, body = cause.message.partition("Response body: ")
+            if not separator:
+                return None
+            try:
+                payload = json.loads(body)
+            except json.JSONDecodeError:
+                return None
+            return _extract_context_length_message_from_payload(payload)
+        if isinstance(cause, BadRequestError):
+            if (
+                cause.code == "context_length_exceeded"
+                or cause.type == "context_length_exceeded"
+            ):
+                return str(cause)
+            body = cause.body
+            if isinstance(body, dict):
+                msg = _extract_context_length_message_from_payload(body)
+                if msg is not None:
+                    return msg
+                if "error" not in body and isinstance(body.get("message"), str):
+                    return _extract_context_length_message_from_payload({"error": body})
+            return None
+        cause = cause.__cause__
+    return None
+
+
+def _context_length_error_message(error: BaseException) -> str | None:
+    if isinstance(error, ContextLengthExceededError):
+        return str(error)
+    return backend_context_length_message(error)
 
 
 @dataclass
@@ -1704,6 +1787,51 @@ class AsyncCompletionsWithReward(BaseAsyncCompletions):
             pass
 
 
+def _resolve_previous_response(
+    cache: Mapping[str, InteractionWithTokenLogpReward],
+    previous_response_id: str | None | NotGiven,
+    conversation: Any,
+) -> tuple[str, InteractionWithTokenLogpReward] | None:
+    """Return a replayable previous Responses interaction from the session cache."""
+    if (
+        is_omitted(previous_response_id)
+        or not isinstance(previous_response_id, str)
+        or not previous_response_id
+    ):
+        return None
+    if not is_omitted(conversation):
+        logger.warning(
+            "Ignoring previous_response_id=%s because conversation was also provided.",
+            previous_response_id,
+        )
+        return None
+    prev = cache.get(previous_response_id)
+    if (
+        prev is None
+        or not prev.is_response
+        or not prev.response_stored
+        or prev.model_response is None
+        or prev.output_message_list is None
+    ):
+        return None
+    return previous_response_id, prev
+
+
+def _history_without_instructions(
+    prev: InteractionWithTokenLogpReward,
+) -> list[dict]:
+    """Return a previous Responses turn's messages without its leading instructions."""
+    messages = list(prev.messages)
+    if (
+        prev.response is not None
+        and prev.response.instructions is not None
+        and messages
+        and messages[0] == {"role": "system", "content": prev.response.instructions}
+    ):
+        return messages[1:]
+    return messages
+
+
 class AsyncResponsesWithReward(BaseAsyncResponses):
     """Extended AsyncResponses that adds caching and reward functionality."""
 
@@ -1739,12 +1867,15 @@ class AsyncResponsesWithReward(BaseAsyncResponses):
         self,
         *,
         model: str | NotGiven = NOT_GIVEN,
+        conversation: response_create_params.Conversation | None | NotGiven = NOT_GIVEN,
         include: list[str] | None | NotGiven = NOT_GIVEN,
         input: str | ResponseInputParam | NotGiven = NOT_GIVEN,
         instructions: str | None | NotGiven = NOT_GIVEN,
         max_output_tokens: int | None | NotGiven = NOT_GIVEN,
         metadata: Metadata | None | NotGiven = NOT_GIVEN,
+        previous_response_id: str | None | NotGiven = NOT_GIVEN,
         seed: int | None | NotGiven = NOT_GIVEN,
+        store: bool | None | NotGiven = NOT_GIVEN,
         tool_choice: response_create_params.ToolChoice | NotGiven = NOT_GIVEN,
         tools: Iterable[ToolParam] | NotGiven = NOT_GIVEN,
         temperature: float | None | NotGiven = NOT_GIVEN,
@@ -1772,11 +1903,11 @@ class AsyncResponsesWithReward(BaseAsyncResponses):
             extra_body = {}
 
         # Build a simple messages list compatible with tokenizer chat template
-        messages_list: list[dict] = []
-        if not is_omitted(instructions):
-            messages_list = [
-                {"role": "system", "content": instructions},
-            ]
+        instruction_messages: list[dict] = (
+            [{"role": "system", "content": instructions}]
+            if not is_omitted(instructions)
+            else []
+        )
         if not is_omitted(include) and len(include) > 0:
             raise NotImplementedError("include is not supported yet")
 
@@ -1790,34 +1921,25 @@ class AsyncResponsesWithReward(BaseAsyncResponses):
                 "input",
                 input,
             )
+            current_input_messages: list[dict] = []
             for item in normalized_input:
-                messages_list += _build_messages_list(item)
+                current_input_messages += _build_messages_list(item)
         else:
             raise ValueError(
                 "Unsupported Responses input format: "
                 "expected str or list of message items with input_text."
             )
 
-        image_data, messages_for_tokenizer, vision_messages_for_vllm = (
-            _extract_images_from_messages(messages_list)
-        )
-        _validate_multimodal_agent_backend(
-            self.engine,
-            image_data,
-            self.require_multimodal_processor,
-        )
-        has_images = len(image_data) > 0
+        current_messages_list = instruction_messages + current_input_messages
+        is_stored = True if is_omitted(store) else bool(store)
 
-        interaction = InteractionWithTokenLogpReward(
-            messages=deepcopy(messages_list),  # Store a copy of the input messages
-            chat_template_type=self.chat_template_type,
-            input_data=(
-                deepcopy(input) if not is_omitted(input) else ""
-            ),  # Store a copy of the input data
-        )
-        cache[resp_id] = interaction
+        if not is_omitted(conversation) and is_omitted(previous_response_id):
+            logger.warning(
+                "conversation is not supported in Responses.create yet; ignoring."
+            )
 
-        # Apply chat template
+        # Apply chat template tool alignment once before attempts so iterators
+        # are not exhausted if replay falls back to current input.
         tools_list = None
         if not is_omitted(tools):
             if not isinstance(tools, Iterable):
@@ -1833,54 +1955,9 @@ class AsyncResponsesWithReward(BaseAsyncResponses):
             if "sglang" in type(self.engine).__name__.lower():
                 tools_list = _align_tools_with_sglang(tools_list)
 
-        tokenizer_messages = messages_for_tokenizer if has_images else messages_list
-        tokenizer_messages = _parse_tool_call_arguments(tokenizer_messages)
-        concat_messages = interaction.remaining_messages
-        if has_images:
-            _, concat_messages, _ = _extract_images_from_messages(concat_messages)
-        concat_messages = _parse_tool_call_arguments(concat_messages)
-        prepared_prompt = await _prepare_prompt(
-            tokenizer=self.tokenizer,
-            processor=self.processor,
-            tokenizer_messages=tokenizer_messages,
-            concat_messages=concat_messages,
-            image_data=image_data,
-            parent=interaction.parent,
-            chat_template_type=self.chat_template_type,
-            tools=tools_list,
-            extra_body=extra_body,
-            require_multimodal_processor=self.require_multimodal_processor,
-            processor_cache=processor_cache,
-            align_sglang_images=_is_sglang_backend(self.engine),
-        )
-        prompt_token_ids = prepared_prompt.input_ids
-        if self.processor is not None:
-            interaction.prompt_token_ids = list(prompt_token_ids)
-            interaction.mm_token_type_ids = prepared_prompt.mm_token_type_ids
-            interaction.multi_modal_input = prepared_prompt.multi_modal_input
-
         # Map sampling params
         temp = 1.0 if is_omitted(temperature) else (temperature or 0.0)
         top_p_val = 1.0 if is_omitted(top_p) else (top_p or 1.0)
-        max_new_tokens = None
-        if self.engine_max_tokens is not None:
-            max_new_tokens = self.engine_max_tokens - len(prompt_token_ids)
-            if max_new_tokens <= 0:
-                if interaction is not None and cache is not None and resp_id in cache:
-                    # Remove the interaction from cache on failure
-                    del cache[resp_id]
-                raise ContextLengthExceededError(
-                    f"len of prompt tokens {len(prompt_token_ids)} exceeds engine_max_tokens {self.engine_max_tokens}"
-                )
-        if not is_omitted(max_output_tokens):
-            if max_new_tokens is None:
-                max_new_tokens = max_output_tokens
-            else:
-                max_new_tokens = min(max_new_tokens, max_output_tokens)
-        if max_new_tokens is None:
-            max_new_tokens = 512  # Default value
-            logger.warning("max_output_tokens not specified, defaulting to 512.")
-
         stop = kwargs.get("stop", None)
         if stop is not None and self.chat_template_type == "concat":
             logger.warning(
@@ -1890,53 +1967,197 @@ class AsyncResponsesWithReward(BaseAsyncResponses):
         if is_omitted(frequency_penalty):
             frequency_penalty = 0.0
 
-        # Create generation config and request
-        gconfig = GenerationHyperparameters(
-            n_samples=1,
-            temperature=temp,
-            max_new_tokens=max_new_tokens,
-            max_tokens=_resolve_max_total_tokens(
-                prompt_len=len(prompt_token_ids),
-                max_new_tokens=max_new_tokens,
-                engine_max_tokens=self.engine_max_tokens,
-            ),
-            top_p=top_p_val,
-            stop=stop,
-            greedy=temp == 0,
-            frequency_penalty=frequency_penalty,
-            lora_name=self.lora_name,
-            seed=None if is_omitted(seed) else seed,
-            stop_token_ids=list(
-                set([self.tokenizer.eos_token_id, self.tokenizer.pad_token_id])
-            ),
+        resolved_prev = _resolve_previous_response(
+            cache, previous_response_id, conversation
         )
+        attempts: list[
+            tuple[list[dict], InteractionWithTokenLogpReward | None, str | None]
+        ] = []
+        if resolved_prev is not None:
+            prev_id, prev_interaction = resolved_prev
+            prev_history = _history_without_instructions(prev_interaction)
+            assert prev_interaction.output_message_list is not None
+            replayed_prefix = (
+                deepcopy(instruction_messages)
+                + deepcopy(prev_history)
+                + deepcopy(prev_interaction.output_message_list)
+            )
+            prev_prefix = (
+                prev_interaction.messages + prev_interaction.output_message_list
+            )
+            explicit_parent = (
+                prev_interaction if replayed_prefix == prev_prefix else None
+            )
+            attempts.append(
+                (
+                    replayed_prefix + deepcopy(current_input_messages),
+                    explicit_parent,
+                    prev_id,
+                )
+            )
+        attempts.append((deepcopy(current_messages_list), None, None))
 
         from areal.utils.sglang_image import image_prompt_metadata
 
-        request_metadata = image_prompt_metadata(
-            metadata if not is_omitted(metadata) else {},
-            prompt_token_ids,
-            prepared_prompt.mm_token_type_ids if has_images else None,
-            image_data
-            if has_images and sglang_qwen_image_kwargs(self.processor) is not None
-            else None,
-            self.processor,
-        )
-        model_request = ModelRequest(
-            input_ids=prompt_token_ids,
-            gconfig=gconfig,
-            rid=str(uuid.uuid4()),
-            metadata=request_metadata,
-            tokenizer=self.tokenizer,
-            processor=self.processor,
-            image_data=(prepared_prompt.image_data or image_data)
-            if has_images
-            else None,
-            vision_msg_vllm=([vision_messages_for_vllm] if has_images else None),
-        )
+        effective_previous_response_id: str | None = None
+        prompt_token_ids: list[int] = []
+        max_new_tokens: int = 512
+        engine_resp: ModelResponse | None = None
 
-        # Call inference engine
-        engine_resp = await self.engine.agenerate(model_request)
+        for attempt_idx, (
+            attempt_messages,
+            explicit_parent,
+            attempt_prev_id,
+        ) in enumerate(attempts):
+            using_replay = attempt_prev_id is not None
+            has_fallback = attempt_idx + 1 < len(attempts)
+            interaction = None
+            try:
+                image_data, messages_for_tokenizer, vision_messages_for_vllm = (
+                    _extract_images_from_messages(attempt_messages)
+                )
+                _validate_multimodal_agent_backend(
+                    self.engine,
+                    image_data,
+                    self.require_multimodal_processor,
+                )
+                has_images = len(image_data) > 0
+
+                interaction = InteractionWithTokenLogpReward(
+                    messages=deepcopy(attempt_messages),
+                    chat_template_type=self.chat_template_type,
+                    input_data=(deepcopy(input) if not is_omitted(input) else ""),
+                    response_stored=is_stored,
+                )
+                if using_replay:
+                    if isinstance(cache, InteractionCache):
+                        cache.put_with_parent(resp_id, interaction, explicit_parent)
+                    else:
+                        interaction.parent = explicit_parent
+                        cache[resp_id] = interaction
+                else:
+                    cache[resp_id] = interaction
+
+                tokenizer_messages = (
+                    messages_for_tokenizer if has_images else attempt_messages
+                )
+                tokenizer_messages = _parse_tool_call_arguments(tokenizer_messages)
+                concat_messages = interaction.remaining_messages
+                if has_images:
+                    _, concat_messages, _ = _extract_images_from_messages(
+                        concat_messages
+                    )
+                concat_messages = _parse_tool_call_arguments(concat_messages)
+                prepared_prompt = await _prepare_prompt(
+                    tokenizer=self.tokenizer,
+                    processor=self.processor,
+                    tokenizer_messages=tokenizer_messages,
+                    concat_messages=concat_messages,
+                    image_data=image_data,
+                    parent=interaction.parent,
+                    chat_template_type=self.chat_template_type,
+                    tools=tools_list,
+                    extra_body=extra_body,
+                    require_multimodal_processor=self.require_multimodal_processor,
+                    processor_cache=processor_cache,
+                    align_sglang_images=_is_sglang_backend(self.engine),
+                )
+                prompt_token_ids = prepared_prompt.input_ids
+                if self.processor is not None:
+                    interaction.prompt_token_ids = list(prompt_token_ids)
+                    interaction.mm_token_type_ids = prepared_prompt.mm_token_type_ids
+                    interaction.multi_modal_input = prepared_prompt.multi_modal_input
+
+                attempt_max_new_tokens: int | None = None
+                if self.engine_max_tokens is not None:
+                    attempt_max_new_tokens = self.engine_max_tokens - len(
+                        prompt_token_ids
+                    )
+                    if attempt_max_new_tokens <= 0:
+                        raise ContextLengthExceededError(
+                            f"len of prompt tokens {len(prompt_token_ids)} exceeds engine_max_tokens {self.engine_max_tokens}"
+                        )
+                if not is_omitted(max_output_tokens):
+                    if attempt_max_new_tokens is None:
+                        attempt_max_new_tokens = max_output_tokens
+                    else:
+                        attempt_max_new_tokens = min(
+                            attempt_max_new_tokens, max_output_tokens
+                        )
+                if attempt_max_new_tokens is None:
+                    attempt_max_new_tokens = 512  # Default value
+                    logger.warning(
+                        "max_output_tokens not specified, defaulting to 512."
+                    )
+
+                # Create generation config and request
+                gconfig = GenerationHyperparameters(
+                    n_samples=1,
+                    temperature=temp,
+                    max_new_tokens=attempt_max_new_tokens,
+                    max_tokens=_resolve_max_total_tokens(
+                        prompt_len=len(prompt_token_ids),
+                        max_new_tokens=attempt_max_new_tokens,
+                        engine_max_tokens=self.engine_max_tokens,
+                    ),
+                    top_p=top_p_val,
+                    stop=stop,
+                    greedy=temp == 0,
+                    frequency_penalty=frequency_penalty,
+                    lora_name=self.lora_name,
+                    seed=None if is_omitted(seed) else seed,
+                    stop_token_ids=list(
+                        set([self.tokenizer.eos_token_id, self.tokenizer.pad_token_id])
+                    ),
+                )
+
+                request_metadata = image_prompt_metadata(
+                    metadata if not is_omitted(metadata) else {},
+                    prompt_token_ids,
+                    prepared_prompt.mm_token_type_ids if has_images else None,
+                    image_data
+                    if has_images
+                    and sglang_qwen_image_kwargs(self.processor) is not None
+                    else None,
+                    self.processor,
+                )
+                model_request = ModelRequest(
+                    input_ids=prompt_token_ids,
+                    gconfig=gconfig,
+                    rid=str(uuid.uuid4()),
+                    metadata=request_metadata,
+                    tokenizer=self.tokenizer,
+                    processor=self.processor,
+                    image_data=(prepared_prompt.image_data or image_data)
+                    if has_images
+                    else None,
+                    vision_msg_vllm=(
+                        [vision_messages_for_vllm] if has_images else None
+                    ),
+                )
+
+                # Call inference engine
+                engine_resp = await self.engine.agenerate(model_request)
+                max_new_tokens = attempt_max_new_tokens
+                effective_previous_response_id = attempt_prev_id
+                break
+            except Exception as exc:
+                context_msg = _context_length_error_message(exc)
+                if has_fallback and context_msg is not None:
+                    if resp_id in cache:
+                        del cache[resp_id]
+                    logger.warning(
+                        "Replaying previous_response_id=%s exceeded context length (%s); "
+                        "falling back to current request input.",
+                        attempt_prev_id,
+                        context_msg,
+                    )
+                    continue
+                if isinstance(exc, ContextLengthExceededError) and resp_id in cache:
+                    del cache[resp_id]
+                raise
+
+        assert interaction is not None and engine_resp is not None
         output_text = self.tokenizer.decode(engine_resp.output_tokens_without_stop)
         reasoning_prefilled = (
             not self.tool_call_parser_allow_recovery
@@ -2040,7 +2261,7 @@ class AsyncResponsesWithReward(BaseAsyncResponses):
             conversation=None,
             max_output_tokens=max_new_tokens,
             max_tool_calls=None,
-            previous_response_id=None,
+            previous_response_id=effective_previous_response_id,
             prompt=None,
             prompt_cache_key=None,
             reasoning=None,

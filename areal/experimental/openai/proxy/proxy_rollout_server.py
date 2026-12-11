@@ -16,7 +16,6 @@ from collections.abc import AsyncGenerator, Iterable, Mapping
 from contextlib import nullcontext
 from typing import TYPE_CHECKING, Any
 
-import aiohttp
 import uvicorn
 from anthropic.types.message import Message
 from fastapi import BackgroundTasks, Depends, FastAPI, HTTPException, Request
@@ -34,7 +33,11 @@ from areal.experimental.openai.anthropic import (
     translate_anthropic_response,
     translate_anthropic_stream,
 )
-from areal.experimental.openai.client import ArealOpenAI, ContextLengthExceededError
+from areal.experimental.openai.client import (
+    ArealOpenAI,
+    ContextLengthExceededError,
+    backend_context_length_message,
+)
 from areal.experimental.openai.tool_call_parser import InvalidToolCallError
 from areal.experimental.openai.types import InteractionWithTokenLogpReward
 from areal.infra.processor_cache import ProcessorCacheRegistry
@@ -1095,47 +1098,7 @@ def _prepare_request_messages(messages: Any) -> Any:
 
 def _backend_context_length_message(error: Exception) -> str | None:
     """Recognize a bounded backend length rejection without model attribution."""
-    seen: set[int] = set()
-    cause: BaseException | None = error
-    while cause is not None and id(cause) not in seen:
-        seen.add(id(cause))
-        if isinstance(cause, aiohttp.ClientResponseError):
-            if cause.status != 400:
-                return None
-            # arequest_with_retry retains the bounded response body on the
-            # chained HTTP error. Do not classify arbitrary outer error text.
-            _, separator, body = cause.message.partition("Response body: ")
-            if not separator:
-                return None
-            try:
-                response = json.loads(body)
-            except json.JSONDecodeError:
-                return None
-            detail = response.get("error") if isinstance(response, dict) else None
-            if not isinstance(detail, dict):
-                return None
-            message = detail.get("message")
-            if not isinstance(message, str):
-                return None
-            if (
-                detail.get("code") == "context_length_exceeded"
-                or detail.get("type") == "context_length_exceeded"
-                or message.startswith(
-                    "Requested token count exceeds the model's maximum context length"
-                )
-                or message.startswith(
-                    "Multimodal prompt is too long after expanding multimodal tokens. "
-                    "After expanding len(req.origin_input_ids_unpadded)="
-                )
-                or (
-                    message.startswith("The input (")
-                    and "is longer than the model's context length (" in message
-                )
-            ):
-                return message
-            return None
-        cause = cause.__cause__
-    return None
+    return backend_context_length_message(error)
 
 
 async def _call_client_create(

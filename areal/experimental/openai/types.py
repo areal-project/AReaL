@@ -62,6 +62,7 @@ class InteractionWithTokenLogpReward:
     # Response fields (optional for completion)
     response: Response | None = None
     input_data: str | ResponseInputParam = field(default_factory=lambda: "")
+    response_stored: bool = True
 
     # One explicit normalization reference per logical rollout, when row scores differ.
     rollout_reward: float | None = None
