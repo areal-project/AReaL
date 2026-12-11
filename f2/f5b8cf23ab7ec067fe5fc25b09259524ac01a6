@@ -1,0 +1,23 @@
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "f2f5b8cf23ab7ec067fe5fc25b09259524ac01a6",
+  "prompts": {},
+  "sessions": {
+    "s_b6e91874cc6835": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a12f64-6fa9-7d40-99c2-67c53ed9c724",
+        "model": "gpt-6.2-sol"
+      },
+      "human_author": "Xujie Shen <shenxujie.sxj@antgroup.com>"
+    }
+  },
+  "trace_turns": {
+    "t_3969bd09082210": 158,
+    "t_4ed912dec7de71": 158,
+    "t_5a41cc1207a06c": 158,
+    "t_f4b009cce51437": 158
+  }
+}
