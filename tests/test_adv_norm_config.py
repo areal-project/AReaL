@@ -4,6 +4,7 @@ from unittest.mock import patch
 
 import pytest
 import torch
+import torch.distributed as dist
 from omegaconf import OmegaConf
 
 from areal.api.cli_args import NormConfig, PPOActorConfig
@@ -1223,3 +1224,52 @@ def test_non_trivial_loss_mask_leave_one_out():
     assert torch.allclose(
         normalized[2, 1], torch.tensor(1.3887), atol=eps
     )  # Should be around 1.3887
+
+
+@pytest.mark.parametrize(
+    "mean_level,std_level",
+    [
+        ("batch", "batch"),
+        ("batch", None),
+        (None, "batch"),
+        ("batch", "group"),
+        ("group", "batch"),
+    ],
+)
+def test_batch_norm_empty_mask_rank_participates_in_collectives(mean_level, std_level):
+    """Empty-mask ranks must stay collective-synchronized under batch normalization."""
+    group_size = 2 if "group" in (mean_level, std_level) else 1
+    norm = Normalization(
+        NormConfig(mean_level=mean_level, std_level=std_level, group_size=group_size)
+    )
+    dp_group = object()
+    x_valid = torch.tensor([[1.0, 2.0], [3.0, 4.0]])
+    m_valid = torch.tensor([[1.0, 1.0], [0.0, 0.0]])
+    x_empty = torch.tensor([[5.0, -3.0], [1.0, 2.0]])
+    x_nonfinite = torch.tensor([[float("-inf"), 99.0], [float("nan"), -5.0]])
+    m_empty = torch.zeros_like(x_valid)
+
+    def run(x, mask, *, peer_valid: bool = False):
+        calls = []
+
+        def fake_all_reduce(tensor, op=None, group=None, async_op=False):
+            calls.append((tuple(tensor.shape), tensor.dtype, op, group))
+            if peer_valid:
+                tensor.fill_(1) if op == dist.ReduceOp.MAX else tensor.add_(2.0)
+
+        with (
+            patch("torch.distributed.is_initialized", return_value=True),
+            patch("torch.distributed.all_reduce", side_effect=fake_all_reduce),
+        ):
+            return norm(x, mask, reduce_group=dp_group), calls
+
+    out_valid, calls_valid = run(x_valid, m_valid)
+    out_all_empty, calls_all_empty = run(x_empty, m_empty)
+    out_mixed, calls_mixed = run(x_nonfinite, m_empty, peer_valid=True)
+
+    assert calls_mixed == calls_valid
+    assert len(calls_all_empty) == 1 and calls_all_empty[0][2] == dist.ReduceOp.MAX
+    assert all(group is dp_group for _, _, _, group in calls_valid)
+    assert torch.isfinite(out_valid).all()
+    torch.testing.assert_close(out_all_empty, x_empty.float())
+    assert torch.isfinite(out_mixed).all() and torch.all(out_mixed == 0.0)
