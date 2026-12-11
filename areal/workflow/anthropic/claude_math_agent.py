@@ -121,15 +121,20 @@ class MathToolAgent:
         # not from ClaudeAgentOptions.env (which only passes to subprocess)
         os.environ["CLAUDE_CODE_STREAM_CLOSE_TIMEOUT"] = "300000"  # 300s timeout
 
+        # A run-time value wins over the constructor value; None means unset.
+        max_completion_tokens = extra_kwargs.get("max_completion_tokens")
+        if max_completion_tokens is None:
+            max_completion_tokens = self.kwargs.get("max_completion_tokens")
+        if max_completion_tokens is None:
+            max_completion_tokens = 1024
+
         env = {}
         if base_url:
             env.update(
                 {
                     "ANTHROPIC_BASE_URL": base_url,
                     "ANTHROPIC_API_KEY": api_key,
-                    "CLAUDE_CODE_MAX_OUTPUT_TOKENS": str(
-                        extra_kwargs.get("max_completion_tokens", 1024)
-                    ),
+                    "CLAUDE_CODE_MAX_OUTPUT_TOKENS": str(max_completion_tokens),
                     "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
                     "CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY": "1",
                     "CLAUDE_AGENT_SDK_SKIP_VERSION_CHECK": "1",
