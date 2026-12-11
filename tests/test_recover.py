@@ -445,6 +445,29 @@ class TestRecoverHandler:
         )
         assert checkpoint_pointer.read_latest(save_root) is None
 
+    def test_load_legacy_partial_restore_raises(self, tmp_path, monkeypatch):
+        handler = self._make_handler(str(tmp_path), "on")
+        handler.freq_ctl = Mock()
+        handler.freq_ctl.check.return_value = True
+        handler.freq_ctl.state_dict.return_value = {}
+        monkeypatch.setenv("AREAL_SPMD_MODE", "1")
+        engines = {"default": Mock(), "critic": Mock()}
+        for engine in engines.values():
+            engine.config = SimpleNamespace(
+                backend="fsdp:d1", megatron=SimpleNamespace(async_save=False)
+            )
+        handler.dump(engines, self._step_info(handler), *self._dump_dependencies())
+
+        # The actor and the dataloader load, then the critic payload is missing.
+        engines["critic"].load.side_effect = FileNotFoundError("missing shard")
+        loader = self._make_handler(str(tmp_path), "on")
+        loader.freq_ctl = Mock()
+        saver, evaluator, stats_logger, dataloader = self._dump_dependencies()
+        with pytest.raises(checkpoint_pointer.CheckpointConsistencyError):
+            loader.load(engines, saver, evaluator, stats_logger, dataloader)
+        engines["default"].load.assert_called_once()
+        dataloader.load_state_dict.assert_called_once()
+
     @pytest.mark.parametrize("mode", ["on", "auto"])
     def test_load_rejects_gateway_train_controller(self, mode):
         with tempfile.TemporaryDirectory() as tmpdir:

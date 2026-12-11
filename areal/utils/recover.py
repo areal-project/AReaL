@@ -466,8 +466,10 @@ class RecoverHandler:
             return None
         logger.info(f"Loading recover info from {source.manifest}")
         inference_restore_started = False
+        state_restore_started = False
         try:
             recover_info: RecoverInfo = RecoverInfo.load(source.manifest)
+            state_restore_started = True
             logger.info(
                 f"Recovering from {recover_info.last_step_info.next()} using "
                 f"{source.label}."
@@ -554,6 +556,12 @@ class RecoverHandler:
             if inference_restore_started:
                 # A failed restore must not fall back to training while paused.
                 raise
+            if state_restore_started:
+                # Training state is already partly restored; starting from
+                # step 0 would mix it with the fresh run.
+                raise checkpoint_pointer.CheckpointConsistencyError(
+                    f"Checkpoint {source.label} was only partly restored: {e}"
+                ) from e
             logger.warning(
                 f"Resume info not found at {source.manifest}. "
                 f"This should not be a resumed experiment!"
