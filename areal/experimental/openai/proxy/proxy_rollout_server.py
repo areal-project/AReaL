@@ -12,7 +12,7 @@ import secrets
 import threading
 import time
 import uuid
-from collections.abc import AsyncGenerator, Iterable, Mapping
+from collections.abc import AsyncGenerator, Callable, Iterable, Mapping
 from contextlib import nullcontext
 from typing import TYPE_CHECKING, Any
 
@@ -30,11 +30,17 @@ from pydantic import BaseModel
 
 from areal.api.cli_args import NameResolveConfig
 from areal.experimental.openai.anthropic import (
+    messages_contain_images,
     translate_anthropic_request,
     translate_anthropic_response,
     translate_anthropic_stream,
 )
-from areal.experimental.openai.client import ArealOpenAI, ContextLengthExceededError
+from areal.experimental.openai.client import (
+    ArealOpenAI,
+    ContextLengthExceededError,
+    MultimodalPromptProcessingError,
+    client_accepts_images,
+)
 from areal.experimental.openai.tool_call_parser import InvalidToolCallError
 from areal.experimental.openai.types import InteractionWithTokenLogpReward
 from areal.infra.processor_cache import ProcessorCacheRegistry
@@ -1145,6 +1151,7 @@ async def _call_client_create(
     extra_ignored_args: list[str] | None = None,
     stream: bool = False,
     responses_api: bool = False,
+    fallback_request_fn: Callable[[], dict[str, Any]] | None = None,
 ) -> ChatCompletion | Response | AsyncGenerator[ChatCompletionChunk, None]:
     """Common logic for chat completions and responses."""
     if _openai_client is None:
@@ -1373,7 +1380,24 @@ async def _call_client_create(
             async with backend_session(
                 _engine, session_data.backend_session_id, close=False
             ):
-                result = await create_fn(**client_kwargs)
+                try:
+                    result = await create_fn(**client_kwargs)
+                except MultimodalPromptProcessingError as mm_err:
+                    if fallback_request_fn is None:
+                        raise
+                    logger.warning(
+                        "Multimodal prompt processing failed for session %s; "
+                        "retrying without images: %s",
+                        session_id,
+                        mm_err,
+                    )
+                    fallback_req = fallback_request_fn()
+                    fallback_messages = fallback_req.get("messages")
+                    if fallback_messages is not None:
+                        fallback_messages = _prepare_request_messages(fallback_messages)
+                    result = await create_fn(
+                        **{**client_kwargs, "messages": fallback_messages}
+                    )
         if inspect.isasyncgen(result):
 
             async def traced_stream():
@@ -1681,10 +1705,22 @@ def _anthropic_tool_result_statuses(
     return statuses
 
 
-def _translate_anthropic_to_openai_request(anthropic_request: dict[str, Any]) -> dict:
+def _translate_anthropic_to_openai_request(
+    anthropic_request: dict[str, Any],
+    *,
+    preserve_images: bool | None = None,
+) -> dict:
     """Translate an Anthropic Messages API request to OpenAI format."""
     # _call_client_create applies preprocessors once for both API formats.
-    openai_request = translate_anthropic_request(anthropic_request)
+    keep_images = (
+        client_accepts_images(_openai_client)
+        if preserve_images is None
+        else preserve_images
+    )
+    openai_request = translate_anthropic_request(
+        anthropic_request,
+        preserve_images=keep_images,
+    )
     if openai_request is None:
         raise ValueError("Failed to translate request")
     openai_request = dict(openai_request)
@@ -1762,6 +1798,7 @@ async def anthropic_messages(
     anthropic_request = await raw_request.json()
 
     is_streaming = anthropic_request.get("stream", False)
+    preserve_images = client_accepts_images(_openai_client)
 
     try:
         openai_request = _translate_anthropic_to_openai_request(anthropic_request)
@@ -1781,6 +1818,17 @@ async def anthropic_messages(
             status_code=500, detail="Internal server error during request conversion."
         )
 
+    fallback_request_fn = (
+        (
+            lambda: _translate_anthropic_to_openai_request(
+                anthropic_request,
+                preserve_images=False,
+            )
+        )
+        if preserve_images and messages_contain_images(openai_request.get("messages"))
+        else None
+    )
+
     if is_streaming:
         openai_stream = None
         try:
@@ -1790,6 +1838,7 @@ async def anthropic_messages(
                 request=openai_request,
                 session_id=session_id,
                 stream=True,
+                fallback_request_fn=fallback_request_fn,
             )
 
             # Use LiteLLM's adapter to convert to Anthropic SSE format
@@ -1826,6 +1875,7 @@ async def anthropic_messages(
         request=openai_request,
         session_id=session_id,
         stream=False,
+        fallback_request_fn=fallback_request_fn,
     )
 
     # Convert OpenAI response to Anthropic format using LiteLLM's adapter

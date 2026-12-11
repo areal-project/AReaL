@@ -6,7 +6,7 @@ import asyncio
 import hmac
 import json
 import uuid
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Callable
 from contextlib import AsyncExitStack, asynccontextmanager
 from typing import Any
 
@@ -21,11 +21,16 @@ from pydantic import BaseModel
 
 from areal.experimental.openai.anthropic import (
     MessagePreprocessor,
+    messages_contain_images,
     translate_anthropic_request,
     translate_anthropic_response,
     translate_anthropic_stream,
 )
-from areal.experimental.openai.client import ArealOpenAI
+from areal.experimental.openai.client import (
+    ArealOpenAI,
+    MultimodalPromptProcessingError,
+    client_accepts_images,
+)
 from areal.experimental.openai.types import (
     InteractionWithTokenLogpReward,
     concat_string_interactions,
@@ -470,6 +475,8 @@ def create_app(config: DataProxyConfig) -> FastAPI:
     async def _create_internal_chat_result(
         body_json: dict[str, Any],
         session: SessionData | None,
+        *,
+        fallback_messages_fn: Callable[[], list[dict[str, Any]] | None] | None = None,
     ) -> tuple[Any, bool]:
         areal_client: ArealOpenAI | None = app.state.areal_client
         if areal_client is None:
@@ -500,10 +507,24 @@ def create_app(config: DataProxyConfig) -> FastAPI:
             )
 
         try:
-            result = await areal_client.chat.completions.create(
-                areal_cache=areal_cache,
-                **kwargs,
-            )
+            try:
+                result = await areal_client.chat.completions.create(
+                    areal_cache=areal_cache,
+                    **kwargs,
+                )
+            except MultimodalPromptProcessingError as mm_err:
+                if fallback_messages_fn is None:
+                    raise
+                logger.warning(
+                    "Multimodal prompt processing failed on Anthropic route; "
+                    "retrying without images: %s",
+                    mm_err,
+                )
+                fallback_messages = fallback_messages_fn()
+                result = await areal_client.chat.completions.create(
+                    areal_cache=areal_cache,
+                    **{**kwargs, "messages": fallback_messages},
+                )
         except ValueError as exc:
             raise HTTPException(status_code=500, detail=str(exc)) from exc
         except Exception as exc:
@@ -835,11 +856,13 @@ def create_app(config: DataProxyConfig) -> FastAPI:
             raise HTTPException(status_code=401, detail="Invalid session key")
         session.update_last_access()
 
+        preserve_images = client_accepts_images(app.state.areal_client)
         try:
             anthropic_request = await request.json()
             openai_request = translate_anthropic_request(
                 anthropic_request,
                 message_preprocessors=message_preprocessors,
+                preserve_images=preserve_images,
             )
         except (ValueError, TypeError, KeyError) as exc:
             raise HTTPException(
@@ -857,9 +880,22 @@ def create_app(config: DataProxyConfig) -> FastAPI:
                 detail="Internal server error during request conversion.",
             ) from exc
 
+        fallback_messages_fn = (
+            (
+                lambda: translate_anthropic_request(
+                    anthropic_request,
+                    message_preprocessors=message_preprocessors,
+                    preserve_images=False,
+                ).get("messages")
+            )
+            if preserve_images
+            and messages_contain_images(openai_request.get("messages"))
+            else None
+        )
         result, is_streaming = await _create_internal_chat_result(
             openai_request,
             session,
+            fallback_messages_fn=fallback_messages_fn,
         )
         model = str(anthropic_request.get("model", "default"))
 
