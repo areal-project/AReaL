@@ -966,4 +966,7 @@ class OpenAIProxyWorkflow(RolloutWorkflow):
             self._record_episode_outcome_metrics(episode_outcome)
             self.record_episode_metrics(data, last_reward)
 
+        # Let the agent attach tensor fields while each exported interaction
+        # still carries its response-validation and episode metadata.
+        await self._call_agent_hook("augment_exported_interactions", interactions)
         return interactions

@@ -1,26 +1,17 @@
 # SPDX-License-Identifier: Apache-2.0
 """Check required recovery at the recipe's actual training boundary."""
 
-import sys
-from dataclasses import dataclass, field
-from types import ModuleType, SimpleNamespace
+from types import SimpleNamespace
 
 import pytest
 
+from examples.swe import train_swe_rl
 from examples.swe.qwen38_flash_next import train_rl
+from examples.swe.utils import SWEPPOConfig
 
-
-@dataclass
-class _ArenaConfig:
-    arena_task_envs: dict[str, str] = field(default_factory=dict)
-    timeout: int = 60
-
-
-@dataclass
-class _DatasetConfig:
-    batch_size: int = 1
-    shuffle: bool = True
-    drop_last: bool = True
+import areal
+from areal.api import cli_args
+from areal.engine import sglang_remote
 
 
 @pytest.mark.parametrize(
@@ -48,27 +39,16 @@ def test_recipe_required_recovery_checks_loaded_state_before_training(
         if checkpoint_loaded
         else None
     )
-    config = SimpleNamespace(
+    config = SWEPPOConfig(
         experiment_name="arena-recovery-test",
         trial_name="trial",
-        econfig=_ArenaConfig(),
-        train_dataset=_DatasetConfig(),
-        gconfig=SimpleNamespace(
-            temperature=1.0, top_p=1.0, top_k=1000000, max_new_tokens=42, n_samples=12
-        ),
-        eval_gconfig=SimpleNamespace(
-            temperature=1.0, top_p=1.0, top_k=1000000, max_new_tokens=42, n_samples=12
-        ),
-        recover=SimpleNamespace(mode="auto"),
-        evaluator=SimpleNamespace(eval_before_train=False),
-        rollout=SimpleNamespace(),
-        actor=SimpleNamespace(
-            optimizer=SimpleNamespace(lr=1e-5),
-            mb_spec=SimpleNamespace(n_mbs=1, n_mbs_divisor=1),
-        ),
+        actor=cli_args.PPOActorConfig(optimizer=cli_args.OptimizerConfig(lr=1e-5)),
         should_accept_fn="filter",
         should_accept_kwargs={"min_accuracy": 0.4, "max_accuracy": 0.8},
     )
+    config.econfig.dataset_source = "arena"
+    config.train_dataset.batch_size = 1
+    config.recover.mode = "auto"
 
     class Trainer:
         def __init__(self, config, **kwargs):
@@ -93,27 +73,14 @@ def test_recipe_required_recovery_checks_loaded_state_before_training(
             return object()
 
     original_factory = RemoteEngine.as_controller
-    imports = {
-        "examples.swe.train_swe_rl": {
-            "get_arena_mixture_dataset": lambda *args, **kwargs: (
-                [{"data_id": "env:task@v1"}],
-                ["stream"],
-            ),
-        },
-        "examples.swe.utils": {"SWEPPOConfig": object},
-        "areal": {"PPOTrainer": Trainer},
-        "areal.api.cli_args": {
-            "load_expr_config": lambda *args: (config, None),
-            "ValidDatasetConfig": _DatasetConfig,
-        },
-        "areal.engine.sglang_remote": {"RemoteSGLangEngine": RemoteEngine},
-        "areal.infra.scheduler.slurm": {"SlurmScheduler": object},
-        "datasets": {"Dataset": SimpleNamespace(from_list=lambda rows: rows)},
-    }
-    for name, attributes in imports.items():
-        module = ModuleType(name)
-        module.__dict__.update(attributes)
-        monkeypatch.setitem(sys.modules, name, module)
+    monkeypatch.setitem(areal.__dict__, "PPOTrainer", Trainer)
+    monkeypatch.setattr(cli_args, "load_expr_config", lambda *args: (config, None))
+    monkeypatch.setattr(sglang_remote, "RemoteSGLangEngine", RemoteEngine)
+    monkeypatch.setattr(
+        train_swe_rl,
+        "get_arena_mixture_dataset",
+        lambda *args, **kwargs: ([{"data_id": "env:task@v1"}], ["stream"]),
+    )
     monkeypatch.delenv("QWEN_ARENA_TASK_IDS_FILE", raising=False)
     monkeypatch.delenv("QWEN_EQUAL_STREAM_SAMPLING", raising=False)
     if profile == "swe-eval":

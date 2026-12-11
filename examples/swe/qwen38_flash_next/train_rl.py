@@ -220,6 +220,7 @@ def main(profile, args):
     if profile not in ("swe", "swe-eval"):
         raise ValueError("Expected swe or swe-eval")
     evaluation_only = profile == "swe-eval"
+    from examples.swe.efficiency import efficiency_agent_kwargs
     from examples.swe.train_swe_rl import get_arena_mixture_dataset
     from examples.swe.utils import SWEPPOConfig
 
@@ -229,6 +230,7 @@ def main(profile, args):
     from areal.infra.scheduler.slurm import SlurmScheduler
 
     config, _ = load_expr_config(args, SWEPPOConfig)
+    efficiency_kwargs = efficiency_agent_kwargs(config.actor)
     selection_file = os.environ.get("QWEN_ARENA_TASK_IDS_FILE")
     selected = json.loads(Path(selection_file).read_text()) if selection_file else None
     if evaluation_only:
@@ -273,6 +275,7 @@ def main(profile, args):
         ),
         timeout=config.econfig.timeout,
         reject_terminal_task_failures=not evaluation_only,
+        **efficiency_kwargs,
     )
 
     class RecipeTrainer(PPOTrainer):
