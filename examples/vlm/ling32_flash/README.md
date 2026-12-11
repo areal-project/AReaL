@@ -129,6 +129,46 @@ LING32_TEST_CP=1 LING32_TEST_MODEL="$MODEL_PATH" \
   python -m pytest tests/test_ling32_cp.py -q
 ```
 
+## Supervised fine-tuning from Geometry3K trajectories
+
+Prepare a dataset from a completed GRPO trial's `rollout` directory. The converter
+selects responses with task reward at least 0.9 and joins each prompt to its original
+Geometry3K image. Prompts shared by multiple source diagrams are excluded. It verifies
+the complete prompt token sequence with the released image processor before saving.
+Images are stored losslessly as PNG. Training and validation are grouped by image pixel
+hashes so that repeated diagrams stay in one split. The dataset manifest records filter
+counts, source indices and preparation settings, and every row retains its trajectory
+file, task, sample and policy versions.
+
+```bash
+python -m examples.vlm.ling32_flash.prepare_sft \
+  --model "$MODEL_PATH" \
+  --source "$GEOMETRY3K_PATH" \
+  --rollout "$RL_TRIAL_LOG_DIR/rollout" \
+  --output "$SFT_DATASET_PATH" \
+  --max-length 2560 --max-train-samples 256 --max-valid-samples 32
+```
+
+The SFT loader reconstructs the vision payload on demand and applies loss only to the
+completion tokens. It preserves the generated completion, including any recorded
+termination token. The prompt and image tokens have zero loss weight.
+
+`geometry3k_sft_cp.yaml` uses native `SFTTrainer` with Megatron PP2, TP1, CP2, attention
+DP4 and expert EP8 on sixteen GPUs. It retains the RL recipe's BF16 parameters, FP32
+master weights, BF16 optimizer moments, routed-expert E4M3 computation and FP32 LM head.
+The example performs eight updates with batch size 16, evaluates every four updates and
+saves an HF checkpoint after update eight. Supply at least 128 training examples for
+this one-epoch recipe. W&B uses the `ling32-flash-geometry3k-sft` project.
+
+```bash
+python -m examples.vlm.ling32_flash.sft \
+  --config examples/vlm/ling32_flash/geometry3k_sft_cp.yaml \
+  train_dataset.path="$SFT_DATASET_PATH"
+```
+
+Set `RAY_ADDRESS`, `WANDB_API_KEY`, and the cluster paths as for the GRPO recipe. Run
+this after the colocated GRPO workers release the two training nodes.
+
 ## Standalone inference
 
 Use the published Ling SGLang runtime for the server and the AReaL environment for the
