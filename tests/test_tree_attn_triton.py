@@ -102,14 +102,18 @@ def test_tree_attention_backward_bit63_tile_matches_dense_reference():
         )
 
 
-def _chain_tree_inputs(num_tokens: int, num_heads: int, num_kv_heads: int, head_dim: int):
+def _chain_tree_inputs(
+    num_tokens: int, num_heads: int, num_kv_heads: int, head_dim: int
+):
     device = torch.device("cuda")
     dtype = torch.float32
     parent = torch.tensor([[-1] + list(range(num_tokens - 1))], dtype=torch.long)
     data = precompute_tree_attention_data(parent, BLOCK_M=128, BLOCK_N=64)
     query = torch.randn(1, num_heads, num_tokens, head_dim, device=device, dtype=dtype)
     key = torch.randn(1, num_kv_heads, num_tokens, head_dim, device=device, dtype=dtype)
-    value = torch.randn(1, num_kv_heads, num_tokens, head_dim, device=device, dtype=dtype)
+    value = torch.randn(
+        1, num_kv_heads, num_tokens, head_dim, device=device, dtype=dtype
+    )
     return data, query, key, value
 
 

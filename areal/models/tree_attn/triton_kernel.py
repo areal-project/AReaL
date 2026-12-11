@@ -491,9 +491,7 @@ if TRITON_AVAILABLE:
         )
         q = tl.load(q_ptrs, mask=offs_m[:, None] < N, other=0.0)
 
-        kv_start_idx = tl.load(
-            kv_offsets + off_b * stride_off_b + pid_m * stride_off_q
-        )
+        kv_start_idx = tl.load(kv_offsets + off_b * stride_off_b + pid_m * stride_off_q)
         kv_end_idx = tl.load(
             kv_offsets + off_b * stride_off_b + (pid_m + 1) * stride_off_q
         )
@@ -558,9 +556,7 @@ if TRITON_AVAILABLE:
         tl.store(PM + pm_base + row, m_i, mask=offs_m < N)
         tl.store(PL + pm_base + row, l_i, mask=offs_m < N)
         pacc_base = (
-            pid_bh * stride_pacc_bh
-            + pid_m * stride_pacc_q
-            + pid_s * stride_pacc_s
+            pid_bh * stride_pacc_bh + pid_m * stride_pacc_q + pid_s * stride_pacc_s
         )
         tl.store(
             PACC
@@ -619,18 +615,16 @@ if TRITON_AVAILABLE:
             )
             m = tl.maximum(m, ms)
 
-        l = tl.zeros([BLOCK_M], dtype=tl.float32)
+        lsum = tl.zeros([BLOCK_M], dtype=tl.float32)
         acc = tl.zeros([BLOCK_M, HEAD_DIM], dtype=tl.float32)
         for s in range(SPLIT):
             base = pid_bh * stride_pm_bh + pid_m * stride_pm_q + s * stride_pm_s
             ms = tl.load(PM + base + row, mask=offs_m < N, other=float("-inf"))
             ls = tl.load(PL + base + row, mask=offs_m < N, other=0.0)
             scale = tl.where(offs_m < N, tl.math.exp2(ms - m), 0.0)
-            l = l + ls * scale
+            lsum = lsum + ls * scale
             pacc_base = (
-                pid_bh * stride_pacc_bh
-                + pid_m * stride_pacc_q
-                + s * stride_pacc_s
+                pid_bh * stride_pacc_bh + pid_m * stride_pacc_q + s * stride_pacc_s
             )
             a = tl.load(
                 PACC
@@ -642,7 +636,7 @@ if TRITON_AVAILABLE:
             )
             acc = acc + a * scale[:, None]
 
-        out = acc / l[:, None]
+        out = acc / lsum[:, None]
         o_ptrs = (
             o
             + off_b * stride_ob
@@ -652,7 +646,7 @@ if TRITON_AVAILABLE:
         )
         tl.store(o_ptrs, out.to(o.dtype.element_ty), mask=offs_m[:, None] < N)
 
-        lse = m + tl.math.log2(l)
+        lse = m + tl.math.log2(lsum)
         lse_ptrs = (
             LSE + off_b * stride_lse_b + off_h * stride_lse_h + offs_m * stride_lse_n
         )
