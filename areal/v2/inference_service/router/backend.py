@@ -22,11 +22,13 @@ from pydantic import BaseModel, Field, field_validator
 
 PoolState = Literal["PAUSED", "READY", "FAILED", "CLOSED"]
 ReleaseOutcome = Literal["completed", "aborted", "failed", "not_sent"]
+POOL_RETRY_KEY = "pool"
 
 
 class RoutingError(Exception):
-    def __init__(self, code: str, message: str = ""):
+    def __init__(self, code: str, message: str = "", *, retry_key: str | None = None):
         self.code = code
+        self.retry_key = retry_key
         super().__init__(message or code)
 
 
@@ -186,11 +188,16 @@ class BackendRegistry:
             if bound is not None:
                 backend = pool.backends[bound]
                 if not backend.healthy:
-                    raise RoutingError("UNAVAILABLE")
+                    raise RoutingError(
+                        "UNAVAILABLE",
+                        retry_key=f"backend:{bound}"
+                        if any(b.healthy for b in pool.backends.values())
+                        else POOL_RETRY_KEY,
+                    )
             else:
                 candidates = [b for b in pool.backends.values() if b.healthy]
                 if not candidates:
-                    raise RoutingError("UNAVAILABLE")
+                    raise RoutingError("UNAVAILABLE", retry_key=POOL_RETRY_KEY)
                 minimum = min(b.outstanding / b.spec.capacity for b in candidates)
                 backend = random.choice(
                     [
@@ -219,24 +226,48 @@ class BackendRegistry:
     async def release(self, request: Release) -> None:
         async with self._lock:
             pool = self._pool(request.pool_id, request.run_id)
-            lease = pool.leases.pop(request.lease_id, None)
-            if lease is None:
-                # Release is idempotent even after its reply is lost. Unknown
-                # IDs are harmless within the validated pool/run: only an
-                # active lease can decrement a backend's outstanding count.
+            # Only an active lease can decrement a backend's outstanding count.
+            if lease := pool.leases.get(request.lease_id):
+                self._release_lease(pool, lease)
+
+    async def cancel_acquire(self, request: Acquire) -> None:
+        """Fence a request whose sender did not start backend generation."""
+        async with self._lock:
+            pool = self._pool(request.pool_id, request.run_id)
+            if pool.state == "CLOSED":
                 return
-            del pool.requests[lease.request.request_id]
-            pool.backends[lease.response.backend_id].outstanding -= 1
-            session_id = lease.request.session_id
-            if session_id not in pool.closed_sessions:
-                pool.finished_requests[lease.request.request_id] = session_id
-                if session_id is not None:
-                    pool.session_finished_requests.setdefault(session_id, set()).add(
-                        lease.request.request_id
-                    )
-            if session_id is not None:
-                pool.session_outstanding[session_id] -= 1
-            self._remove_closed_binding(pool, session_id)
+            lease = pool.requests.get(request.request_id)
+            if lease is not None:
+                if lease.request != request:
+                    raise RoutingError("REQUEST_CONFLICT")
+                self._release_lease(pool, lease)
+                return
+            if request.request_id in pool.finished_requests:
+                if pool.finished_requests[request.request_id] != request.session_id:
+                    raise RoutingError("REQUEST_CONFLICT")
+                return
+            # Record retirement even if the original acquire has not arrived.
+            self._finish_request(pool, request)
+
+    def _release_lease(self, pool: Pool, lease: Lease) -> None:
+        del pool.leases[lease.response.lease_id]
+        del pool.requests[lease.request.request_id]
+        pool.backends[lease.response.backend_id].outstanding -= 1
+        self._finish_request(pool, lease.request)
+        session_id = lease.request.session_id
+        if session_id is not None:
+            pool.session_outstanding[session_id] -= 1
+        self._remove_closed_binding(pool, session_id)
+
+    @staticmethod
+    def _finish_request(pool: Pool, request: Acquire) -> None:
+        if request.session_id in pool.closed_sessions:
+            return
+        pool.finished_requests[request.request_id] = request.session_id
+        if request.session_id is not None:
+            pool.session_finished_requests.setdefault(request.session_id, set()).add(
+                request.request_id
+            )
 
     @staticmethod
     def _remove_closed_binding(pool: Pool, session_id: str | None) -> None:

@@ -286,7 +286,10 @@ def create_app(config: RouterConfig) -> FastAPI:
     @app.exception_handler(RoutingError)
     async def routing_error_handler(request: Request, exc: RoutingError):
         status = 503 if exc.code in ("PAUSED", "UNAVAILABLE", "FAILED") else 409
-        return JSONResponse(status_code=status, content={"detail": {"code": exc.code}})
+        detail = {"code": exc.code}
+        if exc.retry_key is not None:
+            detail["retry_key"] = exc.retry_key
+        return JSONResponse(status_code=status, content={"detail": detail})
 
     @app.post("/routing/backends/register", response_model=StatusResponse)
     async def register_backends(body: RegisterBackends, request: Request):
@@ -298,6 +301,12 @@ def create_app(config: RouterConfig) -> FastAPI:
     async def release_backend(body: Release, request: Request):
         _require_admin_key(request, config.admin_api_key)
         await backend_registry.release(body)
+        return StatusResponse(status="ok")
+
+    @app.post("/routing/cancel_acquire", response_model=StatusResponse)
+    async def cancel_backend_acquire(body: Acquire, request: Request):
+        _require_admin_key(request, config.admin_api_key)
+        await backend_registry.cancel_acquire(body)
         return StatusResponse(status="ok")
 
     @app.post("/routing/close_session", response_model=StatusResponse)
