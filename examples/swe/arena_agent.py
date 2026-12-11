@@ -17,7 +17,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass
 from numbers import Real
 from pathlib import Path
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 from urllib.parse import urlparse
 
 import httpx
@@ -50,6 +50,9 @@ from areal.utils import logging, stats_tracker
 from areal.utils.dynamic_import import import_from_string
 from areal.utils.errors import ModelExecutionTimeoutError
 from areal.utils.rollout_metrics import get_arena_stream_name
+
+if TYPE_CHECKING:
+    from areal.experimental.openai.types import InteractionWithTokenLogpReward
 
 logger = logging.getLogger("ArenaStreamAgent")
 
@@ -545,10 +548,12 @@ class ArenaStreamAgentWorkflow(ScopedRolloutWorkflow):
         reject_terminal_task_failures: bool = False,
         recovery_directory: str | None = None,
         experiment_name: str = "",
+        export_reward_validation_mask: bool = False,
     ) -> None:
         self.econfig = econfig or {}
         self.gen_args = gen_args or {}
         self.experiment_name = experiment_name
+        self.export_reward_validation_mask = export_reward_validation_mask
         self.reject_terminal_task_failures = reject_terminal_task_failures
         self.timeout = float(self.econfig.get("timeout", timeout))
         self.registration_timeout = float(
@@ -1725,6 +1730,15 @@ class ArenaStreamAgentWorkflow(ScopedRolloutWorkflow):
             error.status in {"HARNESS_FAILED", "NO_OUTPUT", "TIMEOUT"}
             and disposition == "unknown_failure_reject"
         )
+
+    def augment_exported_interactions(
+        self, interactions: dict[str, InteractionWithTokenLogpReward]
+    ) -> None:
+        """Expose row validity when the training recipe selects binary shaping."""
+        if self.export_reward_validation_mask:
+            from examples.swe.efficiency import add_reward_validation_mask
+
+            add_reward_validation_mask(interactions)
 
     def get_episode_reward_for_export(
         self,
