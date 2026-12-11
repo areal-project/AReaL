@@ -1,6 +1,6 @@
 # RFC: Fused varlen/packed attention (issue #2120)
 
-Status: design / scaffolding
+Status: flex_attention BlockMask path implemented (opt-in), H100-validated
 Branch: `feat/packed-varlen-attn`
 
 ## Background
@@ -48,6 +48,32 @@ with `query/key/value` `(1, H, total_tokens, D)` (GQA supported), `cu_seqlens`
   `tests/test_packed_vs_padded_consistency.py`.
 - Compare against the existing per-sequence `sdpa` output with `allclose`.
 - Cover: variable lengths, many short sequences, sliding window, GQA, trailing padding.
+
+## Implemented approach (flex_attention BlockMask)
+
+`areal/engine/fsdp_utils/attn_impl.py` gains `_packed_flex_attention`, used by
+`packed_sdpa_attention_forward` when `AREAL_PACKED_ATTN_FUSED=1`:
+
+- Builds a `create_block_mask` BlockMask whose `mask_mod` keeps tokens that
+  (a) are in the same packed segment, (b) are causal, and (c) satisfy an optional
+  sliding window. This is block-sparse — no dense `O(L^2)` mask.
+- Calls (compiled) `flex_attention` with `enable_gqa` for GQA, in one launch.
+- Caches BlockMasks by `(seq_len, bounds, sliding_window, device)`.
+- Falls back to the existing per-sequence sdpa loop when flex is unavailable,
+  dtype is not fp16/bf16, or the call fails.
+
+Validation (H100, bf16, GQA H=4 / Hkv=2, D=32) vs per-sequence sdpa:
+
+| seq_lens | sliding | max abs diff | rel L2 |
+|---|---|---|---|
+| [37,64,50] | None | 2.0e-3 | 4.2e-4 |
+| [128,1,63,64] | None | 2.0e-3 | 3.5e-4 |
+| [37,64,50] | 16 | 7.8e-3 | 1.8e-3 |
+
+Test: `tests/test_packed_attention_flex.py`.
+
+Default remains the sdpa loop (`AREAL_PACKED_ATTN_FUSED` unset); flip after
+benchmarks. A future revision may also add an opt-in FA3/FA2 varlen fast path.
 
 ## Risks / follow-ups
 
