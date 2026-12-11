@@ -472,7 +472,9 @@ class SerializedProcessor(BaseModel):
         with tempfile.TemporaryDirectory() as tmpdir:
             with zipfile.ZipFile(zip_buffer) as zf:
                 zf.extractall(tmpdir)
-            processor = AutoProcessor.from_pretrained(tmpdir)
+            # The sender already instantiated this processor. Preserve its custom
+            # implementation when reconstructing the archived files on a worker.
+            processor = AutoProcessor.from_pretrained(tmpdir, trust_remote_code=True)
 
         if hasattr(processor, "name_or_path"):
             processor.name_or_path = self.name_or_path

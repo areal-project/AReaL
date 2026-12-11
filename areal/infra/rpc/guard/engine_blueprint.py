@@ -505,9 +505,12 @@ def call_engine_method():
         # Get the specific engine to call
         engine = _engines[engine_name]
 
-        # Deserialize data
-        raw_args = deserialize_value(raw_args)
-        raw_kwargs = deserialize_value(raw_kwargs)
+        # Checkpoint metadata may contain custom HF processors. Broadcast their
+        # archives before reconstruction so every rank loads its own local module.
+        checkpoint_payload = method_name in {"save", "load"}
+        if not checkpoint_payload:
+            raw_args = deserialize_value(raw_args)
+            raw_kwargs = deserialize_value(raw_kwargs)
         # CPU-staged engines (currently Megatron) can preserve shared rollout
         # tensors until microbatch construction. Other v1 engines retain the
         # existing per-reference localization behavior.
@@ -557,6 +560,15 @@ def call_engine_method():
                         preserve_tensor_aliases=preserve_broadcast_aliases,
                     )
                     logger.debug("Broadcasting RPC payload done.")
+
+                if checkpoint_payload:
+                    args_bcast, kwargs_bcast = RTensor.localize(
+                        (
+                            deserialize_value(args_bcast),
+                            deserialize_value(kwargs_bcast),
+                        ),
+                        preserve_tensor_aliases=preserve_input_tensor_aliases,
+                    )
 
                 logger.debug(f"Calling engine '{engine_name}' method: {method_name}")
 

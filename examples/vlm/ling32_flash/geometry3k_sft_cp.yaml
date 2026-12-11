@@ -1,0 +1,125 @@
+experiment_name: ling32-flash-geometry3k-sft
+trial_name: megatron-cp2-rl-trajectories
+seed: 1
+total_train_epochs: 1
+total_train_steps: 8
+enable_offload: false
+tokenizer_path: ${actor.path}
+
+cluster:
+  n_nodes: 2
+  n_gpus_per_node: 8
+  fileroot: /storage/users/dh183333/ling3.2/megatron-fp8/runs
+  name_resolve:
+    type: nfs
+    nfs_record_root: /storage/users/dh183333/ling3.2/megatron-fp8/names
+scheduler:
+  type: ray
+
+actor:
+  backend: megatron:(attn:d4p2t1c2|ffn:d1p2t1e8)
+  experiment_name: ${experiment_name}
+  trial_name: ${trial_name}
+  path: /storage/users/dh183333/ling3.2/routed-fp8
+  init_from_scratch: false
+  disable_dropout: true
+  gradient_checkpointing: true
+  dtype: bfloat16
+  mb_spec:
+    max_tokens_per_mb: 2560
+  optimizer:
+    type: adam
+    lr: 1e-6
+    weight_decay: 0.01
+    beta1: 0.9
+    beta2: 0.999
+    eps: 1e-8
+    lr_scheduler_type: constant
+    gradient_clipping: 1.0
+    warmup_steps_proportion: 0.001
+  megatron:
+    bridge_type: mbridge
+    enable_fp32_lm_head: true
+    fp8_config:
+      mode: e4m3
+      recipe: blockwise
+      only_routed_experts_fp8: true
+      param: false
+      direct_convert: false
+    use_precision_aware_optimizer: true
+    main_grads_dtype: bfloat16
+    exp_avg_dtype: bfloat16
+    exp_avg_sq_dtype: bfloat16
+    disable_grad_buffers_cpu_backup: true
+    disable_parameter_transpose_cache: true
+    cpu_staged_offload:
+      enabled: true
+    ddp:
+      grad_reduce_in_fp32: false
+  scheduling_strategy:
+    type: separation
+  scheduling_spec:
+    - task_type: worker
+      port_count: 2
+      gpu: 1
+      cpu: 4
+      mem: 32
+      # Honor the driver's PYTHONPATH when reusing a Ray head from another checkout.
+      cmd: python3 -P -m areal.infra.rpc.rpc_server
+      env_vars:
+        NVTE_FP8_BLOCK_SCALING_FP32_SCALES: "0"
+        PYTORCH_ALLOC_CONF: "expandable_segments:True,pinned_max_round_threshold_mb:128,pinned_max_cached_size_mb:128"
+        TMS_INIT_ENABLE: "0"
+        TMS_INIT_ENABLE_CPU_BACKUP: "0"
+
+train_dataset:
+  path: ???
+  type: sft
+  split: train
+  batch_size: 16
+  shuffle: true
+  # Process images in the driver to avoid forking W&B's active service threads.
+  num_workers: 0
+  scheduling_spec: null
+valid_dataset:
+  path: ${train_dataset.path}
+  type: sft
+  split: validation
+  batch_size: 16
+  shuffle: false
+  drop_last: false
+  num_workers: 0
+  scheduling_spec: null
+
+saver:
+  experiment_name: ${experiment_name}
+  trial_name: ${trial_name}
+  fileroot: ${cluster.fileroot}
+  freq_epochs: null
+  freq_steps: 8
+  freq_secs: null
+recover:
+  mode: disabled
+  experiment_name: ${experiment_name}
+  trial_name: ${trial_name}
+  fileroot: ${cluster.fileroot}
+  freq_epochs: null
+  freq_steps: null
+  freq_secs: null
+evaluator:
+  experiment_name: ${experiment_name}
+  trial_name: ${trial_name}
+  fileroot: ${cluster.fileroot}
+  freq_epochs: null
+  freq_steps: 4
+  freq_secs: null
+stats_logger:
+  experiment_name: ${experiment_name}
+  trial_name: ${trial_name}
+  fileroot: ${cluster.fileroot}
+  wandb:
+    mode: online
+    wandb_base_url: https://slurm.alipay.com
+    entity: sct-test
+    project: ling32-flash-geometry3k-sft
+    name: ${trial_name}

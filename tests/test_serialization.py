@@ -1,5 +1,6 @@
 """Tests for RPC serialization utilities."""
 
+import json
 from dataclasses import dataclass
 from io import BytesIO
 
@@ -160,6 +161,38 @@ class TestSerializationRoundTrip:
         assert deserialized.tokenizer.encode("test") == original.tokenizer.encode(
             "test"
         )
+
+    def test_custom_processor_round_trip(self, tmp_path):
+        """Archived custom processor code remains loadable on the RPC worker."""
+        from transformers import AutoProcessor, ProcessorMixin
+
+        (tmp_path / "processing_custom.py").write_text(
+            "from transformers import ProcessorMixin\n\n"
+            "class CustomProcessor(ProcessorMixin):\n"
+            "    attributes = []\n"
+            "    def __init__(self, marker=17, **kwargs):\n"
+            "        super().__init__(**kwargs)\n"
+            "        self.marker = marker\n"
+        )
+        (tmp_path / "processor_config.json").write_text(
+            json.dumps(
+                {
+                    "processor_class": "CustomProcessor",
+                    "auto_map": {"AutoProcessor": "processing_custom.CustomProcessor"},
+                    "marker": 23,
+                }
+            )
+        )
+        original = AutoProcessor.from_pretrained(tmp_path, trust_remote_code=True)
+
+        payload = serialize_value(original)
+        restored = deserialize_value(payload)
+
+        assert payload["type"] == "processor"
+        assert isinstance(restored, ProcessorMixin)
+        assert restored.marker == original.marker == 23
+        restored.save_pretrained(tmp_path / "restored")
+        assert (tmp_path / "restored" / "processing_custom.py").is_file()
 
     def test_nested_structure(self):
         """Test complex nested structure with multiple types."""
