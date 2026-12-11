@@ -75,6 +75,20 @@ Test: `tests/test_packed_attention_flex.py`.
 Default remains the sdpa loop (`AREAL_PACKED_ATTN_FUSED` unset); flip after
 benchmarks. A future revision may also add an opt-in FA3/FA2 varlen fast path.
 
+### Microbenchmark (H100, bf16, H=8, D=64, L=2048)
+
+| seq_lens | per-seq sdpa loop | flex fused | speedup |
+|---|---|---|---|
+| [64]*32 | 1.379 ms | 0.102 ms | 13.5x |
+| [128]*16 | 0.695 ms | 0.101 ms | 6.9x |
+| [32]*64 | 2.770 ms | 0.105 ms | 26.5x |
+| [256]*8 | 0.352 ms | 0.101 ms | 3.5x |
+
+The fused path wins strongly for many short sequences (up to 26x) and is roughly flat
+in total tokens (one fused call), while the loop scales with the sequence count. This
+supports enabling `AREAL_PACKED_ATTN_FUSED` by default once the fallback is trusted;
+the prototype keeps it opt-in.
+
 ## Risks / follow-ups
 
 - Correct masking across segment boundaries is the main risk; the recent correctness
