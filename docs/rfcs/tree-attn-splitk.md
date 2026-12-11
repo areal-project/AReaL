@@ -71,11 +71,28 @@ Tests added in `tests/test_tree_attn_triton.py`:
 `test_tree_attention_splitk_forward_matches_fused` and
 `test_tree_attention_splitk_backward_matches_fused`.
 
+## Microbenchmark (H100, fp32, chain tree)
+
+Forward latency, fused vs split-K (CUDA-event timing, ms):
+
+| N | B*H | fused | split2 | split4 | split8 |
+|---|---|---|---|---|---|
+| 2048 | 4 | 0.123 | 0.091 (1.35x) | 0.093 (1.32x) | 0.090 (1.37x) |
+| 2048 | 2 | 0.195 | 0.116 (1.68x) | 0.092 (2.12x) | 0.094 (2.07x) |
+| 8192 | 2 | 0.510 | 0.410 (1.24x) | 0.349 (1.46x) | 0.319 (1.60x) |
+| 4096 | 2 | 0.281 | 0.176 (1.60x) | 0.104 (2.72x) | 0.102 (2.75x) |
+| 512 | 64 | 0.085 | 0.186 (0.46x) | 0.210 (0.41x) | 0.202 (0.42x) |
+| 1024 | 64 | 0.189 | 0.232 (0.81x) | 0.245 (0.77x) | 0.328 (0.58x) |
+
+Split-K wins (up to 2.75x) when `n_q_blocks * B*H < SMs` and the KV loop dominates; it
+loses when the grid already fills the GPU. The `auto` heuristic only splits when the
+grid is smaller than the SM count, which matches the measured break-even here.
+
 ## Risks / follow-ups
 
 - Memory: `pacc` is `B*H*n_q_blocks*SPLIT*BLOCK_M*HEAD_DIM*4` bytes. Only enabled
   when the grid underfills, and `SPLIT` is capped at 8.
 - The heuristic uses the static grid only; a deeper heuristic could split only the
   heavy query blocks after profiling `num_kv` distribution.
-- Needs an end-to-end benchmark (prefill vs decode workloads) to decide whether to
-  change the default and to tune `SPLIT`.
+- `auto` is a static-grid heuristic; a `num_kv`-aware policy could pick `SPLIT` better
+  on shapes where the grid is full but one query block is heavy. Default stays off.
