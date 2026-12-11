@@ -8,7 +8,11 @@ from sglang.srt.managers.schedule_batch import MultimodalProcessorOutput
 from sglang.srt.multimodal.processors.qwen_vl import QwenVLImageProcessor
 
 from areal.engine.sglang_processors._tensor_storage import compact_mm_item_storage
-from areal.utils.sglang_image import IMAGE_SPANS_KEY, validate_image_spans
+from areal.utils.sglang_image import (
+    IMAGE_SPANS_KEY,
+    MM_PLACEHOLDER_MISMATCH,
+    validate_image_spans,
+)
 
 
 class AReaLQwenImageProcessor(QwenVLImageProcessor):
@@ -24,6 +28,18 @@ class AReaLQwenImageProcessor(QwenVLImageProcessor):
         )
     ]
     gpu_image_decode = False
+
+    async def legacy_load_mm_data(self, *args, **kwargs):
+        try:
+            return await super().legacy_load_mm_data(*args, **kwargs)
+        except RuntimeError as exc:
+            # SGLang 0.5.20 wraps exhausted media iterators in RuntimeError.
+            # Its HTTP handler returns a request-scoped 400 for ValueError.
+            if isinstance(exc.__context__, StopIteration) and str(exc).startswith(
+                "An exception occurred while loading multimodal data:"
+            ):
+                raise ValueError(MM_PLACEHOLDER_MISMATCH) from None
+            raise
 
     async def process_mm_data_async(
         self, image_data, input_text, request_obj, *args, **kwargs
