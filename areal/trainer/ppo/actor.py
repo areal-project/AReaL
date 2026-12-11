@@ -79,6 +79,7 @@ from areal.utils.functional import (
 )
 from areal.utils.functional.loss_aggregation import (
     LossAggregationMode,
+    PolicyGradientReduction,
     TokenMean,
 )
 from areal.utils.perf_tracer import trace_perf
@@ -764,6 +765,10 @@ class PPOActor:
                         sapo_tau_neg=self.config.sapo_tau_neg,
                         use_cispo_loss=self.config.use_cispo_loss,
                         use_decoupled_loss=self.config.use_decoupled_loss,
+                        use_kl_loss=self.config.use_kl_loss,
+                        kl_loss_coef=self.config.kl_loss_coef,
+                        kl_loss_type=self.config.kl_loss_type,
+                        kl_loss_clip=self.config.kl_loss_clip,
                         loss_step=loss_step,
                         mopd_loss_config=self._mopd_loss_config,
                     )
@@ -994,6 +999,64 @@ class PPOActorControllerV2(GatewayTrainController):
         self._gateway_post("/ppo/actor/update", payload)
 
 
+_VALID_KL_LOSS_TYPES = ("low_var_kl", "k3", "k2", "mse")
+
+
+def _compute_explicit_kl_loss(
+    logprobs: torch.Tensor,
+    ref_logp: torch.Tensor | None,
+    kl_loss_type: str,
+    loss_mask: torch.Tensor,
+    pg_reduction: PolicyGradientReduction,
+    kl_loss_clip: float | None = 10.0,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Compute per-token explicit reference-policy KL loss aggregated via pg_reduction."""
+    if ref_logp is None:
+        raise ValueError("use_kl_loss=True requires 'ref_logp' in the training batch")
+    if ref_logp.shape != logprobs.shape:
+        raise ValueError(
+            f"ref_logp shape {tuple(ref_logp.shape)} must match "
+            f"logprobs shape {tuple(logprobs.shape)}"
+        )
+    if kl_loss_type not in _VALID_KL_LOSS_TYPES:
+        raise ValueError(
+            f"Unsupported kl_loss_type: {kl_loss_type!r}. "
+            f"Expected one of {_VALID_KL_LOSS_TYPES}."
+        )
+    if kl_loss_clip is not None and (
+        isinstance(kl_loss_clip, bool)
+        or not isinstance(kl_loss_clip, int | float)
+        or not math.isfinite(kl_loss_clip)
+        or kl_loss_clip <= 0
+    ):
+        raise ValueError(
+            "kl_loss_clip must be None or a finite positive number, "
+            f"got {kl_loss_clip!r}."
+        )
+    mask = loss_mask.bool()
+    calc_dtype = torch.float64 if logprobs.dtype == torch.float64 else torch.float32
+    zeros = torch.zeros_like(logprobs, dtype=calc_dtype)
+    # Detach ref_logp and sanitize masked entries before nonlinear ops so
+    # non-finite values at inactive positions cannot produce 0 * inf = NaN grads.
+    safe_logprobs = torch.where(mask, logprobs.to(calc_dtype), zeros)
+    safe_ref_logp = torch.where(mask, ref_logp.detach().to(calc_dtype), zeros)
+    if kl_loss_type in ("low_var_kl", "k3"):
+        log_ratio = torch.clamp(safe_ref_logp - safe_logprobs, min=-20.0, max=20.0)
+        raw_token_kl = torch.exp(log_ratio) - log_ratio - 1.0
+        if kl_loss_clip is not None:
+            clipped_mask = (raw_token_kl.detach() > kl_loss_clip) & mask
+            token_kl = torch.clamp(raw_token_kl, max=kl_loss_clip)
+        else:
+            clipped_mask = torch.zeros_like(mask)
+            token_kl = raw_token_kl
+    else:
+        log_ratio = torch.clamp(safe_logprobs - safe_ref_logp, min=-20.0, max=20.0)
+        token_kl = 0.5 * log_ratio.square()
+        clipped_mask = torch.zeros_like(mask)
+    kl_loss = pg_reduction.aggregate(token_kl, mask)
+    return kl_loss, token_kl.detach(), clipped_mask
+
+
 def grpo_loss_fn(
     logprobs: torch.Tensor,
     entropy: torch.Tensor,
@@ -1011,6 +1074,10 @@ def grpo_loss_fn(
     sapo_tau_neg: float = 1.05,
     use_cispo_loss: bool = False,
     use_decoupled_loss: bool = False,
+    use_kl_loss: bool = False,
+    kl_loss_coef: float = 0.0,
+    kl_loss_type: str = "low_var_kl",
+    kl_loss_clip: float | None = 10.0,
     loss_step: PreparedLossStep | None = None,
     mopd_loss_config: MOPDLossConfig | None = None,
     vocab_min_logits: torch.Tensor | None = None,
@@ -1077,6 +1144,18 @@ def grpo_loss_fn(
             loss_mask=loss_mask,
             normalization_mask=normalization_mask,
         )
+        explicit_kl_stat = None
+        explicit_kl_clipped = None
+        if use_kl_loss:
+            kl_loss, explicit_kl_stat, explicit_kl_clipped = _compute_explicit_kl_loss(
+                logprobs=logprobs,
+                ref_logp=input_data.get("ref_logp"),
+                kl_loss_type=kl_loss_type,
+                loss_mask=loss_mask,
+                pg_reduction=pg_reduction,
+                kl_loss_clip=kl_loss_clip,
+            )
+            loss = loss + kl_loss_coef * kl_loss
         stats_tracker.denominator(
             n_tokens=infer_token_denominator(input_data, loss_mask),
             n_valid_tokens=normalization_mask,
@@ -1092,6 +1171,15 @@ def grpo_loss_fn(
             entropy=entropy.detach().float(),
             denominator="n_mopd_tokens",
         )
+        if explicit_kl_stat is not None:
+            assert explicit_kl_clipped is not None
+            stats_tracker.denominator(n_kl_tokens=loss_mask.bool())
+            stats_tracker.stat(
+                explicit_kl_loss=explicit_kl_stat.float(),
+                explicit_kl_clip_ratio=explicit_kl_clipped.float(),
+                denominator="n_kl_tokens",
+            )
+            stats_tracker.scalar(kl_loss_coef=kl_loss_coef)
         stats_tracker.weighted_mean(
             "actor_loss/avg",
             loss,
@@ -1182,6 +1270,25 @@ def grpo_loss_fn(
         loss = rl_loss_weight * loss + distill_loss_weight * rkl_penalty
         rkl_stat = log_ratio.detach() * loss_mask
 
+    # Explicit per-token reference KL loss, separate from reward-level kl_ctl.
+    # Reuse the post-rejection mask (same as mopd_loss_mask) so rejected tokens
+    # are excluded from both the KL numerator and explicit_kl_loss stats while
+    # pg_reduction keeps the original valid-token denominator.
+    explicit_kl_stat = None
+    explicit_kl_clipped = None
+    kl_loss_mask = None
+    if use_kl_loss:
+        kl_loss_mask = stat.get("behave_mask", loss_mask).bool()
+        kl_loss, explicit_kl_stat, explicit_kl_clipped = _compute_explicit_kl_loss(
+            logprobs=logprobs,
+            ref_logp=input_data.get("ref_logp"),
+            kl_loss_type=kl_loss_type,
+            loss_mask=kl_loss_mask,
+            pg_reduction=pg_reduction,
+            kl_loss_clip=kl_loss_clip,
+        )
+        loss = loss + kl_loss_coef * kl_loss
+
     # Match the engine's aggregation across microbatches and data-parallel ranks.
     stats_tracker.weighted_mean(
         "actor_loss/avg",
@@ -1196,6 +1303,17 @@ def grpo_loss_fn(
         clipped_tokens=stat["clip_mask"],
         dual_clipped_tokens=stat["dual_clip_mask"],
     )
+
+    if explicit_kl_stat is not None:
+        assert kl_loss_mask is not None
+        assert explicit_kl_clipped is not None
+        stats_tracker.denominator(n_kl_tokens=kl_loss_mask)
+        stats_tracker.stat(
+            explicit_kl_loss=explicit_kl_stat.float(),
+            explicit_kl_clip_ratio=explicit_kl_clipped.float(),
+            denominator="n_kl_tokens",
+        )
+        stats_tracker.scalar(kl_loss_coef=kl_loss_coef)
 
     if rkl_stat is not None:
         if mopd_stats:
@@ -1236,6 +1354,14 @@ def grpo_loss_fn(
 
     if "behave_imp_weight" in stat:
         if rejection_sampling is not None and rejection_sampling.action == "mask":
+            prox_logp = _resolve_proximal_logp(
+                prox_logp_gt=prox_logp_gt,
+                prox_logp_method=prox_logp_method,
+                old_logp=old_logp,
+                logprobs=logprobs.detach(),
+                versions=input_data.get("versions"),
+                current_version=current_version,
+            )
             # Compare the same forward on the tokens entering and surviving rejection.
             prox_behave_diff = (stat["prox_logp"].float() - old_logp.float()).abs()
             stats_tracker.stat_compact(

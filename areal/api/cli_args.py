@@ -2246,6 +2246,44 @@ class PPOActorConfig(TrainEngineConfig):
         default="k1",
         metadata={"help": "KL divergence estimator", "choices": ["k1", "k2", "k3"]},
     )
+    use_kl_loss: bool = field(
+        default=False,
+        metadata={
+            "help": "Add an explicit per-token reference-policy KL penalty directly to "
+            "the actor loss instead of shaping rewards before advantage estimation. "
+            "Recommended for critic-free RL (GRPO / Joint OPD) on long sequences to "
+            "avoid O(T) GAE accumulation. Requires actor.kl_ctl=0.0 and a configured "
+            "'ref' model."
+        },
+    )
+    kl_loss_coef: float = field(
+        default=0.0,
+        metadata={
+            "help": "Coefficient for the explicit reference-policy KL loss when "
+            "use_kl_loss=True. Must be finite and non-negative."
+        },
+    )
+    kl_loss_type: str = field(
+        default="low_var_kl",
+        metadata={
+            "help": "Estimator for explicit reference-policy KL loss. "
+            "'low_var_kl' / 'k3': Schulman non-negative k3 estimator "
+            "(exp(r) - r - 1, r = log pi_ref - log pi_theta; forward-KL expected "
+            "gradient). 'k2' / 'mse': 0.5 * (log pi_theta - log pi_ref)^2 "
+            "(reverse-KL expected gradient).",
+            "choices": ["low_var_kl", "k3", "k2", "mse"],
+        },
+    )
+    kl_loss_clip: float | None = field(
+        default=10.0,
+        metadata={
+            "help": "Upper cap applied to per-token k3/low_var_kl explicit KL loss "
+            "output before reduction (tokens exceeding the cap receive zero KL "
+            "gradient). Defaults to 10.0; set to null to disable output capping "
+            "(the internal pre-exp log-ratio clamp remains active). Ignored for "
+            "k2/mse."
+        },
+    )
 
     # SAPO (Soft Adaptive Policy Optimization) - https://arxiv.org/abs/2511.20347
     use_sapo_loss: bool = field(
@@ -2532,6 +2570,51 @@ class PPOActorConfig(TrainEngineConfig):
                 "    metric: ratio\n"
                 "    upper: 5.0"
             )
+
+        # Validate explicit KL loss configuration
+        if self.kl_loss_type not in ("low_var_kl", "k3", "k2", "mse"):
+            raise ValueError(
+                "kl_loss_type must be one of 'low_var_kl', 'k3', 'k2', 'mse', "
+                f"got {self.kl_loss_type!r}."
+            )
+        if (
+            isinstance(self.kl_loss_coef, bool)
+            or not isinstance(self.kl_loss_coef, int | float)
+            or not math.isfinite(self.kl_loss_coef)
+            or self.kl_loss_coef < 0
+        ):
+            raise ValueError(
+                "kl_loss_coef must be a finite non-negative number, "
+                f"got {self.kl_loss_coef!r}."
+            )
+        if self.kl_loss_clip is not None and (
+            isinstance(self.kl_loss_clip, bool)
+            or not isinstance(self.kl_loss_clip, int | float)
+            or not math.isfinite(self.kl_loss_clip)
+            or self.kl_loss_clip <= 0
+        ):
+            raise ValueError(
+                "kl_loss_clip must be None or a finite positive number, "
+                f"got {self.kl_loss_clip!r}."
+            )
+        if self.use_kl_loss:
+            if self.losses:
+                raise ValueError(
+                    "actor.use_kl_loss=True is not supported with explicit named "
+                    "actor.losses; configure a named loss term or leave actor.losses empty."
+                )
+            if isinstance(self.kl_ctl, bool) or self.kl_ctl != 0:
+                raise ValueError(
+                    "actor.use_kl_loss=True cannot be combined with "
+                    f"actor.kl_ctl={self.kl_ctl!r}: KL regularization would be "
+                    "applied in both advantage estimation and actor loss. Set "
+                    "actor.kl_ctl=0.0 when using explicit KL loss."
+                )
+            if self.kl_loss_coef == 0:
+                logger.warning(
+                    "actor.use_kl_loss=True with actor.kl_loss_coef=0.0: reference KL "
+                    "will be computed and logged, but adds zero penalty to the actor loss."
+                )
 
         # Validate SAPO configuration
         if self.use_sapo_loss:
@@ -4727,6 +4810,10 @@ class PPOConfig(BaseExperimentConfig):
 
     def __post_init__(self):
         """Validate the eval generation config."""
+        if self.actor.use_kl_loss and self.ref is None:
+            raise ValueError(
+                "actor.use_kl_loss=True requires a reference model ('ref' config)."
+            )
         if self.teacher is not None and self.mopd is not None:
             raise ValueError("teacher and mopd cannot be configured at the same time")
         if self.mopd is not None:
@@ -4840,6 +4927,15 @@ class PPOConfig(BaseExperimentConfig):
             raise ValueError("mopd.teacher_engine backend must be Megatron")
         if teacher_engine._version != "v1":
             raise ValueError("mopd.teacher_engine currently requires _version='v1'")
+        requires_rl = self.mopd.loss.rl_coefficient > 0
+        requires_ref = self.ref is not None and (
+            (requires_rl and self.actor.kl_ctl > 0) or self.actor.use_kl_loss
+        )
+        if requires_ref and self.ref._version != "v1":
+            raise ValueError(
+                "mopd with both teacher scoring and reference scoring currently "
+                "requires ref._version='v1'"
+            )
         if not self.rollout.backend.startswith("sglang:"):
             raise ValueError("mopd requires an SGLang rollout backend")
         if self.actor.weight_update_mode != "awex":
