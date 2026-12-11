@@ -30,9 +30,7 @@ pytestmark = [
 def _reference_grouped_fp8(a_fp8, a_scale, w_fp8, w_scale, tokens):
     M, K = a_fp8.shape
     E, N, _ = w_fp8.shape
-    a_deq = (a_fp8.float().view(M, K // 128, 128) * a_scale.unsqueeze(-1)).reshape(
-        M, K
-    )
+    a_deq = (a_fp8.float().view(M, K // 128, 128) * a_scale.unsqueeze(-1)).reshape(M, K)
     w_deq = (
         w_fp8.float().view(E, N // 128, 128, K // 128, 128)
         * w_scale.unsqueeze(2).unsqueeze(4)
@@ -67,12 +65,14 @@ def test_grouped_fp8_gemm_matches_dequant_reference(tokens, n, k):
     w = torch.randn(num_experts, n, k, device=device) * 0.2
     a_fp8, a_scale = quantize_act_per_token_128(a)
     w_fp8, w_scale = quantize_weight_128(w)
-    offs = torch.tensor(tokens, dtype=torch.int32, device=device).cumsum(0).to(
-        torch.int32
+    offs = (
+        torch.tensor(tokens, dtype=torch.int32, device=device).cumsum(0).to(torch.int32)
     )
 
     # Act
-    out = grouped_fp8_gemm(a_fp8, a_scale, w_fp8, w_scale, offs, out_dtype=torch.float32)
+    out = grouped_fp8_gemm(
+        a_fp8, a_scale, w_fp8, w_scale, offs, out_dtype=torch.float32
+    )
     ref = _reference_grouped_fp8(a_fp8, a_scale, w_fp8, w_scale, tokens)
 
     # Assert

@@ -168,6 +168,8 @@ def quantize_weight_128(w: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     amax = wb.abs().amax(dim=(2, 4)).clamp(min=1e-12)
     scale = amax / 448.0
     q = (
-        wb / scale.unsqueeze(2).unsqueeze(4)
-    ).clamp(-448.0, 448.0).to(torch.float8_e4m3fn)
+        (wb / scale.unsqueeze(2).unsqueeze(4))
+        .clamp(-448.0, 448.0)
+        .to(torch.float8_e4m3fn)
+    )
     return q.view(E, N, K), scale

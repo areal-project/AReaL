@@ -109,7 +109,9 @@ def _patch_fp8_experts_forward(mod: nn.Module, use_triton: bool) -> None:
         grouped_available = True
     except Exception:
         grouped_available = False
-    use_grouped = grouped_available and os.environ.get("AREAL_FP8_MOE_GROUPED", "1") != "0"
+    use_grouped = (
+        grouped_available and os.environ.get("AREAL_FP8_MOE_GROUPED", "1") != "0"
+    )
 
     mod._fp8_use_triton = use_triton  # type: ignore[attr-defined]
     mod._fp8_block = _FP8_BLOCK  # type: ignore[attr-defined]
@@ -134,7 +136,10 @@ def _patch_fp8_experts_forward(mod: nn.Module, use_triton: bool) -> None:
                     a, b, c, d, e, weight_cache=cache, weight_version=version
                 )
 
-            is_ep = isinstance(self.w1, DTensor) and "ep" in self.w1.device_mesh.mesh_dim_names
+            is_ep = (
+                isinstance(self.w1, DTensor)
+                and "ep" in self.w1.device_mesh.mesh_dim_names
+            )
             if not is_ep:
                 return indices_padding_wrapper(_call)(
                     w1, w2, w3, x, num_tokens_per_expert
