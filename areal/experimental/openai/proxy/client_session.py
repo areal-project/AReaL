@@ -204,7 +204,7 @@ class OpenAIProxyClient:
             Route process-reward metrics to the eval-rollout scope.
         episode_reward : float, optional
             Assign an episode return to disjoint concat segments before tensor
-            serialization. Applied only when the proxy has no PRM runner.
+            serialization and optional PRM scoring.
         response_validation_policy : {"final_response", "artifact_reward"}
             Explicitly allow an empty final response for externally scored
             artifacts. Requires a concat episode reward and no PRM runner.
