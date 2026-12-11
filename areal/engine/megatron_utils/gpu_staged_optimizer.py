@@ -211,24 +211,25 @@ class _UpdateUnit:
 
 @dataclass
 class AdamWCPUSlabs:
-    """Three flat pinned FP32 slabs authoritative between optimizer steps."""
+    """Pinned master weights and moments authoritative between optimizer steps."""
 
     master: torch.Tensor
     exp_avg: torch.Tensor
     exp_avg_sq: torch.Tensor
 
     @classmethod
-    def allocate(cls, numel: int) -> AdamWCPUSlabs:
+    def allocate(
+        cls, numel: int, exp_avg_dtype=torch.float32, exp_avg_sq_dtype=torch.float32
+    ) -> AdamWCPUSlabs:
         kwargs = {
             "size": (numel,),
-            "dtype": torch.float32,
             "device": "cpu",
             "pin_memory": True,
         }
         return cls(
-            master=torch.empty(**kwargs),
-            exp_avg=torch.zeros(**kwargs),
-            exp_avg_sq=torch.zeros(**kwargs),
+            master=torch.empty(dtype=torch.float32, **kwargs),
+            exp_avg=torch.zeros(dtype=exp_avg_dtype, **kwargs),
+            exp_avg_sq=torch.zeros(dtype=exp_avg_sq_dtype, **kwargs),
         )
 
 
@@ -261,11 +262,14 @@ class GPUStagedAdamW(torch.optim.AdamW):
             raise ValueError(
                 "GPU-staged AdamW requires precision-aware master weights and grads"
             )
-        state_dtypes = (master_weight_dtype, exp_avg_dtype, exp_avg_sq_dtype)
-        if any(dtype is not torch.float32 for dtype in state_dtypes):
+        if master_weight_dtype != torch.float32 or any(
+            dtype not in (torch.float32, torch.bfloat16)
+            for dtype in (exp_avg_dtype, exp_avg_sq_dtype)
+        ):
             raise ValueError(
-                "GPU-staged AdamW currently requires FP32 master and moment slabs"
+                "GPU-staged AdamW requires FP32 master weights and FP32 or BF16 moments"
             )
+        self._moment_dtypes = (exp_avg_dtype, exp_avg_sq_dtype)
         unsupported_enabled = {
             name: kwargs.pop(name)
             for name in ("amsgrad", "maximize", "differentiable")
@@ -378,7 +382,7 @@ class GPUStagedAdamW(torch.optim.AdamW):
                 "empty staged AdamW ownership requires an explicit CUDA device"
             )
 
-        self.cpu_slabs = AdamWCPUSlabs.allocate(total_numel)
+        self.cpu_slabs = AdamWCPUSlabs.allocate(total_numel, *self._moment_dtypes)
         self._layouts = tuple(layouts)
         self._units = self._build_units(layouts, self.staged_config.bucket_numel)
         device = next(iter(devices), empty_device)
@@ -703,9 +707,9 @@ class GPUStagedAdamW(torch.optim.AdamW):
             raise KeyError(f"unsupported staged AdamW checkpoint state: {key}")
         if not isinstance(value, torch.Tensor):
             raise TypeError(f"loaded {key} must be a tensor")
-        if value.device.type != "cpu" or value.dtype is not torch.float32:
-            raise TypeError(f"loaded {key} must be a CPU FP32 tensor")
         destination = self.state[param][key]
+        if value.device.type != "cpu" or value.dtype != destination.dtype:
+            raise TypeError(f"loaded {key} must be a CPU {destination.dtype} tensor")
         if destination.shape != value.shape:
             raise ValueError(
                 f"checkpoint state shape mismatch for {key}: "
@@ -844,7 +848,7 @@ class GPUStagedAdamW(torch.optim.AdamW):
                 if (
                     not isinstance(value, torch.Tensor)
                     or value.device.type != "cpu"
-                    or value.dtype is not torch.float32
+                    or value.dtype != destination.dtype
                     or value.shape != destination.shape
                 ):
                     raise ValueError(f"loaded {key} has an incompatible tensor")
@@ -880,14 +884,14 @@ class GPUStagedAdamW(torch.optim.AdamW):
                 if (
                     not isinstance(value, torch.Tensor)
                     or value.device.type != "cpu"
-                    or value.dtype is not torch.float32
+                    or value.dtype != slab.dtype
                     or value.shape != layout.param.shape
                     or value.storage_offset() != slab.storage_offset() + layout.offset
                     or value.untyped_storage().data_ptr()
                     != slab.untyped_storage().data_ptr()
                 ):
                     raise RuntimeError(
-                        f"managed optimizer {key} view lost CPU FP32 slab ownership"
+                        f"managed optimizer {key} view lost CPU slab ownership"
                     )
 
 
@@ -977,8 +981,6 @@ def get_megatron_optimizer_with_gpu_staged_adamw(
         "optimizer_cpu_offload": False,
         "use_precision_aware_optimizer": True,
         "main_params_dtype": torch.float32,
-        "exp_avg_dtype": torch.float32,
-        "exp_avg_sq_dtype": torch.float32,
     }
     mismatches = {
         name: (getattr(mcore_config, name, None), expected)
@@ -990,7 +992,14 @@ def get_megatron_optimizer_with_gpu_staged_adamw(
     if getattr(mcore_config, "optimizer_cuda_graph", False):
         raise ValueError("GPU-staged AdamW does not support optimizer CUDA graphs")
     if getattr(mcore_config, "fp8_recipe", None) is not None:
-        raise ValueError("GPU-staged AdamW first stage supports BF16 without FP8")
+        from megatron.core.fp8_utils import is_float8tensor
+
+        if any(
+            is_float8tensor(param) for chunk in model for param in chunk.parameters()
+        ):
+            raise ValueError(
+                "GPU-staged AdamW requires BF16 parameter storage for FP8 compute"
+            )
 
     import megatron.core.optimizer as mcore_optimizer
 

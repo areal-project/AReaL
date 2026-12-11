@@ -65,6 +65,7 @@ from areal.utils.logging import getLogger  # noqa: E402
 
 logger = getLogger("AwexSGLangPlugin")
 SUPPORTED_SGLANG_VERSIONS = (
+    "0.0.0.dev1+g11249fb58",  # Native Ling-3.2-flash build
     "0.5.9",
     "0.5.10.post1",
     "0.5.18.dev10+g85b539146",
@@ -73,13 +74,20 @@ SUPPORTED_SGLANG_VERSIONS = (
 )
 
 
+def _scheduler_is_paused(scheduler: Any) -> bool:
+    state = getattr(scheduler, "pause_state", None)
+    if state is not None and hasattr(state, "paused"):
+        return bool(state.paused)
+    return bool(getattr(scheduler, "_engine_paused", False))
+
+
 @contextmanager
 def _retract_memory_idle(scheduler: Any, owner: Any):
     """Ignore only parked requests while retaining the native execution checks."""
     original_idle = getattr(scheduler, "is_fully_idle", None)
     if (
         not callable(original_idle)
-        or not getattr(scheduler, "_engine_paused", False)
+        or not _scheduler_is_paused(scheduler)
         or original_idle()
         or not hasattr(scheduler, "waiting_queue")
     ):
@@ -424,7 +432,8 @@ class AwexSchedulerPlugin:
         if callable(original_flush):
             cache_module = (
                 "sglang.srt.managers.mm_schedule"
-                if pkg_version.is_version_greater_or_equal("sglang", "0.5.20")
+                if pkg_version.get_version("sglang") == "0.0.0.dev1+g11249fb58"
+                or pkg_version.is_version_greater_or_equal("sglang", "0.5.20")
                 else "sglang.srt.managers.mm_utils"
             )
 
@@ -618,7 +627,7 @@ class AwexSchedulerPlugin:
             def _process_input_requests_with_awex(recv_reqs):
                 plugin._raise_initialization_error()
                 result = original_process_input_requests(recv_reqs)
-                if getattr(scheduler, "_engine_paused", False):
+                if _scheduler_is_paused(scheduler):
                     plugin.process_awex_queue()
                     time.sleep(plugin._paused_poll_interval_s)
                 return result

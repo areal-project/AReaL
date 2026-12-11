@@ -91,6 +91,13 @@ def apply_fsdp2(model, fsdp_kwargs, wrap_policy):
 
     modules = []
     for name, module in model.named_modules():
+        # Ling builds interpolation indices using pos_embed.weight.device before
+        # calling pos_embed. The parent must have gathered this weight already.
+        if (
+            getattr(model.config, "model_type", None) == "bailing_moe_v3_vl"
+            and name == "model.visual.pos_embed"
+        ):
+            continue
         if module.__class__.__name__ in fsdp_transformer_layer_cls_to_wrap or (
             isinstance(module, nn.Embedding) and not model.config.tie_word_embeddings
         ):

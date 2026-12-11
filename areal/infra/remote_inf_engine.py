@@ -1430,6 +1430,7 @@ class RemoteInfEngine(InferenceEngine):
                         session=session,
                         addr=server_addr,
                         endpoint=http_req.endpoint,
+                        headers=http_req.headers,
                         payload=http_req.payload,
                         method=http_req.method,
                         max_retries=self.config.request_retries,
@@ -2063,6 +2064,7 @@ class RemoteInfEngine(InferenceEngine):
                             session=session,
                             addr=addr,
                             endpoint=req.endpoint,
+                            headers=req.headers,
                             payload=req.payload,
                             method=req.method,
                             max_retries=self.config.request_retries,
@@ -2129,7 +2131,9 @@ def _update_weights_from_disk(
         update_name = names.update_weights_from_disk(
             experiment_name, trial_name, model_version
         )
-        save_timestamp = float(name_resolve.wait(update_name, timeout=120))
+        save_timestamp = float(
+            name_resolve.wait(update_name, timeout=max(120, request_timeout))
+        )
         load_timestamp = datetime.now().timestamp()
 
         # Get requests from backend with version for LoRA name
@@ -2147,6 +2151,7 @@ def _update_weights_from_disk(
                         session=session,
                         addr=addr,
                         endpoint=http_req.endpoint,
+                        headers=http_req.headers,
                         payload=http_req.payload,
                         method=http_req.method,
                         max_retries=request_retries,
@@ -2211,6 +2216,7 @@ def _init_weights_update_group_remote(
                         session=session,
                         addr=addr,
                         endpoint=http_req.endpoint,
+                        headers=http_req.headers,
                         payload=http_req.payload,
                         method=http_req.method,
                         max_retries=1,
@@ -2261,6 +2267,7 @@ def _update_weights_from_distributed(
                         session=session,
                         addr=addr,
                         endpoint=http_req.endpoint,
+                        headers=http_req.headers,
                         payload=http_req.payload,
                         method=http_req.method,
                         max_retries=1,

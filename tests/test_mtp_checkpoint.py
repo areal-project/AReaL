@@ -300,3 +300,32 @@ def test_engine_export_routes_frozen_mtp_only_when_dropped(
         bridge.save_hf_adapter.assert_called_once()
         bridge.save_hf_pretrained.assert_not_called()
     engine._scrub_mtp_from_saved_config.assert_not_called()
+
+
+def test_ling_draft_layer_preserves_fp8_and_scale(tmp_path):
+    source, output = tmp_path / "source", tmp_path / "output"
+    config = {
+        "model_type": "bailing_moe_v3_vl",
+        "text_config": {"num_hidden_layers": 2},
+    }
+    for directory in (source, output):
+        directory.mkdir()
+        (directory / "config.json").write_text(json.dumps(config))
+    backbone = "model.layers.1.mlp.weight"
+    draft = "model.layers.2.mlp.weight"
+    scale = draft + "_scale_inv"
+    original = {
+        backbone: torch.zeros(4),
+        draft: torch.arange(4).to(torch.float8_e4m3fn),
+        scale: torch.tensor([0.25]),
+    }
+    save_file(original, source / "model.safetensors")
+    save_file({backbone: torch.ones(4)}, output / "model.safetensors")
+    assert restore(str(source), str(output))
+    saved = read_export(output)
+    torch.testing.assert_close(saved[backbone], torch.ones(4))
+    assert saved[draft].dtype == original[draft].dtype
+    assert torch.equal(
+        saved[draft].view(torch.uint8), original[draft].view(torch.uint8)
+    )
+    torch.testing.assert_close(saved[scale], original[scale])

@@ -455,6 +455,8 @@ def test_awex_weight_update_runs_without_grad_tracking():
         update_weights=lambda step_id: grad_modes.append(torch.is_grad_enabled())
     )
     instance = object.__new__(AwexSGLangAdapter)
+    instance._legacy_engine_rank = 0
+    instance._legacy_local_gpu_id = 0
     instance._initialized = True
     instance._qwen4_frozen_contract = None
     instance._qwen35_fp8_receiver = None
@@ -491,6 +493,8 @@ def test_awex_update_refreshes_gemma_buffer_in_place(monkeypatch, has_post_load,
     address = buffer.data_ptr()
     unrelated_weight = model[1].weight.detach().clone()
     instance = object.__new__(adapter.AwexSGLangAdapter)
+    instance._legacy_engine_rank = 0
+    instance._legacy_local_gpu_id = 0
     instance._initialized = True
     instance._qwen4_frozen_contract = None
     instance._qwen35_fp8_receiver = None

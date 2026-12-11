@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 
-"""Preserve frozen Qwen MTP tensors without materializing a training-side head."""
+"""Preserve frozen MTP tensors without materializing a training-side head."""
 
 from __future__ import annotations
 
@@ -84,7 +84,7 @@ def _restore_mtp_config(source: dict, destination: dict) -> None:
 
 
 def restore_frozen_mtp_weights(source_path: str, output_path: str) -> bool:
-    """Complete a Qwen HF export with the original frozen ``mtp.*`` tensors.
+    """Complete an HF export with the original frozen draft tensors.
 
     Call on rank zero after the bridge finishes exporting the trained backbone.
     ``source_path`` must be the resolved local directory used to initialize the
@@ -97,15 +97,27 @@ def restore_frozen_mtp_weights(source_path: str, output_path: str) -> bool:
     source = Path(source_path)
     output = Path(output_path)
     source_config = json.loads((source / "config.json").read_text())
-    if source_config.get("model_type") not in _QWEN_TYPES:
+    model_type = source_config.get("model_type")
+    if model_type in _QWEN_TYPES:
+        prefix = "mtp."
+    elif model_type == "bailing_moe_v3_vl":
+        prefix = f"model.layers.{source_config['text_config']['num_hidden_layers']}."
+    else:
         return False
     if source.resolve() == output.resolve():
         raise ValueError("Frozen MTP source and HF export directory must differ")
 
     source_tensors = _inventory(source)
     mtp = {
-        name: value for name, value in source_tensors.items() if name.startswith("mtp.")
+        name: value for name, value in source_tensors.items() if name.startswith(prefix)
     }
+    if not mtp and model_type == "bailing_moe_v3_vl":
+        source_index = source / "model.safetensors.index.json"
+        if not source_index.exists() or not any(
+            name.startswith(prefix)
+            for name in json.loads(source_index.read_text())["weight_map"]
+        ):
+            return False
     if not mtp:
         raise ValueError(f"No frozen MTP tensors found in {source}")
     # An index can refer to an absent shard even when other MTP tensors exist.
@@ -113,7 +125,7 @@ def restore_frozen_mtp_weights(source_path: str, output_path: str) -> bool:
     if source_index.exists():
         weight_map = json.loads(source_index.read_text())["weight_map"]
         for name, filename in weight_map.items():
-            if name.startswith("mtp.") and (
+            if name.startswith(prefix) and (
                 name not in mtp or mtp[name][0].name != filename
             ):
                 raise ValueError(f"Missing or misplaced frozen MTP tensor: {name}")
@@ -130,14 +142,14 @@ def restore_frozen_mtp_weights(source_path: str, output_path: str) -> bool:
             raise ValueError(f"Conflicting single-file HF export: {backbone}")
         previous_backbone = backbone
     saved = _inventory(output, exclude=previous_backbone)
-    present = {name for name in saved if name.startswith("mtp.")}
+    present = {name for name in saved if name.startswith(prefix)}
     if present and present != mtp.keys():
         raise ValueError("HF export contains partial or unexpected MTP weights")
     for name in present:
         for field in ("dtype", "shape"):
             if saved[name][1][field] != mtp[name][1][field]:
                 raise ValueError(f"Incompatible saved MTP tensor: {name}")
-    if not any(not name.startswith("mtp.") for name in saved):
+    if not any(not name.startswith(prefix) for name in saved):
         raise ValueError("Cannot add frozen MTP to an empty backbone export")
 
     config = json.loads((output / "config.json").read_text())
