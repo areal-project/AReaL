@@ -111,6 +111,20 @@ Tests: `tests/experimental/archon/fp8/test_grouped_fp8_gemm.py` and
 
 Still pending: end-to-end sync/launch benchmark and a checkpoint-load cache hook.
 
+### Microbenchmark (H100, bf16, E=8, dim=1024, hidden=2048, 256 tok/expert)
+
+| path | latency |
+|---|---|
+| grouped, weight cache warm | 0.403 ms |
+| grouped, weight cache cold (re-quantize) | 1.575 ms |
+| per-expert loop (same FP8 ops) | 3.773 ms |
+| weight quantization alone | 1.269 ms |
+
+Grouped is **9.4x** faster than the per-expert loop when the weight cache is warm and
+**2.4x** when cold. The lazy per-optimizer-step cache therefore matters a lot: it
+amortizes the ~1.27 ms weight quantization across the forward(s) within a step,
+instead of doing a host sync plus `O(num_experts)` launches every microbatch.
+
 ## Risks / follow-ups
 
 - Numerical parity with torchao's mixed-mode scaling must be exact enough; the
