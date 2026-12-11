@@ -2,6 +2,7 @@
 
 """Rollout response policy, applied after selection and before reward propagation."""
 
+import math
 from collections.abc import Callable
 from typing import Literal
 
@@ -12,6 +13,11 @@ from areal.experimental.openai.types import InteractionWithTokenLogpReward
 
 ResponseValidator = Callable[[InteractionWithTokenLogpReward], str | None]
 ResponseValidationPolicy = Literal["final_response", "artifact_reward"]
+EPISODE_TERMINAL_FILTERED = "episode_terminal_filtered"
+
+
+class EpisodeRewardError(ValueError):
+    """The requested episode reward cannot be applied to this export."""
 
 
 def final_response_error(interaction: InteractionWithTokenLogpReward) -> str | None:
@@ -77,29 +83,46 @@ def finalize_interactions(
     row scores already exist or cannot safely be filled. Existing references
     and branch-local returns retain their own semantics.
     """
-    if episode_reward is not None and style != "concat":
-        raise ValueError("Episode reward assignment requires concat export")
+    if episode_reward is not None:
+        if style != "concat":
+            raise EpisodeRewardError("Episode reward assignment requires concat export")
+        if not math.isfinite(episode_reward):
+            raise EpisodeRewardError("Episode reward must be finite")
     terminal_id = getattr(cache, "_last_task_reward_id", None)
     interactions = cache.export_interactions(
         style=style, drop_retry_orphans=drop_retry_orphans
     )
+    # A recorded task response can be excluded during export, for example
+    # when a background request was still running at the end of the episode.
+    # Keep the completed branches available for local validation and scoring.
+    episode_reference = episode_reward
+    if (
+        episode_reference is not None
+        and terminal_id is not None
+        and terminal_id not in interactions
+    ):
+        episode_reference = None
+        for interaction in interactions.values():
+            interaction.metadata = {
+                **(interaction.metadata or {}),
+                EPISODE_TERMINAL_FILTERED: True,
+            }
     if cache.reward_discount_applied:
         if (
-            episode_reward is not None
+            episode_reference is not None
             and interactions
             and all(value.rollout_reward is None for value in interactions.values())
         ):
-            raise ValueError(
+            raise EpisodeRewardError(
                 "Episode rollout_reward must be established before reward discounting"
             )
         return interactions
 
     episode_scope = False
-    episode_reference = episode_reward
-    if episode_reward is not None and interactions:
+    if episode_reference is not None and interactions:
         # One explicit task return may span independent compaction segments.
         # Identify its terminal response from reward assignment, not leaf order.
-        if terminal_id not in interactions:
+        if terminal_id is None:
             scored = [
                 key for key, value in interactions.items() if value.reward is not None
             ]
@@ -111,27 +134,35 @@ def finalize_interactions(
                 else None
             )
         if terminal_id is None and response_validator is not None:
-            raise ValueError("Episode response validation requires a final response ID")
+            raise EpisodeRewardError(
+                "Episode response validation requires a final response ID"
+            )
         cache = InteractionCache.from_dict(interactions)
-        episode_scope = cache._can_assign_episode_reward(episode_reward)
-        cache.assign_episode_reward(episode_reward)
+        episode_scope = cache._can_assign_episode_reward(episode_reference)
+        cache.assign_episode_reward(episode_reference)
 
     if response_validator is not None:
-        if episode_scope:
-            error = response_validator(interactions[terminal_id])
-            failures = (
-                [(key, value, error) for key, value in interactions.items()]
-                if error is not None
-                else []
-            )
+        episode_error = (
+            response_validator(interactions[terminal_id]) if episode_scope else None
+        )
+        if episode_error is not None:
+            failures = [
+                (key, value, episode_error) for key, value in interactions.items()
+            ]
         else:
             failures = []
             for interaction_id, interaction in interactions.items():
+                if episode_scope and interaction_id == terminal_id:
+                    continue
                 error = response_validator(interaction)
-                if error is not None:
+                # An earlier segment can end with an empty summary. Malformed
+                # tool calls still invalidate that segment's outcome reward.
+                if error is not None and (
+                    not episode_scope or error == "invalid_tool_call"
+                ):
                     failures.append((interaction_id, interaction, error))
         for interaction_id, interaction, error in failures:
-            if episode_reward is not None and interaction_id == terminal_id:
+            if episode_reference is not None and interaction_id == terminal_id:
                 episode_reference = 0.0
             metadata = dict(interaction.metadata or {})
             metadata["reward_validation_error"] = error
@@ -141,7 +172,7 @@ def finalize_interactions(
                 if interaction.original_reward is not None
                 else interaction.reward,
             )
-            if episode_scope:
+            if episode_error is not None:
                 metadata["reward_validation_scope"] = "episode"
                 metadata["reward_validation_final_response_id"] = terminal_id
                 interaction.rollout_reward = 0.0
