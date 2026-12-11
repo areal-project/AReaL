@@ -1,0 +1,29 @@
+defaults:
+  - geometry3k_grpo_awex
+  - _self_
+
+trial_name: megatron-routed-fp8-awex-b300-16
+total_train_steps: 64
+actor:
+  path: /storage/users/dh183333/ling3.2/routed-fp8
+  megatron:
+    enable_fp32_lm_head: true
+    fp8_config:
+      mode: e4m3
+      only_routed_experts_fp8: true
+  scheduling_spec:
+    - task_type: worker
+      port_count: 2
+      gpu: 1
+      cpu: 4
+      mem: 32
+      cmd: python3 -m areal.infra.rpc.rpc_server
+      env_vars:
+        # Blackwell TE blockwise GEMMs require power-of-two scale factors.
+        NVTE_FP8_BLOCK_SCALING_FP32_SCALES: "0"
+        PYTORCH_ALLOC_CONF: "expandable_segments:True,pinned_max_round_threshold_mb:128,pinned_max_cached_size_mb:128"
+        TMS_INIT_ENABLE: "0"
+        TMS_INIT_ENABLE_CPU_BACKUP: "0"
+sglang:
+  enable_fp32_lm_head: true
+  disable_shared_experts_fusion: true

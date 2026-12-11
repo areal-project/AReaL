@@ -36,6 +36,14 @@ def get_tms_env_vars() -> dict[str, str]:
         "torch_memory_saver_hook_mode_preload.abi3.so",
     )
 
+    import torch
+
+    if torch.version.cuda:
+        major = torch.version.cuda.split(".")[0]
+        versioned = dynlib_path.replace(".abi3.so", f"_cu{major}.abi3.so")
+        if os.path.isfile(versioned):
+            dynlib_path = versioned
+
     if not os.path.exists(dynlib_path):
         raise RuntimeError(f"LD_PRELOAD so file {dynlib_path} does not exist.")
 
