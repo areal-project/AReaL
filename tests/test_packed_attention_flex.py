@@ -35,7 +35,6 @@ def _seq_lengths_to_bounds(seq_lens):
 
 
 def _per_sequence_sdpa(query, key, value, seq_lens, sliding_window):
-    head_dim = query.shape[-1]
     outputs = torch.empty_like(query)
     offset = 0
     for length in seq_lens:
@@ -55,7 +54,6 @@ def _per_sequence_sdpa(query, key, value, seq_lens, sliding_window):
             )
         outputs[:, :, offset : offset + length] = out
         offset += length
-    assert head_dim > 0
     return outputs
 
 
