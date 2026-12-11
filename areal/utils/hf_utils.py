@@ -19,6 +19,7 @@ from areal.utils import pkg_version
 logger = logging.getLogger("HFUtils")
 
 HF_MODEL_ASSET_FILES = (
+    "preprocessor_config.json",
     "generation_config.json",
     "tokenizer_config.json",
     "vocab.json",
@@ -50,7 +51,15 @@ def copy_hf_model_assets(
 
     for filename in os.listdir(source_model_path):
         is_remote_code = filename.endswith(".py") and filename.startswith(
-            ("chat_format", "configuration_", "modeling_", "tokenization_")
+            (
+                "chat_format",
+                "configuration_",
+                "modeling_",
+                "tokenization_",
+                "processing_",
+                "image_processing_",
+                "bailingmm_utils",
+            )
         )
         if is_remote_code or filename.startswith("chat_template"):
             shutil.copy(

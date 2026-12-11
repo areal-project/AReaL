@@ -70,7 +70,13 @@ def get_geometry3k_sft_dataset(
         # Add query_id column
         images = example["images"]
         image_processor_type = processor.image_processor.image_processor_type.lower()
-        if "qwen" in image_processor_type:
+        if image_processor_type == "bailingmm2imageprocessor":
+            image_token = (
+                processor.vision_start_token
+                + processor.image_token
+                + processor.vision_end_token
+            )
+        elif "qwen" in image_processor_type:
             image_token = "<|vision_start|><|image_pad|><|vision_end|>"
         elif "gemma3" in image_processor_type:
             image_token = processor.boi_token
@@ -145,7 +151,13 @@ def get_geometry3k_rl_dataset(
             for image in sample["images"]
         ]
         image_processor_type = processor.image_processor.image_processor_type.lower()
-        if "qwen" in image_processor_type:
+        if image_processor_type == "bailingmm2imageprocessor":
+            image_token = (
+                processor.vision_start_token
+                + processor.image_token
+                + processor.vision_end_token
+            )
+        elif "qwen" in image_processor_type:
             image_token = "<|vision_start|><|image_pad|><|vision_end|>"
         elif "gemma3" in image_processor_type:
             image_token = processor.boi_token

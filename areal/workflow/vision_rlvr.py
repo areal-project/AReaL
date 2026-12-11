@@ -12,6 +12,7 @@ from areal.api import AsyncRewardWrapper, InferenceEngine, ModelRequest, ModelRe
 from areal.api.cli_args import GenerationHyperparameters
 from areal.utils import logging, stats_tracker
 from areal.utils.dynamic_import import import_from_string
+from areal.utils.hf_utils import load_hf_processor_and_tokenizer
 from areal.utils.image import image2base64
 from areal.utils.perf_tracer import (
     atrace_session_phase,
@@ -39,7 +40,10 @@ class VisionRLVRWorkflow(RLVRWorkflow):
             enable_thinking,
         )
         if isinstance(processor, str):
-            processor = AutoProcessor.from_pretrained(processor)
+            path = processor
+            processor, _ = load_hf_processor_and_tokenizer(path)
+            if processor is None:
+                raise ValueError(f"Vision rollout requires a processor at {path}")
         self.processor = processor
 
     @staticmethod
@@ -127,9 +131,19 @@ class VisionRLVRWorkflow(RLVRWorkflow):
 
         processor_callable = cast(Callable[..., dict[str, Any]], self.processor)
 
+        is_ling = type(self.processor).__name__ == "BailingMM2Processor"
+
         def process_input() -> dict[str, Any]:
+            images = data["images"]
+            if is_ling:
+                # SGLang runs the release's image resize before the HF processor.
+                # Use the same two stages to keep patch counts and pixel values aligned.
+                content = [{"type": "image", "image": image} for image in images]
+                images, _, _ = self.processor.process_vision_info(
+                    [{"content": content}]
+                )
             return processor_callable(
-                images=data["images"],
+                images=images,
                 text=data["messages"],
                 padding=False,
                 return_tensors="pt",
@@ -160,6 +174,10 @@ class VisionRLVRWorkflow(RLVRWorkflow):
         mm_token_type_ids = token_types.tolist()[0] if token_types is not None else None
 
         byte_images = image2base64(data["images"])
+        if is_ling:
+            byte_images = [
+                "data:image/png;base64," + encoded for encoded in byte_images
+            ]
         req = ModelRequest(
             rid=uuid.uuid4().hex,
             input_ids=input_ids,

@@ -1298,6 +1298,14 @@ class PPOTrainer:
                 # Use versioned path for weight updates
                 new_version = global_step + 1
                 versioned_meta = self.weight_update_meta.with_version(new_version)
+                if (
+                    self._should_offload_rollout
+                    and versioned_meta.type == "disk"
+                    and self.rollout_alloc.backend == "sglang"
+                ):
+                    # The native disk loader writes into the existing weight
+                    # tensors. Restore their backing pages before that write.
+                    self.rollout.onload(tags=["weights"])
                 self._update_weights_and_publish_version(versioned_meta, new_version)
 
             if not self._is_v1_awex_colocate(config):
