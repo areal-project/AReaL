@@ -1,6 +1,6 @@
 # RFC: FP8 grouped GEMM for Archon MoE experts (issue #2118)
 
-Status: primitive implemented, H100-validated (expert forward integration pending)
+Status: implemented + integrated with lazy weight cache, H100-validated
 Branch: `feat/fp8-grouped-gemm`
 
 ## Background
@@ -82,9 +82,34 @@ Parity vs a dequantized fp32 per-expert matmul (relative L2):
 
 Test: `tests/experimental/archon/fp8/test_grouped_fp8_gemm.py`.
 
-Still pending: wiring into `GroupedExperts.forward` (quantize weights once /
-cache across updates, run `w1`, `w3`, SwiGLU, `w2`) and an end-to-end
-sync/launch benchmark.
+### Integration
+
+`_run_experts_fp8_grouped` (`grouped_experts.py`) runs
+`quantize_act -> grouped(w1), grouped(w3) -> SwiGLU -> quantize_act -> grouped(w2)`
+with `offs = cumsum(num_tokens_per_expert)` on-device (no `.tolist()`). It is wired
+into `enable_fp8_experts` (`archon/fp8.py`), using `indices_padding_wrapper` for the
+non-EP case (same alignment contract as the BF16 grouped path). Fallbacks:
+`AREAL_FP8_MOE_GROUPED=0` or missing Triton → per-expert loop.
+
+### Weight cache (per optimizer-step, lazy)
+
+Cached `(w_fp8, w_scale)` for `w1/w2/w3` are keyed by `_fp8_weight_version`:
+
+- recomputed lazily on the first forward after the version changes,
+- `ArchonEngine.optimizer_step` bumps the version after `optimizer.step()`,
+- otherwise reads the cache (resident between microbatches within a step).
+
+Validated on H100 (aligned tokens [128,256,128,384], E=4, dim=256, hidden=512):
+
+- grouped vs per-expert loop using the **same FP8 ops**: max abs diff `0.0`.
+- cache: same version reuses (stale by design); bumped version equals a fresh run.
+- informational FP8-vs-BF16 relative L2 on random data: ~6% (two matmuls + two
+  activation quantizations).
+
+Tests: `tests/experimental/archon/fp8/test_grouped_fp8_gemm.py` and
+`test_fp8_experts_grouped.py`.
+
+Still pending: end-to-end sync/launch benchmark and a checkpoint-load cache hook.
 
 ## Risks / follow-ups
 

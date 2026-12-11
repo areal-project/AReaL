@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import types
 
 import torch
@@ -98,10 +99,23 @@ def _patch_fp8_experts_forward(mod: nn.Module, use_triton: bool) -> None:
     """
     from areal.experimental.models.archon.moe.grouped_experts import (
         _run_experts_fp8_for_loop,
+        _run_experts_fp8_grouped,
     )
+    from areal.experimental.models.archon.moe.utils import indices_padding_wrapper
+
+    try:
+        import areal.experimental.models.archon.moe.grouped_fp8  # noqa: F401
+
+        grouped_available = True
+    except Exception:
+        grouped_available = False
+    use_grouped = grouped_available and os.environ.get("AREAL_FP8_MOE_GROUPED", "1") != "0"
 
     mod._fp8_use_triton = use_triton  # type: ignore[attr-defined]
     mod._fp8_block = _FP8_BLOCK  # type: ignore[attr-defined]
+    mod._fp8_use_grouped = use_grouped  # type: ignore[attr-defined]
+    mod._fp8_weight_cache = {}  # type: ignore[attr-defined]
+    mod._fp8_weight_version = 0  # type: ignore[attr-defined]
 
     def _fp8_expert_fwd(
         self: nn.Module,
@@ -109,6 +123,23 @@ def _patch_fp8_experts_forward(mod: nn.Module, use_triton: bool) -> None:
         num_tokens_per_expert: torch.Tensor,
     ) -> torch.Tensor:
         w1, w2, w3 = self._get_local_weights()
+        if getattr(self, "_fp8_use_grouped", False):
+            from torch.distributed.tensor import DTensor
+
+            cache = getattr(self, "_fp8_weight_cache", None)
+            version = getattr(self, "_fp8_weight_version", 0)
+
+            def _call(a, b, c, d, e):
+                return _run_experts_fp8_grouped(
+                    a, b, c, d, e, weight_cache=cache, weight_version=version
+                )
+
+            is_ep = isinstance(self.w1, DTensor) and "ep" in self.w1.device_mesh.mesh_dim_names
+            if not is_ep:
+                return indices_padding_wrapper(_call)(
+                    w1, w2, w3, x, num_tokens_per_expert
+                )
+            return _call(w1, w2, w3, x, num_tokens_per_expert)
         return _run_experts_fp8_for_loop(
             w1, w2, w3, x, num_tokens_per_expert, use_triton=self._fp8_use_triton
         )
