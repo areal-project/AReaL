@@ -79,6 +79,7 @@ class PolicyGradientReduction:
         loss_mask: torch.Tensor,
         *,
         denominator_mask: torch.Tensor | None = None,
+        denominator_override: torch.Tensor | None = None,
         cu_seqlens: torch.Tensor | None = None,
         unit_weights: torch.Tensor | None = None,
     ) -> torch.Tensor:
@@ -86,6 +87,15 @@ class PolicyGradientReduction:
         numerator_mask, denominator_mask = _resolve_masks(
             loss, loss_mask, loss_mask if denominator_mask is None else denominator_mask
         )
+        if denominator_override is not None:
+            if self.mode != "token-mean":
+                raise ValueError(
+                    "denominator_override is only supported for "
+                    f"loss_aggregation='token-mean', got {self.mode!r}."
+                )
+            numerator = torch.where(numerator_mask, loss, 0).sum()
+            denom = denominator_override.to(device=loss.device, dtype=loss.dtype)
+            return numerator / denom.clamp_min(1)
         if self.mode == "token-mean":
             numerator = torch.where(numerator_mask, loss, 0).sum()
             return numerator / denominator_mask.count_nonzero().clamp_min(1)

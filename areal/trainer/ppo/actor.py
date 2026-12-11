@@ -687,6 +687,8 @@ def grpo_loss_fn(
     sc_weight_fn=None,
     sc_band: tuple[float, float] | None = None,
     sc_metrics: dict | None = None,
+    record_stats: bool = True,
+    denominator_override: torch.Tensor | None = None,
 ):
     """Loss function for actor step, all inputs should be splitted into
     pipeline micro batches, returns loss and logging stats."""
@@ -708,7 +710,7 @@ def grpo_loss_fn(
         current_version=current_version,
     )
 
-    if prox_logp_method == PROX_LOGP_METHOD_REUSE:
+    if record_stats and prox_logp_method == PROX_LOGP_METHOD_REUSE:
         with stats_tracker.disable_scope():
             log_train_inference_stats(prox_logp, old_logp, denominator_mask)
 
@@ -753,6 +755,7 @@ def grpo_loss_fn(
             cu_seqlens=input_data.get("cu_seqlens"),
             pg_reduction=pg_reduction,
             denominator_mask=denominator_mask,
+            denominator_override=denominator_override,
             unit_weights=input_data.get("unit_weights"),
         )
     else:
@@ -771,6 +774,7 @@ def grpo_loss_fn(
             cu_seqlens=input_data.get("cu_seqlens"),
             pg_reduction=pg_reduction,
             denominator_mask=denominator_mask,
+            denominator_override=denominator_override,
             unit_weights=input_data.get("unit_weights"),
         )
 
@@ -931,6 +935,9 @@ def grpo_loss_fn(
                 "distill_loss_type must be 'reverse_kl' or 'mopd_pg', "
                 f"got {distill_loss_type!r}."
             )
+
+    if not record_stats:
+        return loss
 
     # Log training statistics
     stats_tracker.denominator(

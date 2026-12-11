@@ -994,6 +994,22 @@ class MegatronEngine(TrainEngine):
                 model_config.param_sync_func = model_config.param_sync_func[0]
         model_config.finalize_model_grads_func = finalize_model_grads
         self._mark_duplicated_params()
+        if self.mcore_config.enable_mtp_training:
+            from areal.engine.megatron_utils.mtp_tv import (
+                install_lazy_mtp_tv_asserts,
+                install_mtp_tv_wiring,
+            )
+
+            install_mtp_tv_wiring(
+                self.mcore_config,
+                temperature=self.config.temperature,
+            )
+            install_lazy_mtp_tv_asserts(self)
+        if self._chunked_lm_head_active():
+            self.logger.info(
+                "[MTP-CHUNKED] Active chunked_lm_head_size=%d",
+                self.mcore_config.chunked_lm_head_size,
+            )
         self._create_optimizer(ft_spec)
         self._set_optimizer_grad_scale_func()
         self._initialized = True
@@ -1426,19 +1442,55 @@ class MegatronEngine(TrainEngine):
             model.zero_grad_buffer()
 
     def optimizer_step(self):
+        mtp_abs_lr = getattr(self, "_mtp_absolute_lr", None)
+        if mtp_abs_lr is not None:
+            from areal.engine.megatron_utils.mtp_grad_clip import (
+                apply_mtp_absolute_lr,
+            )
+
+            apply_mtp_absolute_lr(
+                self.optimizer,
+                mtp_abs_lr,
+                self.mcore_config.mtp_weight_decay,
+            )
         with trace_scope("megatron_engine.step"):
             update_successful, grad_norm, _ = self.optimizer.step()
-        current_lr = self.optimizer.param_groups[0]["lr"]
+        policy_groups = [
+            g for g in self.optimizer.param_groups if not g.get("is_mtp", False)
+        ]
+        current_lr = (
+            policy_groups[0]["lr"]
+            if policy_groups
+            else self.optimizer.param_groups[0]["lr"]
+        )
 
-        return dict(
+        result = dict(
             update_successful=float(update_successful),
             grad_norm=float(grad_norm) if grad_norm is not None else float("nan"),
             lr=current_lr,
         )
+        if mtp_abs_lr is not None:
+            result["mtp_lr"] = float(mtp_abs_lr)
+        mtp_opt_stats = getattr(self.optimizer, "_areal_mtp_opt_stats", None)
+        if mtp_opt_stats:
+            for key, value in mtp_opt_stats.items():
+                result[key] = float(value)
+        return result
 
     def lr_scheduler_step(self):
         assert self.lr_scheduler is not None, "LR Scheduler is not initialized."
         self.lr_scheduler.step(1)
+        mtp_abs_lr = getattr(self, "_mtp_absolute_lr", None)
+        if mtp_abs_lr is not None:
+            from areal.engine.megatron_utils.mtp_grad_clip import (
+                apply_mtp_absolute_lr,
+            )
+
+            apply_mtp_absolute_lr(
+                self.optimizer,
+                mtp_abs_lr,
+                self.mcore_config.mtp_weight_decay,
+            )
 
     def forward_backward_batch(
         self,
@@ -1496,6 +1548,12 @@ class MegatronEngine(TrainEngine):
                 and not self.enable_tree_training
                 and is_pipeline_last_stage
             )
+            use_chunked_policy_lm_head = (
+                getattr(self.mcore_config, "chunked_lm_head_size", 0) > 0
+                and not self.config.is_critic
+                and not self.enable_tree_training
+                and is_pipeline_last_stage
+            )
             has_vision_inputs = any(
                 _is_multi_modal_payload_key(key) for key in mb_input.padded_mb
             )
@@ -1512,19 +1570,35 @@ class MegatronEngine(TrainEngine):
                     "THD is supported"
                 )
 
-            output = packed_context_parallel_forward(
-                model,
-                mb_input.padded_mb,
-                gather_cp_output=not cp_local,
-                is_vision_model=self.is_vision_model,
-                use_padded_seq=self.use_padded_seq,
-                use_model_packed_seq=self.use_model_packed_seq,
-                fp32_output=_float16_wrapper_fp32_output(
-                    self.mcore_config.enable_chunked_logits,
-                    self.dtype,
-                ),
-                return_hidden_states=use_chunked_lm_head,
-            )
+            mtp_bwd_ctx_token = None
+            if use_chunked_policy_lm_head and not forward_only:
+                from areal.engine.megatron_utils.mtp_tv import enter_mtp_chunked_bwd
+
+                mtp_bwd_ctx_token = enter_mtp_chunked_bwd()
+            try:
+                output = packed_context_parallel_forward(
+                    model,
+                    mb_input.padded_mb,
+                    gather_cp_output=not cp_local,
+                    is_vision_model=self.is_vision_model,
+                    use_padded_seq=self.use_padded_seq,
+                    use_model_packed_seq=self.use_model_packed_seq,
+                    fp32_output=(
+                        False
+                        if use_chunked_policy_lm_head
+                        else _float16_wrapper_fp32_output(
+                            self.mcore_config.enable_chunked_logits,
+                            self.dtype,
+                        )
+                    ),
+                    return_hidden_states=use_chunked_lm_head,
+                    bypass_output_layer=use_chunked_policy_lm_head,
+                )
+            finally:
+                if mtp_bwd_ctx_token is not None:
+                    from areal.engine.megatron_utils.mtp_tv import exit_mtp_chunked_bwd
+
+                    exit_mtp_chunked_bwd(mtp_bwd_ctx_token)
 
             if use_chunked_lm_head:
                 padded_lm_head = self.use_padded_seq and cu_seqlens is not None
@@ -1772,6 +1846,10 @@ class MegatronEngine(TrainEngine):
             )
             dist.all_reduce(metrics, group=mpu.get_pipeline_model_parallel_group())
             stats["mtp_loss"] = (metrics[0] / metrics[1].clamp(min=1)).item()
+            mtp_tv_diag = mtp_batch.get("mtp_tv_diag")
+            if mtp_tv_diag:
+                for key, value in mtp_tv_diag.items():
+                    stats[key] = float(value)
         return stats
 
     def _compute_loss_totals(
@@ -2552,7 +2630,38 @@ class MegatronEngine(TrainEngine):
             exp_avg_sq_dtype=getattr(torch, self.mcore_config.exp_avg_sq_dtype),
         )
 
-        self.optimizer = get_megatron_optimizer(mcore_opt_config, self.model)
+        self._mtp_absolute_lr: float | None = None
+        opt_extra_kwargs: dict[str, Any] = {}
+        if self.mcore_config.enable_mtp_training:
+            from areal.engine.megatron_utils.mtp_grad_clip import (
+                build_mtp_optimizer_kwargs,
+            )
+
+            self._mtp_absolute_lr = self.mcore_config.mtp_lr
+            if self._mtp_absolute_lr is not None:
+                opt_extra_kwargs = build_mtp_optimizer_kwargs(
+                    get_megatron_optimizer,
+                    mcore_opt_config,
+                    self.model,
+                    mtp_lr=self._mtp_absolute_lr,
+                    mtp_weight_decay=self.mcore_config.mtp_weight_decay,
+                )
+
+        self.optimizer = get_megatron_optimizer(
+            mcore_opt_config, self.model, **opt_extra_kwargs
+        )
+        if self.mcore_config.enable_mtp_training:
+            from areal.engine.megatron_utils.mtp_grad_clip import (
+                install_mtp_optimizer_patches,
+            )
+
+            install_mtp_optimizer_patches(
+                self.optimizer,
+                self.model,
+                grad_clip_mode=self.mcore_config.mtp_grad_clip_mode,
+                mtp_lr=self._mtp_absolute_lr,
+                mtp_weight_decay=self.mcore_config.mtp_weight_decay,
+            )
 
         warmup_steps_proportion = self.optimizer_config.warmup_steps_proportion
         warmup_steps = int(warmup_steps_proportion * ft_spec.total_train_steps)
@@ -2579,6 +2688,16 @@ class MegatronEngine(TrainEngine):
             wd_incr_style="constant",
         )
         self.lr_scheduler = lr_scheduler
+        if self._mtp_absolute_lr is not None:
+            from areal.engine.megatron_utils.mtp_grad_clip import (
+                apply_mtp_absolute_lr,
+            )
+
+            apply_mtp_absolute_lr(
+                self.optimizer,
+                self._mtp_absolute_lr,
+                self.mcore_config.mtp_weight_decay,
+            )
 
         # MegatronCheckpointManager now only support distributed optimizer which lora does not support
         if not self.lora_mode:
@@ -3629,6 +3748,368 @@ class MegatronEngine(TrainEngine):
 
         return mb_list
 
+    def _chunked_lm_head_active(self) -> bool:
+        return (
+            getattr(getattr(self, "mcore_config", None), "chunked_lm_head_size", 0) > 0
+            and not getattr(getattr(self, "config", None), "is_critic", False)
+            and not getattr(self, "enable_tree_training", False)
+        )
+
+    def _last_model_chunk(self):
+        return unwrap_to_gpt_model(self.model[-1])
+
+    @staticmethod
+    def _project_hidden_chunk(gpt_model, h_c: torch.Tensor) -> torch.Tensor:
+        output_layer = gpt_model.output_layer
+        if getattr(gpt_model, "share_embeddings_and_output_weights", False):
+            output_weight = gpt_model.shared_embedding_or_output_weight()
+        else:
+            output_weight = output_layer.weight
+        logit_scale = (
+            gpt_model.config.mup_output_mult
+            if getattr(gpt_model.config, "use_mup", False)
+            else 1.0
+        )
+        h_in = (
+            h_c.to(dtype=output_weight.dtype)
+            if output_weight is not None and h_c.dtype != output_weight.dtype
+            else h_c
+        )
+        # h_c is already gathered across sequence-parallel ranks by
+        # _bypass_main_output_layer; disable SP temporarily for this chunk call.
+        had_sp = bool(getattr(output_layer, "sequence_parallel", False))
+        if had_sp:
+            output_layer.sequence_parallel = False
+        try:
+            logits_c, _ = output_layer(h_in, weight=output_weight)
+        finally:
+            if had_sp:
+                output_layer.sequence_parallel = True
+        if logit_scale != 1.0:
+            logits_c = logits_c * logit_scale
+        return logits_c
+
+    @staticmethod
+    def _chunked_slice_inputs(
+        inputs: dict[str, Any],
+        start: int,
+        end: int,
+        total_len: int,
+    ) -> dict[str, Any]:
+        sliced: dict[str, Any] = {}
+        for key, value in inputs.items():
+            if key == "cu_seqlens":
+                continue
+            if isinstance(value, torch.Tensor):
+                if value.ndim == 1 and value.shape[0] == total_len:
+                    sliced[key] = value[start:end]
+                elif value.ndim >= 2 and value.shape[0] * value.shape[1] == total_len:
+                    flat = value.reshape(total_len, *value.shape[2:])
+                    sliced[key] = flat[start:end]
+                else:
+                    sliced[key] = value
+            else:
+                sliced[key] = value
+        return sliced
+
+    @staticmethod
+    def _call_loss_fn_chunked(
+        loss_fn: Callable[..., torch.Tensor],
+        logprobs: torch.Tensor,
+        entropy: torch.Tensor,
+        inputs: dict[str, Any],
+        *,
+        record_stats: bool,
+        denominator_override: torch.Tensor | None = None,
+        vocab_min_logits: torch.Tensor | None = None,
+        vocab_max_logits: torch.Tensor | None = None,
+        vocab_mean_logits: torch.Tensor | None = None,
+        vocab_norm_logits: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        import inspect
+
+        sig = inspect.signature(loss_fn)
+        params = sig.parameters
+        accepts_varkw = any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+        )
+        kwargs: dict[str, Any] = {}
+        if accepts_varkw or "vocab_min_logits" in params:
+            kwargs["vocab_min_logits"] = vocab_min_logits
+            kwargs["vocab_max_logits"] = vocab_max_logits
+            kwargs["vocab_mean_logits"] = vocab_mean_logits
+            kwargs["vocab_norm_logits"] = vocab_norm_logits
+        if accepts_varkw or "record_stats" in params:
+            kwargs["record_stats"] = record_stats
+        if denominator_override is not None and (
+            accepts_varkw or "denominator_override" in params
+        ):
+            kwargs["denominator_override"] = denominator_override
+        return loss_fn(logprobs, entropy, inputs, **kwargs)
+
+    @torch.no_grad()
+    def _chunked_lm_head_gather(
+        self,
+        hidden: torch.Tensor,
+        inputs: dict[str, Any],
+        *,
+        compute_entropy: bool = False,
+    ) -> (
+        torch.Tensor
+        | tuple[
+            torch.Tensor,
+            torch.Tensor,
+            torch.Tensor,
+            torch.Tensor,
+            torch.Tensor,
+            torch.Tensor,
+        ]
+    ):
+        """No-grad chunked projection for forward_batch / eval_batch (never materializes [L, V])."""
+        chunk_size = self.mcore_config.chunked_lm_head_size
+        gpt_model = self._last_model_chunk()
+        orig_leading = hidden.shape[:-1]
+        hidden_2d = hidden.reshape(-1, hidden.shape[-1])
+        total_len = hidden_2d.shape[0]
+
+        cp_local_labels = inputs.get("_cp_local_labels")
+        labels = (
+            cp_local_labels
+            if cp_local_labels is not None
+            else torch.roll(inputs["input_ids"], shifts=-1, dims=-1)
+        )
+        labels_1d = labels.reshape(-1)
+        tp_group = (
+            mpu.get_tensor_model_parallel_group()
+            if mpu.get_tensor_model_parallel_world_size() > 1
+            else None
+        )
+
+        lp_chunks: list[torch.Tensor] = []
+        en_chunks: list[torch.Tensor] = []
+        vmin_chunks: list[torch.Tensor] = []
+        vmax_chunks: list[torch.Tensor] = []
+        vmean_chunks: list[torch.Tensor] = []
+        vnorm_chunks: list[torch.Tensor] = []
+
+        for start in range(0, total_len, chunk_size):
+            end = min(start + chunk_size, total_len)
+            h_c = hidden_2d[start:end]
+            logits_c = self._project_hidden_chunk(gpt_model, h_c)
+            if compute_entropy:
+                vmin_chunks.append(logits_c.detach().min(-1).values.float())
+                vmax_chunks.append(logits_c.detach().max(-1).values.float())
+                vmean_chunks.append(logits_c.detach().mean(-1, dtype=torch.float32))
+                vnorm_chunks.append(
+                    torch.linalg.vector_norm(
+                        logits_c.detach(), dim=-1, dtype=torch.float32
+                    )
+                )
+                lp_c, en_c = gather_logprobs_entropy(
+                    logits_c,
+                    labels_1d[start:end],
+                    temperature=self.config.temperature,
+                    tp_group=tp_group,
+                    chunk_size=min(self.config.logprobs_chunk_size, chunk_size),
+                )
+                lp_chunks.append(lp_c)
+                en_chunks.append(en_c)
+            else:
+                lp_c = gather_logprobs(
+                    logits_c,
+                    labels_1d[start:end],
+                    temperature=self.config.temperature,
+                    tp_group=tp_group,
+                    chunk_size=min(self.config.logprobs_chunk_size, chunk_size),
+                )
+                lp_chunks.append(lp_c)
+            del logits_c
+
+        logprobs = torch.cat(lp_chunks, dim=0).reshape(orig_leading)
+        if not compute_entropy:
+            return logprobs
+        return (
+            logprobs,
+            torch.cat(en_chunks, dim=0).reshape(orig_leading),
+            torch.cat(vmin_chunks, dim=0).reshape(orig_leading),
+            torch.cat(vmax_chunks, dim=0).reshape(orig_leading),
+            torch.cat(vmean_chunks, dim=0).reshape(orig_leading),
+            torch.cat(vnorm_chunks, dim=0).reshape(orig_leading),
+        )
+
+    def _chunked_train_backward(
+        self,
+        hidden_unpad: torch.Tensor,
+        inputs: dict[str, Any],
+        loss_fn: Callable[..., torch.Tensor],
+        local_weight: torch.Tensor,
+        total_loss_weight: torch.Tensor | None,
+        loss_multiplier: float | torch.Tensor,
+        per_token_loss: bool,
+        token_count: torch.Tensor | None = None,
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+        """Three-stage manual backward (P1/P2/P3) with dual-root BPTT (policy + MTP).
+
+        P1: Keep ``hidden_unpad`` graph; detach a copy for chunked LM-head loop;
+            compute full microbatch ``full_denominator`` once.
+        P2: For each 1024-row chunk: project ``[c, V/TP]``, compute logprobs/entropy,
+            ``del logits_c`` BEFORE backward (prevents peak OOM), run
+            ``(loss_c * loss_scale).backward()``, collect ``h_c.grad``.
+        P3: Single dual-root ``torch.autograd.backward([hidden_unpad, mtp_root],
+            [hidden_grad, mtp_grads])`` followed by detached full-microbatch stats pass.
+        """
+        from areal.engine.megatron_utils.mtp_tv import pop_mtp_chunked_bwd
+
+        chunk_size = self.mcore_config.chunked_lm_head_size
+        gpt_model = self._last_model_chunk()
+        orig_leading = hidden_unpad.shape[:-1]
+        hidden_2d = hidden_unpad.reshape(-1, hidden_unpad.shape[-1])
+        total_len = hidden_2d.shape[0]
+        hidden_det = hidden_2d.detach()
+
+        cp_local_labels = inputs.get("_cp_local_labels")
+        labels = (
+            cp_local_labels
+            if cp_local_labels is not None
+            else torch.roll(inputs["input_ids"], shifts=-1, dims=-1)
+        )
+        labels_1d = labels.reshape(-1)
+        mask = inputs["loss_mask"]
+        full_denom = mask.bool().count_nonzero().clamp_min(1)
+
+        cp_size = mpu.get_context_parallel_world_size()
+        if per_token_loss:
+            loss_scale = local_weight.detach().float() * loss_multiplier / cp_size
+        else:
+            assert total_loss_weight is not None
+            loss_scale = local_weight / total_loss_weight * loss_multiplier
+
+        tp_group = (
+            mpu.get_tensor_model_parallel_group()
+            if mpu.get_tensor_model_parallel_world_size() > 1
+            else None
+        )
+
+        # If called under eval_batch (no grad enabled), run chunked gather + loss only.
+        if not torch.is_grad_enabled() or not hidden_unpad.requires_grad:
+            pop_mtp_chunked_bwd()
+            (
+                logprobs,
+                entropy,
+                vmin,
+                vmax,
+                vmean,
+                vnorm,
+            ) = self._chunked_lm_head_gather(hidden_unpad, inputs, compute_entropy=True)
+            loss = self._call_loss_fn_chunked(
+                loss_fn,
+                logprobs,
+                entropy,
+                inputs,
+                record_stats=True,
+                vocab_min_logits=vmin,
+                vocab_max_logits=vmax,
+                vocab_mean_logits=vmean,
+                vocab_norm_logits=vnorm,
+            )
+            if per_token_loss:
+                assert token_count is not None
+                return self._build_per_token_loss_output(
+                    loss, local_weight, loss_multiplier, token_count=token_count
+                )
+            return loss * loss_scale
+
+        chunk_grads: list[torch.Tensor] = []
+        chunk_losses: list[torch.Tensor] = []
+        all_lp: list[torch.Tensor] = []
+        all_en: list[torch.Tensor] = []
+        all_vmin: list[torch.Tensor] = []
+        all_vmax: list[torch.Tensor] = []
+        all_vmean: list[torch.Tensor] = []
+        all_vnorm: list[torch.Tensor] = []
+
+        # --- P2: per-chunk forward -> del logits -> immediate backward ---
+        for start in range(0, total_len, chunk_size):
+            end = min(start + chunk_size, total_len)
+            h_c = hidden_det[start:end].clone().requires_grad_(True)
+            logits_c = self._project_hidden_chunk(gpt_model, h_c)
+            all_vmin.append(logits_c.detach().min(-1).values.float())
+            all_vmax.append(logits_c.detach().max(-1).values.float())
+            all_vmean.append(logits_c.detach().mean(-1, dtype=torch.float32))
+            all_vnorm.append(
+                torch.linalg.vector_norm(logits_c.detach(), dim=-1, dtype=torch.float32)
+            )
+            lp_c, en_c = gather_logprobs_entropy(
+                logits_c,
+                labels_1d[start:end],
+                temperature=self.config.temperature,
+                tp_group=tp_group,
+                chunk_size=min(self.config.logprobs_chunk_size, chunk_size),
+            )
+            del logits_c  # Release [chunk, V/TP] before backward (OOM fix).
+
+            sliced_inputs = self._chunked_slice_inputs(inputs, start, end, total_len)
+            loss_c = self._call_loss_fn_chunked(
+                loss_fn,
+                lp_c,
+                en_c,
+                sliced_inputs,
+                record_stats=False,
+                denominator_override=full_denom,
+            )
+            scaled_c = loss_c * loss_scale
+            if scaled_c.requires_grad:
+                scaled_c.backward()
+            grad_c = h_c.grad.clone() if h_c.grad is not None else torch.zeros_like(h_c)
+            chunk_grads.append(grad_c)
+            chunk_losses.append(loss_c.detach())
+            all_lp.append(lp_c.detach())
+            all_en.append(en_c.detach())
+            del h_c
+
+        # --- P3: single dual-root backward (policy trunk + MTP BPTT) ---
+        hidden_grad = torch.cat(chunk_grads, dim=0).reshape(hidden_unpad.shape)
+        mtp_bwd = pop_mtp_chunked_bwd()
+        roots: list[torch.Tensor] = [hidden_unpad]
+        grad_tensors: list[torch.Tensor] = [hidden_grad]
+        if mtp_bwd is not None:
+            mtp_root, mtp_grads = mtp_bwd
+            if mtp_root is not None and mtp_root.requires_grad:
+                roots.append(mtp_root)
+                grad_tensors.append(mtp_grads)
+        torch.autograd.backward(roots, grad_tensors)
+
+        # Detached full-microbatch stats pass (preserves exact stats_tracker metrics).
+        with torch.no_grad():
+            self._call_loss_fn_chunked(
+                loss_fn,
+                torch.cat(all_lp, dim=0).reshape(orig_leading),
+                torch.cat(all_en, dim=0).reshape(orig_leading),
+                inputs,
+                record_stats=True,
+                vocab_min_logits=torch.cat(all_vmin, dim=0).reshape(orig_leading),
+                vocab_max_logits=torch.cat(all_vmax, dim=0).reshape(orig_leading),
+                vocab_mean_logits=torch.cat(all_vmean, dim=0).reshape(orig_leading),
+                vocab_norm_logits=torch.cat(all_vnorm, dim=0).reshape(orig_leading),
+            )
+
+        total_loss_val = torch.stack(chunk_losses).sum()
+        # Return a detached value attached to a 0-cost dummy leaf so Megatron's
+        # outer backward_step completes without double-backwarding the freed graph.
+        dummy_leaf = torch.zeros(
+            (),
+            dtype=total_loss_val.dtype,
+            device=total_loss_val.device,
+            requires_grad=True,
+        )
+        safe_loss = total_loss_val.detach() + dummy_leaf * 0.0
+        if per_token_loss:
+            assert token_count is not None
+            return self._build_per_token_loss_output(
+                safe_loss, local_weight, loss_multiplier, token_count=token_count
+            )
+        return safe_loss * loss_scale
+
     def _compute_logprobs_and_loss(
         self,
         output: torch.Tensor | ChunkedLMHeadOutput,
@@ -3639,10 +4120,19 @@ class MegatronEngine(TrainEngine):
         loss_multiplier: float | torch.Tensor = 1.0,
         per_token_loss: bool = False,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+        chunked_lm_head_active = (
+            getattr(getattr(self, "mcore_config", None), "chunked_lm_head_size", 0) > 0
+            and not getattr(getattr(self, "config", None), "is_critic", False)
+            and not getattr(self, "enable_tree_training", False)
+        )
         local_weight = loss_weight_fn(inputs)
         if per_token_loss:
             token_count = self._per_token_count(inputs, local_weight)
         if local_weight == 0:
+            if chunked_lm_head_active:
+                from areal.engine.megatron_utils.mtp_tv import pop_mtp_chunked_bwd
+
+                pop_mtp_chunked_bwd()
             connected_output = (
                 output.logprobs if isinstance(output, ChunkedLMHeadOutput) else output
             )
@@ -3694,6 +4184,19 @@ class MegatronEngine(TrainEngine):
                     chunk_size=self.config.logprobs_chunk_size,
                 )
             else:
+                if chunked_lm_head_active and not isinstance(
+                    output, ChunkedLMHeadOutput
+                ):
+                    return self._chunked_train_backward(
+                        output,
+                        inputs,
+                        loss_fn,
+                        local_weight,
+                        total_loss_weight,
+                        loss_multiplier,
+                        per_token_loss,
+                        token_count=token_count if per_token_loss else None,
+                    )
                 cp_padded_cu_seqlens = inputs.get("_cp_padded_cu_seqlens")
                 if isinstance(output, ChunkedLMHeadOutput):
                     (
@@ -3849,6 +4352,13 @@ class MegatronEngine(TrainEngine):
         if not self.config.is_critic:
             if isinstance(output, ChunkedLMHeadOutput):
                 return self._reassemble_cp_forward_scalars(output.logprobs, inputs)
+            if getattr(
+                getattr(self, "mcore_config", None), "chunked_lm_head_size", 0
+            ) > 0 and not getattr(self, "enable_tree_training", False):
+                logprobs = self._chunked_lm_head_gather(
+                    output, inputs, compute_entropy=False
+                )
+                return self._reassemble_cp_forward_scalars(logprobs, inputs)
             if self.enable_tree_training:
                 logprobs = _gather_packed_tree_logprobs(
                     output,

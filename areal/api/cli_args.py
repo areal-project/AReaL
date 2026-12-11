@@ -990,6 +990,14 @@ class MegatronEngineConfig:
             "text actor models without MTP; 0 disables it."
         },
     )
+    chunked_lm_head_size: int = field(
+        default=0,
+        metadata={
+            "help": "Row chunk size (e.g. 1024) for three-stage chunked LM Head "
+            "backward that works alongside enable_mtp_training=True and VLM inputs "
+            "without materializing full [S, V] policy logits. 0 disables it."
+        },
+    )
     enable_fp32_lm_head: bool = field(
         default=False,
         metadata={
@@ -1078,6 +1086,126 @@ class MegatronEngineConfig:
         metadata={"help": "Non-negative finite weight of the auxiliary MTP loss."},
     )
 
+    mtp_loss_type: str = field(
+        default="hard_ce",
+        metadata={
+            "help": "MTP draft-head training objective: 'hard_ce' (default token-ID "
+            "cross-entropy) or 'tv' (full-vocab streaming-LSE Total Variation "
+            "distillation aligned with rejection-sampling speculative decoding).",
+            "choices": ["hard_ce", "tv"],
+        },
+    )
+
+    mtp_tv_two_step_chain: bool = field(
+        default=False,
+        metadata={
+            "help": "When mtp_loss_type='tv', replay the shared MTP head a second "
+            "time on shifted token IDs and non-detached Pass-1 hidden states with "
+            "single-graph BPTT to train depth-2 draft predictions."
+        },
+    )
+
+    mtp_tv_topk: int = field(
+        default=64,
+        metadata={
+            "help": "Number of teacher top-K vocabulary entries tracked per token "
+            "for TV distillation."
+        },
+    )
+
+    mtp_tv_proj_chunk_size: int = field(
+        default=512,
+        metadata={
+            "help": "Row chunk size for teacher/student LM-head projection in TV "
+            "distillation."
+        },
+    )
+
+    mtp_tv_col_chunk_size: int = field(
+        default=16384,
+        metadata={
+            "help": "Column tile width for streaming FP32 log-sum-exp in TV "
+            "distillation."
+        },
+    )
+
+    mtp_tv_tau: float = field(
+        default=0.0,
+        metadata={
+            "help": "Sigmoid smoothing temperature for the TV indicator "
+            "1[q_j <= p_j]; 0.0 uses the exact hard step indicator."
+        },
+    )
+
+    mtp_tv_global_denom: bool = field(
+        default=True,
+        metadata={
+            "help": "Normalize teacher top-K probabilities by the exact full-vocab "
+            "global LSE denominator (True) rather than renormalizing inside top-K."
+        },
+    )
+
+    mtp_tv_fullvocab_teacher: bool = field(
+        default=True,
+        metadata={
+            "help": "Gather teacher top-K candidates across tensor-parallel ranks "
+            "within each row chunk to select the exact global top-K."
+        },
+    )
+
+    mtp_tv_use_teacher_cache: bool = field(
+        default=True,
+        metadata={
+            "help": "Cache computed teacher top-K distributions per chunk within "
+            "a microbatch."
+        },
+    )
+
+    mtp_tv_drain: bool = field(
+        default=False,
+        metadata={
+            "help": "Drain analytical TV gradients chunk-by-chunk via "
+            "torch.autograd.backward instead of accumulating a single inline "
+            "straight-through surrogate scalar."
+        },
+    )
+
+    mtp_tv_diagnostics: bool = field(
+        default=False,
+        metadata={
+            "help": "Collect additional TV diagnostics (truncation upper bound and "
+            "softmax-Jacobian zero row-sum check)."
+        },
+    )
+
+    mtp_grad_clip_mode: str = field(
+        default="global",
+        metadata={
+            "help": "Gradient clipping strategy when enable_mtp_training=True: "
+            "'global' (shared norm across policy and MTP) or 'grouped' (clip "
+            "policy and MTP parameter groups independently so large MTP gradients "
+            "do not suppress policy updates).",
+            "choices": ["global", "grouped"],
+        },
+    )
+
+    mtp_lr: float | None = field(
+        default=None,
+        metadata={
+            "help": "Optional absolute learning rate for the MTP draft head, "
+            "decoupled from actor.optimizer.lr and its LR scheduler via dedicated "
+            "optimizer param_groups."
+        },
+    )
+
+    mtp_weight_decay: float | None = field(
+        default=None,
+        metadata={
+            "help": "Optional independent weight decay for MTP draft head "
+            "param_groups when mtp_lr is set. None inherits actor.optimizer.weight_decay."
+        },
+    )
+
     vision_dp_when_cp: bool = field(
         default=False,
         metadata={
@@ -1103,6 +1231,15 @@ class MegatronEngineConfig:
                 "lm_head_loss_chunk_size must be non-negative, got "
                 f"{self.lm_head_loss_chunk_size}"
             )
+        if self.chunked_lm_head_size < 0:
+            raise ValueError(
+                "chunked_lm_head_size must be non-negative, got "
+                f"{self.chunked_lm_head_size}"
+            )
+        if self.chunked_lm_head_size > 0 and self.lm_head_loss_chunk_size > 0:
+            raise ValueError(
+                "chunked_lm_head_size and lm_head_loss_chunk_size are mutually exclusive"
+            )
         if self.lm_head_loss_chunk_size > 0 and not self.enable_chunked_logits:
             raise ValueError(
                 "lm_head_loss_chunk_size requires enable_chunked_logits=True"
@@ -1120,6 +1257,42 @@ class MegatronEngineConfig:
             or self.mtp_loss_scaling_factor < 0
         ):
             raise ValueError("mtp_loss_scaling_factor must be finite and non-negative")
+        if self.mtp_loss_type not in ("hard_ce", "tv"):
+            raise ValueError(
+                f"mtp_loss_type must be 'hard_ce' or 'tv', got {self.mtp_loss_type!r}"
+            )
+        if self.mtp_grad_clip_mode not in ("global", "grouped"):
+            raise ValueError(
+                "mtp_grad_clip_mode must be 'global' or 'grouped', got "
+                f"{self.mtp_grad_clip_mode!r}"
+            )
+        if self.mtp_tv_topk < 1:
+            raise ValueError(f"mtp_tv_topk must be >= 1, got {self.mtp_tv_topk}")
+        if self.mtp_tv_proj_chunk_size < 1:
+            raise ValueError(
+                f"mtp_tv_proj_chunk_size must be >= 1, got {self.mtp_tv_proj_chunk_size}"
+            )
+        if self.mtp_tv_col_chunk_size < 1:
+            raise ValueError(
+                f"mtp_tv_col_chunk_size must be >= 1, got {self.mtp_tv_col_chunk_size}"
+            )
+        if not math.isfinite(self.mtp_tv_tau) or self.mtp_tv_tau < 0:
+            raise ValueError(
+                f"mtp_tv_tau must be finite and non-negative, got {self.mtp_tv_tau}"
+            )
+        if self.mtp_lr is not None and (
+            not math.isfinite(self.mtp_lr) or self.mtp_lr < 0
+        ):
+            raise ValueError(
+                f"mtp_lr must be finite and non-negative, got {self.mtp_lr}"
+            )
+        if self.mtp_weight_decay is not None and (
+            not math.isfinite(self.mtp_weight_decay) or self.mtp_weight_decay < 0
+        ):
+            raise ValueError(
+                "mtp_weight_decay must be finite and non-negative, got "
+                f"{self.mtp_weight_decay}"
+            )
         if self.enable_mtp_training and self.bridge_type != "megatron-bridge":
             raise ValueError(
                 "enable_mtp_training requires bridge_type='megatron-bridge'"

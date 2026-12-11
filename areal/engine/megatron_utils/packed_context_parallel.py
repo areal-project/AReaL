@@ -38,6 +38,51 @@ def _hidden_states_output(model: torch.nn.Module, enabled: bool):
         language_model.post_process = original
 
 
+@contextmanager
+def _bypass_main_output_layer(model: torch.nn.Module, enabled: bool):
+    """Bypass main-model output_layer matmul while keeping post_process & MTP intact.
+
+    Used by ``chunked_lm_head_size > 0`` so ``GPTModel.forward`` still runs its
+    MTP block and ``process_mtp_loss`` (which reads ``output_layer.weight``
+    directly) without materializing the full ``[S, V/TP]`` policy logits tensor.
+    When sequence parallelism is enabled on ``output_layer``, gathers the hidden
+    states across the TP group so downstream repack/unpad see full ``[S, B, H]``.
+    """
+    if not enabled:
+        yield
+        return
+    language_model = _unwrap_language_model(model)
+    output_layer = getattr(language_model, "output_layer", None)
+    if output_layer is None:
+        yield
+        return
+
+    orig_forward = output_layer.forward
+    use_sp = bool(getattr(output_layer, "sequence_parallel", False))
+
+    def _identity_output_layer(input_, *args, **kwargs):
+        del args, kwargs
+        if use_sp:
+            from megatron.core import tensor_parallel
+
+            tp_group = getattr(output_layer, "tp_group", None)
+            try:
+                input_ = tensor_parallel.gather_from_sequence_parallel_region(
+                    input_, tensor_parallel_output_grad=True, group=tp_group
+                )
+            except TypeError:
+                input_ = tensor_parallel.gather_from_sequence_parallel_region(
+                    input_, tensor_parallel_output_grad=True
+                )
+        return input_, None
+
+    output_layer.forward = _identity_output_layer
+    try:
+        yield
+    finally:
+        output_layer.forward = orig_forward
+
+
 def preprocess_packed_seqs_context_parallel(
     input_ids: torch.Tensor,
     cu_seqlens: torch.Tensor,
@@ -449,6 +494,7 @@ def packed_context_parallel_forward(
     use_model_packed_seq: bool = False,
     fp32_output: bool | None = None,
     return_hidden_states: bool = False,
+    bypass_output_layer: bool = False,
 ):
     input_ids = input_["input_ids"]
     packed_num_tokens = input_ids.numel()
@@ -581,7 +627,10 @@ def packed_context_parallel_forward(
         }
         if fp32_output is not None:
             model_kwargs["fp32_output"] = fp32_output
-        with _hidden_states_output(model, return_hidden_states):
+        with (
+            _hidden_states_output(model, return_hidden_states),
+            _bypass_main_output_layer(model, bypass_output_layer),
+        ):
             output = model(**model_kwargs)
     except Exception as e:
         raise RuntimeError(
