@@ -28,6 +28,17 @@ tests/test_efficiency_shaping.py
   s_b6e91874cc6835::t_75a6bf2e07c592 52-53
   s_b6e91874cc6835::t_94e8ad13181fe5 1-10,23-28,33,39-51,63-68,70-147,149-150,152-169
   s_b6e91874cc6835::t_03596b980f13f4 170-192,253-258,260-261,263-264
+  s_b6e91874cc6835::t_70821a068ed088 196-198,240-242
+  s_b6e91874cc6835::t_172e68316e0c8c 69,193-195,199-239,243-250
+  s_b6e91874cc6835::t_cf3650f72ea27a 251-252
+tests/experimental/openai/test_arena_episode_reward.py
+  s_b6e91874cc6835::t_1e27cdcc5577ac 599,602-604
+  s_b6e91874cc6835::t_79266f13f12972 436
+  s_b6e91874cc6835::t_f43468029f3ae1 434,450,454
+areal/experimental/openai/finalization.py
+  s_b6e91874cc6835::t_a1e3184abb0467 78,88,113,115-117
+areal/experimental/openai/proxy/proxy_rollout_server.py
+  s_b6e91874cc6835::t_a1e3184abb0467 1929
 ---
 {
   "schema_version": "authorship/3.0.0",

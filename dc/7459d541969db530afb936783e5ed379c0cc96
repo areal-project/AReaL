@@ -1,7 +1,7 @@
 ---
 {
   "schema_version": "authorship/3.0.0",
-  "git_ai_version": "1.7.7",
+  "git_ai_version": "1.7.8",
   "base_commit_sha": "dc7459d541969db530afb936783e5ed379c0cc96",
   "prompts": {},
   "sessions": {
@@ -15,8 +15,7 @@
     }
   },
   "trace_turns": {
-    "t_1bca4034ca655f": 156,
-    "t_956d2337284d7e": 156,
-    "t_a8a2a655903454": 156
+    "t_3c108ba724a5ac": 178,
+    "t_d37586e4284ca6": 178
   }
 }

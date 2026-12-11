@@ -1,5 +1,7 @@
 areal/experimental/openai/finalization.py
   s_b6e91874cc6835::t_668ed31c83549d 5,16-20,86-90,95-109,112,116,122,125,137-139,141-142,145-151,155-156,158-162,165,175
+  s_b6e91874cc6835::t_5f08b2c946f4e3 95-98,104,112,122,125,141-142,145-151,155-156,158-162,165,175
+  s_b6e91874cc6835::t_6d975d8e5e10ce 16,99-103,105-109
 areal/experimental/openai/proxy/client_session.py
   s_b6e91874cc6835::t_5617d14383315e 207
 areal/experimental/openai/proxy/proxy_rollout_server.py
@@ -8,6 +10,9 @@ areal/experimental/openai/proxy/server.py
   s_b6e91874cc6835::t_ee07d16b16cea0 120
 areal/experimental/openai/proxy/workflow.py
   s_b6e91874cc6835::t_722955bd45de9f 19,924-931,933-934
+  s_b6e91874cc6835::t_5f08b2c946f4e3 924-926,931,933-934
+  s_b6e91874cc6835::t_6d975d8e5e10ce 927-930
+  s_b6e91874cc6835::t_566b9060517d47 19
 examples/swe/rl/qwen38_27b/README.md
   s_b6e91874cc6835::t_98722d06e8431a 87-106
 examples/swe/rl/qwen38_27b/train.sbatch
@@ -22,6 +27,10 @@ examples/swe/rollout_efficiency_zh.md
   s_b6e91874cc6835::t_9a5366487ba5e9 1-78
 tests/experimental/openai/test_arena_episode_reward.py
   s_b6e91874cc6835::t_93d035a1e2267c 13,34,462-468,582-585,588,590-591,593-611,616-624,632-767,769-821
+  s_b6e91874cc6835::t_7a7a02e28df931 34,583-584,588,606-611,640-642,665-677,682,687-697,701-727,731-732,736-738,743-751,756,758,760
+  s_b6e91874cc6835::t_6d975d8e5e10ce 757
+  s_b6e91874cc6835::t_495eae52d6addc 683-684,686,698-700,728-730,733-735,740-742,752-755
+  s_b6e91874cc6835::t_a82e73f2377c00 768-769
 tests/test_arena_efficiency_recipe.py
   s_b6e91874cc6835::t_67cff29c9773d9 1-219
 tests/test_qwen27_arena_cleanup.py
