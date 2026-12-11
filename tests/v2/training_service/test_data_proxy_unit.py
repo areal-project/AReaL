@@ -149,7 +149,7 @@ class _FakeDispatcher:
         self.dispatch_calls: list[dict[str, Any]] = []
 
     def dispatch(
-        self, path: str, *, pad_eval_batch: bool = False
+        self, path: str, *, pad_eval_batch: bool = False, default_group_size: int = 1
     ) -> _FakeDispatchRequest:
         return _FakeDispatchRequest(self, path, pad_eval_batch=pad_eval_batch)
 
