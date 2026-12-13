@@ -1,0 +1,64 @@
+examples/swe/rl/qwen38_27b/README.md
+  s_b6e91874cc6835::t_8ab6beb0ebf35b 83
+  s_b6e91874cc6835::t_81ba7a6039fea2 84-87
+areal/experimental/openai/proxy/workflow.py
+  s_b6e91874cc6835::t_b576ffdca52846 42-46,964-986
+tests/experimental/openai/test_arena_episode_reward.py
+  s_b6e91874cc6835::t_4068c741d2a710 844-848
+  s_b6e91874cc6835::t_53cb7e1a33eee2 771-802,804-843,849-877
+  s_b6e91874cc6835::t_fb319fc78d79b0 770,803
+examples/swe/rl/qwen38_27b/qwen27_train_rl.py
+  s_b6e91874cc6835::t_fddb61e267889e 3,5,29-38,40-42
+  s_b6e91874cc6835::t_c93b224113317f 39
+examples/swe/rollout_efficiency_zh.md
+  s_b6e91874cc6835::t_8ab6beb0ebf35b 51-52
+  s_b6e91874cc6835::t_73556d882c5b6e 53
+tests/test_arena_efficiency_recipe.py
+  s_b6e91874cc6835::t_fd8f057a6c37e0 5,135,147-151,158-160,179
+  s_b6e91874cc6835::t_df14881fa0de7f 62-67,72
+areal/infra/remote_inf_engine.py
+  s_b6e91874cc6835::t_df14881fa0de7f 136-139,160
+  s_b6e91874cc6835::t_b576ffdca52846 185-186,191-192,196,280-284
+  s_b6e91874cc6835::t_544999b26fb285 187-190
+tests/test_qwen27_arena_cleanup.py
+  s_b6e91874cc6835::t_fd8f057a6c37e0 2,9,13-17,39-40,49,114,117,123-133,135-138,140,142-157
+  s_b6e91874cc6835::t_4085123e7ccded 139,141
+  s_b6e91874cc6835::t_730d6090654747 134
+areal/experimental/openai/types.py
+  s_b6e91874cc6835::t_b576ffdca52846 18-19,365,367-368,370,378-379,400,456
+examples/swe/qwen38_flash_next/train_rl.py
+  s_b6e91874cc6835::t_fddb61e267889e 7,220-225,267-268
+examples/swe/rl/qwen38_27b/train.sbatch
+  s_b6e91874cc6835::t_4085123e7ccded 200
+  s_b6e91874cc6835::t_fddb61e267889e 61-70,99-109,199,203,205-206,210-217,251,272
+examples/swe/rollout_efficiency.md
+  s_b6e91874cc6835::t_8ab6beb0ebf35b 60-61
+  s_b6e91874cc6835::t_b84a378494eff7 62-63
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "d45267251f1c63eea52b530f56517a531edd75f5",
+  "prompts": {},
+  "sessions": {
+    "s_b6e91874cc6835": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a12f64-6fa9-7d40-99c2-67c53ed9c724",
+        "model": "gpt-6.2-sol"
+      },
+      "human_author": "Xujie Shen <shenxujie.sxj@antgroup.com>"
+    }
+  },
+  "trace_turns": {
+    "t_4068c741d2a710": 190,
+    "t_4085123e7ccded": 190,
+    "t_53cb7e1a33eee2": 190,
+    "t_544999b26fb285": 190,
+    "t_8ab6beb0ebf35b": 190,
+    "t_b576ffdca52846": 190,
+    "t_df14881fa0de7f": 190,
+    "t_fd8f057a6c37e0": 190,
+    "t_fddb61e267889e": 190
+  }
+}
