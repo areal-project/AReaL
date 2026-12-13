@@ -144,10 +144,15 @@ def sqrt(a: float) -> float:
 
 
 class MathToolAgent:
-    def __init__(self, **kwargs):
+    def __init__(self, max_turns: int | None = None, **kwargs):
+        self.max_turns = max_turns
         self.kwargs = kwargs.copy()
+        # `max_tokens` is the prompt + completion budget. ModelSettings.max_tokens
+        # is the per-call output cap, so it takes `max_completion_tokens`.
         self.kwargs.pop("max_tokens", None)
-        self.kwargs.pop("max_turns", None)
+        max_completion_tokens = self.kwargs.pop("max_completion_tokens", None)
+        if max_completion_tokens is not None:
+            self.kwargs["max_tokens"] = max_completion_tokens
         self._reward_fn = AsyncRewardWrapper(math_reward_fn)
 
     async def run(self, data: dict, **extra_kwargs):
@@ -177,8 +182,11 @@ class MathToolAgent:
             ],
         )
         session = SQLiteSession("math")
+        run_kwargs = {}
+        if self.max_turns is not None:
+            run_kwargs["max_turns"] = self.max_turns
         result = await OpenAIRunner.run(
-            agent, input=content, session=session, run_config=run_config
+            agent, input=content, session=session, run_config=run_config, **run_kwargs
         )
 
         return await self._reward_fn(

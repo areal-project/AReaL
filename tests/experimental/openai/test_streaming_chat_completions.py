@@ -14,7 +14,7 @@ import json
 import sys
 import threading
 from types import SimpleNamespace
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, create_autospec
 
 import pytest
 from openai import AsyncOpenAI
@@ -82,6 +82,7 @@ def qwen_reasoning_parser(monkeypatch):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("validate_response", [False, True])
 @pytest.mark.parametrize(
     "text,force_reasoning,expected_reasoning,expected_content,has_tool",
     [
@@ -110,6 +111,7 @@ def qwen_reasoning_parser(monkeypatch):
 async def test_create_preserves_reasoning_tools_and_cache(
     qwen_reasoning_parser,
     stream,
+    validate_response,
     text,
     force_reasoning,
     expected_reasoning,
@@ -138,6 +140,7 @@ async def test_create_preserves_reasoning_tools_and_cache(
         api_key="test",
         tool_call_parser="qwen3_coder",
         reasoning_parser="qwen3",
+        **({} if validate_response else {"response_validator": None}),
     )
     tools = [
         {
@@ -212,12 +215,106 @@ async def test_create_preserves_reasoning_tools_and_cache(
                 message.model_dump(exclude_none=True),
                 {"role": "user", "content": "continue"},
             ],
+            tools=tools if has_tool else [],
             max_tokens=32,
             extra_body={"chat_template_kwargs": {"enable_thinking": force_reasoning}},
         )
         assert client.get_interaction(followup.id).parent is interaction
+        parsed = client.get_interaction(followup.id).metadata["response_parse"]
+        assert parsed["has_content"] == bool(expected_content)
+        assert parsed["has_tool_calls"] == has_tool
+        client.set_last_reward(3.0)
+        exported = client.export_interactions(style="individual")
+        leaf = exported[followup.id]
+        invalid_response = validate_response and not expected_content and not has_tool
+        assert leaf.reward == (0.0 if invalid_response else 3.0)
+        if invalid_response:
+            assert (
+                leaf.metadata["reward_validation_error"] == "empty_assistant_response"
+            )
+            assert leaf.metadata["reward_before_response_validation"] == 3.0
+        else:
+            assert "reward_validation_error" not in leaf.metadata
     finally:
         await client.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("output_tokens", [[2], [2, 0]])
+async def test_create_eos_only_preserves_empty_completion_and_raw_cache(
+    stream, output_tokens
+):
+    tokenizer = MagicMock(eos_token_id=2, pad_token_id=0)
+    tokenizer.apply_chat_template.return_value = {"input_ids": [1]}
+    tokenizer.decode.side_effect = lambda tokens: "" if not tokens else "unexpected"
+
+    class Engine:
+        async def agenerate(self, request):
+            return ModelResponse(
+                input_tokens=request.input_ids,
+                output_tokens=output_tokens.copy(),
+                output_logprobs=[-0.1] * len(output_tokens),
+                output_versions=[0] * len(output_tokens),
+                stop_reason="stop",
+                tokenizer=request.tokenizer,
+            )
+
+    client = ArealOpenAI(engine=Engine(), tokenizer=tokenizer, api_key="test")
+    try:
+        result = await client.chat.completions.create(
+            model="test-model",
+            messages=[{"role": "user", "content": "inspect"}],
+            stream=stream,
+            max_tokens=32,
+        )
+        interaction = next(iter(client._cache.values()))
+        message = interaction.completion.choices[0].message
+        assert message.content == ""
+        assert interaction.completion.choices[0].finish_reason == "stop"
+        assert interaction.completion.usage.completion_tokens == len(output_tokens)
+        assert interaction.model_response.output_tokens == output_tokens
+        assert interaction.model_response.output_logprobs == [-0.1] * len(output_tokens)
+        assert interaction.model_response.output_versions == [0] * len(output_tokens)
+        if stream:
+            chunks = [chunk async for chunk in result]
+            assert all(not chunk.choices[0].delta.content for chunk in chunks)
+            assert chunks[-1].choices[0].finish_reason == "stop"
+        else:
+            assert result == interaction.completion
+
+        followup = await client.chat.completions.create(
+            model="test-model",
+            messages=[
+                {"role": "user", "content": "inspect"},
+                message.model_dump(exclude_none=True),
+                {"role": "user", "content": "continue"},
+            ],
+            max_tokens=32,
+        )
+        assert client.get_interaction(followup.id).parent is interaction
+    finally:
+        await client.close()
+
+
+def test_model_response_stop_without_stop_token_still_raises():
+    response = ModelResponse(
+        output_tokens=[3],
+        tokenizer=MagicMock(eos_token_id=2, pad_token_id=0),
+        stop_reason="stop",
+    )
+    with pytest.raises(ValueError, match="does not end with eos or pad"):
+        _ = response.output_tokens_without_stop
+
+
+@pytest.mark.parametrize("stop_reason", ["length", "abort"])
+def test_model_response_length_or_abort_preserves_unstripped_tokens(stop_reason):
+    response = ModelResponse(
+        output_tokens=[2, 0],
+        tokenizer=MagicMock(eos_token_id=2, pad_token_id=0),
+        stop_reason=stop_reason,
+    )
+    assert response.output_tokens_without_stop == [2, 0]
 
 
 @pytest.mark.asyncio
@@ -268,6 +365,7 @@ async def test_areal_stream_reasoning_only_is_not_empty():
 def _reset_server_globals(monkeypatch):
     """Reset all module-level globals before each test."""
     monkeypatch.setattr(srv, "_session_cache", {})
+    monkeypatch.setattr(srv, "_session_invalid_tool_errors", {})
     monkeypatch.setattr(srv, "_api_key_to_session", {})
     monkeypatch.setattr(srv, "_session_to_api_key", {})
     monkeypatch.setattr(srv, "_capacity", 0)
@@ -567,6 +665,68 @@ class TestChatCompletionsEndpoint:
         release_generation.set()
         remaining = [chunk async for chunk in iterator]
         assert remaining[-1] == "data: [DONE]\n\n"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("disconnect", [False, True])
+    async def test_paused_stream_defers_generation_until_resume(
+        self, monkeypatch, _mock_openai_client, disconnect
+    ):
+        engine = MagicMock()
+        engine.config.agent.chat_template_kwargs = {}
+        monkeypatch.setattr(srv, "_engine", engine)
+        monkeypatch.setattr(srv, "_resume_streams", None)
+        monkeypatch.setattr(srv, "_STREAM_HEARTBEAT_INTERVAL_SECONDS", 0.01)
+        monkeypatch.setattr(srv, "_capacity", 1)
+        create = create_autospec(_fake_create, side_effect=_fake_create)
+        monkeypatch.setattr(srv._openai_client.chat.completions, "create", create)
+
+        async with _client() as client:
+            session = await client.post(
+                "/rl/start_session",
+                headers=_admin_headers(),
+                json={"task_id": "paused"},
+            )
+            session.raise_for_status()
+            # The colocated trainer pauses before PPO and again before weight sync.
+            for _ in range(2):
+                (
+                    await client.post("/call", json={"method": "pause"})
+                ).raise_for_status()
+            response = await srv.chat_completions(
+                {
+                    "messages": [{"role": "user", "content": "hi"}],
+                    "model": "test",
+                    "stream": True,
+                },
+                session_id=session.json()["session_id"],
+            )
+            assert response.status_code == 200
+            iterator = response.body_iterator
+            prelude = json.loads((await anext(iterator)).removeprefix("data: "))
+            assert prelude["choices"][0]["delta"] == {
+                "role": "assistant",
+                "content": "",
+            }
+            for _ in range(2):
+                assert await asyncio.wait_for(anext(iterator), 1) == ": ping\n\n"
+                create.assert_not_awaited()
+            if disconnect:
+                await iterator.aclose()
+            (await client.post("/call", json={"method": "resume"})).raise_for_status()
+            if disconnect:
+                create.assert_not_awaited()
+            else:
+                events = [event async for event in iterator]
+                assert events[-1] == "data: [DONE]\n\n"
+                chunks = [
+                    json.loads(e.removeprefix("data: "))
+                    for e in events[:-1]
+                    if e.startswith("data: ")
+                ]
+                assert [c["choices"][0]["delta"]["content"] for c in chunks] == [
+                    "hello"
+                ]
+                create.assert_awaited_once()
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("path", ["/chat/completions", "/v1/chat/completions"])

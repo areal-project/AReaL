@@ -1,12 +1,59 @@
 # SPDX-License-Identifier: Apache-2.0
 
+from types import SimpleNamespace
 from unittest.mock import MagicMock, call
 
 import pytest
 import torch
 
-from areal.v2.weight_update import nccl_group
-from areal.v2.weight_update.awex import fsdp_adapter, megatron_adapter, sglang_adapter
+from areal.engine.awex.adapters import fsdp_adapter, megatron_adapter, sglang_adapter
+from areal.engine.awex.transport import nccl_group
+
+
+@pytest.mark.parametrize(
+    ("torch_version", "expected_param"),
+    [
+        ("2.5.1+cu124", "pg_options"),
+        ("2.6.0+cu124", "backend_options"),
+        ("2.13.0+cu130", "backend_options"),
+    ],
+)
+def test_init_custom_process_group_selects_options_param_by_torch_version(
+    monkeypatch, torch_version, expected_param
+):
+    """Compare Torch versions semantically so 2.13+ still passes backend_options."""
+    import torch.distributed.distributed_c10d as c10d
+
+    fake_pg = MagicMock(name="custom_pg")
+    fake_store = MagicMock(name="store")
+    sentinel_options = MagicMock(name="options")
+    captured_kwargs = {}
+
+    def fake_new_pg_helper(*args, **kwargs):
+        captured_kwargs.update(kwargs)
+        return fake_pg, None
+
+    fake_world = SimpleNamespace(pg_group_ranks={})
+    monkeypatch.setattr(nccl_group.torch, "__version__", torch_version)
+    monkeypatch.setattr(c10d, "_new_process_group_helper", fake_new_pg_helper)
+    monkeypatch.setattr(c10d, "_world", fake_world)
+
+    pg = nccl_group.init_custom_process_group(
+        backend="gloo",
+        world_size=2,
+        rank=0,
+        store=fake_store,
+        group_name="awex_test",
+        pg_options=sentinel_options,
+    )
+
+    assert pg is fake_pg
+    assert captured_kwargs[expected_param] is sentinel_options
+    other_param = (
+        "pg_options" if expected_param == "backend_options" else "backend_options"
+    )
+    assert other_param not in captured_kwargs
+    assert fake_world.pg_group_ranks[fake_pg] == {0: 0, 1: 1}
 
 
 def test_setup_batch_isend_irecv_uses_sidecar_for_final_barrier(monkeypatch):
@@ -247,10 +294,12 @@ def test_awex_adapters_use_sidecar_for_setup_barrier(adapter_cls, module, monkey
         ),
     ],
 )
+@pytest.mark.parametrize("use_group", [False, True])
 def test_awex_adapters_use_sidecar_for_completion_barrier(
-    adapter_cls, module, build_ops_name, monkeypatch
+    adapter_cls, module, build_ops_name, use_group, monkeypatch
 ):
-    """Payload ops stay on NCCL while the completion barrier uses Gloo."""
+    """Payload transfer completes before the Gloo completion barrier."""
+    monkeypatch.setenv("DTE_DELTA_TRANSFER", "0")
     adapter = adapter_cls(MagicMock())
     payload_group = MagicMock(name="nccl_group")
     sidecar_group = MagicMock(name="gloo_group")
@@ -259,19 +308,42 @@ def test_awex_adapters_use_sidecar_for_completion_barrier(
     adapter._weights_update_group_gloo = sidecar_group
     adapter._transfer_rank = 0
     adapter.get_local_shard_parameters = MagicMock(return_value={})
-    monkeypatch.setattr(module, build_ops_name, lambda *args, **kwargs: ([], [], None))
-    monkeypatch.setattr(module, "batch_send_recv", MagicMock())
-    barrier = MagicMock()
+    ops = [
+        MagicMock(
+            name="payload_op",
+            peer=0,
+            tensor=torch.empty(0, dtype=torch.float32),
+        )
+    ]
+    plan_op = MagicMock()
+    plan_op.recv_shard_meta.dtype = torch.float32
+    adapter._transfer_plan.operations = {0: [plan_op]}
+    monkeypatch.setattr(module, build_ops_name, lambda *args, **kwargs: (ops, [], None))
+    monkeypatch.setattr(module, "awex_wu_use_group", lambda: use_group)
+    events = []
+    transfer = MagicMock(side_effect=lambda **kwargs: events.append("transfer"))
+    monkeypatch.setattr(module, "batch_send_recv", transfer)
+    if module is sglang_adapter:
+        monkeypatch.setattr(module, "current_platform", MagicMock())
+    barrier = MagicMock(side_effect=lambda **kwargs: events.append("barrier"))
     distributed = getattr(module, "dist", module.torch.distributed)
     monkeypatch.setattr(distributed, "barrier", barrier)
 
     adapter.execute_weight_update(version=1)
 
+    transfer.assert_called_once_with(
+        send_ops=ops if build_ops_name == "nccl_build_send_ops" else [],
+        recv_ops=ops if build_ops_name == "nccl_build_recv_ops" else [],
+        blocking=True,
+        use_group=use_group,
+    )
     barrier.assert_called_once_with(group=sidecar_group)
+    assert events == ["transfer", "barrier"]
 
 
 def test_sglang_synchronizes_weight_copies_before_gloo_barrier(monkeypatch):
     """The success barrier runs only after inference weights reach the device."""
+    monkeypatch.setenv("DTE_DELTA_TRANSFER", "0")
     adapter = sglang_adapter.AwexSGLangAdapter(MagicMock())
     adapter._transfer_plan = MagicMock()
     adapter._weights_update_group = MagicMock(name="nccl_group")
@@ -282,13 +354,16 @@ def test_sglang_synchronizes_weight_copies_before_gloo_barrier(monkeypatch):
     events = []
     original = MagicMock()
     contiguous = MagicMock()
+    recv_ops = [MagicMock(name="recv_op")]
     original.copy_.side_effect = lambda value: events.append("copy")
     monkeypatch.setattr(
         sglang_adapter,
         "nccl_build_recv_ops",
-        lambda *args, **kwargs: ([], [(original, contiguous)], None),
+        lambda *args, **kwargs: (recv_ops, [(original, contiguous)], None),
     )
-    monkeypatch.setattr(sglang_adapter, "batch_send_recv", MagicMock())
+    monkeypatch.setattr(sglang_adapter, "awex_wu_use_group", lambda: True)
+    transfer = MagicMock(side_effect=lambda **kwargs: events.append("transfer"))
+    monkeypatch.setattr(sglang_adapter, "batch_send_recv", transfer)
     platform = MagicMock()
     platform.synchronize.side_effect = lambda: events.append("synchronize")
     monkeypatch.setattr(sglang_adapter, "current_platform", platform, raising=False)
@@ -300,8 +375,11 @@ def test_sglang_synchronizes_weight_copies_before_gloo_barrier(monkeypatch):
 
     adapter.execute_weight_update(version=1)
 
+    transfer.assert_called_once_with(
+        send_ops=[], recv_ops=recv_ops, blocking=True, use_group=True
+    )
     original.copy_.assert_called_once_with(contiguous)
-    assert events == ["copy", "synchronize", "barrier"]
+    assert events == ["transfer", "copy", "synchronize", "barrier"]
 
 
 @pytest.mark.parametrize(

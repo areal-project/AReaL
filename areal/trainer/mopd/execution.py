@@ -25,15 +25,23 @@ class MOPDExecutionPlan:
         if config.mopd is None:
             return None
         requires_rl = config.mopd.loss.rl_coefficient > 0
-        requires_distillation_filter = (
-            config.mopd.loss.distillation_coefficient > 0
-            and (
+        distillation_enabled = config.mopd.loss.distillation_coefficient > 0
+        if distillation_enabled and config.actor.losses:
+            from areal.trainer.ppo.loss import ActorLoss
+            from areal.trainer.ppo.loss_functions import mopd_loss
+
+            requires_distillation_filter = any(
+                term.function.func is mopd_loss
+                and term.function.keywords["rejection_sampling"] is not None
+                for term in ActorLoss(config.actor).terms
+            )
+        else:
+            requires_distillation_filter = distillation_enabled and (
                 config.actor.m2_threshold is not None
                 or config.actor.rejection_sampling is not None
             )
-        )
         return cls(
-            requires_teacher_scoring=(config.mopd.loss.distillation_coefficient > 0),
+            requires_teacher_scoring=distillation_enabled,
             requires_rl=requires_rl,
             requires_critic=requires_rl and config.critic is not None,
             requires_ref=(

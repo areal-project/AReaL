@@ -425,10 +425,13 @@ def test_select_results_is_arrival_ordered_and_shuffled_by_default(monkeypatch):
 
 def test_wait_results_selects_completed_tasks_when_deterministic():
     dispatcher = object.__new__(BatchTaskDispatcher)
+    dispatcher.consume_result = lambda result: result
     dispatcher.deterministic_order = True
     dispatcher.terminal_error_fn = None
+    dispatcher.health_check = None
     dispatcher._result_cv = threading.Condition()
     dispatcher._active_task_ids = {0, 1, 2}
+    dispatcher._task_callbacks = {task_id: "callback" for task_id in range(3)}
     dispatcher._pending_results = {
         1: _FakeTimedResult(task_id=1, create_time=1.0, data="one"),
         2: _FakeTimedResult(task_id=2, create_time=2.0, data="two"),
@@ -440,14 +443,18 @@ def test_wait_results_selects_completed_tasks_when_deterministic():
     assert results == ["one", "two"]
     assert dispatcher._pending_results == {}
     assert dispatcher._active_task_ids == {0}
+    assert dispatcher._task_callbacks == {0: "callback"}
 
 
 def test_wait_for_task_removes_result_before_deterministic_batch_selection():
     dispatcher = object.__new__(BatchTaskDispatcher)
+    dispatcher.consume_result = lambda result: result
     dispatcher.deterministic_order = True
     dispatcher.terminal_error_fn = None
+    dispatcher.health_check = None
     dispatcher._result_cv = threading.Condition()
     dispatcher._active_task_ids = {0, 1, 2}
+    dispatcher._task_callbacks = {task_id: "callback" for task_id in range(3)}
     dispatcher._pending_results = {
         task_id: _FakeTimedResult(task_id, float(task_id), str(task_id))
         for task_id in range(3)
@@ -455,7 +462,9 @@ def test_wait_for_task_removes_result_before_deterministic_batch_selection():
     dispatcher._check_thread_exception = lambda: None
 
     assert dispatcher.wait_for_task(1, timeout=0) == "1"
+    assert dispatcher._task_callbacks == {0: "callback", 2: "callback"}
     assert dispatcher.wait_results(2, timeout=0) == ["0", "2"]
+    assert not dispatcher._task_callbacks
 
 
 def test_responses_and_completions_both_accept_seed():
@@ -469,3 +478,77 @@ def test_responses_and_completions_both_accept_seed():
     for cls in (AsyncCompletionsWithReward, AsyncResponsesWithReward):
         params = inspect.signature(cls.create).parameters
         assert "seed" in params, f"{cls.__name__}.create is missing a seed parameter"
+
+
+@pytest.mark.asyncio
+async def test_proxy_sampling_seed_stream_survives_new_recovery_attempts(monkeypatch):
+    from unittest.mock import AsyncMock
+
+    from fastapi import BackgroundTasks
+
+    from areal.experimental.openai.proxy import client_session
+    from areal.experimental.openai.proxy.workflow import OpenAIProxyWorkflow
+
+    server = proxy_rollout_server
+    for name in (
+        "_session_cache",
+        "_retired_groups",
+        "_api_key_to_session",
+        "_session_to_api_key",
+    ):
+        monkeypatch.setattr(server, name, {})
+    monkeypatch.setattr(
+        server, "_processor_cache_registry", type(server._processor_cache_registry)()
+    )
+    monkeypatch.setattr(server, "_capacity", 10)
+    monkeypatch.setattr(server, "_deterministic_sampling", True)
+    monkeypatch.setattr(server, "_openai_client", object())
+    monkeypatch.setattr(workflow_context, "get_aiohttp_session", AsyncMock())
+    workflow = OpenAIProxyWorkflow(
+        mode="inline", agent=SimpleNamespace(run=AsyncMock())
+    )
+    monkeypatch.setattr(workflow, "_grant_capacity", AsyncMock())
+
+    class SessionOpened(Exception):
+        pass
+
+    async def open_session(session, url, payload, headers):
+        background_tasks = BackgroundTasks()
+        response = await server.start_session(payload, background_tasks)
+        await background_tasks()
+        # Stop after allocation. Exercise the generation path below on this session.
+        raise SessionOpened(response.session_id)
+
+    monkeypatch.setattr(client_session, "_start_session", open_session)
+
+    async def generate(*, areal_cache, seed, temperature, top_p):
+        return seed
+
+    async def sample(index, attempt):
+        workflow_context.set(
+            workflow_context.WorkflowContext(
+                task_id=17, sample_idx=index, group_size=5, attempt_id=attempt
+            )
+        )
+        with pytest.raises(SessionOpened) as opened:
+            await workflow.arun_episode(None, {})
+        sid = opened.value.args[0]
+        seeds = [await server._call_client_create(generate, {}, sid) for _ in range(2)]
+        return sid, server._session_cache[sid].processor_cache_group_id, seeds
+
+    previous = workflow_context.get()
+    try:
+        _, _, baseline = await sample(3, None)
+        first, first_group, original = await sample(3, "first-uuid")
+        second, second_group, replay = await sample(3, "replay-uuid")
+        _, _, sibling = await sample(4, "replay-uuid")
+    finally:
+        workflow_context.set(previous)
+    assert first != second and first_group != second_group
+    assert (
+        original
+        == replay
+        == baseline
+        == [_deterministic_sampling_seed("17:3", i) for i in range(2)]
+    )
+    assert sibling == [_deterministic_sampling_seed("17:4", i) for i in range(2)]

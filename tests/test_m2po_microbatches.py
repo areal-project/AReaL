@@ -15,12 +15,14 @@ from areal.api.cli_args import (
 from areal.engine.core import compute_microbatch_loss_weight
 from areal.trainer.ppo import actor as actor_module
 from areal.trainer.ppo.actor import (
+    _M2PO_MASK,
     PPOActor,
     _apply_m2po_masking,
     _prepare_m2po_minibatch,
     _validate_m2po_batch,
     grpo_loss_fn,
 )
+from areal.trainer.ppo.loss_reduction import prepare_policy_gradient_batch
 from areal.utils.data import (
     MicroBatchItem,
     make_transport_microbatch,
@@ -64,7 +66,11 @@ def _loss_and_gradient(data, sizes, mode, *, prepared):
         data["teacher_logp"] = torch.full_like(data["logprobs"], -0.8)
     if prepared:
         _prepare_m2po_minibatch(data, 0.35)
-        total_weight = data["m2_loss_mask"].count_nonzero()
+        step = prepare_policy_gradient_batch(data, mode="token_mean").for_steps([data])[
+            0
+        ]
+        kwargs["loss_step"] = step
+        total_weight = step.loss_weight(data)
     weight = torch.tensor(0.1, dtype=torch.float64, requires_grad=True)
     total = weight * 0.0
     start = 0
@@ -73,9 +79,7 @@ def _loss_and_gradient(data, sizes, mode, *, prepared):
         start += size
         logp = mb["prox_logp"] + weight * mb["features"]
         if prepared:
-            count = compute_microbatch_loss_weight(
-                mb, lambda x: x["m2_loss_mask"].count_nonzero()
-            )
+            count = compute_microbatch_loss_weight(mb, step.loss_weight)
             if count == 0:
                 # Match the engine's differentiable zero-weight path.
                 total = total + logp.sum() * 0.0
@@ -112,7 +116,23 @@ def test_m2po_accumulation_matches_native_unsplit_loss_and_gradient(sizes, mode)
     torch.testing.assert_close(grad, expected_grad, rtol=1e-12, atol=1e-12)
     assert torch.equal(original, data["loss_mask"])
     _prepare_m2po_minibatch(data, 0.35)
-    assert not data["m2_loss_mask"][0].any()  # One complete microbatch is rejected.
+    assert not data[_M2PO_MASK][0].any()  # One complete microbatch is rejected.
+
+
+def test_m2po_selects_after_policy_version_filtering():
+    """The selected mask and gradient must match a single version-filtered batch."""
+    data = _batch()
+    live = data["loss_mask"].clone()
+    live[2, 1:] = False
+    data["policy_version_mask"] = live
+    expected = _loss_and_gradient(data, (4,), "ppo", prepared=False)
+    actual = _loss_and_gradient(data, (1, 2, 1), "ppo", prepared=True)
+    torch.testing.assert_close(actual, expected, rtol=1e-12, atol=1e-12)
+    _prepare_m2po_minibatch(data, 0.35)
+    torch.testing.assert_close(
+        data[_M2PO_MASK],
+        _apply_m2po_masking(data["logprobs"], data["prox_logp"], live, 0.35),
+    )
 
 
 def test_m2po_mask_survives_split_pack_and_padding():
@@ -122,7 +142,7 @@ def test_m2po_mask_survives_split_pack_and_padding():
     expected = dict(
         zip(
             data["input_ids"].flatten().tolist(),
-            data["m2_loss_mask"].flatten().tolist(),
+            data[_M2PO_MASK].flatten().tolist(),
             strict=True,
         )
     )
@@ -133,14 +153,10 @@ def test_m2po_mask_survives_split_pack_and_padding():
     for mb in mb_list.mbs:
         packed = pack_tensor_dict(mb)
         token_ids = packed["input_ids"].tolist()
-        assert packed["m2_loss_mask"].tolist() == [
-            expected[token] for token in token_ids
-        ]
+        assert packed[_M2PO_MASK].tolist() == [expected[token] for token in token_ids]
         padded, _, _, _ = pad_packed_tensor_dict(packed, pad_to_length=16)
-        assert torch.equal(
-            padded["m2_loss_mask"][: len(token_ids)], packed["m2_loss_mask"]
-        )
-        assert not padded["m2_loss_mask"][len(token_ids) :].any()
+        assert torch.equal(padded[_M2PO_MASK][: len(token_ids)], packed[_M2PO_MASK])
+        assert not padded[_M2PO_MASK][len(token_ids) :].any()
         seen.extend(token_ids)
     assert sorted(seen) == sorted(data["input_ids"][data["attention_mask"]].tolist())
     assert torch.equal(data["loss_mask"], original)
@@ -149,15 +165,15 @@ def test_m2po_mask_survives_split_pack_and_padding():
 def test_m2po_single_token_and_transport_dummy():
     data = {key: value[2:3, :1] for key, value in _batch().items()}
     _prepare_m2po_minibatch(data, 0.35)
-    assert data["m2_loss_mask"].shape == (1, 1)
-    assert data["m2_loss_mask"].all()
+    assert data[_M2PO_MASK].shape == (1, 1)
+    assert data[_M2PO_MASK].all()
     dummy = make_transport_microbatch(data)
 
     def unexpected_callback(_):
         raise AssertionError("transport dummies must bypass the loss callback")
 
     assert compute_microbatch_loss_weight(dummy, unexpected_callback) == 0
-    assert not dummy["m2_loss_mask"].any()
+    assert not dummy[_M2PO_MASK].any()
 
 
 def _actor(threshold=0.35, method="recompute", *, optimizer_minibatch=True):
@@ -171,7 +187,11 @@ def _actor(threshold=0.35, method="recompute", *, optimizer_minibatch=True):
     actor.m2_threshold = threshold
     actor._mopd_loss_config = None
     actor.engine = SimpleNamespace(
-        data_parallel_group=None, train=lambda: None, get_version=lambda: 0, calls=[]
+        device=torch.device("cpu"),
+        data_parallel_group=None,
+        train=lambda: None,
+        get_version=lambda: 0,
+        calls=[],
     )
 
     def train_batch(mb, loss_fn, loss_weight_fn):
@@ -200,10 +220,10 @@ def test_actor_selects_each_optimizer_minibatch_before_engine_split(enabled):
             expected = _apply_m2po_masking(
                 mb["logprobs"], mb["prox_logp"], mb["loss_mask"].bool(), 0.35
             )
-            assert torch.equal(mb["m2_loss_mask"], expected)
-            assert weight == expected.count_nonzero()
+            assert torch.equal(mb[_M2PO_MASK], expected)
+            assert weight == mb["loss_mask"].count_nonzero()
         else:
-            assert "m2_loss_mask" not in mb
+            assert _M2PO_MASK not in mb
             assert weight == mb["loss_mask"].count_nonzero()
 
 
@@ -229,7 +249,7 @@ def test_default_m2po_keeps_dp4_training_and_local_selection(monkeypatch, method
         actor._ppo_update(data)
     assert len(actor.engine.calls) == actor.config.ppo_n_minibatches
     for mb, weight in actor.engine.calls:
-        assert "m2_loss_mask" not in mb
+        assert _M2PO_MASK not in mb
         assert weight == mb["loss_mask"].count_nonzero()
 
 
@@ -293,6 +313,6 @@ def test_fsdp_keeps_m2po_mask_in_loss_context_only():
     engine = object.__new__(FSDPEngine)
     engine.parallel_helper = SimpleNamespace(sp_size=1)
     inputs, context = engine._prepare_mb_inputs(item)
-    assert "m2_loss_mask" not in inputs
+    assert _M2PO_MASK not in inputs
     assert context.mb_input is packed
-    assert torch.equal(context.mb_input["m2_loss_mask"], packed["m2_loss_mask"])
+    assert torch.equal(context.mb_input[_M2PO_MASK], packed[_M2PO_MASK])

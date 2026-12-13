@@ -717,7 +717,7 @@ if TRITON_AVAILABLE:
                     mask=offs_m < N,
                     other=0,
                 )
-                has_nonzero = tl.sum(mask_word) != 0
+                has_nonzero = tl.sum((mask_word != 0).to(tl.int32)) != 0
                 if has_nonzero:
                     q = tl.load(
                         Q

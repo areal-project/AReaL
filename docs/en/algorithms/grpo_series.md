@@ -77,6 +77,35 @@ Note: Use `+` prefix when adding keys not present in the original YAML.
 All configurations are defined in `areal/api/cli_args.py` under `PPOActorConfig` and
 `NormConfig`. See [CLI configurations](../cli_reference.md) for full details.
 
+### Policy-gradient Loss Aggregation (`actor.loss_aggregation`)
+
+`token_mean` averages valid tokens, `seq_mean` averages per-response token means,
+`prompt_mean` averages per-prompt token means, `turn_mean` averages per-turn token
+means using rollout `turn_ids`, and `constant` divides the token-loss
+sum by the active response count times `actor.loss_aggregation_divisor`.
+
+`prompt_mean` uses the same response-level optimizer schedule as the other
+modes. A physical prompt group can span optimizer steps and engine microbatches.
+Before splitting, loss preparation assigns weight $1/D_g$ to every original
+valid token in group $g$, where $D_g$ is the full group's valid-token count.
+These weights follow slicing and packing; later loss filtering changes only the
+numerator.
+
+For $G$ nonempty groups across data-parallel ranks and $K$ actual optimizer steps,
+each step's objective is $K/G$ times its weighted token-loss sum. At fixed
+parameters and masks, averaging these step objectives recovers the full-batch
+prompt mean, including its gradient. This does not imply identical optimizer
+trajectories for different schedules. Accumulation and objective metrics use each
+microbatch's response share within its step, so steps contribute equally to the
+reported average. Megatron's per-token path retains original token counts for
+auxiliary-gradient normalization and compensates the main objective separately.
+
+Empty groups contribute zero. A real step with no valid tokens retains its place
+in the schedule and contributes zero policy-gradient loss; an update with no
+valid tokens on any rank is rejected. Transport-only microbatches have zero
+accumulation weight. With the default packing granularity of one,
+`max_tokens_per_mb` only needs to fit individual responses.
+
 ### Reward and Advantage Normalization (`actor.reward_norm` and `actor.adv_norm`)
 
 The `NormConfig` dataclass controls how rewards and advantages are normalized:
@@ -127,12 +156,18 @@ backward compatibility. Users seeking Dr.GRPO-style behavior should set
 | ----------------- | ------------- | ------- | ---------------------------------------------------------------------------------- |
 | `eps_clip`        | float         | `0.2`   | Lower clipping bound: ratio clipped to `[1-eps_clip, ...]`                         |
 | `eps_clip_higher` | float \| None | `None`  | Upper clipping bound: when set, ratio clipped to `[1-eps_clip, 1+eps_clip_higher]` |
+| `c_clip`          | float \| None | `None`  | Dual-clip lower bound ($> 1.0$) for negative advantages; `None` disables it        |
 
 When `eps_clip_higher` is `None`, symmetric clipping is used: $\text{clip}(r,
 1-\epsilon, 1+\epsilon)$.
 
 When `eps_clip_higher` is set (DAPO-style), asymmetric clipping is used:
 $\text{clip}(r, 1-\epsilon_{\text{low}}, 1+\epsilon_{\text{high}})$.
+
+When `c_clip` ($c > 1.0$) is set, [Dual-Clip PPO (Ye et al., AAAI
+2020)](https://arxiv.org/abs/1912.09729) is enabled to apply an additional lower bound
+on the surrogate objective when advantages are negative, preventing excessively large
+policy updates from large importance ratios.
 
 ### Importance Sampling Level (`actor.importance_sampling_level`)
 
@@ -397,8 +432,10 @@ $$
 
 where $\gamma$ is `actor.discount` and $\lambda$ is the resolved per-trajectory value
 configured by `actor.gae_lambda`. The reward $r_t$ contains the outcome reward increment
-and the token-level KL penalty. EOS-terminated trajectories use zero terminal bootstrap,
-while truncated trajectories without EOS bootstrap from the final value estimate.
+and the token-level KL penalty. EOS-terminated trajectories—and truncated trajectories
+whose outcome reward is kept (`actor.mask_no_eos_with_zero=False`, the default)—use zero
+terminal bootstrap; truncated trajectories bootstrap from the final value estimate only
+when `actor.mask_no_eos_with_zero=True` masks out their terminal reward.
 
 #### Turn-level GAE
 

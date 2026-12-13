@@ -24,6 +24,10 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger("IOStruct")
 
+# Physical RID, server latency, worker receipt time, and (on newer workers)
+# logical call index, physical send index, and backend address.
+SGLangServerTiming = tuple[str, float, float] | tuple[str, float, float, int, int, str]
+
 
 @dataclass
 class ModelRequest:
@@ -42,6 +46,8 @@ class ModelRequest:
 
     # vlm+vllm:
     vision_msg_vllm: list | None = None
+    # Native video inputs for SGLang, optionally accompanied by image_data.
+    video_data: list[str | dict[str, Any]] | None = None
 
     def copy(self):
         return ModelRequest(
@@ -51,6 +57,7 @@ class ModelRequest:
             metadata=self.metadata.copy(),
             tokenizer=self.tokenizer,
             image_data=self.image_data.copy() if self.image_data is not None else None,
+            video_data=copy.deepcopy(self.video_data),
             processor=self.processor,
             vision_msg_vllm=(
                 self.vision_msg_vllm.copy()
@@ -82,6 +89,14 @@ class ModelResponse:
 
     # MoE routing (only populated when return_routed_experts=True)
     routed_experts: np.ndarray | None = None
+
+    sampler_head_ids: list[list[int]] | None = None
+    sampler_head_logprobs: list[list[float]] | None = None
+    input_videos: list[str | dict[str, Any]] | None = None
+
+    # Populated by SGLang workers for v1 session tracing.
+    sglang_server_timings: list[SGLangServerTiming] = field(default_factory=list)
+    sglang_worker_finished_at: float | None = None
 
     @property
     def input_len(self) -> int:
@@ -123,10 +138,8 @@ class ModelResponse:
                     pad_or_eos_len += 1
                 else:
                     break
-            if pad_or_eos_len == len(self.output_tokens):
-                raise ValueError(
-                    "All output_tokens are EOS or PAD tokens; cannot strip stop tokens without removing entire output."
-                )
+            # EOS-only generation has empty visible content. Keep the original
+            # tokens and logprobs in this response for trajectory export.
             return self.output_tokens[:-pad_or_eos_len]
         return self.output_tokens
 
@@ -332,6 +345,8 @@ class HttpGenerationResult:
     # speculative_algorithm is enabled; read from response meta_info).
     spec_accept_rate: float | None = None
     spec_accept_length: float | None = None
+    sampler_head_ids: list[list[int]] | None = None
+    sampler_head_logprobs: list[list[float]] | None = None
 
     def __post_init__(self) -> None:
         if len(self.output_tokens) != len(self.output_logprobs):

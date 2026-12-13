@@ -139,6 +139,132 @@ def test_micro_batch_split(mock_padded_data, n_mbs, max_tokens_per_mb, n_mbs_div
         assert torch.allclose(mock_padded_data[key], y)
 
 
+@pytest.mark.parametrize("granularity", [1, 2])
+@pytest.mark.parametrize("n_mbs,divisor", [(1, 1), (4, 2)])
+def test_micro_batch_split_padded_input_respects_forward_budget(
+    granularity, n_mbs, divisor
+):
+    """Long and short sequences cannot hide rectangular padding from the budget."""
+    lengths = [207, 207, 41, 39, 37, 35, 33, 31]
+    data = pad_sequences_to_tensors(
+        [
+            {"input_ids": torch.full((length,), i, dtype=torch.int64)}
+            for i, length in enumerate(lengths)
+        ]
+    )
+    spec = MicroBatchSpec(
+        n_mbs=n_mbs,
+        n_mbs_divisor=divisor,
+        granularity=granularity,
+        max_tokens_per_mb=512,
+    )
+
+    mb_list = split_padded_tensor_dict_into_mb_list(
+        data, spec, seq_align_to=16, padded=True
+    )
+
+    assert len(mb_list.mbs) >= n_mbs
+    assert len(mb_list.mbs) % divisor == 0
+    assert sorted(mb_list.forward_indices) == list(range(len(lengths)))
+    seen = []
+    for mb in mb_list.mbs:
+        aligned_max = ((int(mb["attention_mask"].sum(1).max()) + 15) // 16) * 16
+        assert mb["input_ids"].shape[0] * aligned_max <= 512
+        assert mb["input_ids"].shape[0] % granularity == 0
+        seen.extend(mb["input_ids"][:, 0].tolist())
+    assert [seen[i] for i in mb_list.backward_indices] == list(range(len(lengths)))
+
+
+def test_micro_batch_split_accounts_for_sequence_alignment():
+    sequences = [
+        {
+            "input_ids": torch.arange(length),
+            "position_ids": torch.arange(length),
+        }
+        for length in (255, 255, 2)
+    ]
+    padded_data = pad_sequences_to_tensors(sequences)
+    mb_spec = MicroBatchSpec(n_mbs=1, max_tokens_per_mb=512)
+
+    mb_list = split_padded_tensor_dict_into_mb_list(
+        padded_data, mb_spec, seq_align_to=16
+    )
+    mb_list.mbs = [pack_tensor_dict(mb) for mb in mb_list.mbs]
+    mb_list = pad_mb_list(mb_list, seq_align_to=16)
+
+    assert len(mb_list.mbs) == 2
+    for padded_mb, padded_to_length in zip(
+        mb_list.padded_mbs, mb_list.padded_to_lengths
+    ):
+        actual_tokens = int(padded_mb["cu_seqlens"][-1].item())
+        assert actual_tokens == padded_to_length
+        assert actual_tokens <= mb_spec.max_tokens_per_mb
+
+
+def test_pack_tensor_dict_keeps_valid_prefix_of_each_row():
+    seq_len = 7
+    lens = torch.tensor([5, 0, 3, 7])
+    attention_mask = torch.arange(seq_len) < lens[:, None]
+    rewards = torch.randn(4)
+    data = {
+        "input_ids": torch.randint(0, VOCAB_SIZE, (4, seq_len), dtype=torch.int32),
+        "attention_mask": attention_mask,
+        "loss_mask": torch.rand(4, seq_len) > 0.5,
+        "logprobs": torch.randn(4, seq_len),
+        # Same stride-0 layout as amend_position_ids.
+        "position_ids": torch.arange(seq_len).expand(4, -1),
+        "sampler_head_logprobs": torch.randn(4, seq_len, 3),
+        "rewards": rewards,
+        "flag": True,
+    }
+
+    packed = pack_tensor_dict(data)
+
+    assert "attention_mask" not in packed
+    assert packed["cu_seqlens"].dtype == torch.int32
+    assert packed["cu_seqlens"].tolist() == [0, 5, 5, 8, 15]
+    assert packed["max_seqlen"] == 7
+    for key in (
+        "input_ids",
+        "loss_mask",
+        "logprobs",
+        "position_ids",
+        "sampler_head_logprobs",
+    ):
+        assert packed[key].is_contiguous()
+        torch.testing.assert_close(
+            packed[key], data[key][attention_mask], rtol=0.0, atol=0.0
+        )
+    assert packed["rewards"] is rewards
+    assert packed["flag"] is True
+
+
+def test_pack_tensor_dict_host_reads_do_not_scale_with_rows(monkeypatch):
+    batch_size, seq_len = 32, 16
+    lens = torch.randint(1, seq_len + 1, (batch_size,))
+    data = {
+        "input_ids": torch.randint(0, VOCAB_SIZE, (batch_size, seq_len)),
+        "attention_mask": torch.arange(seq_len) < lens[:, None],
+        "logprobs": torch.randn(batch_size, seq_len),
+        "loss_mask": torch.ones(batch_size, seq_len, dtype=torch.bool),
+    }
+    host_reads = []
+    item, tolist = torch.Tensor.item, torch.Tensor.tolist
+    monkeypatch.setattr(
+        torch.Tensor, "item", lambda t: host_reads.append("item") or item(t)
+    )
+    monkeypatch.setattr(
+        torch.Tensor, "tolist", lambda t: host_reads.append("tolist") or tolist(t)
+    )
+
+    packed = pack_tensor_dict(data)
+    monkeypatch.undo()
+
+    # Each host read synchronizes with the device when the batch is on an accelerator.
+    assert len(host_reads) <= 2
+    assert packed["cu_seqlens"][-1].item() == lens.sum().item()
+
+
 def _preference_batch() -> dict[str, torch.Tensor]:
     return {
         "input_ids": torch.arange(6).view(2, 3),
@@ -220,15 +346,20 @@ def test_noop_packed_padding_preserves_semantic_transport_marker(sequence_alignm
     )
 
 
-def test_forward_transport_padding_is_removed_from_outputs():
+@pytest.mark.parametrize("padded", [False, True])
+@pytest.mark.parametrize("sync_mbs", [False, True])
+def test_forward_transport_padding_is_removed_from_outputs(padded, sync_mbs):
     data = {
         "input_ids": torch.arange(3).view(1, 3),
         "attention_mask": torch.ones(1, 3, dtype=torch.bool),
     }
     mb_list = split_padded_tensor_dict_into_mb_list(
         data,
-        MicroBatchSpec(n_mbs=3),
+        MicroBatchSpec(n_mbs=3, max_tokens_per_mb=16),
         allow_transport_padding=True,
+        seq_align_to=16,
+        padded=padded,
+        sync_mbs=sync_mbs,
     )
     outputs = [mb["input_ids"][mb["attention_mask"]].float() for mb in mb_list.mbs]
 

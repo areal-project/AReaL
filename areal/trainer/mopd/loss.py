@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import math
-from typing import Any
+from typing import Any, Literal
 
 import torch
 
@@ -31,6 +31,16 @@ def _validate_mopd_tensor_shapes(
             )
 
 
+def validate_importance_ratio_cap(importance_ratio_cap: float) -> None:
+    if (
+        not isinstance(importance_ratio_cap, (int, float))
+        or isinstance(importance_ratio_cap, bool)
+        or not math.isfinite(importance_ratio_cap)
+        or importance_ratio_cap <= 0
+    ):
+        raise ValueError("importance_ratio_cap must be a finite positive number")
+
+
 def mopd_loss_fn(
     logprobs: torch.Tensor,
     old_logprobs: torch.Tensor,
@@ -39,6 +49,8 @@ def mopd_loss_fn(
     loss_mask: torch.Tensor,
     normalization_mask: torch.Tensor | None = None,
     importance_ratio_cap: float = DEFAULT_MOPD_IMPORTANCE_RATIO_CAP,
+    *,
+    reduction: Literal["mean", "none"] = "mean",
 ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
     """Compute a truncated-IS multi-teacher reverse-KL surrogate.
 
@@ -48,13 +60,9 @@ def mopd_loss_fn(
     ratio is capped with a stop-gradient weight to prevent exponential
     overflow while retaining the score-function gradient.
     """
-    if (
-        not isinstance(importance_ratio_cap, (int, float))
-        or isinstance(importance_ratio_cap, bool)
-        or not math.isfinite(importance_ratio_cap)
-        or importance_ratio_cap <= 0
-    ):
-        raise ValueError("importance_ratio_cap must be a finite positive number")
+    if reduction not in {"mean", "none"}:
+        raise ValueError("MOPD reduction must be mean or none")
+    validate_importance_ratio_cap(importance_ratio_cap)
     _validate_mopd_tensor_shapes(
         logprobs,
         old_logprobs,
@@ -127,7 +135,7 @@ def mopd_loss_fn(
         ),
         "reverse_kl": torch.where(mask, reverse_kl, torch.zeros_like(reverse_kl)),
     }
-    return loss, stats
+    return (masked_per_token_loss if reduction == "none" else loss), stats
 
 
 def compose_mopd_loss(

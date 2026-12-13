@@ -22,6 +22,7 @@ from areal.api.io_struct import (
     SaveLoadMeta,
     WeightUpdateMeta,
 )
+from areal.api.loss import LossFunction, LossNormalizer
 
 if TYPE_CHECKING:
     from areal.api.workflow_api import WorkflowLike
@@ -249,6 +250,7 @@ class TrainEngine(abc.ABC):
         drop_incomplete_group: bool = False,
         min_usable_group_size: int = 1,
         reward_normalization_use_std: bool = True,
+        should_accept_kwargs: dict[str, Any] | None = None,
     ) -> list[dict[str, Any]]:
         """Prepare a batch of data for training from a dataloader.
 
@@ -262,6 +264,9 @@ class TrainEngine(abc.ABC):
             Keyword arguments to pass to the workflow constructor, by default None.
         should_accept_fn : Callable[[dict[str, Any]], bool] | str | None, optional
             A function to filter trajectories, by default None.
+        should_accept_kwargs : dict[str, Any] | None, optional
+            Keyword arguments bound to the filter on the rollout worker. Requires
+            should_accept_fn when nonempty; defaults to None.
         group_size : int, optional
             Number of times to run the workflow per input and concatenate results.
             Default is 1 (no grouping).
@@ -378,8 +383,8 @@ class TrainEngine(abc.ABC):
     def train_batch(
         self,
         input_: list[dict[str, Any]] | dict[str, Any],
-        loss_fn: Callable[..., torch.Tensor],
-        loss_weight_fn: Callable[[dict[str, Any]], torch.Tensor],
+        loss_fn: LossFunction,
+        loss_weight_fn: LossNormalizer,
     ) -> dict[str, float]:
         """Update the model with a batch of data and a loss function.
 
@@ -394,15 +399,24 @@ class TrainEngine(abc.ABC):
             Preferred format is ``list[dict[str, Any]]`` (trajectory list).
             Backward compatibility: a pre-batched ``dict[str, Any]`` is
             also accepted.
-        loss_fn : Callable[..., torch.Tensor]
+        loss_fn : LossFunction
             The loss function. For actor (is_critic=False), it receives
             (logprobs, entropy, input_data). For critic (is_critic=True),
-            it receives (values, input_data). Returns a scalar normalized loss.
-        loss_weight_fn : Callable[[dict[str, Any]], torch.Tensor]
+            it receives (values, input_data). Returns a legacy scalar microbatch
+            mean, or a dict of named scalar summed numerators (not means).
+            Named numerators must be finite, including graph-connected zeros
+            for empty terms. The engine normalizes each term independently.
+        loss_weight_fn : LossNormalizer
             A function used to calculate the weight of each micro-batch. Since
             loss_fn normalizes the loss for a micro-batch, we need a corresponding
             weight for each micro-batch to normalize the loss globally. The weight
             is usually the number of response tokens in the batch.
+            For named losses, returns matching scalar masses derived only from
+            the batch, without gradients. Names must be identical on every
+            microbatch and rank; callers must establish that schema before
+            training via @named_loss_normalizer(names=(...)). Zero support must
+            retain its key and return zero mass; transport-only data does not
+            invoke either callback.
 
         Returns
         -------
@@ -417,8 +431,8 @@ class TrainEngine(abc.ABC):
     def eval_batch(
         self,
         input_: list[dict[str, Any]] | dict[str, Any],
-        loss_fn: Callable[..., torch.Tensor],
-        loss_weight_fn: Callable[[dict[str, Any]], torch.Tensor],
+        loss_fn: LossFunction,
+        loss_weight_fn: LossNormalizer,
     ) -> torch.Tensor | None:
         """Evaluate the model using the forward pass and loss function.
 
@@ -433,15 +447,18 @@ class TrainEngine(abc.ABC):
             Preferred format is ``list[dict[str, Any]]`` (trajectory list).
             Backward compatibility: a pre-batched ``dict[str, Any]`` is
             also accepted.
-        loss_fn : Callable[..., torch.Tensor]
+        loss_fn : LossFunction
             The loss function. For actor (is_critic=False), it receives
             (logprobs, entropy, input_data). For critic (is_critic=True),
-            it receives (values, input_data). Returns a scalar normalized loss.
-        loss_weight_fn : Callable[[dict[str, Any]], torch.Tensor]
+            it receives (values, input_data). Returns a legacy scalar microbatch
+            mean or named summed numerators, as in train_batch.
+        loss_weight_fn : LossNormalizer
             A function used to calculate the weight of each micro-batch. Since
             loss_fn normalizes the loss for a micro-batch, we need a corresponding
             weight for each micro-batch to normalize the loss globally. The weight
             is usually the number of response tokens in the batch.
+            Named losses use the same static, fixed-key, per-term mass contract
+            as train_batch; evaluation returns the sum of the global term means.
 
         Returns
         -------
@@ -754,6 +771,7 @@ class InferenceEngine(abc.ABC):
         drop_incomplete_group: bool = False,
         min_usable_group_size: int = 1,
         reward_normalization_use_std: bool = True,
+        should_accept_kwargs: dict[str, Any] | None = None,
     ) -> int:
         """Submit a request to the inference engine and return immediately.
 
@@ -778,6 +796,9 @@ class InferenceEngine(abc.ABC):
         should_accept_fn : Callable, optional
             A function used to decide whether to accept a specific trajectory, i.e., dynamic filtering.
             It takes a complete trajectory output by the workflow, and returns a bool, by default None.
+        should_accept_kwargs : dict[str, Any] | None, optional
+            Keyword arguments bound to the filter on the rollout worker. Requires
+            should_accept_fn when nonempty; defaults to None.
         group_size : int, optional
             Number of times to run the workflow per input and concatenate results.
             Default is 1 (no grouping).
@@ -916,6 +937,7 @@ class InferenceEngine(abc.ABC):
         drop_incomplete_group: bool = False,
         min_usable_group_size: int = 1,
         reward_normalization_use_std: bool = True,
+        should_accept_kwargs: dict[str, Any] | None = None,
     ) -> list[dict[str, Any]]:
         """Asynchronously submit and wait until a full batch is ready with controlled staleness.
 
@@ -953,6 +975,9 @@ class InferenceEngine(abc.ABC):
             By default None.
         should_accept_fn : Callable, optional
             A function to decide whether to accept a trajectory, by default None
+        should_accept_kwargs : dict[str, Any] | None, optional
+            Keyword arguments bound to the filter on the rollout worker. Requires
+            should_accept_fn when nonempty; defaults to None.
         group_size : int, optional
             Number of times to run the workflow per input and concatenate results.
             Default is 1 (no grouping).
