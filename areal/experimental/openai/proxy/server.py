@@ -117,6 +117,7 @@ class ExportTrajectoriesRequest(BaseModel):
     drop_retry_orphans: bool = False
     supports_shared_tensor_references: bool = False
     is_eval: bool = False
+    eval_suite: str | None = None
     # Explicit agent opt-in; applied before serialization when PRM is disabled.
     episode_reward: float | None = Field(default=None, allow_inf_nan=False)
     response_validation_policy: ResponseValidationPolicy = "final_response"
@@ -283,7 +284,7 @@ class SessionData:
 
     def export_interactions(
         self,
-        discount: float,
+        discount: float | None,
         style: str,
         drop_retry_orphans: bool = False,
         *,

@@ -131,6 +131,7 @@ class InferenceServiceWorkflow(RolloutWorkflow):
         export_session_ids: list[str] | None = None,
         min_usable_group_size: int = 1,
     ) -> dict[str, Any]:
+        context = workflow_context.get()
         payload: dict[str, Any] = {
             "session_ids": session_ids,
             "group_id": group_id,
@@ -141,9 +142,11 @@ class InferenceServiceWorkflow(RolloutWorkflow):
             "drop_retry_orphans": self.drop_retry_orphans,
             "reward_normalization": self.reward_normalization,
             "discard_trajectory": discard_trajectory,
-            "is_eval": workflow_context.get().is_eval,
+            "is_eval": context.is_eval,
             "min_usable_group_size": min_usable_group_size,
         }
+        if context.eval_suite is not None:
+            payload["eval_suite"] = context.eval_suite
         if export_session_ids is not None:
             payload["export_session_ids"] = export_session_ids
         data = await self._request_export(session, payload)
@@ -156,7 +159,9 @@ class InferenceServiceWorkflow(RolloutWorkflow):
             stats = TypeAdapter(PRMExportStats).validate_python(data["prm_stats"])
             # Outside the HTTP retry boundary, and before the empty-trajectory
             # check: these are scoring observations, not training acceptance stats.
-            stats.record(is_eval=payload["is_eval"])
+            stats.record(
+                is_eval=payload["is_eval"], eval_suite=payload.get("eval_suite")
+            )
         return traj
 
     @async_http_retry
@@ -186,7 +191,8 @@ class InferenceServiceWorkflow(RolloutWorkflow):
         http_session: aiohttp.ClientSession,
         data: dict[str, Any],
     ) -> dict[str, InteractionWithTokenLogpReward] | None:
-        task_id = workflow_context.get().task_id
+        context = workflow_context.get()
+        task_id = context.task_id
         group_id, sessions = await self._start_session(
             http_session, str(task_id), group_size=self.group_size
         )
@@ -234,6 +240,9 @@ class InferenceServiceWorkflow(RolloutWorkflow):
                     if rewards:
                         step_rewards = {str(k): float(v) for k, v in rewards.items()}
                         final_reward = float(next(reversed(rewards.values())))
+                    elif context.is_eval and context.eval_suite is not None:
+                        # No scored interaction. Export still cleans up the session.
+                        return None
                     else:
                         final_reward = 0.0
                 elif isinstance(rewards, (int, float)):
@@ -348,7 +357,8 @@ class InferenceServiceWorkflow(RolloutWorkflow):
             return None
 
         tracker = stats_tracker.get(workflow_context.stat_scope())
-        for r in results:
+        # Named suites report the retained scores after response validation.
+        for r in traj.get("eval_scores", results):
             if r is not None:
                 tracker.scalar(reward=r)
 

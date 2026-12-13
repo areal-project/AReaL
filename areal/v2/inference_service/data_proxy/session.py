@@ -87,6 +87,7 @@ class ExportTrajectoriesRequest(BaseModel):
     reward_normalization: bool = False
     discard_trajectory: bool = False
     is_eval: bool = False
+    eval_suite: str | None = None
 
 
 class ExportTrajectoriesResponse(BaseModel):
@@ -366,7 +367,7 @@ class SessionData:
 
     def export_trajectory(
         self,
-        discount: float,
+        discount: float | None,
         style: str,
         trajectory_id: int | None = None,
         drop_retry_orphans: bool = False,
@@ -375,9 +376,8 @@ class SessionData:
 
         Parameters
         ----------
-        discount : float
-            Reward discount factor passed to
-            :pymethod:`InteractionCache.export_interactions`.
+        discount : float | None
+            Turn discount. Use None to keep raw scores, including missing scores.
         style : str
             Export style (``"individual"`` or ``"concat"``).
         trajectory_id : int | None

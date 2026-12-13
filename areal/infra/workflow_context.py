@@ -44,6 +44,8 @@ class WorkflowContext:
         Caller-supplied attempt whose proxy sessions must be retired together.
     group_execution_id : str | None
         Identifies one execution even when a logical task is retried.
+    eval_suite : str | None
+        Named validation suite used to scope workflow metrics.
     """
 
     is_eval: bool = False
@@ -53,6 +55,7 @@ class WorkflowContext:
     processor_cache: ProcessorCallCache | None = None
     attempt_id: str | None = None
     group_execution_id: str | None = None
+    eval_suite: str | None = None
 
 
 _current_context: ContextVar[WorkflowContext] = ContextVar(
@@ -70,15 +73,24 @@ def get() -> WorkflowContext:
     return _current_context.get()
 
 
+def rollout_stat_scope(is_eval: bool, eval_suite: str | None = None) -> str:
+    """Resolve the workflow namespace on either side of a proxy request."""
+    if is_eval and eval_suite is not None:
+        return f"eval/{eval_suite}/workflow"
+    return "eval-rollout" if is_eval else "rollout"
+
+
 def stat_scope() -> str:
     """Get the appropriate stats_tracker scope based on current context.
 
     Returns
     -------
     str
-        "eval-rollout" if in eval mode, "rollout" otherwise.
+        "eval/<name>/workflow" for a named validation dataset,
+        "eval-rollout" for other evaluation or "rollout" for training.
     """
-    return "eval-rollout" if get().is_eval else "rollout"
+    ctx = get()
+    return rollout_stat_scope(ctx.is_eval, ctx.eval_suite)
 
 
 class HttpClientManager:

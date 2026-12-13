@@ -1259,6 +1259,7 @@ class RolloutControllerV2:
         drop_incomplete_group: bool = False,
         min_usable_group_size: int = 1,
         should_accept_kwargs: dict[str, Any] | None = None,
+        eval_suite: str | None = None,
     ) -> int:
         self._ensure_initialized()
         validate_rollout_group_sizes(group_size, min_usable_group_size)
@@ -1279,6 +1280,7 @@ class RolloutControllerV2:
             should_accept_fn=resolved_accept_fn,
             task_id=task_id,
             is_eval=is_eval,
+            eval_suite=eval_suite,
         )
 
     def wait(

@@ -38,6 +38,53 @@ python3 examples/math/gsm8k_eval.py \
     cluster.n_nodes=12
 ```
 
+## Validation datasets for PPO and GRPO
+
+For one benchmark, keep the existing `valid_dataset` fields and metric names.
+
+```yaml
+valid_dataset: {path: openai/gsm8k, type: rl, split: test, batch_size: 256}
+```
+
+For multiple benchmarks, group the same fields by name. In `examples/math/gsm8k_rl.py`,
+point `AIME24_DIR` at a Hugging Face dataset saved with `save_to_disk`. Both benchmarks
+share workers and run every ten steps on the same weights.
+
+```yaml
+evaluator: {freq_steps: 10}
+log_passrate: true
+valid_dataset:
+  gsm8k:
+    path: openai/gsm8k
+    type: rl
+    batch_size: 256
+    n_samples: 1
+    temperature: 0.0
+  aime24:
+    path: "${oc.env:AIME24_DIR}"
+    type: rl
+    batch_size: 32
+    n_samples: 4
+    temperature: 0.8
+```
+
+Use `path` and `type` together or `sources` for a mixture. Each global `batch_size` must
+be divisible by the data parallel world size. Keep dataset fields and benchmark names on
+separate levels.
+
+Each benchmark inherits `eval_gconfig.n_samples` and the evaluation workflow passed to
+`trainer.train()`. Set `workflow` to an import path to use another workflow with its own
+defaults. See the {ref}`per-benchmark settings <section-validation-suite>` for sampling
+and column overrides. The math workflow reads `messages` and `answer`. `input_key` wraps
+plain text in a user message and `label_key` selects the answer.
+
+Under `eval/<name>/`, `prompt_count` counts prompts, `sample_count` counts scored
+answers, and `mean_reward` averages their scores. A multi-turn answer uses its rollout
+reward or the final row's score. `log_passrate` adds `pass@k`, the fraction of prompts
+with at least one reward equal to 1 in `k` attempts. Any prompt missing a score counts
+toward `incomplete_prompt_count` and suppresses `pass@k` for that benchmark and step.
+Workflow metrics use `eval/<name>/workflow/`.
+
 ## Evaluation Metrics
 
 Select an appropriate dataset and metrics for your task, then integrate the evaluation
@@ -189,8 +236,8 @@ This follows the same controller pattern as training but without training compon
 
 ## Configuration
 
-Evaluation reuses the same config structure as training. You can use an existing
-training config directly with the evaluation script.
+The standalone `gsm8k_eval.py` script uses the single-dataset form of `valid_dataset`.
+The following settings can be used in `examples/math/gsm8k_grpo.yaml`.
 
 ```yaml
 experiment_name: gsm8k-eval
@@ -220,7 +267,8 @@ actor:
       cmd: python3 -m areal.infra.rpc.rpc_server
 
 valid_dataset:
-  name: gsm8k
+  path: openai/gsm8k
+  type: rl
   split: test
   batch_size: 32
 ```

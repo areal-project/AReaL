@@ -141,6 +141,7 @@ class GroupedRolloutWorkflow(RolloutWorkflow):
         shared_processor_cache = ProcessorCallCache()
         group_context = WorkflowContext(
             is_eval=parent.is_eval,
+            eval_suite=parent.eval_suite,
             task_id=parent.task_id,
             group_size=self.group_size,
             processor_cache=shared_processor_cache,
@@ -1715,6 +1716,7 @@ class RemoteInfEngine(InferenceEngine):
         min_usable_group_size: int = 1,
         reward_normalization_use_std: bool = True,
         should_accept_kwargs: dict[str, Any] | None = None,
+        eval_suite: str | None = None,
     ) -> int:
         """Submit a request to the inference engine and return immediately.
 
@@ -1771,6 +1773,7 @@ class RemoteInfEngine(InferenceEngine):
             should_accept_fn=resolved_should_accept_fn,
             task_id=task_id,
             is_eval=is_eval,
+            eval_suite=eval_suite,
             callback_addr=callback_addr,
         )
 

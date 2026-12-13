@@ -772,6 +772,7 @@ class InferenceEngine(abc.ABC):
         min_usable_group_size: int = 1,
         reward_normalization_use_std: bool = True,
         should_accept_kwargs: dict[str, Any] | None = None,
+        eval_suite: str | None = None,
     ) -> int:
         """Submit a request to the inference engine and return immediately.
 
@@ -804,6 +805,8 @@ class InferenceEngine(abc.ABC):
             Default is 1 (no grouping).
         task_id : int, optional
             The task ID to use. If None, a new task ID will be generated internally.
+        eval_suite : str, optional
+            Name of the validation suite for workflow metrics.
         is_eval : bool, optional
             Whether this is an evaluation workflow. Affects variables like trajectory dump path
             and statistics keys. By default False.

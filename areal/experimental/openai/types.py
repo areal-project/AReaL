@@ -373,6 +373,20 @@ def _interaction_rollout_reward(
     return reference
 
 
+def interaction_eval_scores(
+    interactions: dict[str, InteractionWithTokenLogpReward],
+) -> list[float | None]:
+    """Retain missing terminal scores that training tensors would fill with zero."""
+    members: dict[int, list[InteractionWithTokenLogpReward]] = {}
+    for interaction in interactions.values():
+        members.setdefault(interaction.rollout_index or 0, []).append(interaction)
+    scores = []
+    for member in members.values():
+        reference = _interaction_rollout_reward(member)
+        scores.append(member[-1].reward if reference is None else reference)
+    return scores
+
+
 def concat_tensor_interactions(
     interactions: dict[str, InteractionWithTokenLogpReward],
 ) -> dict[str, Any]:

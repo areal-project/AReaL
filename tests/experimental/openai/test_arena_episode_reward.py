@@ -603,10 +603,41 @@ async def test_proxy_episode_return_requires_opt_in_and_preserves_prm(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("style", ["individual", "concat"])
+async def test_named_export_preserves_missing_scores_and_scopes_prm_fallback(
+    monkeypatch, style
+):
+    session = SessionData("math")
+    session._completions = _compacted_session((1,))
+    session.finish()
+    monkeypatch.setattr(server_module, "_session_cache", {"math": session})
+    monkeypatch.setattr(stats_tracker, "TRACKERS", {})
+    runner = Mock() if style == "concat" else None
+    if runner:
+        runner.config.error_policy = "keep_original"
+    monkeypatch.setattr(server_module, "_prm_runner", runner)
+    score = AsyncMock(side_effect=TimeoutError("judge timed out"))
+    monkeypatch.setattr(server_module, "_score_prm_branches", score)
+    response = await server_module.export_trajectories(
+        ExportTrajectoriesRequest(
+            session_id="math", style=style, is_eval=True, eval_suite="math"
+        )
+    )
+    assert deserialize_interactions(response.interactions)["1"].reward is None
+    if runner:
+        assert score.await_args.kwargs["eval_suite"] == "math"
+        assert stats_tracker.export_all(reduce_group=None) == {
+            "eval/math/workflow/prm_fallback": 1.0,
+            "eval/math/workflow/prm_fallback__count": 1,
+        }
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("episode_reward", [None, 0.0, 0.5])
 @pytest.mark.parametrize("response_policy", ["final_response", "artifact_reward"])
+@pytest.mark.parametrize("eval_suite", [None, "math"])
 async def test_proxy_client_sends_episode_reward_only_when_requested(
-    episode_reward, response_policy
+    episode_reward, response_policy, eval_suite
 ):
     response = MagicMock()
     response.__aenter__ = AsyncMock(return_value=response)
@@ -623,11 +654,18 @@ async def test_proxy_client_sends_episode_reward_only_when_requested(
 
     await client.export_interactions(
         style="concat",
+        is_eval=eval_suite is not None,
+        eval_suite=eval_suite,
         episode_reward=episode_reward,
         response_validation_policy=response_policy,
     )
 
     payload = session.post.call_args.kwargs["json"]
+    if eval_suite is None:
+        assert "eval_suite" not in payload
+    else:
+        assert payload["eval_suite"] == eval_suite
+        assert payload["is_eval"]
     if episode_reward is None:
         assert "episode_reward" not in payload
     else:

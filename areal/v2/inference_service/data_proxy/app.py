@@ -31,6 +31,7 @@ from areal.experimental.openai.types import (
     concat_string_interactions,
     concat_tensor_interactions,
     configure_r3_interactions,
+    interaction_eval_scores,
     normalize_group_rewards,
 )
 from areal.infra.rpc.guard.data_blueprint import (
@@ -929,6 +930,7 @@ def create_app(config: DataProxyConfig) -> FastAPI:
                 status_code=400,
                 detail="session_ids must be a non-empty list",
             )
+        named_eval = body.is_eval and body.eval_suite is not None
         export_session_ids = (
             body.session_ids
             if body.export_session_ids is None
@@ -980,7 +982,7 @@ def create_app(config: DataProxyConfig) -> FastAPI:
                     continue
                 try:
                     _, interactions = session.export_trajectory(
-                        discount=body.discount,
+                        discount=None if named_eval else body.discount,
                         style=body.style,
                         trajectory_id=body.trajectory_id,
                         drop_retry_orphans=body.drop_retry_orphans,
@@ -1081,7 +1083,8 @@ def create_app(config: DataProxyConfig) -> FastAPI:
                 last_interaction = interactions[next(reversed(interactions))]
                 for interaction in interactions.values():
                     interaction.rollout_index = rollout_index
-                    interaction.rollout_reward = last_interaction.reward
+                    if not named_eval:
+                        interaction.rollout_reward = last_interaction.reward
                 merged.update(interactions)
 
             configure_r3_interactions(
@@ -1097,6 +1100,8 @@ def create_app(config: DataProxyConfig) -> FastAPI:
                 traj = _remotize_trajectory(traj, node_addr=config.serving_addr)
             else:
                 traj = concat_string_interactions(merged)
+            if named_eval and merged:
+                traj["eval_scores"] = interaction_eval_scores(merged)
 
             serialized = serialize_value(traj)
             if prm_stats is not None:

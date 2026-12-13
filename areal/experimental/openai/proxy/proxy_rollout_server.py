@@ -40,6 +40,7 @@ from areal.experimental.openai.types import InteractionWithTokenLogpReward
 from areal.infra.processor_cache import ProcessorCacheRegistry
 from areal.infra.rpc.serialization import deserialize_value, serialize_value
 from areal.infra.utils.http import validate_admin_api_key
+from areal.infra.workflow_context import rollout_stat_scope
 from areal.utils import name_resolve, names, seeding, stats_tracker
 from areal.utils.dynamic_import import import_from_string
 from areal.utils.errors import ModelExecutionTimeoutError
@@ -1847,6 +1848,7 @@ async def _score_prm_branches(
     *,
     session_id: str,
     is_eval: bool,
+    eval_suite: str | None = None,
 ) -> dict[str, InteractionWithTokenLogpReward]:
     """Score each exported root-to-leaf trajectory in branch-local isolation.
 
@@ -1870,7 +1872,7 @@ async def _score_prm_branches(
     scored_interactions, stats = await score_prm_branches(
         interactions, runner, session_id=session_id, is_eval=is_eval
     )
-    stats.record(is_eval=is_eval)
+    stats.record(is_eval=is_eval, eval_suite=eval_suite)
     return scored_interactions
 
 
@@ -1927,8 +1929,10 @@ async def export_trajectories(
             "preserving process-reward semantics.",
             session_id,
         )
+    # Discounting fills missing terminal scores with zero for training.
+    named_eval = request.is_eval and request.eval_suite is not None
     interactions = session_data.export_interactions(
-        discount=request.discount,
+        discount=None if named_eval else request.discount,
         style=request.style,
         drop_retry_orphans=request.drop_retry_orphans,
         **export_kwargs,
@@ -1941,6 +1945,7 @@ async def export_trajectories(
                 _prm_runner,
                 session_id=session_id,
                 is_eval=request.is_eval,
+                eval_suite=request.eval_suite,
             )
         except Exception:
             if _prm_runner.config.error_policy == "keep_original":
@@ -1949,7 +1954,7 @@ async def export_trajectories(
                     session_id,
                 )
                 stats_tracker.get(
-                    "eval-rollout" if request.is_eval else "rollout"
+                    rollout_stat_scope(request.is_eval, request.eval_suite)
                 ).scalar(prm_fallback=1.0)
             else:
                 logger.exception(
@@ -1957,12 +1962,12 @@ async def export_trajectories(
                 )
                 interactions = {}
                 stats_tracker.get(
-                    "eval-rollout" if request.is_eval else "rollout"
+                    rollout_stat_scope(request.is_eval, request.eval_suite)
                 ).scalar(prm_fallback=0.0)
         else:
-            stats_tracker.get("eval-rollout" if request.is_eval else "rollout").scalar(
-                prm_fallback=0.0
-            )
+            stats_tracker.get(
+                rollout_stat_scope(request.is_eval, request.eval_suite)
+            ).scalar(prm_fallback=0.0)
 
     # A PRM await can overlap attempt retirement. Fence before publishing tensor refs.
     with _lock:

@@ -158,6 +158,7 @@ def _build_ppo_trainer(events: list[tuple], *, recovered: bool = False):
     trainer = PPOTrainer.__new__(PPOTrainer)
     trainer.mopd_execution_plan = None
     trainer.config = SimpleNamespace(
+        valid_dataset=None,
         scheduler=SimpleNamespace(type="local"),
         total_train_epochs=1,
         total_train_steps=None,
@@ -508,6 +509,7 @@ def test_ppo_consumes_initial_eval_without_complete_evaluation_inputs():
     trainer = PPOTrainer.__new__(PPOTrainer)
     trainer.eval_rollout = object()
     trainer.valid_dataloader = object()
+    trainer._suite_workflows = {}
     trainer.evaluator = evaluator
 
     ran = trainer._evaluate_before_train(
@@ -629,3 +631,47 @@ def test_training_scopes_match_rollout_backend(
     finally:
         trainer._workflow_scopes.close()
     assert not list(tmp_path.iterdir())
+
+
+@pytest.mark.parametrize(
+    "defaults,overrides,samples,rejected",
+    [
+        ({"temperature": 0.5}, {"temperature": 0.0}, None, False),
+        ({"seed": 0}, {}, 4, True),
+        ({"seed": 42}, {}, None, True),
+        ({"seed": 42}, {}, 1, False),
+    ],
+)
+def test_suite_workflow_overrides_and_seed_validation(
+    defaults, overrides, samples, rejected
+):
+    """Only the default workflow inherits kwargs. Validate its effective sampling seed."""
+    from areal.api.cli_args import ValidationSuiteConfig
+
+    trainer = _build_ppo_trainer([])
+    trainer.valid_dataloader = None
+    trainer.config.rollout.deterministic_sampling = True
+    trainer.config.eval_gconfig = SimpleNamespace(n_samples=4, seed=None)
+    trainer.config.valid_dataset = {
+        "math": ValidationSuiteConfig(path="math", n_samples=samples, **overrides),
+        "other": ValidationSuiteConfig(
+            path="other", workflow="second.Agent", top_p=0.8
+        ),
+    }
+    trainer._requires_proxy_workflow = lambda wf: wf == "math.Agent"
+    trainer._ensure_proxy_started = Mock()
+    defaults = {"max_tokens": 16, **defaults}
+    expected = (
+        pytest.raises(ValueError, match="math.*seed")
+        if rejected
+        else pytest.raises(_StopAfterFirstUpdate)
+    )
+    with expected:
+        trainer.train(
+            workflow=object(), eval_workflow="math.Agent", eval_workflow_kwargs=defaults
+        )
+    if not rejected:
+        assert trainer._suite_workflows == {
+            "math": ("math.Agent", defaults | overrides),
+            "other": ("second.Agent", {"top_p": 0.8}),
+        }

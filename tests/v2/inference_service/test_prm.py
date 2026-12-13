@@ -164,10 +164,17 @@ class _TrajectoryScorer(BaseTrajectoryScorer):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("is_eval", [False, True])
+@pytest.mark.parametrize(
+    "is_eval,eval_suite,scope",
+    [
+        (False, None, "rollout"),
+        (True, None, "eval-rollout"),
+        (True, "math", "eval/math/workflow"),
+    ],
+)
 @pytest.mark.parametrize("dense", [False, True])
 async def test_v2_export_matches_v1_branch_tensors_and_json_metrics(
-    proxy_factory, dense, is_eval
+    proxy_factory, dense, is_eval, eval_suite, scope
 ):
     """Shared ancestors get branch-local scores; transport preserves v1 contracts."""
     root = _interaction("root")
@@ -179,16 +186,24 @@ async def test_v2_export_matches_v1_branch_tensors_and_json_metrics(
         PRMRunner(PRMConfig(scorers=scorers)),
         session_id="v1",
         is_eval=is_eval,
+        eval_suite=eval_suite,
     )
     expected_metrics = stats_tracker.export_all(reduce_group=None)
+    assert f"{scope}/prm_turn_reward/branch" in expected_metrics
+    assert f"{scope}/prm_trajectory_reward/branch" in expected_metrics
+    assert all(key.startswith(f"{scope}/") for key in expected_metrics)
     client, store = await proxy_factory(scorers)
     async with client:
         sid = _add_session(store, "v2", [root, a, b])
         cached_root = root.to_tensor_dict()
-        response = await _export(client, [sid], is_eval=is_eval)
+        response = await _export(client, [sid], is_eval=is_eval, eval_suite=eval_suite)
     assert response.status_code == 200
     data = response.json()
     actual = deserialize_value(data["traj"])
+    if eval_suite:
+        assert actual["eval_scores"] == [1.0]
+    else:
+        assert "eval_scores" not in actual
     for index, leaf in enumerate(v1.values()):
         expected = leaf.to_tensor_dict()
         length = expected["input_ids"].shape[-1]
@@ -202,15 +217,75 @@ async def test_v2_export_matches_v1_branch_tensors_and_json_metrics(
     assert not stats_tracker.export_all(reduce_group=None)
 
     # Exercise the real workflow consumer, including pydantic JSON reconstruction.
-    workflow_context.set(workflow_context.WorkflowContext(is_eval=is_eval))
+    workflow_context.set(
+        workflow_context.WorkflowContext(is_eval=is_eval, eval_suite=eval_suite)
+    )
+    assert workflow_context.stat_scope() == scope
     workflow = InferenceServiceWorkflow(controller=MagicMock())
     workflow._request_export = AsyncMock(return_value=data)
     await workflow._export_interactions(MagicMock(), [sid])
     assert workflow._request_export.call_args.args[1]["is_eval"] is is_eval
+    assert workflow._request_export.call_args.args[1].get("eval_suite") == eval_suite
     assert stats_tracker.export_all(reduce_group=None) == pytest.approx(
         expected_metrics
     )
     assert store.session_count == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("style", ["individual", "concat"])
+@pytest.mark.parametrize("tensor", [True, False])
+async def test_named_eval_keeps_only_finalized_scores(
+    proxy_factory, monkeypatch, style, tensor
+):
+    """Cover missing, explicit zero, and empty rewards through the real export endpoint."""
+    workflow_context.set(
+        workflow_context.WorkflowContext(is_eval=True, eval_suite="math")
+    )
+    monkeypatch.setattr(workflow_context, "get_httpx_client", AsyncMock())
+    client, store = await proxy_factory([], enabled=False)
+    sessions = [store.start_session(name) for name in ("partial", "explicit", "empty")]
+    first = _interaction("first")
+    last = _interaction("last", parent=first)
+    last.reward = None
+    explicit = _interaction("explicit")
+    explicit.rollout_reward = 0.0
+    for (sid, _), turns in zip(sessions, [[first, last], [explicit], []], strict=True):
+        for turn in turns:
+            if not tensor:
+                turn.model_response = None
+            store.get_session(sid).active_completions[turn.interaction_id] = turn
+
+    async def set_reward(_, reward, key, rewards):
+        store.get_session_by_api_key(key).set_rewards(rewards or {None: reward})
+
+    async def export(_, payload):
+        assert payload["export_session_ids"] == [sid for sid, _ in sessions[:2]]
+        response = await _export(client, **payload)
+        response.raise_for_status()
+        return response.json()
+
+    agent = MagicMock(run=AsyncMock(side_effect=[{"first": 1.0}, 1.0, {}]))
+    workflow = InferenceServiceWorkflow(
+        controller=MagicMock(),
+        agent=agent,
+        group_size=3,
+        export_style=style,
+        serialize_group_samples=True,
+    )
+    workflow._start_session = AsyncMock(return_value=("group", sessions))
+    workflow._set_last_reward = AsyncMock(side_effect=set_reward)
+    workflow._request_export = export
+    async with client:
+        traj = await workflow._run_offline(MagicMock(), {})
+
+    assert workflow._set_last_reward.await_count == 2
+    assert store.session_count == 0
+    assert ("input_ids" in traj) is tensor
+    assert traj["eval_scores"] == [None, 0.0]
+    metrics = stats_tracker.export_all(reduce_group=None)
+    assert metrics["eval/math/workflow/reward"] == 0.0
+    assert metrics["eval/math/workflow/reward__count"] == 1
 
 
 class _RewardScorer(BaseScorer):

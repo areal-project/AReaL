@@ -175,6 +175,7 @@ class OpenAIProxyClient:
         is_eval: bool = False,
         episode_reward: float | None = None,
         response_validation_policy: ResponseValidationPolicy = "final_response",
+        eval_suite: str | None = None,
     ) -> dict[str, InteractionWithTokenLogpReward]:
         """Export interactions for this session via HTTP.
 
@@ -201,13 +202,15 @@ class OpenAIProxyClient:
             retries the same request, leaving the proxy with two completions
             for the same input messages.
         is_eval : bool
-            Route process-reward metrics to the eval-rollout scope.
+            Route process-reward metrics to the evaluation scope.
         episode_reward : float, optional
             Assign an episode return to disjoint concat segments before tensor
             serialization. Applied only when the proxy has no PRM runner.
         response_validation_policy : {"final_response", "artifact_reward"}
             Explicitly allow an empty final response for externally scored
             artifacts. Requires a concat episode reward and no PRM runner.
+        eval_suite : str, optional
+            Named validation suite for scoring and process-reward metrics.
 
         Returns
         -------
@@ -233,6 +236,8 @@ class OpenAIProxyClient:
             ),
             "is_eval": is_eval,
         }
+        if eval_suite is not None:
+            payload["eval_suite"] = eval_suite
         if episode_reward is not None:
             payload["episode_reward"] = episode_reward
         if response_validation_policy != "final_response":

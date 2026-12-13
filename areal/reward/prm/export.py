@@ -6,6 +6,7 @@ from dataclasses import dataclass, field
 
 from areal.experimental.openai.cache import InteractionCache
 from areal.experimental.openai.types import InteractionWithTokenLogpReward
+from areal.infra.workflow_context import rollout_stat_scope
 from areal.reward.prm.runner import PRMRunner, PRMTurnResult, record_prm_results
 from areal.utils import stats_tracker
 
@@ -26,9 +27,9 @@ class PRMExportStats:
         self.turns.extend(other.turns)
         self.trajectory_rewards.extend(other.trajectory_rewards)
 
-    def record(self, *, is_eval: bool) -> None:
-        record_prm_results(self.turns, is_eval=is_eval)
-        tracker = stats_tracker.get("eval-rollout" if is_eval else "rollout")
+    def record(self, *, is_eval: bool, eval_suite: str | None = None) -> None:
+        record_prm_results(self.turns, is_eval=is_eval, eval_suite=eval_suite)
+        tracker = stats_tracker.get(rollout_stat_scope(is_eval, eval_suite))
         for scorer_name, reward in self.trajectory_rewards:
             tracker.scalar(**{f"prm_trajectory_reward/{scorer_name}": reward})
 
