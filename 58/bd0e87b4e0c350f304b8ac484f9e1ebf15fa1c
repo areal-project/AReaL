@@ -1,0 +1,40 @@
+examples/swe/rollout_efficiency_zh.md
+  s_b6e91874cc6835::t_fcda36466b7eed 1-81
+examples/swe/rollout_efficiency.md
+  s_b6e91874cc6835::t_fcda36466b7eed 1-101
+examples/swe/qwen38_flash_next/train_rl.py
+  s_b6e91874cc6835::t_110632298f4b3a 7,220-225,267-268
+examples/swe/rl/qwen38_27b/README.md
+  s_b6e91874cc6835::t_965587c02db76c 83-107
+examples/swe/rl/qwen38_27b/qwen27_train_rl.py
+  s_b6e91874cc6835::t_9e54c8f8c0d2f9 3,5,29-42
+examples/swe/rl/qwen38_27b/train.sbatch
+  s_b6e91874cc6835::t_d3f4bc9bbaeeb5 61-70,88-91,95,99-109,180-183,188,196,200-201,206-207,210,212-213,217-224,258,279
+examples/swe/rl/qwen38_27b/train_efficiency.yaml
+  s_b6e91874cc6835::t_02028fbc754ca0 1-53
+examples/swe/rl/qwen38_27b/validate_recover_preflight.py
+  s_b6e91874cc6835::t_3eba613e575e35 10-13,134-145,174
+tests/test_arena_efficiency_recipe.py
+  s_b6e91874cc6835::t_8cd778fb96958f 1-233
+tests/test_qwen27_arena_cleanup.py
+  s_b6e91874cc6835::t_07244a36e214f1 2-4,11,15-19,26-48,50-54,57,86-89,103,109,118-122,127-128,132,135,141-175
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "58bd0e87b4e0c350f304b8ac484f9e1ebf15fa1c",
+  "prompts": {},
+  "sessions": {
+    "s_b6e91874cc6835": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a12f64-6fa9-7d40-99c2-67c53ed9c724",
+        "model": "gpt-6.2-sol"
+      },
+      "human_author": "Xujie Shen <shenxujie.sxj@antgroup.com>"
+    }
+  },
+  "trace_turns": {
+    "t_fcda36466b7eed": 192
+  }
+}
