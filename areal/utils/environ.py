@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import os
+from collections.abc import Mapping
 
 from areal.utils import logging
 
@@ -146,3 +147,11 @@ def rank_in_env_filter(name: str, rank: int) -> bool:
                 _warned_rank_env_var_values.add(warn_key)
 
     return rank in selected
+
+
+def weftmoe_enabled(env: Mapping[str, str] = os.environ) -> bool:
+    return env.get("AREAL_USE_WEFTMOE") == "1"
+
+
+def weftmoe_fp8_enabled(env: Mapping[str, str] = os.environ) -> bool:
+    return weftmoe_enabled(env) and env.get("WEFTMOE_FP8") == "1"

@@ -36,6 +36,7 @@ from areal.infra.platforms import current_platform
 from areal.infra.utils.launcher import TRITON_CACHE_PATH
 from areal.infra.workflow_executor import WorkflowTaskResult
 from areal.utils import perf_tracer, stats_tracker
+from areal.utils.environ import weftmoe_enabled
 from areal.utils.errors import ModelExecutionTimeoutError
 from areal.utils.logging import getLogger
 from areal.utils.network import find_free_ports, format_host_for_url
@@ -595,6 +596,8 @@ class SGLangBackend:
             "awex_meta_server_addr", None
         ) or os.environ.get("AWEX_META_SERVER_ADDR")
         awex_colocate = server_args.pop("awex_colocate_mode", False)
+        if weftmoe_enabled() and not (awex_colocate or awex_meta_addr):
+            raise ValueError("WeftMoE rollout requires the v1 colocated AWEX scheduler")
         theta_native = os.environ.get(
             "AREAL_SGLANG_FORK", ""
         ).strip().lower() == "theta" and not (awex_colocate or awex_meta_addr)
