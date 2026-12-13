@@ -1,0 +1,64 @@
+examples/swe/train_swe_rl.py
+  s_b6e91874cc6835::t_9e29088a6e832c 349-351
+tests/test_efficiency_shaping.py
+  s_b6e91874cc6835::t_7bc52c58aac8ef 7,39,46-47,49,267-279,351,353,359-361,363-364,368,387-388,390,392-398,400,403-412,416-420,422-443,450-456,458-459,461
+  s_b6e91874cc6835::t_ad83346421e3a5 352,354-358,362,391,401-402,457
+  s_b6e91874cc6835::t_e086c246347cac 23-26,36-37,413-415,444-449
+areal/experimental/openai/proxy/proxy_rollout_server.py
+  s_b6e91874cc6835::t_0a461edac9eb2d 38,1924,1926-1931,1933-1934
+  s_b6e91874cc6835::t_9e29088a6e832c 1916,1922
+areal/experimental/openai/finalization.py
+  s_b6e91874cc6835::t_e086c246347cac 101-107,168-170
+  s_b6e91874cc6835::t_ad83346421e3a5 78-79,98-99
+  s_b6e91874cc6835::t_0a461edac9eb2d 5,16-20,88-92,97,100,110-116,119,123,129,132,144-146,148-149,152-158,162-163,165-167,171,174,184
+  s_b6e91874cc6835::t_9e29088a6e832c 15,56,71,108-109
+tests/experimental/openai/test_arena_episode_reward.py
+  s_b6e91874cc6835::t_7bc52c58aac8ef 772,781,865-866,871,875-876
+  s_b6e91874cc6835::t_0a461edac9eb2d 13,34,462-468,582-585,588,590-591,593-611,616-624,632-749,751-771,779-780,782-864,867-870,872-874,877-938
+  s_b6e91874cc6835::t_e086c246347cac 773-778
+examples/swe/agent.py
+  s_b6e91874cc6835::t_e086c246347cac 165-169
+  s_b6e91874cc6835::t_9e29088a6e832c 12,128,138,146,161-164,170-177
+  s_b6e91874cc6835::t_033be545f8fe2e 178
+examples/swe/efficiency.py
+  s_b6e91874cc6835::t_9e29088a6e832c 401-407,429-430,558-561,566,568-569
+areal/experimental/openai/proxy/workflow.py
+  s_b6e91874cc6835::t_0a461edac9eb2d 19,42-46,932-938,940-941,967-972,974-990
+  s_b6e91874cc6835::t_9e29088a6e832c 556,560,570-571,687-689,973
+areal/experimental/openai/proxy/client_session.py
+  s_b6e91874cc6835::t_9e29088a6e832c 208-211
+  s_b6e91874cc6835::t_0a461edac9eb2d 207
+areal/experimental/openai/types.py
+  s_b6e91874cc6835::t_0a461edac9eb2d 18-19,365,367-368,370,378-379,400,456
+areal/infra/remote_inf_engine.py
+  s_b6e91874cc6835::t_0a461edac9eb2d 136-139,160,185-192,195,197,281-285
+areal/experimental/openai/proxy/server.py
+  s_b6e91874cc6835::t_0a461edac9eb2d 121
+  s_b6e91874cc6835::t_9e29088a6e832c 298-300,313
+  s_b6e91874cc6835::t_e086c246347cac 301-303
+  s_b6e91874cc6835::t_d7a14508653f05 17
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "556e5a41f15df480ce0b65ff9948d99fda395abb",
+  "prompts": {},
+  "sessions": {
+    "s_b6e91874cc6835": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a12f64-6fa9-7d40-99c2-67c53ed9c724",
+        "model": "gpt-6.2-sol"
+      },
+      "human_author": "Xujie Shen <shenxujie.sxj@antgroup.com>"
+    }
+  },
+  "trace_turns": {
+    "t_0a461edac9eb2d": 192,
+    "t_7bc52c58aac8ef": 192,
+    "t_9e29088a6e832c": 192,
+    "t_ad83346421e3a5": 192,
+    "t_d7a14508653f05": 192,
+    "t_e086c246347cac": 192
+  }
+}
