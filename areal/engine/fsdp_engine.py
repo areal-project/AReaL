@@ -884,6 +884,10 @@ class FSDPEngine(TrainEngine):
             )
             if packed_mask_applied:
                 if self.config.attn_impl == "sdpa":
+                    # Llama's mask API expects a tensor or None. With None,
+                    # reset position IDs preserve packed sequence boundaries.
+                    if self.model_config.model_type == "llama":
+                        inputs["attention_mask"] = None
                     # Normally precomputed on CPU in _prepare_mb_list, so this
                     # loop does not sync the device. Fall back for callers that
                     # build micro-batches themselves.
