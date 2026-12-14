@@ -1,12 +1,17 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import gc
+import json
+import shlex
 import sys
+import time
 import types
 from unittest.mock import AsyncMock, Mock
 
+import psutil
 import pytest
 import ray
+from ray.util.scheduling_strategies import NodeAffinitySchedulingStrategy
 
 import areal.infra.scheduler.ray as ray_scheduler
 from areal.api import Job, Worker
@@ -370,8 +375,8 @@ def test_backend_worker_launch_env_overrides_launcher_env(monkeypatch, tmp_path)
         def poll():
             return None
 
-    def fake_run_with_streaming_logs(cmd, log_file, merged_log, role, *, env):
-        captured.update(cmd=cmd, env=env)
+    def fake_run_with_streaming_logs(cmd, log_file, merged_log, role, *, env, owner_fd):
+        captured.update(cmd=cmd, env=env, owner_fd=owner_fd)
         return FakeProcess()
 
     monkeypatch.setattr(
@@ -391,6 +396,7 @@ def test_backend_worker_launch_env_overrides_launcher_env(monkeypatch, tmp_path)
         env_vars=launcher_env,
         visible_devices=["4", "5"],
         host="worker-node",
+        owner_fd=42,
     )
 
     manager.start_backend_worker(
@@ -404,6 +410,7 @@ def test_backend_worker_launch_env_overrides_launcher_env(monkeypatch, tmp_path)
         },
     )
 
+    assert captured["owner_fd"] == 42
     assert captured["cmd"] == ["fake-vllm-server"]
     assert captured["env"]["PYTORCH_NPU_ALLOC_CONF"] == "expandable_segments:False"
     assert captured["env"]["ACTOR_ONLY"] == "1"
@@ -737,6 +744,85 @@ async def test_node_local_moe_ep_preserves_attention_dp(
         assert parallel.local_world_size == 2
         assert parallel.data_parallel_hybrid_lb is False
         assert parallel.data_parallel_external_lb is False
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux worker supervision")
+def test_killing_ray_launcher_reaps_detached_worker(tmp_path, local_ray_cluster):
+    worker_script = """
+import json, os, signal, sys
+from pathlib import Path
+
+worker = os.getpid()
+if os.fork() == 0:
+    os.setsid()
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    Path(sys.argv[1]).write_text(json.dumps({"worker": worker, "child": os.getpid()}))
+    while True:
+        signal.pause()
+while True:
+    signal.pause()
+"""
+    pids_path = tmp_path / "pids.json"
+    cmd = shlex.join([sys.executable, "-c", worker_script, str(pids_path)])
+    launcher = ray_scheduler.RayWorkerProcessLauncher.options(
+        num_cpus=1,
+        scheduling_strategy=NodeAffinitySchedulingStrategy(
+            ray.get_runtime_context().get_node_id(), soft=False
+        ),
+    ).remote(
+        "actor",
+        str(tmp_path / "actor.log"),
+        str(tmp_path / "merged.log"),
+        "GPU",
+        "CUDA_VISIBLE_DEVICES",
+        {},
+    )
+    pids = {}
+    try:
+        ray.get(
+            launcher.start_workers.remote(
+                [
+                    {
+                        "role": "actor",
+                        "worker_index": 0,
+                        "gpu_devices": [],
+                        "cmd": cmd,
+                        "experiment_name": "test_ray_scheduler",
+                        "trial_name": "trial",
+                        "name_resolve_type": "nfs",
+                        "nfs_record_root": str(tmp_path),
+                        "etcd3_addr": "localhost:2379",
+                        "fileroot": str(tmp_path),
+                    }
+                ]
+            ),
+            timeout=30,
+        )
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            try:
+                pids = json.loads(pids_path.read_text())
+                break
+            except (FileNotFoundError, ValueError):
+                time.sleep(0.02)
+        assert set(pids) == {"worker", "child"}
+        assert all(psutil.pid_exists(pid) for pid in pids.values())
+
+        ray.kill(launcher, no_restart=True)
+
+        deadline = time.monotonic() + 12
+        while time.monotonic() < deadline and any(
+            psutil.pid_exists(pid) for pid in pids.values()
+        ):
+            time.sleep(0.05)
+        assert not any(psutil.pid_exists(pid) for pid in pids.values())
+    finally:
+        ray.kill(launcher, no_restart=True)
+        for pid in pids.values():
+            try:
+                psutil.Process(pid).kill()
+            except psutil.NoSuchProcess:
+                pass
 
 
 def test_create_workers_uses_real_ray_launchers_and_tracks_state(
