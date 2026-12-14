@@ -3,8 +3,10 @@
 import json
 import os
 import signal
+import struct
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -284,3 +286,49 @@ def test_supervised_streaming_preserves_worker_failure(tmp_path):
     finally:
         os.close(reader)
         os.close(writer)
+
+
+def test_guard_exit_reported_while_descendant_holds_log_pipe(tmp_path):
+    from areal.infra.utils.proc import run_with_streaming_logs
+
+    target = tmp_path / "pid"
+    cmd = [
+        sys.executable,
+        "-c",
+        """
+import os, signal, subprocess, sys, time
+from pathlib import Path
+subprocess.Popen([sys.executable, "-c", "import signal,time; signal.signal(signal.SIGTERM, signal.SIG_IGN); print('ready', flush=True); time.sleep(30)"])
+Path(sys.argv[1]).write_text(str(os.getpid()))
+time.sleep(30)
+""",
+        str(target),
+    ]
+    role_log = tmp_path / "role.log"
+    with tempfile.TemporaryFile() as status, tempfile.TemporaryFile() as output:
+        process = run_with_streaming_logs(
+            cmd,
+            role_log,
+            tmp_path / "merged.log",
+            "rollout",
+            stdout=output,
+            status_fd=status.fileno(),
+        )
+        try:
+            deadline = time.monotonic() + 10
+            while not (
+                target.exists()
+                and role_log.exists()
+                and "ready" in role_log.read_text()
+            ):
+                assert process.poll() is None and time.monotonic() < deadline
+                time.sleep(0.01)
+            pid = int(target.read_text())
+            os.kill(pid, signal.SIGKILL)
+            while not (record := os.pread(status.fileno(), 8, 0)):
+                assert time.monotonic() < deadline
+                time.sleep(0.01)
+            assert struct.unpack("=ii", record) == (pid, -signal.SIGKILL)
+            assert process.poll() is None
+        finally:
+            assert process.wait(timeout=10) == 128 + signal.SIGKILL

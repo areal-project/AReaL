@@ -1,4 +1,5 @@
 import asyncio
+from concurrent.futures import ThreadPoolExecutor
 from unittest.mock import Mock
 
 import pytest
@@ -486,6 +487,72 @@ class TestRolloutControllerSubmitAndWait:
 
 
 class TestRolloutControllerBatchOperations:
+    @pytest.mark.parametrize(
+        "scenario", ["callback-timeout", "guard-exit", "launcher-exit"]
+    )
+    def test_monitored_rollout_without_callback(self, monkeypatch, scenario):
+        from areal.infra.scheduler.exceptions import (
+            LauncherFailedError,
+            WorkerFailedError,
+        )
+
+        class WatchedScheduler(MockScheduler):
+            def monitor_worker_failures(self, role, on_failure):
+                self.report_failure = on_failure
+                self.stop_monitor = Mock()
+                return self.stop_monitor
+
+            async def async_call_engine(self, worker_id, method, *args, **kwargs):
+                if method == "submit":
+                    if scenario == "launcher-exit":
+                        raise LauncherFailedError("launcher died during submit")
+                    return kwargs["task_id"]
+                return await super().async_call_engine(
+                    worker_id, method, *args, **kwargs
+                )
+
+        scheduler = WatchedScheduler()
+        controller = RolloutController(
+            inf_engine=MockInferenceEngine,
+            scheduler=scheduler,
+            config=create_test_config(
+                backend="vllm:d2",
+                request_timeout=0.02 if scenario == "callback-timeout" else 60,
+            ),
+        )
+        monkeypatch.setattr(controller, "_start_callback_server", lambda: None)
+        controller._callback_host, controller._callback_port = "localhost", 1
+        controller.initialize(role="rollout", server_args={})
+        try:
+            task_id = controller.submit(
+                {"id": 0}, workflow="tests.utils.TestWorkflow", workflow_kwargs={}
+            )
+            if scenario == "launcher-exit":
+                with pytest.raises(
+                    RuntimeError, match="launcher died during submit"
+                ) as exc:
+                    controller.wait(count=1, timeout=5)
+                assert isinstance(exc.value.__cause__, LauncherFailedError)
+                assert task_id not in controller._pending_futures
+            elif scenario == "guard-exit":
+                failure = WorkerFailedError("rollout/0", -9, "Guard PID 42")
+                with ThreadPoolExecutor(max_workers=1) as pool:
+                    pending = pool.submit(controller.wait, count=1, timeout=5)
+                    with pytest.raises(TimeoutError):
+                        pending.result(timeout=0.1)
+                    scheduler.report_failure(failure)
+                    with pytest.raises(
+                        RuntimeError, match="rollout/0.*exit code -9"
+                    ) as exc:
+                        pending.result(timeout=2)
+                assert exc.value.__cause__ is failure
+            else:
+                assert controller.wait(count=1, timeout=5) == [None]
+                assert task_id not in controller._pending_futures
+        finally:
+            controller.destroy()
+            scheduler.stop_monitor.assert_called_once_with()
+
     def test_rollout_batch_returns_list_of_dicts(self):
         """Verify RolloutController returns list of regular dicts, NOT RTensors.
 
