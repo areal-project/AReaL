@@ -9,6 +9,7 @@ import pytest
 import pytest_asyncio
 from aiohttp import ClientSession, web
 
+from areal.utils.sglang_image import MM_PLACEHOLDER_MISMATCH
 from areal.v2.inference_service.router.app import create_app
 from areal.v2.inference_service.router.backend import (
     Acquire,
@@ -732,6 +733,9 @@ async def test_engine_direct_http_abort_continuation_uses_lease_versions(
             },
             True,
         ),
+        (400, {"error": {"message": MM_PLACEHOLDER_MISMATCH}}, True),
+        (500, {"error": {"message": MM_PLACEHOLDER_MISMATCH}}, False),
+        (400, {"error": {"message": MM_PLACEHOLDER_MISMATCH + " extra"}}, False),
         (400, {"error": {"message": "Unknown scheduler error"}}, False),
         (400, {"error": {"code": "context_length_exceeded"}}, False),
         (400, "invalid JSON", False),
@@ -820,7 +824,10 @@ async def test_engine_rejection_releases_only_confirmed_unscheduled_requests(
     if rejected:
         # Preserve the bounded HTTP cause for the proxy's existing overflow
         # disposition, instead of reporting a router/system failure.
-        assert _backend_context_length_message(error.value) == body["error"]["message"]
+        message = body["error"]["message"]
+        assert _backend_context_length_message(error.value) == (
+            None if message == MM_PLACEHOLDER_MISMATCH else message
+        )
         response = await engine.agenerate(request)
         assert response.output_tokens == [4]
         assert (await state.snapshot("reject", "run"))["outstanding"] == 0
