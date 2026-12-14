@@ -1930,6 +1930,8 @@ async def export_trajectories(
 
     # Apply the task return before final-response validation.
     export_kwargs = {}
+    if request.reset_task_reward:
+        export_kwargs["reset_task_reward"] = True
     if request.response_validation_policy != "final_response":
         if request.episode_reward is None or _prm_runner is not None:
             raise HTTPException(
@@ -2014,6 +2016,7 @@ async def export_trajectories(
     return ExportTrajectoriesResponse(
         interactions=serialized,
         tensor_reference_group_id=tensor_reference_group_id,
+        task_reward_reset=request.reset_task_reward and bool(interactions),
     )
 
 

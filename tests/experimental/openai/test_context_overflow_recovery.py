@@ -124,6 +124,8 @@ class _FakeProxyClient:
     async def export_interactions(self, **kwargs):
         if self.interaction_count == 0:
             return {}
+        if kwargs.get("reset_task_reward"):
+            self.interaction.reward = 0.0
         return {"completion-1": self.interaction}
 
 
@@ -768,7 +770,8 @@ async def test_context_overflow_overrides_successful_agent_reward_with_zero(
         workflow_context.set(WorkflowContext())
 
     assert result == {"completion-1": fake_client.interaction}
-    assert fake_client.last_reward == 0.0
+    # Only the provisional reward selects the newest interaction.
+    assert fake_client.last_reward == 1.0
     assert fake_client.interaction.reward == 0.0
 
 

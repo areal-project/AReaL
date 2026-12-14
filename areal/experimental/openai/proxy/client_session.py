@@ -175,6 +175,7 @@ class OpenAIProxyClient:
         is_eval: bool = False,
         episode_reward: float | None = None,
         response_validation_policy: ResponseValidationPolicy = "final_response",
+        reset_task_reward: bool = False,
     ) -> dict[str, InteractionWithTokenLogpReward]:
         """Export interactions for this session via HTTP.
 
@@ -208,6 +209,8 @@ class OpenAIProxyClient:
         response_validation_policy : {"final_response", "artifact_reward"}
             Explicitly allow an empty final response for externally scored
             artifacts. Requires a concat episode reward and no PRM runner.
+        reset_task_reward : bool
+            Zero the previously scored task response during model failure recovery.
 
         Returns
         -------
@@ -235,6 +238,8 @@ class OpenAIProxyClient:
         }
         if episode_reward is not None:
             payload["episode_reward"] = episode_reward
+        if reset_task_reward:
+            payload["reset_task_reward"] = True
         if response_validation_policy != "final_response":
             payload["response_validation_policy"] = response_validation_policy
         headers = self._admin_auth_headers()
@@ -243,6 +248,10 @@ class OpenAIProxyClient:
             data = await resp.json()
 
         serialized_interactions = data["interactions"]
+        if reset_task_reward and not data.get("task_reward_reset", False):
+            # Older servers can ignore unknown request fields and return the
+            # provisional positive score. Reject that export before training.
+            return {}
         tensor_group_id = data.get("tensor_reference_group_id")
         if tensor_group_id is not None:
             if self._shared_tensor_resolver is None:

@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import threading
+from contextlib import asynccontextmanager
 from copy import deepcopy
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
@@ -2086,6 +2087,109 @@ def _prm_interaction(
     )
     interaction._interaction_id = interaction_id
     return interaction
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "failure,target",
+    [
+        ("context_overflow", "retained"),
+        ("invalid_tool_json", "retained"),
+        ("context_overflow", "late_incomplete"),
+        ("context_overflow", "incomplete"),
+        ("context_overflow", "retry"),
+        ("context_overflow", "ambiguous"),
+        ("context_overflow", "old_server"),
+    ],
+)
+async def test_recovered_task_reward_stays_on_original_response(
+    monkeypatch, failure, target
+):
+    """A late request must not take the zero intended for the scored response."""
+    monkeypatch.setattr(srv, "_capacity", 1)
+    monkeypatch.setattr(srv, "_prm_runner", None)
+
+    class Agent:
+        async def run(self, data, **kwargs):
+            session = next(iter(srv._session_cache.values()))
+            session.completions["solve"] = _prm_interaction(
+                "solve", [1], [2], [{"role": "user", "content": "task"}]
+            )
+            return 1.0
+
+        def get_failure_reward_for_export(self, data, *, export_style):
+            return 0.0
+
+    class Transport:
+        @asynccontextmanager
+        async def post(self, url, *, json, headers, **kwargs):
+            if url.endswith("/rl/end_session"):
+                session = next(iter(srv._session_cache.values()))
+                solve = session.completions["solve"]
+                assert solve.reward == 1.0
+                solve.to_tensor_dict()
+                if target == "incomplete":
+                    solve.output_message_list = None
+                messages = (
+                    solve.messages
+                    if target == "retry"
+                    else [{"role": "user", "content": "background"}]
+                )
+                late = _prm_interaction("late", [3], [4], messages)
+                late.reward = None
+                if target == "late_incomplete":
+                    late.output_message_list = None
+                session.completions["late"] = late
+                if target == "ambiguous":
+                    # Repeat the initial scalar write after a lost acknowledgement.
+                    session.completions.set_last_reward(1.0)
+                if failure == "context_overflow":
+                    session.mark_context_overflow("overflow")
+                else:
+                    srv._session_invalid_tool_errors[session.session_id] = "invalid"
+            if target == "old_server":
+                json.pop("reset_task_reward", None)
+            response = await client.post(url, json=json, headers=headers)
+            body = response.json()
+            if target == "old_server":
+                body.pop("task_reward_reset", None)
+            yield SimpleNamespace(
+                raise_for_status=response.raise_for_status,
+                json=AsyncMock(return_value=body),
+            )
+
+    workflow = proxy_workflow.OpenAIProxyWorkflow(
+        mode="inline",
+        agent=Agent(),
+        proxy_addr="http://testserver",
+        admin_api_key=_ADMIN_KEY,
+        export_style="concat",
+        drop_retry_orphans=True,
+    )
+    monkeypatch.setattr(workflow, "_grant_capacity", AsyncMock())
+    context = proxy_workflow.workflow_context
+    monkeypatch.setattr(
+        context, "get_aiohttp_session", AsyncMock(return_value=Transport())
+    )
+    context.set(WorkflowContext(task_id=1))
+    try:
+        async with _client() as client:
+            rows = await workflow.arun_episode(None, {})
+    finally:
+        context.set(WorkflowContext())
+        stats_tracker.export_all(reset=True)
+
+    assert not srv._session_cache
+    if target not in ("retained", "late_incomplete"):
+        assert rows is None
+        return
+    expected_ids = ["solve"] if target == "late_incomplete" else ["solve", "late"]
+    assert list(rows) == expected_ids
+    for row in rows.values():
+        assert row.reward == row.rollout_reward == 0.0
+        torch.testing.assert_close(
+            row.to_tensor_dict()["rewards"], torch.zeros(1), rtol=0, atol=0
+        )
 
 
 def test_concat_session_export_keeps_sibling_outcomes_independent():

@@ -62,6 +62,7 @@ def finalize_interactions(
     drop_retry_orphans: bool = False,
     response_validator: ResponseValidator | None = final_response_error,
     episode_reward: float | None = None,
+    reset_task_reward: bool = False,
 ) -> dict[str, InteractionWithTokenLogpReward]:
     """Select retained responses, apply task policy, then propagate rewards.
 
@@ -83,6 +84,8 @@ def finalize_interactions(
     interactions = cache.export_interactions(
         style=style, drop_retry_orphans=drop_retry_orphans
     )
+    if reset_task_reward and not cache.reset_task_reward(interactions):
+        return {}
     if cache.reward_discount_applied:
         if (
             episode_reward is not None

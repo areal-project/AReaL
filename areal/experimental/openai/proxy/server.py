@@ -120,6 +120,7 @@ class ExportTrajectoriesRequest(BaseModel):
     # Explicit agent opt-in; applied before serialization when PRM is disabled.
     episode_reward: float | None = Field(default=None, allow_inf_nan=False)
     response_validation_policy: ResponseValidationPolicy = "final_response"
+    reset_task_reward: bool = False
 
 
 class ExportTrajectoriesResponse(BaseModel):
@@ -127,6 +128,7 @@ class ExportTrajectoriesResponse(BaseModel):
 
     interactions: dict[str, Any]
     tensor_reference_group_id: str | None = None
+    task_reward_reset: bool = False
 
 
 # =============================================================================
@@ -289,6 +291,7 @@ class SessionData:
         *,
         episode_reward: float | None = None,
         response_validation_policy: ResponseValidationPolicy = "final_response",
+        reset_task_reward: bool = False,
     ) -> dict[str, InteractionWithTokenLogpReward]:
         if response_validation_policy == "artifact_reward" and (
             episode_reward is None or style != "concat"
@@ -302,6 +305,7 @@ class SessionData:
             style=style,
             reward_discount=discount,
             episode_reward=episode_reward,
+            reset_task_reward=reset_task_reward,
             response_validator=response_validator,
             drop_retry_orphans=drop_retry_orphans,
         )

@@ -700,6 +700,7 @@ class OpenAIProxyWorkflow(RolloutWorkflow):
         agent_error: Exception | None = None
         episode_outcome: EpisodeOutcome | None = None
         rewards: float | dict[str, float] | None = None
+        task_reward_assigned = False
         async with proxy_client:
             # Run the user code.
             try:
@@ -722,6 +723,7 @@ class OpenAIProxyWorkflow(RolloutWorkflow):
                     episode_outcome is None or episode_outcome.status == "ok"
                 ):
                     await self._assign_rewards(proxy_client, rewards)
+                    task_reward_assigned = isinstance(rewards, float)
 
         invalid_tool_json = bool(getattr(proxy_client, "invalid_tool_json", False))
         model_execution_timeout = bool(
@@ -845,6 +847,7 @@ class OpenAIProxyWorkflow(RolloutWorkflow):
             or failure_disposition == "model_failure_zero"
             or (episode_outcome is not None and episode_outcome.status == "model_error")
         )
+        export_kwargs = {}
         if recover_model_failure:
             logger.warning(
                 "Recovering model failure with reward 0: context_overflow=%s, "
@@ -869,7 +872,12 @@ class OpenAIProxyWorkflow(RolloutWorkflow):
                     None,
                 )
                 return None
-            await proxy_client.set_last_reward(0.0)
+            if task_reward_assigned:
+                # The scalar was written before end_session reported the failure.
+                # A background request may now be the newest interaction.
+                export_kwargs["reset_task_reward"] = True
+            else:
+                await proxy_client.set_last_reward(0.0)
         else:
             stats_tracker.get(workflow_context.stat_scope()).scalar(
                 context_overflow=0.0,
@@ -879,7 +887,6 @@ class OpenAIProxyWorkflow(RolloutWorkflow):
 
         # Request episode-return assignment while the proxy still owns the full
         # parent graph. This is an explicit agent opt-in, never a scalar default.
-        export_kwargs = {}
         if recover_model_failure:
             episode_reward = await self._call_agent_hook(
                 "get_failure_reward_for_export",

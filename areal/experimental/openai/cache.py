@@ -59,7 +59,8 @@ class InteractionCache(OrderedDict[str, InteractionWithTokenLogpReward]):
         self._apply_reward_discount_called = False
         self._total_reward = 0.0
         self._last_task_reward_id: str | None = None
-        self._lock = threading.Lock()
+        self._task_reward_target_changed = False
+        self._lock = threading.RLock()
 
     def __deepcopy__(self, memo):
         """Allow deep-copy of the empty cache.
@@ -182,9 +183,29 @@ class InteractionCache(OrderedDict[str, InteractionWithTokenLogpReward]):
 
     def set_last_reward(self, reward: float) -> None:
         """Set reward for the most recent completion/response."""
-        interaction_id = self.last_interaction_id
-        self.set_reward(interaction_id, reward)
-        self._last_task_reward_id = interaction_id
+        with self._lock:
+            interaction_id = self.last_interaction_id
+            self.set_reward(interaction_id, reward)
+            if self._last_task_reward_id not in (None, interaction_id):
+                # A retried write may have selected a new background request.
+                self._task_reward_target_changed = True
+            self._last_task_reward_id = interaction_id
+
+    def reset_task_reward(
+        self, retained: dict[str, InteractionWithTokenLogpReward]
+    ) -> bool:
+        """Zero a uniquely identified, retained task response before discounting."""
+        with self._lock:
+            target = self._last_task_reward_id
+            if (
+                target is None
+                or target not in retained
+                or self._task_reward_target_changed
+                or self.reward_discount_applied
+            ):
+                return False
+            self.set_reward(target, 0.0)
+            return True
 
     def assign_episode_reward(self, reward: float) -> None:
         """Score disjoint exported concat segments with one episode return.
