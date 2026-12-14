@@ -1731,8 +1731,15 @@ class Normalization:
                 group_sizes=group_sizes,
                 unpenalized_rewards=unpenalized_rewards,
             )
-        if loss_mask is not None and loss_mask.sum().item() == 0:
-            return x.float()
+        if loss_mask is not None:
+            # All DP peers must agree before skipping batch collectives.
+            has_valid = (loss_mask > 0).any().to(torch.int32)
+            if dist.is_initialized() and (
+                self.mean_level == "batch" or self.std_level == "batch"
+            ):
+                dist.all_reduce(has_valid, op=dist.ReduceOp.MAX, group=reduce_group)
+            if has_valid.item() == 0:
+                return x.float()
         mean, scale = self.affine_parameters(
             x,
             loss_mask,
@@ -1740,9 +1747,10 @@ class Normalization:
             reduce_group,
             group_sizes,
         )
-        centered = x - mean
         if loss_mask is not None:
-            centered = centered * loss_mask
+            centered = torch.where(loss_mask > 0, x - mean, 0.0) * loss_mask
+        else:
+            centered = x - mean
         return (centered / scale).float()
 
     @torch.no_grad()
@@ -1957,7 +1965,7 @@ class Normalization:
             x_sum = x.sum(dim=dim, keepdim=True)
         else:
             mask = mask.to(dtype)
-            x_masked = x * mask
+            x_masked = torch.where(mask > 0, x, 0.0) * mask
             factor = mask.sum(dim, keepdim=True)
             x_sum = x_masked.sum(dim=dim, keepdim=True)
 
@@ -2016,9 +2024,8 @@ class Normalization:
             x_sum_sq = (x_centered**2).sum(dim=dim, keepdim=True)
         else:
             mask = mask.to(dtype)
-            x_masked = x * mask
             factor = mask.sum(dim, keepdim=True)
-            x_centered = x_masked - mean * mask  # only apply mean where mask is 1
+            x_centered = torch.where(mask > 0, x - mean, 0.0) * mask
             x_sum_sq = (x_centered**2).sum(dim=dim, keepdim=True)
 
         if dist.is_initialized() and all_reduce:

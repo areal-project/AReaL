@@ -199,3 +199,32 @@ def test_grpo_mopd_reuses_ppo_rejection_mask():
         )
 
     torch.testing.assert_close(loss, torch.tensor(0.5), rtol=0, atol=0)
+
+
+def test_grpo_distillation_ignores_masked_nonfinite_teacher_logp():
+    student = torch.zeros(1, 3, requires_grad=True)
+    data = {
+        "input_ids": torch.tensor([[10, 11, 12]]),
+        "logprobs": torch.zeros_like(student),
+        "prox_logp": torch.zeros_like(student),
+        "advantages": torch.zeros_like(student),
+        "loss_mask": torch.tensor([[False, True, False]]),
+        "teacher_logp": torch.tensor([[float("nan"), -1.0, float("-inf")]]),
+        "rl_loss_weight": 0.0,
+        "distill_loss_weight": 1.0,
+        "distill_loss_type": "reverse_kl",
+    }
+    with patch("areal.trainer.ppo.actor.stats_tracker"):
+        loss = grpo_loss_fn(
+            logprobs=student,
+            entropy=torch.zeros_like(student),
+            input_data=data,
+            eps_clip=0.2,
+            eps_clip_higher=None,
+            c_clip=None,
+        )
+    loss.backward()
+    torch.testing.assert_close(loss, torch.tensor(1.0), rtol=0, atol=0)
+    torch.testing.assert_close(
+        student.grad, torch.tensor([[0.0, 1.0, 0.0]]), rtol=0, atol=0
+    )
