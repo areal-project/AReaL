@@ -782,6 +782,7 @@ def make_mcore_model(
             provider.use_flash_attn = True
 
         # Aligning tf config settings with provider for consistency.
+        tf_config.sequence_parallel = provider.sequence_parallel
         tf_config.variable_seq_lengths = provider.variable_seq_lengths
         tf_config.moe_token_dispatcher_type = provider.moe_token_dispatcher_type
 
@@ -808,6 +809,21 @@ def make_mcore_model(
             tf_config.moe_router_load_balancing_type = (
                 provider.moe_router_load_balancing_type
             )
+
+        # MindSpeed owns permutation fusion and auxiliary balancing above.
+        # Preserve provider defaults for optional overrides left unset.
+        for name in (
+            "moe_router_fusion",
+            "moe_shared_expert_overlap",
+            "moe_router_bias_update_rate",
+            "moe_router_dtype",
+            "moe_z_loss_coeff",
+        ):
+            if hasattr(provider, name):
+                value = getattr(mcore_config, name)
+                if value is not None:
+                    setattr(provider, name, value)
+                setattr(tf_config, name, getattr(provider, name))
 
         tf_config.batch_p2p_comm = provider.batch_p2p_comm
         tf_config.overlap_p2p_comm = provider.overlap_p2p_comm
