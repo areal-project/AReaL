@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 
+import asyncio
 import datetime
 import json
 import os
@@ -67,20 +68,15 @@ from areal.experimental.openai.tool_call_parser import (
     split_reasoning,
 )
 from areal.experimental.openai.types import InteractionWithTokenLogpReward
-from areal.infra.processor_cache import ProcessorCallCache, run_processor_call
-from areal.infra.utils.concurrent import get_executor
+from areal.infra.processor_cache import ProcessorCallCache
 from areal.utils import logging
-from areal.utils.environ import get_int_env_var
 from areal.utils.hf_utils import apply_chat_template
-from areal.utils.qwen_image_features import (
-    with_qwen_cpu_token_validation,
-    with_qwen_image_feature_cache,
-)
 from areal.utils.qwen_vl_image import (
     prepare_sglang_qwen_images,
     sglang_image_alignment_enabled,
     sglang_qwen_image_kwargs,
     sglang_qwen_image_resize_settings,
+    with_qwen_image_feature_cache,
 )
 
 if TYPE_CHECKING:
@@ -276,14 +272,9 @@ def _process_multimodal_prompt(
         processor, tokenizer, messages, tools, chat_template_kwargs, prompt_text
     )
     if wire_image_data is not None:
-        resize_settings = sglang_qwen_image_resize_settings()
         text_processor = with_qwen_image_feature_cache(
-            text_processor,
-            [(resize_settings, encoded_image) for encoded_image in wire_image_data],
-            processor_cache,
+            text_processor, wire_image_data, processor_cache
         )
-    if image_kwargs is not None:
-        text_processor = with_qwen_cpu_token_validation(text_processor)
     processed = text_processor(
         text=[prompt_text],
         images=images,
@@ -963,14 +954,8 @@ async def _prepare_prompt(
                 )
             return prompt
 
-        image_workers = get_int_env_var("AREAL_PROXY_IMAGE_WORKERS", 0)
-        executor = (
-            get_executor("openai_images", max_workers=image_workers)
-            if image_workers > 0
-            else None
-        )
         if processor_cache is None:
-            processed_prompt = await run_processor_call(process_prompt, executor)
+            processed_prompt = await asyncio.to_thread(process_prompt)
         else:
             cache_key = processor_cache.make_key(
                 "openai_multimodal",
@@ -986,7 +971,6 @@ async def _prepare_prompt(
             cached_prompt = await processor_cache.aget_or_compute(
                 cache_key,
                 process_prompt,
-                executor=executor,
             )
             processed_prompt = cached_prompt.copy_for_consumer()
 

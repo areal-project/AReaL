@@ -14,14 +14,21 @@ from __future__ import annotations
 
 import math
 import os
-from collections.abc import Callable
+from collections import OrderedDict
+from collections.abc import Callable, Hashable, Mapping, Sequence
+from copy import copy
 from functools import lru_cache
+from threading import Lock
 from typing import TYPE_CHECKING, Any, NamedTuple
+
+import torch
+
+from areal.infra.processor_cache import ProcessorCallCache
+from areal.utils.environ import get_bool_env_var
 
 if TYPE_CHECKING:
     from PIL.Image import Image
-
-    from areal.infra.processor_cache import ProcessorCallCache
+    from transformers.processing_utils import ProcessorMixin
 
 
 def sglang_image_alignment_enabled() -> bool:
@@ -204,3 +211,146 @@ def prepare_sglang_qwen_images(
             prepared_image = prepare()
         prepared.append(prepared_image)
     return prepared, list(image_keys) if image_keys is not None else []
+
+
+_CACHE_BYTES = 128 * 1024 * 1024
+_FEATURE_KEYS = ("pixel_values", "image_grid_thw")
+ImageFeatures = tuple[torch.Tensor, torch.Tensor]
+
+
+class _ImageFeatureCache:
+    """One byte-bounded LRU per rollout group, shared by proxy threads."""
+
+    def __init__(self) -> None:
+        self._bytes = 0
+        self._entries: OrderedDict[Hashable, tuple[ImageFeatures, int]] = OrderedDict()
+        self._lock = Lock()
+
+    def lookup(self, keys: list[Hashable]) -> dict[Hashable, ImageFeatures]:
+        with self._lock:
+            found = {}
+            for key in keys:
+                if key in self._entries:
+                    found[key] = self._entries[key][0]
+                    self._entries.move_to_end(key)
+            return found
+
+    def store(self, key: Hashable, features: ImageFeatures) -> None:
+        size = sum(t.numel() * t.element_size() for t in features)
+        if size > _CACHE_BYTES:
+            return
+
+        with self._lock:
+            if key in self._entries:
+                self._entries.move_to_end(key)
+                return
+            while self._bytes + size > _CACHE_BYTES:
+                _, (_, evicted_bytes) = self._entries.popitem(last=False)
+                self._bytes -= evicted_bytes
+            # Own the slices so they cannot retain the batch or alias caller data.
+            self._entries[key] = ((features[0].clone(), features[1].clone()), size)
+            self._bytes += size
+
+
+class _CachedImageProcessor:
+    def __init__(
+        self,
+        processor: Any,
+        keys: Sequence[Hashable],
+        cache: _ImageFeatureCache,
+    ):
+        self._processor = processor
+        self._keys = keys
+        self._cache = cache
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._processor, name)
+
+    @staticmethod
+    def _split_image_features(
+        batch: Mapping[str, Any], image_count: int
+    ) -> list[ImageFeatures] | None:
+        if batch.keys() != set(_FEATURE_KEYS):
+            return None
+        pixels, grid = (batch[key] for key in _FEATURE_KEYS)
+        if (
+            not torch.is_tensor(pixels)
+            or not torch.is_tensor(grid)
+            or pixels.device.type != "cpu"
+            or grid.device.type != "cpu"
+            or pixels.ndim != 2
+            or grid.shape != (image_count, 3)
+        ):
+            return None
+        patch_counts = grid.prod(dim=1).tolist()
+        if any(count <= 0 for count in patch_counts) or sum(patch_counts) != len(
+            pixels
+        ):
+            return None
+        return list(zip(pixels.split(patch_counts), grid.split(1), strict=True))
+
+    def __call__(self, images: list[Any], **kwargs: Any) -> Mapping[str, Any]:
+        if len(images) != len(self._keys):
+            return self._processor(images, **kwargs)
+        params = ProcessorCallCache.make_key(
+            id(self._processor), sglang_qwen_image_resize_settings(), kwargs
+        )
+        keys: list[Hashable] = [(params, key) for key in self._keys]
+        features = self._cache.lookup(keys)
+        missing = {
+            key: image
+            for key, image in zip(keys, images, strict=True)
+            if key not in features
+        }
+        if missing:
+            batch = self._processor(list(missing.values()), **kwargs)
+            split = self._split_image_features(batch, len(missing))
+            if split is None:
+                if len(missing) == len(images):
+                    return batch
+                return self._processor(images, **kwargs)
+            for key, item in zip(missing, split, strict=True):
+                features[key] = item
+                self._cache.store(key, item)
+            if len(missing) == len(images):
+                return batch
+        return {
+            name: torch.cat([features[key][index] for key in keys])
+            for index, name in enumerate(_FEATURE_KEYS)
+        }
+
+
+def with_qwen_image_feature_cache(
+    processor: ProcessorMixin,
+    image_keys: Sequence[str],
+    group_cache: ProcessorCallCache | None,
+) -> ProcessorMixin:
+    """Cache aligned Qwen image features on a request-local processor copy."""
+    if (
+        not image_keys
+        or group_cache is None
+        or not get_bool_env_var("AREAL_VLM_CACHE_IMAGE_FEATURES")
+    ):
+        return processor
+
+    import transformers
+
+    if type(processor) is not getattr(transformers, "Qwen3VLProcessor", None):
+        return processor
+    image_processor = processor.image_processor
+    if type(image_processor) is getattr(transformers, "Qwen2VLImageProcessor", None):
+        if getattr(image_processor, "backend", None) != "torchvision":
+            return processor
+    elif type(image_processor) is not getattr(
+        transformers, "Qwen2VLImageProcessorFast", None
+    ):
+        return processor
+
+    cache = group_cache.get_or_compute(
+        "openai_qwen_image_feature_cache", _ImageFeatureCache
+    )
+    processor = copy(processor)
+    processor.image_processor = _CachedImageProcessor(
+        image_processor, image_keys, cache
+    )
+    return processor
