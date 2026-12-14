@@ -268,3 +268,39 @@ def test_image_preparation_switch_does_not_reuse_other_mode_cache(
 def test_alignment_rejects_invalid_dimensions(shape):
     with pytest.raises(ValueError, match="aspect ratio"):
         _sglang_image_size(*shape, 32, 65536, 1048576)
+
+
+@pytest.mark.parametrize("legacy", ["true", "false"])
+@pytest.mark.parametrize(
+    "bounds",
+    [
+        {"max_pixels": 524288},
+        {"min_pixels": 4096},
+        {"min_pixels": 65536, "max_pixels": 1048576},
+    ],
+)
+def test_explicit_pixel_bounds_defer_resize_to_hf(
+    aligned_processor, monkeypatch, legacy, bounds
+):
+    monkeypatch.setenv("SGLANG_VLM_QWEN_LIMIT_PIXEL", legacy)
+    image = Image.new("RGB", (2048, 16))
+    cache = ProcessorCallCache()
+    original, _ = prepare_sglang_qwen_images(
+        aligned_processor, [image], cache=cache, image_keys=["same"]
+    )
+    prepared, wire = prepare_sglang_qwen_images(
+        aligned_processor,
+        [image],
+        cache=cache,
+        image_keys=["same"],
+        pixel_bounds=bounds,
+    )
+    if legacy == "true":
+        assert original[0].size == (2048, 32)
+    assert prepared[0].size == image.size
+    assert wire == ["same"]
+    assert sglang_qwen_image_kwargs(aligned_processor, pixel_bounds=bounds)["size"] == {
+        "shortest_edge": bounds.get("min_pixels", 65536),
+        "longest_edge": bounds.get("max_pixels", 16777216),
+    }
+    assert aligned_processor.image_processor.size["longest_edge"] == 16777216

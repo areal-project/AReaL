@@ -8,6 +8,7 @@ import pickle
 from io import BytesIO
 from types import SimpleNamespace
 
+import numpy as np
 import pytest
 import torch
 from PIL import Image
@@ -63,9 +64,10 @@ def qwen_runtime():
             for executor in (
                 processor.io_executor,
                 processor.cpu_executor,
-                processor.load_mm_data_executor,
+                getattr(processor, "load_mm_data_executor", None),
             ):
-                executor.shutdown(wait=True, cancel_futures=True)
+                if executor is not None:
+                    executor.shutdown(wait=True, cancel_futures=True)
 
 
 @pytest.mark.slow
@@ -156,6 +158,73 @@ def test_real_generated_visual_tokens_keep_full_ids_features_and_offsets(
     assert hf.tokenizer.get_vocab() == vocab
     assert not any(
         "falling back to decode+retokenize" in r.message for r in caplog.records
+    )
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize(
+    "sizes", [[(1280, 900)], [(512, 512), (1920, 1080)], [(2048, 16)] * 2]
+)
+def test_pixel_limits_preserve_sampled_token_boundaries(
+    qwen_runtime, sizes, monkeypatch, caplog
+):
+    hf, sg = qwen_runtime
+    monkeypatch.setenv("SGLANG_VLM_QWEN_LIMIT_PIXEL", "true")
+    bounds = {"min_pixels": 65536, "max_pixels": 1048576}
+    monkeypatch.setattr(sg, "image_config", bounds)
+    monkeypatch.setattr(sg, "skip_tokenizer_init", True)
+    images = []
+    rng = np.random.default_rng(2026)
+    for width, height in sizes:
+        buffer = BytesIO()
+        image = Image.fromarray(
+            rng.integers(256, size=(height, width, 3), dtype=np.uint8)
+        )
+        image.save(buffer, format="JPEG")
+        images.append(
+            "data:image/jpeg;base64," + base64.b64encode(buffer.getvalue()).decode()
+        )
+    prepared = _process_multimodal_prompt(
+        hf,
+        hf.tokenizer,
+        [{"role": "user", "content": [{"type": "image"}] * len(images)}],
+        images,
+        None,
+        {},
+        align_sglang_images=True,
+        image_pixel_bounds=bounds,
+    )
+    # Sampling may emit two pieces even when the tokenizer prefers one.
+    suffix = [hf.tokenizer.convert_tokens_to_ids(piece) for piece in ("x", "yz")]
+    assert hf.tokenizer.encode("xyz", add_special_tokens=False) != suffix
+    expected = prepared.input_ids + suffix
+    wire = image_request_kwargs(
+        ModelRequest(input_ids=expected, image_data=images, processor=hf)
+    )
+    assert "mm_sampling_kwargs" not in wire
+    result = asyncio.run(
+        sg.process_mm_data_async(
+            images,
+            wire["input_ids"],
+            SimpleNamespace(video_data=None, audio_data=None, rid="pixel-bounds"),
+        )
+    )
+    assert result.input_ids == expected
+    assert len(result.mm_items) == len(images)
+    assert not any(
+        "falling back to decode+retokenize" in r.message for r in caplog.records
+    )
+    torch.testing.assert_close(
+        torch.cat([item.feature for item in result.mm_items]),
+        prepared.multi_modal_input["pixel_values"],
+        rtol=0,
+        atol=0,
+    )
+    torch.testing.assert_close(
+        torch.cat(
+            [item.model_specific_data["image_grid_thw"] for item in result.mm_items]
+        ),
+        prepared.multi_modal_input["image_grid_thw"],
     )
 
 
