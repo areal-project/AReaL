@@ -444,6 +444,12 @@ def make_mcore_model(
         return models
 
     if bridge is not None and bridge_type == "megatron-bridge":
+        if mcore_config.moe_enable_deepep:
+            raise ValueError(
+                "megatron.moe_enable_deepep=True is not supported for "
+                "bridge_type='megatron-bridge' because it forces "
+                "moe_token_dispatcher_type='alltoall' (DeepEP requires 'flex')."
+            )
         provider = bridge.to_megatron_provider(load_weights=False)
         # Native VLM providers apply these policies in provide(), before DDP
         # allocates gradient buffers and the optimizer selects parameters.
@@ -574,12 +580,6 @@ def make_mcore_model(
             value = getattr(mcore_config, name)
             if value is not None and hasattr(provider, name):
                 setattr(provider, name, value)
-        if mcore_config.moe_enable_deepep:
-            raise ValueError(
-                "megatron.moe_enable_deepep=True is not supported for "
-                "bridge_type='megatron-bridge' because it forces "
-                "moe_token_dispatcher_type='alltoall' (DeepEP requires 'flex')."
-            )
         if mcore_config.enable_router_replay:
             if bool(getattr(provider, "moe_router_fusion", False)):
                 raise ValueError(

@@ -1371,6 +1371,12 @@ class MegatronEngineConfig:
             raise ValueError(
                 "lm_head_loss_chunk_size does not support enable_mtp_training=True"
             )
+        if self.moe_enable_deepep and self.bridge_type == "megatron-bridge":
+            raise ValueError(
+                "megatron.moe_enable_deepep=True is not supported for "
+                "bridge_type='megatron-bridge' because it forces "
+                "moe_token_dispatcher_type='alltoall' (DeepEP requires 'flex')."
+            )
 
 
 class SchedulingStrategyType(str, Enum):

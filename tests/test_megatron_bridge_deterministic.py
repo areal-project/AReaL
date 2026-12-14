@@ -428,13 +428,50 @@ def test_megatron_bridge_forwards_moe_overrides_and_preserves_none_defaults():
             assert getattr(target, name) == value
 
 
-def test_megatron_bridge_rejects_deepep_with_forced_alltoall_dispatcher():
-    """DeepEP requires flex dispatcher, so megatron-bridge rejects enabling it."""
+def test_megatron_bridge_forwards_default_fp32_router_and_falsy_moe_overrides():
+    """Default fp32 router dtype and explicit falsy MoE overrides must take effect."""
     provider = _make_provider(attention_backend=object())
+    provider.__dict__.update(
+        moe_router_dtype=None,
+        moe_shared_expert_overlap=True,
+        moe_router_bias_update_rate=1e-4,
+        moe_z_loss_coeff=1e-3,
+    )
     tf_config = SimpleNamespace(params_dtype=None)
-    cfg = MegatronEngineConfig(moe_enable_deepep=True)
-    with pytest.raises(ValueError, match="moe_enable_deepep=True is not supported"):
+    cfg = MegatronEngineConfig(
+        moe_shared_expert_overlap=False,
+        moe_router_bias_update_rate=0.0,
+        moe_z_loss_coeff=0.0,
+    )
+    with pytest.raises(_FinalizeReached):
         _run_megatron_bridge_with_mocks(provider, cfg, tf_config)
+
+    for target in (provider, tf_config):
+        assert target.moe_router_dtype == "fp32"
+        assert target.moe_shared_expert_overlap is False
+        assert target.moe_router_bias_update_rate == 0.0
+        assert target.moe_z_loss_coeff == 0.0
+
+
+def test_megatron_bridge_rejects_deepep_with_forced_alltoall_dispatcher():
+    """DeepEP fails fast in config __post_init__ and before provider creation."""
+    with pytest.raises(ValueError, match="moe_enable_deepep=True is not supported"):
+        MegatronEngineConfig(bridge_type="megatron-bridge", moe_enable_deepep=True)
+
+    pytest.importorskip("mbridge")
+    pytest.importorskip("megatron.core")
+    from areal.models.mcore.registry import make_mcore_model
+
+    bridge = mock.Mock()
+    with pytest.raises(ValueError, match="moe_enable_deepep=True is not supported"):
+        make_mcore_model(
+            hf_config=SimpleNamespace(),
+            tf_config=SimpleNamespace(params_dtype=None),
+            mcore_config=MegatronEngineConfig(moe_enable_deepep=True),
+            bridge=bridge,
+            bridge_type="megatron-bridge",
+        )
+    bridge.to_megatron_provider.assert_not_called()
 
 
 @pytest.mark.parametrize(
