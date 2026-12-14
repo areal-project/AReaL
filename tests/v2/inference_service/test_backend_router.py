@@ -738,6 +738,45 @@ async def test_engine_direct_http_abort_continuation_uses_lease_versions(
         (400, {"error": {"message": MM_PLACEHOLDER_MISMATCH}}, True),
         (500, {"error": {"message": MM_PLACEHOLDER_MISMATCH}}, False),
         (400, {"error": {"message": MM_PLACEHOLDER_MISMATCH + " extra"}}, False),
+        (
+            400,
+            {"error": {"message": "Image count 67 exceeds limit 64 per request."}},
+            True,
+        ),
+        (
+            400,
+            {"error": {"message": "Image count 1 exceeds limit 0 per request."}},
+            True,
+        ),
+        (
+            400,
+            {"error": {"message": "Image count 67 exceeds limit 64 per request"}},
+            False,
+        ),
+        (
+            400,
+            {
+                "error": {
+                    "message": "Image count 67 exceeds limit 64 per request. Extra"
+                }
+            },
+            False,
+        ),
+        (
+            400,
+            {"error": {"message": "Image count 64 exceeds limit 64 per request."}},
+            False,
+        ),
+        (
+            400,
+            {"error": {"message": "Image count 4 exceeds limit 64 per request."}},
+            False,
+        ),
+        (
+            500,
+            {"error": {"message": "Image count 67 exceeds limit 64 per request."}},
+            False,
+        ),
         (400, {"error": {"message": "Unknown scheduler error"}}, False),
         (400, {"error": {"code": "context_length_exceeded"}}, False),
         (400, "invalid JSON", False),
@@ -828,7 +867,9 @@ async def test_engine_rejection_releases_only_confirmed_unscheduled_requests(
         # disposition, instead of reporting a router/system failure.
         message = body["error"]["message"]
         assert _backend_context_length_message(error.value) == (
-            None if message == MM_PLACEHOLDER_MISMATCH else message
+            None
+            if message == MM_PLACEHOLDER_MISMATCH or message.startswith("Image count ")
+            else message
         )
         response = await engine.agenerate(request)
         assert response.output_tokens == [4]
