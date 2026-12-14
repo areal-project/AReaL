@@ -1,0 +1,29 @@
+areal/experimental/openai/cache.py
+  s_b6e91874cc6835::t_66f1a2fe4638b4 43-53,55-57,118-119,125-127,555-556
+  s_b6e91874cc6835::t_0b25d19a5f22ce 54
+tests/experimental/openai/test_response_reward_validation.py
+  s_b6e91874cc6835::t_ac23d59017544e 119,142-161
+  s_b6e91874cc6835::t_66f1a2fe4638b4 118,120-141,162-163
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "1e7b1c6c9c7c40aaf0dbec3c08441a001e91a95a",
+  "prompts": {},
+  "sessions": {
+    "s_b6e91874cc6835": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a12f64-6fa9-7d40-99c2-67c53ed9c724",
+        "model": "gpt-6.2-sol"
+      },
+      "human_author": "Xujie Shen <shenxujie.sxj@antgroup.com>"
+    }
+  },
+  "trace_turns": {
+    "t_0b25d19a5f22ce": 196,
+    "t_365df59aa635d8": 196,
+    "t_66f1a2fe4638b4": 196,
+    "t_ac23d59017544e": 196
+  }
+}
