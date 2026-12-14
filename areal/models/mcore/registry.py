@@ -632,6 +632,12 @@ def make_mcore_model(
         return models
 
     if bridge is not None and bridge_type == "megatron-bridge":
+        if mcore_config.moe_enable_deepep:
+            raise ValueError(
+                "megatron.moe_enable_deepep=True is not supported for "
+                "bridge_type='megatron-bridge' because it forces "
+                "moe_token_dispatcher_type='alltoall' (DeepEP requires 'flex')."
+            )
         provider = bridge.to_megatron_provider(load_weights=False)
         # Native VLM providers apply these policies in provide(), before DDP
         # allocates gradient buffers and the optimizer selects parameters.
@@ -652,6 +658,16 @@ def make_mcore_model(
                         "use a compatible vision-language model provider"
                     )
                 setattr(provider, option, freeze)
+        if mcore_config.fp8_config is not None:
+            mcore_config.fp8_config.apply_to(provider)
+            if getattr(hf_config, "model_type", None) in ("qwen3_5", "qwen3_5_text"):
+                from areal.engine.megatron_utils.qwen3_5_fp8 import Qwen35FP8Training
+
+                provider.register_pre_wrap_hook(Qwen35FP8Training.prepare_model)
+                logger.info(
+                    "Qwen3.5 FP8 training keeps the fused GDN input projection "
+                    "in BF16 to preserve B/A precision."
+                )
         vpp_size = mcore_config.virtual_pipeline_parallel_size or 0
 
         provider.tensor_model_parallel_size = mpu.get_tensor_model_parallel_world_size()
@@ -745,6 +761,19 @@ def make_mcore_model(
         provider.overlap_p2p_comm = (
             vpp_size > 1 and provider.pipeline_model_parallel_size > 1
         )
+        moe_optional_overrides = (
+            "moe_shared_expert_overlap",
+            "moe_router_bias_update_rate",
+            "moe_router_dtype",
+            "moe_z_loss_coeff",
+        )
+        for name in ("moe_permute_fusion", "moe_router_fusion"):
+            if hasattr(provider, name):
+                setattr(provider, name, getattr(mcore_config, name))
+        for name in moe_optional_overrides:
+            value = getattr(mcore_config, name)
+            if value is not None and hasattr(provider, name):
+                setattr(provider, name, value)
         if mcore_config.enable_router_replay:
             if bool(getattr(provider, "moe_router_fusion", False)):
                 raise ValueError(
@@ -764,6 +793,13 @@ def make_mcore_model(
             tf_config.mtp_num_layers = provider.mtp_num_layers
         elif is_critic and getattr(tf_config, "mtp_num_layers", None):
             tf_config.mtp_num_layers = None
+        for name in (
+            "moe_permute_fusion",
+            "moe_router_fusion",
+            *moe_optional_overrides,
+        ):
+            if hasattr(provider, name):
+                setattr(tf_config, name, getattr(provider, name))
         if mcore_config.enable_router_replay:
             tf_config.moe_enable_routing_replay = True
 

@@ -35,6 +35,7 @@ from copy import copy
 from dataclasses import dataclass, field
 from typing import Any
 
+from areal.engine.awex.frozen_draft import FrozenDraftState, get_draft_model
 from areal.engine.awex.memory_saver import patch_tms_hook_mode
 from areal.engine.awex.metadata import serialize_metadata_gc
 from areal.engine.awex.parallel import resolve_scheduler_parallel_attr
@@ -68,6 +69,7 @@ SUPPORTED_SGLANG_VERSIONS = (
     "0.5.10.post1",
     "0.5.18.dev10+g85b539146",
     "0.5.19.dev125+g119b5ffe4",
+    "0.5.20",
 )
 
 
@@ -133,10 +135,8 @@ def assert_supported_sglang_version() -> None:
 def _load_sglang_plugins_if_available() -> bool:
     """Load SGLang runtime plugins when supported by the installed version.
 
-    ``sglang.srt.plugins`` was added after the 0.5.10 runtime currently pinned
-    by AReaL.  AWEX does not depend on that registry because it injects its
-    scheduler entry point directly through ``launch_server``.  Treat the
-    registry as optional so the same entry module works with both APIs.
+    AWEX injects its scheduler entry point directly through ``launch_server``.
+    Treat the registry as optional so the same entry module works with both APIs.
     """
     try:
         plugins = importlib.import_module("sglang.srt.plugins")
@@ -352,6 +352,11 @@ class AwexSchedulerPlugin:
         original_resume = getattr(owner, "resume_memory_occupation", None)
         if original_release is None or original_resume is None:
             return
+        frozen_draft = None
+
+        def _includes_weights(request: Any) -> bool:
+            tags = getattr(request, "tags", None)
+            return not tags or "weights" in tags
 
         def _filtered_request(request: Any, *, release: bool) -> Any | None:
             tags = getattr(request, "tags", None)
@@ -377,6 +382,7 @@ class AwexSchedulerPlugin:
             return filtered
 
         def _release(request: Any, *args: Any, **kwargs: Any) -> Any:
+            nonlocal frozen_draft
             filtered = _filtered_request(request, release=True)
             if filtered is None:
                 from sglang.srt.managers.io_struct import (
@@ -385,6 +391,17 @@ class AwexSchedulerPlugin:
 
                 return ReleaseMemoryOccupationReqOutput()
             with _retract_memory_idle(scheduler, owner):
+                if _includes_weights(filtered) and frozen_draft is None:
+                    draft_model = get_draft_model(scheduler)
+                    if draft_model is not None:
+                        frozen_draft = FrozenDraftState(
+                            scheduler.tp_worker.model_runner.model, draft_model
+                        )
+                        logger.info(
+                            "[AWEX] preserved frozen draft: tensors=%d bytes=%d",
+                            frozen_draft.tensor_count,
+                            frozen_draft.nbytes,
+                        )
                 return original_release(filtered, *args, **kwargs)
 
         def _resume(request: Any, *args: Any, **kwargs: Any) -> Any:
@@ -395,12 +412,21 @@ class AwexSchedulerPlugin:
                 )
 
                 return ResumeMemoryOccupationReqOutput()
-            return original_resume(filtered, *args, **kwargs)
+            result = original_resume(filtered, *args, **kwargs)
+            if _includes_weights(filtered) and frozen_draft is not None:
+                frozen_draft.restore()
+                logger.info("[AWEX] restored frozen draft weights and buffers")
+            return result
 
         scheduler.release_memory_occupation = _release
         scheduler.resume_memory_occupation = _resume
         original_flush = getattr(scheduler, "flush_cache", None)
         if callable(original_flush):
+            cache_module = (
+                "sglang.srt.managers.mm_schedule"
+                if pkg_version.is_version_greater_or_equal("sglang", "0.5.20")
+                else "sglang.srt.managers.mm_utils"
+            )
 
             def _flush(*args, **kwargs):
                 with _retract_memory_idle(scheduler, owner):
@@ -413,11 +439,11 @@ class AwexSchedulerPlugin:
                         # Image hashes have no visual weight version. Establish
                         # the actor checkpoint once, then reuse features only
                         # when every visual parameter is known to be frozen.
-                        mm_utils = importlib.import_module(
-                            "sglang.srt.managers.mm_utils"
-                        )
-                        if mm_utils.embedding_cache is not None:
-                            mm_utils.embedding_cache.clear()
+                        embedding_cache = importlib.import_module(
+                            cache_module
+                        ).embedding_cache
+                        if embedding_cache is not None:
+                            embedding_cache.clear()
                         self._visual_embeddings_initialized = (
                             self._visual_embeddings_frozen
                         )
@@ -426,6 +452,9 @@ class AwexSchedulerPlugin:
             scheduler.flush_cache = _flush
             if owner is not scheduler and hasattr(owner, "flush_cache"):
                 owner.flush_cache = _flush
+            flush_wrapper = getattr(scheduler, "flush_wrapper", None)
+            if getattr(flush_wrapper, "_flush_cache", None) == original_flush:
+                flush_wrapper._flush_cache = _flush
         # Dispatchers cache bound methods before plugin binding.
         mapping = getattr(
             getattr(scheduler, "_request_dispatcher", None), "_mapping", {}
@@ -1254,10 +1283,10 @@ if __name__ == "__main__":
     _load_sglang_plugins_if_available()
     server_args = prepare_server_args(sys.argv[1:])
     from areal.v2.inference_service.sglang.launch_server import (
-        normalize_rocm_attention_backend,
+        normalize_attention_backend,
     )
 
-    normalize_rocm_attention_backend(server_args)
+    normalize_attention_backend(server_args)
     # In AWEX colocated mode the scheduler may not be able to serve requests
     # until the first weight sync (actor holds GPUs / writer version not yet
     # published). SGLang's warmup request would then hang for 600s

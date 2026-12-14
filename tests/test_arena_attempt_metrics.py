@@ -1,21 +1,28 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import asyncio
-from dataclasses import replace
+from dataclasses import asdict, replace
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import httpx
 import pytest
+import torch
+from omegaconf import OmegaConf
 
 from examples.swe.arena_agent import ArenaStreamAgentWorkflow
 from examples.swe.arena_client import ArenaTaskFailedError, ArenaTaskResult
+from examples.swe.utils import SWEPPOConfig
 from tests.test_swe_arena_abbreviated_receipt import _error as _runner_failure_error
 from tests.test_swe_arena_multi_stream import (
     _core_model_failure_error,
     _core_tool_budget_failure_error,
 )
 
+from areal.api import RolloutWorkflow
+from areal.infra import workflow_context
+from areal.infra.remote_inf_engine import GroupedRolloutWorkflow
+from areal.utils import stats_tracker
 from areal.utils.rollout_metrics import ConsumedMetrics, capture_metrics
 
 
@@ -44,6 +51,55 @@ async def run_agent(workflow, data_id="data-1"):
             api_key="session-key",
             arena_http_client=client,
         )
+
+
+def test_auxiliary_request_policy_is_explicit_and_copied(workflow):
+    workflow.gen_args = {"temperature": 0.7}
+    assert workflow.get_session_metadata({}) == {
+        "generation_args": {"temperature": 0.7}
+    }
+    prompts = ["Generate a session title."]
+    workflow.econfig["arena_auxiliary_system_prompts"] = prompts
+    metadata = workflow.get_session_metadata({})
+    assert metadata["auxiliary_system_prompts"] == prompts
+    metadata["auxiliary_system_prompts"].clear()
+    assert prompts == ["Generate a session title."]
+
+
+@pytest.mark.parametrize("prompts", [None, ["Title"]])
+def test_auxiliary_policy_loads_through_training_yaml(
+    tmp_path, monkeypatch, workflow, prompts
+):
+    from areal.api import cli_args
+    from areal.utils.stats_logger import StatsLogger
+
+    cfg = OmegaConf.structured(SWEPPOConfig)
+    for key in OmegaConf.missing_keys(cfg):
+        OmegaConf.update(cfg, key, "test")
+    data = OmegaConf.to_container(cfg, resolve=True)
+    data["econfig"].pop("arena_auxiliary_system_prompts", None)
+    if prompts is not None:
+        data["econfig"]["arena_auxiliary_system_prompts"] = prompts
+    path = tmp_path / "experiment.yaml"
+    OmegaConf.save(OmegaConf.create(data), path)
+    monkeypatch.setattr(cli_args.name_resolve, "reconfigure", lambda config: None)
+    monkeypatch.setattr(cli_args, "save_config", lambda config, path: None)
+    monkeypatch.setattr(
+        StatsLogger, "get_log_path", staticmethod(lambda config: str(tmp_path))
+    )
+
+    loaded, _ = cli_args.load_expr_config(["--config", str(path)], SWEPPOConfig)
+    assert loaded.econfig.arena_auxiliary_system_prompts == (prompts or [])
+    workflow.econfig = asdict(loaded.econfig)
+    metadata = workflow.get_session_metadata({})
+    assert metadata.get("auxiliary_system_prompts", []) == (prompts or [])
+
+
+@pytest.mark.parametrize("prompts", ["Title request", [""], [123]])
+def test_invalid_auxiliary_request_policy_is_rejected(workflow, prompts):
+    workflow.econfig["arena_auxiliary_system_prompts"] = prompts
+    with pytest.raises(ValueError, match="nonempty strings"):
+        workflow.get_session_metadata({})
 
 
 @pytest.mark.asyncio
@@ -523,3 +579,131 @@ async def test_stream_attempts_keep_independent_terminal_denominators(workflow):
     assert stats["rollout/stream/b/task_result_count"] == 1
     assert stats["rollout/stream/b/task_attempt_count"] == 2
     assert stats["rollout/task_result_count"] == 3
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("has_finished_jobs", [False, True])
+async def test_impossible_group_cancels_only_outstanding_arena_jobs(
+    workflow, has_finished_jobs
+):
+    """Prune only live jobs and retain observed attempts, terminal results, and scores."""
+    finished_jobs = {9, 10} if has_finished_jobs else set()
+    exporting = asyncio.Event()
+    completed = asyncio.Event()
+    first_four_done = asyncio.Event()
+    allow_fifth = asyncio.Event()
+    release_receipt = asyncio.Event()
+    all_launched = asyncio.Event()
+    launched = []
+    cancelled = []
+    rejected = []
+    never = asyncio.Event()
+
+    async def handle(request):
+        index = workflow_context.get().sample_idx
+        path = request.url.path
+        if path.endswith("/launch_one_task"):
+            launched.append(index)
+            if len(launched) == 12:
+                all_launched.set()
+            if index == 11:
+                await release_receipt.wait()
+            return httpx.Response(
+                202,
+                json={
+                    "job_id": f"j-{index}",
+                    "task_id": f"t-{index}",
+                    "status": "RUNNING",
+                },
+            )
+        if path == f"/openapi/v1/tasks/t-{index}/result":
+            await all_launched.wait()
+            if index in finished_jobs:
+                return httpx.Response(200, json={"status": "DONE", "score": 0.75})
+            if index == 4:
+                await allow_fifth.wait()
+            elif index > 4:
+                await never.wait()
+            return httpx.Response(200, json={"status": "EVAL_FAILED"})
+        assert (request.method, path) == ("POST", f"/openapi/v1/jobs/j-{index}/cancel")
+        cancelled.append(index)
+        release_receipt.set()
+        return httpx.Response(200, json={})
+
+    class Member(RolloutWorkflow):
+        record_group_metrics = Mock()
+
+        async def arun_episode(self, engine, data):
+            try:
+                reward = await workflow.run(
+                    data,
+                    base_url="http://proxy",
+                    api_key="test",
+                    arena_http_client=http,
+                )
+            except ArenaTaskFailedError:
+                rejected.append(workflow_context.get().sample_idx)
+                if len(rejected) == 4:
+                    first_four_done.set()
+                return None
+            workflow.record_episode_metrics(data, reward)
+            if workflow_context.get().sample_idx == 9:
+                completed.set()
+                return {"completed": torch.tensor([reward])}
+            # The score is recorded, but this member is still closing its session.
+            exporting.set()
+            await never.wait()
+
+    inner = Member()
+    grouped = GroupedRolloutWorkflow(inner, 12, Mock(), min_usable_group_size=8)
+    stats_tracker.get("rollout").export()
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as http:
+        with capture_metrics() as metrics:
+            task = asyncio.create_task(
+                grouped.arun_episode(None, {"stream_id": "s", "data_id": "d"})
+            )
+            try:
+                await asyncio.wait_for(first_four_done.wait(), 3)
+                if has_finished_jobs:
+                    await asyncio.wait_for(completed.wait(), 3)
+                    await asyncio.wait_for(exporting.wait(), 3)
+                assert not task.done()
+                assert not cancelled
+                allow_fifth.set()
+                assert await asyncio.wait_for(asyncio.shield(task), 3) is None
+            finally:
+                release_receipt.set()
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+
+    assert sorted(launched) == list(range(12))
+    assert sorted(rejected) == list(range(5))
+    assert sorted(cancelled) == sorted(set(range(5, 12)) - finished_jobs)
+    terminal_count = len(rejected) + len(finished_jobs)
+    inner.record_group_metrics.assert_not_called()
+    consumed = ConsumedMetrics()
+    consumed.consume(SimpleNamespace(metrics=metrics, trajectory=None))
+    stats = consumed.export()
+    for scope in ("rollout", "rollout/stream/s"):
+        assert stats[f"{scope}/task_attempt_count"] == len(launched)
+        assert stats[f"{scope}/task_result_count"] == terminal_count
+        assert stats[f"{scope}/task_attempt/error"] == pytest.approx(
+            len(rejected) / len(launched)
+        )
+        assert stats[f"{scope}/task_status/EVAL_FAILED"] == pytest.approx(
+            len(rejected) / terminal_count
+        )
+        assert stats[f"{scope}/task_attempt/cancelled"] == pytest.approx(
+            len(cancelled) / len(launched)
+        )
+    assert stats["rollout/incomplete_trajectories"] == 5
+    for key in ("rollout/arena_score", "rollout/raw_reward"):
+        if has_finished_jobs:
+            assert stats[key] == pytest.approx(0.75)
+            assert stats[f"{key}__count"] == len(finished_jobs)
+        else:
+            assert key not in stats
+
+    operational = stats_tracker.get("rollout").export()
+    for name in ("launch_success", "call_success", "cleanup_success"):
+        assert operational[f"rollout/arena/{name}__count"] == len(launched)

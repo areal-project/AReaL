@@ -262,10 +262,14 @@ def test_sequence_reduction_requires_packed_sequence_boundaries(mode):
         ("seq_mean", [2.0, 1.0]),
         ("prompt_mean", [1.0, 1.0]),
         ("constant", [2.0, 1.0]),
+        ("turn_mean", [4.0, 1.0]),
     ],
 )
 def test_group_weight_metrics_follow_loss_aggregation(mode, weights):
-    starts, sizes, actual = _group_training_metrics(MASK, [2, 1], [1, 1], mode)
+    turns = torch.tensor([[-1, 0, 1, -1], [-1, 0, 0, 1], [-1, 0, -1, -1]])
+    starts, sizes, actual = _group_training_metrics(
+        MASK, [2, 1], [1, 1], mode, turn_ids=turns
+    )
     torch.testing.assert_close(actual[starts], torch.tensor(weights), rtol=0, atol=0)
     torch.testing.assert_close(sizes[starts], torch.ones(2), rtol=0, atol=0)
 
@@ -282,7 +286,7 @@ def test_m2_mask_narrows_numerator_but_preserves_original_denominator():
 
     with (
         patch(
-            "areal.trainer.ppo.actor._apply_m2po_masking",
+            "areal.trainer.ppo.policy_loss._apply_m2po_masking",
             return_value=filtered_mask,
         ),
         patch("areal.trainer.ppo.actor.stats_tracker"),

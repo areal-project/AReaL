@@ -11,6 +11,9 @@ if TYPE_CHECKING:
     from areal.api.io_struct import ModelRequest
 
 IMAGE_SPANS_KEY = "areal_image_spans"
+MM_PLACEHOLDER_MISMATCH = (
+    "SGLang multimodal placeholders do not match the supplied media."
+)
 
 
 def image_prompt_metadata(

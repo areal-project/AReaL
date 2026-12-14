@@ -162,6 +162,50 @@ are retained for audit, not parsed for training rewards. Model-attributed failur
 retain interactions with zero reward; system and ambiguous failures are rejected. Result
 shards are written under `arena_result_dump_dir` when configured.
 
+### Pending jobs during shutdown
+
+An accepted Arena launch remains owned by its waiting workflow. If that wait is
+cancelled, times out, or raises an error, the client attempts to cancel the exact
+launched Job before releasing the workflow's proxy registration. This also runs when
+normal trainer shutdown destroys pending workflows, including while unwinding Python
+`MemoryError` or CUDA allocator OOM exceptions. Completed Arena results and their reward
+receipts are preserved. No additional cleanup job is launched.
+
+In V1, when the remaining group members cannot reach the configured minimum, AReaL
+discards the group and cancels outstanding members. With 12 samples and a minimum of 8,
+the fifth unusable result triggers cancellation. Four failures still allow the other
+eight to finish. Reaching eight successes leaves outstanding members running. If a
+launch POST is in flight, the client waits up to 10 seconds for its receipt and uses it
+to cancel the owned job.
+
+Cleanup uses the returned `job_id`, or resolves it from the exact `task_id` for older
+launch responses. It never scans or cancels by shared model name. Lookup and
+cancellation share a ten-second budget, capped by the client timeout; failures are
+logged without replacing the original workflow or training exception. Transient lookup
+and cancellation failures retry within that same budget, independently of the
+task-creation retry setting.
+
+This is in-process, best-effort cleanup. A lost launch response can leave an unknown
+Job. `ray.kill`, SIGKILL, host OOM killing, and node loss cannot execute Python cleanup.
+The RPC guard attempts cleanup on SIGTERM, but a platform kill deadline can interrupt
+it. Ray worker-death and OOM errors enter the launcher's failure/post-exit path; that
+does not prove that a dead worker's Arena jobs have been reclaimed. Guaranteed recovery
+of these cases requires service-side expiry or reconciliation.
+
+### Per-task reward metrics
+
+Arena logs aggregate and per-Stream rewards by default. To also log
+`debug/task/<data_id>/raw_reward`, add this to the training YAML.
+
+```yaml
+econfig:
+  arena_log_per_task_reward: true
+```
+
+If the field is absent from the YAML, the equivalent CLI override is
+`+econfig.arena_log_per_task_reward=true`. Each distinct dataset task adds a separate
+metric series in W&B.
+
 ### Multimodal request limits
 
 Configure SGLang's item-count limits through the training YAML:
@@ -182,15 +226,19 @@ and can increase preprocessing memory use.
 
 ### Task failure metrics in W&B
 
+A pruned group counts as a rejected group. Its fixed-size pass@k and slot yields are
+omitted. Members that already reported a score retain that observation. Members
+cancelled while waiting for a score contribute no reward observation.
+
 Arena task outcomes are recorded once when each agent call finishes, before proxy
 export, zero-reward recovery, or group filtering. Rejected attempts are included when
 their rollout results are consumed to form a training batch; pending attempts belong to
 a later batch's metric window.
 
 - `rollout/task_attempt_count`: all finished agent calls, including local errors and
-  cancellation. `rollout/task_attempt/{success,error,cancelled}` are fractions of these
-  calls. Success here means the Arena call returned a reward, not that the trajectory
-  was accepted for training.
+  cancellations during group pruning. `rollout/task_attempt/{success,error,cancelled}`
+  are fractions of these calls. Success here means the Arena call returned a reward, not
+  that the trajectory was accepted for training.
 - `rollout/task_result_count`: calls with an observed Arena terminal status.
   `rollout/harness_success` counts `DONE`/`OK`; `rollout/harness_error` counts
   `HARNESS_FAILED`. `rollout/task_error` includes all failed terminal statuses, such as
@@ -522,3 +570,66 @@ or adaptive thinking controls. Chat rendering uses the checkpoint's template def
 and any Harness request overrides. These differences affect training semantics; the
 profile is intended for Arena integration validation, not a claim of full recipe
 equivalence.
+
+### Externally scored artifacts
+
+For Harnesses that score an artifact and finish with an empty auxiliary response, set
+`econfig.arena_response_validation_policy: artifact_reward` explicitly. This policy
+preserves the external episode reward only for successful concat exports with PRM
+disabled. Malformed tool calls remain invalid. The default `final_response` policy still
+requires usable final text or a tool call.
+
+### Auxiliary model requests
+
+Harnesses can issue model calls such as session-title generation after solving a task.
+To keep these calls out of training trajectories, explicitly allowlist their complete
+system prompts in the normal training YAML:
+
+```yaml
+econfig:
+  arena_auxiliary_system_prompts:
+    - "Generate a session title."
+```
+
+Replace the example with the exact prompt emitted by the Harness. The default empty list
+disables exclusion. Chat Completions matches the leading system message; Responses
+matches non-empty `instructions` or a leading system message in `input`. Empty
+instructions are ignored, and additional non-empty system or developer instructions keep
+the request in training. Matching uses the effective request after session defaults are
+merged. Calls with tools, including inherited tools, remain in training; an explicit
+empty tools list can disable inherited tools. Matched tool-free calls use isolated
+interaction and failure state so they cannot replace the task's reward target.
+
+### Multiple Harnesses for one Stream
+
+Multiple `arena_streams` entries may share a `stream_id` to run the same dataset through
+different Harnesses. Give every entry a unique `name`; sampling weights, Harness
+selection, reward settings, and per-stream metrics use that logical name. Each entry
+contributes its own sampling weight even when its Stream ID is shared.
+
+## Rollout failures during training
+
+For v1 single-controller Ray training, `ArenaStreamAgentWorkflow` coordinates recovery
+across the workers of a training workflow using the shared run filesystem. The trainer
+creates and removes its coordination directory. When supplying `recovery_directory`, use
+a separate writable run directory and manage its lifetime. Local, SPMD, and v2 training
+do not opt into this policy. It recovers an outage while the trainer is alive.
+
+The Qwen 27B recipe requests 12 slots with a minimum of 8. With
+`drop_incomplete_group: false`, only usable slots contribute to reward normalization. A
+model-attributed failure with exportable interactions can contribute a zero; a missing
+resource or empty export contributes no reward. With `drop_incomplete_group: true`, one
+missing slot rejects the group. The configured dynamic filter still runs after group
+admission.
+
+An isolated resource 404 has a three-request budget including the first request. A
+transient result read keeps the known task and polls it again while service probes are
+healthy. A confirmed outage invalidates the attempt, drains owned sessions, and replays
+all slots of the same reserved prompt after recovery. With deterministic sampling, each
+replay uses fresh proxy sessions and the same derived seeds for the same task, slot and
+request index. The controller suspends the callback deadline during the outage;
+successful result reads and slot completions can renew it during replay. An idle healthy
+replay still times out. Permission, probe configuration, and unrecoverable cleanup
+errors propagate to the trainer. Gateway deployments that mask routing errors as bare
+404s must support read-only method discovery on the affected route or expose a readable
+reference result.

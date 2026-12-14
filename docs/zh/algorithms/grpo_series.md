@@ -74,7 +74,7 @@ python3 examples/math/gsm8k_rl.py \
 ### 策略梯度损失聚合（`actor.loss_aggregation`）
 
 `token_mean` 对有效 token 求平均，`seq_mean` 对每条响应的 token 均值求平均，
-`prompt_mean` 对每个提示组的 token 均值求平均，`constant` 则将 token 损失总和除以有效响应数与
+`prompt_mean` 对每个提示组的 token 均值求平均，`turn_mean` 根据 rollout 的 `turn_ids` 计算每轮 token 均值后再对轮次取平均，`constant` 则将 token 损失总和除以有效响应数与
 `actor.loss_aggregation_divisor` 的乘积。
 
 `prompt_mean` 与其他模式使用相同的响应级优化器调度。同一物理提示组可以跨优化器步骤和引擎微批次。
@@ -133,11 +133,15 @@ actor:
 | ----------------- | ------------- | ------ | ---------------------------------------------------------------- |
 | `eps_clip`        | float         | `0.2`  | 下裁剪边界：比率裁剪到 `[1-eps_clip, ...]`                       |
 | `eps_clip_higher` | float \| None | `None` | 上裁剪边界：设置时，比率裁剪到 `[1-eps_clip, 1+eps_clip_higher]` |
+| `c_clip`          | float \| None | `None` | 双重裁剪下界系数（$> 1.0$），用于负优势；为 `None` 时禁用        |
 
 当 `eps_clip_higher` 为 `None` 时，使用对称裁剪： $\text{clip}(r, 1-\epsilon, 1+\epsilon)$。
 
 当设置 `eps_clip_higher` 时（DAPO风格），使用非对称裁剪： $\text{clip}(r, 1-\epsilon_{\text{low}},
 1+\epsilon_{\text{high}})$。
+
+当设置 `c_clip`（$c > 1.0$）时，启用 [Dual-Clip PPO (Ye et al., AAAI
+2020)](https://arxiv.org/abs/1912.09729)，在优势为负时对代理目标施加额外下界，避免过大的重要性比率导致策略更新不稳定。
 
 ### 重要性采样级别（`actor.importance_sampling_level`）
 
@@ -375,7 +379,7 @@ A_t = \delta_t + \gamma \lambda A_{t+1}, \qquad
 G_t = A_t + V_t,
 $$
 
-其中$\gamma$为`actor.discount`，$\lambda$为`actor.gae_lambda`配置解析出的逐轨迹取值。奖励$r_t$包含结果奖励增量和token级KL惩罚。以EOS结束的轨迹使用0作为终止bootstrap；没有EOS的截断轨迹则使用最后一个value估计进行bootstrap。
+其中$\gamma$为`actor.discount`，$\lambda$为`actor.gae_lambda`配置解析出的逐轨迹取值。奖励$r_t$包含结果奖励增量和token级KL惩罚。以EOS结束的轨迹，以及保留终局奖励的截断轨迹（默认`actor.mask_no_eos_with_zero=False`），均使用0作为终止bootstrap；仅当`actor.mask_no_eos_with_zero=True`将截断轨迹的终局奖励置0时，才使用最后一个value估计进行bootstrap。
 
 #### Turn级GAE
 

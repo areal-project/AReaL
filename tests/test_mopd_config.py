@@ -8,6 +8,7 @@ from omegaconf import OmegaConf
 from areal.api.cli_args import (
     DatasetSourceConfig,
     InferenceEngineConfig,
+    LossTermConfig,
     MOPDConfig,
     MOPDLossConfig,
     MOPDTeacherEngineConfig,
@@ -15,6 +16,7 @@ from areal.api.cli_args import (
     MOPDTeacherSpec,
     PPOActorConfig,
     PPOConfig,
+    RejectionSamplingConfig,
     SchedulerConfig,
     SchedulingSpec,
     SchedulingStrategy,
@@ -129,6 +131,57 @@ def test_mopd_execution_plan_short_circuits_disabled_objectives(
 
     assert plan is not None
     assert (plan.requires_teacher_scoring, plan.requires_rl) == expected
+
+
+@pytest.mark.parametrize(
+    "mode,expected",
+    [
+        ("per_term", True),
+        ("disabled", False),
+        ("overrides_actor", False),
+        ("inherits_actor", True),
+        ("no_proximal", None),
+    ],
+)
+def test_pure_named_mopd_plans_proximal_forward_for_effective_rejection(mode, expected):
+    rejection = {"action": "mask", "upper": 2.0}
+    spec = LossTermConfig(
+        implementation="mopd",
+        enabled=mode != "disabled",
+        kwargs=(
+            {}
+            if mode == "inherits_actor"
+            else {
+                "rejection_sampling": None if mode == "overrides_actor" else rejection
+            }
+        ),
+    )
+    config = _ppo_config(
+        _mopd_config(),
+        actor=PPOActorConfig(
+            backend=MEGATRON_BACKEND,
+            weight_update_mode="awex",
+            scheduling_spec=(SchedulingSpec(port_count=3),),
+            use_decoupled_loss=mode != "no_proximal",
+            recompute_logprob=False,
+            rejection_sampling=(
+                RejectionSamplingConfig(**rejection)
+                if mode in {"overrides_actor", "inherits_actor"}
+                else None
+            ),
+            losses={
+                "distill": spec,
+                **({"policy": LossTermConfig()} if not spec.enabled else {}),
+            },
+        ),
+    )
+    if expected is None:
+        with pytest.raises(ValueError, match="Named MOPD rejection_sampling requires"):
+            MOPDExecutionPlan.from_config(config)
+    else:
+        plan = MOPDExecutionPlan.from_config(config)
+        assert plan is not None and not plan.requires_rl
+        assert plan.requires_prox_logp is expected
 
 
 def test_mopd_forked_rollout_requires_worker_and_nccl_ports():

@@ -35,7 +35,12 @@ from areal.api import (
 )
 from areal.api.cli_args import MicroBatchSpec
 from areal.api.io_struct import DeviceRuntimeInfo
-from areal.api.loss import LossFunction, LossNormalizer, LossValue
+from areal.api.loss import (
+    LossFunction,
+    LossNormalizer,
+    LossValue,
+    strip_actor_loss_inputs,
+)
 from areal.engine.core.distributed import (
     patch_dist_group_timeout,
     warmup_process_groups,
@@ -1028,7 +1033,7 @@ class ArchonEngine(TrainEngine):
         trie_node = inputs.pop("trie_node", None)
         inputs.pop("turn_ids", None)
         inputs.pop("is_truncated", None)
-        inputs.pop("_pg_token_weights", None)
+        strip_actor_loss_inputs(inputs, getattr(self, "_loss_input_keys", ()))
 
         # Tree training: labels are derived from trie structure, not torch.roll.
         # (Tree input_ids is 1D packed format, so roll would be wrong anyway.)
@@ -1481,6 +1486,8 @@ class ArchonPPOActor(ArchonEngine):
 
         super().__init__(config)
         self.actor = PPOActor(config, self)
+        if self.actor.actor_loss is not None:
+            self._loss_input_keys = self.actor.actor_loss.loss_input_keys
 
     def configure_mopd_loss(self, config) -> None:
         self.actor.configure_mopd_loss(config)

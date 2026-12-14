@@ -35,6 +35,7 @@ def test_normalize_rocm_attention_backend(
     assert server_args.attention_backend == expected
 
 
+@pytest.mark.sglang
 def test_awex_entrypoint_replaces_fa3_on_rocm(monkeypatch):
     import runpy
     import sys

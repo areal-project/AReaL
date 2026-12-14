@@ -2,6 +2,7 @@
 
 import gc
 import sys
+import threading
 
 import pytest
 import ray
@@ -38,6 +39,8 @@ def _scheduler(tmp_path, n_gpus_per_node: int = 8) -> RayScheduler:
     scheduler.startup_timeout = 30.0
     scheduler.health_check_interval = 0.1
     scheduler.exp_config = None
+    scheduler._worker_watches = {}
+    scheduler._worker_watches_lock = threading.Lock()
     scheduler._workers = {}
     scheduler._launchers = {}
     scheduler._placement_groups = {}
@@ -105,7 +108,9 @@ def test_prepare_worker_specs_expands_single_spec(tmp_path):
 
     schedulings = scheduler._prepare_worker_specs("actor", 2, [spec])
 
-    assert schedulings == [spec, spec]
+    assert len(schedulings) == 2
+    assert all(s.gpu == spec.gpu for s in schedulings)
+    assert spec.env_vars == {}
 
 
 def test_empty_scheduling_spec_fails(tmp_path):
@@ -546,3 +551,541 @@ def test_colocation_target_not_found_raises_error(tmp_path):
 
     with pytest.raises(WorkerNotFoundError):
         scheduler.create_workers(job)
+
+
+def test_native_runtime_env_isolates_driver_paths_and_preserves_config(
+    tmp_path, monkeypatch
+):
+    import copy
+
+    scheduler = _scheduler(tmp_path)
+    monkeypatch.setattr(
+        ray_scheduler,
+        "get_env_vars",
+        lambda: {"PYTHONPATH": "/driver/site-packages", "SETTING": "driver"},
+    )
+    spec = SchedulingSpec(
+        cpu=1,
+        gpu=1,
+        env_vars={"SETTING": "role"},
+        ray_runtime_env={
+            "container": {"image": "train:test", "run_options": ["--ipc=host"]},
+            "env_vars": {"SETTING": "runtime", "IMAGE_ONLY": "yes"},
+        },
+    )
+    original = copy.deepcopy(spec)
+    prepared = scheduler._prepare_worker_specs("actor", 2, [spec])
+    assert spec == original
+    env = prepared[0].ray_runtime_env["env_vars"]
+    assert "PYTHONPATH" not in env
+    assert env["SETTING"] == "role"
+    assert env["IMAGE_ONLY"] == "yes"
+    assert prepared[0].env_vars == env
+    spec.env_vars["PYTHONPATH"] = "/mounted/source"
+    prepared = scheduler._prepare_worker_specs("actor", 1, [spec])
+    assert prepared[0].ray_runtime_env["env_vars"]["PYTHONPATH"] == "/mounted/source"
+
+
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("ray_runtime_env", {"image_uri": "other:test"}),
+        ("gpu", 2),
+        ("cpu", 2),
+        ("env_vars", {"ROLE_ENV": "different"}),
+    ],
+)
+def test_native_runtime_env_rejects_heterogeneous_role(tmp_path, field, value):
+    import copy
+
+    spec = SchedulingSpec(cpu=1, gpu=1, ray_runtime_env={"image_uri": "train:test"})
+    other = copy.deepcopy(spec)
+    setattr(other, field, value)
+    with pytest.raises(ValueError, match="uniform"):
+        _scheduler(tmp_path)._prepare_worker_specs("actor", 2, [spec, other])
+
+
+@pytest.mark.parametrize("replicas,gpus", [(2, 4), (8, 1)])
+@pytest.mark.parametrize("fork", [False, True])
+def test_native_colocation_creates_image_launcher_without_more_gpus(
+    tmp_path, monkeypatch, replicas, gpus, fork
+):
+    from types import SimpleNamespace
+
+    scheduler = _scheduler(tmp_path)
+    scheduler._workers["actor"] = [_worker_info(f"actor/{i}") for i in range(8)]
+    node = dict(
+        host="node-a", node_id="a" * 56, visible_devices=[str(i) for i in range(8)]
+    )
+    scheduler._launchers["actor"] = [
+        SimpleNamespace(get_node_info=SimpleNamespace(remote=lambda: node))
+    ]
+    options_seen, batches = [], []
+
+    def options(**kwargs):
+        options_seen.append(kwargs)
+        return SimpleNamespace(
+            remote=lambda *args: SimpleNamespace(
+                start_workers=SimpleNamespace(
+                    remote=lambda batch: batches.append(batch)
+                )
+            )
+        )
+
+    monkeypatch.setattr(
+        ray_scheduler, "RayWorkerProcessLauncher", SimpleNamespace(options=options)
+    )
+    monkeypatch.setattr(ray_scheduler.ray, "get", lambda refs, **kwargs: refs)
+    job = Job(
+        role="rollout",
+        replicas=replicas,
+        tasks=[
+            SchedulingSpec(
+                cpu=1, gpu=gpus, ray_runtime_env={"image_uri": "rollout:test"}
+            )
+        ],
+        scheduling_strategy=SchedulingStrategy(
+            type="colocation", target="actor", fork=fork
+        ),
+    )
+    if not fork:
+        with pytest.raises(
+            WorkerCreationError, match="cannot reuse the target process"
+        ):
+            scheduler.create_workers(job)
+        assert not options_seen
+        assert not batches
+        return
+    assert scheduler.create_workers(job) == [f"rollout/{i}" for i in range(replicas)]
+    assert len(options_seen) == 1
+    opts = options_seen[0]
+    assert opts["num_gpus"] == 0
+    assert opts["runtime_env"]["image_uri"] == "rollout:test"
+    assert opts["scheduling_strategy"].node_id == "a" * 56
+    assert opts["scheduling_strategy"].soft is False
+    assert [w["extra_env"]["SLURM_LOCALID"] for w in batches[0]] == list(
+        map(str, range(replicas))
+    )
+    assert [w["gpu_devices"] for w in batches[0]] == [
+        [str(j) for j in range(i * gpus, (i + 1) * gpus)] for i in range(replicas)
+    ]
+
+
+def test_colocation_env_only_runtime_cannot_override_process_reuse(tmp_path):
+    scheduler = _scheduler(tmp_path)
+    scheduler._workers["actor"] = [_worker_info("actor/0")]
+    job = Job(
+        role="rollout",
+        replicas=1,
+        tasks=[
+            SchedulingSpec(
+                cpu=1, gpu=1, ray_runtime_env={"env_vars": {"ROLE_ENV": "rollout"}}
+            )
+        ],
+        scheduling_strategy=SchedulingStrategy(
+            type="colocation", target="actor", fork=False
+        ),
+    )
+    with pytest.raises(WorkerCreationError, match="cannot reuse the target process"):
+        scheduler.create_workers(job)
+
+
+def test_native_separation_passes_runtime_env_before_launcher_import(
+    tmp_path, monkeypatch
+):
+    from types import SimpleNamespace
+
+    scheduler = _scheduler(tmp_path)
+    options_seen = []
+    node = dict(host="node-a", node_id="a" * 56, visible_devices=["0", "1"])
+    launcher = SimpleNamespace(
+        get_node_info=SimpleNamespace(remote=lambda: node),
+        start_workers=SimpleNamespace(remote=lambda batch: None),
+    )
+
+    def options(**kwargs):
+        options_seen.append(kwargs)
+        return SimpleNamespace(remote=lambda *args: launcher)
+
+    monkeypatch.setattr(
+        ray_scheduler, "RayWorkerProcessLauncher", SimpleNamespace(options=options)
+    )
+    monkeypatch.setattr(ray_scheduler.ray, "get", lambda refs, **kwargs: refs)
+    monkeypatch.setattr(scheduler, "_create_placement_group", lambda *args: object())
+    monkeypatch.setattr(
+        ray_scheduler, "PlacementGroupSchedulingStrategy", lambda **kwargs: kwargs
+    )
+    job = Job(
+        role="actor",
+        replicas=2,
+        tasks=[
+            SchedulingSpec(
+                cpu=1,
+                gpu=1,
+                mem=1,
+                env_vars={"PYTHONPATH": "/source"},
+                ray_runtime_env={
+                    "container": {
+                        "image": "train:test",
+                        "run_options": ["--device=/dev/nvidia0"],
+                    }
+                },
+            )
+        ],
+    )
+    assert scheduler.create_workers(job) == ["actor/0", "actor/1"]
+    assert len(options_seen) == 1
+    env = options_seen[0]["runtime_env"]
+    assert env["container"] == job.tasks[0].ray_runtime_env["container"]
+    assert env["env_vars"]["PYTHONPATH"] == "/source"
+    assert "env_vars" not in job.tasks[0].ray_runtime_env
+
+
+def test_native_cpu_colocation_fails_before_launch(tmp_path):
+    scheduler = _scheduler(tmp_path)
+    scheduler._workers["actor"] = [_worker_info("actor/0")]
+    job = Job(
+        role="ref",
+        replicas=1,
+        tasks=[SchedulingSpec(gpu=0, ray_runtime_env={"image_uri": "ref:test"})],
+        scheduling_strategy=SchedulingStrategy(type="colocation", target="actor"),
+    )
+    with pytest.raises(WorkerCreationError, match="colocation requires GPUs"):
+        scheduler.create_workers(job)
+
+
+def test_grouped_colocation_rejects_duplicate_nodes_before_launch(
+    tmp_path, monkeypatch
+):
+    from types import SimpleNamespace
+
+    scheduler = _scheduler(tmp_path)
+    node = dict(host="node-a", node_id="a" * 56, visible_devices=["0", "1"])
+    launcher = SimpleNamespace(get_node_info=SimpleNamespace(remote=lambda: node))
+    scheduler._workers["actor"] = [_worker_info(f"actor/{i}") for i in range(4)]
+    scheduler._launchers["actor"] = [launcher, launcher]
+    monkeypatch.setattr(ray_scheduler.ray, "get", lambda refs, **kwargs: refs)
+    job = Job(
+        role="rollout",
+        replicas=2,
+        tasks=[SchedulingSpec(gpu=2, ray_runtime_env={"image_uri": "rollout:test"})],
+        scheduling_strategy=SchedulingStrategy(type="colocation", target="actor"),
+    )
+    with pytest.raises(WorkerCreationError, match="one target launcher per node"):
+        scheduler.create_workers(job)
+
+
+def test_worker_watch_queries_only_unanswered_launchers_once(monkeypatch):
+    from unittest.mock import Mock
+
+    launchers = [Mock(), Mock()]
+    refs = [launcher.worker_statuses.remote.return_value for launcher in launchers]
+    watch = ray_scheduler._RayWorkerWatch(
+        [(launcher, [f"rollout/{i}"]) for i, launcher in enumerate(launchers)]
+    )
+    wait = Mock(side_effect=[([refs[0]], [refs[1]]), (refs, [])])
+    monkeypatch.setattr(ray, "wait", wait)
+    statuses = [
+        {"rollout/0": {"exists": True, "returncode": None}},
+        {"rollout/1": {"exists": True, "returncode": -9, "pid": 42}},
+    ]
+    monkeypatch.setattr(ray, "get", lambda ref: statuses[refs.index(ref)])
+    assert watch.poll() == {1}
+    with pytest.raises(ray_scheduler.WorkerFailedError, match="rollout/1") as failure:
+        watch.poll()
+    assert failure.value.exit_code == -9
+    launchers[1].worker_statuses.remote.assert_called_once()
+    assert all(call.kwargs["timeout"] == 2 for call in wait.call_args_list)
+
+
+def test_worker_watch_reports_transient_launcher_disconnect_as_unknown(monkeypatch):
+    from unittest.mock import Mock
+
+    launcher = Mock()
+    watch = ray_scheduler._RayWorkerWatch([(launcher, ["rollout/0"])])
+    monkeypatch.setattr(ray, "wait", lambda refs, **kwargs: (refs, []))
+    monkeypatch.setattr(
+        ray, "get", Mock(side_effect=ray.exceptions.RayActorError("disconnected"))
+    )
+    assert watch.poll() == {0}
+    assert not watch.pending
+
+
+def test_worker_watch_evicts_failed_client_ref_and_reports_other_launcher(monkeypatch):
+    from concurrent.futures import Future
+    from unittest.mock import Mock
+
+    from ray.util.client.common import ClientObjectRef
+
+    broken_id = Future()
+    broken_id.set_exception(ConnectionError("status call failed to schedule"))
+    broken_ref = ClientObjectRef(broken_id)
+    failed_launcher, healthy_launcher = Mock(), Mock()
+    retry_ref = Mock()
+    failed_launcher.worker_statuses.remote.side_effect = [broken_ref, retry_ref]
+    healthy_ref = healthy_launcher.worker_statuses.remote.return_value
+    watch = ray_scheduler._RayWorkerWatch(
+        [(failed_launcher, ["rollout/0"]), (healthy_launcher, ["rollout/1"])]
+    )
+    wait = Mock(side_effect=[([healthy_ref], []), ([retry_ref, healthy_ref], [])])
+    monkeypatch.setattr(ray, "wait", wait)
+    get = Mock(
+        side_effect=[
+            {"rollout/1": {"exists": True, "returncode": None}},
+            {"rollout/0": {"exists": True, "returncode": None}},
+            {"rollout/1": {"exists": True, "returncode": -9}},
+        ]
+    )
+    monkeypatch.setattr(ray, "get", get)
+
+    assert watch.poll() == {0}
+    wait.assert_called_once_with([healthy_ref], num_returns=1, timeout=2)
+    assert not watch.pending
+    with pytest.raises(ray_scheduler.WorkerFailedError, match="rollout/1"):
+        watch.poll()
+    assert failed_launcher.worker_statuses.remote.call_count == 2
+
+
+def test_worker_watch_checks_other_launcher_with_unresolved_client_ref(monkeypatch):
+    from concurrent.futures import Future
+    from unittest.mock import Mock
+
+    from ray.util.client.common import ClientObjectRef
+
+    scheduling_id = Future()
+    pending_ref = ClientObjectRef(scheduling_id)
+    delayed, dead = Mock(), Mock()
+    delayed.worker_statuses.remote.return_value = pending_ref
+    dead_ref = dead.worker_statuses.remote.return_value
+    watch = ray_scheduler._RayWorkerWatch(
+        [(delayed, ["rollout/0"]), (dead, ["rollout/1"])]
+    )
+    wait = Mock(return_value=([dead_ref], []))
+    monkeypatch.setattr(ray, "wait", wait)
+    monkeypatch.setattr(
+        ray, "get", lambda ref: {"rollout/1": {"exists": True, "returncode": -9}}
+    )
+
+    watchdog = threading.Timer(2, scheduling_id.cancel)
+    watchdog.start()
+    try:
+        with pytest.raises(ray_scheduler.WorkerFailedError, match="rollout/1"):
+            watch.poll()
+        wait.assert_called_once_with([dead_ref], num_returns=1, timeout=2)
+        assert watch.pending[0] is pending_ref
+        delayed.worker_statuses.remote.assert_called_once_with(["rollout/0"])
+        assert not scheduling_id.done()
+    finally:
+        watchdog.cancel()
+        scheduling_id.cancel()
+
+
+def test_worker_watch_reads_client_status_without_ray_wait(monkeypatch):
+    from concurrent.futures import Future
+    from unittest.mock import Mock
+
+    from ray.util.client.common import ClientObjectRef
+
+    client_result = Future()
+    client_ref = ClientObjectRef(Future())
+    client_ref._id_future.set_result(b"id")
+    monkeypatch.setattr(client_ref, "future", lambda: client_result)
+    wait = Mock()
+    monkeypatch.setattr(ray, "wait", wait)
+    launcher = Mock()
+    launcher.worker_statuses.remote.return_value = client_ref
+    watch = ray_scheduler._RayWorkerWatch([(launcher, ["rollout/0"])])
+
+    assert watch.poll() == {0}
+    client_result.set_result({"rollout/0": {"exists": True, "returncode": -9}})
+    with pytest.raises(ray_scheduler.WorkerFailedError, match="rollout/0"):
+        watch.poll()
+    wait.assert_not_called()
+    launcher.worker_statuses.remote.assert_called_once_with(["rollout/0"])
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Guard supervision requires Linux")
+@pytest.mark.parametrize("remove_alias", [None, "unsubscribe", "delete"])
+def test_colocated_watches_notify_subscribers_and_include_owner_logs(
+    monkeypatch, tmp_path, remove_alias
+):
+    from unittest.mock import Mock
+
+    scheduler = _scheduler(tmp_path)
+    launcher = Mock()
+    info = _worker_info("actor/0", role="actor")
+    info.launchers = [launcher]
+    scheduler._workers["actor"] = [info]
+    scheduler._launchers["actor"] = [launcher]
+    scheduler._colocated_roles["rollout"] = "actor"
+    log_tail = Mock(return_value="Guard crashed on rank 0")
+    monkeypatch.setattr(scheduler, "_read_log_tail", log_tail)
+    allow_exit = threading.Event()
+    ref = launcher.worker_statuses.remote.return_value
+    assert_started = threading.Event()
+
+    def wait(refs, **kwargs):
+        assert_started.set()
+        assert allow_exit.wait(2)
+        return [ref], []
+
+    monkeypatch.setattr(ray, "wait", wait)
+    monkeypatch.setattr(
+        ray, "get", lambda _: {"actor/0": {"exists": True, "returncode": -9}}
+    )
+    alias_failure, owner_failure = Mock(), Mock()
+    reported = threading.Event()
+
+    def on_owner_failure(exc):
+        owner_failure(exc)
+        reported.set()
+
+    stop_alias = scheduler.monitor_worker_failures("rollout", alias_failure)
+    stop_owner = scheduler.monitor_worker_failures("actor", on_owner_failure)
+    assert stop_alias is not None and stop_owner is not None
+    try:
+        assert assert_started.wait(2)
+        assert list(scheduler._worker_watches) == ["actor"]
+        scheduler._check_worker_process_status("actor")
+        if remove_alias == "unsubscribe":
+            stop_alias()
+        elif remove_alias == "delete":
+            scheduler.delete_workers("rollout")
+        allow_exit.set()
+        assert reported.wait(2)
+        if remove_alias:
+            alias_failure.assert_not_called()
+        else:
+            alias_failure.assert_called_once_with(owner_failure.call_args.args[0])
+        with pytest.raises(ray_scheduler.WorkerFailedError, match="Guard crashed"):
+            scheduler._check_worker_process_status("actor")
+        log_tail.assert_called_once_with("actor")
+        launcher.worker_statuses.remote.assert_called_once_with(["actor/0"])
+    finally:
+        allow_exit.set()
+        stop_owner()
+        stop_alias()
+    assert not scheduler._worker_watches
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Guard supervision requires Linux")
+def test_worker_monitor_survives_transport_error_and_reports_launcher_death(
+    monkeypatch, tmp_path
+):
+    import threading
+    from unittest.mock import Mock
+
+    scheduler = _scheduler(tmp_path)
+    scheduler.health_check_interval = 0.01
+    launcher = Mock()
+    info = _worker_info("rollout/0", role="rollout")
+    info.launchers = [launcher]
+    scheduler._workers["rollout"] = [info]
+    scheduler._launchers["rollout"] = [launcher]
+    first_ref, new_ref = Mock(), Mock()
+    launcher.worker_statuses.remote.side_effect = [first_ref, new_ref]
+    wait = Mock(side_effect=[ConnectionError("reconnecting"), ([new_ref], [])])
+    monkeypatch.setattr(ray, "wait", wait)
+    monkeypatch.setattr(ray, "get", Mock(side_effect=ray.exceptions.ActorDiedError()))
+    failures = []
+    failed = threading.Event()
+
+    def on_failure(exc):
+        failures.append(exc)
+        failed.set()
+
+    stop = scheduler.monitor_worker_failures("rollout", on_failure)
+    try:
+        assert failed.wait(2)
+        assert len(failures) == 1
+        assert isinstance(failures[0], ray_scheduler.LauncherFailedError)
+        assert launcher.worker_statuses.remote.call_count == 2
+        assert wait.call_args_list[0].args == ([first_ref],)
+        assert wait.call_args_list[1].args == ([new_ref],)
+    finally:
+        stop()
+        scheduler._workers.clear()
+        scheduler._launchers.clear()
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Guard supervision requires Linux")
+def test_worker_monitor_reports_guard_exit_on_local_ray(tmp_path, local_ray_cluster):
+    import os
+    import shlex
+    import signal
+    import threading
+    import time
+
+    scheduler = _scheduler(tmp_path)
+    launcher = ray_scheduler.RayWorkerProcessLauncher.options(num_cpus=1).remote(
+        "rollout",
+        str(tmp_path / "rollout.log"),
+        str(tmp_path / "merged.log"),
+        "GPU",
+        "CUDA_VISIBLE_DEVICES",
+        {},
+    )
+    pid_file = tmp_path / "guard.pid"
+    guard = tmp_path / "guard.py"
+    guard.write_text(
+        "import os, subprocess, sys, time\n"
+        "from pathlib import Path\n"
+        "subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])\n"
+        "tmp = Path(sys.argv[1]).with_suffix('.tmp')\n"
+        "tmp.write_text(str(os.getpid()))\n"
+        "tmp.replace(sys.argv[1])\n"
+        "time.sleep(60)\n"
+    )
+    stop = None
+    try:
+        ray.get(
+            launcher.start_workers.remote(
+                [
+                    dict(
+                        role="rollout",
+                        worker_index=0,
+                        gpu_devices=[],
+                        cmd=shlex.join([sys.executable, str(guard), str(pid_file)]),
+                        experiment_name="test_ray_scheduler",
+                        trial_name="trial",
+                        name_resolve_type="nfs",
+                        nfs_record_root=str(tmp_path / "name_resolve"),
+                        etcd3_addr="localhost:2379",
+                        fileroot=str(tmp_path),
+                    )
+                ]
+            ),
+            timeout=30,
+        )
+        info = _worker_info("rollout/0", role="rollout")
+        info.launchers = [launcher]
+        scheduler._workers["rollout"] = [info]
+        scheduler._launchers["rollout"] = [launcher]
+        failures = []
+        failed = threading.Event()
+
+        def on_failure(exc):
+            failures.append(exc)
+            failed.set()
+
+        stop = scheduler.monitor_worker_failures("rollout", on_failure)
+        assert stop is not None
+        deadline = time.monotonic() + 5
+        while not pid_file.exists() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        pid = int(pid_file.read_text())
+        os.kill(pid, signal.SIGKILL)
+        assert failed.wait(5)
+        assert len(failures) == 1
+        assert isinstance(failures[0], ray_scheduler.WorkerFailedError)
+        assert failures[0].exit_code == -signal.SIGKILL
+        assert f"Guard PID {pid}" in str(failures[0])
+    finally:
+        if stop is not None:
+            stop()
+        try:
+            ray.get(launcher.stop_all_processes.remote(), timeout=15)
+        finally:
+            ray.kill(launcher, no_restart=True)
+            scheduler._workers.clear()
+            scheduler._launchers.clear()
