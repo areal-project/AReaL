@@ -394,6 +394,18 @@ if __name__ == "__main__":
     # Patch build_app so run_server uses our version
     _api_server_module.build_app = _areal_build_app
 
+    _original_init_app_state = _api_server_module.init_app_state
+
+    async def _areal_init_app_state(engine_client, state, *args, **kwargs):
+        await _original_init_app_state(engine_client, state, *args, **kwargs)
+        from areal.engine.awex.plugins.vllm_plugin import (
+            maybe_start_awex_colocate_driver,
+        )
+
+        maybe_start_awex_colocate_driver(state)
+
+    _api_server_module.init_app_state = _areal_init_app_state
+
     cli_env_setup()
     parser = FlexibleArgumentParser(
         description="vLLM OpenAI-Compatible RESTful API server."
