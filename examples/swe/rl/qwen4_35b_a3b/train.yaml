@@ -113,17 +113,6 @@ actor:
   gae_lambda: areal.trainer.ppo.lambda_fn.vapo_length_adaptive_gae
   gae_lambda_kwargs:
     alpha: 1.5
-  advantage:
-    outcome_reward_shaping:
-      implementation: examples.swe.rl.qwen4_35b_a3b.efficiency.reward_weighted_efficiency
-      kwargs:
-        success_threshold: 1.0e-6
-        strength: 0.1
-        factor_min: 0.5
-        factor_max: 1.5
-        relative_dead_zone: 0.09531017980432493
-        turn_weight: 0.5
-        response_token_weight: 0.5
   use_decoupled_loss: true
   rejection_sampling:
     metric: ratio

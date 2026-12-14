@@ -2119,26 +2119,6 @@ def cycle_dataloader(dataloader: StatefulDataLoader, num_cycles: int = -1):
             break
 
 
-def rollout_row_membership(
-    meta: TrajBatchMeta, rows: torch.Tensor
-) -> tuple[torch.Tensor, torch.Tensor, list[float | None]]:
-    """Return the logical rollout for each row, first rows, and reward references."""
-    counts: list[int] = []
-    references: list[float | None] = []
-    groups = meta.rollout_groups or [None] * meta.n_trajs
-    for group, size in zip(groups, meta.traj_group_sizes):
-        counts.extend(group.row_counts if group is not None else [1] * size)
-        references.extend(group.rewards if group is not None else [None] * size)
-    repeats = torch.tensor(counts, device=rows.device, dtype=torch.long)
-    starts = repeats.cumsum(0) - repeats
-    member = torch.repeat_interleave(
-        torch.arange(len(counts), device=rows.device),
-        repeats,
-        output_size=rows.shape[0],
-    )
-    return member, starts, references
-
-
 def normalize_rollout_rewards(
     row_rewards: torch.Tensor,
     norm: "Normalization",
@@ -2163,7 +2143,19 @@ def normalize_rollout_rewards(
     )
     if norm.mean_level is None and norm.std_level is None:
         return scores.float()
-    member, starts, explicit = rollout_row_membership(meta, row_rewards)
+    counts: list[int] = []
+    explicit: list[float | None] = []
+    groups = meta.rollout_groups or [None] * meta.n_trajs
+    for group, rows in zip(groups, meta.traj_group_sizes):
+        counts.extend(group.row_counts if group is not None else [1] * rows)
+        explicit.extend(group.rewards if group is not None else [None] * rows)
+    repeats = torch.tensor(counts, device=row_rewards.device, dtype=torch.long)
+    starts = repeats.cumsum(0) - repeats
+    member = torch.repeat_interleave(
+        torch.arange(len(counts), device=row_rewards.device),
+        repeats,
+        output_size=row_rewards.shape[0],
+    )
     supplied = torch.tensor(
         [r is not None for r in explicit], device=row_rewards.device, dtype=torch.bool
     )

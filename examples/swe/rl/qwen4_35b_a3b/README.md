@@ -1,16 +1,9 @@
 # Qwen4-35B-A3B Arena SWE on eight GPUs
 
 `train.yaml` runs one colocated v1 Megatron and SGLang trainer with Ray and AWEX. It
-samples 12 rollouts per prompt, retains the Arena reward filter, and shapes continuous
-task scores by the weighted minimum of retained turns and response tokens. The actor
-applies group mean-only normalization, turn-based GAE, token-mean policy loss, and
+samples 12 rollouts per prompt and retains the Arena reward filter. The actor applies
+group mean-only normalization, turn-based GAE, token-mean policy loss, and
 `reuse_train_logp`. The saver exports model weights every 20 steps.
-
-The recipe's outcome callable uses the same rational factor, dead zone, clipping, and
-group median costs as the R6 continuous-reward setup. It passes one shaped reference per
-logical rollout to the existing PPO normalization, including after compaction. The
-recipe can run directly on the Qwen4 feature branch.
-[Upstream SWE efficiency plugin](https://github.com/areal-project/AReaL/pull/2063)
 
 The rollout uses eight TP1 SGLang replicas, native multimodal execution, BF16 KV and GDN
 state, Radix Cache, a decode graph cap of 64, TRT-LLM MHA, FlashInfer GDN, and
@@ -58,8 +51,8 @@ variables.
 - `AREAL_OUTPUT_ROOT` for training outputs and logs
 - `AREAL_LOCAL_RECOVERY_ROOT` for the temporary Arena recovery clock, on a pod-local
   filesystem visible to the controller and every rollout worker
-- `ARENA_OPENAPI_BASE` and `ARENA_STREAM_ID` for an Arena Stream providing raw
-  continuous task scores
+- `ARENA_OPENAPI_BASE` and `ARENA_STREAM_ID` for the Arena deployment and SWE task
+  stream
 - `ARENA_OPENAPI_TOKEN`, `ARENA_LLM_API_KEY`, and `SWE_RL_ADMIN_API_KEY` through the
   runtime's environment or secret provisioning
 - `WANDB_API_KEY` for online logging, or `WANDB_MODE=disabled`
@@ -70,5 +63,5 @@ python -m examples.swe.train_swe_rl \
 ```
 
 The original R6 run reached eight rollout replicas, the first Arena task, and W&B
-initialization. A complete optimizer step, the first post-step AWEX synchronization, and
-the 20-step weight export remain unverified on that configuration.
+initialization. This recipe variant still needs an eight-GPU run to verify an optimizer
+step, the following AWEX synchronization, and the 20-step weight export.
