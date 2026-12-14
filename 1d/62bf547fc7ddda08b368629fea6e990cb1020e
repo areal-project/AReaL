@@ -64,10 +64,12 @@ areal/experimental/openai/proxy/server.py
   },
   "trace_turns": {
     "t_0a461edac9eb2d": 192,
+    "t_29151e31a3738f": 202,
     "t_7bc52c58aac8ef": 192,
     "t_9e29088a6e832c": 192,
     "t_ad83346421e3a5": 192,
     "t_d7a14508653f05": 192,
-    "t_e086c246347cac": 192
+    "t_e086c246347cac": 192,
+    "t_f945cc4c3065cb": 202
   }
 }
