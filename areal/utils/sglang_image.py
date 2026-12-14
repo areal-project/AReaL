@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import re
 from collections.abc import Sequence
 from typing import TYPE_CHECKING, Any
 
@@ -14,6 +15,14 @@ IMAGE_SPANS_KEY = "areal_image_spans"
 MM_PLACEHOLDER_MISMATCH = (
     "SGLang multimodal placeholders do not match the supplied media."
 )
+
+
+def is_image_count_rejection(message: str) -> bool:
+    """Match SGLang's image limit validation before scheduler dispatch."""
+    match = re.fullmatch(
+        r"Image count ([0-9]{1,9}) exceeds limit ([0-9]{1,9}) per request\.", message
+    )
+    return match is not None and int(match[1]) > int(match[2])
 
 
 def image_prompt_metadata(

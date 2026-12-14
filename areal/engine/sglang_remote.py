@@ -39,7 +39,11 @@ from areal.utils import perf_tracer, stats_tracker
 from areal.utils.errors import ModelExecutionTimeoutError
 from areal.utils.logging import getLogger
 from areal.utils.network import find_free_ports, format_host_for_url
-from areal.utils.sglang_image import MM_PLACEHOLDER_MISMATCH, image_request_kwargs
+from areal.utils.sglang_image import (
+    MM_PLACEHOLDER_MISMATCH,
+    image_request_kwargs,
+    is_image_count_rejection,
+)
 
 logger = getLogger("SGLangRemote")
 
@@ -148,6 +152,7 @@ class SGLangBackend:
         message = error.get("message") if isinstance(error, dict) else None
         return isinstance(message, str) and (
             message == MM_PLACEHOLDER_MISMATCH
+            or is_image_count_rejection(message)
             or message.startswith(
                 "Requested token count exceeds the model's maximum context length"
             )
