@@ -86,13 +86,16 @@ async def test_agenerate_correlates_only_issued_physical_sends(monkeypatch, rout
         )
         response = mock.MagicMock(status=200, content_type="application/json")
         response.json = mock.AsyncMock(return_value=result)
-        context = mock.MagicMock()
-        context.__aenter__.return_value = response
-        return context
+        response.__aenter__.return_value = response
+        return response
+
+    async def request(method, url, *, json, timeout, allow_redirects):
+        assert not allow_redirects
+        return send(url, json=json, timeout=timeout)
 
     session = mock.Mock()
     session.post.side_effect = send
-    session.request.side_effect = lambda method, *args, **kwargs: send(*args, **kwargs)
+    session.request = mock.AsyncMock(side_effect=request)
     monkeypatch.setattr(
         remote_inf_engine.workflow_context,
         "get_aiohttp_session",

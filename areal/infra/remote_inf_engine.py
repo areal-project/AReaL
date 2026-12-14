@@ -67,6 +67,7 @@ from areal.utils.network import (
 from areal.utils.perf_tracer import trace_perf
 from areal.utils.session_request_ids import SessionRequestIds
 from areal.v2.inference_service.router.client import (
+    GenerationConnectionError,
     GenerationRejectedError,
     RouteClient,
     backend_session,
@@ -1330,16 +1331,34 @@ class RemoteInfEngine(InferenceEngine):
                     base = lease.backend_addr.rstrip("/")
                     if not base.startswith(("http://", "https://")):
                         base = "http://" + base
-                    async with session.request(
-                        routed_request.method,
-                        f"{base}/{routed_request.endpoint.lstrip('/')}",
-                        json=with_request_id(
-                            routed_request.payload, lease.backend_addr
-                        ),
-                        timeout=aiohttp.ClientTimeout(
-                            total=self.config.request_timeout
-                        ),
-                    ) as response:
+                    try:
+                        response = await session.request(
+                            routed_request.method,
+                            f"{base}/{routed_request.endpoint.lstrip('/')}",
+                            json=with_request_id(
+                                routed_request.payload, lease.backend_addr
+                            ),
+                            timeout=aiohttp.ClientTimeout(
+                                total=self.config.request_timeout
+                            ),
+                            allow_redirects=False,
+                        )
+                    except aiohttp.ClientConnectorError as exc:
+                        # With redirects disabled, a connector failure occurs
+                        # before the generation request reaches the backend.
+                        logger.warning(
+                            "Routed generation connection failed before send "
+                            "backend=%s weight_version=%d error_type=%s",
+                            lease.backend_id,
+                            lease.weight_version,
+                            type(exc).__name__,
+                        )
+                        raise GenerationConnectionError(
+                            "Could not connect to the backend before sending generation"
+                        ) from exc
+                    async with response:
+                        if 300 <= response.status < 400:
+                            raise RuntimeError("Unexpected routed generation redirect")
                         if response.status >= 400:
                             error_body = await _read_http_error_body(response)
                             classify_error = getattr(
