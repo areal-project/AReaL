@@ -257,13 +257,28 @@ def test_bridge_model_honors_mindspeed_aux_settings_before_finalize(
     provider = SimpleNamespace(
         moe_aux_loss_coeff=0.001,
         moe_router_load_balancing_type="global_aux_loss",
+        moe_router_fusion=True,
+        moe_shared_expert_overlap=True,
+        moe_router_bias_update_rate=0.01,
+        moe_router_dtype="fp64",
+        moe_z_loss_coeff=0.003,
         use_fused_moe_token_permute_and_unpermute=True,
     )
     finalized = []
+    tp_size = 2 if fusion else 1
     warning = Mock()
 
     def finalize():
         assert provider.moe_token_dispatcher_type == "alltoall"
+        for config in (provider, tf_config):
+            assert config.sequence_parallel is (tp_size > 1)
+            assert config.moe_router_fusion is False
+            assert config.moe_shared_expert_overlap is False
+            assert config.moe_router_bias_update_rate == 0.0
+            assert config.moe_router_dtype == "fp32"
+            assert config.moe_z_loss_coeff == (
+                0.003 if aux_coeff is None else aux_coeff
+            )
         if is_npu and provider.use_fused_moe_token_permute_and_unpermute:
             provider.moe_permute_fusion = True
         expected = (ms_fusion if aux_coeff is not None else False) if is_npu else fusion
@@ -285,7 +300,7 @@ def test_bridge_model_honors_mindspeed_aux_settings_before_finalize(
             "dataclasses": dataclasses,
             "is_npu_available": is_npu,
             "mpu": SimpleNamespace(
-                get_tensor_model_parallel_world_size=lambda: 2,
+                get_tensor_model_parallel_world_size=lambda: tp_size,
                 get_pipeline_model_parallel_world_size=lambda: 1,
                 get_context_parallel_world_size=lambda: 8,
                 get_expert_model_parallel_world_size=lambda: 8,
@@ -313,7 +328,13 @@ def test_bridge_model_honors_mindspeed_aux_settings_before_finalize(
         hf_config=SimpleNamespace(model_type="test_moe"),
         tf_config=tf_config,
         mcore_config=MegatronEngineConfig(
-            moe_permute_fusion=fusion, moe_token_dispatcher_type="flex"
+            moe_permute_fusion=fusion,
+            moe_token_dispatcher_type="flex",
+            moe_router_fusion=False,
+            moe_shared_expert_overlap=False,
+            moe_router_bias_update_rate=0.0,
+            moe_router_dtype="fp32",
+            moe_z_loss_coeff=aux_coeff,
         ),
         bridge=SimpleNamespace(to_megatron_provider=lambda **kw: provider),
         bridge_type="megatron-bridge",
