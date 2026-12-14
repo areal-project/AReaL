@@ -1,0 +1,55 @@
+# areal-cli
+
+Lightweight, pure-CPU CLI and Python SDK for submitting and managing AReaL training jobs
+on a Ray cluster via the Ray Dashboard Jobs API. Zero `torch`, `cuda`, or `ray` client
+dependencies are required.
+
+## Installation
+
+```bash
+pip install ./packages/areal-cli
+```
+
+## Quick Start
+
+Configure the Ray Dashboard address (defaults to `http://127.0.0.1:8265`):
+
+```bash
+export AREAL_RAY_ADDRESS=http://<ray-head-ip>:8265
+# Optional: set if the cluster container username (e.g. root) differs from your local user
+export AREAL_REMOTE_USER=root
+```
+
+Submit a training script with an AReaL YAML config and optional Hydra overrides:
+
+```bash
+areal train submit examples/math/gsm8k_rl.py \
+  --config examples/math/gsm8k_grpo.yaml \
+  experiment_name=gsm8k_grpo \
+  trial_name=t1
+```
+
+Inspect, monitor (`main.log` + log path), and stop runs (`submit` / `list` / `info` /
+`stop` output JSON):
+
+```bash
+areal train list
+areal train info <job_id>
+areal train logs <job_id> -n 200 -f
+areal train stop <job_id>
+```
+
+## Python SDK
+
+```python
+from areal_cli import ArealClient
+
+with ArealClient("http://<ray-head-ip>:8265") as client:
+    res = client.submit_run(
+        "examples/math/gsm8k_rl.py",
+        config="examples/math/gsm8k_grpo.yaml",
+        overrides=["experiment_name=gsm8k_grpo", "trial_name=t1"],
+    )
+    info = client.get_run(res.job_id)
+    print(info.status, info.log_dir, info.checkpoint_dir)
+```
