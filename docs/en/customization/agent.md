@@ -207,3 +207,66 @@ rollout:
 - [Async Workflow Best Practices](../best_practices/workflow.md) - Writing efficient
   inline async agent workflows
 - [Agent Workflow Reference](../reference/agent_workflow.md) - Internal architecture
+
+## Launch an Arena Stream task from an inline agent
+
+Import the Stream client from `areal.infra.arena_client`. A v1 worker supplies the clock
+binding through the inline episode context. The client attaches it to each logical
+launch and validates the gateway acknowledgment. Use `launch_one_task_result` to poll
+the task and cancel its job if the episode is cancelled. The result exposes per-phase
+clock receipts in `result.rollout_clock`, including elapsed times, remaining budget,
+reason and revision. Failed tasks expose the same field on
+`ArenaTaskFailedError.result`. Tasks without clock receipts return `None` for this
+field.
+
+```python
+from areal.infra.arena_client import ArenaOpenAPIClient
+
+
+class SceneAgent:
+    async def run_episode(self, row, proxy):
+        client = ArenaOpenAPIClient()
+        result = await client.launch_one_task_result(
+            stream_id=row["stream_id"],
+            data_id=row["data_id"],
+            model_name=row["model_name"],
+            proxy_base_url=proxy.base_url,
+            proxy_api_key=proxy.api_key,
+            harness=row["harness"],
+            session_id=proxy.session_id,
+            client=proxy.http_client,
+        )
+        return result.score
+```
+
+Workflows that own task polling and cleanup can call `launch_one_task_receipt` with the
+same parameters. It returns the accepted job ID and task ID after HTTP 202.
+
+### Bounded active time during training handoffs
+
+For a v1 single-controller run with trusted inline agents, load the usual
+`ARENA_OPENAPI_BASE` and `ARENA_OPENAPI_TOKEN` in the controller environment. Use an
+Arena gateway and pinned Harness with `rollout-active-v1` support. Enable accounting on
+the controller by setting a cumulative pause allowance per timer.
+
+```bash
+export AREAL_ARENA_MAX_PAUSE_MS=1800000
+```
+
+The example allows 30 minutes of pause. Omit this variable to use the existing
+wall-clock behavior. The optional `AREAL_ARENA_CLOCK_LIFETIME_MS` defaults to seven days
+and must exceed the pause allowance. The controller creates a fresh domain for each run
+and renews its 120-second lease every 30 seconds. A restart creates a fresh domain.
+Shared evaluation works with and without backend routing. Use inline agents that launch
+through `areal.infra.arena_client.ArenaOpenAPIClient`. Its `launch_one_task_result`
+method waits for the result and handles cancellation. Its `launch_one_task_receipt`
+method returns the accepted job and task IDs to agents that manage their own waits.
+Group recovery, online agents and subprocess agents are unsupported in this mode.
+
+The Arena timer determines the remote Task result. AReaL extends the episode deadline,
+controller callback wait and proxy session idle timeout by the configured pause
+allowance. Configure the underlying episode and callback budgets for a normal active
+episode including polling and cleanup. Custom inline agents with their own deadlines can
+read `current_launch_clock.get()` and apply `wall_timeout` from
+`areal.infra.rollout_clock`. Keep the binding in the trusted launch tool. Each logical
+launch carries its own ID through transport retries.

@@ -427,6 +427,13 @@ class BatchTaskDispatcher(Generic[TInput, TResult]):
                     f"Background thread failed: {self._thread_exception}"
                 ) from self._thread_exception
 
+    def check_health(self) -> None:
+        self._check_thread_exception()
+        if self._shutdown_event.is_set():
+            raise RuntimeError("Rollout dispatcher is shutting down")
+        if self.health_check is not None:
+            self.health_check()
+
     def _has_runner_capacity(self) -> bool:
         return (
             not self.runner.paused.is_set()

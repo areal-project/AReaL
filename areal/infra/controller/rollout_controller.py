@@ -46,6 +46,7 @@ from areal.infra.group_recovery import (
     replay_progress_path,
     wait_for_completion,
 )
+from areal.infra.rollout_clock import RolloutClockPool, wall_timeout
 from areal.infra.rpc.rtensor import flatten_shard_ids
 from areal.infra.rpc.serialization import deserialize_value
 from areal.infra.scheduler.exceptions import (
@@ -208,6 +209,7 @@ class RolloutController:
         self._version_lock = Lock()
         self._version = 0
         self._backend_router: BackendRouterService | None = None
+        self._clock_pool: RolloutClockPool | None = None
         self._owns_backend_router = True
         self._routing_members = [self]
         self._routing_active = True
@@ -667,6 +669,9 @@ class RolloutController:
 
         # Stop externally reachable/background work before deleting any role.
         cleanup_steps = [("proxy gateway stop", self._stop_proxy_gateway)]
+        pool = getattr(self, "_clock_pool", None)
+        if pool is not None:
+            cleanup_steps.insert(0, ("Arena rollout clock close", pool.close))
         if self._stop_worker_monitor is not None:
             cleanup_steps.insert(0, ("worker monitor stop", self._stop_worker_monitor))
             self._stop_worker_monitor = None
@@ -1245,6 +1250,12 @@ class RolloutController:
             task_id = pending_task.task_id
 
             manager = self.staleness_manager
+            callback_timeout = self.config.request_timeout
+            pool = getattr(self, "_clock_pool", None)
+            if pool is not None:
+                callback_timeout = wall_timeout(
+                    callback_timeout, pool.owner.max_pause_ms
+                )
 
             try:
                 # Choose worker via round-robin.
@@ -1296,7 +1307,7 @@ class RolloutController:
                 # Wait for callback to resolve the future
                 await wait_for_completion(
                     future,
-                    self.config.request_timeout,
+                    callback_timeout,
                     clock_path,
                     task_id,
                     pending_task.is_eval,
@@ -1356,7 +1367,7 @@ class RolloutController:
                     with self._futures_lock:
                         self._pending_futures.pop(task_id, None)
                 manager.on_rollout_rejected()
-                logger.error(f"Rollout timed out after {self.config.request_timeout}s")
+                logger.error(f"Rollout timed out after {callback_timeout}s")
                 return None
             except Exception as exc:
                 if task_id is not None:
@@ -1734,6 +1745,9 @@ class RolloutController:
         shutil.rmtree(meta.path, ignore_errors=True)
 
     async def pause_generation(self):
+        if getattr(self, "_clock_pool", None) is not None:
+            await asyncio.to_thread(self.pause_generation_sync)
+            return
         if (
             getattr(self, "_backend_router", None) is not None
             and self._backend_router.state == "READY"
@@ -1746,6 +1760,17 @@ class RolloutController:
         await self._collective_rpc_async("pause_generation")
 
     def pause_generation_sync(self):
+        pool = getattr(self, "_clock_pool", None)
+        if pool is not None:
+            with pool.transition():
+                self.pause()
+                pool.generating = False
+                if self._backend_router is not None:
+                    self._backend_router.drain(abort_inflight=self.abort_all_requests)
+                self._collective_rpc(
+                    "pause_generation", http_timeout=600.0, max_retries=1
+                )
+            return
         # SGLang first aborts in-flight requests, then pauses the scheduler;
         # the worker also waits for pause_grace_period before returning.
         # A short RPC timeout retries the same pause while the
@@ -1763,7 +1788,17 @@ class RolloutController:
         self._collective_rpc("pause_generation", http_timeout=600.0, max_retries=1)
 
     async def continue_generation(self):
-        await self._collective_rpc_async("continue_generation")
+        pool = getattr(self, "_clock_pool", None)
+        if pool is None:
+            await self._collective_rpc_async("continue_generation")
+            return
+
+        def restore():
+            with pool.transition():
+                self._collective_rpc("continue_generation")
+                pool.generating = True
+
+        await asyncio.to_thread(restore)
 
     def set_version(self, version: int) -> None:
         with self._version_lock:
@@ -1782,23 +1817,55 @@ class RolloutController:
         with self._version_lock:
             return self._version
 
+    def attach_rollout_clock(self, pool: RolloutClockPool, sender: str, members: list):
+        self._clock_pool = pool
+        self._clock_sender = sender
+        self._clock_members = members
+        self._collective_rpc(
+            "configure_rollout_clock", **asdict(pool.owner.binding(sender))
+        )
+
     def pause(self):
+        pool = getattr(self, "_clock_pool", None)
+        if pool is not None:
+            pool.pause(lambda: self._pause_members(self._clock_members))
+            return
+        RolloutController._pause_members(
+            self, getattr(self, "_routing_members", [self])
+        )
+
+    def _pause_members(self, members):
         if getattr(self, "_backend_router", None) is not None:
             self._backend_router.set_state("PAUSED")
             for member in self._routing_members:
                 member._routing_active = False
                 member.dispatcher.pause()
             self._set_routing_senders(True, self._backend_router.control_seq)
-            members = self._routing_members
         else:
-            self.dispatcher.pause()
-            members = [self]
+            for member in members:
+                member.dispatcher.pause()
         for member in members:
             if member._proxy_started:
                 member._proxy_collective_rpc("pause", http_timeout=60.0)
             member._collective_rpc("pause", http_timeout=60.0)
 
     def resume(self):
+        pool = getattr(self, "_clock_pool", None)
+        if pool is not None:
+            pool.resume(
+                self._clock_sender,
+                self._resume_clock_sender,
+                lambda: self._pause_members(self._clock_members),
+            )
+            return
+        RolloutController._resume_sender(self)
+
+    def _resume_clock_sender(self):
+        self.dispatcher.check_health()
+        self._resume_sender()
+        self.dispatcher.check_health()
+
+    def _resume_sender(self):
         if getattr(self, "_backend_router", None) is not None:
             self._backend_router.check_health()
         self._collective_rpc("resume", http_timeout=60.0)
@@ -1811,12 +1878,28 @@ class RolloutController:
         self.dispatcher.resume()
 
     def offload(self, tags: list[str] | None = None):
+        pool = getattr(self, "_clock_pool", None)
+        if pool is not None:
+            with pool.transition():
+                self.pause()
+                pool.offloaded.update(tags or ["*"])
+                self._collective_rpc("offload", tags=tags, http_timeout=120.0)
+            return
         self._collective_rpc("offload", tags=tags, http_timeout=120.0)
 
     def abort_all_requests(self):
         self._collective_rpc("abort_all_requests", http_timeout=60.0)
 
     def onload(self, tags: list[str] | None = None):
+        pool = getattr(self, "_clock_pool", None)
+        if pool is not None:
+            with pool.transition():
+                self._collective_rpc("onload", tags=tags, http_timeout=120.0)
+                if tags:
+                    pool.offloaded.difference_update(tags)
+                else:
+                    pool.offloaded.clear()
+            return
         self._collective_rpc("onload", tags=tags, http_timeout=120.0)
 
     def export_stats(self) -> dict[str, float]:

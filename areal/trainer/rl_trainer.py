@@ -50,7 +50,8 @@ from areal.infra import (
 from areal.infra.data_service import DataController
 from areal.infra.data_service.controller.config import DataServiceConfig
 from areal.infra.data_service.rdataset import RDataset
-from areal.infra.group_recovery import enter_workflow_scope
+from areal.infra.group_recovery import CALLBACK_CLOCK, enter_workflow_scope
+from areal.infra.rollout_clock import ClockOwner, RolloutClockPool, configured_pause_ms
 from areal.infra.utils.concurrent import call_maybe_async
 from areal.infra.workflow_executor import (
     MAX_CONSECUTIVE_EMPTY_ROLLOUT_ROUNDS,
@@ -230,6 +231,17 @@ class PPOTrainer:
         train_dataset: Dataset | None = None,
         valid_dataset: Dataset | None = None,
     ):
+        self._clock_pool: RolloutClockPool | None = None
+        self._max_pause_ms = configured_pause_ms()
+        if self._max_pause_ms and (
+            config.rollout._version != "v1"
+            or not is_single_controller()
+            or config.rollout.agent is None
+            or config.rollout.agent.mode != "inline"
+        ):
+            raise ValueError(
+                "Arena rollout clocks require v1 single-controller inline mode"
+            )
         if config.rollout.backend_routing.enabled and (
             config.rollout._version != "v1" or not is_single_controller()
         ):
@@ -635,7 +647,38 @@ class PPOTrainer:
                 sm.on_version_recovered(recovery_version)
 
         self._config_perf_tracer()
+        if self._max_pause_ms:
+            self._initialize_rollout_clock()
         self._apply_initial_offload_policy()
+
+    def _initialize_rollout_clock(self) -> None:
+        self._ensure_proxy_started()
+        members = {"train": self.rollout}
+        if self.eval_rollout is not None:
+            members["eval"] = self.eval_rollout
+        owner = ClockOwner(
+            os.environ["ARENA_OPENAPI_BASE"],
+            os.environ["ARENA_OPENAPI_TOKEN"],
+            list(members),
+            self._max_pause_ms,
+            int(os.getenv("AREAL_ARENA_CLOCK_LIFETIME_MS", "604800000")),
+        )
+        self._clock_pool = RolloutClockPool(owner)
+        for sender, member in members.items():
+            member.attach_rollout_clock(
+                self._clock_pool, sender, list(members.values())
+            )
+
+        def healthy():
+            for member in members.values():
+                member.dispatcher.check_health()
+
+        def fail(error):
+            for member in members.values():
+                member.dispatcher.fail(error)
+
+        owner.watch(healthy, fail)
+        self.rollout.pause()
 
     def _should_initialize_eval_rollout(self) -> bool:
         """Return whether this trainer has evaluation data to serve."""
@@ -717,6 +760,11 @@ class PPOTrainer:
         # new weights. Discard paused requests before restoring the KV pool so
         # none can continue with a mixture of old request state and new weights.
         self.rollout.abort_all_requests()
+        # AWEX readers installed weights during the completed actor exchange.
+        pool = getattr(self, "_clock_pool", None)
+        if pool is not None:
+            with pool.transition():
+                pool.offloaded.discard("weights")
 
     def _restore_awex_rollout_after_stats(self) -> None:
         """Restore AWEX KV memory after GPU-backed training stats are exported."""
@@ -830,6 +878,9 @@ class PPOTrainer:
 
         if cleanup_error is not None:
             raise cleanup_error
+        if is_eval and getattr(self, "_clock_pool", None) is not None:
+            # The evaluator opens its sender only if a scheduled evaluation runs.
+            return
 
         try:
             with (
@@ -860,6 +911,30 @@ class PPOTrainer:
             self._offload_model(self.actor, role="actor")
 
     def train(
+        self,
+        workflow: WorkflowLike | None = None,
+        eval_workflow: WorkflowLike | None = None,
+        workflow_kwargs: dict[str, Any] | None = None,
+        eval_workflow_kwargs: dict[str, Any] | None = None,
+        dynamic_filter_fn: Callable[[dict[str, Any]], bool] | str | None = None,
+        total_epochs: int | None = None,
+        dynamic_filter_kwargs: dict[str, Any] | None = None,
+    ):
+        with ExitStack() as cleanup:
+            pool = getattr(self, "_clock_pool", None)
+            if pool is not None:
+                cleanup.callback(pool.close)
+            return self._train(
+                workflow,
+                eval_workflow,
+                workflow_kwargs,
+                eval_workflow_kwargs,
+                dynamic_filter_fn,
+                total_epochs,
+                dynamic_filter_kwargs,
+            )
+
+    def _train(
         self,
         workflow: WorkflowLike | None = None,
         eval_workflow: WorkflowLike | None = None,
@@ -934,6 +1009,21 @@ class PPOTrainer:
             eval_workflow, eval_workflow_kwargs
         )
 
+        clock_pool = getattr(self, "_clock_pool", None)
+        if clock_pool is not None:
+            for agent, kwargs in (
+                (workflow, workflow_kwargs),
+                (eval_workflow, eval_workflow_kwargs),
+            ):
+                if agent is not None and not self._requires_proxy_workflow(agent):
+                    raise ValueError(
+                        "Arena rollout clocks require an inline agent workflow"
+                    )
+                if kwargs and CALLBACK_CLOCK in kwargs:
+                    raise ValueError(
+                        "Arena rollout clocks do not support group recovery"
+                    )
+
         # Initialize proxy workers if not using RolloutWorkflow
         if workflow is None:
             agent_cfg = self.config.rollout.agent
@@ -955,10 +1045,10 @@ class PPOTrainer:
         )
         if (
             is_v1_rollout
-            and isinstance(self.rollout, RolloutController)
-            and self.rollout.proxy_addrs
             and trace_config is not None
             and trace_config.enabled
+            and isinstance(self.rollout, RolloutController)
+            and self.rollout.proxy_addrs
         ):
             self._rollout_trace_observer = RolloutTraceObserver(
                 self.rollout.proxy_addrs,
@@ -991,6 +1081,8 @@ class PPOTrainer:
 
             if self._should_offload_rollout:
                 self._onload_rollout()
+            elif clock_pool is not None and global_step == start_step:
+                self.rollout.resume()
             rollout_started_at = time.time()
             trace_observer = getattr(self, "_rollout_trace_observer", None)
             with (
@@ -1138,7 +1230,8 @@ class PPOTrainer:
                         self.rollout.onload(tags=["weights"])
                         self.rollout.onload(tags=["kv_cache"])
                         call_maybe_async(self.rollout.continue_generation)
-                        self.rollout.resume()
+                        if clock_pool is None:
+                            self.rollout.resume()
                     except Exception:
                         logger.error(
                             "Failed to restore rollout during AWEX rollback; "
@@ -1426,7 +1519,8 @@ class PPOTrainer:
             if not self._is_final_train_step(
                 global_step=global_step, max_steps=max_steps
             ):
-                self.rollout.resume()
+                if clock_pool is None or not self._should_offload_rollout:
+                    self.rollout.resume()
             else:
                 logger.info(
                     "Skipping rollout resume after final training step "
@@ -1480,6 +1574,12 @@ class PPOTrainer:
         # P87: must tolerate a partially-constructed trainer (called from
         # __init__'s failure path), and one engine's destroy() failure must
         # not keep the remaining workers alive.
+        pool = getattr(self, "_clock_pool", None)
+        if pool is not None:
+            try:
+                pool.close()
+            except Exception:
+                logger.exception("Arena rollout clock close failed")
         trace_observer = getattr(self, "_rollout_trace_observer", None)
         if trace_observer is not None:
             trace_observer.close()
@@ -1748,6 +1848,8 @@ class PPOTrainer:
             )
         # Create a working copy of config
         config = deepcopy(rollout_config)
+        if getattr(self, "_max_pause_ms", 0):
+            config.agent.session_timeout_seconds += (self._max_pause_ms + 999) // 1000
         if is_eval:
             # NOTE: eval does not have any offpolicyness control
             config.max_head_offpolicyness = int(1e12)
@@ -1984,8 +2086,11 @@ class PPOTrainer:
         eval_workflow: WorkflowLike,
         eval_workflow_kwargs,
     ):
-        routed = self.config.rollout.backend_routing.enabled
-        if routed:
+        exclusive = (
+            self.config.rollout.backend_routing.enabled
+            or getattr(self, "_clock_pool", None) is not None
+        )
+        if exclusive:
             # Both controllers own the same physical pool. Evaluation is an
             # exclusive sender phase even without memory offloading (including
             # evaluate-before-train); restore only the eval member here.
@@ -1994,7 +2099,7 @@ class PPOTrainer:
         try:
             self._collect_eval_results(eval_workflow, eval_workflow_kwargs)
         finally:
-            if routed:
+            if exclusive:
                 self.eval_rollout.pause()
 
     def _collect_eval_results(
@@ -2061,6 +2166,7 @@ class PPOTrainer:
         evaluated = self.evaluator.evaluate_before_train(evaluate_fn)
         if (
             evaluated
+            and getattr(self, "_clock_pool", None) is None
             and self.config.rollout.backend_routing.enabled
             and not self._should_offload_rollout
         ):
