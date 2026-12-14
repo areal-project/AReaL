@@ -558,6 +558,17 @@ class MegatronCheckpointManager:
             )
         dist_checkpoint_path = local_path
 
+        # Stub ranks share the optimizer config but have no local optimizer.
+        # Reject the load on every rank before entering DCP collectives.
+        if with_model and not with_optimizer:
+            config = getattr(self.optimizer, "config", None)
+            if getattr(config, "optimizer_cpu_offload", False):
+                raise NotImplementedError(
+                    "Model-only DCP loading cannot refresh all HybridDeviceOptimizer "
+                    "master weights. Disable optimizer_cpu_offload or restore a "
+                    "checkpoint with compatible optimizer state."
+                )
+
         # Get State Dict for loading
         sharded_state_dict = self.generate_state_dict(
             with_model, with_optimizer, with_rng, is_loading=True
@@ -594,6 +605,11 @@ class MegatronCheckpointManager:
                 raise NotImplementedError("Please use dist checkpointing!")
 
             if not with_optimizer:
+                # Recovery creates the optimizer before loading DCP. Refresh its
+                # FP32 master shards after all model chunks have been restored.
+                for leaf in iter_megatron_optimizer_leaves(self.optimizer):
+                    if get_managed_base_optimizer(leaf) is None:
+                        leaf.reload_model_params()
                 for optimizer in self._managed_optimizers():
                     optimizer.reset_from_model_params()
 
