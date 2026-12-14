@@ -130,6 +130,7 @@ class RouteClient:
         claimed: dict[str, float],
         *,
         retry_key: str | None = None,
+        backend_id: str | None = None,
     ) -> bool:
         opened = []
         timed_out = False
@@ -139,9 +140,15 @@ class RouteClient:
             for key, due in claimed.items():
                 # A backend-scoped response proves the pool is serving others.
                 if key != retry_key and self._probe_at.get(key) == due:
-                    self._probe_at.pop(key)
-                    self._unavailable_until.pop(key, None)
                     opened.append(key)
+            # A fresh caller can acquire a recovered backend without probing it.
+            if backend_id is not None:
+                key = f"backend:{backend_id}"
+                if key not in claimed and key in self._probe_at:
+                    opened.append(key)
+            for key in opened:
+                self._probe_at.pop(key)
+                self._unavailable_until.pop(key, None)
             deferred = retry_key is not None and retry_key not in self._probe_at
             if retry_key is not None:
                 now = time.monotonic()
@@ -410,7 +417,7 @@ class RouteClient:
                 if exc.code not in ("SESSION_CLOSED", "STALE_RUN", "CLOSED"):
                     await self.fail_pool(session)
                 raise
-            self._record_route_probe(seq, claimed)
+            self._record_route_probe(seq, claimed, backend_id=lease.backend_id)
             with self._lock:
                 # Registration and pause/close are mutually exclusive. Once
                 # registered, the task owns terminal response + release, even

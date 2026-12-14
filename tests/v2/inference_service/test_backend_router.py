@@ -738,6 +738,39 @@ async def test_outage_deadline_survives_probe_caller_rotation(
 
 
 @pytest.mark.asyncio
+async def test_successful_acquire_resets_bound_backend_outage(live_client, monkeypatch):
+    from areal.v2.inference_service.router import client as router_client
+
+    state, route, session, controls = live_client
+    lease = await acquire(state, "bind", "sticky")
+    await release(state, lease)
+    generate = AsyncMock(return_value=("result", "completed"))
+    await state.update_health("pool", "run", lease.backend_id, False)
+    route.control_timeout = 0.0
+    with pytest.raises(RoutingError, match="CONTROL_TIMEOUT"):
+        await route.execute(session, "sticky", generate)
+
+    # A fresh caller has no retry key and therefore claims no backend probe.
+    route.control_timeout = 2.0
+    await state.update_health("pool", "run", lease.backend_id, True)
+    assert await route.execute(session, "sticky", generate) == ("result", 0)
+
+    monkeypatch.setattr(router_client, "_ROUTE_PROBE_INTERVAL", 0.05)
+    await state.update_health("pool", "run", lease.backend_id, False)
+    task = asyncio.create_task(route.execute(session, "sticky", generate))
+    try:
+        async with asyncio.timeout(2):
+            while len(controls["requests"]) < 3:
+                await asyncio.sleep(0.005)
+            await state.update_health("pool", "run", lease.backend_id, True)
+            assert await task == ("result", 0)
+        assert generate.await_count == 2
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("release_committed", [False, True])
 async def test_release_recovers_with_independent_session(
     live_client, release_committed
