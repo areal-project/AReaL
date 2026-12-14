@@ -161,6 +161,8 @@ pip install --no-deps --no-build-isolation -e .
    `flashinfer`、`fa3` 和 `triton`。您显式设置的其他后端会原样传给 SGLang，例如
    `+sglang.attention_backend=triton`。
 
+<a id="accelerate-rollout-with-aiter"></a>
+
 ## 使用 aiter 加速 rollout
 
 [aiter](https://github.com/ROCm/aiter) 是 AMD 的高性能算子库。推荐在 rollout 中开启，以达到更优的性能。例如，在 8 ×
@@ -182,12 +184,12 @@ MI308X 上用 SGLang 训练 Qwen3-30B-A3B 时，**开启 aiter 后 rollout 约�
 
 ## 环境变量
 
-| 变量                              | 作用                                                                                                                                                         |
-| --------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `SGLANG_USE_AITER=1`              | 推荐开启，默认关闭。让 SGLang 的 MoE、LayerNorm 等算子使用 aiter kernel。见[使用 aiter 加速 rollout](#%E4%BD%BF%E7%94%A8-aiter-%E5%8A%A0%E9%80%9F-rollout)。 |
-| `VLLM_ROCM_USE_AITER=1`           | 推荐开启，默认关闭。让 vLLM 使用 aiter kernel。见[使用 aiter 加速 rollout](#%E4%BD%BF%E7%94%A8-aiter-%E5%8A%A0%E9%80%9F-rollout)。                           |
-| `AREAL_ALLOW_DEFAULT_ADMIN_KEY=1` | 在非回环地址上启动服务、且没有设置自定义 `admin_api_key` 时必须设置，否则 AReaL 会拒绝启动。只应在可信网络中使用。                                           |
-| `VLLM_SERVER_DEV_MODE=1`          | 可选，只有 vLLM 共卡模式需要，请在启动训练前 export。vLLM 0.19.1 只在开发模式下提供共卡模式所需的 `/sleep` 和 `/wake_up` 接口。分离部署不需要设置。          |
+| 变量                              | 作用                                                                                                                                                |
+| --------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `SGLANG_USE_AITER=1`              | 推荐开启，默认关闭。让 SGLang 的 MoE、LayerNorm 等算子使用 aiter kernel。见[使用 aiter 加速 rollout](#accelerate-rollout-with-aiter)。              |
+| `VLLM_ROCM_USE_AITER=1`           | 推荐开启，默认关闭。让 vLLM 使用 aiter kernel。见[使用 aiter 加速 rollout](#accelerate-rollout-with-aiter)。                                        |
+| `AREAL_ALLOW_DEFAULT_ADMIN_KEY=1` | 在非回环地址上启动服务、且没有设置自定义 `admin_api_key` 时必须设置，否则 AReaL 会拒绝启动。只应在可信网络中使用。                                  |
+| `VLLM_SERVER_DEV_MODE=1`          | 可选，只有 vLLM 共卡模式需要，请在启动训练前 export。vLLM 0.19.1 只在开发模式下提供共卡模式所需的 `/sleep` 和 `/wake_up` 接口。分离部署不需要设置。 |
 
 **注意**：
 

@@ -164,6 +164,8 @@ JSONL 文件的每一行包含：
 **目录命名：** `{version}` 目录以 batch 内的全局最大版本（`global_tail`）命名。 同一目录内的单条 record 的
 `tail_version` 可能 \<= 目录名。
 
+<a id="grouped-rollout"></a>
+
 ## 分组 Rollout
 
 分组 Rollout 对每个输入提示多次运行相同工作流，生成多样化回复用于训练。这对于像 GRPO 这样受益于每个提示多个样本的算法很有用。
