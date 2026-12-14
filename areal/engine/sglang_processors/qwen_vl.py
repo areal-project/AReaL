@@ -29,6 +29,29 @@ class AReaLQwenImageProcessor(QwenVLImageProcessor):
     ]
     gpu_image_decode = False
 
+    def resolve_image_token_counts(self, images: list) -> list[int]:
+        """Use the same pixel bounds for token expansion and image processing."""
+        config = self.image_config
+        if not config or not ("min_pixels" in config or "max_pixels" in config):
+            return super().resolve_image_token_counts(images)
+
+        # SGLang 0.5.20 passes image_config to the HF processor, but omits
+        # it when counting placeholders. A mismatch retokenizes sampled text.
+        # Call the patch counter directly because some HF processors update
+        # shared class defaults when passed keyword overrides.
+        processor = self._processor.image_processor
+        merge_size = config.get("merge_size") or processor.merge_size
+        counts = []
+        for image in images:
+            height, width = (
+                image.shape[-2:]
+                if isinstance(image, torch.Tensor)
+                else (image.height, image.width)
+            )
+            patches = processor.get_number_of_image_patches(height, width, config)
+            counts.append(int(patches // (merge_size**2)))
+        return counts
+
     async def legacy_load_mm_data(self, *args, **kwargs):
         try:
             return await super().legacy_load_mm_data(*args, **kwargs)

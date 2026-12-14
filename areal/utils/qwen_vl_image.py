@@ -7,7 +7,8 @@ original HF image preprocessing in the OpenAI proxy. With alignment enabled,
 ``SGLANG_VLM_QWEN_LIMIT_PIXEL`` defaults to false, preserving native image bounds.
 Set it to true to restore the legacy preliminary PIL resize and 16-fold
 pixel-budget reduction. The HF processor still handles model sizing, and
-original wire bytes are retained in both modes.
+original wire bytes are retained in both modes. Explicit SGLang pixel bounds
+take precedence and use the server's single HF resize.
 """
 
 from __future__ import annotations
@@ -76,7 +77,9 @@ class _ImagePolicy(NamedTuple):
     resample: Any
 
 
-def _image_policy(processor: Any) -> _ImagePolicy | None:
+def _image_policy(
+    processor: Any, pixel_bounds: dict[str, int] | None = None
+) -> _ImagePolicy | None:
     if not any(cls.__name__ == "Qwen3VLProcessor" for cls in type(processor).__mro__):
         return None
     model_path = getattr(getattr(processor, "tokenizer", None), "name_or_path", None)
@@ -101,7 +104,14 @@ def _image_policy(processor: Any) -> _ImagePolicy | None:
         raise ValueError("Invalid SGLANG_VLM_QWEN_LIMIT_PIXEL boolean value")
     compress_images = limit_pixels in ("true", "1", "yes", "y")
     resample = None
-    if compress_images:
+    if pixel_bounds:
+        # SGLang 0.5.20 applies image_config directly to the HF processor.
+        # A preliminary PIL pass changes interpolated pixels and can even
+        # round very narrow images to a different patch grid.
+        min_pixels = int(pixel_bounds.get("min_pixels", min_pixels))
+        max_pixels = int(pixel_bounds.get("max_pixels", max_pixels))
+        compress_images = False
+    elif compress_images:
         from PIL import Image as PILImage
 
         if max_pixels >= (32 * factor) ** 2:
@@ -113,7 +123,9 @@ def _image_policy(processor: Any) -> _ImagePolicy | None:
     return _ImagePolicy(factor, min_pixels, max_pixels, compress_images, resample)
 
 
-def sglang_qwen_image_kwargs(processor: Any) -> dict[str, Any] | None:
+def sglang_qwen_image_kwargs(
+    processor: Any, *, pixel_bounds: dict[str, int] | None = None
+) -> dict[str, Any] | None:
     """Use proxy CPU HF processing with the selected image pixel bounds.
 
     Enabling the legacy switch restores the training-side reduction without
@@ -121,7 +133,7 @@ def sglang_qwen_image_kwargs(processor: Any) -> dict[str, Any] | None:
     the policy to match the server. Callers also use this independently of
     AREAL_VLM_ALIGN_SGLANG to recognize models requiring real-image metadata.
     """
-    policy = _image_policy(processor)
+    policy = _image_policy(processor, pixel_bounds)
     if policy is None:
         return None
     return {
@@ -139,10 +151,12 @@ def prepare_sglang_qwen_images(
     *,
     cache: ProcessorCallCache | None = None,
     image_keys: list[str] | None = None,
+    pixel_bounds: dict[str, int] | None = None,
 ) -> tuple[list[Image], list[str]] | None:
     """Prepare native or legacy-resized images while retaining wire bytes.
 
-    By default image dimensions are retained until HF preprocessing.
+    Explicit pixel_bounds leave all resizing to HF. Without them, the
+    default also retains image dimensions until HF preprocessing.
     SGLANG_VLM_QWEN_LIMIT_PIXEL=true restores the old training-side PIL resize
     and pixel-budget reduction; SGLANG_RESIZE_RESAMPLE selects its PIL filter.
 
@@ -152,7 +166,7 @@ def prepare_sglang_qwen_images(
     Callable inputs are decoded only on cache misses and closed after preprocessing.
     Qwen4-Exp and unknown processor/model families keep their own policy.
     """
-    policy = _image_policy(processor)
+    policy = _image_policy(processor, pixel_bounds)
     if policy is None:
         return None
     factor, min_pixels, max_pixels, compress_images, resample = policy

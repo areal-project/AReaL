@@ -199,6 +199,7 @@ class RolloutController:
         # Worker management
         self.workers: list[Worker] = []  # List of Worker objects from scheduler
         self.server_infos: list[LocalInfServerInfo] = []
+        self._proxy_engine_kwargs: dict[str, Any] = {}
         self._worker_role: str
         self._gpus_per_server: int = 1
 
@@ -327,6 +328,13 @@ class RolloutController:
         # Schedule inference engines in the granularity of instance sizes,
         # usually TP x PP.
         self._worker_role = role
+        # Proxy engines run separately from the server and do not receive its
+        # launch arguments. Only forward explicit SGLang image preprocessing.
+        self._proxy_engine_kwargs = {}
+        if self.rollout_alloc.backend == "sglang" and server_args:
+            mm_config = server_args.get("mm_process_config")
+            if mm_config:
+                self._proxy_engine_kwargs["mm_process_config"] = mm_config
 
         instance_size = (
             self.rollout_alloc.parallel.tp_size * self.rollout_alloc.parallel.pp_size
@@ -832,6 +840,7 @@ class RolloutController:
                     engine=engine_class,
                     engine_name=self._proxy_engine_name(rank),
                     config=self.config,
+                    **self._proxy_engine_kwargs,
                 )
             )
         await asyncio.gather(*create_tasks)
