@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import importlib
 import importlib.util
+from pathlib import Path
 from typing import Any
 
 import click
@@ -18,9 +19,14 @@ from areal_cli.config import DEFAULT_RAY_ADDRESS, ENV_RAY_ADDRESS
 def _has_full_areal() -> bool:
     """Check whether full ``areal`` is importable without importing it."""
     try:
-        return importlib.util.find_spec("areal.v2.cli") is not None
+        spec = importlib.util.find_spec("areal")
     except (ImportError, ModuleNotFoundError, ValueError):
         return False
+    if spec is None or not spec.submodule_search_locations:
+        return False
+    return any(
+        (Path(loc) / "v2" / "cli").is_dir() for loc in spec.submodule_search_locations
+    )
 
 
 class _LazyGroup(click.Group):

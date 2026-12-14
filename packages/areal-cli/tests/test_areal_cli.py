@@ -13,7 +13,7 @@ from typing import Any
 import httpx
 import pytest
 from areal_cli import commands
-from areal_cli.cli import cli
+from areal_cli.cli import _has_full_areal, cli
 from areal_cli.client import ArealClient
 from areal_cli.config import (
     META_CHECKPOINT_DIR,
@@ -362,10 +362,12 @@ def test_stream_remote_logs_follow_bounded_drain_and_no_max_size(
 
     class _FakeWS:
         def __init__(self) -> None:
-            self._frames = [
+            self._events: list[Any] = [
                 "driver-1\n(RayWorkerProcessLauncher pid=1) noise\n",
                 "driver-2\n",
                 "driver-3\n",
+                TimeoutError(),
+                "driver-4\n",
             ]
             self._idx = 0
 
@@ -376,11 +378,13 @@ def test_stream_remote_logs_follow_bounded_drain_and_no_max_size(
             return None
 
         def recv(self, timeout: float | None = None) -> str:
-            if self._idx >= len(self._frames):
+            if self._idx >= len(self._events):
                 raise _FakeClosed()
-            frame = self._frames[self._idx]
+            event = self._events[self._idx]
             self._idx += 1
-            return frame
+            if isinstance(event, BaseException):
+                raise event
+            return event
 
     def fake_connect(url: str, **kwargs: Any) -> _FakeWS:
         connect_kwargs.update(kwargs)
@@ -400,12 +404,29 @@ def test_stream_remote_logs_follow_bounded_drain_and_no_max_size(
                 "job_1",
                 lines=2,
                 follow=True,
-                ws_idle_timeout=0.0,
+                ws_idle_timeout=1.0,
             )
         )
 
     assert connect_kwargs.get("max_size") is None
-    assert out == ["driver-1", "driver-2", "driver-3"]
+    assert out == ["driver-2", "driver-3", "driver-4"]
+
+
+def test_has_full_areal_does_not_import_parent_package(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fake_pkg = tmp_path / "areal"
+    (fake_pkg / "v2" / "cli").mkdir(parents=True)
+    (fake_pkg / "__init__.py").write_text(
+        'raise AssertionError("areal must not be imported during discovery")\n',
+        encoding="utf-8",
+    )
+    monkeypatch.delitem(sys.modules, "areal", raising=False)
+    monkeypatch.syspath_prepend(str(tmp_path))
+
+    assert _has_full_areal() is True
+    assert "areal" not in sys.modules
 
 
 def test_fallback_http_logs_handles_zero_lines_and_half_line_buffering() -> None:
