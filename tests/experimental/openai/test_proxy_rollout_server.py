@@ -12,6 +12,7 @@ from unittest.mock import AsyncMock, MagicMock
 import aiohttp
 import pytest
 import torch
+import uvloop
 
 from areal.api import ModelResponse
 from areal.experimental.openai.cache import InteractionCache
@@ -33,6 +34,7 @@ from areal.infra.rpc.serialization import deserialize_value
 from areal.infra.workflow_context import WorkflowContext
 from areal.reward.prm import BaseScorer, PRMConfig, PRMRunner
 from areal.utils import stats_tracker
+from areal.utils.session_request_ids import SessionRequestIds
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -782,6 +784,62 @@ def _admin_headers():
 
 
 @pytest.mark.asyncio
+async def test_auxiliary_call_records_parent_server_timing_with_isolated_cache(
+    monkeypatch,
+):
+    trace = srv.ProxySessionTrace()
+    monkeypatch.setattr(srv, "_capacity", 1)
+    monkeypatch.setattr(srv, "_session_trace", trace)
+    monkeypatch.setattr(srv, "_openai_client", object())
+    async with _client() as client:
+        started = await client.post(
+            "/rl/start_session",
+            headers=_admin_headers(),
+            json={
+                "task_id": "task",
+                "metadata": {"auxiliary_system_prompts": ["Title"]},
+            },
+        )
+    started.raise_for_status()
+    session = srv._session_cache[started.json()["session_id"]]
+    session_uuid = session.sglang_request_ids.session_uuid
+
+    async def create_fn(messages, areal_cache, **kwargs):
+        ids = SessionRequestIds.current()
+        assert ids is session.sglang_request_ids
+        assert ids.session_uuid == session_uuid
+        assert areal_cache is not session.completions
+        index = ids.next_call_index()
+        rid = ids.request_rid(index, 1)
+        ids.record_server_timing(
+            rid, 2.0, 10.0, call_index=index, attempt=1, backend="worker"
+        )
+        return rid
+
+    rid = await srv._call_client_create(
+        create_fn,
+        {"messages": [{"role": "system", "content": "Title"}]},
+        session.session_id,
+    )
+    events = trace.events_after(0)["events"]
+    assert all(
+        e["session_uuid"] == session_uuid and e["session_id"] == session.session_id
+        for e in events
+    )
+    (timing,) = [e for e in events if e["kind"] == "server_generate"]
+    assert (
+        timing["source_id"],
+        timing["started_at"],
+        timing["ended_at"],
+    ) == (rid, 8.0, 10.0)
+    assert (timing["call_index"], timing["attempt"], timing["backend"]) == (
+        1,
+        1,
+        "worker",
+    )
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("tensor_payload", [False, True])
 async def test_export_restores_session_and_interaction_metadata(
     monkeypatch, tensor_payload
@@ -1297,13 +1355,67 @@ async def test_health_with_worker_identity_returns_exact_role_and_index(monkeypa
     async with _client() as client:
         response = await client.get("/health")
 
+    loop_type = type(asyncio.get_running_loop())
     assert response.status_code == 200
     assert response.json() == {
         "status": "ok",
         "initialized": False,
         "role": "proxy-rollout",
         "worker_index": 7,
+        "event_loop": f"{loop_type.__module__}.{loop_type.__qualname__}",
     }
+
+
+def test_proxy_main_uses_selector_loop_with_uvloop_policy(monkeypatch):
+    monkeypatch.setattr(
+        "sys.argv",
+        [
+            "proxy_rollout_server",
+            "--experiment-name",
+            "test",
+            "--trial-name",
+            "test",
+            "--role",
+            "proxy-rollout",
+            "--worker-index",
+            "0",
+            "--host",
+            "127.0.0.1",
+            "--port",
+            "12345",
+        ],
+    )
+    for name in (
+        "_experiment_name",
+        "_trial_name",
+        "_name_resolve_type",
+        "_nfs_record_root",
+        "_etcd3_addr",
+        "_server_host",
+        "_server_port",
+        "_worker_role",
+        "_worker_index",
+    ):
+        monkeypatch.setattr(srv, name, getattr(srv, name))
+    monkeypatch.setattr(srv, "_allocated_ports", set())
+    monkeypatch.setattr(srv.name_resolve, "reconfigure", MagicMock())
+    monkeypatch.setattr(srv.name_resolve, "add", MagicMock())
+    monkeypatch.setattr(srv, "cleanup_engine", MagicMock())
+
+    async def serve():
+        assert isinstance(asyncio.get_running_loop(), asyncio.SelectorEventLoop)
+
+    server = SimpleNamespace(serve=AsyncMock(side_effect=serve), started=True)
+    monkeypatch.setattr(srv.uvicorn, "Server", MagicMock(return_value=server))
+    previous_policy = asyncio.get_event_loop_policy()
+    try:
+        uvloop.install()
+        srv.main()
+    finally:
+        asyncio.set_event_loop_policy(previous_policy)
+
+    server.serve.assert_awaited_once()
+    srv.cleanup_engine.assert_called_once()
 
 
 def test_explicit_proxy_worker_index_wins_over_stale_slurm_env(monkeypatch):

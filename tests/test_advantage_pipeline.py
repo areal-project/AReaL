@@ -4,6 +4,8 @@
 
 import copy
 from dataclasses import asdict, replace
+from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 import torch
@@ -86,7 +88,8 @@ def _batch(rewards=(1.0, 2.0)):
 
 
 def _actor(**kwargs):
-    return PPOActor(PPOActorConfig(kl_ctl=0, **kwargs), engine=None)
+    kwargs.setdefault("kl_ctl", 0)
+    return PPOActor(PPOActorConfig(**kwargs), engine=None)
 
 
 def test_stage_plugins_compose_in_order_and_preserve_returns():
@@ -310,6 +313,34 @@ def test_shaped_logical_rewards_use_shaped_reference_units(explicit):
     )
 
 
+@pytest.mark.parametrize("has_original_rewards", [False, True])
+@pytest.mark.parametrize("apply_length_penalty", [False, True])
+def test_custom_outcome_preserves_original_task_rewards(
+    has_original_rewards, apply_length_penalty
+):
+    """Task diagnostics keep pre-penalty scores while the plugin uses penalized input."""
+    actor = _actor(
+        advantage=AdvantageConfig(outcome_reward_shaping=_spec("scale_outcome")),
+        max_new_tokens=4,
+        overlong_reward_penalty=apply_length_penalty,
+        overlong_tokens=1,
+        overlong_penalty_factor=1.0,
+    )
+    data = _batch()
+    task_rewards = data["rewards"]
+    raw_rewards = task_rewards.clone()
+    original = raw_rewards + 0.5 if has_original_rewards else raw_rewards
+    if has_original_rewards:
+        data["original_rewards"] = original
+
+    result = actor._compute_advantages(data)
+
+    expected = (raw_rewards - float(apply_length_penalty)) * 2
+    torch.testing.assert_close(result["rewards"], expected, rtol=0, atol=0)
+    torch.testing.assert_close(task_rewards, raw_rewards, rtol=0, atol=0)
+    torch.testing.assert_close(result["original_rewards"], original, rtol=0, atol=0)
+
+
 def test_custom_shaping_rejects_untransformed_explicit_references():
     """Raw references cannot silently normalize rewards in different units."""
     meta = TrajBatchMeta(1, [3], [5], [RolloutGroup((2, 1), (1.0, 3.0))])
@@ -436,3 +467,77 @@ def test_shaped_references_require_complete_group_metadata():
     )
     with pytest.raises(ValueError, match="complete trajectory metadata"):
         actor._compute_advantages(_batch(), meta)
+
+
+@pytest.mark.parametrize("with_rollout_groups", [False, True])
+def test_actor_forwards_data_parallel_group_to_batch_normalizers(with_rollout_groups):
+    """Batch reward/advantage norms must reduce over engine.data_parallel_group."""
+    dp_group = object()
+    norm = NormConfig(mean_level="batch", std_level="batch")
+    actor = PPOActor(
+        PPOActorConfig(kl_ctl=0, reward_norm=norm, adv_norm=norm),
+        engine=SimpleNamespace(data_parallel_group=dp_group),
+    )
+    meta = (
+        TrajBatchMeta(1, [2], [5], [RolloutGroup((1, 1), (1.0, 2.0))])
+        if with_rollout_groups
+        else None
+    )
+    seen = []
+
+    def record(tensor, op=None, group=None, async_op=False):
+        seen.append(group)
+
+    with (
+        patch("torch.distributed.is_initialized", return_value=True),
+        patch("torch.distributed.all_reduce", side_effect=record),
+    ):
+        result = actor._compute_advantages(_batch(), meta)
+
+    assert seen and all(g is dp_group for g in seen)
+    assert torch.isfinite(result["advantages"]).all()
+
+
+@pytest.mark.parametrize("use_decoupled_loss", [False, True])
+def test_advantage_pipeline_and_mopd_sanitize_nonfinite_masked_logprobs(
+    use_decoupled_loss,
+):
+    """Non-finite logprobs on masked positions must not turn into NaN."""
+    mask = torch.tensor([[0, 1, 1, 1, 0]]).expand(2, -1).clone()
+    logprobs = torch.full((2, 5), -0.5)
+    logprobs[:, [0, 4]] = float("-inf")
+    prox_logp = torch.full((2, 5), -0.4)
+    prox_logp[:, 3:] = float("-inf")
+    ref_logp = torch.full((2, 5), -0.6)
+    ref_logp[:, 3:] = float("-inf")
+
+    data = _batch()
+    data.update(
+        loss_mask=mask.clone(),
+        logprobs=logprobs.clone(),
+        prox_logp=prox_logp,
+        ref_logp=ref_logp,
+        mopd_teacher_logp_sum=torch.zeros(2, 5),
+    )
+    result = _actor(
+        kl_ctl=0.1,
+        recompute_logprob=not use_decoupled_loss,
+        use_decoupled_loss=use_decoupled_loss,
+    )._compute_advantages(data)
+    masked_keys = ("logprobs", "prox_logp", "ref_logp", "mopd_behavior_logprobs")
+    for key in ("advantages", "returns", "kl_rewards", *masked_keys):
+        assert torch.isfinite(result[key]).all()
+    for key in masked_keys:
+        assert torch.all(result[key][:, 3:] == 0.0)
+
+    mopd_actor = _actor()
+    mopd_actor._mopd_loss_config = SimpleNamespace(rl_coefficient=0)
+    prepared = mopd_actor._prepare_mopd_batch(
+        {
+            "loss_mask": mask,
+            "logprobs": logprobs,
+            "mopd_teacher_logp_sum": torch.zeros(2, 5),
+        }
+    )
+    assert torch.isfinite(prepared["logprobs"]).all()
+    assert torch.all(prepared["mopd_behavior_logprobs"][:, 3:] == 0.0)

@@ -3,8 +3,10 @@
 
 import asyncio
 import base64
+import contextlib
 import os
 import pickle
+from concurrent.futures import ThreadPoolExecutor
 from io import BytesIO
 from types import SimpleNamespace
 
@@ -16,9 +18,61 @@ from areal.api import ModelRequest, ModelResponse
 from areal.experimental.openai.client import ArealOpenAI, _process_multimodal_prompt
 from areal.utils.sglang_image import (
     IMAGE_SPANS_KEY,
+    MM_PLACEHOLDER_MISMATCH,
     image_prompt_metadata,
     image_request_kwargs,
 )
+
+
+@pytest.mark.asyncio
+async def test_legacy_media_loader_rejects_unmatched_placeholders():
+    processor_module = pytest.importorskip(
+        "sglang.srt.multimodal.processors.base_processor"
+    )
+    from areal.engine.sglang_processors.qwen_vl import AReaLQwenImageProcessor
+
+    processor = object.__new__(AReaLQwenImageProcessor)
+    tokens = processor_module.MultimodalSpecialTokens(image_token="<image>").build(None)
+    image = Image.new("RGB", (8, 8))
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        processor.io_executor = executor
+        with pytest.raises(ValueError, match="placeholders do not match"):
+            await processor.legacy_load_mm_data(
+                "<image><image>", tokens, image_data=[image]
+            )
+        valid = await processor.legacy_load_mm_data(
+            "<image>", tokens, image_data=[image]
+        )
+    assert len(valid.images) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("origin", "expected"),
+    [(StopIteration, ValueError), (RuntimeError, RuntimeError)],
+)
+async def test_legacy_media_loader_classifies_only_exhausted_input(
+    monkeypatch, origin, expected
+):
+    qwen = pytest.importorskip("sglang.srt.multimodal.processors.qwen_vl")
+    from areal.engine.sglang_processors.qwen_vl import AReaLQwenImageProcessor
+
+    async def native_loader(self):
+        try:
+            raise origin("synthetic media input")
+        except origin as exc:
+            raise RuntimeError(
+                f"An exception occurred while loading multimodal data: {exc}"
+            )
+
+    monkeypatch.setattr(qwen.QwenVLImageProcessor, "legacy_load_mm_data", native_loader)
+    processor = object.__new__(AReaLQwenImageProcessor)
+    with pytest.raises(expected) as error:
+        await processor.legacy_load_mm_data()
+    if expected is ValueError:
+        assert str(error.value) == MM_PLACEHOLDER_MISMATCH
+    else:
+        assert type(error.value.__context__) is origin
 
 
 @pytest.fixture(scope="module")
@@ -27,7 +81,6 @@ def qwen_runtime():
     if not path:
         pytest.skip("Set AREAL_TEST_QWEN_MODEL_PATH to the local native Qwen model")
     pytest.importorskip("sglang.srt.multimodal.processors.qwen_vl")
-    from sglang.srt import server_args
     from sglang.srt.multimodal.processors import base_processor
     from transformers import AutoConfig, AutoProcessor
 
@@ -36,7 +89,7 @@ def qwen_runtime():
     hf = AutoProcessor.from_pretrained(path, local_files_only=True, use_fast=True)
     sg_hf = AutoProcessor.from_pretrained(path, local_files_only=True, use_fast=True)
     config = AutoConfig.from_pretrained(path, local_files_only=True)
-    args = SimpleNamespace(
+    args_kwargs = dict(
         model_path=path,
         device="cpu",
         mm_feature_transport="cpu",
@@ -51,9 +104,20 @@ def qwen_runtime():
         skip_tokenizer_init=False,
         rl_on_policy_target=None,
     )
-    with pytest.MonkeyPatch.context() as patch:
-        patch.setattr(server_args, "_global_server_args", args)
+    with contextlib.ExitStack() as stack:
+        patch = stack.enter_context(pytest.MonkeyPatch.context())
         patch.setattr(base_processor, "_is_cpu", True)
+        try:
+            from sglang.srt.runtime_context import get_context
+        except ImportError:
+            from sglang.srt import server_args
+
+            args = SimpleNamespace(**args_kwargs)
+            patch.setattr(server_args, "_global_server_args", args)
+        else:
+            args = stack.enter_context(
+                get_context().override_server_args(**args_kwargs)
+            )
         processor = AReaLQwenImageProcessor(
             config, args, sg_hf, transport_mode="default", skip_mm_pool=True
         )
