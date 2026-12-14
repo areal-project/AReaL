@@ -51,13 +51,14 @@ def assert_alloc_conf_supports_memory_saver(conf: str) -> None:
     if "expandable_segments:true" in conf.lower().replace(" ", ""):
         raise RuntimeError(
             "SGLang's memory saver cannot unmap/remap expandable segments, so "
-            f"it would disable itself (PYTORCH_CUDA_ALLOC_CONF={conf!r}). Give "
+            f"it would disable itself (allocator config={conf!r}). Give "
             "the rollout role its own scheduling_spec env_vars without "
             "expandable_segments instead of sharing the actor's."
         )
 
 
-assert_alloc_conf_supports_memory_saver(os.environ.get("PYTORCH_CUDA_ALLOC_CONF", ""))
+for _alloc_conf_key in ("PYTORCH_ALLOC_CONF", "PYTORCH_CUDA_ALLOC_CONF"):
+    assert_alloc_conf_supports_memory_saver(os.environ.get(_alloc_conf_key, ""))
 
 from areal.utils import pkg_version  # noqa: E402
 from areal.utils.environ import get_float_env_var  # noqa: E402
@@ -71,7 +72,24 @@ SUPPORTED_SGLANG_VERSIONS = (
     "0.5.19.dev125+g119b5ffe4",
     "0.5.23",
     "1.0.0",
+    "1.0.1.dev554+gb69214f3",
 )
+
+
+def _clear_multimodal_embedding_cache() -> None:
+    # SGLang 1.0.1 moved the cache out of mm_utils and into mm_schedule.
+    for name in ("mm_utils", "mm_schedule"):
+        module_name = f"sglang.srt.managers.{name}"
+        try:
+            module = importlib.import_module(module_name)
+        except ModuleNotFoundError as exc:
+            if exc.name != module_name:
+                raise
+            continue
+        if hasattr(module, "embedding_cache"):
+            if module.embedding_cache is not None:
+                module.embedding_cache.clear()
+            return
 
 
 def _is_scheduler_paused(scheduler: Any) -> bool:
@@ -452,12 +470,7 @@ class AwexSchedulerPlugin:
                         # Image hashes have no visual weight version. Establish
                         # the actor checkpoint once, then reuse features only
                         # when every visual parameter is known to be frozen.
-                        mm_utils = importlib.import_module(
-                            "sglang.srt.managers.mm_utils"
-                        )
-                        embedding_cache = getattr(mm_utils, "embedding_cache", None)
-                        if embedding_cache is not None:
-                            embedding_cache.clear()
+                        _clear_multimodal_embedding_cache()
                         self._visual_embeddings_initialized = (
                             self._visual_embeddings_frozen
                         )

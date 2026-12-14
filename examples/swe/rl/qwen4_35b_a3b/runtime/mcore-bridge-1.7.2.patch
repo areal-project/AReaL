@@ -1,0 +1,445 @@
+diff --git a/mcore_bridge/model/gpts/qwen4_exp.py b/mcore_bridge/model/gpts/qwen4_exp.py
+index 2624e77..3034a6b 100644
+--- a/mcore_bridge/model/gpts/qwen4_exp.py
++++ b/mcore_bridge/model/gpts/qwen4_exp.py
+@@ -28,6 +28,7 @@ from mcore_bridge.utils.megatron_utils import reconstruct_tensor_cp
+ from ..modules import (QSA_SPARSE_KERNEL_ENV, GatedDeltaNet, QSAIndexer, QSASparseCoreAttention,
+                        Qwen4ExpTextGatedResidual, Qwen4ExpTextPLELayer, TransformerBlock, TransformerLayer,
+                        qsa_sparse_supported, use_qsa_sparse_kernel)
++from ..modules.kernels.qsa_kernels import QWEN4_COMPACT_QSA_ENV
+ from ..modules.ple import Qwen4ExpTextNGramEmbedding
+ from ..mtp import MultiTokenPredictionLayer, get_mtp_capabilities
+ from ..register import ModelLoader
+@@ -66,13 +67,16 @@ class Qwen4ExpLayer(TransformerLayer):
+         if self.layer_number in config.ple_layer_ids:
+             self.ple = Qwen4ExpTextPLELayer(
+                 config, config.ple_layer_ids.index(self.layer_number), pg_collection=self.pg_collection)
++        self.compact_qsa = get_env_args(QWEN4_COMPACT_QSA_ENV, bool, False)
+         is_linear_attention = self._resolve_is_linear_attention(config)
+         if not is_linear_attention and config.indexer_n_heads is not None:
+             self.self_attention.indexer = QSAIndexer(config, tp_group=self.tp_group)
+             if qsa_sparse_supported(config.kv_channels):
+                 attn = self.self_attention
+                 attn.core_attention = QSASparseCoreAttention(
+-                    attn.core_attention, config, softmax_scale=config.softmax_scale)
++                    attn.core_attention, config, softmax_scale=config.softmax_scale, compact=self.compact_qsa)
++            elif self.compact_qsa:
++                raise RuntimeError('Qwen4 compact QSA requires the Triton sparse kernel')
+         self.attn_hyper_connection = Qwen4ExpTextGatedResidual(config)
+         self.mlp_hyper_connection = Qwen4ExpTextGatedResidual(config)
+
+@@ -164,6 +168,8 @@ class Qwen4ExpLayer(TransformerLayer):
+         packed_seq_params: PackedSeqParams = attn_kwargs.get('packed_seq_params')
+         is_thd = packed_seq_params is not None and packed_seq_params.qkv_format == 'thd'
+         cp_size = self.config.context_parallel_size
++        if self.compact_qsa and (not is_thd or cp_size != 1):
++            raise ValueError('Qwen4 compact QSA requires packed THD with CP=1')
+         needs_kernel = is_thd or cp_size > 1
+
+         # sbhd with CP==1
+@@ -259,7 +265,7 @@ class Qwen4ExpLayer(TransformerLayer):
+         cu = Qwen4ExpTextPLELayer._normalize_cu_seqlens(cu, hidden_states.shape[0])
+         hidden_tok = hidden_states.reshape(hidden_states.shape[0], -1)
+         return self.self_attention.indexer.select_token_indices_thd(
+-            hidden_tok, freqs, cu, force_materialize=self.config.context_parallel_size > 1)
++            hidden_tok, freqs, cu, force_materialize=self.config.context_parallel_size > 1, compact_blocks=self.compact_qsa)
+
+     def _qsa_select_mask(self, hidden_states, attn_kwargs):
+         # Bool-mask QSA on TE's `arbitrary` mask. Only reached for sbhd with CP==1 --
+diff --git a/mcore_bridge/model/modules/gated_delta_net.py b/mcore_bridge/model/modules/gated_delta_net.py
+index 4d6875a..389bd1b 100644
+--- a/mcore_bridge/model/modules/gated_delta_net.py
++++ b/mcore_bridge/model/modules/gated_delta_net.py
+@@ -18,6 +18,7 @@ from megatron.core.utils import deprecate_inference_params, nvtx_range_pop, nvtx
+ from typing import List, Optional
+
+ from mcore_bridge.config import ModelConfig
++from mcore_bridge.utils import get_env_args
+
+ try:
+     from fla.modules.convolution import causal_conv1d
+@@ -403,7 +404,13 @@ class GatedDeltaNet(_GatedDeltaNet):
+                 use_qk_l2norm_in_kernel=False,
+             )
+         else:
+-            core_attn_out, last_recurrent_state = chunk_gated_delta_rule(
++            gdn = chunk_gated_delta_rule
++            gdn_kwargs = {}
++            if cu_seqlens is not None and get_env_args('QWEN4_ACTOR_PACKED_GDN_FLASHQLA', bool, False):
++                from flash_qla import chunk_gated_delta_rule as gdn
++
++                gdn_kwargs["auto_cp"] = True
++            core_attn_out, last_recurrent_state = gdn(
+                 query,
+                 key,
+                 value,
+@@ -413,6 +420,7 @@ class GatedDeltaNet(_GatedDeltaNet):
+                 output_final_state=False,
+                 use_qk_l2norm_in_kernel=False,
+                 cu_seqlens=cu_seqlens,
++                **gdn_kwargs,
+             )
+         nvtx_range_pop(suffix='gated_delta_rule')
+
+diff --git a/mcore_bridge/model/modules/kernels/qsa_block_sparse_attn.py b/mcore_bridge/model/modules/kernels/qsa_block_sparse_attn.py
+index b1ef789..f29f438 100644
+--- a/mcore_bridge/model/modules/kernels/qsa_block_sparse_attn.py
++++ b/mcore_bridge/model/modules/kernels/qsa_block_sparse_attn.py
+@@ -47,6 +47,7 @@ def _qsa_bs_fwd_kernel(
+     BQ: tl.constexpr,
+     BK: tl.constexpr,
+     BLK: tl.constexpr,
++    COMPACT: tl.constexpr,
+ ):
+     pid_t = tl.program_id(0).to(tl.int64)
+     pid_h = tl.program_id(1)
+@@ -80,11 +81,14 @@ def _qsa_bs_fwd_kernel(
+         # per-token block lookup: a packed sequence's blocks start at its own first token,
+         # which need not be a multiple of BLK
+         blk = blk_base[:, None] + (offs_k[None, :] - tok_base[:, None]) // BLK
++        slot = blk // 32 if COMPACT else blk
+         sel = tl.load(
+-            SEL + offs_q[:, None] * stride_st + blk,
++            SEL + offs_q[:, None] * stride_st + slot,
+             mask=q_mask[:, None] & k_in[None, :] & (blk >= 0) & (blk < NB),
+             other=0,
+         )
++        if COMPACT:
++            sel = (sel >> (blk & 31)) & 1
+         ok = (sel != 0) & (offs_k[None, :] <= hi[:, None]) & (offs_k[None, :] >= lo[:, None]) & k_in[None, :]
+
+         k_tile = tl.load(
+@@ -157,6 +161,7 @@ def _qsa_bs_dq_kernel(
+     BQ: tl.constexpr,
+     BK: tl.constexpr,
+     BLK: tl.constexpr,
++    COMPACT: tl.constexpr,
+ ):
+     pid_t = tl.program_id(0).to(tl.int64)
+     pid_h = tl.program_id(1)
+@@ -188,11 +193,14 @@ def _qsa_bs_dq_kernel(
+
+         # per-token block lookup, as in the forward kernel
+         blk = blk_base[:, None] + (offs_k[None, :] - tok_base[:, None]) // BLK
++        slot = blk // 32 if COMPACT else blk
+         sel = tl.load(
+-            SEL + offs_q[:, None] * stride_st + blk,
++            SEL + offs_q[:, None] * stride_st + slot,
+             mask=q_mask[:, None] & k_in[None, :] & (blk >= 0) & (blk < NB),
+             other=0,
+         )
++        if COMPACT:
++            sel = (sel >> (blk & 31)) & 1
+         ok = ((sel != 0)
+               & (offs_k[None, :] <= hi[:, None])
+               & (offs_k[None, :] >= lo[:, None])
+@@ -251,6 +259,7 @@ def _qsa_bs_dkdv_kernel(
+     BQ: tl.constexpr,
+     BK: tl.constexpr,
+     BLK: tl.constexpr,
++    COMPACT: tl.constexpr,
+ ):
+     """dK/dV keyed on the key tile, so nothing needs atomics.
+
+@@ -282,11 +291,14 @@ def _qsa_bs_dkdv_kernel(
+         tok_base = tl.load(TOKBASE + offs_q, mask=q_mask, other=0)
+
+         blk = blk_base[:, None] + (offs_k[None, :] - tok_base[:, None]) // BLK
++        slot = blk // 32 if COMPACT else blk
+         sel = tl.load(
+-            SEL + offs_q[:, None] * stride_st + blk,
++            SEL + offs_q[:, None] * stride_st + slot,
+             mask=q_mask[:, None] & k_in[None, :] & (blk >= 0) & (blk < NB),
+             other=0,
+         )
++        if COMPACT:
++            sel = (sel >> (blk & 31)) & 1
+         ok = ((sel != 0)
+               & (offs_k[None, :] <= hi[:, None])
+               & (offs_k[None, :] >= lo[:, None])
+@@ -393,7 +405,7 @@ def build_tile_index_pair(sel: Tensor, block_first: Tensor, block_last: Tensor,
+ class _QSABlockSparseAttn(torch.autograd.Function):
+
+     @staticmethod
+-    def forward(ctx, q, k, v, sel, lo, hi, blk_base, tok_base, block_first, block_last, scale, block_size):
++    def forward(ctx, q, k, v, sel, lo, hi, blk_base, tok_base, block_first, block_last, scale, block_size, tiles):
+         T, Hq, D = q.shape
+         S, Hkv, _ = k.shape
+         assert Hq % Hkv == 0
+@@ -401,7 +413,12 @@ class _QSABlockSparseAttn(torch.autograd.Function):
+         qc, kc, vc = q.contiguous(), k.contiguous(), v.contiguous()
+         selc = sel.contiguous()
+         BQ, BK = 64, 64
+-        klist, kcnt = build_tile_index(selc, block_first, block_last, BQ, BK)
++        ctx.compact = tiles is not None
++        ctx.nb = block_first.numel() if ctx.compact else selc.shape[1]
++        if ctx.compact:
++            (klist, kcnt), ctx.backward_tiles = tiles
++        else:
++            klist, kcnt = build_tile_index(selc, block_first, block_last, BQ, BK)
+         o = torch.empty(T, Hq, D, device=q.device, dtype=torch.float32)
+         lse = torch.empty(Hq, T, device=q.device, dtype=torch.float32)
+         grid = (triton.cdiv(T, BQ), Hq)
+@@ -429,13 +446,14 @@ class _QSABlockSparseAttn(torch.autograd.Function):
+             o.stride(0),
+             o.stride(1),
+             T,
+-            selc.shape[1],
++            ctx.nb,
+             scale,
+             GROUP=group,
+             D=D,
+             BQ=BQ,
+             BK=BK,
+             BLK=block_size,
++            COMPACT=ctx.compact,
+             num_warps=8,
+             num_stages=2,
+         )
+@@ -457,7 +475,10 @@ class _QSABlockSparseAttn(torch.autograd.Function):
+         dv = torch.zeros(vc.shape, device=vc.device, dtype=torch.float32)
+
+         BQ, BK = 64, 32
+-        klist, kcnt, qlist, qcnt = build_tile_index_pair(selc, block_first, block_last, BQ, BK)
++        if ctx.compact:
++            klist, kcnt, qlist, qcnt = ctx.backward_tiles
++        else:
++            klist, kcnt, qlist, qcnt = build_tile_index_pair(selc, block_first, block_last, BQ, BK)
+         common = (
+             qc.stride(0),
+             qc.stride(1),
+@@ -488,13 +509,14 @@ class _QSABlockSparseAttn(torch.autograd.Function):
+             do.stride(0),
+             do.stride(1),
+             T,
+-            selc.shape[1],
++            ctx.nb,
+             ctx.scale,
+             GROUP=ctx.group,
+             D=D,
+             BQ=BQ,
+             BK=BK,
+             BLK=ctx.block_size,
++            COMPACT=ctx.compact,
+             num_warps=8,
+             num_stages=1,
+         )
+@@ -519,17 +541,18 @@ class _QSABlockSparseAttn(torch.autograd.Function):
+             do.stride(0),
+             do.stride(1),
+             T,
+-            selc.shape[1],
++            ctx.nb,
+             ctx.scale,
+             GROUP=ctx.group,
+             D=D,
+             BQ=BQ,
+             BK=BK,
+             BLK=ctx.block_size,
++            COMPACT=ctx.compact,
+             num_warps=8,
+             num_stages=1,
+         )
+-        return dq.to(qc.dtype), dk.to(kc.dtype), dv.to(vc.dtype), None, None, None, None, None, None, None, None, None
++        return dq.to(qc.dtype), dk.to(kc.dtype), dv.to(vc.dtype), None, None, None, None, None, None, None, None, None, None
+
+
+ def qsa_block_sparse_attention(
+@@ -545,15 +568,18 @@ def qsa_block_sparse_attention(
+     block_last: Tensor,
+     scale: float,
+     block_size: int = 4,
++    *,
++    tiles=None,
+ ) -> Tensor:
+     """``q`` [T, Hq, D], ``k``/``v`` [S, Hkv, D], ``sel_blocks`` [T, NB] uint8.
+
+     ``lo``/``hi`` are the inclusive key range per query; ``blk_base``/``tok_base`` place
+     the query's sequence in the packed block grid (both zero for a single sequence);
+     ``block_first``/``block_last`` [NB] are each block's inclusive token span.
++    With prebuilt ``tiles``, the selection stores 32 blocks per int32 word.
+     """
+     return _QSABlockSparseAttn.apply(q, k, v, sel_blocks, lo, hi, blk_base, tok_base, block_first, block_last, scale,
+-                                     block_size)
++                                     block_size, tiles)
+
+
+ def qsa_sparse_attention_from_indices(q: Tensor,
+diff --git a/mcore_bridge/model/modules/kernels/qsa_compact_metadata.py b/mcore_bridge/model/modules/kernels/qsa_compact_metadata.py
+new file mode 100644
+index 0000000..e80a3cb
+--- /dev/null
++++ b/mcore_bridge/model/modules/kernels/qsa_compact_metadata.py
+@@ -0,0 +1,57 @@
++# Copyright (c) ModelScope Contributors. All rights reserved.
++"""Pack QSA selection bits and build forward and backward tile lists."""
++
++import torch
++import triton
++import triton.language as tl
++
++
++@triton.jit
++def _mark_blocks(
++    BLOCKS, FIRST, LAST, WORDS, EDGES, SLOTS: tl.constexpr,
++    WORD_STRIDE: tl.constexpr, EDGE_STRIDE: tl.constexpr, WIDTH: tl.constexpr,
++):
++    row = tl.program_id(0).to(tl.int64)
++    col = tl.program_id(1) * WIDTH + tl.arange(0, WIDTH)
++    block = tl.load(BLOCKS + row * SLOTS + col, col < SLOTS, other=-1)
++    valid = block >= 0
++    word = (1 << (block & 31)).to(tl.int32)
++    tl.atomic_or(WORDS + row * WORD_STRIDE + block // 32, word, valid, sem="relaxed")
++    first = tl.load(FIRST + block, valid, other=0) // 32
++    last = tl.load(LAST + block, valid, other=0) // 32
++    edge = EDGES + (row // 64) * EDGE_STRIDE
++    tl.atomic_or(edge + first, 1, valid, sem="relaxed")
++    tl.atomic_or(edge + last, 1, valid & (last != first), sem="relaxed")
++
++
++@triton.jit
++def _compact(IN, IDS, COUNTS, COLS: tl.constexpr, WIDTH: tl.constexpr):
++    row = tl.program_id(0).to(tl.int64)
++    col = tl.arange(0, WIDTH)
++    keep = tl.load(IN + row * COLS + col, col < COLS, other=0) != 0
++    ranks = tl.cumsum(keep.to(tl.int32), axis=0)
++    tl.store(IDS + row * COLS + ranks - 1, col, keep)
++    tl.store(COUNTS + row, tl.sum(keep.to(tl.int32)))
++
++
++def compact(edges):
++    edges = edges.contiguous()
++    rows, cols = edges.shape
++    ids = torch.zeros(edges.shape, dtype=torch.int32, device=edges.device)
++    counts = torch.empty(rows, dtype=torch.int32, device=edges.device)
++    _compact[(rows,)](edges, ids, counts, cols, triton.next_power_of_2(cols), num_warps=8)
++    return ids, counts
++
++
++def metadata(blocks, first, last):
++    total, slots = blocks.shape
++    q_tiles = triton.cdiv(total, 64)
++    words = torch.zeros((total, triton.cdiv(first.numel(), 32)), dtype=torch.int32, device=blocks.device)
++    edges = torch.zeros((q_tiles, q_tiles * 2), dtype=torch.int32, device=blocks.device)
++    width = 128
++    _mark_blocks[(total, triton.cdiv(slots, width))](
++        blocks, first, last, words, edges, slots, words.shape[1], edges.shape[1], width,
++    )
++    forward = compact(edges.view(q_tiles, q_tiles, 2).any(dim=-1))
++    backward = (*compact(edges), *compact(edges.T))
++    return words, forward, backward
+diff --git a/mcore_bridge/model/modules/kernels/qsa_kernels.py b/mcore_bridge/model/modules/kernels/qsa_kernels.py
+index 543ca59..aa9cbd1 100644
+--- a/mcore_bridge/model/modules/kernels/qsa_kernels.py
++++ b/mcore_bridge/model/modules/kernels/qsa_kernels.py
+@@ -38,6 +38,7 @@ from .qsa_block_sparse_attn import qsa_block_sparse_attention
+ logger = get_logger()
+
+ QSA_SPARSE_KERNEL_ENV = 'QSA_SPARSE_KERNEL'
++QWEN4_COMPACT_QSA_ENV = 'QWEN4_ACTOR_COMPACT_QSA'
+
+ try:
+     import triton  # noqa: F401  (import guard for the vendored kernel)
+@@ -175,6 +176,23 @@ class _PackedBlockLayout:
+             0, block_seq)) - 1
+
+
++def _packed_compact_attention(q, k, v, blocks, cu, scale, block_size):
++    from .qsa_compact_metadata import metadata
++
++    if block_size != 4 or blocks.dtype != torch.int32 or blocks.shape[0] != q.shape[0]:
++        raise ValueError('Qwen4 compact QSA expects one row of 4-token block IDs per query')
++    if q.shape[0] != k.shape[0] or q.shape[0] != v.shape[0]:
++        raise ValueError('Qwen4 compact QSA requires equal packed query, key and value lengths')
++    layout = _PackedBlockLayout(cu, block_size, q.device)
++    lo = layout.token_start.int()
++    hi = torch.arange(q.shape[0], device=q.device, dtype=torch.int32)
++    base = layout.token_block_start.int()
++    first, last = layout.block_first_token.int(), layout.block_last_token.int()
++    words, forward, backward = metadata(blocks.contiguous(), first, last)
++    return qsa_block_sparse_attention(
++        q, k, v, words, lo, hi, base, lo, first, last, scale, block_size, tiles=(forward, backward))
++
++
+ def _block_form(indices, layout: _PackedBlockLayout, block_size: int):
+     """Rows -> ``(sel, lo, hi, blk_base, tok_base, block_first, block_last)``: a
+     token's block id is ``blk_base + (token - tok_base) // R`` and ``lo``/``hi`` is
+@@ -272,9 +290,10 @@ class QSASparseCoreAttention(torch.nn.Module):
+     gather's backward reduce-scatters dk/dv to the local shards.
+     """
+
+-    def __init__(self, core_attention, config, softmax_scale=None):
++    def __init__(self, core_attention, config, softmax_scale=None, *, compact=False):
+         super().__init__()
+         self.core_attention = core_attention
++        self.compact = compact
+         # None -> resolved to 1/sqrt(head_dim) at call time, matching TE.
+         self.softmax_scale = softmax_scale
+         self.config = config
+@@ -295,6 +314,12 @@ class QSASparseCoreAttention(torch.nn.Module):
+                 attention_bias=None,
+                 packed_seq_params=None,
+                 **kwargs):
++        if self.compact:
++            if query.ndim != 3 or attention_mask is None or self.config.context_parallel_size != 1:
++                raise ValueError('Qwen4 compact QSA requires packed THD with CP=1')
++            cu = _packed_cu_seqlens(packed_seq_params, query.shape[0])
++            scale = self.softmax_scale if self.softmax_scale is not None else query.shape[-1]**-0.5
++            return _packed_compact_attention(query, key, value, attention_mask, cu, scale, self.block_size)
+         if attention_mask is not None and attention_mask.dtype in (torch.int32, torch.int64):
+             scale = self.softmax_scale if self.softmax_scale is not None else query.shape[-1]**-0.5
+             cp_size = self.config.context_parallel_size
+diff --git a/mcore_bridge/model/modules/qsa_indexer.py b/mcore_bridge/model/modules/qsa_indexer.py
+index d65b4c5..5c00fd4 100644
+--- a/mcore_bridge/model/modules/qsa_indexer.py
++++ b/mcore_bridge/model/modules/qsa_indexer.py
+@@ -326,7 +326,7 @@ class QSAIndexer(nn.Module):
+                                  hidden_tok: torch.Tensor,
+                                  freqs: torch.Tensor,
+                                  cu_seqlens: torch.Tensor,
+-                                 force_materialize: bool = False) -> torch.Tensor:
++                                 force_materialize: bool = False, *, compact_blocks: bool = False) -> torch.Tensor:
+         """QSA selection for packed (thd) inputs, indices in pack space.
+
+         A standalone implementation: it does *not* call
+@@ -360,13 +360,25 @@ class QSAIndexer(nn.Module):
+         doc_lens = (cu_seqlens[1:] - cu_seqlens[:-1]).long()  # [D]
+         D = doc_lens.numel()
+         full_blocks = doc_lens // R  # complete R-blocks per document
+-        if not force_materialize and int(full_blocks.max().item()) <= self.block_topk:
++        max_complete = int(full_blocks.max().item())
++        if max_complete <= self.block_topk and not force_materialize and not compact_blocks:
+             return None
++        if compact_blocks:
++            slot_counts = (doc_lens + R - 1) // R
++            slot_base = slot_counts.cumsum(0) - slot_counts
+
+         # ---- per-token document id / in-doc position ----
+         token_doc = torch.repeat_interleave(torch.arange(D, device=device), doc_lens)  # [T]
+         pos_in_doc = torch.arange(T, device=device) - cu_seqlens[token_doc].long()  # [T]
+
++        if compact_blocks and max_complete <= self.block_topk:
++            complete = ((pos_in_doc + 1) // R).unsqueeze(1)
++            base = slot_base[token_doc].unsqueeze(1)
++            local = torch.arange(max_complete, device=device)
++            chosen = torch.where(local < complete, base + local, -1)
++            tail = torch.where(((pos_in_doc + 1) % R != 0).unsqueeze(1), base + complete, -1)
++            return torch.cat((chosen, tail), dim=1).int().contiguous()
++
+         # ---- project to indexer q/k ----
+         qk = self.index_qk_proj(hidden_tok)[0]
+         q, token_k = torch.split(
+@@ -416,6 +428,13 @@ class QSAIndexer(nn.Module):
+         top_blocks, keep = _score_packed_blocks(q, block_keys, cu_seqlens, R, self.block_topk)
+         k = top_blocks.shape[1]
+
++        if compact_blocks:
++            base = slot_base[token_doc]
++            compact = top_blocks - block_offset[token_doc, None] + base[:, None]
++            chosen = torch.where(keep, compact, -1)
++            tail = torch.where((pos_in_doc + 1) % R != 0, base + q_nblocks, -1)
++            return torch.cat((chosen, tail[:, None]), dim=1).int().contiguous()
++
+         # ---- top-k blocks -> token indices ----
+         arange_r = torch.arange(R, device=device)
+         base = cu_seqlens[block_doc[top_blocks]].long() + block_in_doc_idx[top_blocks] * R  # [T, k]

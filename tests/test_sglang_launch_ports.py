@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 
+from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
@@ -10,7 +11,9 @@ from areal.engine import sglang_remote
 @pytest.fixture(autouse=True)
 def _cuda_device_namespace(monkeypatch):
     monkeypatch.setattr(
-        sglang_remote.current_platform, "device_control_env_var", "CUDA_VISIBLE_DEVICES"
+        sglang_remote,
+        "current_platform",
+        SimpleNamespace(device_control_env_var="CUDA_VISIBLE_DEVICES"),
     )
 
 
@@ -44,6 +47,31 @@ def test_launch_server_allocates_only_unspecified_communication_port(
         choose_port.assert_called_once_with(1, exclude_ports={19000})
         assert launched_args["nccl_port"] == 19003
     assert launched_args["port"] == 19000
+
+
+@pytest.mark.parametrize("awex_colocate", [False, True])
+def test_launch_server_keeps_expandable_segments_out_of_awex_child(
+    monkeypatch, awex_colocate
+):
+    primary = "expandable_segments:True,roundup_power2_divisions:[256:1,512:2,>:4]"
+    legacy = "max_split_size_mb:512,expandable_segments:true"
+    monkeypatch.setenv("PYTORCH_ALLOC_CONF", primary)
+    monkeypatch.setenv("PYTORCH_CUDA_ALLOC_CONF", legacy)
+    launch = MagicMock()
+    monkeypatch.setattr(sglang_remote.subprocess, "Popen", launch)
+    sglang_remote.SGLangBackend().launch_server(
+        {"port": 19000, "nccl_port": 19001, "awex_colocate_mode": awex_colocate}
+    )
+
+    child_env = launch.call_args.kwargs["env"]
+    assert child_env["PYTORCH_ALLOC_CONF"] == (
+        "roundup_power2_divisions:[256:1,512:2,>:4]" if awex_colocate else primary
+    )
+    assert child_env["PYTORCH_CUDA_ALLOC_CONF"] == (
+        "max_split_size_mb:512" if awex_colocate else legacy
+    )
+    assert sglang_remote.os.environ["PYTORCH_ALLOC_CONF"] == primary
+    assert sglang_remote.os.environ["PYTORCH_CUDA_ALLOC_CONF"] == legacy
 
 
 @pytest.mark.parametrize("nnodes", [1, 8])

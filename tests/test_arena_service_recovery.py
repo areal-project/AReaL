@@ -620,6 +620,25 @@ def test_recovery_directory_ownership(tmp_path):
     assert provided.is_dir()
 
 
+def test_recovery_clock_uses_configured_root(tmp_path):
+    from pathlib import Path
+
+    from examples.swe.arena_recovery import training_kwargs
+
+    from areal.infra.group_recovery import CALLBACK_CLOCK
+
+    root = tmp_path / "local-recovery"
+    kwargs = {"econfig": {"arena_recovery_root": str(root)}}
+    with training_kwargs(str(tmp_path / "training"), kwargs) as first:
+        first_directory = Path(first["recovery_directory"])
+        assert first_directory.parent == root
+        assert Path(first[CALLBACK_CLOCK]).parent == first_directory
+        with training_kwargs(str(tmp_path / "training"), kwargs) as second:
+            assert second["recovery_directory"] != first["recovery_directory"]
+
+    assert not first_directory.exists()
+
+
 @pytest.mark.asyncio
 async def test_launch_route_wide_404_probes_method_without_relaunch(build):
     attempts = Counter()
