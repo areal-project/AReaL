@@ -691,3 +691,122 @@ def test_single_teacher_m2_filtering_preserves_loss_and_gradient_across_microbat
     torch.testing.assert_close(full_gradient, expected_gradient, rtol=1e-12, atol=1e-12)
     torch.testing.assert_close(split_loss, full_loss, rtol=1e-12, atol=1e-12)
     torch.testing.assert_close(split_gradient, full_gradient, rtol=1e-12, atol=1e-12)
+
+
+@pytest.mark.parametrize("m2_threshold", [None, 0.05])
+def test_pure_mopd_reuses_train_logprobs_for_rejection_mask_and_m2po(m2_threshold):
+    logprobs = torch.tensor(
+        [[-0.2, -2.5], [-0.4, -0.3]],
+        dtype=torch.float64,
+        requires_grad=True,
+    )
+    loss_mask = torch.ones_like(logprobs, dtype=torch.bool)
+    behavior_logp = torch.tensor([[-1.8, -0.5], [-0.4, -0.3]], dtype=torch.float64)
+    base_data = {
+        "logprobs": behavior_logp,
+        "versions": torch.zeros_like(logprobs, dtype=torch.long),
+        "loss_mask": loss_mask,
+        "mopd_behavior_logprobs": behavior_logp,
+        "mopd_teacher_logp_sum": torch.full_like(logprobs, -1.0),
+        "mopd_teacher_weight_sum": torch.ones_like(logprobs),
+    }
+    rejection = RejectionSamplingConfig(action="mask", upper=2.0)
+    mopd_cfg = MOPDLossConfig(rl_coefficient=0.0, distillation_coefficient=1.0)
+
+    def run(prox_method, prox_logp=None):
+        inputs = dict(base_data)
+        if prox_logp is not None:
+            inputs["prox_logp"] = prox_logp
+        with patch("areal.trainer.ppo.actor.stats_tracker"):
+            return grpo_loss_fn(
+                logprobs=logprobs,
+                entropy=torch.zeros_like(logprobs),
+                input_data=inputs,
+                eps_clip=0.2,
+                eps_clip_higher=None,
+                c_clip=None,
+                m2_threshold=m2_threshold,
+                rejection_sampling=rejection,
+                use_decoupled_loss=True,
+                current_version=1,
+                mopd_loss_config=mopd_cfg,
+                prox_logp_method=prox_method,
+            )
+
+    expected_loss = run("recompute", prox_logp=logprobs.detach())
+    actual_loss = run("reuse_train_logp")
+    expected_grad = torch.autograd.grad(expected_loss, logprobs, retain_graph=True)[0]
+    actual_grad = torch.autograd.grad(actual_loss, logprobs)[0]
+
+    torch.testing.assert_close(actual_loss, expected_loss, rtol=1e-12, atol=1e-12)
+    torch.testing.assert_close(actual_grad, expected_grad, rtol=1e-12, atol=1e-12)
+
+
+@pytest.mark.parametrize("prox_logp_method", ["recompute", "reuse_train_logp"])
+def test_pure_mopd_clamp_only_skips_proximal_logp_without_m2po(prox_logp_method):
+    logprobs = torch.tensor(
+        [[-0.2, -2.5], [-0.4, -0.3]],
+        dtype=torch.float64,
+        requires_grad=True,
+    )
+    loss_mask = torch.ones_like(logprobs, dtype=torch.bool)
+    behavior_logp = torch.tensor([[-1.8, -0.5], [-0.4, -0.3]], dtype=torch.float64)
+    inputs = {
+        "logprobs": behavior_logp,
+        "versions": torch.zeros_like(logprobs, dtype=torch.long),
+        "loss_mask": loss_mask,
+        "mopd_behavior_logprobs": behavior_logp,
+        "mopd_teacher_logp_sum": torch.full_like(logprobs, -1.0),
+        "mopd_teacher_weight_sum": torch.ones_like(logprobs),
+    }
+    mopd_cfg = MOPDLossConfig(rl_coefficient=0.0, distillation_coefficient=1.0)
+    clamp = RejectionSamplingConfig(action="clamp", upper=2.0)
+
+    def run(rejection):
+        with patch("areal.trainer.ppo.actor.stats_tracker"):
+            return grpo_loss_fn(
+                logprobs=logprobs,
+                entropy=torch.zeros_like(logprobs),
+                input_data=dict(inputs),
+                eps_clip=0.2,
+                eps_clip_higher=None,
+                c_clip=None,
+                m2_threshold=None,
+                rejection_sampling=rejection,
+                use_decoupled_loss=True,
+                current_version=1,
+                mopd_loss_config=mopd_cfg,
+                prox_logp_method=prox_logp_method,
+            )
+
+    expected_loss = run(None)
+    actual_loss = run(clamp)
+    expected_grad = torch.autograd.grad(expected_loss, logprobs, retain_graph=True)[0]
+    actual_grad = torch.autograd.grad(actual_loss, logprobs)[0]
+
+    torch.testing.assert_close(actual_loss, expected_loss, rtol=1e-12, atol=1e-12)
+    torch.testing.assert_close(actual_grad, expected_grad, rtol=1e-12, atol=1e-12)
+
+
+def test_named_mopd_clamp_only_skips_proximal_logp():
+    from areal.trainer.ppo.loss_functions import mopd_loss
+
+    logprobs = torch.tensor([[-0.2, -2.5]], dtype=torch.float64, requires_grad=True)
+    loss_mask = torch.ones_like(logprobs, dtype=torch.bool)
+    behavior_logp = torch.tensor([[-1.8, -0.5]], dtype=torch.float64)
+    batch = {
+        "logprobs": behavior_logp,
+        "versions": torch.zeros_like(logprobs, dtype=torch.long),
+        "mopd_behavior_logprobs": behavior_logp,
+        "mopd_teacher_logp_sum": torch.full_like(logprobs, -1.0),
+        "mopd_teacher_weight_sum": torch.ones_like(logprobs),
+    }
+    expected = mopd_loss(outputs={"logprobs": logprobs}, batch=batch, mask=loss_mask)
+    actual = mopd_loss(
+        outputs={"logprobs": logprobs},
+        batch=batch,
+        mask=loss_mask,
+        rejection_sampling=RejectionSamplingConfig(action="clamp", upper=2.0),
+        prox_logp_method="recompute",
+    )
+    torch.testing.assert_close(actual, expected, rtol=1e-12, atol=1e-12)

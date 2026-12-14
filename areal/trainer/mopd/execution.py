@@ -6,7 +6,14 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from areal.api.cli_args import PPOConfig
+from areal.api.cli_args import PPOConfig, RejectionSamplingConfig
+
+
+def _requires_rejection_mask(
+    rejection_sampling: RejectionSamplingConfig | None,
+) -> bool:
+    """Return True when rejection sampling mutates loss_mask rather than weights."""
+    return rejection_sampling is not None and rejection_sampling.action == "mask"
 
 
 @dataclass(frozen=True)
@@ -32,13 +39,15 @@ class MOPDExecutionPlan:
 
             requires_distillation_filter = any(
                 term.function.func is mopd_loss
-                and term.function.keywords["rejection_sampling"] is not None
+                and _requires_rejection_mask(
+                    term.function.keywords["rejection_sampling"]
+                )
                 for term in ActorLoss(config.actor).terms
             )
         else:
             requires_distillation_filter = distillation_enabled and (
                 config.actor.m2_threshold is not None
-                or config.actor.rejection_sampling is not None
+                or _requires_rejection_mask(config.actor.rejection_sampling)
             )
         return cls(
             requires_teacher_scoring=distillation_enabled,

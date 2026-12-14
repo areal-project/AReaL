@@ -66,6 +66,7 @@ from areal.utils.constants import (
     PROX_LOGP_METHOD_LOGLINEAR,
     PROX_LOGP_METHOD_METRICS,
     PROX_LOGP_METHOD_RECOMPUTE,
+    ProxLogpMethod,
 )
 from areal.utils.data import (
     TrajBatchMeta,
@@ -1048,8 +1049,15 @@ def grpo_loss_fn(
                 "MOPD targets require immutable rollout behavior log-probabilities"
             )
         normalization_mask = denominator_mask
-        prox_logp_gt = input_data.get("prox_logp")
-        if m2_threshold is not None or rejection_sampling is not None:
+        needs_rejection_mask = (
+            rejection_sampling is not None and rejection_sampling.action == "mask"
+        )
+        if m2_threshold is not None or needs_rejection_mask:
+            prox_logp_gt = (
+                logprobs.detach()
+                if ProxLogpMethod(prox_logp_method) == ProxLogpMethod.REUSE_TRAIN_LOGP
+                else input_data.get("prox_logp")
+            )
             prox_logp = _resolve_proximal_logp(
                 prox_logp_gt=prox_logp_gt,
                 prox_logp_method=prox_logp_method,
@@ -1062,7 +1070,7 @@ def grpo_loss_fn(
                 loss_mask = policy_loss._apply_m2po_masking(
                     input_data["logprobs"], prox_logp, loss_mask, m2_threshold
                 )
-            if rejection_sampling is not None:
+            if needs_rejection_mask:
                 loss_mask = apply_rejection_sampling(
                     proximal_logprobs=prox_logp,
                     old_logprobs=input_data["logprobs"],
