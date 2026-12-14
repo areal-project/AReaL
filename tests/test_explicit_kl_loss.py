@@ -1,9 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 
+from contextlib import contextmanager
 from unittest.mock import MagicMock, patch
 
 import pytest
 import torch
+from omegaconf import OmegaConf
 
 from areal.api.cli_args import (
     DatasetSourceConfig,
@@ -22,12 +24,14 @@ from areal.api.cli_args import (
 )
 from areal.trainer.mopd.execution import MOPDExecutionPlan
 from areal.trainer.ppo.actor import PPOActor, grpo_loss_fn
+from areal.trainer.ppo.loss import ActorLoss
+from areal.trainer.ppo.loss_functions import reference_kl_loss
 from areal.trainer.ppo.loss_reduction import (
     PG_TOKEN_WEIGHTS,
     prepare_policy_gradient_batch,
 )
 from areal.trainer.rl_trainer import _requires_reference_model
-from areal.utils.data import TrajBatchMeta
+from areal.utils.data import TrajBatchMeta, pack_tensor_dict
 from areal.utils.stats_tracker import DistributedStatsTracker
 
 MEGATRON_BACKEND = "megatron:(attn:d1p1t2c2|ffn:d1p1e4)"
@@ -56,6 +60,16 @@ def _rl_input_data(student, ref=REF, *, dtype=torch.float64, **overrides):
     return data
 
 
+@contextmanager
+def _capture_loss_stats(tracker):
+    with (
+        patch("areal.trainer.ppo.actor.stats_tracker", tracker),
+        patch("areal.trainer.ppo.loss.stats_tracker", tracker),
+        patch("areal.trainer.ppo.loss_functions.stats_tracker", tracker),
+    ):
+        yield
+
+
 def _loss_and_grad(
     student,
     input_data,
@@ -67,7 +81,7 @@ def _loss_and_grad(
     **kwargs,
 ):
     logprobs = _tensor(student, dtype=dtype).requires_grad_()
-    with patch("areal.trainer.ppo.actor.stats_tracker", MagicMock()):
+    with _capture_loss_stats(MagicMock()):
         loss = grpo_loss_fn(
             logprobs=logprobs,
             entropy=torch.zeros_like(logprobs),
@@ -184,6 +198,40 @@ def test_explicit_kl_loss_k2_value_and_gradient(kl_loss_type):
     torch.testing.assert_close(grad, expected_grad, rtol=1e-12, atol=1e-12)
 
 
+@pytest.mark.parametrize("kl_loss_type", ["k2", "mse"])
+def test_k2_large_logprob_gap_preserves_quadratic_gradient(kl_loss_type):
+    x = torch.tensor([[-26.0, -1.0]], requires_grad=True)
+    with _capture_loss_stats(DistributedStatsTracker()):
+        values = reference_kl_loss(
+            outputs={"logprobs": x},
+            batch={"ref_logp": x.detach().flip(-1)},
+            mask=torch.ones_like(x, dtype=torch.bool),
+            kl_loss_type=kl_loss_type,
+        )
+    torch.testing.assert_close(values, torch.full_like(x, 312.5))
+    torch.testing.assert_close(
+        torch.autograd.grad(values.sum(), x)[0], torch.tensor([[-25.0, 25.0]])
+    )
+
+
+@pytest.mark.parametrize("kl_loss_type", ["k2", "k3"])
+@pytest.mark.parametrize("bad", [torch.inf, -torch.inf, torch.nan])
+@pytest.mark.parametrize("field", ["logprobs", "ref_logp"])
+def test_reference_kl_rejects_nonfinite_active_inputs(kl_loss_type, bad, field):
+    inputs = {"logprobs": torch.tensor([-1.0]), "ref_logp": torch.tensor([-2.0])}
+    inputs[field][0] = bad
+    with (
+        _capture_loss_stats(DistributedStatsTracker()),
+        pytest.raises(RuntimeError, match="finite at active tokens"),
+    ):
+        reference_kl_loss(
+            outputs={"logprobs": inputs["logprobs"]},
+            batch={"ref_logp": inputs["ref_logp"]},
+            mask=torch.tensor([True]),
+            kl_loss_type=kl_loss_type,
+        )
+
+
 @pytest.mark.parametrize("kl_loss_type", ["low_var_kl", "k2"])
 def test_explicit_kl_loss_zero_when_policy_matches_reference(kl_loss_type):
     data = _rl_input_data(STUDENT, STUDENT)
@@ -232,9 +280,25 @@ def test_explicit_kl_loss_sanitizes_masked_nonfinite_entries(kl_loss_type):
     torch.testing.assert_close(grad[mask], clean_grad[mask], rtol=1e-12, atol=1e-12)
 
 
+def test_k3_internal_log_ratio_clamp_is_not_an_output_clip():
+    x = torch.tensor([-1.0], requires_grad=True)
+    tracker = DistributedStatsTracker()
+    with _capture_loss_stats(tracker):
+        values = reference_kl_loss(
+            outputs={"logprobs": x},
+            batch={"ref_logp": torch.tensor([-26.0])},
+            mask=torch.tensor([True]),
+            kl_loss_clip=20.0,
+        )
+    # r = -25 is clamped to -20 before exp. The resulting penalty is below 20.
+    assert values.item() == pytest.approx(19.0)
+    assert torch.autograd.grad(values.sum(), x)[0].item() == 0.0
+    assert tracker.export()["explicit_kl_clip_ratio/avg"] == 0.0
+
+
 @pytest.mark.parametrize("kl_loss_type", ["low_var_kl", "k2"])
 @pytest.mark.parametrize("kl_loss_clip", [10.0, None])
-def test_explicit_kl_loss_clamps_extreme_log_ratios(kl_loss_type, kl_loss_clip):
+def test_explicit_kl_loss_is_finite_at_large_log_ratios(kl_loss_type, kl_loss_clip):
     student = [[-100.0, 50.0]]
     ref = [[100.0, -50.0]]
     data = _rl_input_data(student, ref)
@@ -291,7 +355,7 @@ def test_explicit_kl_loss_respects_loss_aggregation_and_packed_parity(
         ratio = torch.clamp(ref_t - student_t, min=-20.0, max=20.0)
         token_kl = torch.clamp(torch.exp(ratio) - ratio - 1.0, min=-10.0, max=10.0)
     else:
-        ratio = torch.clamp(student_t - ref_t, min=-20.0, max=20.0)
+        ratio = student_t - ref_t
         token_kl = 0.5 * ratio.square()
     expected = 0.2 * loss_step.bind(data).aggregate(token_kl, mask)
     torch.testing.assert_close(padded_loss, expected, rtol=1e-5, atol=1e-6)
@@ -513,6 +577,326 @@ def test_ppo_actor_and_ppo_config_explicit_kl_validation():
     assert _requires_reference_model(valid_ppo) is True
 
 
+@pytest.mark.parametrize(
+    "implementation",
+    ["reference_kl", "areal.trainer.ppo.loss_functions.reference_kl_loss"],
+)
+def test_named_reference_kl_requires_scoring_by_implementation(implementation):
+    losses = {
+        "policy": {},
+        "anchor": {"implementation": implementation, "coefficient": 0.4},
+    }
+    with pytest.raises(ValueError, match="cannot be combined with actor.kl_ctl"):
+        PPOActorConfig(losses=losses)
+    with pytest.raises(ValueError, match="explicit named actor.losses"):
+        PPOActorConfig(kl_ctl=0, use_kl_loss=True, losses=losses)
+    actor = PPOActorConfig(kl_ctl=0, losses=losses)
+    with pytest.raises(ValueError, match="requires a reference model"):
+        _ppo_config(actor=actor)
+    config = _ppo_config(actor=actor, ref=PPOActorConfig())
+    assert _requires_reference_model(config)
+    resolved = ActorLoss(OmegaConf.structured(actor))
+    assert {term.name for term in resolved.terms} == {"policy", "anchor"}
+
+
+@pytest.mark.parametrize(
+    "spec", [{"enabled": False}, {"coefficient": 0}, {"implementation": "policy"}]
+)
+def test_inactive_named_reference_kl_skips_scoring(spec):
+    actor = PPOActorConfig(
+        kl_ctl=0,
+        losses={"pg": {}, "reference_kl": {"implementation": "reference_kl", **spec}},
+    )
+    assert not _requires_reference_model(_ppo_config(actor=actor))
+    assert not _requires_reference_model(_ppo_config(actor=actor, ref=PPOActorConfig()))
+
+
+def test_named_reference_kl_reexport_cannot_bypass_scoring_validation():
+    actor = PPOActorConfig(
+        losses={"kl": {"implementation": "areal.trainer.ppo.loss.reference_kl_loss"}}
+    )
+    with pytest.raises(ValueError, match="implementation='reference_kl'"):
+        ActorLoss(actor)
+
+
+@pytest.mark.parametrize(
+    "key,value", [("kl_loss_type", "k1"), ("kl_loss_clip", 0), ("kl_loss_clip", False)]
+)
+def test_named_reference_kl_validates_only_active_overrides(key, value):
+    spec = {"implementation": "reference_kl", "kwargs": {key: value}}
+    with pytest.raises(ValueError, match=key):
+        PPOActorConfig(kl_ctl=0, losses={"anchor": spec})
+    for disabled in ({"coefficient": 0}, {"enabled": False}):
+        PPOActorConfig(losses={"pg": {}, "anchor": spec | disabled})
+
+
+@pytest.mark.parametrize("joint", [False, True])
+@pytest.mark.parametrize("recompute", [False, True])
+def test_non_decoupled_reference_kl_ignores_inherited_mask_and_rejects_explicit_mask(
+    recompute,
+    joint,
+):
+    opts = dict(
+        backend=MEGATRON_BACKEND,
+        weight_update_mode="awex",
+        scheduling_spec=(SchedulingSpec(port_count=3),),
+        kl_ctl=0,
+        recompute_logprob=recompute,
+        use_decoupled_loss=False,
+        rejection_sampling=RejectionSamplingConfig(action="mask", upper=2),
+    )
+
+    def config(kwargs):
+        losses = {"pg": {}, "kl": {"implementation": "reference_kl", "kwargs": kwargs}}
+        mopd = None
+        if joint:
+            losses["distill"] = {
+                "implementation": "mopd",
+                "kwargs": {"rejection_sampling": None},
+            }
+            mopd = _mopd_config(loss=MOPDLossConfig(rl_coefficient=1))
+        return _ppo_config(
+            actor=PPOActorConfig(**opts, losses=losses),
+            ref=PPOActorConfig(backend=MEGATRON_BACKEND),
+            mopd=mopd,
+        )
+
+    inherited = ActorLoss(config({}).actor)
+    kl = next(t for t in inherited.terms if t.name == "kl")
+    assert kl.function.keywords["rejection_sampling"] is None
+    with pytest.raises(ValueError, match="reference_kl.*rejection_sampling"):
+        config({"rejection_sampling": {"action": "mask", "upper": 2}})
+    config({"rejection_sampling": None})
+    config({"rejection_sampling": {"action": "clamp", "upper": 2}})
+
+
+@pytest.mark.parametrize("mode", ["inherit", "mapping", "explicit", "off"])
+def test_pure_mopd_reference_kl_can_filter_with_recomputed_scores(mode):
+    rejection = {"action": "mask", "upper": 2.0}
+    kwargs = (
+        {}
+        if mode in ("inherit", "mapping")
+        else {"rejection_sampling": rejection if mode == "explicit" else None}
+    )
+    actor = PPOActorConfig(
+        backend=MEGATRON_BACKEND,
+        weight_update_mode="awex",
+        scheduling_spec=(SchedulingSpec(port_count=3),),
+        kl_ctl=0,
+        use_decoupled_loss=False,
+        recompute_logprob=True,
+        rejection_sampling=rejection
+        if mode == "mapping"
+        else RejectionSamplingConfig(**rejection),
+        losses={
+            "distill": {
+                "implementation": "mopd",
+                "kwargs": {"rejection_sampling": None},
+            },
+            "kl": {"implementation": "reference_kl", "kwargs": kwargs},
+        },
+    )
+    config = _ppo_config(
+        actor=actor, mopd=_mopd_config(), ref=PPOActorConfig(backend=MEGATRON_BACKEND)
+    )
+    plan = MOPDExecutionPlan.from_config(config)
+    assert plan.requires_prox_logp is (mode != "off")
+    worker = PPOActor(config.actor, engine=None)
+    worker.configure_mopd_loss(config.mopd.loss)
+    x = torch.tensor([[-1.0, -1.0]], requires_grad=True)
+    data = dict(
+        logprobs=torch.tensor([[-1.0, -4.0]]),
+        ref_logp=x.detach() - 1,
+        loss_mask=torch.tensor([[0, 1]]),
+        mopd_teacher_logp_sum=x.detach() - 1,
+        mopd_teacher_weight_sum=torch.ones_like(x),
+    )
+    if plan.requires_prox_logp:
+        data["prox_logp"] = x.detach()
+    data = worker._prepare_mopd_batch(data)
+    step = worker.actor_loss.prepare(data).for_steps([data])[0]
+    tracker = DistributedStatsTracker()
+    with _capture_loss_stats(tracker):
+        losses = step(x, x * 0, data)
+    assert tracker.export()["kl/n_kl_tokens"] == (1 if mode == "off" else 0)
+    assert (losses["kl"].item() > 0) == (mode == "off")
+
+
+@pytest.mark.parametrize("action", ["mask", "clamp"])
+def test_named_reference_kl_plans_pure_mopd_scoring_and_filter(action):
+    actor = PPOActorConfig(
+        backend=MEGATRON_BACKEND,
+        weight_update_mode="awex",
+        scheduling_spec=(SchedulingSpec(port_count=3),),
+        use_decoupled_loss=True,
+        kl_ctl=0,
+        losses={
+            "distill": {"implementation": "mopd"},
+            "anchor": {
+                "implementation": "reference_kl",
+                "kwargs": {"rejection_sampling": {"action": action, "upper": 2.0}},
+            },
+        },
+    )
+    mopd = _mopd_config(
+        loss=MOPDLossConfig(rl_coefficient=0, distillation_coefficient=1)
+    )
+    with pytest.raises(ValueError, match="ref._version"):
+        _ppo_config(
+            actor=actor,
+            mopd=mopd,
+            ref=PPOActorConfig(backend=MEGATRON_BACKEND, _version="v2"),
+        )
+    config = _ppo_config(
+        actor=actor, mopd=mopd, ref=PPOActorConfig(backend=MEGATRON_BACKEND)
+    )
+    plan = MOPDExecutionPlan.from_config(config)
+    assert plan.requires_ref and not plan.requires_rl
+    assert plan.requires_prox_logp is (action == "mask")
+
+
+@pytest.mark.parametrize("kl_loss_type", ["k2", "k3"])
+@pytest.mark.parametrize(
+    "mode", ["token_mean", "seq_mean", "constant", "prompt_mean", "turn_mean"]
+)
+@pytest.mark.parametrize("packed", [False, True])
+def test_named_reference_kl_matches_legacy_loss_grad_and_stats(
+    kl_loss_type, mode, packed
+):
+    rejection = RejectionSamplingConfig(action="mask", upper=2.0)
+    actor = PPOActorConfig(
+        kl_ctl=0,
+        kl_loss_type=kl_loss_type,
+        kl_loss_clip=0.1,
+        use_decoupled_loss=True,
+        rejection_sampling=rejection,
+        loss_aggregation=mode,
+        loss_aggregation_divisor=4 if mode == "constant" else None,
+        losses={
+            "pg": {},
+            "anchor": {"implementation": "reference_kl", "coefficient": 0.4},
+        },
+    )
+    student = _tensor(
+        [[-1, -2, -0.5, 0], [-1, -1, -1, 0], [-1, -2, 0, 0]], dtype=torch.float32
+    )
+    data = _rl_input_data(
+        student,
+        [[-0.2, -3.5, -0.5, 0], [-1.1, -2, -1, 0], [-1.3, -1.5, 0, 0]],
+        dtype=torch.float32,
+        advantages=torch.ones_like(student),
+        attention_mask=torch.tensor(
+            [[1, 1, 1, 1], [1, 1, 1, 0], [1, 1, 1, 0]], dtype=torch.bool
+        ),
+        loss_mask=torch.tensor(
+            [[1, 1, 1, 0], [1, 1, 0, 0], [1, 1, 0, 0]], dtype=torch.bool
+        ),
+        policy_version_mask=torch.tensor(
+            [[1, 1, 1, 0], [1, 0, 1, 0], [1, 1, 0, 0]], dtype=torch.bool
+        ),
+        turn_ids=torch.tensor([[-1, 0, 0, 1], [-1, 0, 1, -1], [-1, 0, 0, -1]]),
+        prox_logp=student + torch.tensor([[0, 2, 0, 0], [0, 0, 0, 0], [0, 2, 0, 0]]),
+    )
+    # Split the second prompt across optimizer steps after preparing both losses.
+    legacy = prepare_policy_gradient_batch(
+        data, mode=mode, group_sizes=[1, 2], divisor=actor.loss_aggregation_divisor
+    )
+    named = ActorLoss(actor).prepare(data, [1, 2])
+    batches = [
+        {key: value[rows] for key, value in data.items()}
+        for rows in (slice(0, 2), slice(2, 3))
+    ]
+    tracker = DistributedStatsTracker()
+    for batch, legacy_step, named_step in zip(
+        batches, legacy.for_steps(batches), named.for_steps(batches), strict=True
+    ):
+        if packed:
+            batch = pack_tensor_dict(batch)
+        x = batch["logprobs"].clone().requires_grad_()
+        with _capture_loss_stats(tracker):
+            expected = grpo_loss_fn(
+                x,
+                x * 0,
+                batch,
+                eps_clip=0.2,
+                eps_clip_higher=None,
+                c_clip=None,
+                loss_step=legacy_step,
+                use_kl_loss=True,
+                kl_loss_type=kl_loss_type,
+                kl_loss_coef=0.4,
+                kl_loss_clip=0.1,
+                use_decoupled_loss=True,
+                rejection_sampling=rejection,
+            )
+            numerators = named_step(x, x * 0, batch)
+        weights = named_step.loss_weight(batch)
+        actual = sum(value / weights[key] for key, value in numerators.items())
+        torch.testing.assert_close(actual, expected)
+        torch.testing.assert_close(
+            torch.autograd.grad(actual, x)[0], torch.autograd.grad(expected, x)[0]
+        )
+    stats = tracker.export()
+    assert stats["anchor/loss/avg"] == pytest.approx(
+        stats["weighted_explicit_kl_loss/avg"]
+    )
+    for key in ("explicit_kl_loss/avg", "explicit_kl_clip_ratio/avg"):
+        assert stats[f"anchor/{key}"] == pytest.approx(stats[key])
+
+
+def test_named_reference_kl_uses_term_mask_and_overrides_actor_defaults():
+    actor = PPOActorConfig(
+        kl_ctl=0,
+        kl_loss_type="k3",
+        kl_loss_coef=0.9,
+        losses={
+            "anchor": {
+                "implementation": "reference_kl",
+                "coefficient": 0.4,
+                "mask_key": "anchor_mask",
+                "kwargs": {"kl_loss_type": "k2"},
+            }
+        },
+    )
+    x = torch.tensor([[-1.0, -1.0, -1.0]], requires_grad=True)
+    ref = torch.tensor([[-2.0, float("nan"), -1.0]], requires_grad=True)
+    data = {
+        "loss_mask": torch.ones_like(x, dtype=torch.bool),
+        "ref_logp": ref,
+        "anchor_mask": torch.tensor([[1, 0, 1]], dtype=torch.bool),
+    }
+    step = ActorLoss(actor).prepare(data).for_steps([data])[0]
+    tracker = DistributedStatsTracker()
+    with _capture_loss_stats(tracker):
+        loss = step(x, x * 0, data)["anchor"] / step.loss_weight(data)["anchor"]
+    loss.backward()
+    assert ref.grad is None
+    torch.testing.assert_close(x.grad, torch.tensor([[0.2, 0.0, 0.0]]))
+    assert tracker.export()["anchor/loss/avg"] == pytest.approx(0.1)
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+def test_explicit_kl_contribution_only_logged_when_enabled(enabled):
+    tracker = DistributedStatsTracker()
+    x = _tensor(STUDENT, dtype=torch.float32)
+    with _capture_loss_stats(tracker):
+        grpo_loss_fn(
+            x,
+            x * 0,
+            _rl_input_data(x, dtype=x.dtype),
+            eps_clip=0.2,
+            eps_clip_higher=None,
+            c_clip=None,
+            use_kl_loss=enabled,
+            kl_loss_coef=0.0,
+        )
+    stats = tracker.export()
+    if enabled:
+        assert stats["weighted_explicit_kl_loss/avg"] == 0.0
+    else:
+        assert "weighted_explicit_kl_loss/avg" not in stats
+
+
 def test_requires_reference_model_and_mopd_plan():
     no_ref = _ppo_config(actor=PPOActorConfig(kl_ctl=0.1, use_kl_loss=False), ref=None)
     assert _requires_reference_model(no_ref) is False
@@ -617,10 +1001,12 @@ def test_requires_reference_model_and_mopd_plan():
     assert plan_pure_rl.requires_ref is True
 
 
-def test_advantage_pipeline_with_kl_ctl_zero_preserves_ref_logp():
-    """Disabling kl_ctl leaves outcome advantages length-invariant and ref_logp unmutated."""
+@pytest.mark.parametrize("named", [False, True])
+def test_advantage_pipeline_with_kl_ctl_zero_preserves_ref_logp(named):
+    """Keep finite reference scores and sanitize non-finite padding before validation."""
     seq_len = 9
     ref_logp = torch.full((2, seq_len), -0.4)
+    ref_logp[1, -1] = -torch.inf  # masked after next-token alignment
     ref_copy = ref_logp.clone()
     data = {
         "input_ids": torch.ones(2, seq_len, dtype=torch.long),
@@ -640,14 +1026,16 @@ def test_advantage_pipeline_with_kl_ctl_zero_preserves_ref_logp():
     )
     cfg = PPOActorConfig(
         kl_ctl=0.0,
-        use_kl_loss=True,
-        kl_loss_coef=0.001,
+        use_kl_loss=not named,
+        kl_loss_coef=0.001 if not named else 0.0,
+        losses={"pg": {}, "kl": {"implementation": "reference_kl"}} if named else {},
         reward_norm=NormConfig(mean_level="group", std_level="group", group_size=2),
         adv_norm=None,
     )
     out = PPOActor(cfg, engine=None)._compute_advantages(data, meta=meta)
 
     torch.testing.assert_close(ref_logp, ref_copy, rtol=0, atol=0)
+    ref_copy[1, -1] = 0.0
     torch.testing.assert_close(out["ref_logp"], ref_copy, rtol=0, atol=0)
     assert out["kl_rewards"].dtype == torch.float32
     torch.testing.assert_close(
@@ -675,7 +1063,7 @@ def test_grpo_loss_fn_logs_explicit_kl_stats(pure_mopd):
             rl_coefficient=0.0, distillation_coefficient=1.0
         )
 
-    with patch("areal.trainer.ppo.actor.stats_tracker", tracker):
+    with _capture_loss_stats(tracker):
         grpo_loss_fn(
             logprobs=student_t.clone().requires_grad_(),
             entropy=torch.zeros_like(student_t),
@@ -693,7 +1081,105 @@ def test_grpo_loss_fn_logs_explicit_kl_stats(pure_mopd):
     log_ratio = ref_t - student_t
     expected_avg = (torch.exp(log_ratio) - log_ratio - 1.0).mean().item()
     assert stats["explicit_kl_loss/avg"] == pytest.approx(expected_avg, rel=1e-5)
+    assert stats["weighted_explicit_kl_loss/avg"] == pytest.approx(0.02 * expected_avg)
     assert stats["kl_loss_coef"] == pytest.approx(0.02, rel=1e-6)
+
+
+@pytest.mark.parametrize("mode,denominator", [("token_mean", 5), ("seq_mean", 3)])
+def test_weighted_explicit_kl_across_unequal_microbatches(mode, denominator):
+    """Only the first response contributes KL across five tokens in three responses."""
+    student = [[-1.0, -1.0], [-1.0, -1.0], [-1.0, -1.0]]
+    ref = [[-2.0, -1.0], [-1.0, -1.0], [-1.0, -1.0]]
+    mask = torch.tensor([[1, 0], [1, 1], [1, 1]], dtype=torch.bool)
+    data = _rl_input_data(student, ref, dtype=torch.float32, loss_mask=mask)
+    prepared = prepare_policy_gradient_batch(data, mode=mode)
+    step = prepared.for_steps([data])[0]
+    actor = PPOActorConfig(
+        kl_ctl=0,
+        kl_loss_type="k2",
+        loss_aggregation=mode,
+        losses={"anchor": {"implementation": "reference_kl", "coefficient": 0.4}},
+    )
+    named = ActorLoss(actor).prepare(data).for_steps([data])[0]
+    tracker = DistributedStatsTracker()
+    with _capture_loss_stats(tracker):
+        for rows in (slice(0, 1), slice(1, 3)):
+            batch = {key: value[rows] for key, value in data.items()}
+            grpo_loss_fn(
+                logprobs=batch["logprobs"],
+                entropy=torch.zeros_like(batch["logprobs"]),
+                input_data=batch,
+                eps_clip=0.2,
+                eps_clip_higher=None,
+                c_clip=None,
+                use_kl_loss=True,
+                kl_loss_coef=0.4,
+                kl_loss_type="k2",
+                loss_step=step,
+            )
+            named(batch["logprobs"], torch.zeros_like(batch["logprobs"]), batch)
+    for prefix in ("", "anchor/"):
+        for key in ("explicit_kl_loss", "explicit_kl_clip_ratio", "n_kl_tokens"):
+            assert prefix + key in tracker.compact_keys
+    stats = tracker.export()
+    assert stats["n_kl_tokens"] == stats["anchor/n_kl_tokens"] == 5
+    assert stats["anchor/loss/avg"] == pytest.approx(0.4 * 0.5 / denominator)
+    assert stats["explicit_kl_loss/avg"] == pytest.approx(0.5 / 5)
+    assert stats["weighted_explicit_kl_loss/avg"] == pytest.approx(
+        0.4 * 0.5 / denominator
+    )
+
+
+@pytest.mark.parametrize("cispo", [False, True])
+@pytest.mark.parametrize(
+    "action,upper_only", [("mask", True), ("clamp", True), ("mask", False)]
+)
+def test_reference_kl_uses_rejection_decision_not_underflowed_weight(
+    cispo, action, upper_only
+):
+    # exp(-110) underflows to zero. Only a mask with a lower bound rejects it.
+    x = torch.tensor([[-111.0]], requires_grad=True)
+    rejection = RejectionSamplingConfig(
+        action=action, upper=2.0, lower=None if upper_only else 0.5
+    )
+    data = _rl_input_data([[-1.0]], [[-110.0]], dtype=x.dtype, prox_logp=x.detach())
+    common = dict(
+        kl_loss_type="k2",
+        use_decoupled_loss=True,
+        rejection_sampling=rejection,
+        use_cispo_loss=cispo,
+        eps_clip_higher=2.0,
+    )
+    cfg = PPOActorConfig(
+        kl_ctl=0.0,
+        losses={"pg": {}, "kl": {"implementation": "reference_kl"}},
+        **common,
+    )
+    named = ActorLoss(cfg).prepare(data).for_steps([data])[0]
+    tracker = DistributedStatsTracker()
+    with _capture_loss_stats(tracker):
+        loss = grpo_loss_fn(
+            x,
+            x * 0,
+            data,
+            eps_clip=0.2,
+            c_clip=None,
+            use_kl_loss=True,
+            kl_loss_coef=1.0,
+            **common,
+        )
+        named_kl = named(x, x * 0, data)["kl"]
+    expected = 0.5 if upper_only else 0.0
+    for value in (loss, named_kl):
+        assert value.item() == expected
+        assert torch.autograd.grad(value, x)[0].item() == -2 * expected
+    stats = tracker.export()
+    assert stats["weighted_explicit_kl_loss/avg"] == stats["kl/loss/avg"] == expected
+    for prefix in ("", "kl/"):
+        assert stats[prefix + "n_kl_tokens"] == int(upper_only)
+        for key in ("explicit_kl_loss", "explicit_kl_clip_ratio"):
+            for suffix in ("avg", "min", "max"):
+                assert (f"{prefix}{key}/{suffix}" in stats) == upper_only
 
 
 @pytest.mark.parametrize("path", ["ppo", "cispo", "pure_mopd"])
@@ -730,7 +1216,7 @@ def test_explicit_kl_loss_respects_rejection_sampling_mask(path):
 
     tracker = DistributedStatsTracker()
     logprobs = student_t.clone().requires_grad_()
-    with patch("areal.trainer.ppo.actor.stats_tracker", tracker):
+    with _capture_loss_stats(tracker):
         total_loss = grpo_loss_fn(
             logprobs=logprobs,
             entropy=torch.zeros_like(logprobs),
@@ -762,6 +1248,9 @@ def test_explicit_kl_loss_respects_rejection_sampling_mask(path):
         (0.5 * (student_t - ref_t).square())[expected_mask].mean().item()
     )
     assert stats["explicit_kl_loss/avg"] == pytest.approx(expected_stat_avg, rel=1e-5)
+    assert stats["weighted_explicit_kl_loss/avg"] == pytest.approx(
+        expected_kl_loss.item()
+    )
     assert stats["explicit_kl_clip_ratio/avg"] == pytest.approx(0.0, abs=1e-7)
     assert stats["kl_loss_coef"] == pytest.approx(0.4, rel=1e-6)
 
@@ -795,7 +1284,7 @@ def test_explicit_kl_loss_k3_clip_config_and_clip_ratio(pure_mopd):
     def _run(kl_loss_clip):
         tracker = DistributedStatsTracker()
         logprobs = student_t.clone().requires_grad_()
-        with patch("areal.trainer.ppo.actor.stats_tracker", tracker):
+        with _capture_loss_stats(tracker):
             total_loss = grpo_loss_fn(
                 logprobs=logprobs,
                 entropy=torch.zeros_like(logprobs),

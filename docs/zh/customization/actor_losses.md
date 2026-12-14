@@ -17,8 +17,44 @@ actor:
     entropy_requires_grad: true
 ```
 
-内置实现包括 `policy`（沿用 actor 的 PPO、SAPO 或 CISPO 设置）、`entropy`（负熵）和 `mopd`（多教师蒸馏）。entropy
-必须可求梯度；Megatron 需要启用 `entropy_requires_grad` 并使用兼容的 LM-head 配置。插件在每个 actor worker 上解析一次。
+内置实现包括 `policy`（沿用 actor 的 PPO、SAPO 或 CISPO 设置）、`entropy`（负熵）、`mopd`（多教师蒸馏）和
+`reference_kl`（参考策略 KL 惩罚）。 entropy 必须可求梯度。Megatron 需要启用 `entropy_requires_grad` 并使用兼容的
+LM-head 配置。插件在每个 actor worker 上解析一次。
+
+(reference-kl)=
+
+## 参考策略 KL
+
+给命名的策略损失加上 KL 惩罚时，需配置参考模型 `ref`，把 `kl_ctl` 设为零，保持 `use_kl_loss` 关闭。启用 `reference_kl`
+后，训练器会自动调用参考模型打分。
+
+```yaml
+actor:
+  kl_ctl: 0.0
+  losses:
+    policy:
+      implementation: policy
+    reference_kl:
+      implementation: reference_kl
+      coefficient: 0.001
+```
+
+KL 权重由该项的 `coefficient` 控制。`kl_loss_type`、`kl_loss_clip` 和 `rejection_sampling` 默认继承自
+actor，可在该项的 `kwargs` 中覆盖。只有 k3 会截断对数比值并支持设置输出上限。k2 使用完整的对数比值。
+
+关闭 `use_decoupled_loss` 后，普通 RL 和联合 MOPD 会忽略继承的 `action: mask`，即使开启 `recompute_logprob`
+也一样。纯 MOPD 开启 `recompute_logprob` 后仍可过滤 token。SAPO 和 score centering 会忽略继承的 mask。 若在
+`kwargs` 中显式指定当前模式不支持的 mask，配置会报错。`action: clamp` 和 `rejection_sampling: null` 都不会过滤参与
+KL 计算的 token。
+
+上例在 `ppo_actor/update/` 下记录以下指标。
+
+- `reference_kl/loss/avg` 是实际计入 actor loss 的加权 KL 项。
+- `reference_kl/explicit_kl_loss/avg` 是保留 token 的平均 KL。
+- `reference_kl/explicit_kl_clip_ratio/avg` 是保留 token 中 k3 惩罚超过 `kl_loss_clip`
+  的比例，不计内部对数比值截断。
+
+日志前缀随项名变化。禁用或系数为零的项不记录指标。
 
 ## 配置与优先级
 

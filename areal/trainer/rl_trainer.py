@@ -97,7 +97,7 @@ logger = logging.getLogger("RLTrainer")
 def _requires_reference_model(config: PPOConfig) -> bool:
     """Return whether training needs to construct and score a reference model."""
     return config.ref is not None and (
-        config.actor.kl_ctl > 0 or config.actor.use_kl_loss
+        config.actor.kl_ctl > 0 or config.actor.uses_explicit_kl_loss()
     )
 
 

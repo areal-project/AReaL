@@ -437,11 +437,16 @@ class AdvantagePipeline:
         seqlens = attn_mask.sum(-1).long()
         seq_truncated_mask = _get_truncated_mask(data, seqlens)
         data["is_truncated"] = seq_truncated_mask
+        ref_logp = data.get("ref_logp")
         if self.kl_ctl == 0:
-            # Explicit KL applies its own post-rejection mask in the actor loss.
+            # Preserve reference scores for the actor. Padding may contain
+            # non-finite sentinels, but active scores must still pass validation.
+            if ref_logp is not None:
+                data["ref_logp"] = torch.where(
+                    active_mask | torch.isfinite(ref_logp), ref_logp, 0.0
+                )
             rewards = torch.zeros_like(old_logp, dtype=torch.float32)
         else:
-            ref_logp = data.get("ref_logp")
             if ref_logp is None:
                 ref_logp = torch.zeros_like(old_logp)
             else:
