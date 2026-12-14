@@ -145,13 +145,36 @@ by hydra when the driver loads the config.
 Exceptions raised inside the driver **are not caught by the CLI** — the default Python
 behaviour applies (traceback printed, process exits).
 
-### Not implemented yet
+### Remote Ray job management (`submit` / `list` / `info` / `logs` / `stop`)
 
-`areal train` currently only implements `run`. The following are reasonable future
-extensions but are **not** in this version:
+When the pure-CPU `areal-cli` package (`packages/areal-cli`) is installed—or when
+running from a source checkout—`areal train` also provides remote Ray Dashboard Jobs API
+subcommands that run without `torch`, CUDA, or a local `ray` client:
 
-- `areal train ps` / `status` / `stop` — lifecycle management for training jobs
-  (requires a training service state concept first)
+```bash
+export AREAL_RAY_ADDRESS=http://<ray-head-ip>:8265
+# Optional when the cluster container user differs from your local user
+export AREAL_REMOTE_USER=root
+
+areal train submit examples/math/gsm8k_rl.py \
+  --config examples/math/gsm8k_grpo.yaml \
+  scheduler.type=ray \
+  experiment_name=gsm8k_grpo \
+  trial_name=t1
+
+areal train list
+areal train info <job_id>
+areal train logs <job_id> -n 200 -f
+areal train stop <job_id>
+```
+
+- `submit`, `list`, `info`, and `stop` emit JSON directly.
+- `logs` prints the resolved log directory and `main.log` path to stderr and streams
+  driver (`main.log`) output—reading `main.log` directly when shared storage is mounted
+  locally, or streaming from Ray Dashboard otherwise.
+- On pure-CPU client machines without the full `areal` package, install
+  `pip install ./packages/areal-cli` (avoid co-installing into an environment that
+  already has `areal` installed, as both packages provide the `areal` console script).
 
 ## Inference Service CLI (`areal inf`)
 

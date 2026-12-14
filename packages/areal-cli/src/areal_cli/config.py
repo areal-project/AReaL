@@ -123,31 +123,52 @@ def _lookup_nested(data: dict[str, Any], dotted_key: str) -> Any:
     return current
 
 
+def load_yaml_config_with_status(
+    config_path: str | Path,
+) -> tuple[dict[str, Any], bool]:
+    """Best-effort load of a local YAML config file.
+
+    Returns ``(data, True)`` when the file exists locally and is parsed, or
+    ``({}, False)`` when the config lives only on the remote cluster.
+    """
+    path = Path(config_path)
+    if not path.is_file():
+        return {}, False
+    try:
+        raw = yaml.safe_load(path.read_text(encoding="utf-8"))
+    except yaml.YAMLError as exc:
+        raise ValueError(f"Invalid YAML in {path}: {exc}") from exc
+    if raw is None:
+        return {}, True
+    if not isinstance(raw, dict):
+        raise ValueError(f"Expected a YAML mapping in {path}, got {type(raw).__name__}")
+    return raw, True
+
+
 def load_yaml_config(config_path: str | Path) -> dict[str, Any]:
     """Best-effort load of a local YAML config file.
 
     Returns an empty dict when the config lives only on the remote cluster.
     """
-    path = Path(config_path)
-    if not path.is_file():
-        return {}
-    raw = yaml.safe_load(path.read_text(encoding="utf-8"))
-    if raw is None:
-        return {}
-    if not isinstance(raw, dict):
-        raise ValueError(f"Expected a YAML mapping in {path}, got {type(raw).__name__}")
-    return raw
+    data, _ = load_yaml_config_with_status(config_path)
+    return data
 
 
 def resolve_experiment_paths(
     config_data: dict[str, Any],
     overrides: list[str] | tuple[str, ...] | None = None,
+    *,
+    config_loaded: bool = True,
 ) -> dict[str, str]:
     """Resolve experiment metadata and AReaL log/checkpoint paths.
 
     Follows AReaL's standard directory conventions:
-    - ``<fileroot>/logs/<user>/<experiment_name>/<trial_name>``
-    - ``<fileroot>/checkpoints/<user>/<experiment_name>/<trial_name>``
+    - ``<stats_logger.fileroot or cluster.fileroot>/logs/<user>/<experiment_name>/<trial_name>``
+    - ``<saver.fileroot or cluster.fileroot>/checkpoints/<user>/<experiment_name>/<trial_name>``
+
+    When *config_loaded* is False (the YAML config lives only on the remote cluster),
+    ``DEFAULT_FILEROOT`` is not assumed unless an explicit ``*.fileroot`` override is
+    provided, avoiding stale local ``/tmp/areal`` path mismatches.
 
     Set ``AREAL_REMOTE_USER`` when submitting from a machine whose local username
     differs from the cluster container user (e.g. ``root``).
@@ -164,13 +185,24 @@ def resolve_experiment_paths(
                 return str(val)
         return default
 
+    default_fileroot = DEFAULT_FILEROOT if config_loaded else ""
     experiment_name = pick("experiment_name")
     trial_name = pick("trial_name")
+    log_fileroot = pick(
+        "stats_logger.fileroot",
+        "cluster.fileroot",
+        default=default_fileroot,
+    ).rstrip("/")
+    ckpt_fileroot = pick(
+        "saver.fileroot",
+        "cluster.fileroot",
+        default=default_fileroot,
+    ).rstrip("/")
     fileroot = pick(
         "cluster.fileroot",
         "stats_logger.fileroot",
         "saver.fileroot",
-        default=DEFAULT_FILEROOT,
+        default=default_fileroot,
     ).rstrip("/")
     user = (os.environ.get(ENV_REMOTE_USER) or getpass.getuser()).strip()
 
@@ -182,14 +214,17 @@ def resolve_experiment_paths(
     if fileroot:
         resolved[META_FILEROOT] = fileroot
 
-    if fileroot and user and experiment_name and trial_name:
-        log_dir = posixpath.join(fileroot, "logs", user, experiment_name, trial_name)
-        ckpt_dir = posixpath.join(
-            fileroot, "checkpoints", user, experiment_name, trial_name
-        )
-        resolved[META_LOG_DIR] = log_dir
-        resolved[META_MAIN_LOG] = posixpath.join(log_dir, "main.log")
-        resolved[META_CHECKPOINT_DIR] = ckpt_dir
+    if user and experiment_name and trial_name:
+        if log_fileroot:
+            log_dir = posixpath.join(
+                log_fileroot, "logs", user, experiment_name, trial_name
+            )
+            resolved[META_LOG_DIR] = log_dir
+            resolved[META_MAIN_LOG] = posixpath.join(log_dir, "main.log")
+        if ckpt_fileroot:
+            resolved[META_CHECKPOINT_DIR] = posixpath.join(
+                ckpt_fileroot, "checkpoints", user, experiment_name, trial_name
+            )
 
     return resolved
 
@@ -226,7 +261,7 @@ def build_submit_spec(
     override_tuple = tuple(overrides or ())
     script_str = str(script)
     config_str = str(config)
-    config_data = load_yaml_config(config_str)
+    config_data, config_loaded = load_yaml_config_with_status(config_str)
 
     entrypoint = build_entrypoint(script_str, config_str, override_tuple)
 
@@ -235,7 +270,11 @@ def build_submit_spec(
         META_SCRIPT: script_str,
         META_CONFIG: config_str,
     }
-    metadata.update(resolve_experiment_paths(config_data, override_tuple))
+    metadata.update(
+        resolve_experiment_paths(
+            config_data, override_tuple, config_loaded=config_loaded
+        )
+    )
     if extra_metadata:
         metadata.update({str(k): str(v) for k, v in extra_metadata.items()})
 

@@ -5,7 +5,9 @@
 from __future__ import annotations
 
 import json
+import sys
 from pathlib import Path
+from types import ModuleType
 from typing import Any
 
 import httpx
@@ -15,6 +17,7 @@ from areal_cli.cli import cli
 from areal_cli.client import ArealClient
 from areal_cli.config import (
     META_CHECKPOINT_DIR,
+    META_FILEROOT,
     META_LOG_DIR,
     META_MAIN_LOG,
     build_entrypoint,
@@ -22,8 +25,10 @@ from areal_cli.config import (
     resolve_ray_address,
 )
 from areal_cli.ray_client import (
+    RayJobsClient,
     RunNotFoundError,
     filter_main_log_lines,
+    follow_local_log,
     is_ray_worker_line,
     read_local_log_tail,
 )
@@ -264,3 +269,268 @@ def test_cli_submit_json_and_local_main_log(
     assert logs_res.exit_code == 0, logs_res.output
     assert str(log_dir) in logs_res.output
     assert "step 2\nstep 3\n" in logs_res.output
+
+
+def test_build_submit_spec_remote_missing_config_separate_fileroots_and_bad_yaml(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("AREAL_REMOTE_USER", "root")
+
+    remote_spec = build_submit_spec(
+        script="/cpfs/train.py",
+        config="/cpfs/nonexistent_remote.yaml",
+        overrides=["experiment_name=e1", "trial_name=t1"],
+    )
+    assert META_FILEROOT not in remote_spec.metadata
+    assert META_LOG_DIR not in remote_spec.metadata
+    assert META_MAIN_LOG not in remote_spec.metadata
+    assert META_CHECKPOINT_DIR not in remote_spec.metadata
+
+    split_cfg = tmp_path / "split.yaml"
+    split_cfg.write_text(
+        "\n".join(
+            [
+                "experiment_name: e2",
+                "trial_name: t2",
+                "cluster:",
+                "  fileroot: /mnt/base",
+                "stats_logger:",
+                "  fileroot: /mnt/logs_root",
+                "saver:",
+                "  fileroot: /mnt/ckpt_root",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    split_spec = build_submit_spec(script="train.py", config=split_cfg)
+    assert split_spec.metadata[META_LOG_DIR] == "/mnt/logs_root/logs/root/e2/t2"
+    assert (
+        split_spec.metadata[META_MAIN_LOG] == "/mnt/logs_root/logs/root/e2/t2/main.log"
+    )
+    assert (
+        split_spec.metadata[META_CHECKPOINT_DIR]
+        == "/mnt/ckpt_root/checkpoints/root/e2/t2"
+    )
+
+    bad_cfg = tmp_path / "bad.yaml"
+    bad_cfg.write_text("experiment_name: [unterminated\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="Invalid YAML"):
+        build_submit_spec(script="train.py", config=bad_cfg)
+
+
+def test_stream_remote_logs_non_follow_uses_http_directly_and_handles_zero_lines() -> (
+    None
+):
+    requested_paths: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requested_paths.append(request.url.path)
+        if request.url.path == "/api/jobs/job_1/logs":
+            return httpx.Response(
+                200,
+                json={
+                    "logs": (
+                        "driver-1\n"
+                        "(RayWorkerProcessLauncher pid=1) noise\n"
+                        "driver-2\n"
+                        "driver-3\n"
+                    )
+                },
+            )
+        return httpx.Response(404)
+
+    with RayJobsClient(
+        "http://ray-head:8265", http_client=_make_mock_http(handler)
+    ) as client:
+        assert list(client.stream_remote_logs("job_1", lines=2, follow=False)) == [
+            "driver-2",
+            "driver-3",
+        ]
+        assert list(client.stream_remote_logs("job_1", lines=0, follow=False)) == []
+
+    assert requested_paths == ["/api/jobs/job_1/logs"]
+
+
+def test_stream_remote_logs_follow_bounded_drain_and_no_max_size(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    connect_kwargs: dict[str, Any] = {}
+
+    class _FakeClosed(Exception):
+        pass
+
+    class _FakeWS:
+        def __init__(self) -> None:
+            self._frames = [
+                "driver-1\n(RayWorkerProcessLauncher pid=1) noise\n",
+                "driver-2\n",
+                "driver-3\n",
+            ]
+            self._idx = 0
+
+        def __enter__(self) -> _FakeWS:
+            return self
+
+        def __exit__(self, *args: Any) -> None:
+            return None
+
+        def recv(self, timeout: float | None = None) -> str:
+            if self._idx >= len(self._frames):
+                raise _FakeClosed()
+            frame = self._frames[self._idx]
+            self._idx += 1
+            return frame
+
+    def fake_connect(url: str, **kwargs: Any) -> _FakeWS:
+        connect_kwargs.update(kwargs)
+        return _FakeWS()
+
+    exc_mod = ModuleType("websockets.exceptions")
+    exc_mod.ConnectionClosed = _FakeClosed  # type: ignore[attr-defined]
+    exc_mod.WebSocketException = Exception  # type: ignore[attr-defined]
+    sync_client_mod = ModuleType("websockets.sync.client")
+    sync_client_mod.connect = fake_connect  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "websockets.exceptions", exc_mod)
+    monkeypatch.setitem(sys.modules, "websockets.sync.client", sync_client_mod)
+
+    with RayJobsClient("http://ray-head:8265") as client:
+        out = list(
+            client.stream_remote_logs(
+                "job_1",
+                lines=2,
+                follow=True,
+                ws_idle_timeout=0.0,
+            )
+        )
+
+    assert connect_kwargs.get("max_size") is None
+    assert out == ["driver-1", "driver-2", "driver-3"]
+
+
+def test_fallback_http_logs_handles_zero_lines_and_half_line_buffering() -> None:
+    poll_count = 0
+    log_snapshots = [
+        "driver-0\n(RayWorkerProcess",
+        "driver-0\n(RayWorkerProcessLauncher pid=9) hidden\ndriver-1\n",
+    ]
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal poll_count
+        if request.url.path == "/api/jobs/job_1/logs":
+            idx = min(poll_count, len(log_snapshots) - 1)
+            return httpx.Response(200, json={"logs": log_snapshots[idx]})
+        if request.url.path == "/api/jobs/job_1":
+            poll_count += 1
+            return httpx.Response(
+                200,
+                json={"submission_id": "job_1", "status": "SUCCEEDED"},
+            )
+        return httpx.Response(404)
+
+    with RayJobsClient(
+        "http://ray-head:8265", http_client=_make_mock_http(handler)
+    ) as client:
+        assert list(client._fallback_http_logs("job_1", lines=0, follow=False)) == []
+        lines = list(
+            client._fallback_http_logs(
+                "job_1", lines=10, follow=True, poll_interval=0.0
+            )
+        )
+
+    assert lines == ["driver-0", "driver-1"]
+
+
+def test_follow_local_log_keeps_partial_line_and_exits_when_done(
+    tmp_path: Path,
+) -> None:
+    log_file = tmp_path / "main.log"
+    log_file.write_text("line-1\nline-2\npart", encoding="utf-8")
+
+    checks = 0
+
+    def is_done() -> bool:
+        nonlocal checks
+        checks += 1
+        if checks == 1:
+            with log_file.open("a", encoding="utf-8") as fh:
+                fh.write("-3\nline-4\n")
+            return False
+        return True
+
+    lines = list(
+        follow_local_log(
+            log_file,
+            lines=1,
+            poll_interval=0.0,
+            is_done=is_done,
+            status_poll_interval=0.0,
+        )
+    )
+    assert lines == ["line-2", "part-3", "line-4"]
+
+
+def test_cli_ray_address_precedence_and_list_info_stop(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("AREAL_RAY_ADDRESS", "http://prod-ray:8265")
+    seen_addresses: list[str | None] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET" and request.url.path == "/api/jobs/":
+            return httpx.Response(
+                200,
+                json=[{"submission_id": "job_1", "status": "RUNNING"}],
+            )
+        if request.method == "POST" and request.url.path == "/api/jobs/job_1/stop":
+            return httpx.Response(200, json={"stopped": True})
+        if request.method == "GET" and request.url.path == "/api/jobs/job_1":
+            return httpx.Response(
+                200,
+                json={"submission_id": "job_1", "status": "STOPPED"},
+            )
+        return httpx.Response(404)
+
+    def fake_client(addr: str | None) -> ArealClient:
+        seen_addresses.append(addr)
+        return ArealClient(addr, http_client=_make_mock_http(handler))
+
+    monkeypatch.setattr(commands, "ArealClient", fake_client)
+    runner = CliRunner()
+
+    # Top-level --ray-address must override AREAL_RAY_ADDRESS env var.
+    res_stop = runner.invoke(
+        cli,
+        ["--ray-address", "http://dev-ray:8265", "train", "stop", "job_1"],
+    )
+    assert res_stop.exit_code == 0, res_stop.output
+    assert json.loads(res_stop.output)["status"] == "STOPPED"
+
+    # Subcommand --ray-address must override top-level --ray-address.
+    res_info = runner.invoke(
+        cli,
+        [
+            "--ray-address",
+            "http://dev-ray:8265",
+            "train",
+            "info",
+            "job_1",
+            "--ray-address",
+            "http://sub-ray:8265",
+        ],
+    )
+    assert res_info.exit_code == 0, res_info.output
+    assert json.loads(res_info.output)["job_id"] == "job_1"
+
+    # Without CLI --ray-address, passes None so ArealClient falls back to env var.
+    res_list = runner.invoke(cli, ["train", "list"])
+    assert res_list.exit_code == 0, res_list.output
+    assert [r["job_id"] for r in json.loads(res_list.output)] == ["job_1"]
+
+    assert seen_addresses == [
+        "http://dev-ray:8265",
+        "http://sub-ray:8265",
+        None,
+    ]
+    # Pure-CPU CLI invocation must never eagerly import full `areal`.
+    assert "areal" not in sys.modules

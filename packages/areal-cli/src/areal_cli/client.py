@@ -13,6 +13,7 @@ import httpx
 
 from areal_cli.config import build_submit_spec
 from areal_cli.ray_client import (
+    TERMINAL_STATUSES,
     RayJobsClient,
     RunInfo,
     SubmitResult,
@@ -132,7 +133,13 @@ class ArealClient:
         location = self.resolve_log_location(job_id)
         if location.source == "local" and location.main_log:
             if follow:
-                return location, follow_local_log(location.main_log, lines=lines)
+                return location, follow_local_log(
+                    location.main_log,
+                    lines=lines,
+                    is_done=lambda: (
+                        self.get_run(job_id).status.upper() in TERMINAL_STATUSES
+                    ),
+                )
             return location, iter(read_local_log_tail(location.main_log, lines=lines))
 
         return location, self._ray.stream_remote_logs(

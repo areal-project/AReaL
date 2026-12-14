@@ -20,11 +20,15 @@ def _register_remote_train_commands(train_group: click.Group) -> None:
         )
         if not local_src.is_dir():
             return
-        if str(local_src) not in sys.path:
-            sys.path.insert(0, str(local_src))
+        local_src_str = str(local_src)
+        inserted = local_src_str not in sys.path
+        if inserted:
+            sys.path.insert(0, local_src_str)
         try:
             from areal_cli.commands import register_train_commands
         except ImportError:
+            if inserted and local_src_str in sys.path:
+                sys.path.remove(local_src_str)
             return
     register_train_commands(train_group)
 

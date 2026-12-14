@@ -4,6 +4,10 @@
 
 from __future__ import annotations
 
+import importlib
+import importlib.util
+from typing import Any
+
 import click
 
 from areal_cli import __version__
@@ -11,7 +15,60 @@ from areal_cli.commands import register_train_commands
 from areal_cli.config import DEFAULT_RAY_ADDRESS, ENV_RAY_ADDRESS
 
 
+def _has_full_areal() -> bool:
+    """Check whether full ``areal`` is importable without importing it."""
+    try:
+        return importlib.util.find_spec("areal.v2.cli") is not None
+    except (ImportError, ModuleNotFoundError, ValueError):
+        return False
+
+
+class _LazyGroup(click.Group):
+    """Click group that lazily imports optional in-cluster ``areal`` subcommands.
+
+    Never imports ``areal`` (or ``torch`` / ``ray``) when running pure-CPU remote
+    commands such as ``areal train submit|list|info|logs|stop``.
+    """
+
+    def __init__(
+        self,
+        *args: Any,
+        lazy_subcommands: dict[str, str] | None = None,
+        **kwargs: Any,
+    ) -> None:
+        super().__init__(*args, **kwargs)
+        self._lazy_subcommands: dict[str, str] = dict(lazy_subcommands or {})
+
+    def list_commands(self, ctx: click.Context) -> list[str]:
+        names = set(super().list_commands(ctx))
+        if self._lazy_subcommands and _has_full_areal():
+            names.update(self._lazy_subcommands)
+        return sorted(names)
+
+    def get_command(self, ctx: click.Context, cmd_name: str) -> click.Command | None:
+        cmd = super().get_command(ctx, cmd_name)
+        if cmd is not None:
+            return cmd
+        target = self._lazy_subcommands.get(cmd_name)
+        if target is None or not _has_full_areal():
+            return None
+        mod_path, attr_name = target.split(":", 1)
+        try:
+            module = importlib.import_module(mod_path)
+            loaded = getattr(module, attr_name)
+        except Exception:
+            return None
+        if isinstance(loaded, click.Command):
+            return loaded
+        return None
+
+
 @click.group(
+    cls=_LazyGroup,
+    lazy_subcommands={
+        "agent": "areal.v2.cli.agent:agent",
+        "inf": "areal.v2.cli.inference:inf",
+    },
     context_settings={"help_option_names": ["-h", "--help"]},
     help="AReaL CLI (pure-CPU remote client for Ray training runs).",
 )
@@ -19,7 +76,6 @@ from areal_cli.config import DEFAULT_RAY_ADDRESS, ENV_RAY_ADDRESS
 @click.option(
     "--ray-address",
     default=None,
-    envvar=ENV_RAY_ADDRESS,
     help=(
         f"Ray Dashboard HTTP address (env: {ENV_RAY_ADDRESS}, "
         f"default: {DEFAULT_RAY_ADDRESS})."
@@ -31,41 +87,17 @@ def cli(ctx: click.Context, ray_address: str | None) -> None:
     ctx.obj["ray_address"] = ray_address
 
 
-@click.group(help="Submit, inspect, and manage AReaL training runs.")
+@click.group(
+    cls=_LazyGroup,
+    lazy_subcommands={"run": "areal.v2.cli.training.commands.run:run_cmd"},
+    help="Submit, inspect, and manage AReaL training runs.",
+)
 def train() -> None:
     pass
 
 
 register_train_commands(train)
 cli.add_command(train)
-
-
-def _attach_optional_in_cluster_commands() -> None:
-    """Expose local ``areal train run`` / ``inf`` / ``agent`` when full ``areal`` is installed.
-
-    Never imports ``areal`` eagerly if it is not installed in a pure-CPU environment.
-    """
-    try:
-        from areal.v2.cli.training.commands.run import run_cmd
-    except Exception:
-        return
-
-    if "run" not in train.commands:
-        train.add_command(run_cmd)
-
-    try:
-        from areal.v2.cli.agent import agent
-        from areal.v2.cli.inference import inf
-    except Exception:
-        return
-
-    if "inf" not in cli.commands:
-        cli.add_command(inf)
-    if "agent" not in cli.commands:
-        cli.add_command(agent)
-
-
-_attach_optional_in_cluster_commands()
 
 
 if __name__ == "__main__":

@@ -6,6 +6,10 @@ dependencies are required.
 
 ## Installation
 
+Install on a pure-CPU laptop or login node that does **not** already have the full
+`areal` package installed (the full `areal` package already exposes `areal train ...`
+from an editable checkout and shares the `areal` console script name):
+
 ```bash
 pip install ./packages/areal-cli
 ```
@@ -20,11 +24,15 @@ export AREAL_RAY_ADDRESS=http://<ray-head-ip>:8265
 export AREAL_REMOTE_USER=root
 ```
 
-Submit a training script with an AReaL YAML config and optional Hydra overrides:
+Submit a training script with an AReaL YAML config and Hydra overrides. The script and
+config paths must be accessible on the Ray head node (use absolute paths if the Ray head
+working directory is not the AReaL repo root), and include `scheduler.type=ray` when the
+YAML does not already set `scheduler.type`:
 
 ```bash
 areal train submit examples/math/gsm8k_rl.py \
   --config examples/math/gsm8k_grpo.yaml \
+  scheduler.type=ray \
   experiment_name=gsm8k_grpo \
   trial_name=t1
 ```
@@ -48,7 +56,11 @@ with ArealClient("http://<ray-head-ip>:8265") as client:
     res = client.submit_run(
         "examples/math/gsm8k_rl.py",
         config="examples/math/gsm8k_grpo.yaml",
-        overrides=["experiment_name=gsm8k_grpo", "trial_name=t1"],
+        overrides=[
+            "scheduler.type=ray",
+            "experiment_name=gsm8k_grpo",
+            "trial_name=t1",
+        ],
     )
     info = client.get_run(res.job_id)
     print(info.status, info.log_dir, info.checkpoint_dir)

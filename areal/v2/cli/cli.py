@@ -15,8 +15,15 @@ from areal.version import __version__
     help="AReaL operator CLI.",
 )
 @click.version_option(__version__, prog_name="areal")
-def cli() -> None:
-    pass
+@click.option(
+    "--ray-address",
+    default=None,
+    help="Ray Dashboard HTTP address for remote `areal train` commands (env: AREAL_RAY_ADDRESS).",
+)
+@click.pass_context
+def cli(ctx: click.Context, ray_address: str | None) -> None:
+    ctx.ensure_object(dict)
+    ctx.obj["ray_address"] = ray_address
 
 
 cli.add_command(agent)

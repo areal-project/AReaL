@@ -8,7 +8,7 @@ import os
 import re
 import time
 from collections import deque
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -235,6 +235,28 @@ def filter_main_log_lines(lines: Iterator[str]) -> Iterator[str]:
             yield line
 
 
+def _read_tail_bytes(
+    fh: Any,
+    end_pos: int,
+    lines: int,
+    *,
+    chunk_size: int = 65536,
+) -> bytes:
+    if end_pos <= 0 or lines <= 0:
+        return b""
+    chunks: list[bytes] = []
+    newline_count = 0
+    pos = end_pos
+    while pos > 0 and newline_count <= lines:
+        read_size = min(chunk_size, pos)
+        pos -= read_size
+        fh.seek(pos)
+        data = fh.read(read_size)
+        chunks.append(data)
+        newline_count += data.count(b"\n")
+    return b"".join(reversed(chunks))
+
+
 def read_local_log_tail(
     path: str | Path,
     lines: int = 200,
@@ -246,24 +268,10 @@ def read_local_log_tail(
         return []
     file_path = Path(path)
     with file_path.open("rb") as fh:
-        fh.seek(0, os.SEEK_END)
-        file_size = fh.tell()
-        if file_size == 0:
+        end_pos = fh.seek(0, os.SEEK_END)
+        raw_bytes = _read_tail_bytes(fh, end_pos, lines, chunk_size=chunk_size)
+        if not raw_bytes:
             return []
-
-        chunks: list[bytes] = []
-        newline_count = 0
-        pos = file_size
-
-        while pos > 0 and newline_count <= lines:
-            read_size = min(chunk_size, pos)
-            pos -= read_size
-            fh.seek(pos)
-            data = fh.read(read_size)
-            chunks.append(data)
-            newline_count += data.count(b"\n")
-
-        raw_bytes = b"".join(reversed(chunks))
         text = raw_bytes.decode("utf-8", errors="replace")
         all_lines = text.splitlines()
         return all_lines[-lines:]
@@ -274,22 +282,64 @@ def follow_local_log(
     *,
     lines: int = 200,
     poll_interval: float = 0.25,
+    is_done: Callable[[], bool] | None = None,
+    status_poll_interval: float = 2.0,
 ) -> Iterator[str]:
-    """Yield the trailing *lines* from *path* and continue streaming appended lines."""
-    file_path = Path(path)
-    yield from read_local_log_tail(file_path, lines=lines)
+    """Yield the trailing *lines* from *path* and continue streaming appended lines.
 
+    Opens the file once so no lines written between tailing and following are skipped.
+    When *is_done* is provided, exits after EOF once the job reaches a terminal state.
+    """
+    file_path = Path(path)
     with file_path.open("rb") as fh:
-        fh.seek(0, os.SEEK_END)
+        end_pos = fh.seek(0, os.SEEK_END)
         buffer = b""
+        if end_pos > 0:
+            if lines > 0:
+                raw_bytes = _read_tail_bytes(fh, end_pos, lines)
+                if raw_bytes.endswith(b"\n"):
+                    complete_bytes = raw_bytes
+                else:
+                    last_nl = raw_bytes.rfind(b"\n")
+                    if last_nl == -1:
+                        complete_bytes = b""
+                        buffer = raw_bytes
+                    else:
+                        complete_bytes = raw_bytes[: last_nl + 1]
+                        buffer = raw_bytes[last_nl + 1 :]
+                if complete_bytes:
+                    tail_lines = complete_bytes.decode(
+                        "utf-8", errors="replace"
+                    ).splitlines()
+                    yield from tail_lines[-lines:]
+            fh.seek(end_pos)
+
+        last_status_check = time.monotonic() - status_poll_interval
         while True:
             chunk = fh.read(65536)
             if chunk:
                 buffer += chunk
                 while b"\n" in buffer:
                     raw_line, buffer = buffer.split(b"\n", 1)
-                    yield raw_line.decode("utf-8", errors="replace")
+                    yield raw_line.decode("utf-8", errors="replace").rstrip("\r")
                 continue
+
+            if is_done is not None:
+                now = time.monotonic()
+                if now - last_status_check >= status_poll_interval:
+                    last_status_check = now
+                    if is_done():
+                        final_chunk = fh.read()
+                        if final_chunk:
+                            buffer += final_chunk
+                            while b"\n" in buffer:
+                                raw_line, buffer = buffer.split(b"\n", 1)
+                                yield raw_line.decode("utf-8", errors="replace").rstrip(
+                                    "\r"
+                                )
+                        if buffer:
+                            yield buffer.decode("utf-8", errors="replace").rstrip("\r")
+                        return
 
             try:
                 current_size = file_path.stat().st_size
@@ -407,26 +457,39 @@ class RayJobsClient:
         ws_idle_timeout: float = 0.5,
     ) -> Iterator[str]:
         """Stream job logs from Ray Dashboard, keeping only driver (main.log) lines."""
+        if not follow:
+            if lines <= 0:
+                return
+            full_text = self.get_job_logs_http(job_id)
+            filtered = list(filter_main_log_lines(iter(full_text.splitlines())))
+            yield from filtered[-lines:]
+            return
+
         ws_url = _to_ws_url(self.ray_address, f"/api/jobs/{job_id}/logs/tail")
         try:
             from websockets.exceptions import ConnectionClosed, WebSocketException
             from websockets.sync.client import connect as ws_connect
         except ImportError:
-            yield from self._fallback_http_logs(job_id, lines=lines, follow=follow)
+            yield from self._fallback_http_logs(job_id, lines=lines, follow=True)
             return
 
-        ring: deque[str] = deque(maxlen=max(lines, 0)) if lines > 0 else deque(maxlen=0)
+        ring: deque[str] = deque(maxlen=max(lines, 0))
         pending = ""
+        closed = False
 
         try:
-            with ws_connect(ws_url, open_timeout=self.timeout) as ws:
+            with ws_connect(ws_url, open_timeout=self.timeout, max_size=None) as ws:
+                deadline = time.monotonic() + max(ws_idle_timeout, 0.0)
                 while True:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        break
                     try:
-                        chunk = ws.recv(timeout=ws_idle_timeout)
+                        chunk = ws.recv(timeout=remaining)
                     except TimeoutError:
                         break
                     except ConnectionClosed:
-                        follow = False
+                        closed = True
                         break
 
                     text = (
@@ -438,7 +501,7 @@ class RayJobsClient:
                     for line in filter_main_log_lines(iter(complete)):
                         ring.append(line)
 
-                if not follow and pending:
+                if closed and pending:
                     for line in filter_main_log_lines(iter([pending])):
                         ring.append(line)
                     pending = ""
@@ -446,7 +509,7 @@ class RayJobsClient:
                 yield from ring
                 ring.clear()
 
-                if not follow:
+                if closed:
                     return
 
                 while True:
@@ -482,13 +545,19 @@ class RayJobsClient:
     ) -> Iterator[str]:
         full_text = self.get_job_logs_http(job_id)
         emitted_len = len(full_text)
-        filtered = list(filter_main_log_lines(iter(full_text.splitlines())))
-        if lines > 0:
-            filtered = filtered[-lines:]
-        yield from filtered
+        pending, complete = _split_lines(full_text)
 
         if not follow:
+            if lines <= 0:
+                return
+            all_lines = complete + ([pending] if pending else [])
+            filtered = list(filter_main_log_lines(iter(all_lines)))
+            yield from filtered[-lines:]
             return
+
+        if lines > 0 and complete:
+            filtered = list(filter_main_log_lines(iter(complete)))
+            yield from filtered[-lines:]
 
         while True:
             time.sleep(poll_interval)
@@ -497,8 +566,11 @@ class RayJobsClient:
             if len(updated) > emitted_len:
                 delta = updated[emitted_len:]
                 emitted_len = len(updated)
-                yield from filter_main_log_lines(iter(delta.splitlines()))
+                pending, complete = _split_lines(pending + delta)
+                yield from filter_main_log_lines(iter(complete))
             if info.status.upper() in TERMINAL_STATUSES:
+                if pending:
+                    yield from filter_main_log_lines(iter([pending]))
                 return
 
 

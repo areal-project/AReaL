@@ -41,7 +41,6 @@ def _ray_address_option(func: Any) -> Any:
     return click.option(
         "--ray-address",
         default=None,
-        envvar=ENV_RAY_ADDRESS,
         help=(
             f"Ray Dashboard HTTP address (env: {ENV_RAY_ADDRESS}, "
             f"default: {DEFAULT_RAY_ADDRESS})."
@@ -56,7 +55,8 @@ def build_submit_command() -> click.Command:
             "Submit an AReaL training script to a Ray cluster.\n\n"
             "Example:\n\n"
             "  areal train submit examples/math/gsm8k_rl.py "
-            "--config examples/math/gsm8k_grpo.yaml experiment_name=e1 trial_name=t1"
+            "--config examples/math/gsm8k_grpo.yaml "
+            "scheduler.type=ray experiment_name=e1 trial_name=t1"
         ),
         context_settings={"ignore_unknown_options": True},
     )
