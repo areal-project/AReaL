@@ -85,7 +85,7 @@ def multiply(a: float, b: float) -> float:
 def math_reward_fn(completions: str, answer: str) -> float:
     ans = parse(completions)
     gold = parse(answer)
-    return float(verify(ans, gold))
+    return float(verify(gold, ans))
 
 class MathAgent:
     async def run(self, data, **extra_kwargs):

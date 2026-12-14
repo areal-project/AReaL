@@ -60,7 +60,7 @@ def multiply(a: float, b: float) -> float:
 
 
 def math_reward_fn(completions: str, answer: str) -> float:
-    return float(verify(parse(completions), parse(answer)))
+    return float(verify(parse(answer), parse(completions)))
 
 
 class MathAgent:
