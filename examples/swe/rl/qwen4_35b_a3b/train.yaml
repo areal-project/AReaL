@@ -33,7 +33,9 @@ rollout:
     mem: 64
     cmd: python -m areal.infra.rpc.rpc_server
     env_vars:
-      PYTORCH_ALLOC_CONF: expandable_segments:True
+      # The forked rollout must use the AWEX memory-saver-compatible allocator.
+      PYTORCH_ALLOC_CONF: expandable_segments:False
+      PYTORCH_CUDA_ALLOC_CONF: expandable_segments:False
       PLE_CPU_OFFLOAD: '0'
       AREAL_DISABLE_QWEN4_KV_FP4_QUANT: '1'
     cpu: 4
@@ -113,24 +115,15 @@ actor:
     alpha: 1.5
   advantage:
     outcome_reward_shaping:
-      implementation: examples.swe.efficiency.efficiency_outcome
+      implementation: examples.swe.rl.qwen4_35b_a3b.efficiency.reward_weighted_efficiency
       kwargs:
-        formula: rational
-        reward_composition: reward_weighted
         success_threshold: 1.0e-6
         strength: 0.1
-        difficulty_aware: false
-        factor_clip_enabled: true
         factor_min: 0.5
         factor_max: 1.5
-        dead_zone_enabled: true
         relative_dead_zone: 0.09531017980432493
-        combine: min
-        components:
-          turns:
-            weight: 0.5
-          response_tokens:
-            weight: 0.5
+        turn_weight: 0.5
+        response_token_weight: 0.5
   use_decoupled_loss: true
   rejection_sampling:
     metric: ratio

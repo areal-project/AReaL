@@ -1,18 +1,23 @@
 # SPDX-License-Identifier: Apache-2.0
 
+import math
 from pathlib import Path
+from statistics import median
 from unittest.mock import MagicMock
 
 import torch
 from datasets import Dataset
 
 from examples.swe import train_swe_rl
-from examples.swe.efficiency import EFFICIENCY_OUTCOME
+from examples.swe.rl.qwen4_35b_a3b.efficiency import reward_weighted_efficiency
 from examples.swe.utils import ArenaStreamConfig
 
 import areal
 from areal.api.cli_args import SGLangConfig
+from areal.engine import sglang_remote
 from areal.trainer.ppo.actor import PPOActor
+from areal.trainer.ppo.advantage import OutcomeRewardInputs, resolve_advantage_fn
+from areal.utils.data import RolloutGroup, TrajBatchMeta
 
 
 def test_qwen4_arena_recipe_uses_training_entry_and_shapes_rewards(
@@ -51,10 +56,8 @@ def test_qwen4_arena_recipe_uses_training_entry_and_shapes_rewards(
     assert config.actor.weight_update_mode == "awex"
     assert config.actor.gae_timestep_unit == "turn"
     assert config.actor.prox_logp_method == "reuse_train_logp"
-    assert (
-        config.actor.advantage.outcome_reward_shaping.implementation
-        == EFFICIENCY_OUTCOME
-    )
+    outcome = resolve_advantage_fn(config.actor).outcome
+    assert outcome.func is reward_weighted_efficiency
     assert config.actor.megatron.moe_permute_fusion
     assert config.saver.freq_steps == 20
     assert config.actor.scheduling_spec[0].env_vars["QWEN4_ACTOR_COMPACT_QSA"] == "1"
@@ -80,6 +83,20 @@ def test_qwen4_arena_recipe_uses_training_entry_and_shapes_rewards(
     assert not args["disable_radix_cache"]
     assert args["enable_memory_saver"]
 
+    allocation_keys = ("PYTORCH_ALLOC_CONF", "PYTORCH_CUDA_ALLOC_CONF")
+    actor_env = config.actor.scheduling_spec[0].env_vars
+    rollout_env = config.rollout.scheduling_spec[0].env_vars
+    assert actor_env["PYTORCH_ALLOC_CONF"] == "expandable_segments:True"
+    for name in allocation_keys:
+        monkeypatch.setenv(name, rollout_env[name])
+    launch = MagicMock()
+    monkeypatch.setattr(sglang_remote.subprocess, "Popen", launch)
+    sglang_remote.SGLangBackend().launch_server(
+        {**args, "awex_colocate_mode": True, "port": 19000, "nccl_port": 19001}
+    )
+    for name in allocation_keys:
+        assert launch.call_args.kwargs["env"][name] == "expandable_segments:False"
+
     batch = {
         "input_ids": torch.ones(3, 5, dtype=torch.long),
         "attention_mask": torch.ones(3, 5, dtype=torch.bool),
@@ -90,6 +107,7 @@ def test_qwen4_arena_recipe_uses_training_entry_and_shapes_rewards(
         "is_truncated": torch.zeros(3, dtype=torch.bool),
         "logprobs": torch.zeros(3, 5),
         "rewards": torch.tensor([1.0, 1.0, 0.0]),
+        "original_rewards": torch.tensor([1.0, 1.0, 0.0]),
     }
     actor = PPOActor(config.actor, engine=None)
     (shaped,) = actor.compute_advantages([batch])
@@ -97,4 +115,64 @@ def test_qwen4_arena_recipe_uses_training_entry_and_shapes_rewards(
     assert shaped["rewards"][2] == 0
     torch.testing.assert_close(
         shaped["original_rewards"], torch.tensor([1.0, 1.0, 0.0]), rtol=0, atol=0
+    )
+
+
+def test_qwen4_efficiency_compares_logical_rollouts_within_each_prompt():
+    from areal.api.cli_args import NormConfig, PPOActorConfig
+
+    # Prompt 1 has a successful split rollout, a success exactly at the cutoff,
+    # a positive score below the cutoff, and a failed row with no actions.
+    # Prompt 2 has no successes. Prompt 3 has one success and a zero-score row.
+    rows = torch.tensor([0.4, 0.8, 0.5, 0.49, 0.0, 0.0, -0.25, 1.0, 0.0])
+    row_turns = [1, 1, 1, 4, 0, 1, 1, 1, 0]
+    row_tokens = [1, 3, 6, 6, 0, 1, 2, 4, 0]
+    mask = torch.arange(6) < torch.tensor(row_tokens)[:, None]
+    turn_ids = torch.where(
+        mask, torch.arange(6).minimum(torch.tensor(row_turns)[:, None] - 1), -1
+    )
+    config = PPOActorConfig(
+        reward_norm=NormConfig(mean_level="group", std_level=None, group_size=4)
+    )
+    meta = TrajBatchMeta(
+        3,
+        [5, 2, 2],
+        [6, 6, 6],
+        [
+            RolloutGroup((2, 1, 1, 1), (0.8, None, None, None)),
+            None,
+            RolloutGroup((1, 1)),
+        ],
+    )
+    result = reward_weighted_efficiency(
+        OutcomeRewardInputs(
+            {"rewards": rows, "loss_mask": mask, "turn_ids": turn_ids}, config, meta
+        ),
+        success_threshold=0.5,
+        strength=0.1,
+        factor_min=0.5,
+        factor_max=1.5,
+        relative_dead_zone=math.log(1.1),
+        turn_weight=0.5,
+        response_token_weight=0.5,
+    )
+
+    def factor(cost, reference):
+        delta = math.log(cost / reference)
+        adjusted = math.copysign(max(0.0, abs(delta) - math.log(1.1)), delta)
+        return min(1.5, max(0.5, 1 / (0.9 + 0.1 * math.exp(adjusted)))) ** 0.5
+
+    both = [(2, 4), (1, 6)]
+    reference_turns, reference_tokens = [median(metric) for metric in zip(*both)]
+    first, second = [
+        min(factor(turns, reference_turns), factor(tokens, reference_tokens))
+        for turns, tokens in both
+    ]
+    torch.testing.assert_close(
+        result.rewards,
+        rows * torch.tensor([first, first, second, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0]),
+    )
+    torch.testing.assert_close(
+        result.normalization_rewards,
+        torch.tensor([0.8 * first, 0.5 * second, 0.49, 0.0, 0.0, -0.25, 1.0, 0.0]),
     )

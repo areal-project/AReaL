@@ -169,7 +169,14 @@ def test_successful_flush_reencodes_images_after_weight_update(
     import sys
 
     embeddings = {}
-    monkeypatch.setitem(sys.modules, "sglang.srt.managers.mm_utils", SimpleNamespace())
+    if cache_module == "mm_schedule":
+        monkeypatch.setattr(
+            "areal.engine.awex.plugins.sglang_plugin.pkg_version.get_version",
+            lambda _: "1.0.1.dev554+gb69214f3",
+        )
+        monkeypatch.setitem(
+            sys.modules, "sglang.srt.managers.mm_utils", SimpleNamespace()
+        )
     monkeypatch.setitem(
         sys.modules,
         f"sglang.srt.managers.{cache_module}",

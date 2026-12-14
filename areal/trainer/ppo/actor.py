@@ -450,7 +450,6 @@ class PPOActor:
         gvpo_zero_penalty: float = 0.4,
         gvpo_zero_eps: float = 1e-6,
     ) -> dict[str, Any]:
-        task_rewards = data["rewards"]
         result = self.advantage_fn(
             AdvantageInputs(
                 data=data,
@@ -464,11 +463,7 @@ class PPOActor:
                 },
             )
         )
-        updates = validate_advantage_result(result, data)
-        # Training diagnostics use task scores even when the loss uses shaped rewards.
-        if result.rewards is not task_rewards and data.get("original_rewards") is None:
-            updates["original_rewards"] = task_rewards
-        data.update(updates)
+        data.update(validate_advantage_result(result, data))
         if self.config.use_score_centering:
             for key in ("sampler_head_ids", "sampler_head_logprobs"):
                 if key not in data:

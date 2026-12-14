@@ -312,21 +312,17 @@ class AdvantagePipeline:
         unpenalized_rewards = None
         # Reward Penalty on length
         if self.config.overlong_reward_penalty:
-            task_rewards = data["rewards"]
             if (
                 self.reward_norm
                 and meta is not None
                 and meta.rollout_groups is not None
             ):
-                unpenalized_rewards = task_rewards
+                unpenalized_rewards = data["rewards"].clone()
             overlong_tokens = self.config.overlong_tokens
             overlong_penalty_factor = self.config.overlong_penalty_factor
 
             assert overlong_tokens is not None
             assert overlong_penalty_factor is not None
-            # The penalty updates its input in place. Keep the raw scores
-            # available to reward normalization and actor diagnostics.
-            data["rewards"] = task_rewards.clone()
             data = reward_overlong_penalty(
                 data,
                 overlong_tokens=overlong_tokens,

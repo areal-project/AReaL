@@ -6,10 +6,17 @@ task scores by the weighted minimum of retained turns and response tokens. The a
 applies group mean-only normalization, turn-based GAE, token-mean policy loss, and
 `reuse_train_logp`. The saver exports model weights every 20 steps.
 
+The recipe's outcome callable uses the same rational factor, dead zone, clipping, and
+group median costs as the R6 continuous-reward setup. It passes one shaped reference per
+logical rollout to the existing PPO normalization, including after compaction. The
+recipe can run directly on the Qwen4 feature branch.
+[Upstream SWE efficiency plugin](https://github.com/areal-project/AReaL/pull/2063)
+
 The rollout uses eight TP1 SGLang replicas, native multimodal execution, BF16 KV and GDN
 state, Radix Cache, a decode graph cap of 64, TRT-LLM MHA, FlashInfer GDN, and
 FlashInfer CUTLASS MoE. The cap configures scheduling and graph capture. The number of
-concurrent full-context requests depends on the available KV cache.
+concurrent full-context requests depends on the available KV cache. The forked rollout
+workers disable expandable segments for SGLang's memory saver.
 
 ## Runtime
 

@@ -2,7 +2,6 @@
 
 import json
 import os
-import re
 import subprocess
 import sys
 import uuid
@@ -43,26 +42,6 @@ from areal.utils.network import find_free_ports, format_host_for_url
 from areal.utils.sglang_image import image_request_kwargs
 
 logger = getLogger("SGLangRemote")
-
-
-def _disable_expandable_segments(env: dict[str, str]) -> None:
-    for name in ("PYTORCH_ALLOC_CONF", "PYTORCH_CUDA_ALLOC_CONF"):
-        if name not in env:
-            continue
-        # Preserve commas inside values such as roundup_power2_divisions.
-        options = re.split(r",(?![^\[\]]*\])", env[name])
-        remaining = [
-            option
-            for option in options
-            if option.replace(" ", "").lower() != "expandable_segments:true"
-        ]
-        if remaining == options:
-            continue
-        if any(option.strip() for option in remaining):
-            env[name] = ",".join(remaining).strip(",")
-        else:
-            del env[name]
-        logger.info("Disabled expandable segments in the SGLang child via %s", name)
 
 
 def _has_isolated_device_namespace(
@@ -674,10 +653,6 @@ class SGLangBackend:
             )
         cmd = SGLangConfig.build_cmd_from_args(server_args)
         _env = self.build_server_env(os.environ)
-        if awex_colocate or awex_meta_addr:
-            # The AWEX subprocess uses the driver-interposed memory saver.
-            # Its allocator must not inherit the colocated actor's VMM segments.
-            _disable_expandable_segments(_env)
         _env.setdefault("PYTHONFAULTHANDLER", "1")
         if self._admin_api_key:
             _env.setdefault("SGLANG_ADMIN_API_KEY", self._admin_api_key)
