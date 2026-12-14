@@ -3816,7 +3816,7 @@ class MegatronEngine(TrainEngine):
             dist.barrier(group=self.cpu_group)
             return
         else:
-            if self.mcore_config.use_mbridge_save:
+            if self.mcore_config.use_mbridge_save and not self.config.is_critic:
                 source_config = (
                     load_hf_config_snapshot(base_model_path)
                     if dist.get_rank() == 0
@@ -3839,6 +3839,12 @@ class MegatronEngine(TrainEngine):
                         source_config=source_config,
                     )
             else:
+                if self.mcore_config.use_mbridge_save and dist.get_rank() == 0:
+                    self.logger.warning(
+                        "Native mbridge save cannot exclude the critic ValueHead. "
+                        "Using AReaL's fast HF exporter for the critic instead, "
+                        "which may increase peak GPU memory."
+                    )
                 save_weights_to_hf_with_mbridge_fast(
                     bridge=self.bridge,
                     models=self.model,
@@ -3847,6 +3853,7 @@ class MegatronEngine(TrainEngine):
                     max_shard_size_byte=int(3e9),
                     max_workers=None,
                     fp8_direct_convert=self.fp8_direct_convert,
+                    is_critic=self.config.is_critic,
                 )
 
             if self.config.is_critic:
