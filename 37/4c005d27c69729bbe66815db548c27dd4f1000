@@ -1,0 +1,55 @@
+areal/experimental/openai/finalization.py
+  s_b6e91874cc6835::t_c192266b20c237 87-88
+  s_b6e91874cc6835::t_93a0040ee8fa90 65
+areal/experimental/openai/proxy/server.py
+  s_b6e91874cc6835::t_93a0040ee8fa90 123,294,308
+  s_b6e91874cc6835::t_c192266b20c237 131
+tests/experimental/openai/test_proxy_rollout_server.py
+  s_b6e91874cc6835::t_70f10ffdb24c23 2093-2097,2099-2104,2143-2145,2150-2151
+  s_b6e91874cc6835::t_d19b0c5f061ec5 2098,2140-2141,2183,2188-2192
+  s_b6e91874cc6835::t_9068e147f3fd8d 2130,2186-2187
+  s_b6e91874cc6835::t_2523918e361dc6 2134-2135,2171-2173
+  s_b6e91874cc6835::t_d9616a310c1204 2153-2155,2158
+  s_b6e91874cc6835::t_33587b3195d689 2092,2105-2129,2131-2133,2136-2139,2142,2146-2149,2152,2156-2157,2159-2161,2168-2170,2174-2182,2184-2185,2193-2194
+  s_b6e91874cc6835::t_61aa1ee65450c3 8,2162-2167
+tests/experimental/openai/test_context_overflow_recovery.py
+  s_b6e91874cc6835::t_61aa1ee65450c3 127-128,773-774
+areal/experimental/openai/cache.py
+  s_b6e91874cc6835::t_c192266b20c237 62-63,186-208
+areal/experimental/openai/proxy/proxy_rollout_server.py
+  s_b6e91874cc6835::t_93a0040ee8fa90 1933-1934
+  s_b6e91874cc6835::t_c192266b20c237 2019
+areal/experimental/openai/proxy/client_session.py
+  s_b6e91874cc6835::t_93a0040ee8fa90 178,212-213,241-242
+  s_b6e91874cc6835::t_c192266b20c237 251-254
+areal/experimental/openai/proxy/workflow.py
+  s_b6e91874cc6835::t_61aa1ee65450c3 703,726,875
+  s_b6e91874cc6835::t_93a0040ee8fa90 850,876-880
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.9",
+  "base_commit_sha": "374c005d27c69729bbe66815db548c27dd4f1000",
+  "prompts": {},
+  "sessions": {
+    "s_b6e91874cc6835": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a12f64-6fa9-7d40-99c2-67c53ed9c724",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "Xujie Shen <shenxujie.sxj@antgroup.com>"
+    }
+  },
+  "trace_turns": {
+    "t_2523918e361dc6": 202,
+    "t_33587b3195d689": 202,
+    "t_61aa1ee65450c3": 202,
+    "t_70f10ffdb24c23": 202,
+    "t_9068e147f3fd8d": 202,
+    "t_93a0040ee8fa90": 202,
+    "t_c192266b20c237": 202,
+    "t_d19b0c5f061ec5": 202,
+    "t_d9616a310c1204": 202
+  }
+}
