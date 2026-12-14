@@ -37,6 +37,10 @@ from areal.api.cli_args import (
     SchedulingStrategy,
 )
 from areal.infra.rpc.serialization import deserialize_value
+from areal.infra.scheduler.exceptions import (
+    LauncherFailedError,
+    WorkerFailedError,
+)
 from areal.infra.utils.concurrent import run_async_task
 from areal.utils import logging, perf_tracer
 from areal.utils.data import cycle_dataloader
@@ -119,6 +123,7 @@ class RolloutController:
         # Task completion futures
         self._pending_futures: dict[int, asyncio.Future] = {}
         self._futures_lock = threading.Lock()
+        self._stop_worker_monitor: Callable[[], None] | None = None
 
         # Proxy worker management (for AgentWorkflow support)
         self.proxy_workers: list[Worker] = []
@@ -224,6 +229,9 @@ class RolloutController:
 
         # Start callback server for weight sync coordination
         self._start_callback_server()
+        monitor = getattr(self.scheduler, "monitor_worker_failures", None)
+        if monitor is not None:
+            self._stop_worker_monitor = monitor(role, self._dispatcher.fail_fast)
 
     async def _async_initialize(
         self,
@@ -316,7 +324,9 @@ class RolloutController:
         logger.info("All engines are initialized...")
 
     def destroy(self):
-        # Stop background threads and shutdown the async task runner
+        if self._stop_worker_monitor is not None:
+            self._stop_worker_monitor()
+            self._stop_worker_monitor = None
         if self._dispatcher is not None:
             self._dispatcher.destroy()
 
@@ -865,6 +875,11 @@ class RolloutController:
                     logger.info(f"Finish but reject rollout. {self._rollout_stats()}")
                 return None
 
+            except (WorkerFailedError, LauncherFailedError) as exc:
+                with self._futures_lock:
+                    self._pending_futures.pop(task_id, None)
+                self.dispatcher.fail_fast(exc)
+                return None
             except TimeoutError:
                 if task_id is not None:
                     with self._futures_lock:

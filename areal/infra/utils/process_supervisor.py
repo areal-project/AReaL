@@ -15,6 +15,7 @@ import ctypes
 import os
 import select
 import signal
+import struct
 import subprocess
 import sys
 import time
@@ -94,6 +95,7 @@ def _cleanup_descendants(
 def supervise(
     command: list[str],
     shutdown_timeout: float = DEFAULT_SHUTDOWN_TIMEOUT,
+    status_fd: int | None = None,
     owner_fd: int | None = None,
 ) -> int:
     """Run a command and clean only this task's descendants on exit or signal."""
@@ -135,6 +137,9 @@ def supervise(
                         received_signal = signal.SIGTERM
                     else:
                         os.read(wakeup_read, 4096)
+            if status_fd is not None and returncode is not None:
+                # Publish the actual exit before waiting for inherited log writers.
+                os.pwrite(status_fd, struct.pack("=ii", process.pid, returncode), 0)
     finally:
         try:
             statuses = _cleanup_descendants(shutdown_timeout, owner_exited)
@@ -161,6 +166,7 @@ def main() -> None:
     parser.add_argument(
         "--shutdown-timeout", type=float, default=DEFAULT_SHUTDOWN_TIMEOUT
     )
+    parser.add_argument("--status-fd", type=int)
     parser.add_argument("--owner-fd", type=int)
     parser.add_argument("command", nargs=argparse.REMAINDER)
     args = parser.parse_args()
@@ -169,7 +175,7 @@ def main() -> None:
         command = command[1:]
     if not command or args.shutdown_timeout < 0:
         parser.error("a command and a nonnegative shutdown timeout are required")
-    sys.exit(supervise(command, args.shutdown_timeout, args.owner_fd))
+    sys.exit(supervise(command, args.shutdown_timeout, args.status_fd, args.owner_fd))
 
 
 if __name__ == "__main__":
