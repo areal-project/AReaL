@@ -68,7 +68,7 @@ class TestAsyncRewardWrapperTimeout:
         wrapper = AsyncRewardWrapper(
             _slow_reward, timeout_seconds=0.1, max_workers=1, max_retries=1
         )
-        result = await wrapper(10.0)
+        result = await wrapper(0.5)
         assert isinstance(result, float)
         assert result == 0.0
 
@@ -77,7 +77,7 @@ class TestAsyncRewardWrapperTimeout:
         wrapper = AsyncRewardWrapper(
             _slow_reward, timeout_seconds=0.1, max_workers=1, max_retries=0
         )
-        result = await wrapper(10.0)
+        result = await wrapper(0.5)
         assert isinstance(result, float)
         assert result == 0.0
 

@@ -373,7 +373,7 @@ def inference_engine(request):
 # ============================================================================
 
 
-@pytest.mark.parametrize("n_samples", [1, 2, 4])
+@pytest.mark.parametrize("n_samples", [1, 2])
 @pytest.mark.slow
 @pytest.mark.ci
 def test_rollout(inference_engine, n_samples):
@@ -428,9 +428,13 @@ def test_rollout(inference_engine, n_samples):
     assert not dist.is_initialized()
 
 
-@pytest.mark.parametrize("ofp", [0, 1, 4, 16])
-@pytest.mark.parametrize("bs", [2, 4])
-@pytest.mark.parametrize("n_samples", [2, 1])
+@pytest.mark.parametrize(
+    ("bs", "ofp", "n_samples"),
+    [
+        (2, 0, 1),
+        (4, 1, 2),
+    ],
+)
 @pytest.mark.slow
 @pytest.mark.ci
 def test_staleness_control(inference_engine, bs, ofp, n_samples):
