@@ -37,9 +37,9 @@ def test_arena_training_preserves_rows_and_cycles_tail(batch_size, monkeypatch):
     """Fill rollout batches across cycles without oversampling the first tasks."""
     from itertools import chain, islice
 
+    from datasets import Dataset
     from torchdata.stateful_dataloader import StatefulDataLoader
 
-    from datasets import Dataset
     from examples.swe import train_swe_rl
     from examples.swe.qwen38_flash_next import train_rl
     from examples.swe.utils import SWEPPOConfig
