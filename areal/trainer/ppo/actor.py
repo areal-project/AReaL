@@ -201,6 +201,8 @@ class PPOActor:
                 max_response_length=self.config.max_new_tokens,
             )
 
+        reduce_group = getattr(self.engine, "data_parallel_group", None)
+
         # Reward Scaling
         reward_score = data["rewards"]
         reward_score = (reward_score + self.reward_bias) * self.reward_scaling
@@ -218,6 +220,7 @@ class PPOActor:
                     data["rewards"],
                     self.reward_norm,
                     meta,
+                    reduce_group=reduce_group,
                     reward_bias=self.reward_bias,
                     reward_scaling=self.reward_scaling,
                     reward_clip=self.reward_clip,
@@ -233,6 +236,7 @@ class PPOActor:
                 # to each row so branch-local length penalties remain intact.
                 reward_score = self.reward_norm(
                     reward_score,
+                    reduce_group=reduce_group,
                     traj_starts=data.get("begin_of_trajectory"),
                     group_sizes=meta.traj_group_sizes,
                     unpenalized_rewards=unpenalized_rewards,
@@ -240,14 +244,18 @@ class PPOActor:
 
         loss_mask = data["loss_mask"].float()
         loss_mask = torch.roll(loss_mask, shifts=-1, dims=-1)
-        behavior_logp = torch.roll(data["logprobs"], shifts=-1, dims=-1)
-        # Apply the mask to log probabilities.
+        # Multiplication by zero would keep NaN/Inf padding in the KL and GAE.
+        active_mask = loss_mask.bool()
+        behavior_logp = torch.where(
+            active_mask, torch.roll(data["logprobs"], shifts=-1, dims=-1), 0.0
+        )
         if data.get("prox_logp") is not None:
             log_train_inference_stats(
                 data["prox_logp"],
                 behavior_logp,
-                loss_mask.bool(),
+                active_mask,
             )
+            data["prox_logp"] = torch.where(active_mask, data["prox_logp"], 0.0)
         if not self.config.use_decoupled_loss and self.config.recompute_logprob:
             # Overwrite logprobs produced by the inference engine
             prox_logp_value = data["prox_logp"]
@@ -258,7 +266,6 @@ class PPOActor:
                 )
             # Preserve the inference-engine log probabilities before standard PPO
             # replaces them with the trainer-side recomputation.
-            behavior_logp *= loss_mask
             data["behavior_logp"] = behavior_logp
             old_logp = data["logprobs"] = prox_logp_value
         else:
@@ -270,8 +277,8 @@ class PPOActor:
         ref_logp = data.get("ref_logp")
         if ref_logp is None:
             ref_logp = torch.zeros_like(old_logp)
-        ref_logp *= loss_mask
-        old_logp *= loss_mask
+        else:
+            ref_logp = data["ref_logp"] = torch.where(active_mask, ref_logp, 0.0)
 
         # Compute KL-regularized rewards.
         attn_mask = data["attention_mask"]
@@ -331,7 +338,7 @@ class PPOActor:
 
         # Optionally perform advantage normalization.
         if self.adv_norm is not None:
-            advantages = self.adv_norm(advantages, loss_mask)
+            advantages = self.adv_norm(advantages, loss_mask, reduce_group=reduce_group)
 
         # Store data in the dict.
         data["advantages"] = advantages
@@ -881,9 +888,9 @@ def grpo_loss_fn(
         distill_loss_type = input_data.get("distill_loss_type", "reverse_kl")
         mopd_adv_clip = input_data.get("mopd_adv_clip", 5.0)
 
-        teacher_logp = (
-            teacher_logp.detach()
-        )  # detach to prevent gradient backprop to teacher
+        teacher_logp = torch.where(
+            loss_mask.bool(), teacher_logp.detach(), logprobs.detach()
+        )
 
         if distill_loss_type == "mopd_pg":
             behavior_importance_weight = stat.get("behave_imp_weight")

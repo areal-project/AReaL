@@ -1,10 +1,12 @@
 from dataclasses import asdict
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import pytest
 import torch
+import torch.distributed as dist
 
-from areal.api.cli_args import NormConfig
+from areal.api.cli_args import NormConfig, PPOActorConfig
+from areal.trainer.ppo.actor import PPOActor
 from areal.utils.data import Normalization
 
 # =============================================================================
@@ -1175,3 +1177,94 @@ def test_non_trivial_loss_mask_leave_one_out():
     assert torch.allclose(
         normalized[2, 1], torch.tensor(1.3887), atol=eps
     )  # Should be around 1.3887
+
+
+@pytest.mark.parametrize(
+    "mean_level,std_level",
+    [
+        ("batch", "batch"),
+        ("batch", None),
+        (None, "batch"),
+        ("batch", "group"),
+        ("group", "batch"),
+    ],
+)
+def test_batch_norm_empty_mask_rank_participates_in_collectives(mean_level, std_level):
+    """Empty-mask ranks must stay collective-synchronized under batch normalization."""
+    group_size = 2 if "group" in (mean_level, std_level) else 1
+    norm = Normalization(
+        NormConfig(mean_level=mean_level, std_level=std_level, group_size=group_size)
+    )
+    dp_group = object()
+    x_valid = torch.tensor([[1.0, 2.0], [3.0, 4.0]])
+    m_valid = torch.tensor([[1.0, 1.0], [0.0, 0.0]])
+    x_empty = torch.tensor([[5.0, -3.0], [1.0, 2.0]])
+    x_nonfinite = torch.tensor([[float("-inf"), 99.0], [float("nan"), -5.0]])
+    m_empty = torch.zeros_like(x_valid)
+
+    def run(x, mask, *, peer_valid: bool = False):
+        calls = []
+
+        def fake_all_reduce(tensor, op=None, group=None, async_op=False):
+            calls.append((tuple(tensor.shape), tensor.dtype, op, group))
+            if peer_valid:
+                tensor.fill_(1) if op == dist.ReduceOp.MAX else tensor.add_(2.0)
+
+        with (
+            patch("torch.distributed.is_initialized", return_value=True),
+            patch("torch.distributed.all_reduce", side_effect=fake_all_reduce),
+        ):
+            return norm(x, mask, reduce_group=dp_group), calls
+
+    out_valid, calls_valid = run(x_valid, m_valid)
+    out_all_empty, calls_all_empty = run(x_empty, m_empty)
+    out_mixed, calls_mixed = run(x_nonfinite, m_empty, peer_valid=True)
+
+    assert calls_mixed == calls_valid
+    assert len(calls_all_empty) == 1 and calls_all_empty[0][2] == dist.ReduceOp.MAX
+    assert all(group is dp_group for _, _, _, group in calls_valid)
+    assert torch.isfinite(out_valid).all()
+    torch.testing.assert_close(out_all_empty, x_empty.float(), rtol=0, atol=0)
+    assert torch.isfinite(out_mixed).all() and torch.all(out_mixed == 0.0)
+
+
+@pytest.mark.parametrize("recompute", [False, True])
+def test_actor_masks_nonfinite_logprobs_and_normalizes_on_dp_group(recompute):
+    engine = MagicMock()
+    config = PPOActorConfig(
+        backend="fsdp:d1",
+        recompute_logprob=recompute,
+        kl_ctl=0.1,
+        reward_norm=NormConfig(mean_level="batch", std_level=None),
+        adv_norm=NormConfig(mean_level="batch", std_level="batch"),
+    )
+    actor = PPOActor(config, engine)
+    data = {
+        "input_ids": torch.arange(4).unsqueeze(0),
+        "attention_mask": torch.ones(1, 4, dtype=torch.bool),
+        "loss_mask": torch.tensor([[0, 0, 1, 1]]),
+        "rewards": torch.tensor([1.0]),
+        "logprobs": torch.tensor([[float("nan"), float("-inf"), -0.1, -0.2]]),
+        "prox_logp": torch.tensor([[float("-inf"), -0.2, -0.3, float("nan")]]),
+        "ref_logp": torch.tensor([[float("nan"), -0.3, -0.4, float("-inf")]]),
+    }
+    with (
+        patch.object(actor, "reward_norm", wraps=actor.reward_norm) as reward_norm,
+        patch.object(actor, "adv_norm", wraps=actor.adv_norm) as adv_norm,
+        patch("areal.trainer.ppo.actor.log_train_inference_stats"),
+    ):
+        result = actor.compute_advantages([data])[0]
+
+    for norm in (reward_norm, adv_norm):
+        assert norm.call_args.kwargs["reduce_group"] is engine.data_parallel_group
+    for key in (
+        "advantages",
+        "returns",
+        "kl_rewards",
+        "logprobs",
+        "prox_logp",
+        "ref_logp",
+    ):
+        assert torch.isfinite(result[key]).all(), key
+    for key in ("logprobs", "prox_logp", "ref_logp"):
+        assert torch.all(result[key][:, [0, 3]] == 0), key
