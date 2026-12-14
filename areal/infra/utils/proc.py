@@ -30,6 +30,7 @@ def build_streaming_log_cmd(
     role: str,
     *,
     env_vars: dict[str, str] | None = None,
+    owner_fd: int | None = None,
 ) -> str:
     """Build a shell command that streams output to stdout and log files.
 
@@ -50,6 +51,9 @@ def build_streaming_log_cmd(
         Role name for log prefix (e.g., "actor", "master")
     env_vars : dict[str, str] | None
         Optional environment variables to prefix the command with KEY=VALUE
+
+    owner_fd : int | None
+        Read end of the Ray launcher lifetime pipe for Linux supervision.
 
     Returns
     -------
@@ -77,6 +81,24 @@ def build_streaming_log_cmd(
         prefix_parts.append(cmd_str)
     full_cmd = " ".join(prefix_parts)
 
+    if owner_fd is not None:
+        if not isinstance(cmd, list):
+            raise ValueError("Ray supervision requires an argument list")
+        # Execute the sibling file directly to avoid importing the training stack.
+        supervisor = Path(__file__).with_name("process_supervisor.py")
+        full_cmd = shlex.join(
+            [
+                sys.executable,
+                str(supervisor),
+                "--owner-fd",
+                str(owner_fd),
+                "--",
+                "/bin/bash",
+                "-c",
+                "exec env " + full_cmd,
+            ]
+        )
+
     # Build log prefix for merged log
     log_prefix = f"[{role}]".ljust(LOG_PREFIX_WIDTH)
 
@@ -86,7 +108,7 @@ def build_streaming_log_cmd(
     else:
         sed_prefix = f"sed 's/^/{log_prefix}/'"
     shell_cmd = f"{full_cmd} 2>&1 | tee -a {log_file} >({sed_prefix} >> {merged_log})"
-    return shell_cmd
+    return "set -o pipefail; " + shell_cmd if owner_fd is not None else shell_cmd
 
 
 def run_with_streaming_logs(
@@ -98,6 +120,7 @@ def run_with_streaming_logs(
     env: dict[str, str] | None = None,
     env_vars_in_cmd: dict[str, str] | None = None,
     stdout: IO | None = None,
+    owner_fd: int | None = None,
 ) -> subprocess.Popen:
     """Run a command with streaming output to stdout and log files.
 
@@ -118,13 +141,21 @@ def run_with_streaming_logs(
     stdout : IO | None
         File object for stdout. Defaults to sys.stdout
 
+    owner_fd : int | None
+        Read end of the Ray launcher lifetime pipe for Linux supervision.
+
     Returns
     -------
     subprocess.Popen
         The spawned process
     """
     shell_cmd = build_streaming_log_cmd(
-        cmd, str(log_file), str(merged_log), role, env_vars=env_vars_in_cmd
+        cmd,
+        str(log_file),
+        str(merged_log),
+        role,
+        env_vars=env_vars_in_cmd,
+        owner_fd=owner_fd,
     )
 
     return subprocess.Popen(
@@ -134,6 +165,9 @@ def run_with_streaming_logs(
         env=env,
         stdout=stdout or sys.stdout,
         stderr=stdout or sys.stdout,
+        pass_fds=(owner_fd,) if owner_fd is not None else (),
+        # Keep the supervisor alive if Ray kills the launcher process group.
+        start_new_session=owner_fd is not None,
     )
 
 
