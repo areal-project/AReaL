@@ -36,7 +36,7 @@ concurrency:
 
 env:
   GCP_PROJECT_ID: ${{ secrets.GCP_PROJECT_ID }}
-  DEFAULT_BASE_IMAGE: areal-cicd-test-20261209-462
+  DEFAULT_BASE_IMAGE: areal-cicd-test-20261214-465
 
 jobs:
   bake:
