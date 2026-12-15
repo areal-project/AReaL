@@ -120,17 +120,17 @@ rollout:
 
 ### Output Location
 
-Trajectories are saved to:
+Each training run writes trajectories under
+`{fileroot}/logs/{user}/{experiment_name}/{trial_name}/`. The relative path depends on
+the rollout mode.
 
-```
-{fileroot}/{experiment_name}/{trial_name}/[rollout|eval-rollout]/{version}/{task_id}.jsonl
-```
+- Training uses `rollout/{version}/{task_id}.jsonl`.
+- Unnamed validation uses `eval-rollout/{version}/{task_id}.jsonl`.
+- Named validation uses `eval-rollout/{version}/{suite}/{task_id}.jsonl`.
 
-Example:
-
-```
-/tmp/areal/my_exp/trial1/rollout/5/42.jsonl
-```
+For named validation, each JSONL record includes the original name in `eval_suite`. The
+directory name uses percent encoding, including for dots. For example, suite `qa.v2`
+writes task 42 at version 5 to `eval-rollout/5/qa%2Ev2/42.jsonl`.
 
 ### Output Format
 

@@ -964,7 +964,7 @@ class PPOTrainer:
                 raise ValueError(
                     f"Validation suite {name!r} requires a workflow or a default eval_workflow"
                 )
-            kwargs = suite_workflow_kwargs(suite, wf, eval_workflow_kwargs)
+            kwargs = suite_workflow_kwargs(name, suite, wf, eval_workflow_kwargs)
             needs_proxy = self._requires_proxy_workflow(wf)
             eval_needs_proxy = eval_needs_proxy or needs_proxy
             samples = suite.n_samples or config.eval_gconfig.n_samples

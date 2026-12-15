@@ -11,6 +11,7 @@ import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any, Generic, TypeVar, Protocol
+from urllib.parse import quote
 from collections.abc import Generator
 from collections import deque
 import torch
@@ -57,6 +58,9 @@ if TYPE_CHECKING:
 
 
 _REJECTED_TRAJECTORY_CLEAR_TIMEOUT_SECONDS = 5.0
+_TRAJECTORY_METADATA_KEYS = frozenset(
+    {"rollout_reward", "rollout_group", "eval_scores"}
+)
 
 
 def check_trajectory_format(
@@ -1076,6 +1080,7 @@ class WorkflowExecutor:
         task_id: int,
         is_eval: bool,
         sample_metadata: list[dict[str, Any]] | None = None,
+        eval_suite: str | None = None,
     ) -> tuple[bool, str]:
         if traj is None:
             return False, "trajectory is None"
@@ -1145,6 +1150,10 @@ class WorkflowExecutor:
             # Directory is named by batch-global max version (global_tail).
             # Individual records may have tail_version <= global_tail.
             version_dir = os.path.join(dump_dir, str(global_tail))
+            if is_eval and eval_suite is not None:
+                # Escape dots too so a suite cannot be ".." or collide with "42.jsonl".
+                suite_dir = quote(eval_suite, safe="").replace(".", "%2E")
+                version_dir = os.path.join(version_dir, suite_dir)
             await aiofiles.os.makedirs(version_dir, exist_ok=True)
 
             # Handle batched trajectories
@@ -1193,6 +1202,8 @@ class WorkflowExecutor:
                         "prompt": split["prompt_text"],
                         "completion": split["completion_text"],
                     }
+                    if is_eval and eval_suite is not None:
+                        record["eval_suite"] = eval_suite
                     if split["segments"] is not None:
                         record["segments"] = split["segments"]
                     if sample_metadata is not None and sample_metadata[i]:
@@ -1427,7 +1438,7 @@ class WorkflowExecutor:
                         {
                             k: v
                             for k, v in traj.items()
-                            if k not in {"rollout_reward", "rollout_group"}
+                            if k not in _TRAJECTORY_METADATA_KEYS
                         }
                         if "input_ids" in traj
                         else traj
@@ -1514,6 +1525,7 @@ class WorkflowExecutor:
                         task_id,
                         pending_task.is_eval,
                         sample_metadata=trajectory_metadata,
+                        eval_suite=suite,
                     )
                     if not dump_success:
                         self.logger.warning(

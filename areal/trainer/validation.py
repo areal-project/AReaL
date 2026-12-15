@@ -34,6 +34,7 @@ def suite_input(suite: ValidationSuiteConfig, item: dict[str, Any]) -> dict[str,
 
 
 def suite_workflow_kwargs(
+    name: str,
     suite: ValidationSuiteConfig,
     workflow: WorkflowLike,
     defaults: dict[str, Any] | None,
@@ -49,7 +50,8 @@ def suite_workflow_kwargs(
         return kwargs
     if not isinstance(workflow, (str, type)):
         raise ValueError(
-            f"Sampling overrides for {suite.path!r} require a workflow class or import path"
+            f"Validation suite {name!r} requires a workflow class or import path "
+            "to override sampling settings"
         )
 
     # Native workflows consume a generation config. OpenAI agents forward

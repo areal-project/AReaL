@@ -129,7 +129,7 @@ def test_independent_workflow_does_not_inherit_default_eval_seed():
     )
     suite = config.valid_dataset["math"]
     defaults = {"gconfig": config.eval_gconfig}
-    assert suite_workflow_kwargs(suite, suite.workflow, defaults) == {}
+    assert suite_workflow_kwargs("math", suite, suite.workflow, defaults) == {}
 
 
 def test_suite_sampling_overrides_preserve_workflow_defaults():
@@ -138,24 +138,21 @@ def test_suite_sampling_overrides_preserve_workflow_defaults():
     suite = ValidationSuiteConfig(path="aime", **opts)
     config = GenerationHyperparameters(temperature=0.7)
     native = suite_workflow_kwargs(
-        suite, "rlvr.Workflow", {"gconfig": config, "tokenizer": "tok"}
+        "math", suite, "rlvr.Workflow", {"gconfig": config, "tokenizer": "tok"}
     )
     assert native == {"gconfig": config.new(greedy=True, **opts), "tokenizer": "tok"}
     assert not config.greedy and config.temperature == 0.7
 
     defaults = {"temperature": 0.7, "max_tokens": 100, "extra_body": {"user": "test"}}
     original = deepcopy(defaults)
-    assert suite_workflow_kwargs(suite, "math.Agent", defaults) == {
+    assert suite_workflow_kwargs("math", suite, "math.Agent", defaults) == {
         "temperature": 0,
         "top_p": 0.8,
         "max_completion_tokens": 64,
         "stop": ["end"],
         "extra_body": {"user": "test", "top_k": 5},
     }
-    plain = ValidationSuiteConfig(path="math")
-    assert suite_workflow_kwargs(plain, object(), defaults) == defaults == original
-    with pytest.raises(ValueError, match="workflow class"):
-        suite_workflow_kwargs(suite, object(), defaults)
+    assert defaults == original
 
 
 @pytest.mark.parametrize("enabled", [False, True])
@@ -320,23 +317,42 @@ async def test_grouped_evaluation_distinguishes_missing_scores_from_zero(
 
 
 @pytest.mark.asyncio
-async def test_named_evaluation_tracks_trajectory_keys_per_suite():
-    """Different benchmark workflows may return different optional tensors."""
+async def test_named_evaluation_tracks_tensor_fields_and_scores_per_suite():
+    """Suites can use different tensors and report scores separately from row rewards."""
     executor, _ = _executor()
     executor.config.check_trajectory_format = True
-    base = {"input_ids": torch.ones((1, 2)), "attention_mask": torch.ones((1, 2))}
-    for i, (name, extra) in enumerate(
-        [("math", {"turn_ids": torch.zeros(1, 2)}), ("other", {})]
-    ):
+    totals = {name: ValidationTotals(1, log_passrate=True) for name in ("math", "qa")}
+    turns = torch.zeros(1, 2)
+    episodes = [
+        ("math", {"turn_ids": turns, "eval_scores": [None]}),
+        ("qa", {"eval_scores": [1.0]}),
+        ("math", {"turn_ids": turns}),
+    ]
+    for i, (name, extra) in enumerate(episodes):
+        trajectory = {
+            "input_ids": torch.ones((1, 2)),
+            "attention_mask": torch.ones((1, 2)),
+            "rewards": torch.tensor([0.0]),
+            **extra,
+        }
         task = _RolloutTaskInput(
             task_id=i,
             data={},
-            workflow=_TrajectoryWorkflow({**base, **extra}),
+            workflow=_TrajectoryWorkflow(trajectory),
             is_eval=True,
             eval_suite=name,
         )
         result = await executor._create_workflow_task(task)()
-        assert result.trajectory is not None
+        assert result is not None
+        totals[name].add([result.trajectory])
+
+    assert totals["math"].metrics() == {
+        "prompt_count": 2,
+        "sample_count": 1,
+        "incomplete_prompt_count": 1,
+        "mean_reward": 0.0,
+    }
+    assert totals["qa"].metrics()["pass@1"] == 1.0
 
 
 def test_suites_submit_separate_groups_and_export_step_metrics(trainer):

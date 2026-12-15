@@ -634,44 +634,58 @@ def test_training_scopes_match_rollout_backend(
 
 
 @pytest.mark.parametrize(
-    "defaults,overrides,samples,rejected",
+    "workflow,defaults,overrides,samples,error",
     [
-        ({"temperature": 0.5}, {"temperature": 0.0}, None, False),
-        ({"seed": 0}, {}, 4, True),
-        ({"seed": 42}, {}, None, True),
-        ({"seed": 42}, {}, 1, False),
+        (
+            "math.Agent",
+            {"temperature": 0.5, "max_tokens": 16},
+            {"temperature": 0.0},
+            None,
+            None,
+        ),
+        ("math.Agent", {"seed": 0}, {}, 4, "seed"),
+        ("math.Agent", {"seed": 42}, {}, None, "seed"),
+        ("math.Agent", {"seed": 42}, {}, 1, None),
+        (object(), {}, {}, None, None),
+        (object(), {}, {"temperature": 0.0}, None, "workflow class or import path"),
     ],
 )
-def test_suite_workflow_overrides_and_seed_validation(
-    defaults, overrides, samples, rejected
+def test_suite_workflow_resolution_and_sampling(
+    workflow, defaults, overrides, samples, error
 ):
-    """Only the default workflow inherits kwargs. Validate its effective sampling seed."""
-    from areal.api.cli_args import ValidationSuiteConfig
+    """Each suite validates the settings of its effective workflow before training."""
+    from areal.api.cli_args import DatasetSourceConfig, ValidationSuiteConfig
 
     trainer = _build_ppo_trainer([])
     trainer.valid_dataloader = None
     trainer.config.rollout.deterministic_sampling = True
     trainer.config.eval_gconfig = SimpleNamespace(n_samples=4, seed=None)
     trainer.config.valid_dataset = {
-        "math": ValidationSuiteConfig(path="math", n_samples=samples, **overrides),
+        "math": ValidationSuiteConfig(
+            sources=[
+                DatasetSourceConfig(path="gsm8k", type="rl"),
+                DatasetSourceConfig(path="aime", type="rl"),
+            ],
+            n_samples=samples,
+            **overrides,
+        ),
         "other": ValidationSuiteConfig(
             path="other", workflow="second.Agent", top_p=0.8
         ),
     }
     trainer._requires_proxy_workflow = lambda wf: wf == "math.Agent"
     trainer._ensure_proxy_started = Mock()
-    defaults = {"max_tokens": 16, **defaults}
     expected = (
-        pytest.raises(ValueError, match="math.*seed")
-        if rejected
+        pytest.raises(ValueError, match=f"math.*{error}")
+        if error
         else pytest.raises(_StopAfterFirstUpdate)
     )
     with expected:
         trainer.train(
-            workflow=object(), eval_workflow="math.Agent", eval_workflow_kwargs=defaults
+            workflow=object(), eval_workflow=workflow, eval_workflow_kwargs=defaults
         )
-    if not rejected:
+    if not error:
         assert trainer._suite_workflows == {
-            "math": ("math.Agent", defaults | overrides),
+            "math": (workflow, defaults | overrides),
             "other": ("second.Agent", {"top_p": 0.8}),
         }
