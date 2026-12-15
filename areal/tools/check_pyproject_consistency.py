@@ -281,27 +281,55 @@ class _Checker:
                     f"  {self.file_b}: {sources_b[pkg]}"
                 )
 
+    # ── [[tool.uv.index]] ──────────────────────────────────────────────
+
+    @staticmethod
+    def _escapable_only_indexes(sources: dict[str, Any]) -> set[str]:
+        """Index names referenced only by escapable packages' sources."""
+        escapable, shared = set(), set()
+        for pkg, entries in sources.items():
+            entries = entries if isinstance(entries, list) else [entries]
+            names = {
+                e["index"] for e in entries if isinstance(e, dict) and "index" in e
+            }
+            (escapable if _is_escapable(pkg) else shared).update(names)
+        return escapable - shared
+
+    def check_uv_index(
+        self,
+        index_a: list[dict],
+        index_b: list[dict],
+        sources_a: dict[str, Any],
+        sources_b: dict[str, Any],
+    ) -> None:
+        # Explicit indexes used only by escapable packages are backend-specific;
+        # all other indexes must match exactly. A non-explicit index is searched
+        # for every package, so it can never be exempt.
+        skip_a = self._escapable_only_indexes(sources_a)
+        skip_b = self._escapable_only_indexes(sources_b)
+        self._cmp_values(
+            "tool.uv.index",
+            [
+                e
+                for e in index_a
+                if not (e.get("explicit") is True and e.get("name") in skip_a)
+            ],
+            [
+                e
+                for e in index_b
+                if not (e.get("explicit") is True and e.get("name") in skip_b)
+            ],
+        )
+
     # ── [tool.uv] (top-level) ──────────────────────────────────────────
 
     def check_tool_uv(self, uv_a: dict, uv_b: dict) -> None:
-        shared_indexes_a = [
-            index
-            for index in uv_a.get("index", [])
-            if not index.get("name", "").startswith("pytorch-cu")
-        ]
-        shared_indexes_b = [
-            index
-            for index in uv_b.get("index", [])
-            if not index.get("name", "").startswith("pytorch-cu")
-        ]
-        self._cmp_values("tool.uv.index.shared", shared_indexes_a, shared_indexes_b)
-
         special_keys = {
             "override-dependencies",
             "sources",
+            "index",
             "conflicts",
             "dependency-metadata",
-            "index",  # Checked separately above, excluding backend CUDA wheels.
             "prerelease",  # SGLang 0.5.20 requires a cuda-tile release candidate.
         }
 
@@ -310,6 +338,12 @@ class _Checker:
             uv_b.get("override-dependencies", []),
         )
         self.check_uv_sources(
+            uv_a.get("sources", {}),
+            uv_b.get("sources", {}),
+        )
+        self.check_uv_index(
+            uv_a.get("index", []),
+            uv_b.get("index", []),
             uv_a.get("sources", {}),
             uv_b.get("sources", {}),
         )
