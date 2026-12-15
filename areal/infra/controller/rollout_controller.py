@@ -7,7 +7,8 @@ import shutil
 import threading
 import traceback
 from collections import defaultdict
-from collections.abc import Callable
+from collections.abc import Callable, Coroutine, Iterable
+from contextlib import suppress
 from dataclasses import asdict, dataclass
 from threading import Lock
 from typing import Any
@@ -124,6 +125,8 @@ class RolloutController:
         self._pending_futures: dict[int, asyncio.Future] = {}
         self._futures_lock = threading.Lock()
         self._stop_worker_monitor: Callable[[], None] | None = None
+        self._confirmed_worker_failure: Exception | None = None
+        self._worker_failure_waiters: set[asyncio.Future[Exception]] = set()
 
         # Proxy worker management (for AgentWorkflow support)
         self.proxy_workers: list[Worker] = []
@@ -231,7 +234,28 @@ class RolloutController:
         self._start_callback_server()
         monitor = getattr(self.scheduler, "monitor_worker_failures", None)
         if monitor is not None:
-            self._stop_worker_monitor = monitor(role, self._dispatcher.fail_fast)
+            with self._futures_lock:
+                self._confirmed_worker_failure = None
+            self._stop_worker_monitor = monitor(role, self._on_worker_failure)
+
+    @staticmethod
+    def _notify_worker_failure(
+        waiter: asyncio.Future[Exception], error: Exception
+    ) -> None:
+        if not waiter.done():
+            waiter.set_result(error)
+
+    def _on_worker_failure(self, error: Exception) -> None:
+        with self._futures_lock:
+            if self._confirmed_worker_failure is None:
+                self._confirmed_worker_failure = error
+                for waiter in self._worker_failure_waiters:
+                    # A caller's event loop can close before its waiter is removed.
+                    with suppress(RuntimeError):
+                        waiter.get_loop().call_soon_threadsafe(
+                            self._notify_worker_failure, waiter, error
+                        )
+        self.dispatcher.fail_fast(error)
 
     async def _async_initialize(
         self,
@@ -725,7 +749,7 @@ class RolloutController:
         *args,
         **kwargs,
     ) -> list[Any]:
-        tasks = [
+        return await self._run_collective_calls(
             self.scheduler.async_call_engine(
                 worker_id=worker.id,
                 method=method,
@@ -734,8 +758,46 @@ class RolloutController:
                 **kwargs,
             )
             for rank, worker in enumerate(workers)
-        ]
-        return await asyncio.gather(*tasks)
+        )
+
+    async def _run_collective_calls(
+        self, worker_calls: Iterable[Coroutine[Any, Any, Any]]
+    ) -> list[Any]:
+        """Interrupt active control RPCs when the monitor confirms a worker exit."""
+        if self._stop_worker_monitor is None:
+            return await asyncio.gather(*worker_calls)
+
+        failure = asyncio.get_running_loop().create_future()
+        with self._futures_lock:
+            if self._confirmed_worker_failure is not None:
+                raise self._confirmed_worker_failure
+            self._worker_failure_waiters.add(failure)
+
+        tasks = []
+        calls = None
+        try:
+            for call in worker_calls:
+                tasks.append(asyncio.create_task(call))
+            calls = asyncio.gather(*tasks)
+            completed, _ = await asyncio.wait(
+                (calls, failure), return_when=asyncio.FIRST_COMPLETED
+            )
+            if failure in completed:
+                raise failure.result()
+            return calls.result()
+        finally:
+            with self._futures_lock:
+                self._worker_failure_waiters.discard(failure)
+            failure.cancel()
+            # gather can finish on the first error while sibling HTTP calls
+            # are still running. Wait for their transport cleanup before returning.
+            for task in tasks:
+                if not task.done():
+                    task.cancel()
+            if calls is not None:
+                await asyncio.gather(calls, *tasks, return_exceptions=True)
+            else:
+                await asyncio.gather(*tasks, return_exceptions=True)
 
     def _choose_worker(self) -> tuple[Worker, int]:
         """Choose a worker for the next request using round-robin scheduling.
@@ -878,7 +940,7 @@ class RolloutController:
             except (WorkerFailedError, LauncherFailedError) as exc:
                 with self._futures_lock:
                     self._pending_futures.pop(task_id, None)
-                self.dispatcher.fail_fast(exc)
+                self._on_worker_failure(exc)
                 return None
             except TimeoutError:
                 if task_id is not None:
@@ -1088,7 +1150,7 @@ class RolloutController:
         )
 
     async def init_weights_update_group(self, meta: WeightUpdateMeta) -> None:
-        tasks = [
+        await self._run_collective_calls(
             self.scheduler.async_call_engine(
                 worker_id=worker.id,
                 method="init_weights_update_group",
@@ -1097,8 +1159,7 @@ class RolloutController:
                 xccl_group_ranks=[rank],
             )
             for rank, worker in enumerate(self.workers)
-        ]
-        await asyncio.gather(*tasks)
+        )
 
     async def update_weights_from_distributed(
         self, meta: WeightUpdateMeta, param_specs: list[ParamSpec]
