@@ -183,8 +183,8 @@ jobs:
                 (line) => line.includes('##[error]') || /^(FAILED|ERROR)\s+tests\//.test(line),
               );
 
-              // A disconnected runner can leave every step unfinished and only
-              // report the failure on the job's check run.
+              // The log may have no error line, for example when a step was
+              // killed. Keep the failure detail from the job's check run.
               const checkRunId = checkRunUrl?.match(/\/check-runs\/(\d+)$/)?.[1];
               if (errorLines.length === 0 && checkRunId) {
                 try {
@@ -278,7 +278,7 @@ jobs:
                 core.warning(`Failed to download logs for job ${job.id}: ${err.message}`);
               }
 
-              const excerpt = await extractExcerpt(rawLog, failedSteps.length ? null : job.check_run_url);
+              const excerpt = await extractExcerpt(rawLog, job.check_run_url);
               if (excerpt) {
                 section += `\n\n<details>\n<summary>Log excerpt (${job.name})</summary>\n\n\`\`\`text\n${excerpt}\n\`\`\`\n</details>`;
               }
