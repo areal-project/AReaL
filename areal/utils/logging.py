@@ -112,6 +112,7 @@ LOGGER_COLORS_EXACT = {
     "DaytonaClientManager": "blue",
     "DaytonaRunner": "light_cyan",
     "DaytonaPythonTool": "light_purple",
+    "HarborBackend": "light_cyan",
     # OpenAI - purple
     "OpenAIClient": "light_purple",
     "OpenAICache": "light_purple",
