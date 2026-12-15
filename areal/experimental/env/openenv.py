@@ -28,7 +28,8 @@ _OPENENV_PRESETS: dict[str, dict[str, str]] = {
     },
     "echo": {
         "client": "echo_env:EchoEnv",
-        "action": "echo_env.models:EchoAction",
+        "action": "echo_env:CallToolAction",
+        "tool_name": "echo_message",
         "action_field": "message",
     },
 }
@@ -159,10 +160,12 @@ class _AdaptedActionOpenEnvSession:
         *,
         action_path: str,
         action_field: str,
+        tool_name: str | None = None,
     ) -> None:
         self._inner = inner
         self._action_path = action_path
         self._action_field = action_field
+        self._tool_name = tool_name
 
     async def __aenter__(self) -> Self:
         await self._inner.__aenter__()
@@ -185,7 +188,13 @@ class _AdaptedActionOpenEnvSession:
     async def step(self, action: Any) -> StepResult:
         if isinstance(action, str):
             action_cls = _import_symbol(self._action_path)
-            action = action_cls(**{self._action_field: action})
+            if self._tool_name is not None:
+                action = action_cls(
+                    tool_name=self._tool_name,
+                    arguments={self._action_field: action},
+                )
+            else:
+                action = action_cls(**{self._action_field: action})
         return await self._inner.step(action)
 
 
@@ -198,16 +207,19 @@ class _AdaptedActionOpenEnvSessionFactory:
         *,
         action_path: str,
         action_field: str,
+        tool_name: str | None = None,
     ) -> None:
         self._inner = inner
         self._action_path = action_path
         self._action_field = action_field
+        self._tool_name = tool_name
 
     async def acquire(self, task_data: Mapping[str, Any]) -> StepSession:
         return _AdaptedActionOpenEnvSession(
             await self._inner.acquire(task_data),
             action_path=self._action_path,
             action_field=self._action_field,
+            tool_name=self._tool_name,
         )
 
 
@@ -218,6 +230,7 @@ def create_openenv_session_factory(
     client: str | None = None,
     action: str | None = None,
     action_field: str = "action_str",
+    tool_name: str | None = None,
 ) -> StepSessionFactory:
     """Build a picklable ``OpenEnvSessionFactory`` from short config parameters.
 
@@ -252,6 +265,13 @@ def create_openenv_session_factory(
         if (preset is not None and action is None)
         else action_field
     )
+    effective_tool_name = (
+        tool_name
+        if tool_name is not None
+        else (
+            preset.get("tool_name") if (preset is not None and action is None) else None
+        )
+    )
 
     base_factory = OpenEnvSessionFactory(
         _ConfiguredOpenEnvClientFactory(client_path=client_path, url=resolved_url)
@@ -261,5 +281,6 @@ def create_openenv_session_factory(
             base_factory,
             action_path=action_path,
             action_field=effective_action_field,
+            tool_name=effective_tool_name,
         )
     return base_factory

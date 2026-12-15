@@ -65,6 +65,7 @@ class EnvRolloutResult:
     terminated: bool
     truncated: bool
     stop_reason: str | None
+    terminal_reward_omitted: bool = False
 
     def proxy_reward(self) -> float | dict[str, float]:
         if self.reward is None:
@@ -132,11 +133,23 @@ async def run_environment(
     if truncation_policy not in ("drop", "retain_terminal", "retain_zero"):
         raise ValueError(f"Unknown truncation policy: {truncation_policy!r}")
 
+    extra_reset = dict(reset_kwargs) if reset_kwargs else {}
+    if "seed" in extra_reset:
+        kw_seed = extra_reset.pop("seed")
+        if kw_seed is not None:
+            kw_seed_int = int(kw_seed)
+            if seed is not None and seed != kw_seed_int:
+                raise ValueError(
+                    f"Conflicting 'seed' values in seed={seed!r} and "
+                    f"reset_kwargs['seed']={kw_seed!r}"
+                )
+            seed = kw_seed_int
+
     rewards: dict[str, float | None] = {}
     async with await session_factory.acquire(task_data) as session:
         observation = (
-            await session.reset(seed=seed, **reset_kwargs)
-            if reset_kwargs
+            await session.reset(seed=seed, **extra_reset)
+            if extra_reset
             else await session.reset(seed=seed)
         )
         for _ in range(max_turns):
@@ -164,8 +177,16 @@ async def run_environment(
             rewards_for_proxy = _resolve_rewards(
                 rewards, reward_mode, missing_reward_policy
             )
+    terminal_reward_omitted = (
+        isinstance(rewards_for_proxy, dict) and completion_id not in rewards_for_proxy
+    )
     return EnvRolloutResult(
-        rewards_for_proxy, len(rewards), terminated, truncated, stop_reason
+        rewards_for_proxy,
+        len(rewards),
+        terminated,
+        truncated,
+        stop_reason,
+        terminal_reward_omitted=terminal_reward_omitted,
     )
 
 
@@ -223,16 +244,19 @@ class StepEnvAdapter:
         reason = result.stop_reason
         if result.reward is None and not reason:
             reason = "rollout_rejected"
+        metadata: dict[str, Any] = {
+            "env_terminated": result.terminated,
+            "env_truncated": result.truncated,
+            "env_stop_reason": result.stop_reason,
+        }
+        if result.terminal_reward_omitted:
+            metadata["env_terminal_reward"] = 0.0
         return EpisodeOutcome(
             status="env_error" if result.reward is None else "ok",
             reward=result.reward,
             reason=reason,
             metrics={"env_truncated": float(result.truncated)},
-            metadata={
-                "env_terminated": result.terminated,
-                "env_truncated": result.truncated,
-                "env_stop_reason": result.stop_reason,
-            },
+            metadata=metadata,
         )
 
     async def aclose(self) -> None:

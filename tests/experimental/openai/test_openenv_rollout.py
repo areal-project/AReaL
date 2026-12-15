@@ -839,3 +839,12 @@ async def test_browsergym_agent_runs_episode_and_forwards_task_name(monkeypatch)
             "action": "click('12')",
         }
     ]
+
+    # Quote-aware action parser must preserve nested-looking calls inside string args.
+    from examples.openenv.browsergym_agent import parse_browsergym_action_str
+
+    assert parse_browsergym_action_str("fill('12', 'noop()')") == "fill('12', 'noop()')"
+    assert (
+        parse_browsergym_action_str("""fill('12', "click('42')")""")
+        == """fill('12', "click('42')")"""
+    )
