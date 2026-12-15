@@ -19,8 +19,8 @@ The following hardware configuration has been extensively tested:
 | Component                |                                                                                                Version                                                                                                 |
 | ------------------------ | :----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------: |
 | Operating System         |                                                                  CentOS 7 / Ubuntu 22.04 or any system meeting the requirements below                                                                  |
-| NVIDIA Driver            |                                                                                               550.127.08                                                                                               |
-| CUDA                     |                                                                                                  12.8                                                                                                  |
+| NVIDIA Driver            |                                                ≥ 580 (CUDA 13, SGLang and vLLM); the SGLang Docker image also runs on R535–R575 via `cuda-compat-13-0`                                                 |
+| CUDA                     |                                                                                         13.0 (SGLang and vLLM)                                                                                         |
 | Git LFS                  | Required for downloading models, datasets, and AReaL code. See [installation guide](https://docs.github.com/en/repositories/working-with-files/managing-large-files/installing-git-large-file-storage) |
 | Docker                   |                                                                                                 27.5.1                                                                                                 |
 | NVIDIA Container Toolkit |                                         See [installation guide](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/install-guide.html)                                          |
@@ -104,13 +104,16 @@ virtual environment.
 
 This installs CUDA-dependent training packages (Megatron, Torch Memory Saver) plus
 **SGLang** as the default inference backend. These packages require Linux x86_64 with
-CUDA 12.x and compatible NVIDIA drivers.
+CUDA 13 and NVIDIA driver **580 or newer**: SGLang 0.5.20 uses torch 2.13 and vLLM 0.33
+uses torch 2.14, both built for CUDA 13 (`+cu130`). Only the SGLang Docker image also
+supports older R535–R575 host drivers, through `cuda-compat-13-0`.
 
 #### Using vLLM Instead of SGLang
 
 SGLang and vLLM pin mutually-incompatible `torch` / `torchao` versions, so they live in
 separate pyproject files. The default `pyproject.toml` uses SGLang; for vLLM, use
-`pyproject.vllm.toml`:
+`pyproject.vllm.toml`. It installs vLLM 0.33 with torch 2.14 built for CUDA 13
+(`+cu130`), so the host needs NVIDIA driver 580 or newer:
 
 ```bash
 cp pyproject.vllm.toml pyproject.toml
@@ -149,15 +152,15 @@ specific PyTorch version at compile time. Install a matching pre-built wheel bef
 `uv sync` to avoid compiling it from source. Replace `cpXYZ` with your Python version
 (`cp311` for 3.11, `cp312` for 3.12).
 
-**vLLM** (torch 2.10, requires `pyproject.vllm.toml`):
+**vLLM** (torch 2.14, CUDA 13, requires `pyproject.vllm.toml`):
 
 ```bash
 cp pyproject.vllm.toml pyproject.toml
 cp uv.vllm.lock uv.lock
 # Python 3.12
-uv pip install "https://github.com/mjun0812/flash-attention-prebuild-wheels/releases/download/v0.7.16/flash_attn-2.8.3+cu128torch2.10-cp312-cp312-linux_x86_64.whl"
+uv pip install "https://github.com/mjun0812/flash-attention-prebuild-wheels/releases/download/v0.10.0/flash_attn-2.8.3+cu130torch2.14-cp312-cp312-linux_x86_64.whl"
 # Python 3.11
-# uv pip install "https://github.com/mjun0812/flash-attention-prebuild-wheels/releases/download/v0.7.16/flash_attn-2.8.3+cu128torch2.10-cp311-cp311-linux_x86_64.whl"
+# uv pip install "https://github.com/mjun0812/flash-attention-prebuild-wheels/releases/download/v0.10.0/flash_attn-2.8.3+cu130torch2.14-cp311-cp311-linux_x86_64.whl"
 
 uv sync --extra cuda
 ```
