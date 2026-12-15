@@ -215,3 +215,28 @@ def test_process_auto_still_validates_legacy_mode():
     config.actor.mask_no_eos_with_zero = True
     with pytest.raises(ValueError, match="mask_no_eos_with_zero=True"):
         config.__post_init__()
+
+
+def test_prm_runner_invokes_and_enforces_scorer_validation():
+    from areal.reward.prm import BaseScorer, PRMConfig, PRMRunner
+
+    class ValidatingScorer(BaseScorer):
+        name = "validating"
+
+        def validate_prm_config(self, config, *, training_enabled):
+            self.validated = training_enabled
+            if config.advantage_shaping.mode != "additive":
+                raise ValueError("additive required")
+
+        async def evaluate(self, interaction, ctx):
+            return 0.0
+
+    scorer = ValidatingScorer()
+    runner = PRMRunner(PRMConfig(enabled=True, scorers=[scorer]))
+    assert runner.supports_scorer_config_validation
+    assert scorer.validated
+
+    bad_config = PRMConfig(enabled=True, scorers=[ValidatingScorer()])
+    bad_config.advantage_shaping.mode = "gvpo"
+    with pytest.raises(ValueError, match="additive required"):
+        PRMRunner(bad_config)

@@ -47,7 +47,10 @@ from areal.utils.hf_utils import load_hf_processor_and_tokenizer
 from areal.utils.logging import getLogger
 from areal.utils.network import find_free_ports, gethostip
 from areal.v2.inference_service.router.backend import RoutingError
-from areal.v2.inference_service.router.client import backend_session
+from areal.v2.inference_service.router.client import (
+    GenerationConnectionError,
+    backend_session,
+)
 
 from .server import (
     ANTHROPIC_MESSAGES_PATHNAME,
@@ -342,12 +345,14 @@ app = FastAPI()
 
 @app.exception_handler(InvalidToolCallError)
 @app.exception_handler(ModelExecutionTimeoutError)
-async def invalid_tool_call_error_response(
-    _request: Request, exc: InvalidToolCallError | ModelExecutionTimeoutError
+@app.exception_handler(GenerationConnectionError)
+async def non_retryable_proxy_error_response(
+    _request: Request,
+    exc: InvalidToolCallError | ModelExecutionTimeoutError | GenerationConnectionError,
 ) -> JSONResponse:
-    """Return a protocol-native, explicitly non-retryable model error."""
+    """Return a protocol-native error that the SDK will not retry."""
     return JSONResponse(
-        status_code=422,
+        status_code=424 if isinstance(exc, GenerationConnectionError) else 422,
         content={
             "type": "error",
             "error": {
@@ -1405,6 +1410,11 @@ async def _call_client_create(
         session_data.mark_model_execution_timeout()
         logger.warning("Session %s exceeded the model running timeout", session_id)
         raise
+    except GenerationConnectionError as exc:
+        # Keep the infrastructure failure out of training and fail the request
+        # immediately. A successful SDK retry could not clear this session error.
+        session_data.mark_system_error(f"{type(exc).__name__}: {exc}")
+        raise
     except RoutingError as e:
         session_data.mark_system_error(str(e))
         # 409 is intentionally not an SDK-transparent retry status. A metadata
@@ -1590,13 +1600,16 @@ async def _deferred_openai_sse_stream(
         yield "data: [DONE]\n\n"
     except asyncio.CancelledError:
         raise
-    except (InvalidToolCallError, ModelExecutionTimeoutError) as exc:
+    except (
+        InvalidToolCallError,
+        ModelExecutionTimeoutError,
+        GenerationConnectionError,
+    ) as exc:
         # The HTTP response has already started so the FastAPI exception
-        # handler cannot return its 422 response here. Preserve the same
+        # handler cannot return its HTTP error here. Preserve the same
         # non-retryable error semantics in the OpenAI SSE payload; otherwise
-        # downstream gateways classify this as a retryable server_error and
-        # Claude Code silently retries the malformed model action.
-        logger.warning("Ending stream after non-retryable model failure: %s", exc)
+        # downstream gateways can classify it as a retryable server_error.
+        logger.warning("Ending stream after non-retryable proxy failure: %s", exc)
         error = {
             "error": {
                 "message": str(exc),
@@ -1811,7 +1824,12 @@ async def anthropic_messages(
                     "X-Accel-Buffering": "no",
                 },
             )
-        except (HTTPException, InvalidToolCallError, ModelExecutionTimeoutError):
+        except (
+            HTTPException,
+            InvalidToolCallError,
+            ModelExecutionTimeoutError,
+            GenerationConnectionError,
+        ):
             raise
         except Exception as e:
             # Clean up stream on error during setup

@@ -84,6 +84,15 @@ Arena and Slurm cleanup remain scoped to this trial. Native SGLang logs rotate u
 trial's `native/` log directory. Existing NUMA settings in `train.yaml` are preserved,
 including `SGLANG_NUMA_BIND_V2=0`.
 
+## Native AIStudio bundle
+
+Copy [`arena_launch.sh`](arena_launch.sh) into the experiment bundle next to
+`preview.json`, `native_launch.py`, and the frozen `source/` checkout. Launch it by
+absolute path from each Pod. Set `QWEN_PYTHON` to the image's Python if it is not on
+`PATH`. The entrypoint launches from `source/` before connecting to Ray. Ray puts the
+driver's current directory ahead of `PYTHONPATH` in workers, so starting from the image
+checkout can shadow the frozen source.
+
 ## Recovery
 
 Reuse the same profile, trial, run directory and source snapshot. For an explicit
