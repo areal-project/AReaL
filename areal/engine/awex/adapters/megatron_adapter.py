@@ -207,7 +207,9 @@ class AwexMegatronAdapter(AwexTrainingAdapter):
         from areal.engine.awex.qwen3_5_fp8 import Qwen35FP8Policy
 
         if self._engine.hf_config.architectures == [ling32.ARCH]:
-            ling32.register(engine=self._engine)
+            ling32.register(
+                engine=self._engine, infer_tp=infer_conf["infer_atten_tp_size"]
+            )
 
         fp8_policy = None
         if self._engine.hf_config.architectures[0] in Qwen35FP8Policy.architectures:
