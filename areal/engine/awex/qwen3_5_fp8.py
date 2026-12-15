@@ -376,7 +376,8 @@ class Qwen35FP8Receiver:
             target = self._targets.get(name.removesuffix("_scale_inv"))
             if name.endswith("_scale_inv") and target is not None:
                 weight, _ = target
-                shape = (weight.shape[0] // 128, weight.shape[1] // 128)
+                # Ling MLA has partial blocks (e.g. 2112 rows -> 17 scales).
+                shape = tuple((dim + 127) // 128 for dim in weight.shape)
                 if metadata_only:
                     parameter = torch.empty(shape, dtype=torch.float32, device="meta")
                 else:
