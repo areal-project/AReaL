@@ -60,11 +60,11 @@ from areal.utils import logging, perf_tracer
 from areal.utils.arena_stream_dataloader import ArenaStreamDataLoader
 from areal.utils.data import cycle_dataloader
 from areal.utils.dynamic_import import bind_filter_kwargs, import_from_string
+from areal.utils.generation_context import resolve_generation_context_limit
 from areal.utils.network import find_free_ports, format_hostport, gethostip
 from areal.utils.perf_tracer import trace_perf
 from areal.utils.rollout_metrics import ConsumedMetrics
 from areal.utils.session_request_ids import SessionRequestIds
-from areal.utils.sglang_context import sglang_generation_context_limit
 
 from ..staleness_manager import StalenessManager
 from ..workflow_executor import (
@@ -334,10 +334,12 @@ class RolloutController:
         # not receive its launch arguments.
         self._engine_kwargs = {}
         self._proxy_engine_kwargs = {}
+        limit = resolve_generation_context_limit(
+            self.rollout_alloc.backend, server_args
+        )
+        if limit is not None:
+            self._engine_kwargs["generation_context_limit"] = limit
         if self.rollout_alloc.backend == "sglang" and server_args:
-            limit = sglang_generation_context_limit(server_args)
-            if limit is not None:
-                self._engine_kwargs["generation_context_limit"] = limit
             mm_config = server_args.get("mm_process_config")
             if mm_config:
                 self._proxy_engine_kwargs["mm_process_config"] = mm_config

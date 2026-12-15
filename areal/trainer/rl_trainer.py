@@ -68,12 +68,12 @@ from areal.utils.dataloader import create_dataloader
 from areal.utils.dte import apply_dte_config_envvars
 from areal.utils.environ import is_single_controller
 from areal.utils.evaluator import Evaluator
+from areal.utils.generation_context import resolve_generation_context_limit
 from areal.utils.hf_utils import load_hf_processor_and_tokenizer
 from areal.utils.perf_tracer import Category
 from areal.utils.recover import RecoverHandler
 from areal.utils.rollout_timeperf import RolloutTraceObserver
 from areal.utils.saver import Saver
-from areal.utils.sglang_context import sglang_generation_context_limit
 from areal.utils.stats_logger import StatsLogger
 from areal.v2.inference_service.controller.controller import (
     RolloutControllerV2,
@@ -1808,12 +1808,12 @@ class PPOTrainer:
             )
 
         if not is_single_controller():
-            engine_kwargs = {}
-            if rollout_backend == "sglang":
-                engine_kwargs["generation_context_limit"] = (
-                    sglang_generation_context_limit(server_args)
-                )
-            engine = engine_cls(config, **engine_kwargs)
+            engine = engine_cls(
+                config,
+                generation_context_limit=resolve_generation_context_limit(
+                    rollout_backend, server_args
+                ),
+            )
             engine.initialize(
                 train_data_parallel_size=self.actor_alloc.parallel.dp_size
             )

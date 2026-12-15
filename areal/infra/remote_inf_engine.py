@@ -58,6 +58,7 @@ from areal.utils import logging, name_resolve, names, stats_tracker
 from areal.utils.data import RolloutGroup, concat_padded_tensors, get_batch_size
 from areal.utils.dynamic_import import bind_filter_kwargs, import_from_string
 from areal.utils.errors import ModelExecutionTimeoutError
+from areal.utils.generation_context import resolve_generation_context_limit
 from areal.utils.network import (
     find_free_ports,
     format_hostport,
@@ -623,13 +624,20 @@ class RemoteInfEngine(InferenceEngine):
         Configuration for the inference engine
     backend : RemoteInfBackendProtocol
         Backend implementation providing server-specific behavior
+    generation_context_limit : int | None
+        Usable prompt-plus-completion window for a remote server.
     """
 
     def __init__(
-        self, config: InferenceEngineConfig, backend: RemoteInfBackendProtocol
+        self,
+        config: InferenceEngineConfig,
+        backend: RemoteInfBackendProtocol,
+        *,
+        generation_context_limit: int | None = None,
     ):
         self.config = config
         self.backend = backend
+        self.generation_context_limit = generation_context_limit
 
         self.rid_to_address = {}
         # Maintain the addresses for the recent 128 requests
@@ -1174,9 +1182,7 @@ class RemoteInfEngine(InferenceEngine):
         ModelResponse
             The generated response from the model
         """
-        # Create a shallow copy of the input request
-        # we are going to modify it in-place
-        req = req.copy()
+        req = req.copy_for_generation(self.generation_context_limit)
 
         # Populate return_routed_experts from config to metadata
         if self.config.return_routed_experts:
@@ -1191,8 +1197,7 @@ class RemoteInfEngine(InferenceEngine):
             )
 
         # Resolve once so resumed requests only spend the remaining budget.
-        context_limit = getattr(self.backend, "generation_context_limit", None)
-        max_new_tokens = req.effective_max_new_tokens(context_limit)
+        max_new_tokens = req.effective_max_new_tokens()
         if max_new_tokens <= 0:
             raise RuntimeError(
                 f"max_new_tokens ({max_new_tokens}) is non-positive! "
@@ -2075,6 +2080,9 @@ class RemoteInfEngine(InferenceEngine):
         """Launch a local inference server."""
         server_args["host"] = gethostip()
         server_args["port"] = find_free_ports(1)[0]
+        limit = resolve_generation_context_limit(
+            self.config.backend.partition(":")[0], server_args
+        )
         process = self.backend.launch_server(server_args)
         address = format_hostport(server_args["host"], server_args["port"])
         server_info = LocalInfServerInfo(
@@ -2084,6 +2092,8 @@ class RemoteInfEngine(InferenceEngine):
         )
         try:
             self._wait_for_server(address, process=process)
+            if limit is not None:
+                self.generation_context_limit = limit
             self.local_server_processes.append(server_info)
             return server_info
         except (TimeoutError, RuntimeError) as e:

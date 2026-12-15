@@ -50,18 +50,23 @@ class ModelRequest:
     # Native video inputs for SGLang, optionally accompanied by image_data.
     video_data: list[str | dict[str, Any]] | None = None
 
-    def effective_max_new_tokens(self, context_limit: int | None = None) -> int:
-        """Budget generation against the expanded prompt before wire compaction."""
-        prompt_len = len(self.input_ids)
-        total = self.gconfig.max_tokens
+    def copy_for_generation(self, context_limit: int | None) -> "ModelRequest":
+        """Cap a private request copy by the server's usable context window."""
+        if context_limit is not None and len(self.input_ids) >= context_limit:
+            raise ContextLengthExceededError(
+                f"Prompt length {len(self.input_ids)} exhausts the usable context "
+                f"of {context_limit} tokens."
+            )
+        req = self.copy()
         if context_limit is not None:
-            if prompt_len >= context_limit:
-                raise ContextLengthExceededError(
-                    f"Prompt length {prompt_len} exhausts the usable context "
-                    f"of {context_limit} tokens."
-                )
-            total = min(total, context_limit)
-        return min(total - prompt_len, self.gconfig.max_new_tokens)
+            req.gconfig.max_tokens = min(req.gconfig.max_tokens, context_limit)
+        return req
+
+    def effective_max_new_tokens(self) -> int:
+        """Count expanded prompt tokens before any wire-format conversion."""
+        return min(
+            self.gconfig.max_tokens - len(self.input_ids), self.gconfig.max_new_tokens
+        )
 
     def copy(self):
         return ModelRequest(

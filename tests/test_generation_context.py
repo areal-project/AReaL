@@ -7,10 +7,10 @@ import pytest
 
 from areal.api.cli_args import GenerationHyperparameters, InferenceEngineConfig
 from areal.api.io_struct import ModelRequest
-from areal.engine.sglang_remote import RemoteSGLangEngine
+from areal.engine import RemoteSGLangEngine, RemotevLLMEngine
 from areal.experimental.openai import client
 from areal.infra import remote_inf_engine
-from areal.utils.sglang_context import sglang_generation_context_limit
+from areal.utils.generation_context import resolve_generation_context_limit
 from areal.v2.inference_service.data_proxy.app import _create_inf_bridge
 from areal.v2.inference_service.data_proxy.config import DataProxyConfig
 from areal.v2.inference_service.data_proxy.pause import PauseState
@@ -25,9 +25,9 @@ from areal.v2.inference_service.data_proxy.pause import PauseState
         ("EAGLE3", 5, 4, 8, 44),
         ("FROZEN_KV_MTP", 3, 1, None, 60),
         ("EAGLE", 3, 2, 9, 55),
-        ("STANDALONE", 3, 1, 4, None),
-        (None, 3, 1, 4, None),
-        ("EAGLE", None, None, None, None),
+        ("STANDALONE", 3, 1, 4, 64),
+        (None, 3, 1, 4, 64),
+        ("EAGLE", None, None, None, 64),
     ],
 )
 def test_sglang_generation_context_limit(algorithm, steps, topk, draft, expected):
@@ -38,7 +38,28 @@ def test_sglang_generation_context_limit(algorithm, steps, topk, draft, expected
         speculative_eagle_topk=topk,
         speculative_num_draft_tokens=draft,
     )
-    assert sglang_generation_context_limit(args) == expected
+    assert resolve_generation_context_limit("sglang", args) == expected
+
+
+@pytest.mark.parametrize(
+    ("backend", "server_args", "expected"),
+    [
+        ("sglang", {"context_length": 64}, 64),
+        ("vllm", {"max_model_len": 64}, 64),
+        (
+            "vllm",
+            {"max_model_len": 64, "speculative_config": {"num_speculative_tokens": 4}},
+            64,
+        ),
+        ("vllm", {"max_model_len": -1}, None),
+        ("vllm", {"max_model_len": None}, None),
+        ("sglang", {"context_length": None}, None),
+        ("sglang", None, None),
+        (None, {"context_length": 64}, None),
+    ],
+)
+def test_backend_context_limits(backend, server_args, expected):
+    assert resolve_generation_context_limit(backend, server_args) == expected
 
 
 def test_sglang_reserves_largest_draft_capacity():
@@ -50,9 +71,9 @@ def test_sglang_reserves_largest_draft_capacity():
         speculative_num_draft_tokens=4,
         max_speculative_num_draft_tokens=8,
     )
-    assert sglang_generation_context_limit(args) == 56
+    assert resolve_generation_context_limit("sglang", args) == 56
     del args["context_length"]
-    assert sglang_generation_context_limit(args) is None
+    assert resolve_generation_context_limit("sglang", args) is None
 
 
 @pytest.mark.parametrize(
@@ -64,25 +85,44 @@ def test_generation_budget_only_clips_at_usable_context(total, requested, expect
         input_ids=[1] * 6,
         gconfig=GenerationHyperparameters(max_tokens=total, max_new_tokens=requested),
     )
-    assert req.effective_max_new_tokens(context_limit=12) == expected
+    limited = req.copy_for_generation(context_limit=12)
+    assert limited.effective_max_new_tokens() == expected
+    assert req.gconfig.max_tokens == total
     assert req.effective_max_new_tokens() == min(total - 6, requested)
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("version", ["v1", "v2"])
-async def test_sglang_resume_reserves_once_before_image_compaction(
-    monkeypatch, version
-):
+@pytest.mark.parametrize("backend", ["sglang", "vllm"])
+async def test_resume_spends_only_remaining_context(monkeypatch, version, backend):
+    # Use an expanded image prompt for SGLang and a text prompt for vLLM.
+    is_sglang = backend == "sglang"
     req = ModelRequest(
         input_ids=[10, 99, 99, 99, 11],
-        image_data=["image"],
-        processor=SimpleNamespace(image_token_id=99),
+        image_data=["image"] if is_sglang else None,
+        processor=SimpleNamespace(image_token_id=99) if is_sglang else None,
         gconfig=GenerationHyperparameters(max_tokens=12, max_new_tokens=7),
     )
     calls = []
 
     async def send(http_req=None, **kwargs):
         payload = http_req.payload if http_req else kwargs["payload"]
+        if not is_sglang:
+            calls.append((list(payload["prompt"]), payload["max_tokens"]))
+            first = len(calls) == 1
+            return {
+                "choices": [
+                    {
+                        "finish_reason": "abort" if first else "length",
+                        "logprobs": {
+                            "tokens": ["token:20"]
+                            if first
+                            else ["token:21", "token:22"],
+                            "token_logprobs": [-0.5] if first else [-0.3, -0.2],
+                        },
+                    }
+                ]
+            }
         calls.append(
             (list(payload["input_ids"]), payload["sampling_params"]["max_new_tokens"])
         )
@@ -97,8 +137,9 @@ async def test_sglang_resume_reserves_once_before_image_compaction(
         }
 
     if version == "v1":
-        engine = RemoteSGLangEngine(
-            InferenceEngineConfig(backend="sglang:d1"), generation_context_limit=8
+        engine_cls = RemoteSGLangEngine if is_sglang else RemotevLLMEngine
+        engine = engine_cls(
+            InferenceEngineConfig(backend=f"{backend}:d1"), generation_context_limit=8
         )
         engine._engine.addresses = ["mock-server"]
         engine._engine._workflow_executor = SimpleNamespace(is_paused=lambda: False)
@@ -111,7 +152,7 @@ async def test_sglang_resume_reserves_once_before_image_compaction(
         bridge = _create_inf_bridge(
             "http://mock-server",
             PauseState(),
-            DataProxyConfig(generation_context_limit=8),
+            DataProxyConfig(backend_type=backend, generation_context_limit=8),
         )
         monkeypatch.setattr(bridge, "_send_request", send)
         try:
@@ -119,7 +160,8 @@ async def test_sglang_resume_reserves_once_before_image_compaction(
         finally:
             await bridge.aclose()
 
-    assert calls == [([10, 99, 11], 3), ([10, 99, 11, 20], 2)]
+    wire_prompt = [10, 99, 11] if is_sglang else req.input_ids
+    assert calls == [(wire_prompt, 3), (wire_prompt + [20], 2)]
     assert result.output_tokens == [20, 21, 22]
     assert req.gconfig.max_new_tokens == 7
     assert req.input_ids == [10, 99, 99, 99, 11]

@@ -56,6 +56,8 @@ class InfBridge:
         Sleep duration (seconds) between pause-state polls.
     version:
         Initial weight version.
+    generation_context_limit:
+        Usable prompt-plus-completion window for the inference server.
     """
 
     def __init__(
@@ -68,8 +70,10 @@ class InfBridge:
         resubmit_wait: float = 0.5,
         version: int = 0,
         return_routed_experts: bool = False,
+        generation_context_limit: int | None = None,
     ) -> None:
         self.backend = backend
+        self.generation_context_limit = generation_context_limit
         self.backend_addr = backend_addr.rstrip("/")
         self.pause_state = pause_state
         self.request_timeout = request_timeout
@@ -174,7 +178,7 @@ class InfBridge:
                 f"InfBridge only supports n_samples=1, got {req.gconfig.n_samples}"
             )
 
-        req = req.copy()
+        req = req.copy_for_generation(self.generation_context_limit)
         if self.return_routed_experts:
             req.metadata["return_routed_experts"] = True
         requested_routing = bool(req.metadata.get("return_routed_experts", False))

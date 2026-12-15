@@ -2052,25 +2052,31 @@ def test_proxy_receives_server_image_pixel_bounds(as_json, image, expected):
         controller.destroy()
 
 
-def test_sglang_draft_limit_reaches_rollout_and_proxy_engines():
+@pytest.mark.parametrize(("backend", "expected"), [("sglang", 60), ("vllm", 64)])
+def test_context_limit_reaches_rollout_and_proxy_engines(backend, expected):
     from unittest.mock import AsyncMock
 
-    from areal.engine.sglang_remote import RemoteSGLangEngine
+    from areal.engine import RemoteSGLangEngine, RemotevLLMEngine
 
     scheduler = MockScheduler()
     scheduler.create_engine = AsyncMock()
     controller = RolloutController(
-        inf_engine=RemoteSGLangEngine,
-        config=create_test_config(backend="sglang:d1"),
+        inf_engine=RemoteSGLangEngine if backend == "sglang" else RemotevLLMEngine,
+        config=create_test_config(backend=f"{backend}:d1"),
         scheduler=scheduler,
     )
-    server_args = dict(
-        context_length=64,
-        speculative_algorithm="NEXTN",
-        speculative_num_steps=3,
-        speculative_eagle_topk=1,
-        speculative_num_draft_tokens=4,
+    server_args = (
+        dict(
+            context_length=64,
+            speculative_algorithm="NEXTN",
+            speculative_num_steps=3,
+            speculative_eagle_topk=1,
+            speculative_num_draft_tokens=4,
+        )
+        if backend == "sglang"
+        else {"max_model_len": 64}
     )
+    original = server_args.copy()
     try:
         controller.initialize(role="rollout", server_args=server_args)
         scheduler.fork_workers = Mock(return_value=["proxy-rollout/0"])
@@ -2081,7 +2087,7 @@ def test_sglang_draft_limit_reaches_rollout_and_proxy_engines():
         calls = scheduler.create_engine.await_args_list
         assert len(calls) == 2
         for call in calls:
-            assert call.kwargs["generation_context_limit"] == 60
-        assert server_args["context_length"] == 64
+            assert call.kwargs["generation_context_limit"] == expected
+        assert server_args == original
     finally:
         controller.destroy()
