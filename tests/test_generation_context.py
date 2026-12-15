@@ -6,7 +6,7 @@ from unittest.mock import AsyncMock
 import pytest
 
 from areal.api.cli_args import GenerationHyperparameters, InferenceEngineConfig
-from areal.api.io_struct import ModelRequest
+from areal.api.io_struct import ModelRequest, ModelResponse
 from areal.engine import RemoteSGLangEngine, RemotevLLMEngine
 from areal.experimental.openai import client
 from areal.infra import remote_inf_engine
@@ -189,26 +189,78 @@ async def test_resume_spends_only_remaining_context(monkeypatch, version, backen
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("api", ["chat", "responses"])
-async def test_exhausted_context_rejects_before_dispatch_and_clears_cache(
-    monkeypatch, api
+@pytest.mark.parametrize("version", ["v1", "v2"])
+async def test_client_respects_usable_window_before_engine_dispatch(
+    monkeypatch, api, version
 ):
     config = InferenceEngineConfig(backend="sglang:d1").with_server_context(
-        {"context_length": 3}
+        dict(
+            context_length=8,
+            speculative_algorithm="EAGLE",
+            speculative_num_steps=3,
+            speculative_eagle_topk=1,
+        )
     )
-    engine = RemoteSGLangEngine(config)
-    tokenizer = SimpleNamespace(eos_token_id=0, pad_token_id=0)
-    monkeypatch.setattr(
-        client,
-        "_prepare_prompt",
-        AsyncMock(return_value=client._PreparedPrompt(input_ids=[1, 2, 3])),
-    )
+    if version == "v1":
+        engine = RemoteSGLangEngine(config)
+    else:
+        engine = _create_inf_bridge(
+            "http://mock-server",
+            PauseState(),
+            DataProxyConfig(generation_context_limit=config.effective_context_length),
+        )
+    tokenizer = SimpleNamespace(eos_token_id=0, pad_token_id=0, decode=lambda ids: "ok")
+    prepare = AsyncMock()
+    monkeypatch.setattr(client, "_prepare_prompt", prepare)
     cache = {}
-    async with client.ArealOpenAI(engine, tokenizer, engine_max_tokens=7) as api_client:
-        with pytest.raises(client.ContextLengthExceededError, match="usable context"):
-            if api == "chat":
-                await api_client.chat.completions.create(
-                    messages=[{"role": "user", "content": "hello"}], areal_cache=cache
-                )
-            else:
-                await api_client.responses.create(input="hello", areal_cache=cache)
-    assert not cache
+
+    async def generate(api_client, requested=8):
+        if api == "chat":
+            return await api_client.chat.completions.create(
+                messages=[{"role": "user", "content": "hello"}],
+                max_completion_tokens=requested,
+                areal_cache=cache,
+            )
+        return await api_client.responses.create(
+            input="hello",
+            max_output_tokens=requested,
+            areal_cache=cache,
+        )
+
+    try:
+        # Direct engine callers still get a context error without an HTTP call.
+        with pytest.raises(client.ContextLengthExceededError):
+            await engine.agenerate(ModelRequest(input_ids=[1, 2, 3, 4]))
+
+        response = ModelResponse(
+            input_tokens=[1, 2, 3],
+            output_tokens=[5],
+            stop_reason="length",
+            output_logprobs=[-0.2],
+            output_versions=[0],
+            tokenizer=tokenizer,
+        )
+        dispatch = AsyncMock(return_value=response)
+        monkeypatch.setattr(engine, "agenerate", dispatch)
+        async with client.ArealOpenAI(
+            engine, tokenizer, engine_max_tokens=8, reasoning_parser=""
+        ) as api_client:
+            prepare.return_value = client._PreparedPrompt(input_ids=[1, 2, 3])
+            result = await generate(api_client)
+            req = dispatch.await_args.args[0]
+            assert (req.gconfig.max_tokens, req.gconfig.max_new_tokens) == (4, 1)
+            assert req.copy_for_generation(4).effective_max_new_tokens() == 1
+
+            with pytest.raises(ValueError, match="must be positive"):
+                await generate(api_client, requested=0)
+
+            prepare.return_value = client._PreparedPrompt(input_ids=[1, 2, 3, 4])
+            with pytest.raises(
+                client.ContextLengthExceededError, match="usable context"
+            ):
+                await generate(api_client)
+            dispatch.assert_awaited_once()
+            assert list(cache) == [result.id]
+    finally:
+        if version == "v2":
+            await engine.aclose()
