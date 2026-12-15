@@ -1082,6 +1082,12 @@ class ArenaOpenAPIClient:
                 type(exc).__name__,
             )
 
+    @property
+    def probe_timeout(self) -> float:
+        # A single timed-out health probe retires in-flight rollout groups.
+        # Allow for the authenticated gateway's multi-second tail latency.
+        return min(self.timeout, 30.0)
+
     async def probe_stream(self, stream_id: str) -> bool:
         from areal.infra.workflow_context import get_httpx_client
         from areal.infra.workflow_executor import WorkflowContractError
@@ -1119,7 +1125,7 @@ class ArenaOpenAPIClient:
                     f"{self.base_url}/openapi/v1/streams",
                     params={"limit": 1},
                     headers=self._headers,
-                    timeout=5.0,
+                    timeout=self.probe_timeout,
                 )
             except httpx.TransportError:
                 return False
@@ -1161,7 +1167,10 @@ class ArenaOpenAPIClient:
         client = await get_httpx_client()
         try:
             response = await client.request(
-                "OPTIONS", self.base_url + path, headers=self._headers, timeout=5
+                "OPTIONS",
+                self.base_url + path,
+                headers=self._headers,
+                timeout=self.probe_timeout,
             )
         except httpx.TransportError:
             return False
@@ -1186,7 +1195,9 @@ class ArenaOpenAPIClient:
         client = await get_httpx_client()
         url = f"{self.base_url}/openapi/v1/tasks/{quote(task_id, safe='')}/result"
         try:
-            response = await client.get(url, headers=self._headers, timeout=5.0)
+            response = await client.get(
+                url, headers=self._headers, timeout=self.probe_timeout
+            )
         except httpx.TransportError:
             return False
         if response.status_code == 404 or _is_retryable_response(response, "GET"):

@@ -1272,7 +1272,7 @@ class MegatronEngineConfig:
         metadata={
             "help": (
                 "Freeze the vision encoder before DDP/optimizer construction "
-                "(megatron-bridge only). Set freeze_vision_projection=True as well "
+                "(megatron-bridge or Ling VL mbridge). Set freeze_vision_projection=True as well "
                 "to freeze the complete visual feature path. None freezes "
                 "Qwen3-VL/Qwen3.5 vision by default and preserves other providers' "
                 "defaults. Set False explicitly to train the encoder."
@@ -1285,7 +1285,7 @@ class MegatronEngineConfig:
         metadata={
             "help": (
                 "Freeze the vision projector/merger, including deepstack mergers, "
-                "before DDP/optimizer construction (megatron-bridge only). "
+                "before DDP/optimizer construction (megatron-bridge or Ling VL mbridge). "
                 "None freezes Qwen3-VL/Qwen3.5 mergers by default and preserves "
                 "other providers' defaults. Set False explicitly to train them."
             )
@@ -1339,10 +1339,10 @@ class MegatronEngineConfig:
         if (
             self.freeze_vision_model is not None
             or self.freeze_vision_projection is not None
-        ) and self.bridge_type != "megatron-bridge":
+        ) and self.bridge_type not in ("megatron-bridge", "mbridge"):
             raise ValueError(
                 "freeze_vision_model and freeze_vision_projection require "
-                "bridge_type='megatron-bridge'; Qwen4-Exp with mcore-bridge "
+                "bridge_type='megatron-bridge' or Ling VL mbridge; Qwen4-Exp with mcore-bridge "
                 "already freezes its complete visual module by default"
             )
         if self.cpu_staged_offload.enabled and self.async_save:
