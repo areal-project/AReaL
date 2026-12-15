@@ -38,6 +38,7 @@ from areal.infra.utils.launcher import TRITON_CACHE_PATH
 from areal.infra.workflow_executor import WorkflowTaskResult
 from areal.utils import perf_tracer, stats_tracker
 from areal.utils.errors import ModelExecutionTimeoutError
+from areal.utils.generation_context import is_sglang_context_rejection
 from areal.utils.logging import getLogger
 from areal.utils.network import find_free_ports, format_host_for_url
 from areal.utils.sglang_image import image_request_kwargs
@@ -134,7 +135,7 @@ class SGLangBackend:
 
     @staticmethod
     def is_generation_rejection(status: int, error_body: str) -> bool:
-        """Recognize input validation before SGLang sends to its scheduler.
+        """Recognize input rejections before SGLang schedules generation.
 
         Other 400s can originate after scheduling and remain uncertain. A
         truncated or malformed error body cannot establish terminal rejection.
@@ -148,17 +149,7 @@ class SGLangBackend:
         error = payload.get("error") if isinstance(payload, dict) else None
         message = error.get("message") if isinstance(error, dict) else None
         return isinstance(message, str) and (
-            message.startswith(
-                "Requested token count exceeds the model's maximum context length"
-            )
-            or message.startswith(
-                "Multimodal prompt is too long after expanding multimodal tokens. "
-                "After expanding len(req.origin_input_ids_unpadded)="
-            )
-            or (
-                message.startswith("The input (")
-                and "is longer than the model's context length (" in message
-            )
+            is_sglang_context_rejection(message)
             or re.fullmatch(
                 r"(?:Image|Video|Audio) count [0-9]+ exceeds limit [0-9]+ per request\.",
                 message,

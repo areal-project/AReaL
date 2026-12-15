@@ -18,6 +18,8 @@ from areal.api.alloc_mode import ModelAllocation
 from areal.api.cli_args import GenerationHyperparameters
 from areal.infra.platforms import current_platform
 from areal.utils import logging
+from areal.utils.errors import ContextLengthExceededError
+from areal.utils.generation_context import GenerationLimits
 
 if TYPE_CHECKING:
     from transformers import AutoProcessor
@@ -48,6 +50,22 @@ class ModelRequest:
     vision_msg_vllm: list | None = None
     # Native video inputs for SGLang, optionally accompanied by image_data.
     video_data: list[str | dict[str, Any]] | None = None
+
+    def copy_for_generation(self, limits: GenerationLimits) -> "ModelRequest":
+        """Validate the expanded prompt and cap the private request's total."""
+        error = limits.prompt_error(len(self.input_ids))
+        if error is not None:
+            raise ContextLengthExceededError(error)
+        req = self.copy()
+        if limits.context_length is not None:
+            req.gconfig.max_tokens = min(req.gconfig.max_tokens, limits.context_length)
+        return req
+
+    def effective_max_new_tokens(self) -> int:
+        """Count expanded prompt tokens before any wire-format conversion."""
+        return min(
+            self.gconfig.max_tokens - len(self.input_ids), self.gconfig.max_new_tokens
+        )
 
     def copy(self):
         return ModelRequest(

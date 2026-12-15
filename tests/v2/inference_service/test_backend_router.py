@@ -737,6 +737,36 @@ async def test_engine_direct_http_abort_continuation_uses_lease_versions(
         ),
         (
             400,
+            {
+                "error": {
+                    "message": "Input length (64 tokens) exceeds the maximum allowed length (64 tokens). Use a shorter input or enable --allow-auto-truncate."
+                }
+            },
+            True,
+            True,
+        ),
+        (
+            400,
+            {
+                "error": {
+                    "message": "Input length (63 tokens) exceeds the maximum allowed length (64 tokens). Use a shorter input or enable --allow-auto-truncate."
+                }
+            },
+            False,
+            False,
+        ),
+        (
+            400,
+            {
+                "error": {
+                    "message": "Input length (65 tokens) exceeds the maximum allowed length (64 tokens)."
+                }
+            },
+            False,
+            False,
+        ),
+        (
+            400,
             {"error": {"message": "Image count 67 exceeds limit 64 per request."}},
             True,
             False,

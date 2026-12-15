@@ -71,6 +71,8 @@ from areal.experimental.openai.types import InteractionWithTokenLogpReward
 from areal.infra.processor_cache import ProcessorCallCache, run_processor_call
 from areal.infra.utils.concurrent import get_executor
 from areal.utils import logging
+from areal.utils.errors import ContextLengthExceededError
+from areal.utils.generation_context import GenerationLimits
 from areal.utils.hf_utils import apply_chat_template
 from areal.utils.qwen_image_features import (
     with_qwen_cpu_token_validation,
@@ -129,10 +131,6 @@ os.environ["OPENAI_BASE_URL"] = os.environ.get("OPENAI_BASE_URL", "none")
 
 logger = logging.getLogger("OpenAIClient")
 _SAMPLE_PROXY_TIMING = os.getenv("AREAL_PROXY_REQUEST_TIMING") == "1"
-
-
-class ContextLengthExceededError(ValueError):
-    """Raised before generation when the prompt exhausts the context window."""
 
 
 @dataclass
@@ -762,14 +760,76 @@ def _build_messages_list(item: dict) -> list[dict]:
 
 def _resolve_max_total_tokens(
     prompt_len: int,
-    max_new_tokens: int,
+    max_new_tokens: int | None,
     engine_max_tokens: int | None,
+    *,
+    context_limit: int | None = None,
+    max_total_tokens: int | None = None,
 ) -> int:
-    # Fall back to a fixed context-length ceiling when the deployment does not
-    # configure engine_max_tokens, so a large client max_tokens cannot push
-    # prompt + generation past the backend model's context window.
-    cap = engine_max_tokens or _DEFAULT_MAX_TOTAL_TOKENS
+    """Resolve the total request budget after expanding the prompt."""
+    cap = (
+        engine_max_tokens
+        if engine_max_tokens is not None
+        else _DEFAULT_MAX_TOTAL_TOKENS
+    )
+    if context_limit is not None:
+        cap = min(cap, context_limit)
+    if max_total_tokens is not None:
+        cap = min(cap, max_total_tokens)
+
+    # A server window alone must not change the default completion length.
+    if max_new_tokens is None:
+        if engine_max_tokens is not None or max_total_tokens is not None:
+            return cap
+        logger.warning("No generation length specified, defaulting to 512 tokens.")
+        max_new_tokens = 512
     return min(prompt_len + max_new_tokens, cap)
+
+
+def _engine_generation_limits(engine: TRolloutEngine) -> GenerationLimits:
+    """Read the serving engine's limits for both remote engines and v2 bridges."""
+    # Local launches may update the wrapped RemoteInfEngine's config.
+    for candidate in (getattr(engine, "_engine", None), engine):
+        config = getattr(candidate, "config", candidate)
+        limits = getattr(config, "generation_limits", None)
+        if isinstance(limits, GenerationLimits):
+            return limits
+    return GenerationLimits()
+
+
+def _prepare_generation_budget(
+    engine: TRolloutEngine,
+    *,
+    prompt_len: int,
+    engine_max_tokens: int | None,
+    max_new_tokens: int | None | NotGiven,
+    cache: dict[str, InteractionWithTokenLogpReward] | None,
+    interaction_id: str,
+    max_total_tokens: int | None | NotGiven = None,
+) -> tuple[int, int]:
+    """Return total and output limits, removing a rejected interaction before dispatch."""
+    limits = _engine_generation_limits(engine)
+    requested = None if is_omitted(max_new_tokens) else cast(int, max_new_tokens)
+    total = _resolve_max_total_tokens(
+        prompt_len,
+        requested,
+        engine_max_tokens,
+        context_limit=limits.context_length,
+        max_total_tokens=None
+        if is_omitted(max_total_tokens)
+        else cast(int, max_total_tokens),
+    )
+    error = limits.prompt_error(prompt_len)
+    if error is not None or total <= prompt_len:
+        if cache is not None:
+            cache.pop(interaction_id, None)
+        if requested is not None and requested <= 0:
+            raise ValueError("The requested output token count must be positive.")
+        raise ContextLengthExceededError(
+            error
+            or f"Prompt length {prompt_len} exhausts the usable context of {total} tokens."
+        )
+    return total, total - prompt_len
 
 
 def _parse_tool_call_arguments(messages: list[dict]) -> list[dict]:
@@ -1373,42 +1433,15 @@ class AsyncCompletionsWithReward(BaseAsyncCompletions):
             # NOTE (2025-12-09): the usage of max_tokens has been changed.
             max_completion_tokens = max_tokens
 
-        max_total_tokens_final = None
-        if not is_omitted(max_total_tokens):
-            max_total_tokens_final = max_total_tokens
-        if self.engine_max_tokens is not None:
-            if max_total_tokens_final is None:
-                max_total_tokens_final = self.engine_max_tokens
-            else:
-                max_total_tokens_final = min(
-                    max_total_tokens_final, self.engine_max_tokens
-                )
-
-        max_new_tokens = None
-        if max_total_tokens_final is not None:
-            max_new_tokens = max_total_tokens_final - len(prompt_token_ids)
-            if max_new_tokens <= 0:
-                if (
-                    interaction is not None
-                    and cache is not None
-                    and completion_id in cache
-                ):
-                    # Remove the interaction from cache on failure
-                    del cache[completion_id]
-                raise ContextLengthExceededError(
-                    f"len of prompt tokens {len(prompt_token_ids)} exceeds max_total_tokens {max_total_tokens_final}"
-                )
-        if not is_omitted(max_completion_tokens):
-            if max_new_tokens is None:
-                max_new_tokens = max_completion_tokens
-            else:
-                max_new_tokens = min(max_new_tokens, max_completion_tokens)
-        if max_new_tokens is None:
-            max_new_tokens = 512  # Default value
-            logger.warning(
-                "Neither max_tokens nor max_completion_tokens is set; "
-                "defaulting max_new_tokens to 512."
-            )
+        total_tokens, max_new_tokens = _prepare_generation_budget(
+            self.engine,
+            prompt_len=len(prompt_token_ids),
+            engine_max_tokens=self.engine_max_tokens,
+            max_new_tokens=max_completion_tokens,
+            max_total_tokens=max_total_tokens,
+            cache=cache,
+            interaction_id=completion_id,
+        )
 
         top_p_val = 1.0 if is_omitted(top_p) else (top_p or 1.0)
         top_k_val = int(1e8) if is_omitted(top_k) or top_k is None else int(top_k)
@@ -1432,11 +1465,7 @@ class AsyncCompletionsWithReward(BaseAsyncCompletions):
             n_samples=n,
             temperature=temp,
             max_new_tokens=max_new_tokens,
-            max_tokens=_resolve_max_total_tokens(
-                prompt_len=len(prompt_token_ids),
-                max_new_tokens=max_new_tokens,
-                engine_max_tokens=self.engine_max_tokens,
-            ),
+            max_tokens=total_tokens,
             top_p=top_p_val,
             top_k=top_k_val,
             stop=stop_tokens,
@@ -1907,24 +1936,14 @@ class AsyncResponsesWithReward(BaseAsyncResponses):
         # Map sampling params
         temp = 1.0 if is_omitted(temperature) else (temperature or 0.0)
         top_p_val = 1.0 if is_omitted(top_p) else (top_p or 1.0)
-        max_new_tokens = None
-        if self.engine_max_tokens is not None:
-            max_new_tokens = self.engine_max_tokens - len(prompt_token_ids)
-            if max_new_tokens <= 0:
-                if interaction is not None and cache is not None and resp_id in cache:
-                    # Remove the interaction from cache on failure
-                    del cache[resp_id]
-                raise ContextLengthExceededError(
-                    f"len of prompt tokens {len(prompt_token_ids)} exceeds engine_max_tokens {self.engine_max_tokens}"
-                )
-        if not is_omitted(max_output_tokens):
-            if max_new_tokens is None:
-                max_new_tokens = max_output_tokens
-            else:
-                max_new_tokens = min(max_new_tokens, max_output_tokens)
-        if max_new_tokens is None:
-            max_new_tokens = 512  # Default value
-            logger.warning("max_output_tokens not specified, defaulting to 512.")
+        total_tokens, max_new_tokens = _prepare_generation_budget(
+            self.engine,
+            prompt_len=len(prompt_token_ids),
+            engine_max_tokens=self.engine_max_tokens,
+            max_new_tokens=max_output_tokens,
+            cache=cache,
+            interaction_id=resp_id,
+        )
 
         stop = kwargs.get("stop", None)
         if stop is not None and self.chat_template_type == "concat":
@@ -1940,11 +1959,7 @@ class AsyncResponsesWithReward(BaseAsyncResponses):
             n_samples=1,
             temperature=temp,
             max_new_tokens=max_new_tokens,
-            max_tokens=_resolve_max_total_tokens(
-                prompt_len=len(prompt_token_ids),
-                max_new_tokens=max_new_tokens,
-                engine_max_tokens=self.engine_max_tokens,
-            ),
+            max_tokens=total_tokens,
             top_p=top_p_val,
             stop=stop,
             greedy=temp == 0,
