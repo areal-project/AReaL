@@ -335,7 +335,7 @@ def test_qwen35_bridge_hidden_mode_preserves_visual_layout_and_gradients(
 
 @pytest.mark.parametrize(
     ("fp8", "routed_only", "alignment"),
-    [(False, False, 4), (True, True, 16), (True, False, 32)],
+    [(False, False, 4), (True, True, 16), (True, False, 4)],
 )
 def test_vision_microbatch_preparation_is_lazy_and_reusable(
     monkeypatch, fp8, routed_only, alignment
@@ -365,7 +365,7 @@ def test_vision_microbatch_preparation_is_lazy_and_reusable(
         "attention_mask": torch.ones(2, 2),
         "multi_modal_input": original_images,
     }
-    spec = MicroBatchSpec(max_tokens_per_mb=4)
+    spec = MicroBatchSpec(max_tokens_per_mb=64)
     mb_list = MicroBatchList(
         data=batch,
         mb_spec=spec,
@@ -407,6 +407,9 @@ def test_vision_microbatch_preparation_is_lazy_and_reusable(
     assert split.call_args.kwargs["seq_align_to"] == alignment
     layout = module.prepare_microbatches_for_sequence_layout
     assert layout.call_args.kwargs["seq_align_to"] == alignment
+    assert layout.call_args.kwargs["pack_align_to"] == (
+        32 if fp8 and not routed_only else None
+    )
     cat.assert_not_called()
     assert "pixel_values" not in prepared.padded_mbs[0]
     assert "multi_modal_input" not in prepared.mbs[0]
@@ -2666,3 +2669,57 @@ class TestRemovePaddingVLM:
             151936,
         )
         assert result is param
+
+
+@pytest.mark.parametrize(
+    ("tp", "cp"), [(t, c) for t in (1, 2, 4, 8) for c in (1, 2, 4, 8) if t * c <= 8]
+)
+@pytest.mark.parametrize("limit", [2560, 4096, 2559])
+def test_blockwise_model_thd_local_rows_and_mask(monkeypatch, tp, cp, limit):
+    from areal.engine import megatron_engine as module
+    from areal.engine.core.model import SequencePackingMode
+    from areal.utils.data import MicroBatchSpec, split_padded_tensor_dict_into_mb_list
+
+    engine = module.MegatronEngine.__new__(module.MegatronEngine)
+    engine.parallel_strategy = SimpleNamespace(
+        pipeline_parallel_size=1, context_parallel_size=cp, tensor_parallel_size=tp
+    )
+    engine.config = SimpleNamespace(
+        mb_spec=MicroBatchSpec(max_tokens_per_mb=limit), pad_to_maximum=False
+    )
+    engine.fp8_config = SimpleNamespace(
+        recipe="blockwise", only_routed_experts_fp8=False
+    )
+    engine.enable_fp8 = True
+    engine.bridge_cls = "mbridge"
+    engine.enable_tree_training = False
+    engine.is_vision_model = False
+    engine.sequence_packing_mode = SequencePackingMode.MODEL_THD
+    engine.logger = MagicMock()
+    monkeypatch.setattr(module.mpu, "get_data_parallel_group", lambda: None)
+    monkeypatch.setattr(
+        module,
+        "split_padded_tensor_dict_into_mb_list",
+        lambda *a, **kw: split_padded_tensor_dict_into_mb_list(
+            *a, **kw, sync_mbs=False
+        ),
+    )
+    lengths = torch.tensor([519, 521, 1501])
+    mask = torch.arange(1501)[None, :] < lengths[:, None]
+    ids = torch.arange(mask.numel()).reshape_as(mask) + 1
+    batch = engine._prepare_mb_list(
+        dict(input_ids=ids, attention_mask=mask, loss_mask=mask.clone())
+    )
+    tokens = []
+    seq_align = tp * cp * (2 if cp > 1 else 1)
+    for mb, old in zip(batch.padded_mbs, batch.old_cu_seqlens_list, strict=True):
+        cu = mb["cu_seqlens"]
+        assert cu.numel() == old.numel()
+        assert (cu.diff() % seq_align == 0).all()
+        assert (cu.diff()[:-1] - old.diff()[:-1] < seq_align).all()
+        total = int(cu[-1])
+        assert total <= limit and total % (16 * tp * cp) == 0
+        if tp > 1 and limit == 4096:
+            assert total % (128 * tp * cp) == 0
+        tokens.extend(mb["input_ids"][mb["loss_mask"].bool()].tolist())
+    assert sorted(tokens) == ids[mask].tolist()

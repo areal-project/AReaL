@@ -4154,16 +4154,37 @@ class MegatronEngine(TrainEngine):
         # parallelism while allocating micro-batches. Otherwise a group that is
         # within max_tokens_per_mb before alignment can exceed it in the forward.
         align_to_multiple_of = tp_size * cp_size * 2 if cp_size > 1 else tp_size
+        pack_align_to = None
         if self.enable_fp8:
-            # Blockwise FP8 wgrad needs a multiple of 16 tokens *after* CP
-            # partitioning. Apply this before packing to respect the MB budget.
             fp8_alignment = DEFAULT_VECTORIZED_ALIGNMENT_BYTES
             if (
                 self.fp8_config.recipe == "blockwise"
                 and not self.fp8_config.only_routed_experts_fp8
             ):
-                fp8_alignment = 16 * cp_size
-            align_to_multiple_of = math.lcm(align_to_multiple_of, fp8_alignment)
+                # TE validates local SP rows before all-gather. Blockwise wgrad
+                # also needs 16-row alignment after CP partitioning.
+                fp8_alignment = 16 * tp_size * cp_size
+                if (
+                    self.sequence_packing_mode == SequencePackingMode.MODEL_THD
+                    and not self.config.pad_to_maximum
+                ):
+                    limit = mb_spec.max_tokens_per_mb
+                    # Prefer whole 128-row SP quantization blocks when this
+                    # does not lower the configured microbatch capacity.
+                    block = 128 * tp_size * cp_size
+                    if tp_size > 1 and (limit is None or limit % block == 0):
+                        fp8_alignment = block
+                    pack_align_to = math.lcm(align_to_multiple_of, fp8_alignment)
+                    if limit is not None:
+                        budget = limit - limit % pack_align_to
+                        if not budget:
+                            raise ValueError(
+                                f"max_tokens_per_mb={limit} is smaller than the "
+                                f"FP8 pack alignment {pack_align_to}"
+                            )
+                        mb_spec = MicroBatchSpec.new(mb_spec, max_tokens_per_mb=budget)
+            if pack_align_to is None:
+                align_to_multiple_of = math.lcm(align_to_multiple_of, fp8_alignment)
         mb_list = split_padded_tensor_dict_into_mb_list(
             input_,
             mb_spec,
@@ -4184,6 +4205,7 @@ class MegatronEngine(TrainEngine):
             sequence_packing_mode=self.sequence_packing_mode,
             pad_to_maximum=self.config.pad_to_maximum,
             seq_align_to=align_to_multiple_of,
+            pack_align_to=pack_align_to,
         )
         self.logger.info(
             f"#microbatch: {len(mb_list.group_lens)}, microbatch #tokens: {mb_list.group_lens}, "

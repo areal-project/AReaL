@@ -44,6 +44,14 @@ block-FP8 layout of the destination TP ranks. Each SGLang replica loads the init
 checkpoint at startup and receives subsequent policy versions through the AWEX colocated
 writer and reader.
 
+The Megatron actor publishes TP-local attention and dense projections. The vision
+encoder and projector are replicated. Shared experts use attention TP and routed experts
+use expert TP. Each expert is quantized on its destination grid, since a 1280-wide FFN
+split across eight ranks has 160 entries per shard and crosses 128-wide FP8 blocks. When
+an inference shard spans source shards, or expert TP differs from attention TP, the
+converter gathers the affected components within their own group before quantizing.
+SGLang still requires pure TP for experts (`ep_size=1`).
+
 Ling readers pack adjacent expert weights and scales into aligned byte buffers. This
 preserves FIFO order while combining interleaved FP8 and FP32 tensors.
 `AWEX_EXPERT_PACK_OPS` and `AWEX_EXPERT_PACK_MB` bound each packet, with the AWEX
@@ -118,6 +126,13 @@ per-sequence offsets in packed RoPE with `apply_rope_fusion=False`. The Ling MLA
 preserves the released Q/K head dimension of 192 and V head dimension of 128 when
 calling fused attention. Padding V to 192 in the generic MLA path is incompatible with
 the installed cuDNN THD kernel.
+
+For blockwise FP8 with `only_routed_experts_fp8=false`, the model-owned THD path aligns
+each sample for the CP zigzag split and pads the final sample to align the whole pack
+for TE. The pack budget includes the masked tail. Each SP rank gets a multiple of 16
+rows, or a multiple of 128 when SP is enabled and the configured limit accommodates
+complete blocks. For example, with TP4 and CP2 a 2560-token budget leaves 320 rows per
+rank. Ling requires the attention head count to be divisible by TP times CP.
 
 The GPU regression compares CP1 and CP2 logits, loss and parameter gradients with
 activation recomputation. It includes two images, different sequence lengths, image

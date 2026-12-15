@@ -53,22 +53,76 @@ def _tensor_axis(name):
     return None
 
 
-def register(*, engine=None):
+_VOCAB = ("model.word_embeddings.weight", "lm_head.weight")
+
+
+def _expert_shards(name: str, tp: int, etp: int, infer_tp: int) -> int:
+    """Number of published shards per expert, after any required gather."""
+    routed = ".experts." in name
+    size = etp if routed else tp
+    # AWEX groups EP_TP shards by expert rank but computes offsets in TP
+    # rank order. Different TP and ETP groups need a common full view.
+    if routed and etp != tp:
+        return 1
+    # A destination block must never be quantized from two partial sources.
+    return size if infer_tp % size == 0 else 1
+
+
+def _gather_components(
+    tensors: list[torch.Tensor], size: int, *, routed: bool, axis: int
+) -> list[torch.Tensor]:
+    """Gather a single projection within its TP group, never across experts."""
+    import torch.distributed as dist
+    from megatron.core import parallel_state as mpu
+
+    group = (
+        mpu.get_expert_tensor_parallel_group()
+        if routed
+        else mpu.get_tensor_model_parallel_group()
+    )
+    if group is None or dist.get_world_size(group) != size:
+        raise RuntimeError("Ling AWEX tensor-parallel group size mismatch")
+    result = []
+    for tensor in tensors:
+        local = tensor.detach().contiguous()
+        parts = [torch.empty_like(local) for _ in range(size)]
+        dist.all_gather(parts, local, group=group)
+        result.append(torch.cat(parts, dim=axis))
+    return result
+
+
+def register(*, engine=None, infer_tp: int = 1):
     from awex.models.registry import ModelRegistry
     from awex.sharding.param_sharding import ShardingStrategy, ShardingType
 
     class Sharding(ShardingStrategy):
         def get_sharding_strategy(self, parameter_name, **kwargs):
             axis = _tensor_axis(parameter_name)
-            if self.engine_name == "mcore" or axis is None or self.tp_size == 1:
+            size = self.tp_size
+            kind = ShardingType.TP_SHARDING
+            if self.engine_name == "mcore":
+                # The HF vision encoder is replicated, unlike SGLang's ViT.
+                if parameter_name.startswith("model.visual.") or (
+                    parameter_name in _VOCAB and padded_vocab
+                ):
+                    axis = None
+                elif _expert_weight(parameter_name):
+                    size = _expert_shards(
+                        parameter_name, self.tp_size, self.ep_tp_size, infer_tp
+                    )
+                    if ".experts." in parameter_name:
+                        kind = ShardingType.EP_TP_SHARDING
+            if axis is None or size == 1:
                 return ShardingType.NO_SHARDING, 0, 1
-            return ShardingType.TP_SHARDING, axis, self.tp_size
+            return kind, axis, size
 
     entry = dict(
         model_name=ARCH, sharding_strategy=Sharding, sglang_converter=RolloutConverter
     )
+    padded_vocab = False
     if engine is not None:
         bridge = engine.bridge
+        padded_vocab = bridge.padded_vocab_size != bridge.vocab_size
         models = (
             engine.model if isinstance(engine.model, list | tuple) else [engine.model]
         )
@@ -76,10 +130,12 @@ def register(*, engine=None):
 
         class BoundActorConverter(ActorConverter):
             def __init__(self, hf_config, rank_info, infer_conf, tf_config=None):
-                if rank_info.tp_size != 1 or rank_info.ep_tp_size != 1:
+                if infer_conf["infer_atten_tp_size"] != infer_tp:
                     raise ValueError(
-                        "Ling AWEX currently requires Megatron TP1 and expert TP1"
+                        "Ling AWEX inference TP changed after registration"
                     )
+                self.train_tp = rank_info.tp_size
+                self.expert_tp = rank_info.ep_tp_size
                 self.bridge = bridge
                 self.maps = maps
                 self.tp = infer_conf["infer_atten_tp_size"]
@@ -89,13 +145,38 @@ def register(*, engine=None):
 
 
 class ActorConverter:
+    tp = 1
+    train_tp = 1
+    expert_tp = 1
+
     def convert_param(self, name, parameter, vp_stage=None):
         while name.startswith("module."):
             name = name.removeprefix("module.")
         global_name = self.maps[vp_stage or 0][name]
+        if self.train_tp > 1 and global_name in (
+            "embedding.word_embeddings.weight",
+            "output_layer.weight",
+        ):
+            # mbridge trims padding on the global vocabulary, not per TP rank.
+            if self.bridge.padded_vocab_size == self.bridge.vocab_size:
+                (key,) = self.bridge._weight_name_mapping_mcore_to_hf(global_name)
+                return [(key, parameter)]
+            (parameter,) = _gather_components(
+                [parameter], self.train_tp, routed=False, axis=0
+            )
         names, tensors = self.bridge._weight_to_hf_format(global_name, parameter)
-        if _expert_weight(names[0]) and names[0] in self.bridge._fp8_weight_names:
-            return self._pack_expert(names, tensors)
+        key = names[0]
+        if _expert_weight(key):
+            routed = ".experts." in key
+            size = self.expert_tp if routed else self.train_tp
+            published = _expert_shards(key, self.train_tp, self.expert_tp, self.tp)
+            if published != size:
+                # Gather gate and up independently, preserving their order.
+                tensors = _gather_components(
+                    tensors, size, routed=routed, axis=_tensor_axis(key)
+                )
+            if key in self.bridge._fp8_weight_names:
+                return self._pack_expert(names, tensors, published)
         names, tensors = self.bridge.quantize_hf_weights(names, tensors)
         result = []
         for key, tensor in zip(names, tensors, strict=True):
@@ -125,7 +206,7 @@ class ActorConverter:
                         )
         return result
 
-    def _pack_expert(self, names, tensors):
+    def _pack_expert(self, names, tensors, published: int = 1):
         from areal.engine.megatron_utils.fp8.kernels import blockwise_cast_to_fp8_triton
 
         # TP8 cuts the 1280-wide intermediate dimension at 160 entries, inside
@@ -133,7 +214,10 @@ class ActorConverter:
         gate_up = names[0].endswith(".gate_proj.weight")
         axis = 0 if gate_up else 1
         key = names[0].replace(".gate_proj.", ".gate_up_proj.")
-        pieces = [tensor.chunk(self.tp, dim=axis) for tensor in tensors]
+        destinations = self.tp // published
+        if any(t.shape[axis] % destinations for t in tensors):
+            raise ValueError(f"Uneven Ling expert shards for {key} at TP{self.tp}")
+        pieces = [tensor.chunk(destinations, dim=axis) for tensor in tensors]
         weights, scales = [], []
         for local in zip(*pieces, strict=True):
             shard = torch.cat(local, dim=0) if gate_up else local[0]
@@ -271,6 +355,23 @@ def validate_metadata(actor, rollout):
         if len(out) != len(parameters):
             raise ValueError("Duplicate Ling AWEX transfer names")
         return out
+
+    # The global shape alone does not detect overlapping slices or a wrong
+    # scale offset. AWEX uses contiguous one-axis shards for each TP replica.
+    for parameter in actor:
+        for replica in parameter.replicas:
+            if len(replica.shards) < 2:
+                continue
+            axis = replica.shards[0].sharding_dim
+            cursor = 0
+            for shard in replica.shards:
+                if shard.sharding_dim != axis or shard.global_offset[axis] != cursor:
+                    raise ValueError(
+                        f"Non-contiguous Ling TP shards for {parameter.name}"
+                    )
+                cursor += shard.shape[axis]
+            if cursor != parameter.global_shape[axis]:
+                raise ValueError(f"Incomplete Ling TP shards for {parameter.name}")
 
     src, dst = inventory(actor), inventory(rollout)
     missing = dst.keys() - src.keys()
