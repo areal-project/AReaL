@@ -100,6 +100,14 @@ python -c 'import os; from areal.engine.sglang_model_patches import apply_model_
 Ship the resulting SGLang package read-only; startup validates both files and does not
 write again. Keep the AReaL processor package importable in SGLang's tokenizer workers.
 
+### Proxy image feature cache
+
+With SGLang alignment enabled, the proxy automatically reuses CPU `pixel_values` and
+`image_grid_thw` across turns with either compression policy when a rollout group shares
+a processor cache and uses the supported Qwen3-VL torchvision backend. The 128 MiB limit
+per group per proxy process covers only tensors retained by the per-image LRU.
+Full-prompt entries and temporary tensors consume additional memory.
+
 ## Relationship with RolloutWorkflow
 
 Agent workflows are not a separate abstraction—they are automatically wrapped into

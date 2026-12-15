@@ -76,6 +76,12 @@ python -c 'import os; from areal.engine.sglang_model_patches import apply_model_
 
 将处理后的 SGLang 包打入只读镜像；启动时会校验两个文件，不会再次写入。同时需确保 SGLang 的 tokenizer worker 能导入 AReaL 处理器包。
 
+### Proxy 图片特征缓存
+
+启用 SGLang 对齐后，如果 rollout group 共享处理器缓存且使用受支持的 Qwen3-VL torchvision 后端，无论是否压缩，Proxy
+都会自动跨轮次复用 CPU 上的 `pixel_values` 和 `image_grid_thw`。每个 Proxy 进程中每组的 128 MiB 上限只涵盖逐图 LRU
+保留的张量。完整 prompt 缓存和临时张量另外占用内存。
+
 ## 与 RolloutWorkflow 的关系
 
 代理工作流不是单独的抽象——它们通过 `OpenAIProxyWorkflow` 自动包装为 `RolloutWorkflow`：
