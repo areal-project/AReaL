@@ -196,6 +196,7 @@ def _process_multimodal_prompt(
     chat_template_kwargs: dict[str, Any],
     *,
     align_sglang_images: bool = False,
+    image_pixel_bounds: dict[str, int] | None = None,
     processor_cache: ProcessorCallCache | None = None,
 ) -> _PreparedPrompt:
     """Build prompt tokens and vision tensors from inline base64 images only.
@@ -210,7 +211,11 @@ def _process_multimodal_prompt(
     from PIL import Image
     from transformers.image_utils import load_image
 
-    image_kwargs = sglang_qwen_image_kwargs(processor) if align_sglang_images else None
+    image_kwargs = (
+        sglang_qwen_image_kwargs(processor, pixel_bounds=image_pixel_bounds)
+        if align_sglang_images
+        else None
+    )
 
     def decode_image(encoded_image: str):
         match = _DATA_URI_RE.match(encoded_image)
@@ -245,6 +250,7 @@ def _process_multimodal_prompt(
             [lambda encoded=encoded: decode_image(encoded) for encoded in image_data],
             cache=processor_cache,
             image_keys=image_data,
+            pixel_bounds=image_pixel_bounds,
         )
         if aligned_images is None:
             images = [decode_image(encoded) for encoded in image_data]
@@ -923,6 +929,7 @@ async def _prepare_prompt(
     require_multimodal_processor: bool = False,
     processor_cache: ProcessorCallCache | None = None,
     align_sglang_images: bool = False,
+    image_pixel_bounds: dict[str, int] | None = None,
 ) -> _PreparedPrompt:
     """Prepare text or multimodal prompt data for one agent interaction."""
     chat_template_kwargs = extra_body.get("chat_template_kwargs", {})
@@ -946,6 +953,7 @@ async def _prepare_prompt(
                 tools,
                 chat_template_kwargs,
                 align_sglang_images=align_sglang_images,
+                image_pixel_bounds=image_pixel_bounds,
                 processor_cache=processor_cache,
             )
             if processor_cache is not None:
@@ -961,6 +969,7 @@ async def _prepare_prompt(
                 "openai_multimodal",
                 align_sglang_images,
                 (
+                    image_pixel_bounds,
                     os.environ.get("SGLANG_VLM_QWEN_LIMIT_PIXEL", "false"),
                     os.environ.get("SGLANG_RESIZE_RESAMPLE", ""),
                 )
@@ -1324,6 +1333,7 @@ class AsyncCompletionsWithReward(BaseAsyncCompletions):
             require_multimodal_processor=self.require_multimodal_processor,
             processor_cache=processor_cache,
             align_sglang_images=_is_sglang_backend(self.engine),
+            image_pixel_bounds=getattr(self.engine, "image_pixel_bounds", None),
         )
         prompt_token_ids = prepared_prompt.input_ids
         if interaction is not None and self.processor is not None:
@@ -1863,6 +1873,7 @@ class AsyncResponsesWithReward(BaseAsyncResponses):
             require_multimodal_processor=self.require_multimodal_processor,
             processor_cache=processor_cache,
             align_sglang_images=_is_sglang_backend(self.engine),
+            image_pixel_bounds=getattr(self.engine, "image_pixel_bounds", None),
         )
         prompt_token_ids = prepared_prompt.input_ids
         if self.processor is not None:

@@ -744,8 +744,22 @@ class RemoteSGLangEngine(InferenceEngine):
         Configuration for the inference engine
     """
 
-    def __init__(self, config: InferenceEngineConfig):
+    def __init__(
+        self,
+        config: InferenceEngineConfig,
+        *,
+        mm_process_config: str | dict[str, Any] | None = None,
+    ):
         self.config = config
+        # SGLangConfig.build_args serializes the mapping for its CLI.
+        if isinstance(mm_process_config, str):
+            mm_process_config = json.loads(mm_process_config)
+        image = (mm_process_config or {}).get("image") or {}
+        self.image_pixel_bounds = {
+            key: image[key]
+            for key in ("min_pixels", "max_pixels")
+            if image.get(key) is not None
+        }
         # Pure composition - create internal engine with SGLang backend
         self._engine = RemoteInfEngine(config, SGLangBackend())
 
