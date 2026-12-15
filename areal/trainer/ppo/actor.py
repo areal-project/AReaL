@@ -434,9 +434,11 @@ class PPOActor:
             raise RuntimeError("Pure MOPD distillation requires teacher targets")
         data["input_token_loss_mask"] = data["loss_mask"].bool()
         loss_mask = torch.roll(data["loss_mask"].float(), shifts=-1, dims=-1)
-        behavior_logp = torch.roll(data["logprobs"], shifts=-1, dims=-1)
-        data["mopd_behavior_logprobs"] = (behavior_logp * loss_mask).detach()
-        data["logprobs"] = behavior_logp * loss_mask
+        behavior_logp = torch.where(
+            loss_mask.bool(), torch.roll(data["logprobs"], shifts=-1, dims=-1), 0.0
+        )
+        data["mopd_behavior_logprobs"] = behavior_logp.detach()
+        data["logprobs"] = behavior_logp
         data["loss_mask"] = loss_mask
         return data
 
@@ -450,6 +452,7 @@ class PPOActor:
         gvpo_zero_penalty: float = 0.4,
         gvpo_zero_eps: float = 1e-6,
     ) -> dict[str, Any]:
+        task_rewards = data["rewards"]
         result = self.advantage_fn(
             AdvantageInputs(
                 data=data,
@@ -461,9 +464,14 @@ class PPOActor:
                     "zero_penalty": gvpo_zero_penalty,
                     "zero_eps": gvpo_zero_eps,
                 },
+                reduce_group=getattr(self.engine, "data_parallel_group", None),
             )
         )
-        data.update(validate_advantage_result(result, data))
+        updates = validate_advantage_result(result, data)
+        # Training diagnostics use task scores even when the loss uses shaped rewards.
+        if result.rewards is not task_rewards and data.get("original_rewards") is None:
+            updates["original_rewards"] = task_rewards
+        data.update(updates)
         if self.config.use_score_centering:
             for key in ("sampler_head_ids", "sampler_head_logprobs"):
                 if key not in data:
@@ -1137,6 +1145,10 @@ def grpo_loss_fn(
         raise ValueError(
             "teacher_logp and mopd_teacher_logp_sum cannot both be provided"
         )
+    if teacher_logp is not None:
+        teacher_logp = torch.where(
+            loss_mask.bool(), teacher_logp.detach(), logprobs.detach()
+        )
     if mopd_teacher_logp_sum is not None:
         teacher_weight_sum = input_data.get("mopd_teacher_weight_sum")
         if mopd_loss_config is None:
@@ -1232,7 +1244,7 @@ def grpo_loss_fn(
     if "behave_imp_weight" in stat:
         if rejection_sampling is not None and rejection_sampling.action == "mask":
             # Compare the same forward on the tokens entering and surviving rejection.
-            prox_behave_diff = (prox_logp.detach().float() - old_logp.float()).abs()
+            prox_behave_diff = (stat["prox_logp"].float() - old_logp.float()).abs()
             stats_tracker.stat_compact(
                 loss_mask,
                 ReduceType.AVG_MIN_MAX,

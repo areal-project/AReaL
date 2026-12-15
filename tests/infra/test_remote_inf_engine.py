@@ -1,12 +1,22 @@
 from __future__ import annotations
 
+import re
 import subprocess
+from types import SimpleNamespace
 from unittest import mock
 
 import pytest
 
+from tests.test_remote_inf_engine_r3 import (
+    _make_engine,
+    _make_request,
+    _make_sglang_response,
+)
+
 from areal.api.cli_args import InferenceEngineConfig
+from areal.infra import remote_inf_engine
 from areal.infra.remote_inf_engine import RemoteInfEngine
+from areal.utils.session_request_ids import SessionRequestIds
 
 
 def test_wait_for_server_dead_process_raises_runtime_error_with_returncode():
@@ -48,3 +58,81 @@ def test_launch_server_shuts_down_the_server_on_any_launch_failure(failure):
 
     shutdown.assert_called_once()
     assert engine.local_server_processes == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("routed", [False, True])
+async def test_agenerate_correlates_only_issued_physical_sends(monkeypatch, routed):
+    """Exercise the real retry/resubmit loops with an in-memory HTTP transport."""
+    engine = _make_engine(return_routed_experts=False)
+    ids = SessionRequestIds()
+    callback = mock.Mock()
+    ids.set_server_timing_callback(callback)
+    dispatch_log = mock.Mock()
+    monkeypatch.setattr(remote_inf_engine.logger, "debug", dispatch_log)
+    sends = []
+
+    def send(url, *, json, timeout):
+        rid = json["rid"]
+        sends.append((rid, url))
+        if not routed and len(sends) == 1:
+            raise TimeoutError()
+        index = len(sends) if routed else len(sends) - 1
+        result = _make_sglang_response([(-0.5, 10)], "stop" if index == 4 else "abort")
+        # Neither a prefix, an extended RID, nor the old textual format is a match.
+        result["meta_info"].update(
+            id=[rid[:16], rid + "0", f"{ids.session_uuid}:1.3", rid][index - 1],
+            e2e_latency=0.5,
+        )
+        response = mock.MagicMock(status=200, content_type="application/json")
+        response.json = mock.AsyncMock(return_value=result)
+        response.__aenter__.return_value = response
+        return response
+
+    async def request(method, url, *, json, timeout, allow_redirects):
+        assert not allow_redirects
+        return send(url, json=json, timeout=timeout)
+
+    session = mock.Mock()
+    session.post.side_effect = send
+    session.request = mock.AsyncMock(side_effect=request)
+    monkeypatch.setattr(
+        remote_inf_engine.workflow_context,
+        "get_aiohttp_session",
+        mock.AsyncMock(return_value=session),
+    )
+
+    async def execute(session, session_id, generate):
+        backend = f"lease-{len(sends) + 1}"
+        result, _ = await generate(
+            SimpleNamespace(backend_addr=backend, weight_version=0)
+        )
+        return result, 0
+
+    if routed:
+        engine.route_client = SimpleNamespace(execute=execute)
+    with ids.activate():
+        response = await engine.agenerate(_make_request())
+
+    assert len(sends) == (4 if routed else 5)
+    assert len({rid for rid, _ in sends}) == len(sends)
+    for attempt, (rid, url) in enumerate(sends, 1):
+        assert re.fullmatch(r"[0-9a-f]{32}", rid)
+        backend = f"lease-{attempt}" if routed else engine.addresses[0]
+        assert url == f"http://{backend}/generate"
+        assert any(
+            args[1:] == (rid, ids.session_uuid, 1, attempt, backend)
+            for args, _ in dispatch_log.call_args_list
+        )
+    (timing,) = response.sglang_server_timings
+    rid, latency, at, index, attempt, backend = timing
+    assert (rid, latency, index, attempt, backend) == (
+        sends[-1][0],
+        0.5,
+        1,
+        len(sends),
+        "lease-4" if routed else engine.addresses[0],
+    )
+    callback.assert_called_once_with(
+        rid, latency, at, call_index=index, attempt=attempt, backend=backend
+    )

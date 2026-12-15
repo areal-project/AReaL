@@ -2,12 +2,14 @@
 """Optional workflow policy for replaying a logical rollout group."""
 
 import asyncio
+import errno
 import json
+import time
 from abc import ABC, abstractmethod
 from collections.abc import Awaitable, Callable
 from contextlib import AbstractContextManager, ExitStack
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeVar
 
 from areal.utils.dynamic_import import import_from_string
 
@@ -63,6 +65,20 @@ def group_recovery_for(workflow: object) -> GroupRecoveryPolicy | None:
 # Controller-only workflow kwarg. The worker receives its normal constructor kwargs.
 CALLBACK_CLOCK = "_areal_callback_clock"
 
+T = TypeVar("T")
+
+
+def retry_stale_recovery_io(operation: Callable[[], T]) -> T:
+    """Reopen an atomically replaced file after a transient shared-FS ESTALE."""
+    for delay in (0.02, 0.04, 0.08):
+        try:
+            return operation()
+        except OSError as exc:
+            if exc.errno != errno.ESTALE:
+                raise
+            time.sleep(delay)
+    return operation()
+
 
 def replay_progress_path(clock: str, task_id: int, is_eval: bool) -> Path:
     return Path(clock).with_name(f"replay-{'eval' if is_eval else 'train'}-{task_id}")
@@ -71,9 +87,9 @@ def replay_progress_path(clock: str, task_id: int, is_eval: bool) -> Path:
 def recovery_clock(path: str, progress_path: Path) -> tuple[int, bool, int]:
     """Read the atomically published generation and outage flag."""
     try:
-        state = json.loads(Path(path).read_text())
+        state = json.loads(retry_stale_recovery_io(Path(path).read_text))
         try:
-            progress = progress_path.stat().st_mtime_ns
+            progress = retry_stale_recovery_io(progress_path.stat).st_mtime_ns
         except FileNotFoundError:
             progress = 0
         return state["generation"], state["paused"], progress

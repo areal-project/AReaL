@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 import asyncio
+import errno
 from collections import Counter
+from pathlib import Path
 from unittest.mock import AsyncMock, Mock
 
 import httpx
@@ -16,6 +18,34 @@ from areal.infra import workflow_context
 from areal.infra.remote_inf_engine import GroupedRolloutWorkflow
 from areal.infra.workflow_context import WorkflowContext
 from areal.infra.workflow_executor import WorkflowContractError
+
+
+def test_arena_recovery_reads_replaced_state_after_stale_handle(tmp_path, monkeypatch):
+    recovery = ArenaRecovery(tmp_path, Mock())
+    recovery.publish(2, 3.0)
+    real_read = Path.read_text
+    stale_attempts = 0
+
+    def read(path, *args, **kwargs):
+        nonlocal stale_attempts
+        if path == tmp_path / "state" and stale_attempts < 2:
+            stale_attempts += 1
+            raise OSError(errno.ESTALE, "stale recovery file")
+        return real_read(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", read)
+    assert recovery.state()[:2] == (2, 3.0)
+    assert stale_attempts == 2
+
+
+def test_arena_recovery_preserves_nontransient_io_error(tmp_path, monkeypatch):
+    recovery = ArenaRecovery(tmp_path, Mock())
+    read = Mock(side_effect=OSError(errno.EACCES, "permission denied"))
+    monkeypatch.setattr(Path, "read_text", read)
+    with pytest.raises(OSError) as raised:
+        recovery.state()
+    assert raised.value.errno == errno.EACCES
+    read.assert_called_once()
 
 
 class Session:
@@ -59,6 +89,7 @@ def build(tmp_path, monkeypatch):
         # Bound the receipt wait for the simulated, unresponsive launch POST.
         agent.client.timeout = 0.1
         agent.group_recovery.interval = 0.005
+        agent.group_recovery.confirmation_delay = 0.01
         agent.group_recovery.max_backoff = 0.01
         agent.persist_episode_result = AsyncMock()
         agent.record_group_metrics = lambda *args: None
@@ -192,6 +223,7 @@ async def test_probe_credential_failure_and_stop(tmp_path):
     client = AsyncMock(spec=ArenaOpenAPIClient)
     guard = ArenaRecovery(tmp_path, client)
     guard.interval = 0.01
+    guard.confirmation_delay = 0.01
     client.probe_stream.return_value = False
     assert not await guard.diagnose({"stream_id": "s"})
     task = asyncio.create_task(guard.wait_ready({"stream_id": "s"}))
@@ -233,6 +265,21 @@ async def test_poll_404_three_gets_one_launch_one_owned_cancel():
         "/openapi/v1/tasks/task/result": 3,
         "/openapi/v1/jobs/job/cancel": 1,
     }
+
+
+@pytest.mark.asyncio
+async def test_stream_detail_probe_can_wait_for_statistics(monkeypatch):
+    def stream_info(request):
+        assert request.url.path == "/openapi/v1/streams/s"
+        assert request.extensions["timeout"]["read"] == 15.0
+        return httpx.Response(200, json={"stream_id": "s", "status": "ACTIVE"})
+
+    cli = ArenaOpenAPIClient("https://arena.invalid", "test")
+    async with httpx.AsyncClient(transport=httpx.MockTransport(stream_info)) as http:
+        monkeypatch.setattr(
+            workflow_context, "get_httpx_client", AsyncMock(return_value=http)
+        )
+        assert await cli.probe_stream("s")
 
 
 @pytest.mark.asyncio
@@ -284,12 +331,13 @@ async def test_two_workers_share_outage_and_one_probe(tmp_path):
     for guard in guards:
         guard.client.probe_stream.side_effect = probe
         guard.interval = guard.max_backoff = 0.005
+        guard.confirmation_delay = 0.01
     data = {"stream_id": "s"}
     assert await asyncio.gather(*(g.diagnose(data) for g in guards)) == [False, False]
-    assert probes == 1
+    assert probes == 2
     healthy = True
     assert await asyncio.gather(*(g.wait_ready(data) for g in guards)) == [1, 1]
-    assert probes == 2
+    assert probes == 3
 
 
 @pytest.mark.asyncio
@@ -321,16 +369,59 @@ async def test_cancel_inflight_group_drains_slots_without_retry(build):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("result_route", [False, True])
+async def test_transient_probe_leaves_inflight_group_in_its_generation(
+    tmp_path, result_route
+):
+    client = AsyncMock(spec=ArenaOpenAPIClient)
+    guard = ArenaRecovery(tmp_path, client)
+    guard.interval = guard.confirmation_delay = 0.01
+    started = asyncio.Event()
+    finish = asyncio.Event()
+    attempt = AsyncMock()
+
+    async def group(attempt_id):
+        await attempt(attempt_id)
+        started.set()
+        await finish.wait()
+        return "original group"
+
+    if result_route:
+        client.probe_stream.return_value = True
+        client.probe_known_result.side_effect = [False, True]
+    else:
+        client.probe_stream.side_effect = [False, True]
+
+    task = asyncio.create_task(guard.run_group({"stream_id": "s"}, group))
+    try:
+        await asyncio.wait_for(started.wait(), 1)
+        assert await guard.diagnose(
+            {"stream_id": "s"}, reference="known" if result_route else ""
+        )
+        assert guard.state()[:2] == (0, 0)
+        finish.set()
+        assert await asyncio.wait_for(task, 1) == "original group"
+    finally:
+        if not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+    attempt.assert_awaited_once()
+    assert client.probe_stream.await_count == 2
+    assert client.probe_known_result.await_count == (2 if result_route else 0)
+
+
+@pytest.mark.asyncio
 async def test_other_inflight_group_is_fenced_on_shared_service_outage(tmp_path):
     from examples.swe.arena_recovery import ArenaUnavailable
 
-    probes = AsyncMock(side_effect=[False, True])
+    probes = AsyncMock(side_effect=[False, False, True])
     guards = [
         ArenaRecovery(tmp_path, AsyncMock(spec=ArenaOpenAPIClient)) for _ in range(2)
     ]
     for guard in guards:
         guard.client.probe_stream = probes
         guard.interval = guard.max_backoff = 0.01
+        guard.confirmation_delay = 0.01
     data = {"stream_id": "s"}
     other_started = asyncio.Event()
     drained = asyncio.Event()
@@ -363,7 +454,7 @@ async def test_other_inflight_group_is_fenced_on_shared_service_outage(tmp_path)
     )
     assert result == ["prompt-1", "prompt-2"]
     assert [len(set(ids)) for ids in attempts] == [2, 2]
-    assert probes.await_count == 2
+    assert probes.await_count == 3
 
 
 @pytest.mark.asyncio
@@ -482,7 +573,8 @@ async def test_global_404_then_recovery_replays_once(build):
         path = req.url.path
         if path == "/openapi/v1/streams":
             calls["control"] += 1
-            healthy = True
+            # Keep the global route unavailable through both confirmation probes.
+            healthy = calls["control"] == 2
             return httpx.Response(404)
         if path.endswith("/streams/s"):
             return (
@@ -501,7 +593,7 @@ async def test_global_404_then_recovery_replays_once(build):
     async with httpx.AsyncClient(transport=httpx.MockTransport(api)) as http:
         group = build(http)
         out = await asyncio.wait_for(group.arun_episode(None, {"stream_id": "s"}), 5)
-        assert len(out) == 12 and calls.pop("control") == 1
+        assert len(out) == 12 and calls.pop("control") == 2
         assert Counter(calls.values()) == {3: 12, 1: 12}
 
 
@@ -577,7 +669,7 @@ async def test_result_route_outage_while_stream_is_healthy(tmp_path, monkeypatch
         assert req.url.path.endswith("/tasks/known/result")
         return (
             httpx.Response(404)
-            if calls[req.url.path] == 1
+            if calls[req.url.path] <= 2
             else httpx.Response(
                 200, json={"task_id": "known", "status": "DONE", "score": 0}
             )
@@ -591,6 +683,7 @@ async def test_result_route_outage_while_stream_is_healthy(tmp_path, monkeypatch
             tmp_path, ArenaOpenAPIClient("https://arena.invalid", "test")
         )
         guard.interval = 0.005
+        guard.confirmation_delay = 0.01
         guard.client.last_readable_result = "known"
         assert not await guard.diagnose({"stream_id": "s"}, reference="known")
         # Another worker can own the recovery probe.
@@ -599,7 +692,7 @@ async def test_result_route_outage_while_stream_is_healthy(tmp_path, monkeypatch
         )
         other.interval = 0.005
         assert await other.wait_ready({"stream_id": "s"}) == 1
-        assert set(calls.values()) == {2}
+        assert set(calls.values()) == {3}
 
 
 def test_recovery_directory_ownership(tmp_path):
@@ -633,13 +726,13 @@ async def test_launch_route_wide_404_probes_method_without_relaunch(build):
             probes += 1
             return (
                 httpx.Response(404)
-                if probes == 1
+                if probes <= 2
                 else httpx.Response(405, headers={"Allow": "POST"})
             )
         attempts[workflow_context.get().attempt_id] += 1
         return (
             httpx.Response(404, text="404 page not found")
-            if probes < 2
+            if probes < 3
             else httpx.Response(200, json={"status": "DONE", "score": 1})
         )
 
@@ -657,7 +750,7 @@ async def test_launch_route_wide_404_probes_method_without_relaunch(build):
 
         group.workflow._run_agent = actual_launch
         out = await asyncio.wait_for(group.arun_episode(None, {"stream_id": "s"}), 5)
-        assert len(out) == 12 and list(attempts.values()) == [36, 12] and probes == 2
+        assert len(out) == 12 and list(attempts.values()) == [36, 12] and probes == 3
 
 
 @pytest.mark.parametrize("as_string", [True, False])
