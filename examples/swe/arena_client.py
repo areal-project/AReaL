@@ -1082,6 +1082,12 @@ class ArenaOpenAPIClient:
                 type(exc).__name__,
             )
 
+    @property
+    def probe_timeout(self) -> float:
+        # Repeated timed-out probes retire in-flight rollout groups.
+        # Allow for the authenticated gateway's multi-second tail latency.
+        return min(self.timeout, 30.0)
+
     async def probe_stream(self, stream_id: str) -> bool:
         from areal.infra.workflow_context import get_httpx_client
         from areal.infra.workflow_executor import WorkflowContractError
@@ -1094,11 +1100,10 @@ class ArenaOpenAPIClient:
         url = f"{self.base_url}/openapi/v1/streams/{quote(stream_id, safe='')}"
         # The stream-detail API also computes statistics. Allow it to finish
         # without treating a slow detail read as a stream outage.
-        probe_timeout = 15.0
         try:
-            async with asyncio.timeout(probe_timeout):
+            async with asyncio.timeout(self.probe_timeout):
                 response = await client.get(
-                    url, headers=self._headers, timeout=probe_timeout
+                    url, headers=self._headers, timeout=self.probe_timeout
                 )
         except TimeoutError:
             return False
@@ -1119,7 +1124,7 @@ class ArenaOpenAPIClient:
                     f"{self.base_url}/openapi/v1/streams",
                     params={"limit": 1},
                     headers=self._headers,
-                    timeout=5.0,
+                    timeout=self.probe_timeout,
                 )
             except httpx.TransportError:
                 return False
@@ -1161,7 +1166,10 @@ class ArenaOpenAPIClient:
         client = await get_httpx_client()
         try:
             response = await client.request(
-                "OPTIONS", self.base_url + path, headers=self._headers, timeout=5
+                "OPTIONS",
+                self.base_url + path,
+                headers=self._headers,
+                timeout=self.probe_timeout,
             )
         except httpx.TransportError:
             return False
@@ -1186,7 +1194,9 @@ class ArenaOpenAPIClient:
         client = await get_httpx_client()
         url = f"{self.base_url}/openapi/v1/tasks/{quote(task_id, safe='')}/result"
         try:
-            response = await client.get(url, headers=self._headers, timeout=5.0)
+            response = await client.get(
+                url, headers=self._headers, timeout=self.probe_timeout
+            )
         except httpx.TransportError:
             return False
         if response.status_code == 404 or _is_retryable_response(response, "GET"):

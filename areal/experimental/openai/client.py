@@ -944,6 +944,17 @@ def _concat_prompt_token_ids_with_parent(
         # Locate the new messages using canonical template boundaries, rather
         # than raw sampled EOS counts. Multiple sampled stop tokens must not
         # consume a later message's boundary, including in subsequent turns.
+        # Cached interactions retain OpenAI image_url parts for transport.
+        # Canonical EOS boundaries must use the tokenizer's image placeholders.
+        if any(
+            isinstance(message.get("content"), list)
+            and any(
+                isinstance(part, dict) and part.get("type") == "image_url"
+                for part in message["content"]
+            )
+            for message in all_message_list
+        ):
+            _, all_message_list, _ = _extract_images_from_messages(all_message_list)
         parent_template_tokens = apply_chat_template(
             tokenizer,
             _parse_tool_call_arguments(all_message_list),
