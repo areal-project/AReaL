@@ -1986,6 +1986,7 @@ async def test_proxy_start_inherits_current_weight_version(version):
     controller._worker_role = "rollout"
     controller.inf_engine = MockInferenceEngine
     controller.config = create_test_config()
+    controller._proxy_engine_kwargs = {}
     controller.server_infos = [SimpleNamespace(host="127.0.0.1", port=9000)]
     controller.proxy_addrs = []
     controller.scheduler = Mock()
@@ -2009,3 +2010,42 @@ async def test_proxy_start_inherits_current_weight_version(version):
     )
     await controller._async_start_proxy()
     controller._proxy_collective_rpc_async.assert_awaited_once()
+
+
+@pytest.mark.parametrize("as_json", [True, False])
+@pytest.mark.parametrize(
+    ("image", "expected"),
+    [
+        ({"max_pixels": 524288}, {"max_pixels": 524288}),
+        ({"min_pixels": None, "max_pixels": 524288}, {"max_pixels": 524288}),
+        ({"min_pixels": 4096, "max_pixels": None}, {"min_pixels": 4096}),
+        ({"min_pixels": None, "max_pixels": None}, {}),
+        ({"max_pixels": 0}, {"max_pixels": 0}),
+    ],
+)
+def test_proxy_receives_server_image_pixel_bounds(as_json, image, expected):
+    import json
+    from unittest.mock import AsyncMock
+
+    from areal.engine.sglang_remote import RemoteSGLangEngine
+
+    config = create_test_config(backend="sglang:d1")
+    opts = {"image": image, "video": {"fps": 2.0}}
+    server_args = {"mm_process_config": json.dumps(opts) if as_json else opts}
+    controller = RolloutController(
+        inf_engine=RemoteSGLangEngine, config=config, scheduler=MockScheduler()
+    )
+    try:
+        controller.initialize(role="rollout", server_args=server_args)
+        controller.scheduler.fork_workers = Mock(return_value=["proxy-rollout/0"])
+        controller.scheduler.create_engine = AsyncMock()
+        controller.scheduler.async_call_engine = AsyncMock()
+        controller._proxy_collective_rpc_async = AsyncMock()
+        controller.start_proxy()
+        kw = controller.scheduler.create_engine.await_args.kwargs
+        engine = RemoteSGLangEngine(
+            config=kw["config"], mm_process_config=kw["mm_process_config"]
+        )
+        assert engine.image_pixel_bounds == expected
+    finally:
+        controller.destroy()
