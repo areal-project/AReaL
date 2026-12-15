@@ -1205,6 +1205,7 @@ def pad_packed_tensor_dict(
     pad_to_length: int | None,
     pad_value: float = 0.0,
     seq_align_to: int | None = None,
+    pack_align_to: int | None = None,
 ) -> tuple[dict[str, Any], int, torch.Tensor, int | None]:
     """Pad a packed dict of tensors to a specified length.
     This function assumes that the input data contains "cu_seqlens" and "max_seqlen" key,
@@ -1238,6 +1239,14 @@ def pad_packed_tensor_dict(
         # Align sequences to an integer multiple of seq_align_to
         pad_size = (-input_lens) % seq_align_to
         input_lens_padded = input_lens + pad_size
+        if pack_align_to is not None:
+            if pack_align_to <= 0 or pack_align_to % seq_align_to:
+                raise ValueError(
+                    "pack_align_to must be a positive multiple of seq_align_to"
+                )
+            # MODEL_THD reconstructs each segment as a sample. Extend the final
+            # sample with masked tokens instead of creating a synthetic row.
+            input_lens_padded[-1] += (-input_lens_padded.sum()) % pack_align_to
         cu_seqlens_padded = torch.zeros(
             batch_size + 1, dtype=torch.int32, device=cu_seqlens.device
         )
@@ -1384,6 +1393,7 @@ def align_mb_list_sequences(
     mb_list: MicroBatchList,
     pad_value: float = 0.0,
     seq_align_to: int = 1,
+    pack_align_to: int | None = None,
 ) -> MicroBatchList:
     """Align real sequences without adding a synthetic padding sequence.
 
@@ -1400,6 +1410,7 @@ def align_mb_list_sequences(
             pad_to_length=None,
             pad_value=pad_value,
             seq_align_to=seq_align_to,
+            pack_align_to=pack_align_to,
         )
         assert align_to_length is not None
         padded_mb = {
