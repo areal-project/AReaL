@@ -22,16 +22,11 @@ def processor():
     return processor
 
 
-def test_cache_requires_opt_in_and_group(monkeypatch, processor):
-    monkeypatch.delenv("AREAL_VLM_CACHE_IMAGE_FEATURES", raising=False)
-    group = ProcessorCallCache()
-    assert with_qwen_image_feature_cache(processor, ["a"], group) is processor
-    monkeypatch.setenv("AREAL_VLM_CACHE_IMAGE_FEATURES", "true")
+def test_cache_requires_group(processor):
     assert with_qwen_image_feature_cache(processor, ["a"], None) is processor
 
 
-def test_mixed_history_matches_native_and_preserves_order(monkeypatch, processor):
-    monkeypatch.setenv("AREAL_VLM_CACHE_IMAGE_FEATURES", "true")
+def test_mixed_history_matches_native_and_preserves_order(processor):
     group = ProcessorCallCache()
     native = processor.image_processor
     a = Image.new("RGB", (145, 259), "blue")
@@ -54,7 +49,6 @@ def test_mixed_history_matches_native_and_preserves_order(monkeypatch, processor
 def test_cache_respects_resize_policy_options_and_group_lifetime(
     monkeypatch, processor
 ):
-    monkeypatch.setenv("AREAL_VLM_CACHE_IMAGE_FEATURES", "true")
     monkeypatch.setenv("SGLANG_VLM_QWEN_LIMIT_PIXEL", "false")
     group = ProcessorCallCache()
     native = processor.image_processor
@@ -77,7 +71,6 @@ def test_cache_respects_resize_policy_options_and_group_lifetime(
 
 
 def test_cache_evicts_old_images_at_byte_limit(monkeypatch, processor):
-    monkeypatch.setenv("AREAL_VLM_CACHE_IMAGE_FEATURES", "true")
     group = ProcessorCallCache()
     native = processor.image_processor
     image = Image.new("RGB", (64, 64))
@@ -89,3 +82,27 @@ def test_cache_evicts_old_images_at_byte_limit(monkeypatch, processor):
             wrapped = with_qwen_image_feature_cache(processor, [key], group)
             wrapped.image_processor([image], return_tensors="pt")
         assert run.call_count == 3
+
+
+def test_processor_default_change_with_mixed_history(processor):
+    group = ProcessorCallCache()
+    a = Image.new("RGB", (64, 64), "red")
+    b = Image.new("RGB", (64, 64), "blue")
+    first = with_qwen_image_feature_cache(processor, ["a"], group)
+    first.image_processor([a], return_tensors="pt")
+    processor.image_processor.do_normalize = False
+    next_turn = with_qwen_image_feature_cache(processor, ["a", "b"], group)
+    actual = next_turn.image_processor([a, b], return_tensors="pt")
+    expected = processor.image_processor([a, b], return_tensors="pt")
+    torch.testing.assert_close(dict(actual), dict(expected), rtol=0, atol=0)
+
+
+def test_native_and_pre_resized_inputs_do_not_share_features(processor):
+    group = ProcessorCallCache()
+    native = Image.new("RGB", (120, 170), "red")
+    resized = native.resize((256, 256))
+    wrapped = with_qwen_image_feature_cache(processor, ["same-wire-image"], group)
+    wrapped.image_processor([resized], return_tensors="pt")
+    actual = wrapped.image_processor([native], return_tensors="pt")
+    expected = processor.image_processor([native], return_tensors="pt")
+    torch.testing.assert_close(dict(actual), dict(expected), rtol=0, atol=0)

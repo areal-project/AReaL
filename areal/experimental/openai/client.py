@@ -73,9 +73,9 @@ from areal.utils import logging
 from areal.utils.hf_utils import apply_chat_template
 from areal.utils.qwen_vl_image import (
     prepare_sglang_qwen_images,
+    qwen_image_processor_defaults,
     sglang_image_alignment_enabled,
     sglang_qwen_image_kwargs,
-    sglang_qwen_image_resize_settings,
     with_qwen_image_feature_cache,
 )
 
@@ -960,8 +960,18 @@ async def _prepare_prompt(
             cache_key = processor_cache.make_key(
                 "openai_multimodal",
                 align_sglang_images,
-                sglang_qwen_image_resize_settings() if align_sglang_images else None,
+                (
+                    os.environ.get("SGLANG_VLM_QWEN_LIMIT_PIXEL", "false"),
+                    os.environ.get("SGLANG_RESIZE_RESAMPLE", ""),
+                )
+                if align_sglang_images
+                else None,
                 id(processor),
+                qwen_image_processor_defaults(
+                    getattr(processor, "image_processor", None)
+                )
+                if align_sglang_images
+                else None,
                 id(tokenizer),
                 tokenizer_messages,
                 image_data,

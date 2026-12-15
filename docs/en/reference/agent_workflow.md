@@ -88,11 +88,11 @@ write again. Keep the AReaL processor package importable in SGLang's tokenizer w
 
 ### Proxy image feature cache
 
-Set `AREAL_VLM_CACHE_IMAGE_FEATURES=true` before starting the proxy to reuse CPU
-`pixel_values` and `image_grid_thw` across turns. The cache is off by default. It
-requires `AREAL_VLM_ALIGN_SGLANG=true`, a rollout-group processor cache, and the Hugging
-Face Qwen3-VL processor with the torchvision image backend. Each group can cache up to
-128 MiB of tensors per proxy process.
+With SGLang alignment enabled, the proxy automatically reuses CPU `pixel_values` and
+`image_grid_thw` across turns with either compression policy when a rollout group shares
+a processor cache and uses the supported Qwen3-VL torchvision backend. The 128 MiB limit
+per group per proxy process covers only tensors retained by the per-image LRU.
+Full-prompt entries and temporary tensors consume additional memory.
 
 ## Relationship with RolloutWorkflow
 

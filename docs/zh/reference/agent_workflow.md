@@ -67,10 +67,9 @@ python -c 'import os; from areal.engine.sglang_model_patches import apply_model_
 
 ### Proxy 图片特征缓存
 
-启动 Proxy 前设置 `AREAL_VLM_CACHE_IMAGE_FEATURES=true`，可跨轮次复用 CPU 上的 `pixel_values` 和
-`image_grid_thw`。缓存默认关闭。启用时需要设置 `AREAL_VLM_ALIGN_SGLANG=true`，使用 rollout group
-的处理器缓存，并使用以 torchvision 为图片后端的 Hugging Face Qwen3-VL 处理器。每个 Proxy 进程中，每个组最多缓存 128 MiB
-的张量。
+启用 SGLang 对齐后，如果 rollout group 共享处理器缓存且使用受支持的 Qwen3-VL torchvision 后端，无论是否压缩，Proxy
+都会自动跨轮次复用 CPU 上的 `pixel_values` 和 `image_grid_thw`。每个 Proxy 进程中每组的 128 MiB 上限只涵盖逐图 LRU
+保留的张量。完整 prompt 缓存和临时张量另外占用内存。
 
 ## 与 RolloutWorkflow 的关系
 

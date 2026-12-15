@@ -12,11 +12,10 @@ original wire bytes are retained in both modes.
 
 from __future__ import annotations
 
+import collections
 import math
 import os
-from collections import OrderedDict
-from collections.abc import Callable, Hashable, Mapping, Sequence
-from copy import copy
+from collections.abc import Callable
 from functools import lru_cache
 from threading import Lock
 from typing import TYPE_CHECKING, Any, NamedTuple
@@ -24,9 +23,10 @@ from typing import TYPE_CHECKING, Any, NamedTuple
 import torch
 
 from areal.infra.processor_cache import ProcessorCallCache
-from areal.utils.environ import get_bool_env_var
 
 if TYPE_CHECKING:
+    from collections.abc import Hashable, Sequence
+
     from PIL.Image import Image
     from transformers.processing_utils import ProcessorMixin
 
@@ -41,12 +41,14 @@ def sglang_image_alignment_enabled() -> bool:
     return value in ("true", "1", "yes", "y")
 
 
-def sglang_qwen_image_resize_settings() -> tuple[str, str]:
-    """Read the environment values that affect aligned PIL preprocessing."""
-    return (
-        os.environ.get("SGLANG_VLM_QWEN_LIMIT_PIXEL", "false").strip().lower(),
-        os.environ.get("SGLANG_RESIZE_RESAMPLE", ""),
+def qwen_image_processor_defaults(image_processor: Any) -> tuple[int, dict[str, Any]]:
+    """Read the defaults HF fills in for omitted preprocessing arguments."""
+    fields = getattr(
+        getattr(image_processor, "valid_kwargs", None), "__annotations__", {}
     )
+    return id(image_processor), {
+        name: getattr(image_processor, name, None) for name in fields
+    }
 
 
 @lru_cache(maxsize=8)
@@ -109,7 +111,9 @@ def _image_policy(processor: Any) -> _ImagePolicy | None:
     factor = int(image_processor.patch_size) * int(image_processor.merge_size)
     min_pixels = int(image_processor.size["shortest_edge"])
     max_pixels = int(image_processor.size["longest_edge"])
-    limit_pixels, resize_filter = sglang_qwen_image_resize_settings()
+    limit_pixels = (
+        os.environ.get("SGLANG_VLM_QWEN_LIMIT_PIXEL", "false").strip().lower()
+    )
     if limit_pixels not in ("true", "false", "1", "0", "yes", "no", "y", "n"):
         raise ValueError("Invalid SGLANG_VLM_QWEN_LIMIT_PIXEL boolean value")
     compress_images = limit_pixels in ("true", "1", "yes", "y")
@@ -119,7 +123,7 @@ def _image_policy(processor: Any) -> _ImagePolicy | None:
 
         if max_pixels >= (32 * factor) ** 2:
             max_pixels //= 16
-        resample = getattr(PILImage, resize_filter, None)
+        resample = getattr(PILImage, os.environ.get("SGLANG_RESIZE_RESAMPLE", ""), None)
     if factor <= 0 or not 0 < min_pixels <= max_pixels:
         raise ValueError("Invalid Qwen-VL image factor or pixel bounds")
 
@@ -223,7 +227,9 @@ class _ImageFeatureCache:
 
     def __init__(self) -> None:
         self._bytes = 0
-        self._entries: OrderedDict[Hashable, tuple[ImageFeatures, int]] = OrderedDict()
+        self._entries: collections.OrderedDict[Hashable, tuple[ImageFeatures, int]] = (
+            collections.OrderedDict()
+        )
         self._lock = Lock()
 
     def lookup(self, keys: list[Hashable]) -> dict[Hashable, ImageFeatures]:
@@ -268,7 +274,7 @@ class _CachedImageProcessor:
 
     @staticmethod
     def _split_image_features(
-        batch: Mapping[str, Any], image_count: int
+        batch: collections.abc.Mapping[str, Any], image_count: int
     ) -> list[ImageFeatures] | None:
         if batch.keys() != set(_FEATURE_KEYS):
             return None
@@ -289,13 +295,23 @@ class _CachedImageProcessor:
             return None
         return list(zip(pixels.split(patch_counts), grid.split(1), strict=True))
 
-    def __call__(self, images: list[Any], **kwargs: Any) -> Mapping[str, Any]:
+    def __call__(
+        self, images: list[Any], **kwargs: Any
+    ) -> collections.abc.Mapping[str, Any]:
         if len(images) != len(self._keys):
             return self._processor(images, **kwargs)
         params = ProcessorCallCache.make_key(
-            id(self._processor), sglang_qwen_image_resize_settings(), kwargs
+            qwen_image_processor_defaults(self._processor),
+            os.environ.get("SGLANG_VLM_QWEN_LIMIT_PIXEL", "false"),
+            os.environ.get("SGLANG_RESIZE_RESAMPLE", ""),
+            kwargs,
         )
-        keys: list[Hashable] = [(params, key) for key in self._keys]
+        # The same wire image and HF pixel bounds can arrive either at native
+        # size or already resized by the legacy PIL pass.
+        keys: list[Hashable] = [
+            (params, key, image.size)
+            for key, image in zip(self._keys, images, strict=True)
+        ]
         features = self._cache.lookup(keys)
         missing = {
             key: image
@@ -326,12 +342,10 @@ def with_qwen_image_feature_cache(
     group_cache: ProcessorCallCache | None,
 ) -> ProcessorMixin:
     """Cache aligned Qwen image features on a request-local processor copy."""
-    if (
-        not image_keys
-        or group_cache is None
-        or not get_bool_env_var("AREAL_VLM_CACHE_IMAGE_FEATURES")
-    ):
+    if not image_keys or group_cache is None:
         return processor
+
+    from copy import copy
 
     import transformers
 

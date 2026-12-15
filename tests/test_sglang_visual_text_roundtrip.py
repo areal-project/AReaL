@@ -127,9 +127,10 @@ def qwen_runtime():
             for executor in (
                 processor.io_executor,
                 processor.cpu_executor,
-                processor.load_mm_data_executor,
+                getattr(processor, "load_mm_data_executor", None),
             ):
-                executor.shutdown(wait=True, cancel_futures=True)
+                if executor is not None:
+                    executor.shutdown(wait=True, cancel_futures=True)
 
 
 @pytest.mark.slow
