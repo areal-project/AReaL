@@ -30,6 +30,7 @@ from areal.infra import workflow_context
 from areal.infra.group_recovery import (
     CALLBACK_CLOCK,
     GroupRecoveryPolicy,
+    read_recovery_record,
     replay_progress_path,
 )
 from areal.infra.workflow_executor import WorkflowContractError
@@ -88,7 +89,7 @@ class ArenaRecovery(GroupRecoveryPolicy):
 
     def state(self) -> tuple[int, float, float, str, str]:
         try:
-            record = json.loads((self.directory / "state").read_text())
+            record = read_recovery_record(self.directory / "state")
         except FileNotFoundError:
             return 0, 0, 0, "", ""
         if record["fatal"]:

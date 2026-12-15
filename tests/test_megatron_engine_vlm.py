@@ -333,7 +333,13 @@ def test_qwen35_bridge_hidden_mode_preserves_visual_layout_and_gradients(
         assert actual_grads[0].abs().sum() > 0
 
 
-def test_vision_microbatch_preparation_is_lazy_and_reusable(monkeypatch):
+@pytest.mark.parametrize(
+    ("fp8", "routed_only", "alignment"),
+    [(False, False, 4), (True, True, 16), (True, False, 32)],
+)
+def test_vision_microbatch_preparation_is_lazy_and_reusable(
+    monkeypatch, fp8, routed_only, alignment
+):
     from areal.engine import megatron_engine as module
     from areal.engine.core.model import SequencePackingMode
     from areal.engine.megatron_utils.packed_context_parallel import (
@@ -372,30 +378,35 @@ def test_vision_microbatch_preparation_is_lazy_and_reusable(monkeypatch):
     )
     engine = module.MegatronEngine.__new__(module.MegatronEngine)
     engine.parallel_strategy = SimpleNamespace(
-        pipeline_parallel_size=1, context_parallel_size=1, tensor_parallel_size=1
+        pipeline_parallel_size=1, context_parallel_size=2, tensor_parallel_size=1
     )
     engine.bridge_cls = "megatron-bridge"
     engine.enable_tree_training = False
-    engine.enable_fp8 = False
+    engine.enable_fp8 = fp8
+    engine.fp8_config = SimpleNamespace(
+        recipe="blockwise", only_routed_experts_fp8=routed_only
+    )
     engine.is_vision_model = True
     engine.sequence_packing_mode = SequencePackingMode.MODEL_THD
     engine.config = SimpleNamespace(mb_spec=spec, pad_to_maximum=False)
     engine.logger = MagicMock()
     monkeypatch.setattr(module.mpu, "get_data_parallel_group", lambda: None)
-    monkeypatch.setattr(
-        module, "split_padded_tensor_dict_into_mb_list", lambda *args, **kwargs: mb_list
-    )
+    split = MagicMock(return_value=mb_list)
+    monkeypatch.setattr(module, "split_padded_tensor_dict_into_mb_list", split)
     monkeypatch.setattr(module, "pack_tensor_dict", lambda row: row)
     monkeypatch.setattr(
         module,
         "prepare_microbatches_for_sequence_layout",
-        lambda value, **kwargs: value,
+        MagicMock(return_value=mb_list),
     )
     cat = MagicMock(wraps=torch.cat)
     monkeypatch.setattr(torch, "cat", cat)
 
     prepared = engine._prepare_mb_list(batch)
 
+    assert split.call_args.kwargs["seq_align_to"] == alignment
+    layout = module.prepare_microbatches_for_sequence_layout
+    assert layout.call_args.kwargs["seq_align_to"] == alignment
     cat.assert_not_called()
     assert "pixel_values" not in prepared.padded_mbs[0]
     assert "multi_modal_input" not in prepared.mbs[0]

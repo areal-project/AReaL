@@ -2,12 +2,14 @@
 """Optional workflow policy for replaying a logical rollout group."""
 
 import asyncio
+import errno
 import json
+import time
 from abc import ABC, abstractmethod
 from collections.abc import Awaitable, Callable
 from contextlib import AbstractContextManager, ExitStack
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeVar
 
 from areal.utils.dynamic_import import import_from_string
 
@@ -68,12 +70,32 @@ def replay_progress_path(clock: str, task_id: int, is_eval: bool) -> Path:
     return Path(clock).with_name(f"replay-{'eval' if is_eval else 'train'}-{task_id}")
 
 
+T = TypeVar("T")
+
+
+def _retry_stale(operation: Callable[[], T]) -> T:
+    # A concurrent atomic replacement on network storage can invalidate an
+    # open file handle. Reopen by path to observe the published generation.
+    for attempt in range(4):
+        try:
+            return operation()
+        except OSError as exc:
+            if exc.errno != errno.ESTALE:
+                raise
+            time.sleep(0.01 * (2**attempt))
+    return operation()
+
+
+def read_recovery_record(path: Path) -> dict:
+    return json.loads(_retry_stale(path.read_text))
+
+
 def recovery_clock(path: str, progress_path: Path) -> tuple[int, bool, int]:
     """Read the atomically published generation and outage flag."""
     try:
-        state = json.loads(Path(path).read_text())
+        state = read_recovery_record(Path(path))
         try:
-            progress = progress_path.stat().st_mtime_ns
+            progress = _retry_stale(progress_path.stat).st_mtime_ns
         except FileNotFoundError:
             progress = 0
         return state["generation"], state["paused"], progress
