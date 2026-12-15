@@ -57,10 +57,24 @@ PIL resize and 16-fold reduction of eligible maximum pixel budgets. In legacy mo
 `SGLANG_RESIZE_RESAMPLE` selects the PIL filter. Original wire images remain unchanged
 in both modes, and cached inputs are separated by compression policy.
 
-The default changes from `true` to `false`. Set `SGLANG_VLM_QWEN_LIMIT_PIXEL=true` to
-preserve the previous training-input behavior. Choose the policy to match the inference
-server's image preprocessing; setting it in the proxy does not reconfigure the server.
-Set these variables before starting proxy/rollout workers; no YAML change is required.
+For a controller-managed SGLang 0.5.20 OpenAI proxy, set per-image bounds in
+`sglang.mm_process_config.image`. With alignment enabled, explicit bounds take
+precedence over legacy compression. The proxy passes the bounds directly to HF and skips
+the preliminary PIL resize. A bound set to `null` is treated as omitted. If only one
+bound is set, the other retains the model default. The following configuration limits
+each image to 1,048,576 pixels.
+
+```yaml
+sglang:
+  mm_process_config:
+    image:
+      min_pixels: 65536
+      max_pixels: 1048576
+```
+
+Without explicit bounds, the legacy switch retains its existing behavior. Use the AReaL
+processor below on the server so token counting uses the same limits. A mismatch can
+cause SGLang to retokenize previously sampled text.
 
 The AReaL Qwen3-VL/Qwen3.5 processor on the SGLang server is a separate opt-in. For the
 validated CPU/PIL server path and to preserve real-image spans when sampled text

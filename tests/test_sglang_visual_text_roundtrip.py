@@ -9,7 +9,9 @@ import pickle
 from concurrent.futures import ThreadPoolExecutor
 from io import BytesIO
 from types import SimpleNamespace
+from unittest.mock import Mock
 
+import numpy as np
 import pytest
 import torch
 from PIL import Image
@@ -75,8 +77,59 @@ async def test_legacy_media_loader_classifies_only_exhausted_input(
         assert type(error.value.__context__) is origin
 
 
-@pytest.fixture(scope="module")
-def qwen_runtime():
+@pytest.mark.parametrize(
+    ("bounds", "expected"),
+    [
+        ({"min_pixels": 4096}, [4, 1024]),
+        ({"max_pixels": 524288}, [64, 484]),
+        ({"min_pixels": None, "max_pixels": 524288}, [64, 484]),
+        ({"min_pixels": 4096, "max_pixels": None}, [4, 1024]),
+        ({"min_pixels": 4096, "max_pixels": 524288}, [4, 484]),
+    ],
+)
+def test_qwen_image_token_counts_match_hf_grid(bounds, expected):
+    pytest.importorskip("sglang.srt.multimodal.processors.qwen_vl")
+    from transformers import Qwen2VLImageProcessor
+
+    from areal.engine.sglang_processors.qwen_vl import AReaLQwenImageProcessor
+
+    size = {"shortest_edge": 65536, "longest_edge": 16777216}
+    hf = Qwen2VLImageProcessor(size=size.copy(), patch_size=16, merge_size=2)
+    sg = object.__new__(AReaLQwenImageProcessor)
+    sg._processor = SimpleNamespace(image_processor=hf)
+    config = {**bounds, "do_normalize": False}
+    sg.image_config = config
+    images = [
+        Image.new("RGB", (64, 64)),
+        torch.zeros((3, 1024, 1024), dtype=torch.uint8),
+    ]
+    assert sg.resolve_image_token_counts(images) == expected
+    for image, count in zip(images, expected, strict=True):
+        grid = hf(images=[image], return_tensors="pt", **sg.image_config).image_grid_thw
+        assert grid.prod().item() // hf.merge_size**2 == count
+    assert sg.image_config["do_normalize"] is False
+    assert config == {**bounds, "do_normalize": False}
+    assert hf.size == size
+
+
+@pytest.mark.parametrize("bounds", [{}, {"min_pixels": None, "max_pixels": None}])
+def test_qwen_image_token_counts_without_bounds_use_native_counter(bounds, monkeypatch):
+    qwen = pytest.importorskip("sglang.srt.multimodal.processors.qwen_vl")
+    from areal.engine.sglang_processors.qwen_vl import AReaLQwenImageProcessor
+
+    native = Mock(return_value=[11])
+    monkeypatch.setattr(qwen.QwenVLImageProcessor, "resolve_image_token_counts", native)
+    sg = object.__new__(AReaLQwenImageProcessor)
+    sg._processor = SimpleNamespace(image_processor=SimpleNamespace())
+    sg.image_config = bounds
+    images = [Image.new("RGB", (64, 64))]
+    assert sg.image_config == {}
+    assert sg.resolve_image_token_counts(images) == [11]
+    native.assert_called_once_with(images)
+
+
+@contextlib.contextmanager
+def _qwen_runtime(*, bounds=None, cache_mb=100):
     path = os.environ.get("AREAL_TEST_QWEN_MODEL_PATH")
     if not path:
         pytest.skip("Set AREAL_TEST_QWEN_MODEL_PATH to the local native Qwen model")
@@ -93,15 +146,15 @@ def qwen_runtime():
         model_path=path,
         device="cpu",
         mm_feature_transport="cpu",
-        mm_process_config={},
+        mm_process_config={"image": bounds} if bounds else {},
         mm_processor_worker_num=1,
         mm_io_worker_num=1,
-        mm_preprocess_cache_size_mb=100,
+        mm_preprocess_cache_size_mb=cache_mb,
         tokenizer_worker_num=1,
         base_gpu_id=0,
         disable_fast_image_processor=False,
         keep_mm_feature_on_device=False,
-        skip_tokenizer_init=False,
+        skip_tokenizer_init=bounds is not None,
         rl_on_policy_target=None,
     )
     with contextlib.ExitStack() as stack:
@@ -127,9 +180,22 @@ def qwen_runtime():
             for executor in (
                 processor.io_executor,
                 processor.cpu_executor,
-                processor.load_mm_data_executor,
+                getattr(processor, "load_mm_data_executor", None),
             ):
-                executor.shutdown(wait=True, cancel_futures=True)
+                if executor is not None:
+                    executor.shutdown(wait=True, cancel_futures=True)
+
+
+@pytest.fixture(scope="module")
+def qwen_runtime():
+    with _qwen_runtime() as runtime:
+        yield runtime
+
+
+@pytest.fixture
+def pixel_runtime(bounds, cache_mb):
+    with _qwen_runtime(bounds=bounds, cache_mb=cache_mb) as runtime:
+        yield runtime
 
 
 @pytest.mark.slow
@@ -220,6 +286,98 @@ def test_real_generated_visual_tokens_keep_full_ids_features_and_offsets(
     assert hf.tokenizer.get_vocab() == vocab
     assert not any(
         "falling back to decode+retokenize" in r.message for r in caplog.records
+    )
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize(
+    ("bounds", "sizes", "cache_mb"),
+    [
+        ({"min_pixels": 65536, "max_pixels": 1048576}, [(1280, 900)], 0),
+        ({"max_pixels": 524288}, [(512, 512), (1920, 1080)], 0),
+        ({"min_pixels": 4096}, [(64, 64)], 0),
+        ({"min_pixels": 65536, "max_pixels": 1048576}, [(2048, 16)] * 2, 0),
+        ({"min_pixels": None, "max_pixels": 524288}, [(1024, 1024)], 100),
+    ],
+)
+def test_pixel_limits_preserve_sampled_token_boundaries(
+    pixel_runtime, bounds, sizes, cache_mb, monkeypatch, caplog
+):
+    hf, sg = pixel_runtime
+    monkeypatch.setenv("SGLANG_VLM_QWEN_LIMIT_PIXEL", "true")
+    # Qwen3-VL can use media artifacts even when retention is disabled.
+    if not cache_mb:
+        monkeypatch.setattr(
+            sg, "uses_media_artifacts_without_cache", False, raising=False
+        )
+    counter = Mock(wraps=sg.resolve_image_token_counts)
+    monkeypatch.setattr(sg, "resolve_image_token_counts", counter)
+    images = []
+    rng = np.random.default_rng(2026)
+    for width, height in sizes:
+        buffer = BytesIO()
+        image = Image.fromarray(
+            rng.integers(256, size=(height, width, 3), dtype=np.uint8)
+        )
+        image.save(buffer, format="JPEG")
+        images.append(
+            "data:image/jpeg;base64," + base64.b64encode(buffer.getvalue()).decode()
+        )
+    prepared = _process_multimodal_prompt(
+        hf,
+        hf.tokenizer,
+        [{"role": "user", "content": [{"type": "image"}] * len(images)}],
+        images,
+        None,
+        {},
+        align_sglang_images=True,
+        image_pixel_bounds=bounds,
+    )
+    # Sampling may emit two pieces even when the tokenizer prefers one.
+    suffix = [hf.tokenizer.convert_tokens_to_ids(piece) for piece in ("x", "yz")]
+    assert hf.tokenizer.encode("xyz", add_special_tokens=False) != suffix
+    expected = prepared.input_ids + suffix
+    wire = image_request_kwargs(
+        ModelRequest(input_ids=expected, image_data=images, processor=hf)
+    )
+    assert "mm_sampling_kwargs" not in wire
+
+    def process():
+        return asyncio.run(
+            sg.process_mm_data_async(
+                images,
+                wire["input_ids"],
+                SimpleNamespace(video_data=None, audio_data=None, rid="pixel-bounds"),
+            )
+        )
+
+    result = process()
+    if cache_mb:
+        from sglang.srt.multimodal.cache.identity import build_processor_fingerprint
+
+        assert sg.processor_fingerprint == build_processor_fingerprint(sg, sg.hf_config)
+        assert result.input_ids == expected
+        result = process()
+        assert sg.mm_preprocess_cache.stats()["hits"] == len(images)
+        counter.assert_not_called()
+    else:
+        counter.assert_called_once()
+    assert result.input_ids == expected
+    assert len(result.mm_items) == len(images)
+    assert not any(
+        "falling back to decode+retokenize" in r.message for r in caplog.records
+    )
+    torch.testing.assert_close(
+        torch.cat([item.feature for item in result.mm_items]),
+        prepared.multi_modal_input["pixel_values"],
+        rtol=0,
+        atol=0,
+    )
+    torch.testing.assert_close(
+        torch.cat(
+            [item.model_specific_data["image_grid_thw"] for item in result.mm_items]
+        ),
+        prepared.multi_modal_input["image_grid_thw"],
     )
 
 
