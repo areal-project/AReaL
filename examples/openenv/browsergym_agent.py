@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import importlib
 import importlib.util
@@ -38,10 +39,10 @@ _SYSTEM_PROMPT = (
 
 _THINK_BLOCK_RE = re.compile(r"<think>.*?</think>", re.DOTALL | re.IGNORECASE)
 _CODE_FENCE_RE = re.compile(r"```(?:[a-zA-Z0-9_+-]*)?\s*(.*?)```", re.DOTALL)
-_ACTION_CALL_RE = re.compile(
+_ACTION_NAME_RE = re.compile(
     r"\b(?:click|dblclick|fill|select_option|send_keys|press|scroll|goto|go_back|"
     r"go_forward|hover|focus|clear|noop|mouse_click|mouse_move|keyboard_type|"
-    r"keyboard_press)\s*\([^()\n]*\)"
+    r"keyboard_press)\s*\("
 )
 _EPISODE_STEPS: ContextVar[list[dict[str, Any]] | None] = ContextVar(
     "_browsergym_episode_steps", default=None
@@ -126,15 +127,54 @@ def _extract_reset_kwargs(task: dict[str, Any]) -> dict[str, Any]:
     return kwargs
 
 
+def _extract_action_calls(text: str) -> list[str]:
+    """Scan *text* for balanced, quote-aware BrowserGym action calls."""
+    calls: list[str] = []
+    pos = 0
+    n = len(text)
+    while pos < n:
+        match = _ACTION_NAME_RE.search(text, pos)
+        if match is None:
+            break
+        start = match.start()
+        idx = match.end()  # index right after '('
+        depth = 1
+        quote: str | None = None
+        escaped = False
+        while idx < n and depth > 0:
+            ch = text[idx]
+            if quote is not None:
+                if escaped:
+                    escaped = False
+                elif ch == "\\":
+                    escaped = True
+                elif ch == quote:
+                    quote = None
+            else:
+                if ch in ("'", '"'):
+                    quote = ch
+                elif ch == "(":
+                    depth += 1
+                elif ch == ")":
+                    depth -= 1
+            idx += 1
+        if depth == 0:
+            calls.append(text[start:idx].strip())
+            pos = idx
+        else:
+            pos = match.end()
+    return calls
+
+
 def parse_browsergym_action_str(text: str) -> str:
     """Extract a BrowserGym action call string from a model completion."""
     cleaned = _THINK_BLOCK_RE.sub("", text).strip()
     fence_matches = _CODE_FENCE_RE.findall(cleaned)
     candidate = fence_matches[-1].strip() if fence_matches else cleaned
 
-    action_matches = _ACTION_CALL_RE.findall(candidate)
+    action_matches = _extract_action_calls(candidate)
     if action_matches:
-        return action_matches[-1].strip()
+        return action_matches[-1]
     non_empty = [line.strip() for line in candidate.splitlines() if line.strip()]
     return non_empty[-1] if non_empty else "noop()"
 
@@ -159,7 +199,7 @@ def _encode_screenshot_data_url(screenshot: Any) -> str | None:
     return f"data:image/png;base64,{encoded}"
 
 
-def _format_observation_message(
+async def _format_observation_message(
     observation: BrowserGymObservation,
     *,
     max_axtree_chars: int,
@@ -186,7 +226,14 @@ def _format_observation_message(
     prompt_text = "\n\n".join(parts)
 
     if include_screenshot:
-        data_url = _encode_screenshot_data_url(getattr(observation, "screenshot", None))
+        screenshot = getattr(observation, "screenshot", None)
+        if screenshot is None:
+            raise RuntimeError(
+                "BrowserGymAgent(include_screenshot=True) received "
+                "observation.screenshot=None; start the BrowserGym server with "
+                "BROWSERGYM_INCLUDE_SCREENSHOT=true."
+            )
+        data_url = await asyncio.to_thread(_encode_screenshot_data_url, screenshot)
         if data_url is not None:
             return {
                 "role": "user",
@@ -261,7 +308,7 @@ class BrowserGymAgent:
 
         async def decide(observation: Any) -> tuple[str, str]:
             messages.append(
-                _format_observation_message(
+                await _format_observation_message(
                     observation,
                     max_axtree_chars=self.max_axtree_chars,
                     include_screenshot=self.include_screenshot,

@@ -112,8 +112,18 @@ BrowserGym session through `StepEnvAdapter` with a pluggable `[env_backend]` (e.
 and can be evaluated directly with `areal eval run` against `areal inf` or any
 OpenAI-compatible endpoint.
 
-1. Start an OpenEnv BrowserGym server (e.g. via the official MiniWoB++ container or a
-   local checkout of `envs/browsergym_env`):
+1. Install pure-CPU client dependencies from the AReaL repository root (zero `torch`
+   required; `browsergym_env` uses `--no-deps` because Playwright/Chromium run inside
+   the Docker container):
+
+```bash
+uv pip install -e ./packages/areal-cli colorlog openai openenv
+git clone --depth 1 --branch v0.16.0 https://github.com/openenv/OpenEnv.git ../OpenEnv
+uv pip install --no-deps ../OpenEnv/envs/browsergym_env
+```
+
+2. Start an OpenEnv BrowserGym server (add `-e BROWSERGYM_INCLUDE_SCREENSHOT=true` if
+   evaluating with `--arg include_screenshot=true`):
 
 ```bash
 docker run --rm -p 8000:8000 \
@@ -122,14 +132,18 @@ docker run --rm -p 8000:8000 \
   ghcr.io/openenv/openenv-browsergym-env:latest
 ```
 
-2. Ensure an OpenAI-compatible model endpoint is running (e.g. `areal inf run` +
-   `areal inf register`, or any SGLang / vLLM / OpenAI server), then run using
-   [`eval_browsergym.toml`](./eval_browsergym.toml):
+3. Ensure an OpenAI-compatible model endpoint is running (e.g. `areal inf run` +
+   `areal inf register`, SGLang, vLLM, or a hosted OpenAI-compatible API). Export the
+   gateway API key (`OPENAI_API_KEY` or `AREAL_INF_ADMIN_API_KEY`) and run using
+   [`eval_browsergym.toml`](./eval_browsergym.toml) from the AReaL repository root:
 
 ```bash
+export PYTHONPATH=.
+export OPENAI_API_KEY="<your-gateway-or-api-key>"
 areal eval run -c examples/openenv/eval_browsergym.toml \
   --base-url http://127.0.0.1:8080/v1 \
-  --model default
+  --model default \
+  -o ./browsergym_eval.jsonl
 ```
 
 Any TOML setting can be overridden via CLI flags (e.g. `--dataset`,

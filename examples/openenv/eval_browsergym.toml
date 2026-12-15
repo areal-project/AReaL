@@ -1,14 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 # Example configuration for `areal eval run -c examples/openenv/eval_browsergym.toml`.
-# Override any field from the CLI, e.g.:
-#   areal eval run -c examples/openenv/eval_browsergym.toml --base-url ... --model ...
+# Pass `--base-url`, `--api-key` (or OPENAI_API_KEY / AREAL_INF_ADMIN_API_KEY),
+# `--model`, and optional `-o <run_output.jsonl>` on the CLI.
 
 backend = "examples/openenv/browsergym_agent.py:BrowserGymAgent"
 dataset = "examples/openenv/browsergym_miniwob.jsonl"
 base_url = "http://127.0.0.1:8080/v1"
 model = "default"
 concurrency = 1
-output = "/tmp/browsergym_eval.jsonl"
 
 [env_backend]
 type = "openenv"
