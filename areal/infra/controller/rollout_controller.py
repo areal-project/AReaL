@@ -64,6 +64,7 @@ from areal.utils.network import find_free_ports, format_hostport, gethostip
 from areal.utils.perf_tracer import trace_perf
 from areal.utils.rollout_metrics import ConsumedMetrics
 from areal.utils.session_request_ids import SessionRequestIds
+from areal.utils.sglang_context import sglang_generation_context_limit
 
 from ..staleness_manager import StalenessManager
 from ..workflow_executor import (
@@ -199,6 +200,7 @@ class RolloutController:
         # Worker management
         self.workers: list[Worker] = []  # List of Worker objects from scheduler
         self.server_infos: list[LocalInfServerInfo] = []
+        self._engine_kwargs: dict[str, Any] = {}
         self._proxy_engine_kwargs: dict[str, Any] = {}
         self._worker_role: str
         self._gpus_per_server: int = 1
@@ -328,10 +330,14 @@ class RolloutController:
         # Schedule inference engines in the granularity of instance sizes,
         # usually TP x PP.
         self._worker_role = role
-        # Proxy engines run separately from the server and do not receive its
-        # launch arguments. Only forward explicit SGLang image preprocessing.
+        # Proxy and eval engines can run separately from the server and do
+        # not receive its launch arguments.
+        self._engine_kwargs = {}
         self._proxy_engine_kwargs = {}
         if self.rollout_alloc.backend == "sglang" and server_args:
+            limit = sglang_generation_context_limit(server_args)
+            if limit is not None:
+                self._engine_kwargs["generation_context_limit"] = limit
             mm_config = server_args.get("mm_process_config")
             if mm_config:
                 self._proxy_engine_kwargs["mm_process_config"] = mm_config
@@ -541,6 +547,7 @@ class RolloutController:
                 engine=f"{engine_class.__module__}.{engine_class.__name__}",
                 engine_name=self._engine_name(rank),
                 config=self.config,
+                **self._engine_kwargs,
             )
             for rank, worker in enumerate(self.workers)
         ]
@@ -840,6 +847,7 @@ class RolloutController:
                     engine=engine_class,
                     engine_name=self._proxy_engine_name(rank),
                     config=self.config,
+                    **self._engine_kwargs,
                     **self._proxy_engine_kwargs,
                 )
             )

@@ -1190,10 +1190,9 @@ class RemoteInfEngine(InferenceEngine):
                 "Please call generate multiple times with n_samples = 1."
             )
 
-        # Validate max_new_tokens
-        max_new_tokens = min(
-            gconfig.max_tokens - len(req.input_ids), gconfig.max_new_tokens
-        )
+        # Resolve once so resumed requests only spend the remaining budget.
+        context_limit = getattr(self.backend, "generation_context_limit", None)
+        max_new_tokens = req.effective_max_new_tokens(context_limit)
         if max_new_tokens <= 0:
             raise RuntimeError(
                 f"max_new_tokens ({max_new_tokens}) is non-positive! "

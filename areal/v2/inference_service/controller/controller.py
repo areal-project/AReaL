@@ -39,6 +39,7 @@ from areal.api.io_struct import LocalInfServerInfo
 from areal.utils import logging, stats_tracker
 from areal.utils.dynamic_import import bind_filter_kwargs
 from areal.utils.network import format_hostport
+from areal.utils.sglang_context import sglang_generation_context_limit
 
 logger = logging.getLogger("RolloutControllerV2")
 
@@ -503,6 +504,10 @@ class RolloutControllerV2:
             "--chat-template-type",
             agent_cfg.chat_template_type,
         ]
+        if inf_backend == "sglang" and server_args:
+            limit = sglang_generation_context_limit(server_args)
+            if limit is not None:
+                data_proxy_base_cmd += ["--generation-context-limit", str(limit)]
         if agent_cfg.engine_max_tokens is not None:
             data_proxy_base_cmd += [
                 "--engine-max-tokens",

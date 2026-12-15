@@ -1986,6 +1986,7 @@ async def test_proxy_start_inherits_current_weight_version(version):
     controller._worker_role = "rollout"
     controller.inf_engine = MockInferenceEngine
     controller.config = create_test_config()
+    controller._engine_kwargs = {}
     controller._proxy_engine_kwargs = {}
     controller.server_infos = [SimpleNamespace(host="127.0.0.1", port=9000)]
     controller.proxy_addrs = []
@@ -2047,5 +2048,40 @@ def test_proxy_receives_server_image_pixel_bounds(as_json, image, expected):
             config=kw["config"], mm_process_config=kw["mm_process_config"]
         )
         assert engine.image_pixel_bounds == expected
+    finally:
+        controller.destroy()
+
+
+def test_sglang_draft_limit_reaches_rollout_and_proxy_engines():
+    from unittest.mock import AsyncMock
+
+    from areal.engine.sglang_remote import RemoteSGLangEngine
+
+    scheduler = MockScheduler()
+    scheduler.create_engine = AsyncMock()
+    controller = RolloutController(
+        inf_engine=RemoteSGLangEngine,
+        config=create_test_config(backend="sglang:d1"),
+        scheduler=scheduler,
+    )
+    server_args = dict(
+        context_length=64,
+        speculative_algorithm="NEXTN",
+        speculative_num_steps=3,
+        speculative_eagle_topk=1,
+        speculative_num_draft_tokens=4,
+    )
+    try:
+        controller.initialize(role="rollout", server_args=server_args)
+        scheduler.fork_workers = Mock(return_value=["proxy-rollout/0"])
+        scheduler.async_call_engine = AsyncMock()
+        controller._proxy_collective_rpc_async = AsyncMock()
+        controller.start_proxy()
+
+        calls = scheduler.create_engine.await_args_list
+        assert len(calls) == 2
+        for call in calls:
+            assert call.kwargs["generation_context_limit"] == 60
+        assert server_args["context_length"] == 64
     finally:
         controller.destroy()

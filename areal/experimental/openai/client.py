@@ -70,6 +70,7 @@ from areal.experimental.openai.tool_call_parser import (
 from areal.experimental.openai.types import InteractionWithTokenLogpReward
 from areal.infra.processor_cache import ProcessorCallCache
 from areal.utils import logging
+from areal.utils.errors import ContextLengthExceededError
 from areal.utils.hf_utils import apply_chat_template
 from areal.utils.qwen_vl_image import (
     prepare_sglang_qwen_images,
@@ -123,10 +124,6 @@ os.environ["OPENAI_API_KEY"] = os.environ.get("OPENAI_API_KEY", "none")
 os.environ["OPENAI_BASE_URL"] = os.environ.get("OPENAI_BASE_URL", "none")
 
 logger = logging.getLogger("OpenAIClient")
-
-
-class ContextLengthExceededError(ValueError):
-    """Raised before generation when the prompt exhausts the context window."""
 
 
 @dataclass
@@ -1450,7 +1447,12 @@ class AsyncCompletionsWithReward(BaseAsyncCompletions):
         )
 
         # Call inference engine
-        response = await self.engine.agenerate(model_request)
+        try:
+            response = await self.engine.agenerate(model_request)
+        except ContextLengthExceededError:
+            if cache is not None:
+                cache.pop(completion_id, None)
+            raise
         output_text = self.tokenizer.decode(response.output_tokens_without_stop)
         reasoning_prefilled = (
             not self.tool_call_parser_allow_recovery
@@ -1947,7 +1949,12 @@ class AsyncResponsesWithReward(BaseAsyncResponses):
         )
 
         # Call inference engine
-        engine_resp = await self.engine.agenerate(model_request)
+        try:
+            engine_resp = await self.engine.agenerate(model_request)
+        except ContextLengthExceededError:
+            if cache is not None:
+                cache.pop(resp_id, None)
+            raise
         output_text = self.tokenizer.decode(engine_resp.output_tokens_without_stop)
         reasoning_prefilled = (
             not self.tool_call_parser_allow_recovery

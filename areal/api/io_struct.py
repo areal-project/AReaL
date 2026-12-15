@@ -18,6 +18,7 @@ from areal.api.alloc_mode import ModelAllocation
 from areal.api.cli_args import GenerationHyperparameters
 from areal.infra.platforms import current_platform
 from areal.utils import logging
+from areal.utils.errors import ContextLengthExceededError
 
 if TYPE_CHECKING:
     from transformers import AutoProcessor
@@ -48,6 +49,19 @@ class ModelRequest:
     vision_msg_vllm: list | None = None
     # Native video inputs for SGLang, optionally accompanied by image_data.
     video_data: list[str | dict[str, Any]] | None = None
+
+    def effective_max_new_tokens(self, context_limit: int | None = None) -> int:
+        """Budget generation against the expanded prompt before wire compaction."""
+        prompt_len = len(self.input_ids)
+        total = self.gconfig.max_tokens
+        if context_limit is not None:
+            if prompt_len >= context_limit:
+                raise ContextLengthExceededError(
+                    f"Prompt length {prompt_len} exhausts the usable context "
+                    f"of {context_limit} tokens."
+                )
+            total = min(total, context_limit)
+        return min(total - prompt_len, self.gconfig.max_new_tokens)
 
     def copy(self):
         return ModelRequest(

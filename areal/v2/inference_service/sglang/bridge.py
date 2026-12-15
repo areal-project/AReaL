@@ -26,6 +26,9 @@ class SGLangBridgeBackend:
     :class:`areal.engine.sglang_remote.SGLangBackend`.
     """
 
+    def __init__(self, *, generation_context_limit: int | None = None) -> None:
+        self.generation_context_limit = generation_context_limit
+
     # -- generation ---------------------------------------------------------
 
     def build_generation_request(
@@ -43,10 +46,7 @@ class SGLangBridgeBackend:
             )
 
         # Compute effective max_new_tokens
-        max_new_tokens = min(
-            gconfig.max_tokens - len(req.input_ids),
-            gconfig.max_new_tokens,
-        )
+        max_new_tokens = req.effective_max_new_tokens(self.generation_context_limit)
 
         sampling_params: dict[str, Any] = {
             "top_p": gconfig.top_p,

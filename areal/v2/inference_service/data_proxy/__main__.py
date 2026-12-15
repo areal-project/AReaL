@@ -77,6 +77,7 @@ def main():
         "--reasoning-parser",
         default="qwen3",
     )
+    parser.add_argument("--generation-context-limit", type=int, default=None)
     parser.add_argument(
         "--engine-max-tokens",
         type=int,
@@ -143,6 +144,7 @@ def main():
         tool_call_parser_allow_recovery=args.tool_call_parser_allow_recovery,
         reasoning_parser=args.reasoning_parser,
         engine_max_tokens=args.engine_max_tokens,
+        generation_context_limit=args.generation_context_limit,
         chat_template_type=args.chat_template_type,
         return_routed_experts=args.return_routed_experts,
         r3_num_moe_layers=args.r3_num_moe_layers,

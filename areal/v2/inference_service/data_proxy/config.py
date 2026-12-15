@@ -39,6 +39,9 @@ class DataProxyConfig:
     prefix_matcher: str | None = None
     prm: PRMConfig = field(default_factory=PRMConfig)
 
+    # Backend capacity after draft reservation, independent of client defaults.
+    generation_context_limit: int | None = None
+
     def __post_init__(self) -> None:
         if self.prm.enabled and self.prm.scorers and self.prm.error_policy != "reject":
             raise ValueError(

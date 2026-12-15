@@ -39,6 +39,7 @@ from areal.utils import perf_tracer, stats_tracker
 from areal.utils.errors import ModelExecutionTimeoutError
 from areal.utils.logging import getLogger
 from areal.utils.network import find_free_ports, format_host_for_url
+from areal.utils.sglang_context import sglang_generation_context_limit
 from areal.utils.sglang_image import (
     MM_PLACEHOLDER_MISMATCH,
     image_request_kwargs,
@@ -112,7 +113,8 @@ class SGLangBackend:
 
     request_id_field = "rid"
 
-    def __init__(self) -> None:
+    def __init__(self, *, generation_context_limit: int | None = None) -> None:
+        self.generation_context_limit = generation_context_limit
         self._readiness_endpoint = "/health"
 
     @staticmethod
@@ -579,6 +581,7 @@ class SGLangBackend:
 
     def launch_server(self, server_args: dict[str, Any]) -> subprocess.Popen:
         """Launch SGLang server subprocess."""
+        self.generation_context_limit = sglang_generation_context_limit(server_args)
         if server_args.get("nccl_port") is None and not server_args.get(
             "dist_init_addr"
         ):
@@ -749,6 +752,7 @@ class RemoteSGLangEngine(InferenceEngine):
         config: InferenceEngineConfig,
         *,
         mm_process_config: str | dict[str, Any] | None = None,
+        generation_context_limit: int | None = None,
     ):
         self.config = config
         # SGLangConfig.build_args serializes the mapping for its CLI.
@@ -761,7 +765,9 @@ class RemoteSGLangEngine(InferenceEngine):
             if image.get(key) is not None
         }
         # Pure composition - create internal engine with SGLang backend
-        self._engine = RemoteInfEngine(config, SGLangBackend())
+        self._engine = RemoteInfEngine(
+            config, SGLangBackend(generation_context_limit=generation_context_limit)
+        )
 
     @classmethod
     def from_pretrained(

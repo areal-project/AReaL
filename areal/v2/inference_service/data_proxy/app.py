@@ -42,6 +42,7 @@ from areal.infra.utils.http import create_httpx_client
 from areal.utils import logging
 from areal.utils.data import is_multi_modal_key
 from areal.utils.dynamic_import import import_from_string
+from areal.utils.errors import ContextLengthExceededError
 from areal.utils.seeding import derive_deterministic_seed
 from areal.v2.inference_service.data_proxy.config import DataProxyConfig
 from areal.v2.inference_service.data_proxy.pause import PauseState
@@ -239,7 +240,9 @@ def _create_inf_bridge(
             "the data proxy config."
         )
     if config.backend_type == "sglang":
-        backend = SGLangBridgeBackend()
+        backend = SGLangBridgeBackend(
+            generation_context_limit=config.generation_context_limit
+        )
     elif config.backend_type == "vllm":
         backend = VLLMBridgeBackend()
     else:
@@ -504,6 +507,11 @@ def create_app(config: DataProxyConfig) -> FastAPI:
                 areal_cache=areal_cache,
                 **kwargs,
             )
+        except ContextLengthExceededError as exc:
+            raise HTTPException(
+                status_code=400,
+                detail={"type": "context_length_exceeded", "message": str(exc)},
+            ) from exc
         except ValueError as exc:
             raise HTTPException(status_code=500, detail=str(exc)) from exc
         except Exception as exc:

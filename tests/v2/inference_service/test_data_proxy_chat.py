@@ -13,6 +13,7 @@ import pytest_asyncio
 from areal.api import ModelResponse
 from areal.experimental.openai.types import InteractionWithTokenLogpReward
 from areal.infra.rpc.serialization import deserialize_value
+from areal.utils.errors import ContextLengthExceededError
 from areal.utils.seeding import derive_deterministic_seed
 from areal.v2.inference_service.data_proxy.app import (
     _create_inf_bridge,
@@ -635,6 +636,19 @@ async def test_chat_completions_with_session_key(client, mock_areal_client):
     assert data["object"] == "chat.completion"
     assert data["choices"][0]["message"]["content"] == "Hello!"
     mock_areal_client.chat.completions.create.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_exhausted_context_returns_client_error(client, mock_areal_client):
+    mock_areal_client.chat.completions.create.side_effect = ContextLengthExceededError(
+        "No space for generation"
+    )
+    resp = await client.post(
+        "/chat/completions",
+        json={"model": "sglang", "messages": [{"role": "user", "content": "hi"}]},
+    )
+    assert resp.status_code == 400
+    assert resp.json()["detail"]["type"] == "context_length_exceeded"
 
 
 @pytest.mark.asyncio
