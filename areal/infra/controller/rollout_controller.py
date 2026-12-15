@@ -328,8 +328,12 @@ class RolloutController:
         # Schedule inference engines in the granularity of instance sizes,
         # usually TP x PP.
         self._worker_role = role
-        # Rollout and proxy workers share the server's usable context window.
+
+        # Resolve the effective context window for all inference workers.
         self.config = self.config.with_server_context(server_args)
+
+        # Proxy engines run separately from the server and do not receive its
+        # launch arguments. Only forward explicit SGLang image preprocessing.
         self._proxy_engine_kwargs = {}
         if self.rollout_alloc.backend == "sglang" and server_args:
             mm_config = server_args.get("mm_process_config")
