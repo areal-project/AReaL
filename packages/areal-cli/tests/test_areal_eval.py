@@ -278,3 +278,116 @@ def test_cli_eval_run_supports_toml_config_and_cli_overrides(tmp_path: Path) -> 
         "max_turns": 12,
         "env_backend": {"built_url": "http://127.0.0.1:9000"},
     }
+
+
+def test_eval_runner_validation_precedence_and_all_exception_exit(
+    tmp_path: Path,
+) -> None:
+    class _BadBackend:
+        name = "bad_env"
+
+        def __init__(self) -> None:
+            self._returns = iter([None, {"status": "env_error"}, 1.0])
+
+        async def run_episode(self, task: dict[str, Any], proxy: Any) -> Any:
+            return next(self._returns)
+
+    summary, records = asyncio.run(
+        run_eval(
+            _BadBackend(),
+            dataset=[{"i": 0}, {"i": 1}, {"i": 2}],
+            base_url="http://127.0.0.1:8080/v1",
+            concurrency=1,
+        )
+    )
+    assert summary.ok == 0
+    assert summary.exception == 3
+    assert all(r.status == "exception" for r in records)
+
+    class _SparseDenseBackend:
+        name = "sparse_dense"
+
+        async def run_episode(self, task: dict[str, Any], proxy: Any) -> _StubOutcome:
+            return _StubOutcome(
+                status="ok",
+                reward={"c-1": 1.0},
+                metadata={"env_terminal_reward": 0.0},
+            )
+
+    sparse_summary, _ = asyncio.run(
+        run_eval(
+            _SparseDenseBackend(),
+            dataset=[{"i": 0}],
+            base_url="http://127.0.0.1:8080/v1",
+        )
+    )
+    assert sparse_summary.mean_reward == 0.0
+    assert sparse_summary.pass_rate == 0.0
+
+    # Explicit session_factory wins over **kwargs, and CLI --model overrides [args].model.
+    sf_file = tmp_path / "sf_agent.py"
+    sf_file.write_text(
+        "from dataclasses import dataclass, field\n"
+        "from typing import Any\n"
+        "@dataclass\n"
+        "class Out:\n"
+        "    status: str = 'ok'\n"
+        "    reward: float = 1.0\n"
+        "    metadata: dict[str, Any] = field(default_factory=dict)\n"
+        "class SFAgent:\n"
+        "    name = 'sf'\n"
+        "    def __init__(self, *, session_factory: Any, model: str = 'init', **kwargs: Any) -> None:\n"
+        "        self.sf = session_factory\n"
+        "        self.model = model\n"
+        "    async def run_episode(self, task: dict[str, Any], proxy: Any) -> Out:\n"
+        "        return Out(metadata={'sf': self.sf, 'model': self.model})\n",
+        encoding="utf-8",
+    )
+    env_file = tmp_path / "sf_env.py"
+    env_file.write_text("def make():\n    return 'built-sf'\n", encoding="utf-8")
+    ds_file = tmp_path / "ds.jsonl"
+    ds_file.write_text('{"x": 1}\n', encoding="utf-8")
+    out_file = tmp_path / "sf_out.jsonl"
+    cfg_file = tmp_path / "sf.toml"
+    cfg_file.write_text(
+        f'backend = "{sf_file}:SFAgent"\n'
+        f'dataset = "{ds_file}"\n'
+        'base_url = "http://127.0.0.1:8080/v1"\n'
+        f'output = "{out_file}"\n'
+        "[env_backend]\n"
+        f'type = "{env_file}:make"\n'
+        "[args]\n"
+        'model = "toml-arg-model"\n',
+        encoding="utf-8",
+    )
+    runner = CliRunner()
+    res = runner.invoke(
+        cli, ["eval", "run", "-c", str(cfg_file), "--model", "cli-override"]
+    )
+    assert res.exit_code == 0, res.output
+    rec = json.loads(out_file.read_text(encoding="utf-8").strip())
+    assert rec["metadata"] == {"sf": "built-sf", "model": "cli-override"}
+
+    # All-exception run must exit nonzero while still printing JSON summary.
+    crash_file = tmp_path / "crash_agent.py"
+    crash_file.write_text(
+        "class CrashAgent:\n"
+        "    name = 'crash'\n"
+        "    async def run_episode(self, task, proxy):\n"
+        "        raise RuntimeError('upstream 401')\n",
+        encoding="utf-8",
+    )
+    crash_res = runner.invoke(
+        cli,
+        [
+            "eval",
+            "run",
+            f"{crash_file}:CrashAgent",
+            "--base-url",
+            "http://127.0.0.1:8080/v1",
+            "--dataset",
+            str(ds_file),
+        ],
+    )
+    assert crash_res.exit_code != 0
+    assert "upstream 401" in crash_res.output

@@ -9,6 +9,7 @@ import importlib
 import importlib.util
 import inspect
 import json
+import math
 import sys
 import time
 import tomllib
@@ -432,12 +433,16 @@ def build_env_backend(spec: Any) -> Any:
     return spec
 
 
+_VALID_OUTCOME_STATUSES = frozenset({"ok", "model_error", "env_error"})
+
+
 def _instantiate_backend(
     target: str,
     *,
     backend_kwargs: dict[str, Any] | None = None,
     env_backend: Any = None,
     model: str | None = None,
+    override_model: bool = False,
 ) -> Any:
     cls = _resolve_backend_class(target)
     kwargs = dict(backend_kwargs or {})
@@ -456,17 +461,19 @@ def _instantiate_backend(
         and "session_factory" not in kwargs
     ):
         built_env = build_env_backend(env_backend)
-        if sig is not None and ("env_backend" in sig.parameters or has_var_kw):
+        if sig is not None and "env_backend" in sig.parameters:
             kwargs["env_backend"] = built_env
         elif sig is not None and "session_factory" in sig.parameters:
             kwargs["session_factory"] = built_env
+        elif has_var_kw:
+            kwargs["env_backend"] = built_env
         else:
             raise TypeError(
                 f"Backend {target!r} does not accept an 'env_backend' or "
                 "'session_factory' parameter"
             )
 
-    if model is not None and "model" not in kwargs:
+    if model is not None and (override_model or "model" not in kwargs):
         if sig is not None and ("model" in sig.parameters or has_var_kw):
             kwargs["model"] = model
 
@@ -479,12 +486,114 @@ def _instantiate_backend(
     return backend
 
 
-def _extract_scalar_reward(reward: float | dict[str, float] | None) -> float | None:
+def _validate_outcome(
+    outcome: Any,
+) -> tuple[
+    str,
+    float | dict[str, float] | None,
+    str | None,
+    dict[str, float],
+    dict[str, Any],
+]:
+    """Validate an ``EpisodeOutcome`` or duck-typed outcome object."""
+    if outcome is None or isinstance(
+        outcome, (Mapping, str, bytes, int, float, bool, list, tuple)
+    ):
+        raise TypeError(
+            "Backend run_episode() must return an EpisodeOutcome object, "
+            f"got {type(outcome).__name__}"
+        )
+    if not hasattr(outcome, "status"):
+        raise TypeError(
+            "Backend outcome is missing required 'status' attribute "
+            f"(got {type(outcome).__name__})"
+        )
+    status = outcome.status
+    if not isinstance(status, str) or status not in _VALID_OUTCOME_STATUSES:
+        raise ValueError(
+            f"Outcome status must be one of {sorted(_VALID_OUTCOME_STATUSES)}, "
+            f"got {status!r}"
+        )
+
+    raw_reward = getattr(outcome, "reward", None)
+    reward: float | dict[str, float] | None
+    if raw_reward is None:
+        if status == "ok":
+            raise ValueError("Outcome reward is required when status == 'ok'")
+        reward = None
+    elif isinstance(raw_reward, bool):
+        raise ValueError("Outcome reward must be float or dict, not bool")
+    elif isinstance(raw_reward, (int, float)):
+        fval = float(raw_reward)
+        if not math.isfinite(fval):
+            raise ValueError(f"Outcome reward must be finite, got {raw_reward!r}")
+        reward = fval
+    elif isinstance(raw_reward, Mapping):
+        validated_map: dict[str, float] = {}
+        for key, value in raw_reward.items():
+            if not isinstance(key, str) or not key:
+                raise ValueError("Outcome reward dict keys must be non-empty strings")
+            if isinstance(value, bool) or not isinstance(value, (int, float)):
+                raise ValueError(
+                    f"Outcome reward[{key!r}] must be numeric, got {type(value).__name__}"
+                )
+            fval = float(value)
+            if not math.isfinite(fval):
+                raise ValueError(
+                    f"Outcome reward[{key!r}] must be finite, got {value!r}"
+                )
+            validated_map[key] = fval
+        reward = validated_map
+    else:
+        raise ValueError(
+            "Outcome reward must be float, dict[str, float], or None, "
+            f"got {type(raw_reward).__name__}"
+        )
+
+    raw_reason = getattr(outcome, "reason", None)
+    reason = None if raw_reason is None else str(raw_reason)
+
+    raw_metrics = getattr(outcome, "metrics", None)
+    if raw_metrics is None:
+        metrics: dict[str, float] = {}
+    elif isinstance(raw_metrics, Mapping):
+        metrics = dict(raw_metrics)
+    else:
+        raise TypeError(
+            f"Outcome metrics must be a mapping or None, got {type(raw_metrics).__name__}"
+        )
+
+    raw_metadata = getattr(outcome, "metadata", None)
+    if raw_metadata is None:
+        metadata: dict[str, Any] = {}
+    elif isinstance(raw_metadata, Mapping):
+        metadata = dict(raw_metadata)
+    else:
+        raise TypeError(
+            "Outcome metadata must be a mapping or None, "
+            f"got {type(raw_metadata).__name__}"
+        )
+
+    return status, reward, reason, metrics, metadata
+
+
+def _extract_scalar_reward(
+    reward: float | dict[str, float] | None,
+    metadata: Mapping[str, Any] | None = None,
+) -> float | None:
     if reward is None:
         return None
     if isinstance(reward, (int, float)) and not isinstance(reward, bool):
         return float(reward)
-    if isinstance(reward, dict) and reward:
+    if isinstance(reward, dict):
+        if metadata is not None and "env_terminal_reward" in metadata:
+            terminal = metadata["env_terminal_reward"]
+            if terminal is None:
+                return 0.0
+            if isinstance(terminal, (int, float)) and not isinstance(terminal, bool):
+                return float(terminal)
+        if not reward:
+            return 0.0
         last_val = reward[next(reversed(reward))]
         if isinstance(last_val, (int, float)) and not isinstance(last_val, bool):
             return float(last_val)
@@ -545,6 +654,7 @@ async def run_eval(
     base_url: str,
     api_key: str = DEFAULT_EVAL_API_KEY,
     model: str | None = None,
+    override_model: bool = False,
     concurrency: int = DEFAULT_EVAL_CONCURRENCY,
     backend_kwargs: dict[str, Any] | None = None,
     env_backend: Any = None,
@@ -565,6 +675,7 @@ async def run_eval(
             backend_kwargs=backend_kwargs,
             env_backend=env_backend,
             model=model,
+            override_model=override_model,
         )
         if isinstance(backend_target, str)
         else backend_target
@@ -588,6 +699,7 @@ async def run_eval(
             )
             try:
                 outcome = await backend.run_episode(task, proxy)
+                status, reward, reason, metrics, metadata = _validate_outcome(outcome)
             except Exception as exc:
                 return EpisodeEvalRecord(
                     index=idx,
@@ -599,33 +711,38 @@ async def run_eval(
                     duration_seconds=time.monotonic() - ep_start,
                 )
 
-            status = str(getattr(outcome, "status", "ok"))
-            reward = getattr(outcome, "reward", None)
-            reason = getattr(outcome, "reason", None)
-            metrics = dict(getattr(outcome, "metrics", None) or {})
-            metadata = dict(getattr(outcome, "metadata", None) or {})
             return EpisodeEvalRecord(
                 index=idx,
                 task=task,
                 status=status,
                 reward=reward,
-                scalar_reward=_extract_scalar_reward(reward),
+                scalar_reward=_extract_scalar_reward(reward, metadata),
                 reason=reason,
                 metrics=metrics,
                 metadata=metadata,
                 duration_seconds=time.monotonic() - ep_start,
             )
 
+    episode_tasks = [
+        asyncio.create_task(_run_one(i, task)) for i, task in enumerate(dataset)
+    ]
     try:
-        records = list(
-            await asyncio.gather(*(_run_one(i, task) for i, task in enumerate(dataset)))
-        )
+        records = list(await asyncio.gather(*episode_tasks))
+    except BaseException:
+        for t in episode_tasks:
+            if not t.done():
+                t.cancel()
+        if episode_tasks:
+            await asyncio.gather(*episode_tasks, return_exceptions=True)
+        raise
     finally:
-        aclose = getattr(backend, "aclose", None)
-        if callable(aclose):
-            await aclose()
-        if owns_client:
-            await client.aclose()
+        try:
+            aclose = getattr(backend, "aclose", None)
+            if callable(aclose):
+                await aclose()
+        finally:
+            if owns_client:
+                await client.aclose()
 
     output_str: str | None = None
     if output_path is not None:

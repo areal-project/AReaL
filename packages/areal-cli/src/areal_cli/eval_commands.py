@@ -110,6 +110,7 @@ def build_eval_run_command() -> click.Command:
                 api_key
                 or cfg.api_key
                 or os.environ.get("OPENAI_API_KEY")
+                or os.environ.get("AREAL_INF_ADMIN_API_KEY")
                 or DEFAULT_EVAL_API_KEY
             )
             effective_model = model if model is not None else cfg.model
@@ -142,13 +143,14 @@ def build_eval_run_command() -> click.Command:
                 effective_dataset,
                 dataset_kwargs=cfg.dataset_args or None,
             )
-            summary, _ = asyncio.run(
+            summary, records = asyncio.run(
                 run_eval(
                     effective_backend,
                     dataset=dataset,
                     base_url=effective_base_url,
                     api_key=effective_api_key,
                     model=effective_model,
+                    override_model=model is not None,
                     concurrency=effective_concurrency,
                     backend_kwargs=merged_kwargs,
                     env_backend=cfg.env_backend,
@@ -159,6 +161,15 @@ def build_eval_run_command() -> click.Command:
             raise click.ClickException(str(exc)) from exc
 
         click.echo(json.dumps(summary.to_dict(), indent=2, ensure_ascii=False))
+        if summary.total > 0 and summary.exception == summary.total:
+            first_error = next(
+                (rec.reason for rec in records if rec.reason),
+                "unknown error",
+            )
+            raise click.ClickException(
+                f"All {summary.total} evaluation episodes failed with exceptions "
+                f"(first error: {first_error})"
+            )
 
     return eval_run_cmd
 
