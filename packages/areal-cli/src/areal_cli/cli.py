@@ -14,6 +14,7 @@ import click
 from areal_cli import __version__
 from areal_cli.commands import register_train_commands
 from areal_cli.config import DEFAULT_RAY_ADDRESS, ENV_RAY_ADDRESS
+from areal_cli.eval_commands import register_eval_commands
 
 
 def _has_full_areal() -> bool:
@@ -104,6 +105,15 @@ def train() -> None:
 
 register_train_commands(train)
 cli.add_command(train)
+
+
+@click.group(name="eval", help="Evaluate AReaL EnvBackends against a model endpoint.")
+def eval_group() -> None:
+    pass
+
+
+register_eval_commands(eval_group)
+cli.add_command(eval_group)
 
 
 if __name__ == "__main__":

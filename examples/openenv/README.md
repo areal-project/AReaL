@@ -103,3 +103,38 @@ L4 (23 GiB), with PyTorch 2.9.1+cu128, SGLang 0.5.10.post1, and Transformers 5.3
 All three runs completed with zero rejected rollouts and zero proxy system errors. At
 GridWorld step 2, one of 16 episodes reached the goal. Across the ten steps, the minimum
 exported task reward was −0.80253, matching ten discounted −0.1 rewards.
+
+## BrowserGym local evaluation (MiniWoB++)
+
+`BrowserGymAgent` (`examples/openenv/browsergym_agent.py:BrowserGymAgent`) drives a
+BrowserGym session through `StepEnvAdapter` with a pluggable `[env_backend]` (e.g.
+`type = "openenv"`, `env = "browsergym"`, or a custom `path/to/env.py:make_env` factory)
+and can be evaluated directly with `areal eval run` against `areal inf` or any
+OpenAI-compatible endpoint.
+
+1. Start an OpenEnv BrowserGym server (e.g. via the official MiniWoB++ container or a
+   local checkout of `envs/browsergym_env`):
+
+```bash
+docker run --rm -p 8000:8000 \
+  -e BROWSERGYM_BENCHMARK=miniwob \
+  -e BROWSERGYM_TASK_NAME=click-test \
+  ghcr.io/openenv/openenv-browsergym-env:latest
+```
+
+2. Ensure an OpenAI-compatible model endpoint is running (e.g. `areal inf run` +
+   `areal inf register`, or any SGLang / vLLM / OpenAI server), then run using
+   [`eval_browsergym.toml`](./eval_browsergym.toml):
+
+```bash
+areal eval run -c examples/openenv/eval_browsergym.toml \
+  --base-url http://127.0.0.1:8080/v1 \
+  --model default
+```
+
+Any TOML setting can be overridden via CLI flags (e.g. `--dataset`,
+`--arg max_turns=10`, `--arg include_screenshot=true`). `--dataset` accepts either a
+`.jsonl`/`.json` file (each row in
+[`browsergym_miniwob.jsonl`](./browsergym_miniwob.jsonl) passes `task_name` and optional
+`seed` into `OpenEnvSession.reset(...)`) or a custom Python loader
+(`path/to/data.py:load_dataset`).

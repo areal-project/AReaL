@@ -47,6 +47,23 @@ areal train logs <job_id> -n 200 -f
 areal train stop <job_id>
 ```
 
+Evaluate any `EnvBackend` locally against `areal inf` or any OpenAI-compatible endpoint
+via a TOML config (`-c`) or inline flags (`--dataset` accepts `.jsonl`/`.json` files or
+a Python loader `file.py:fn` / `mod:fn`):
+
+```bash
+areal eval run -c examples/openenv/eval_browsergym.toml
+```
+
+Override any TOML field directly from the CLI:
+
+```bash
+areal eval run -c examples/openenv/eval_browsergym.toml \
+  --base-url http://127.0.0.1:8080/v1 \
+  --model default \
+  --arg max_turns=10
+```
+
 ## Python SDK
 
 ```python

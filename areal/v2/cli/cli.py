@@ -5,6 +5,7 @@ from __future__ import annotations
 import click
 
 from areal.v2.cli.agent import agent
+from areal.v2.cli.eval import eval_cmd
 from areal.v2.cli.inference import inf
 from areal.v2.cli.training import train
 from areal.version import __version__
@@ -27,5 +28,6 @@ def cli(ctx: click.Context, ray_address: str | None) -> None:
 
 
 cli.add_command(agent)
+cli.add_command(eval_cmd)
 cli.add_command(inf)
 cli.add_command(train)

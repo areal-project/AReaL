@@ -4,18 +4,39 @@
 
 from .version import __version__  # noqa
 
-from .infra import (
-    RolloutController,
-    StalenessManager,
-    TrainController,
-    WorkflowExecutor,
-    current_platform,
-    workflow_context,
+_INFRA_EXPORTS = (
+    "RolloutController",
+    "StalenessManager",
+    "TrainController",
+    "WorkflowExecutor",
+    "current_platform",
+    "workflow_context",
 )
+_TRAINER_EXPORTS = ("DPOTrainer", "PPOTrainer", "RWTrainer", "SFTTrainer")
 
 
 def __getattr__(name: str):
-    if name in ("DPOTrainer", "PPOTrainer", "RWTrainer", "SFTTrainer"):
+    if name in _INFRA_EXPORTS:
+        from .infra import (
+            RolloutController,
+            StalenessManager,
+            TrainController,
+            WorkflowExecutor,
+            current_platform,
+            workflow_context,
+        )
+
+        _map = {
+            "RolloutController": RolloutController,
+            "StalenessManager": StalenessManager,
+            "TrainController": TrainController,
+            "WorkflowExecutor": WorkflowExecutor,
+            "current_platform": current_platform,
+            "workflow_context": workflow_context,
+        }
+        globals().update(_map)
+        return _map[name]
+    if name in _TRAINER_EXPORTS:
         from .trainer import DPOTrainer, PPOTrainer, RWTrainer, SFTTrainer
 
         _map = {
@@ -27,6 +48,10 @@ def __getattr__(name: str):
         globals().update(_map)
         return _map[name]
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def __dir__():
+    return list(__all__)
 
 
 __all__ = [

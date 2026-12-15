@@ -691,3 +691,151 @@ def test_openenv_training_presets_load_and_dispatch(monkeypatch, tmp_path, task_
             "truncation_policy": config.truncation_policy,
         },
     )
+
+
+@pytest.mark.parametrize(
+    "text, expected",
+    [
+        ("click('12')", "click('12')"),
+        (
+            "<think>Need to press submit</think>\n```python\nfill('13', 'hi')\n```",
+            "fill('13', 'hi')",
+        ),
+        ("I will try scroll('down') then click('9').", "click('9')"),
+        ("", "noop()"),
+    ],
+)
+def test_parse_browsergym_action_extracts_call(monkeypatch, text, expected):
+    from examples.openenv.browsergym_agent import parse_browsergym_action
+
+    monkeypatch.setitem(
+        sys.modules,
+        "browsergym_env.models",
+        SimpleNamespace(BrowserGymAction=SimpleNamespace),
+    )
+    assert parse_browsergym_action(text).action_str == expected
+
+
+@pytest.mark.asyncio
+async def test_browsergym_agent_runs_episode_and_forwards_task_name(monkeypatch):
+    """Pickled BrowserGymAgent resets with task_name/seed and scores episode reward."""
+    from examples.openenv.browsergym_agent import BrowserGymAgent
+
+    reset_calls = []
+    actions = []
+
+    class BrowserGymClient:
+        def __init__(self, *, base_url):
+            assert base_url == "http://browsergym.invalid"
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_exc):
+            return None
+
+        async def reset(self, **kwargs):
+            reset_calls.append(kwargs)
+            return SimpleNamespace(
+                observation=SimpleNamespace(
+                    goal="Click Submit",
+                    url="http://miniwob/click-test",
+                    axtree_txt="[12] button 'Submit'",
+                    text="",
+                    error="",
+                    last_action_error=False,
+                    screenshot=None,
+                ),
+                done=False,
+            )
+
+        async def step(self, action):
+            actions.append(action.action_str)
+            return SimpleNamespace(
+                observation=SimpleNamespace(
+                    goal="Click Submit",
+                    url="http://miniwob/click-test",
+                    axtree_txt="",
+                    text="",
+                    error="",
+                    last_action_error=False,
+                    screenshot=None,
+                ),
+                reward=1.0,
+                done=True,
+                metadata=None,
+            )
+
+    def completion_endpoint(request):
+        body = json.loads(request.content)
+        assert body["model"] == "qwen-local"
+        assert "Click Submit" in body["messages"][-1]["content"]
+        return httpx.Response(
+            200,
+            json={
+                "id": "bg-1",
+                "object": "chat.completion",
+                "created": 0,
+                "model": "qwen-local",
+                "choices": [
+                    {
+                        "index": 0,
+                        "message": {"role": "assistant", "content": "click('12')"},
+                        "finish_reason": "stop",
+                    }
+                ],
+            },
+        )
+
+    monkeypatch.setitem(
+        sys.modules,
+        "browsergym_env",
+        SimpleNamespace(BrowserGymEnv=BrowserGymClient),
+    )
+    monkeypatch.setitem(
+        sys.modules,
+        "browsergym_env.models",
+        SimpleNamespace(BrowserGymAction=SimpleNamespace),
+    )
+
+    agent = BrowserGymAgent(
+        env_backend={
+            "type": "openenv",
+            "env": "browsergym",
+            "url": "http://browsergym.invalid",
+        },
+        model="qwen-local",
+        record_trajectory=True,
+    )
+    agent = pickle.loads(pickle.dumps(agent))
+    assert isinstance(agent, EnvBackend)
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(completion_endpoint)
+    ) as http:
+        proxy = ProxyEndpoint(
+            base_url="http://proxy.invalid",
+            api_key="eval-key",
+            session_id="eval-0",
+            http_client=http,
+            export_style="individual",
+        )
+        outcome = await agent.run_episode(
+            {"task_name": "click-test", "seed": 42}, proxy
+        )
+        await agent.aclose()
+
+    assert reset_calls == [{"task_name": "click-test", "seed": 42}]
+    assert actions == ["click('12')"]
+    assert outcome.status == "ok"
+    assert outcome.reward == 1.0
+    assert outcome.metadata["trajectory"] == [
+        {
+            "turn": 1,
+            "goal": "Click Submit",
+            "url": "http://miniwob/click-test",
+            "last_action_error": False,
+            "response": "click('12')",
+            "action": "click('12')",
+        }
+    ]

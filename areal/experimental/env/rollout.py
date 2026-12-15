@@ -30,7 +30,7 @@ class StepResult:
 class StepSession(Protocol):
     """One rollout's environment lease, managed with ``async with``."""
 
-    async def reset(self, seed: int | None = None) -> Any: ...
+    async def reset(self, seed: int | None = None, **kwargs: Any) -> Any: ...
 
     async def step(self, action: Any) -> StepResult: ...
 
@@ -109,6 +109,7 @@ async def run_environment(
     missing_reward_policy: MissingRewardPolicy = "reject",
     truncation_policy: TruncationPolicy = "drop",
     seed: int | None = None,
+    reset_kwargs: Mapping[str, Any] | None = None,
 ) -> EnvRolloutResult:
     """Run one session and associate each reward with its generating completion.
 
@@ -133,7 +134,11 @@ async def run_environment(
 
     rewards: dict[str, float | None] = {}
     async with await session_factory.acquire(task_data) as session:
-        observation = await session.reset(seed=seed)
+        observation = (
+            await session.reset(seed=seed, **reset_kwargs)
+            if reset_kwargs
+            else await session.reset(seed=seed)
+        )
         for _ in range(max_turns):
             completion_id, action = await decide(observation)
             if completion_id in rewards:
@@ -177,6 +182,7 @@ class StepEnvAdapter:
         reward_mode: RewardMode = "episode",
         truncation_policy: TruncationPolicy = "drop",
         missing_reward_policy: MissingRewardPolicy = "reject",
+        reset_kwargs_fn: Callable[[dict[str, Any]], Mapping[str, Any]] | None = None,
     ):
         self.name = name
         self._session_factory = session_factory
@@ -185,6 +191,7 @@ class StepEnvAdapter:
         self._reward_mode = reward_mode
         self._truncation_policy = truncation_policy
         self._missing_reward_policy = missing_reward_policy
+        self._reset_kwargs_fn = reset_kwargs_fn
 
     async def run_episode(
         self, task: dict[str, Any], proxy: ProxyEndpoint
@@ -194,6 +201,14 @@ class StepEnvAdapter:
                 'Dense environment rewards require export_style="individual"'
             )
 
+        seed: int | None = None
+        extra_reset_kwargs: dict[str, Any] | None = None
+        if self._reset_kwargs_fn is not None:
+            raw_kwargs = dict(self._reset_kwargs_fn(task))
+            raw_seed = raw_kwargs.pop("seed", None)
+            seed = int(raw_seed) if raw_seed is not None else None
+            extra_reset_kwargs = raw_kwargs or None
+
         result = await run_environment(
             self._session_factory,
             task,
@@ -202,6 +217,8 @@ class StepEnvAdapter:
             reward_mode=self._reward_mode,
             truncation_policy=self._truncation_policy,
             missing_reward_policy=self._missing_reward_policy,
+            seed=seed,
+            reset_kwargs=extra_reset_kwargs,
         )
         reason = result.stop_reason
         if result.reward is None and not reason:

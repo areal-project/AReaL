@@ -533,3 +533,41 @@ async def test_openenv_session_factory_closes_client_when_connect_is_cancelled()
         await task
     assert waiting_for_close
     assert closed.is_set()
+
+
+@pytest.mark.asyncio
+async def test_step_env_adapter_forwards_task_reset_kwargs_to_openenv_session():
+    """StepEnvAdapter forwards per-task seed and extra kwargs (e.g. task_name) to reset."""
+    reset_calls = []
+
+    class Client:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_exc):
+            return None
+
+        async def reset(self, **kwargs):
+            reset_calls.append(kwargs)
+            return SimpleNamespace(observation=0, done=False)
+
+        async def step(self, _action):
+            return SimpleNamespace(observation=1, reward=1.0, done=True, metadata=None)
+
+    adapter = StepEnvAdapter(
+        "browsergym",
+        OpenEnvSessionFactory(lambda _task: Client()),
+        lambda _task, _proxy: decide,
+        max_turns=1,
+        reset_kwargs_fn=lambda task: {
+            "task_name": task["task_name"],
+            "seed": task["seed"],
+        },
+    )
+    proxy = ProxyEndpoint("http://proxy.invalid", "key", "session")
+
+    outcome = await adapter.run_episode({"task_name": "click-test", "seed": 7}, proxy)
+
+    assert reset_calls == [{"task_name": "click-test", "seed": 7}]
+    assert outcome.status == "ok"
+    assert outcome.reward == 1.0
