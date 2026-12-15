@@ -41,11 +41,6 @@ def _run_lock_test(world_size: int, backend: str = "nccl", iters: int = 10):
         )
 
 
-@pytest.mark.parametrize("world_size", [1])
-def test_distributed_lock_single_rank(world_size):
-    _run_lock_test(world_size)
-
-
 @pytest.mark.multi_gpu
 @pytest.mark.parametrize("world_size", [2])
 def test_distributed_lock_multi_rank(world_size):

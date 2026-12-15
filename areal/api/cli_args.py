@@ -1371,6 +1371,12 @@ class MegatronEngineConfig:
             raise ValueError(
                 "lm_head_loss_chunk_size does not support enable_mtp_training=True"
             )
+        if self.moe_enable_deepep and self.bridge_type == "megatron-bridge":
+            raise ValueError(
+                "megatron.moe_enable_deepep=True is not supported for "
+                "bridge_type='megatron-bridge' because it forces "
+                "moe_token_dispatcher_type='alltoall' (DeepEP requires 'flex')."
+            )
 
 
 class SchedulingStrategyType(str, Enum):
@@ -3010,6 +3016,26 @@ class SGLangConfig:
         backend = args.pop("fp8_gemm_runner_backend", None)
         if backend is not None:
             args["fp8_gemm_backend"] = backend
+        if pkg_version.is_version_greater_or_equal("sglang", "0.5.20"):
+            if args.get("torchao_config"):
+                raise ValueError(
+                    "SGLang >= 0.5.20 removed --torchao-config; "
+                    "leave sglang.torchao_config empty."
+                )
+            if args.get("enable_nan_detection"):
+                raise ValueError(
+                    "SGLang >= 0.5.20 removed --enable-nan-detection; "
+                    "use the SGLANG_SANITIZE_NAN_LOGITS environment variable instead."
+                )
+            # SGLang split the legacy decode graph options from prefill graphs.
+            for key in ("cuda_graph_max_bs", "cuda_graph_bs"):
+                value = args.pop(key, None)
+                if value is not None:
+                    args.setdefault(f"{key}_decode", value)
+            # SGLang renamed the hybrid-Mamba radix cache strategy option.
+            mamba_strategy = args.pop("mamba_scheduler_strategy", None)
+            if mamba_strategy is not None:
+                args.setdefault("mamba_radix_cache_strategy", mamba_strategy)
         return get_py_cmd("areal.v2.inference_service.sglang.launch_server", args)
 
     @staticmethod
@@ -3206,6 +3232,16 @@ class PRMConfig:
 
 
 @dataclass
+class RolloutTraceConfig:
+    """Opt-in v1 proxy session timing for step rollout breakdown."""
+
+    enabled: bool = field(
+        default=False,
+        metadata={"help": "Track v1 agent sessions for step rollout timing breakdown."},
+    )
+
+
+@dataclass
 class AgentConfig:
     """Configuration for agent workflows and the experimental agent service controller.
 
@@ -3370,6 +3406,10 @@ class AgentConfig:
             "help": "Process-reward shaping applied by the v1 or v2 proxy on concat "
             "trajectory export, before interactions are serialized."
         },
+    )
+    rollout_trace: RolloutTraceConfig = field(
+        default_factory=RolloutTraceConfig,
+        metadata={"help": "Optional v1 session timing for step rollout breakdown."},
     )
 
     def __post_init__(self) -> None:

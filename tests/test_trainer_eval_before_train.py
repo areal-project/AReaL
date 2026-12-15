@@ -185,6 +185,7 @@ def _build_ppo_trainer(events: list[tuple], *, recovered: bool = False):
     trainer.train_dataloader = [[{}], [{}]] if recovered else [[{}]]
     trainer.saver = _FakeSaver()
     trainer.actor = _FailingPPOActor(events)
+    trainer.rollout = None
     trainer.critic = None
     trainer.ref = None
     trainer.teacher = None

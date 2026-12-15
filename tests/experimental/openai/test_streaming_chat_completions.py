@@ -17,7 +17,7 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, create_autospec
 
 import pytest
-from openai import AsyncOpenAI
+from openai import APIError, APIStatusError, AsyncOpenAI
 from openai.types.chat import ChatCompletion, ChatCompletionChunk, ChatCompletionMessage
 from openai.types.chat.chat_completion import Choice
 from openai.types.chat.chat_completion_chunk import Choice as ChunkChoice
@@ -29,6 +29,7 @@ from areal.api import ModelResponse
 from areal.experimental.openai.client import ArealOpenAI, AsyncCompletionsWithReward
 from areal.experimental.openai.proxy import proxy_rollout_server as srv
 from areal.experimental.openai.types import InteractionWithTokenLogpReward
+from areal.v2.inference_service.router.client import GenerationConnectionError
 
 # ---------------------------------------------------------------------------
 # Helpers (same pattern as test_proxy_rollout_server.py)
@@ -543,6 +544,51 @@ async def test_sdk_template_options_reach_internal_client(monkeypatch, enable_th
 
     assert response.choices[0].message.content == "hello"
     assert captured == [{"chat_template_kwargs": options}]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+async def test_generation_connection_failure_is_not_retried(monkeypatch, stream):
+    calls = 0
+
+    async def create(**kwargs):
+        nonlocal calls
+        calls += 1
+        raise GenerationConnectionError("Backend connection failed before send")
+
+    mock_client = MagicMock()
+    mock_client.chat.completions.create = create
+    monkeypatch.setattr(srv, "_openai_client", mock_client)
+    monkeypatch.setattr(srv, "_capacity", 1)
+
+    async with _client() as client:
+        start = await client.post(
+            "/rl/start_session", headers=_admin_headers(), json={"task_id": "connect"}
+        )
+        sdk = AsyncOpenAI(
+            base_url="http://testserver/v1",
+            api_key=start.json()["api_key"],
+            http_client=client,
+            max_retries=2,
+        )
+        request = {"model": "default", "messages": [{"role": "user", "content": "hi"}]}
+        if stream:
+            response = await sdk.chat.completions.create(**request, stream=True)
+            with pytest.raises(APIError) as error:
+                async with response:
+                    async for _ in response:
+                        pass
+        else:
+            with pytest.raises(APIStatusError) as error:
+                await sdk.chat.completions.create(**request)
+            assert error.value.status_code == 424
+            assert error.value.response.headers["x-should-retry"] == "false"
+
+    assert error.value.code == GenerationConnectionError.code
+    assert calls == 1
+    session = srv._session_cache[start.json()["session_id"]]
+    assert session.system_error
+    assert not session.completions
 
 
 class TestChatCompletionsEndpoint:

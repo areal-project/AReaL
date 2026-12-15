@@ -5,9 +5,11 @@ from __future__ import annotations
 import asyncio
 import shutil
 import threading
+import time
 import traceback
 from collections import defaultdict
-from collections.abc import Callable
+from collections.abc import Callable, Coroutine, Iterable
+from contextlib import suppress
 from dataclasses import asdict, dataclass
 from threading import Lock
 from typing import Any
@@ -61,6 +63,7 @@ from areal.utils.dynamic_import import bind_filter_kwargs, import_from_string
 from areal.utils.network import find_free_ports, format_hostport, gethostip
 from areal.utils.perf_tracer import trace_perf
 from areal.utils.rollout_metrics import ConsumedMetrics
+from areal.utils.session_request_ids import SessionRequestIds
 
 from ..staleness_manager import StalenessManager
 from ..workflow_executor import (
@@ -235,6 +238,8 @@ class RolloutController:
         self._pending_futures: dict[int, asyncio.Future] = {}
         self._futures_lock = threading.Lock()
         self._stop_worker_monitor: Callable[[], None] | None = None
+        self._confirmed_worker_failure: Exception | None = None
+        self._worker_failure_waiters: set[asyncio.Future[Exception]] = set()
 
         # Proxy worker management (for AgentWorkflow support)
         self.proxy_workers: list[Worker] = []
@@ -412,7 +417,28 @@ class RolloutController:
         self._start_callback_server()
         monitor = getattr(self.scheduler, "monitor_worker_failures", None)
         if monitor is not None:
-            self._stop_worker_monitor = monitor(role, self._dispatcher.fail)
+            with self._futures_lock:
+                self._confirmed_worker_failure = None
+            self._stop_worker_monitor = monitor(role, self._on_worker_failure)
+
+    @staticmethod
+    def _notify_worker_failure(
+        waiter: asyncio.Future[Exception], error: Exception
+    ) -> None:
+        if not waiter.done():
+            waiter.set_result(error)
+
+    def _on_worker_failure(self, error: Exception) -> None:
+        with self._futures_lock:
+            if self._confirmed_worker_failure is None:
+                self._confirmed_worker_failure = error
+                for waiter in self._worker_failure_waiters:
+                    # A caller's event loop can close before its waiter is removed.
+                    with suppress(RuntimeError):
+                        waiter.get_loop().call_soon_threadsafe(
+                            self._notify_worker_failure, waiter, error
+                        )
+        self.dispatcher.fail(error)
 
     def _initialize_backend_router(self, server_args: dict) -> None:
         from areal.engine.sglang_remote import RemoteSGLangEngine
@@ -1141,7 +1167,7 @@ class RolloutController:
         *args,
         **kwargs,
     ) -> list[Any]:
-        tasks = [
+        return await self._run_collective_calls(
             self.scheduler.async_call_engine(
                 worker_id=worker.id,
                 method=method,
@@ -1150,13 +1176,57 @@ class RolloutController:
                 **kwargs,
             )
             for rank, worker in enumerate(workers)
-        ]
+        )
+
+    async def _run_collective_calls(
+        self, worker_calls: Iterable[Coroutine[Any, Any, Any]]
+    ) -> list[Any]:
+        router = getattr(self, "_backend_router", None)
+        failure = None
+        if getattr(self, "_stop_worker_monitor", None) is not None:
+            failure = asyncio.get_running_loop().create_future()
+            with self._futures_lock:
+                if self._confirmed_worker_failure is not None:
+                    failure.set_result(self._confirmed_worker_failure)
+                self._worker_failure_waiters.add(failure)
         try:
-            return await asyncio.gather(*tasks)
+            if failure is not None and failure.done():
+                raise failure.result()
+            tasks = []
+            calls = None
+            try:
+                for call in worker_calls:
+                    tasks.append(asyncio.create_task(call))
+                calls = asyncio.gather(*tasks)
+                if failure is None:
+                    return await asyncio.shield(calls)
+                # A confirmed Guard exit can arrive before HTTP sees a disconnect.
+                completed, _ = await asyncio.wait(
+                    (calls, failure), return_when=asyncio.FIRST_COMPLETED
+                )
+                if failure in completed:
+                    raise failure.result()
+                return calls.result()
+            finally:
+                # A completed gather can still have live siblings after one
+                # RPC raises. Await each Task until its transport cleanup ends.
+                for task in tasks:
+                    if not task.done():
+                        task.cancel()
+                if calls is not None:
+                    tasks_to_drain = [calls, *tasks]
+                else:
+                    tasks_to_drain = tasks
+                await asyncio.gather(*tasks_to_drain, return_exceptions=True)
         except BaseException as exc:
-            if getattr(self, "_backend_router", None) is not None:
-                await asyncio.to_thread(self._backend_router.fail, exc)
+            if router is not None:
+                await asyncio.to_thread(router.fail, exc)
             raise
+        finally:
+            if failure is not None:
+                with self._futures_lock:
+                    self._worker_failure_waiters.discard(failure)
+                failure.cancel()
 
     def _choose_worker(self) -> tuple[Worker, int]:
         """Choose a worker for the next request using round-robin scheduling.
@@ -1671,19 +1741,43 @@ class RolloutController:
         ModelResponse
             The generated response from the model
         """
+        request_ids = SessionRequestIds.current()
+        if request_ids is not None:
+            req = req.copy()
+            req.metadata["_areal_sglang_session_uuid"] = request_ids.session_uuid
+            req.metadata["_areal_sglang_call_index"] = request_ids.next_call_index()
+
         # Choose worker and delegate
         worker, rank = self._choose_worker()
 
         # Call agenerate on engine via scheduler
-        return await self.scheduler.async_call_engine(
+        response = await self.scheduler.async_call_engine(
             worker_id=worker.id,
             method="agenerate",
             engine_name=self._engine_name(rank),
             req=req,
         )
+        if request_ids is not None and response is not None:
+            worker_finished_at = getattr(response, "sglang_worker_finished_at", None)
+            if isinstance(worker_finished_at, (int, float)):
+                clock_offset = time.time() - worker_finished_at
+                for timing in getattr(response, "sglang_server_timings", ()):
+                    rid, duration, worker_received_at = timing[:3]
+                    call_index, attempt, backend = (
+                        timing[3:] if len(timing) == 6 else (None, None, None)
+                    )
+                    request_ids.record_server_timing(
+                        rid,
+                        duration,
+                        worker_received_at + clock_offset,
+                        call_index=call_index,
+                        attempt=attempt,
+                        backend=backend,
+                    )
+        return response
 
     async def init_weights_update_group(self, meta: WeightUpdateMeta) -> None:
-        tasks = [
+        await self._run_collective_calls(
             self.scheduler.async_call_engine(
                 worker_id=worker.id,
                 method="init_weights_update_group",
@@ -1692,8 +1786,7 @@ class RolloutController:
                 xccl_group_ranks=[rank],
             )
             for rank, worker in enumerate(self.workers)
-        ]
-        await asyncio.gather(*tasks)
+        )
 
     async def update_weights_from_distributed(
         self, meta: WeightUpdateMeta, param_specs: list[ParamSpec]

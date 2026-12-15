@@ -63,12 +63,18 @@ async def run_example(
     )
     start_time = time.monotonic()
 
+    stdout_eof = False
     while True:
         # Read output by line
-        while True:
+        while not stdout_eof:
             try:
-                line = await asyncio.wait_for(process.stdout.readline(), timeout=0.1)
-                line = line.decode().rstrip()
+                raw_line = await asyncio.wait_for(
+                    process.stdout.readline(), timeout=0.1
+                )
+                if not raw_line:
+                    stdout_eof = True
+                    break
+                line = raw_line.decode(errors="replace").rstrip()
                 # Skip empty lines (e.g., from tqdm progress bar cleanup)
                 if line:
                     logger.info(f"[Example Output] {line}")
@@ -89,7 +95,9 @@ async def run_example(
 
         # Check if process has terminated
         try:
-            return_code = await asyncio.wait_for(process.wait(), timeout=0.01)
+            return_code = await asyncio.wait_for(
+                process.wait(), timeout=0.1 if stdout_eof else 0.01
+            )
             logger.error(f"Process terminated unexpectedly. Return code: {return_code}")
             break
         except TimeoutError:
