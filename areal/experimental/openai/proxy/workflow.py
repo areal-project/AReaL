@@ -991,4 +991,7 @@ class OpenAIProxyWorkflow(RolloutWorkflow):
                 for leaf in unscored:
                     leaf.metadata[UNSCORED_EPISODE_BRANCH] = True
 
+        # Let the agent attach tensor fields while each exported interaction
+        # still carries its response-validation and episode metadata.
+        await self._call_agent_hook("augment_exported_interactions", interactions)
         return interactions

@@ -10,6 +10,7 @@ from pydantic import ValidationError
 
 from examples.swe.arena_agent import ArenaStreamAgentWorkflow
 from examples.swe.arena_client import ArenaTaskFailedError, ArenaTaskResult
+from examples.swe.efficiency import REWARD_VALIDATION_FAILED
 
 from areal.api import ModelResponse
 from areal.experimental.openai.cache import InteractionCache
@@ -783,6 +784,7 @@ async def test_filtered_episode_terminal_preserves_prm_and_healthy_sibling(
     monkeypatch.setattr(workflow, "_grant_capacity", AsyncMock())
     monkeypatch.setattr(workflow, "_afinalize_processor_cache_group", AsyncMock())
     monkeypatch.setattr(workflow, "_run_agent", AsyncMock(return_value=0.8))
+    arena_agent.export_reward_validation_mask = True
     arena_agent._task_result.set(
         ArenaTaskResult(task_id="task", status="OK", score=0.8)
     )
@@ -806,6 +808,12 @@ async def test_filtered_episode_terminal_preserves_prm_and_healthy_sibling(
     assert result == exported["healthy"]
     assert result["2"].reward == result["2"].rollout_reward == 0.8
     assert result["1"].metadata["reward_validation_error"] == "invalid_tool_call"
+    torch.testing.assert_close(
+        concat_tensor_interactions(result)[REWARD_VALIDATION_FAILED],
+        torch.tensor([True, False]),
+        rtol=0,
+        atol=0,
+    )
 
 
 @pytest.mark.asyncio
