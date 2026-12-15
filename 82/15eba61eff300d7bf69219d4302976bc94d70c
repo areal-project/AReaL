@@ -1,0 +1,36 @@
+tests/experimental/openai/test_arena_episode_reward.py
+  s_b6e91874cc6835::t_1e27cdcc5577ac 599,602-604
+  s_b6e91874cc6835::t_79266f13f12972 436
+  s_b6e91874cc6835::t_f43468029f3ae1 434,450,454
+areal/experimental/openai/finalization.py
+  s_b6e91874cc6835::t_a1e3184abb0467 78,88,113,115-117
+areal/experimental/openai/proxy/proxy_rollout_server.py
+  s_b6e91874cc6835::t_a1e3184abb0467 1947
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.9",
+  "base_commit_sha": "8215eba61eff300d7bf69219d4302976bc94d70c",
+  "prompts": {},
+  "sessions": {
+    "s_b6e91874cc6835": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a12f64-6fa9-7d40-99c2-67c53ed9c724",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "Xujie Shen <shenxujie.sxj@antgroup.com>"
+    }
+  },
+  "trace_turns": {
+    "t_2523918e361dc6": 202,
+    "t_33587b3195d689": 202,
+    "t_61aa1ee65450c3": 202,
+    "t_70f10ffdb24c23": 202,
+    "t_9068e147f3fd8d": 202,
+    "t_93a0040ee8fa90": 202,
+    "t_c192266b20c237": 202,
+    "t_d19b0c5f061ec5": 202,
+    "t_d9616a310c1204": 202
+  }
+}
