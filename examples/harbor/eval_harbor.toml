@@ -1,0 +1,43 @@
+# SPDX-License-Identifier: Apache-2.0
+# Example configuration for `areal eval run -c examples/harbor/eval_harbor.toml`.
+#
+# Quick sanity check with Harbor's reference oracle solution (no LLM calls):
+#   export HARBOR_TASKS_DIR=/path/to/terminal-bench-2
+#   areal eval run -c examples/harbor/eval_harbor.toml --arg agent_name=oracle
+#
+# Evaluate Terminus-2 (host-side inference) against an OpenAI-compatible endpoint:
+#   areal eval run -c examples/harbor/eval_harbor.toml \
+#     --base-url http://127.0.0.1:8080/v1 \
+#     --model openai/default
+#
+# Evaluate an in-sandbox CLI harness (e.g. codex / claude-code) using a
+# sandbox-reachable endpoint (not 127.0.0.1):
+#   areal eval run -c examples/harbor/eval_harbor.toml \
+#     --arg agent_name=codex \
+#     --base-url http://host.docker.internal:8080/v1 \
+#     --model default
+
+backend = "areal.experimental.env.harbor:HarborBackend"
+dataset = "examples/harbor/dataset.py:load_harbor_tasks"
+model = "openai/default"
+concurrency = 2
+
+[dataset_args]
+# Or set `tasks_dir = "/path/to/terminal-bench-2"` here instead of HARBOR_TASKS_DIR
+limit = 8
+
+[args]
+agent_name = "terminus-2"
+environment_type = "docker"
+trials_dir = "/tmp/areal/harbor_trials"
+override_cpus = 1
+override_memory_mb = 2048
+override_timeout_sec = 600
+delete_environment = true
+
+# Applied only when the effective agent is a Terminus harness (ignored when
+# overriding `--arg agent_name=codex`, `claude-code`, or `oracle`).
+[args.terminus_kwargs]
+max_turns = 32
+temperature = 0.0
+enable_summarize = false
