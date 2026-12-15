@@ -749,7 +749,6 @@ class RemoteSGLangEngine(InferenceEngine):
         config: InferenceEngineConfig,
         *,
         mm_process_config: str | dict[str, Any] | None = None,
-        generation_context_limit: int | None = None,
     ):
         self.config = config
         # SGLangConfig.build_args serializes the mapping for its CLI.
@@ -762,9 +761,7 @@ class RemoteSGLangEngine(InferenceEngine):
             if image.get(key) is not None
         }
         # Pure composition - create internal engine with SGLang backend
-        self._engine = RemoteInfEngine(
-            config, SGLangBackend(), generation_context_limit=generation_context_limit
-        )
+        self._engine = RemoteInfEngine(config, SGLangBackend())
 
     @classmethod
     def from_pretrained(

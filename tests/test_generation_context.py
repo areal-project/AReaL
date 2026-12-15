@@ -10,6 +10,7 @@ from areal.api.io_struct import ModelRequest
 from areal.engine import RemoteSGLangEngine, RemotevLLMEngine
 from areal.experimental.openai import client
 from areal.infra import remote_inf_engine
+from areal.infra.rpc.serialization import deserialize_value, serialize_value
 from areal.utils.generation_context import resolve_generation_context_limit
 from areal.v2.inference_service.data_proxy.app import _create_inf_bridge
 from areal.v2.inference_service.data_proxy.config import DataProxyConfig
@@ -60,6 +61,23 @@ def test_sglang_generation_context_limit(algorithm, steps, topk, draft, expected
 )
 def test_backend_context_limits(backend, server_args, expected):
     assert resolve_generation_context_limit(backend, server_args) == expected
+
+
+def test_runtime_context_survives_rpc_and_leaves_shared_config_untouched():
+    config = InferenceEngineConfig(backend="sglang:d2t2")
+    resolved = config.with_server_context(
+        dict(
+            context_length=64,
+            speculative_algorithm="NEXTN",
+            speculative_num_steps=3,
+            speculative_eagle_topk=1,
+        )
+    )
+    worker_config = deserialize_value(serialize_value(resolved))
+
+    assert config.effective_context_length is None
+    assert worker_config.effective_context_length == 60
+    assert worker_config.with_server_context(None).effective_context_length is None
 
 
 def test_sglang_reserves_largest_draft_capacity():
@@ -138,9 +156,11 @@ async def test_resume_spends_only_remaining_context(monkeypatch, version, backen
 
     if version == "v1":
         engine_cls = RemoteSGLangEngine if is_sglang else RemotevLLMEngine
-        engine = engine_cls(
-            InferenceEngineConfig(backend=f"{backend}:d1"), generation_context_limit=8
+        server_args = {"context_length": 8} if is_sglang else {"max_model_len": 8}
+        config = InferenceEngineConfig(backend=f"{backend}:d1").with_server_context(
+            server_args
         )
+        engine = engine_cls(config)
         engine._engine.addresses = ["mock-server"]
         engine._engine._workflow_executor = SimpleNamespace(is_paused=lambda: False)
         monkeypatch.setattr(
@@ -172,9 +192,10 @@ async def test_resume_spends_only_remaining_context(monkeypatch, version, backen
 async def test_exhausted_context_rejects_before_dispatch_and_clears_cache(
     monkeypatch, api
 ):
-    engine = RemoteSGLangEngine(
-        InferenceEngineConfig(backend="sglang:d1"), generation_context_limit=3
+    config = InferenceEngineConfig(backend="sglang:d1").with_server_context(
+        {"context_length": 3}
     )
+    engine = RemoteSGLangEngine(config)
     tokenizer = SimpleNamespace(eos_token_id=0, pad_token_id=0)
     monkeypatch.setattr(
         client,

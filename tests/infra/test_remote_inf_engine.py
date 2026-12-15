@@ -51,7 +51,7 @@ def test_local_server_context_limit(backend, server_args, expected, monkeypatch)
 
     engine.launch_server(server_args)
 
-    assert engine.generation_context_limit == expected
+    assert engine.config.effective_context_length == expected
 
 
 @pytest.mark.parametrize(

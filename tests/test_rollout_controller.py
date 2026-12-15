@@ -1986,7 +1986,6 @@ async def test_proxy_start_inherits_current_weight_version(version):
     controller._worker_role = "rollout"
     controller.inf_engine = MockInferenceEngine
     controller.config = create_test_config()
-    controller._engine_kwargs = {}
     controller._proxy_engine_kwargs = {}
     controller.server_infos = [SimpleNamespace(host="127.0.0.1", port=9000)]
     controller.proxy_addrs = []
@@ -2087,7 +2086,8 @@ def test_context_limit_reaches_rollout_and_proxy_engines(backend, expected):
         calls = scheduler.create_engine.await_args_list
         assert len(calls) == 2
         for call in calls:
-            assert call.kwargs["generation_context_limit"] == expected
+            assert "generation_context_limit" not in call.kwargs
+            assert call.kwargs["config"].effective_context_length == expected
         assert server_args == original
     finally:
         controller.destroy()

@@ -332,17 +332,10 @@ class RemotevLLMEngine(InferenceEngine):
         Configuration for the inference engine
     """
 
-    def __init__(
-        self,
-        config: InferenceEngineConfig,
-        *,
-        generation_context_limit: int | None = None,
-    ):
+    def __init__(self, config: InferenceEngineConfig):
         self.config = config
         # Pure composition - create internal engine with vLLM backend
-        self._engine = RemoteInfEngine(
-            config, VLLMBackend(), generation_context_limit=generation_context_limit
-        )
+        self._engine = RemoteInfEngine(config, VLLMBackend())
 
     @classmethod
     def from_pretrained(

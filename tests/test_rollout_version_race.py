@@ -14,8 +14,8 @@ def _build_engine(versions_seen):
     """Engine whose weight version advances while a request is in flight."""
     engine = RemoteInfEngine.__new__(RemoteInfEngine)
     engine._version = 10
-    engine.generation_context_limit = None
     engine.config = SimpleNamespace(
+        effective_context_length=None,
         use_lora=False,
         request_retries=1,
         request_timeout=1,

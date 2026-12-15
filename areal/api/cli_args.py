@@ -7,6 +7,7 @@ import os
 import re
 import warnings
 from collections.abc import Mapping
+from copy import copy
 from dataclasses import MISSING as dataclass_missing
 from dataclasses import asdict, dataclass, field, fields
 from enum import Enum
@@ -31,6 +32,7 @@ from areal.utils.constants import (
     PROX_LOGP_METHOD_RECOMPUTE,
     PROX_LOGP_METHODS_ALL,
 )
+from areal.utils.generation_context import resolve_generation_context_limit
 from areal.utils.seqpack import PACKING_ALGORITHMS
 
 if TYPE_CHECKING:
@@ -3676,6 +3678,21 @@ class InferenceEngineConfig:
         default=None,
         metadata={"help": "API key for the external OpenAI-compatible provider."},
     )
+
+    # Derived on the controller and carried to workers by dataclass RPC.
+    effective_context_length: int | None = field(
+        default=None, init=False, repr=False, compare=False
+    )
+
+    def with_server_context(
+        self, server_args: Mapping[str, Any] | None
+    ) -> "InferenceEngineConfig":
+        """Resolve the server window without changing a shared rollout config."""
+        config = copy(self)
+        config.effective_context_length = resolve_generation_context_limit(
+            self.backend.partition(":")[0], server_args
+        )
+        return config
 
     def __post_init__(self):
         """Validate scheduling_spec length."""
