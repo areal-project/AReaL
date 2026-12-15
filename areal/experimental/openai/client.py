@@ -73,8 +73,10 @@ from areal.utils import logging
 from areal.utils.hf_utils import apply_chat_template
 from areal.utils.qwen_vl_image import (
     prepare_sglang_qwen_images,
+    qwen_image_processor_defaults,
     sglang_image_alignment_enabled,
     sglang_qwen_image_kwargs,
+    with_qwen_image_feature_cache,
 )
 
 if TYPE_CHECKING:
@@ -275,6 +277,10 @@ def _process_multimodal_prompt(
     text_processor, prompt_text, restore_ids = protect_vision_tokens(
         processor, tokenizer, messages, tools, chat_template_kwargs, prompt_text
     )
+    if wire_image_data is not None:
+        text_processor = with_qwen_image_feature_cache(
+            text_processor, wire_image_data, processor_cache
+        )
     processed = text_processor(
         text=[prompt_text],
         images=images,
@@ -970,6 +976,11 @@ async def _prepare_prompt(
                 if align_sglang_images
                 else None,
                 id(processor),
+                qwen_image_processor_defaults(
+                    getattr(processor, "image_processor", None)
+                )
+                if align_sglang_images
+                else None,
                 id(tokenizer),
                 tokenizer_messages,
                 image_data,
