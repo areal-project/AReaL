@@ -1748,6 +1748,8 @@ class TestEndSessionInteractionCount:
             ("local_context", True),
             ("backend_context", True),
             ("backend_multimodal_context", True),
+            ("backend_prompt_limit", True),
+            ("backend_prompt_limit_500", False),
             ("backend_multimodal_500", False),
             ("backend_multimodal_other_400", False),
             ("backend_other_400", False),
@@ -1769,6 +1771,11 @@ class TestEndSessionInteractionCount:
                 "After expanding len(req.origin_input_ids_unpadded)=131070 "
                 "=> 131070 >= 131066."
             )
+        elif failure in ("backend_prompt_limit", "backend_prompt_limit_500"):
+            message = (
+                "Input length (262138 tokens) exceeds the maximum allowed length "
+                "(262138 tokens). Use a shorter input or enable --allow-auto-truncate."
+            )
         elif failure == "backend_multimodal_other_400":
             message = "Multimodal image decoding failed"
 
@@ -1786,9 +1793,7 @@ class TestEndSessionInteractionCount:
                     real_url="http://backend.invalid/generate"
                 ),
                 history=(),
-                status=(
-                    500 if failure in ("backend_500", "backend_multimodal_500") else 400
-                ),
+                status=(500 if failure.endswith("_500") else 400),
                 message="Bad Request. Response body: "
                 + json.dumps({"error": {"message": backend_message}}),
             )

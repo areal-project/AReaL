@@ -1,35 +1,105 @@
 # SPDX-License-Identifier: Apache-2.0
 
-"""Translate inference server settings to a prompt-plus-completion limit."""
+"""Shared prompt and total token limits for rollout clients and engines."""
 
+import json
+import re
 from collections.abc import Mapping
+from dataclasses import dataclass
 from typing import Any
 
 
-def resolve_generation_context_limit(
-    backend: str | None, server_args: Mapping[str, Any] | None
-) -> int | None:
-    """Return the usable context window when the backend declares one.
+@dataclass
+class GenerationLimits:
+    """Total token budget and an exclusive bound on prompt length."""
 
-    Only deduct slots the server charges to the request during validation.
-    vLLM 0.33 handles speculative lookahead internally and its OpenAI
-    get_max_tokens uses the full max_model_len.
-    """
-    if not server_args:
+    context_length: int | None = None
+    prompt_limit: int | None = None
+
+    def prompt_error(self, length: int) -> str | None:
+        if self.context_length is not None and length >= self.context_length:
+            return (
+                f"Prompt length {length} exhausts the usable context "
+                f"of {self.context_length} tokens."
+            )
+        if self.prompt_limit is not None and length >= self.prompt_limit:
+            return f"Prompt length {length} must be below {self.prompt_limit} tokens."
         return None
+
+
+def resolve_generation_limits(
+    backend: str | None, server_args: Mapping[str, Any] | None
+) -> GenerationLimits:
+    """Resolve known server limits without guessing runtime KV cache capacity."""
+    if not server_args:
+        return GenerationLimits()
     if backend == "sglang":
         context = server_args.get("context_length")
-        reserved = _sglang_reserved_tokens(server_args)
+        if isinstance(context, int) and context > 0:
+            # SGLang 0.5.20 TPWorker.get_worker_info bounds max_req_len by
+            # context_len - 1, then sets max_req_input_len = max_req_len - 5.
+            # validate_input_length rejects equality. A smaller KV pool may
+            # lower this threshold further. Keep the draft budget independent.
+            prompt_limit = (
+                None if server_args.get("allow_auto_truncate") else context - 1 - 5
+            )
+            return GenerationLimits(
+                context - _sglang_reserved_tokens(server_args), prompt_limit
+            )
     elif backend == "vllm":
+        # vLLM handles speculative lookahead internally. -1 requests auto-sizing.
         context = server_args.get("max_model_len")
-        reserved = 0
-    else:
-        return None
+        if isinstance(context, int) and context > 0:
+            return GenerationLimits(context)
+    return GenerationLimits()
 
-    # An omitted or auto-sized window (e.g. vLLM's -1) is resolved at runtime.
-    if not isinstance(context, int) or context <= 0:
+
+def backend_context_length_message(status: int, body: str) -> str | None:
+    """Classify only a complete HTTP 400 error from an inference backend."""
+    if status != 400 or len(body) > 4096:
         return None
-    return context - reserved
+    try:
+        response = json.loads(body)
+    except json.JSONDecodeError:
+        return None
+    detail = response.get("error") if isinstance(response, dict) else None
+    if not isinstance(detail, dict):
+        return None
+    message = detail.get("message")
+    if not isinstance(message, str):
+        return None
+    if (
+        detail.get("code") == "context_length_exceeded"
+        or detail.get("type") == "context_length_exceeded"
+        or is_sglang_context_rejection(message)
+    ):
+        return message
+    return None
+
+
+def is_sglang_context_rejection(message: str) -> bool:
+    """Recognize SGLang tokenizer and scheduler input validation failures."""
+    if (
+        message.startswith(
+            "Requested token count exceeds the model's maximum context length"
+        )
+        or message.startswith(
+            "Multimodal prompt is too long after expanding multimodal tokens. "
+            "After expanding len(req.origin_input_ids_unpadded)="
+        )
+        or (
+            message.startswith("The input (")
+            and "is longer than the model's context length (" in message
+        )
+    ):
+        return True
+    # Only a confirmed pre-generation rejection can safely release a route lease.
+    match = re.fullmatch(
+        r"Input length \(([0-9]{1,10}) tokens\) exceeds the maximum allowed "
+        r"length \(([0-9]{1,10}) tokens\)\. Use a shorter input or enable --allow-auto-truncate\.",
+        message,
+    )
+    return match is not None and int(match[1]) >= int(match[2])
 
 
 def _sglang_reserved_tokens(server_args: Mapping[str, Any]) -> int:

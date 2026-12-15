@@ -1174,7 +1174,7 @@ class RemoteInfEngine(InferenceEngine):
         ModelResponse
             The generated response from the model
         """
-        req = req.copy_for_generation(self.config.effective_context_length)
+        req = req.copy_for_generation(self.config.generation_limits)
 
         # Populate return_routed_experts from config to metadata
         if self.config.return_routed_experts:

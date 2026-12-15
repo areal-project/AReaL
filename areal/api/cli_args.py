@@ -32,7 +32,8 @@ from areal.utils.constants import (
     PROX_LOGP_METHOD_RECOMPUTE,
     PROX_LOGP_METHODS_ALL,
 )
-from areal.utils.generation_context import resolve_generation_context_limit
+from areal.utils.generation_context import GenerationLimits as _GenerationLimits
+from areal.utils.generation_context import resolve_generation_limits
 from areal.utils.seqpack import PACKING_ALGORITHMS
 
 if TYPE_CHECKING:
@@ -3680,18 +3681,25 @@ class InferenceEngineConfig:
     )
 
     # Derived on the controller and carried to workers by dataclass RPC.
-    effective_context_length: int | None = field(
-        default=None, init=False, repr=False, compare=False
+    generation_limits: _GenerationLimits = field(
+        default_factory=_GenerationLimits, init=False, repr=False, compare=False
     )
+
+    @property
+    def effective_context_length(self) -> int | None:
+        return self.generation_limits.context_length
 
     def with_server_context(
         self, server_args: Mapping[str, Any] | None
     ) -> "InferenceEngineConfig":
         """Resolve the server window without changing a shared rollout config."""
+        from areal.api.alloc_mode import ModelAllocation
+
         config = copy(self)
-        config.effective_context_length = resolve_generation_context_limit(
-            self.backend.partition(":")[0], server_args
-        )
+        backend = None
+        if server_args and self.backend != MISSING:
+            backend = ModelAllocation.from_str(self.backend).backend
+        config.generation_limits = resolve_generation_limits(backend, server_args)
         return config
 
     def __post_init__(self):

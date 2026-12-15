@@ -43,6 +43,7 @@ from areal.utils import logging
 from areal.utils.data import is_multi_modal_key
 from areal.utils.dynamic_import import import_from_string
 from areal.utils.errors import ContextLengthExceededError
+from areal.utils.generation_context import backend_context_length_message
 from areal.utils.seeding import derive_deterministic_seed
 from areal.v2.inference_service.data_proxy.config import DataProxyConfig
 from areal.v2.inference_service.data_proxy.pause import PauseState
@@ -248,7 +249,7 @@ def _create_inf_bridge(
 
     return InfBridge(
         backend=backend,
-        generation_context_limit=config.generation_context_limit,
+        generation_limits=config.generation_limits,
         backend_addr=backend_addr,
         pause_state=pause_state,
         request_timeout=config.request_timeout,
@@ -506,18 +507,25 @@ def create_app(config: DataProxyConfig) -> FastAPI:
                 areal_cache=areal_cache,
                 **kwargs,
             )
-        except ContextLengthExceededError as exc:
-            raise HTTPException(
-                status_code=400,
-                detail={"type": "context_length_exceeded", "message": str(exc)},
-            ) from exc
-        except ValueError as exc:
-            raise HTTPException(status_code=500, detail=str(exc)) from exc
         except Exception as exc:
-            raise HTTPException(
-                status_code=500,
-                detail=f"{type(exc).__name__}: {exc}",
-            ) from exc
+            message = None
+            if isinstance(exc, ContextLengthExceededError):
+                message = str(exc)
+            elif isinstance(exc, httpx.HTTPStatusError):
+                message = backend_context_length_message(
+                    exc.response.status_code, exc.response.text
+                )
+            if message is not None:
+                raise HTTPException(
+                    status_code=400,
+                    detail={"type": "context_length_exceeded", "message": message},
+                ) from exc
+            detail = (
+                str(exc)
+                if isinstance(exc, ValueError)
+                else f"{type(exc).__name__}: {exc}"
+            )
+            raise HTTPException(status_code=500, detail=detail) from exc
         return result, is_streaming
 
     # =========================================================================

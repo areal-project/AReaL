@@ -43,6 +43,7 @@ from areal.infra.utils.http import validate_admin_api_key
 from areal.utils import name_resolve, names, seeding, stats_tracker
 from areal.utils.dynamic_import import import_from_string
 from areal.utils.errors import ModelExecutionTimeoutError
+from areal.utils.generation_context import backend_context_length_message
 from areal.utils.hf_utils import load_hf_processor_and_tokenizer
 from areal.utils.logging import getLogger
 from areal.utils.network import find_free_ports, gethostip
@@ -1105,40 +1106,12 @@ def _backend_context_length_message(error: Exception) -> str | None:
     while cause is not None and id(cause) not in seen:
         seen.add(id(cause))
         if isinstance(cause, aiohttp.ClientResponseError):
-            if cause.status != 400:
-                return None
             # arequest_with_retry retains the bounded response body on the
             # chained HTTP error. Do not classify arbitrary outer error text.
             _, separator, body = cause.message.partition("Response body: ")
             if not separator:
                 return None
-            try:
-                response = json.loads(body)
-            except json.JSONDecodeError:
-                return None
-            detail = response.get("error") if isinstance(response, dict) else None
-            if not isinstance(detail, dict):
-                return None
-            message = detail.get("message")
-            if not isinstance(message, str):
-                return None
-            if (
-                detail.get("code") == "context_length_exceeded"
-                or detail.get("type") == "context_length_exceeded"
-                or message.startswith(
-                    "Requested token count exceeds the model's maximum context length"
-                )
-                or message.startswith(
-                    "Multimodal prompt is too long after expanding multimodal tokens. "
-                    "After expanding len(req.origin_input_ids_unpadded)="
-                )
-                or (
-                    message.startswith("The input (")
-                    and "is longer than the model's context length (" in message
-                )
-            ):
-                return message
-            return None
+            return backend_context_length_message(cause.status, body)
         cause = cause.__cause__
     return None
 

@@ -19,6 +19,7 @@ from areal.api.cli_args import GenerationHyperparameters
 from areal.infra.platforms import current_platform
 from areal.utils import logging
 from areal.utils.errors import ContextLengthExceededError
+from areal.utils.generation_context import GenerationLimits
 
 if TYPE_CHECKING:
     from transformers import AutoProcessor
@@ -50,16 +51,14 @@ class ModelRequest:
     # Native video inputs for SGLang, optionally accompanied by image_data.
     video_data: list[str | dict[str, Any]] | None = None
 
-    def copy_for_generation(self, context_limit: int | None) -> "ModelRequest":
-        """Cap a private request copy by the server's usable context window."""
-        if context_limit is not None and len(self.input_ids) >= context_limit:
-            raise ContextLengthExceededError(
-                f"Prompt length {len(self.input_ids)} exhausts the usable context "
-                f"of {context_limit} tokens."
-            )
+    def copy_for_generation(self, limits: GenerationLimits) -> "ModelRequest":
+        """Validate the expanded prompt and cap the private request's total."""
+        error = limits.prompt_error(len(self.input_ids))
+        if error is not None:
+            raise ContextLengthExceededError(error)
         req = self.copy()
-        if context_limit is not None:
-            req.gconfig.max_tokens = min(req.gconfig.max_tokens, context_limit)
+        if limits.context_length is not None:
+            req.gconfig.max_tokens = min(req.gconfig.max_tokens, limits.context_length)
         return req
 
     def effective_max_new_tokens(self) -> int:

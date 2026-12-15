@@ -3,6 +3,7 @@
 from dataclasses import dataclass, field
 
 from areal.api.cli_args import PRMConfig
+from areal.utils.generation_context import GenerationLimits
 
 
 @dataclass
@@ -39,8 +40,8 @@ class DataProxyConfig:
     prefix_matcher: str | None = None
     prm: PRMConfig = field(default_factory=PRMConfig)
 
-    # Backend capacity after draft reservation, independent of client defaults.
-    generation_context_limit: int | None = None
+    # Backend capacity is independent of client defaults.
+    generation_limits: GenerationLimits = field(default_factory=GenerationLimits)
 
     def __post_init__(self) -> None:
         if self.prm.enabled and self.prm.scorers and self.prm.error_policy != "reject":

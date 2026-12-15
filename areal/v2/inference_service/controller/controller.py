@@ -507,8 +507,8 @@ class RolloutControllerV2:
         ]
         if cfg.effective_context_length is not None:
             data_proxy_base_cmd += [
-                "--generation-context-limit",
-                str(cfg.effective_context_length),
+                "--generation-limits",
+                json.dumps(asdict(cfg.generation_limits)),
             ]
         if agent_cfg.engine_max_tokens is not None:
             data_proxy_base_cmd += [

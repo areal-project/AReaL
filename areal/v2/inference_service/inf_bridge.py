@@ -18,6 +18,7 @@ import numpy as np
 
 from areal.api.io_struct import HttpRequest
 from areal.utils import logging, stats_tracker
+from areal.utils.generation_context import GenerationLimits
 from areal.v2.inference_service.backend import InfBridgeBackend
 
 if TYPE_CHECKING:
@@ -56,8 +57,8 @@ class InfBridge:
         Sleep duration (seconds) between pause-state polls.
     version:
         Initial weight version.
-    generation_context_limit:
-        Usable prompt-plus-completion window for the inference server.
+    generation_limits:
+        Inference server limits for the prompt and the complete request.
     """
 
     def __init__(
@@ -70,10 +71,10 @@ class InfBridge:
         resubmit_wait: float = 0.5,
         version: int = 0,
         return_routed_experts: bool = False,
-        generation_context_limit: int | None = None,
+        generation_limits: GenerationLimits | None = None,
     ) -> None:
         self.backend = backend
-        self.generation_context_limit = generation_context_limit
+        self.generation_limits = generation_limits or GenerationLimits()
         self.backend_addr = backend_addr.rstrip("/")
         self.pause_state = pause_state
         self.request_timeout = request_timeout
@@ -178,7 +179,7 @@ class InfBridge:
                 f"InfBridge only supports n_samples=1, got {req.gconfig.n_samples}"
             )
 
-        req = req.copy_for_generation(self.generation_context_limit)
+        req = req.copy_for_generation(self.generation_limits)
         if self.return_routed_experts:
             req.metadata["return_routed_experts"] = True
         requested_routing = bool(req.metadata.get("return_routed_experts", False))

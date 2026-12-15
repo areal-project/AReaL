@@ -622,8 +622,11 @@ class TestRolloutControllerV2Construction:
         # Pre-existing SGLang servers still use token-backed inference, not api_url.
         backend_arg = data_proxy_cmd.index("--backend-addr")
         assert data_proxy_cmd[backend_arg + 1] == "http://127.0.0.1:30000"
-        limit_arg = data_proxy_cmd.index("--generation-context-limit")
-        assert data_proxy_cmd[limit_arg + 1] == "60"
+        limit_arg = data_proxy_cmd.index("--generation-limits")
+        assert json.loads(data_proxy_cmd[limit_arg + 1]) == {
+            "context_length": 60,
+            "prompt_limit": 58,
+        }
         assert "--engine-max-tokens" not in data_proxy_cmd
         assert "--set-reward-finish-timeout" in data_proxy_cmd
         assert "7.5" in data_proxy_cmd

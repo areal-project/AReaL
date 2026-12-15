@@ -71,6 +71,7 @@ from areal.experimental.openai.types import InteractionWithTokenLogpReward
 from areal.infra.processor_cache import ProcessorCallCache
 from areal.utils import logging
 from areal.utils.errors import ContextLengthExceededError
+from areal.utils.generation_context import GenerationLimits
 from areal.utils.hf_utils import apply_chat_template
 from areal.utils.qwen_vl_image import (
     prepare_sglang_qwen_images,
@@ -774,17 +775,15 @@ def _resolve_max_total_tokens(
     return min(prompt_len + max_new_tokens, cap)
 
 
-def _engine_context_limit(engine: TRolloutEngine) -> int | None:
-    """Use the same context as the engine that receives the request."""
+def _engine_generation_limits(engine: TRolloutEngine) -> GenerationLimits:
+    """Read the serving engine's limits for both remote engines and v2 bridges."""
     # Local launches may update the wrapped RemoteInfEngine's config.
     for candidate in (getattr(engine, "_engine", None), engine):
-        config = getattr(candidate, "config", None)
-        limit = getattr(config, "effective_context_length", None)
-        if isinstance(limit, int):
-            return limit
-    # The v2 InfBridge receives its limit from the data proxy.
-    limit = getattr(engine, "generation_context_limit", None)
-    return limit if isinstance(limit, int) else None
+        config = getattr(candidate, "config", candidate)
+        limits = getattr(config, "generation_limits", None)
+        if isinstance(limits, GenerationLimits):
+            return limits
+    return GenerationLimits()
 
 
 def _prepare_generation_budget(
@@ -798,23 +797,26 @@ def _prepare_generation_budget(
     max_total_tokens: int | None | NotGiven = None,
 ) -> tuple[int, int]:
     """Return total and output limits, removing a rejected interaction before dispatch."""
+    limits = _engine_generation_limits(engine)
     requested = None if is_omitted(max_new_tokens) else cast(int, max_new_tokens)
     total = _resolve_max_total_tokens(
         prompt_len,
         requested,
         engine_max_tokens,
-        context_limit=_engine_context_limit(engine),
+        context_limit=limits.context_length,
         max_total_tokens=None
         if is_omitted(max_total_tokens)
         else cast(int, max_total_tokens),
     )
-    if total <= prompt_len:
+    error = limits.prompt_error(prompt_len)
+    if error is not None or total <= prompt_len:
         if cache is not None:
             cache.pop(interaction_id, None)
         if requested is not None and requested <= 0:
             raise ValueError("The requested output token count must be positive.")
         raise ContextLengthExceededError(
-            f"Prompt length {prompt_len} exhausts the usable context of {total} tokens."
+            error
+            or f"Prompt length {prompt_len} exhausts the usable context of {total} tokens."
         )
     return total, total - prompt_len
 

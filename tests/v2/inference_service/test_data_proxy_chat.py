@@ -652,6 +652,32 @@ async def test_exhausted_context_returns_client_error(client, mock_areal_client)
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("status", [400, 500])
+async def test_backend_prompt_limit_rejection(client, mock_areal_client, status):
+    message = (
+        "Input length (128 tokens) exceeds the maximum allowed length (64 tokens). "
+        "Use a shorter input or enable --allow-auto-truncate."
+    )
+    request = httpx.Request("POST", "http://backend.invalid/generate")
+    response = httpx.Response(
+        status, request=request, json={"error": {"message": message}}
+    )
+    mock_areal_client.chat.completions.create.side_effect = httpx.HTTPStatusError(
+        "backend error", request=request, response=response
+    )
+    resp = await client.post(
+        "/chat/completions",
+        json={"model": "sglang", "messages": [{"role": "user", "content": "hi"}]},
+    )
+    assert resp.status_code == status
+    if status == 400:
+        assert resp.json()["detail"] == {
+            "type": "context_length_exceeded",
+            "message": message,
+        }
+
+
+@pytest.mark.asyncio
 async def test_chat_completions_without_session_key(client):
     resp = await client.post(
         "/chat/completions",
