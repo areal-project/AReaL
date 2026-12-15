@@ -426,3 +426,45 @@ def test_kda_local_shards_round_trip(monkeypatch, tp, kind):
         shards.append(views)
     for expected, local in zip(source, zip(*shards, strict=True), strict=True):
         assert torch.equal(expected, torch.cat(local))
+
+
+def test_ling_packed_mla_partial_block_wire_views():
+    from areal.engine.awex.ling32 import packed_fp8_receiver
+
+    model = torch.nn.Module()
+    model.register_parameter(
+        "weight",
+        torch.nn.Parameter(
+            torch.empty(2112, 4096, dtype=torch.float8_e4m3fn), requires_grad=False
+        ),
+    )
+    model.register_parameter(
+        "weight_scale_inv",
+        torch.nn.Parameter(
+            torch.empty(2112, 8, dtype=torch.int32), requires_grad=False
+        ),
+    )
+    receiver = packed_fp8_receiver(model)
+    for metadata_only in (True, False):
+        scale = dict(receiver.named_parameters(metadata_only=metadata_only))[
+            "weight_scale_inv"
+        ]
+        assert scale.shape == (17, 32)
+        assert scale.dtype == torch.float32
+        assert scale.is_meta == metadata_only
+        converter = RolloutConverter(
+            SimpleNamespace(
+                text_config=SimpleNamespace(
+                    q_lora_rank=1536, kv_lora_rank=512, qk_rope_head_dim=64
+                )
+            ),
+            None,
+            SimpleNamespace(tp_size=8, ep_size=1),
+        )
+        views = converter.convert_param(
+            "model.model.layers.1.attention.fused_qkv_a_proj_with_mqa.weight_scale_inv",
+            scale,
+        )
+        assert [v.shape[0] for _, v in views] == [12, 5]
+    model.weight_scale_inv = torch.nn.Parameter(torch.ones(17, 32), requires_grad=False)
+    assert packed_fp8_receiver(model) is None

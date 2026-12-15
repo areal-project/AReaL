@@ -321,6 +321,29 @@ class RolloutConverter:
         ]
 
 
+def packed_fp8_receiver(model):
+    """Expose FP32 block scales to AWEX while preserving DeepGEMM graph buffers."""
+    from areal.engine.awex.qwen3_5_fp8 import Qwen35FP8Receiver
+
+    params = dict(model.named_parameters())
+    names = set()
+    for key, scale in params.items():
+        if not key.endswith("_scale_inv") or scale.dtype != torch.int32:
+            continue
+        name = key.removesuffix("_scale_inv")
+        weight = params.get(name)
+        if (
+            weight is None
+            or weight.ndim != 2
+            or weight.dtype != torch.float8_e4m3fn
+            or scale.ndim != 2
+            or scale.shape[0] != weight.shape[0]
+        ):
+            raise ValueError(f"Unsupported Ling packed FP8 layout for {key}")
+        names.add(name)
+    return Qwen35FP8Receiver(model, names) if names else None
+
+
 def validate_rollout_precision(parameters, model_path):
     """Check actual TP-local storage against a routed-only FP8 checkpoint."""
     import json

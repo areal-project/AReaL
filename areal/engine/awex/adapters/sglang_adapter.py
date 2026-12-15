@@ -1238,6 +1238,9 @@ class AwexSGLangAdapter(AwexInferenceAdapter):
 
         if self._get_model_arch_name() == ling32.ARCH:
             ling32.register()
+            self._qwen35_fp8_receiver = ling32.packed_fp8_receiver(self._get_model())
+            if self._qwen35_fp8_receiver is not None and self._dte_config.enabled:
+                raise ValueError("Ling packed FP8 requires full AWEX weight transfer")
         self._get_legacy_weight_metadata()
 
         model_runner = self._scheduler.tp_worker.model_runner
@@ -1344,7 +1347,7 @@ class AwexSGLangAdapter(AwexInferenceAdapter):
             return
         self._qwen35_fp8_receiver.finish_update()
         logger.info(
-            "Qwen3.5 FP8 runtime ready: version=%d backend=%s",
+            "Packed FP8 runtime ready: version=%d backend=%s",
             version,
             self._scheduler.server_args.fp8_gemm_runner_backend,
         )
