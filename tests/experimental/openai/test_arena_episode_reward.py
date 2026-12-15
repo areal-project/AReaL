@@ -30,6 +30,7 @@ from areal.experimental.openai.types import (
     normalize_logical_rollout_rewards,
 )
 from areal.infra import workflow_context
+from areal.infra.remote_inf_engine import GroupedRolloutWorkflow
 from areal.infra.workflow_context import WorkflowContext
 from areal.utils import stats_tracker
 
@@ -113,8 +114,8 @@ async def test_arena_compacted_episode_scores_all_actions_once(
         async def __aexit__(self, *args):
             return None
 
-        async def set_last_reward(self, value):
-            cache.set_last_reward(value)
+        async def set_last_reward(self, value, *, final_task_reward):
+            cache.set_last_reward(value, final_task_reward=final_task_reward)
 
         async def export_interactions(
             self, *, style, discount, drop_retry_orphans, **kwargs
@@ -374,8 +375,13 @@ def test_episode_export_preserves_existing_references_and_conflicts(references):
         assert concat_tensor_interactions(exported)["rollout_group"].rewards == (2.0,)
 
 
-@pytest.mark.parametrize("invalid_terminal", [False, True])
-def test_equally_scored_segments_keep_episode_response_validation(invalid_terminal):
+@pytest.mark.parametrize(
+    "invalid_terminal,validate_all_leaves",
+    [(False, False), (True, False), (False, True)],
+)
+def test_equally_scored_segments_keep_episode_response_validation(
+    invalid_terminal, validate_all_leaves
+):
     """Already scored segments still share the true terminal response gate."""
     cache = _compacted_session((1, 1))
     cache.set_reward("1", 0.8)
@@ -390,11 +396,52 @@ def test_equally_scored_segments_keep_episode_response_validation(invalid_termin
         }
     cache.move_to_end("1")  # Export order must not determine the terminal ID.
 
-    exported = finalize_interactions(cache, style="concat", episode_reward=0.8)
+    exported = finalize_interactions(
+        cache,
+        style="concat",
+        episode_reward=0.8,
+        validate_all_leaves=validate_all_leaves,
+    )
 
     expected = 0.0 if invalid_terminal else 0.8
-    assert [leaf.reward for leaf in exported.values()] == [expected, expected]
+    assert exported["2"].reward == expected
+    assert exported["1"].reward == (0.0 if validate_all_leaves else expected)
     assert [leaf.rollout_reward for leaf in exported.values()] == [expected, expected]
+
+
+@pytest.mark.parametrize("all_scored", [False, True])
+@pytest.mark.parametrize("shared_ancestor", [False, True])
+def test_compacted_episode_checks_graph_once(monkeypatch, all_scored, shared_ancestor):
+    """One graph check selects the validation scope even for pre-scored leaves."""
+    cache = _compacted_session()
+    if all_scored:
+        cache.set_reward("71", 0.8)
+        cache.set_reward("72", 0.8)
+    if shared_ancestor:
+        cache["72"].parent = cache["1"]
+    cache["72"].metadata["response_parse"] = {
+        "tool_call_parse_failed": False,
+        "has_content": False,
+        "has_tool_calls": False,
+    }
+    cache.set_last_reward(0.8)
+    check = InteractionCache._episode_reward_rejection
+    checked_rewards = []
+
+    def track_check(self, reward):
+        checked_rewards.append(reward)
+        return check(self, reward)
+
+    monkeypatch.setattr(InteractionCache, "_episode_reward_rejection", track_check)
+
+    exported = finalize_interactions(cache, style="concat", episode_reward=0.8)
+
+    assert checked_rewards == [0.8]
+    assert exported["72"].reward == (0.0 if shared_ancestor else 0.8)
+    assert exported["71"].reward == (
+        None if shared_ancestor and not all_scored else 0.8
+    )
+    assert [leaf.rollout_reward for leaf in exported.values()] == [0.8] * 3
 
 
 @pytest.mark.parametrize("token_rewards", [False, True])
@@ -455,6 +502,13 @@ def test_discounted_episode_export_does_not_reapply_policy_or_infer_reference(
         assert exported == dict(cache)
 
     assert [(leaf.reward, leaf.rollout_reward) for leaf in cache.values()] == before
+
+
+@pytest.mark.parametrize("reward", [float("inf"), float("-inf"), float("nan")])
+def test_finalize_rejects_nonfinite_episode_reward_before_export(reward):
+    """Direct finalization validates the explicit reward even on an empty cache."""
+    with pytest.raises(ValueError, match="Episode reward must be finite"):
+        finalize_interactions(InteractionCache(), style="concat", episode_reward=reward)
 
 
 @pytest.mark.parametrize(
@@ -570,20 +624,49 @@ def test_arena_individual_export_retains_turn_rewards(arena_agent):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("episode_reward", [None, 0.5])
+@pytest.mark.parametrize(
+    ("episode_reward", "terminal_rejected", "invalid_segment"),
+    [(None, False, False), (0.5, False, False), (0.5, True, False), (0.5, False, True)],
+)
 @pytest.mark.parametrize("prm_enabled", [False, True])
 async def test_proxy_episode_return_requires_opt_in_and_preserves_prm(
-    monkeypatch, episode_reward, prm_enabled
+    monkeypatch, episode_reward, terminal_rejected, invalid_segment, prm_enabled
 ):
-    cache = _compacted_session()
+    """Keep the logical episode reference and branch-local process rewards."""
+    cache = _compacted_session((2, 1, 2))
     cache.set_last_reward(0.5)
+    if episode_reward is not None:
+        # A compacted summary may have no user-facing output.
+        cache["3"].metadata["response_parse"] = {
+            "tool_call_parse_failed": False,
+            "has_content": False,
+            "has_tool_calls": False,
+        }
+    if terminal_rejected:
+        cache["5"].metadata["response_parse"] = {
+            "tool_call_parse_failed": False,
+            "has_content": False,
+            "has_tool_calls": False,
+        }
+    if invalid_segment:
+        cache["2"].metadata["response_parse"] = {
+            "tool_call_parse_failed": True,
+            "has_content": False,
+            "has_tool_calls": False,
+        }
     session = SessionData(session_id="episode")
     session._completions = cache
     session.finish()
     monkeypatch.setattr(server_module, "_session_cache", {"episode": session})
-    monkeypatch.setattr(server_module, "_prm_runner", Mock() if prm_enabled else None)
-    scorer = AsyncMock(side_effect=lambda interactions, *args, **kwargs: interactions)
-    monkeypatch.setattr(server_module, "_score_prm_branches", scorer)
+
+    async def score_branch(branch, **kwargs):
+        branch.set_token_rewards(branch.last_interaction_id, torch.tensor([-0.125]))
+        return []
+
+    scorer = AsyncMock(side_effect=score_branch)
+    monkeypatch.setattr(
+        server_module, "_prm_runner", Mock(run=scorer) if prm_enabled else None
+    )
 
     response = await server_module.export_trajectories(
         ExportTrajectoriesRequest(
@@ -591,14 +674,318 @@ async def test_proxy_episode_return_requires_opt_in_and_preserves_prm(
         )
     )
     restored = deserialize_interactions(response.interactions)
+    tensors = concat_tensor_interactions(restored)
 
-    expected = (
-        [0.5] * 3
-        if episode_reward is not None and not prm_enabled
-        else [None, None, 0.5]
+    terminal_reward = 0.0 if terminal_rejected else 0.5
+    expected_rows = (
+        [terminal_reward] * 3
+        if episode_reward is not None
+        else [None, None, terminal_reward]
     )
-    assert [leaf.reward for leaf in restored.values()] == expected
-    assert scorer.await_count == int(prm_enabled)
+    if invalid_segment:
+        expected_rows[0] = 0.0
+        assert restored["2"].metadata["reward_validation_error"] == "invalid_tool_call"
+    assert [leaf.reward for leaf in restored.values()] == expected_rows
+    expected_original = [0.0 if reward is None else reward for reward in expected_rows]
+    torch.testing.assert_close(
+        tensors["original_rewards"], torch.tensor(expected_original), rtol=0, atol=0
+    )
+    assert [
+        leaf.metadata.get("reward_validation_scope") for leaf in restored.values()
+    ] == (["episode"] * 3 if terminal_rejected else [None] * 3)
+    reference = terminal_reward if episode_reward is not None else None
+    assert tensors["rollout_group"].row_counts == (3,)
+    assert tensors["rollout_group"].rewards == (reference,)
+    assert scorer.await_count == (3 if prm_enabled else 0)
+    if prm_enabled:
+        torch.testing.assert_close(
+            tensors["token_rewards"].sum(dim=-1),
+            torch.full((3,), -0.125),
+            rtol=0,
+            atol=0,
+        )
+    stats_tracker.export_all(reset=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("completed_segments", [1, 2])
+async def test_filtered_episode_terminal_preserves_prm_and_healthy_sibling(
+    monkeypatch, arena_agent, completed_segments
+):
+    """Score completed branches and reject only the sample without an episode return."""
+    incomplete = _compacted_session((1,) * (completed_segments + 1))
+    incomplete[str(completed_segments + 1)].output_message_list = None
+    incomplete["1"].metadata["response_parse"] = {
+        "tool_call_parse_failed": True,
+        "has_content": False,
+        "has_tool_calls": False,
+    }
+    healthy = _compacted_session((1, 1))
+    healthy["1"].metadata["response_parse"] = dict(
+        incomplete["1"].metadata["response_parse"]
+    )
+    sessions = {}
+    for session_id, cache in (
+        ("incomplete", incomplete),
+        ("healthy", healthy),
+    ):
+        session = SessionData(session_id=session_id)
+        session._completions = cache
+        sessions[session_id] = session
+    exported = {}
+
+    class ProxyClient:
+        context_overflow = False
+        system_error = False
+        session_api_key = "session-key"
+
+        def __init__(self):
+            self.session_id = ("incomplete", "healthy")[
+                workflow_context.get().sample_idx
+            ]
+            self.session = sessions[self.session_id]
+            self.interaction_count = len(self.session.completions)
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            self.session.finish()
+
+        async def set_last_reward(self, value, *, final_task_reward):
+            self.session.completions.set_last_reward(
+                value, final_task_reward=final_task_reward
+            )
+
+        async def export_interactions(self, **kwargs):
+            request = ExportTrajectoriesRequest(session_id=self.session_id, **kwargs)
+            assert request.episode_reward == 0.8
+            response = await server_module.export_trajectories(request)
+            exported[self.session_id] = deserialize_interactions(response.interactions)
+            return exported[self.session_id]
+
+    async def score_branch(branch, **kwargs):
+        branch.set_token_rewards(branch.last_interaction_id, torch.tensor([-0.125]))
+        return []
+
+    scorer = AsyncMock(side_effect=score_branch)
+    monkeypatch.setattr(server_module, "_session_cache", dict(sessions))
+    monkeypatch.setattr(server_module, "_prm_runner", Mock(run=scorer))
+    monkeypatch.setattr(
+        workflow_module, "OpenAIProxyClient", lambda **kwargs: ProxyClient()
+    )
+    monkeypatch.setattr(
+        workflow_context, "get_aiohttp_session", AsyncMock(return_value=object())
+    )
+    workflow = OpenAIProxyWorkflow(
+        mode="inline", agent=arena_agent, export_style="concat"
+    )
+    monkeypatch.setattr(workflow, "_grant_capacity", AsyncMock())
+    monkeypatch.setattr(workflow, "_afinalize_processor_cache_group", AsyncMock())
+    monkeypatch.setattr(workflow, "_run_agent", AsyncMock(return_value=0.8))
+    arena_agent._task_result.set(
+        ArenaTaskResult(task_id="task", status="OK", score=0.8)
+    )
+    group = GroupedRolloutWorkflow(workflow, group_size=2, logger=server_module.logger)
+    workflow_context.set(WorkflowContext(task_id=15))
+    try:
+        result = await group.arun_episode(None, {})
+    finally:
+        workflow_context.set(WorkflowContext())
+        stats_tracker.export_all(reset=True)
+
+    branches = exported["incomplete"]
+    assert [leaf.reward for leaf in branches.values()] == [
+        0.0,
+        *[None] * (completed_segments - 1),
+    ]
+    assert all(leaf.rollout_reward is None for leaf in branches.values())
+    assert all(leaf.metadata["episode_terminal_filtered"] for leaf in branches.values())
+    assert branches["1"].metadata["reward_validation_error"] == "invalid_tool_call"
+    assert scorer.await_count == completed_segments + 2
+    assert result == exported["healthy"]
+    assert result["2"].reward == result["2"].rollout_reward == 0.8
+    assert result["1"].metadata["reward_validation_error"] == "invalid_tool_call"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "shared_ancestor,grouped,is_eval",
+    [
+        (True, True, False),
+        (True, False, False),
+        (False, True, False),
+        (False, True, True),
+    ],
+)
+async def test_episode_score_survives_branch_filtering(
+    monkeypatch, arena_agent, shared_ancestor, grouped, is_eval
+):
+    """Keep the observed terminal score and admit only fully scored samples."""
+    if shared_ancestor:
+        cache = _compacted_session((2, 1))
+        parent = cache["1"]
+        cache["3"].parent = parent
+        cache["3"].model_response.input_tokens = (
+            parent.model_response.input_tokens
+            + parent.model_response.output_tokens
+            + [2]
+        )
+    else:
+        cache = _compacted_session((1, 1, 1))
+        cache.pop("1")
+        cache["3"].metadata["response_parse"] = {"tool_call_parse_failed": True}
+
+    sessions = {name: SessionData(session_id=name) for name in ("test", "peer")}
+    sessions["test"]._completions = cache
+    sessions["peer"]._completions = _compacted_session((1,))
+    exported = {}
+
+    class ProxyClient:
+        context_overflow = False
+        system_error = False
+        session_api_key = "session-key"
+
+        def __init__(self):
+            self.session_id = (
+                "peer" if workflow_context.get().sample_idx == 1 else "test"
+            )
+            self.session = sessions[self.session_id]
+            self.interaction_count = len(self.session.completions)
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            self.session.finish()
+
+        async def set_last_reward(self, score, *, final_task_reward):
+            completion_cache = self.session.completions
+            if self.session_id == "test" and not shared_ancestor:
+                # Both branches belong to the task, but export order may differ
+                # from the order at the time of the terminal reward.
+                completion_cache.move_to_end("2")
+                completion_cache.set_last_reward(
+                    score, final_task_reward=final_task_reward
+                )
+                completion_cache.move_to_end("3")
+            else:
+                completion_cache.set_last_reward(
+                    score, final_task_reward=final_task_reward
+                )
+
+        async def export_interactions(self, **kwargs):
+            request = ExportTrajectoriesRequest(session_id=self.session_id, **kwargs)
+            result = await server_module.export_trajectories(request)
+            exported[self.session_id] = deserialize_interactions(result.interactions)
+            return exported[self.session_id]
+
+    monkeypatch.setattr(server_module, "_session_cache", sessions)
+    monkeypatch.setattr(server_module, "_prm_runner", None)
+    monkeypatch.setattr(workflow_module, "OpenAIProxyClient", lambda **_: ProxyClient())
+    monkeypatch.setattr(
+        workflow_context, "get_aiohttp_session", AsyncMock(return_value=object())
+    )
+    workflow = OpenAIProxyWorkflow(
+        mode="inline", agent=arena_agent, export_style="concat"
+    )
+    monkeypatch.setattr(workflow, "_grant_capacity", AsyncMock())
+    monkeypatch.setattr(workflow, "_afinalize_processor_cache_group", AsyncMock())
+    monkeypatch.setattr(
+        workflow,
+        "_run_agent",
+        AsyncMock(
+            side_effect=lambda *_, session_id, **__: 0.0
+            if session_id == "peer"
+            else 1.0
+        ),
+    )
+    arena_agent.record_group_metrics = Mock()
+    arena_agent._task_result.set(
+        ArenaTaskResult(task_id="task", status="OK", score=1.0)
+    )
+    runner = (
+        GroupedRolloutWorkflow(workflow, group_size=2, logger=server_module.logger)
+        if grouped
+        else workflow
+    )
+    stats_tracker.export_all(reset=True)
+    workflow_context.set(WorkflowContext(task_id=15, is_eval=is_eval))
+    try:
+        result = await runner.arun_episode(None, {})
+    finally:
+        workflow_context.set(WorkflowContext())
+        metrics = stats_tracker.export_all(reset=True)
+
+    assert 1.0 in [c.args[1] for c in arena_agent.persist_episode_result.call_args_list]
+    assert 1.0 in [c.args[1] for c in arena_agent.record_episode_metrics.call_args_list]
+    scope = "eval-rollout" if is_eval else "rollout"
+    assert metrics[f"{scope}/reward"] == (0.5 if grouped else 1.0)
+    if grouped:
+        arena_agent.record_group_metrics.assert_called_once_with({}, [1.0, 0.0], 2)
+    if shared_ancestor:
+        assert exported["test"]["2"].reward is None
+        assert result == (exported["peer"] if grouped else None)
+    else:
+        assert list(exported["test"]) == ["2", "3"]
+        assert exported["test"]["3"].reward == 0.0
+        assert concat_tensor_interactions(result)["rollout_group"].rewards == (1.0, 0.0)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("episode_reward", [None, 0.8])
+async def test_prm_export_requires_terminal_id_for_explicit_episode_reward(
+    monkeypatch, episode_reward
+):
+    """Apply branch-local PRM for branch requests and reject ambiguous episodes."""
+    cache = _compacted_session((1, 1))
+    cache.set_reward("1", 0.2)
+    cache.set_reward("2", 0.8)
+    cache["1"].metadata["response_parse"] = {
+        "tool_call_parse_failed": True,
+        "has_content": False,
+        "has_tool_calls": False,
+    }
+    session = SessionData(session_id="episode")
+    session._completions = cache
+    session.finish()
+    monkeypatch.setattr(server_module, "_session_cache", {"episode": session})
+
+    async def score_branch(branch, **kwargs):
+        branch.set_token_rewards(branch.last_interaction_id, torch.tensor([0.25]))
+        return []
+
+    scorer = AsyncMock(side_effect=score_branch)
+    monkeypatch.setattr(server_module, "_prm_runner", Mock(run=scorer))
+
+    request = ExportTrajectoriesRequest(
+        session_id="episode", style="concat", episode_reward=episode_reward
+    )
+    if episode_reward is not None:
+        with pytest.raises(HTTPException) as exc:
+            await server_module.export_trajectories(request)
+        assert exc.value.status_code == 400
+        assert (
+            exc.value.detail
+            == "Episode response validation requires a final response ID"
+        )
+        scorer.assert_not_awaited()
+        assert [leaf.reward for leaf in cache.values()] == [0.2, 0.8]
+        assert all(leaf.rollout_reward is None for leaf in cache.values())
+        # A malformed request must not claim this session permanently.
+        request = ExportTrajectoriesRequest(session_id="episode", style="concat")
+
+    response = await server_module.export_trajectories(request)
+    restored = deserialize_interactions(response.interactions)
+    assert scorer.await_count == 2
+    assert [leaf.reward for leaf in restored.values()] == [0.0, 0.8]
+    assert all(leaf.rollout_reward is None for leaf in restored.values())
+    torch.testing.assert_close(
+        concat_tensor_interactions(restored)["token_rewards"].sum(dim=-1),
+        torch.tensor([0.25, 0.25]),
+        rtol=0,
+        atol=0,
+    )
     stats_tracker.export_all(reset=True)
 
 

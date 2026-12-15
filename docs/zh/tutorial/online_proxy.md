@@ -271,7 +271,12 @@ Anthropic Messages API 端点，用于 Claude 兼容客户端。
 }
 ```
 
-如果 `interaction_id` 为 null，奖励将分配给最后一次交互。
+如果 `interaction_id` 为 null，奖励将分配给当前最后一次交互。可以逐轮调用，也可以与按 ID 赋分混用。逐轮赋分时，保留
+`final_task_reward` 的默认值 `false`。
+
+提交最终标量奖励时，将 `interaction_id` 设为 null，并将 `final_task_reward` 设为 `true`。
+代理在收到最终分数或会话结束时固定任务范围，以较早发生的事件为准。延迟赋分和重试都指向该范围内的最后一次交互。如果当时没有交互，代理返回 HTTP
+400，工作流丢弃该样本。这一标记不会关闭会话。
 
 #### `POST /rl/end_session`
 

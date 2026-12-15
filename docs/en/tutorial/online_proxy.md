@@ -296,7 +296,16 @@ Assign a reward to an interaction.
 }
 ```
 
-If `interaction_id` is null, the reward is assigned to the last interaction.
+If `interaction_id` is null, the reward is assigned to the latest interaction. You can
+repeat this on each turn and mix it with rewards assigned by ID. Leave
+`final_task_reward` at its default of `false` for per-turn rewards.
+
+For a final scalar score, set `final_task_reward` to `true` with a null
+`interaction_id`. The proxy records which requests belong to the task when it receives
+the final score or the session ends, whichever happens first. Delayed writes and retries
+target the last interaction in that snapshot. If the snapshot is empty, the proxy
+returns HTTP 400 and the workflow discards the sample. The flag does not close the
+session.
 
 #### `POST /rl/end_session`
 

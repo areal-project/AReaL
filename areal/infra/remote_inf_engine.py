@@ -134,6 +134,10 @@ class GroupedRolloutWorkflow(RolloutWorkflow):
 
     async def _run_group_attempt(self, engine, data, attempt_id, recovery):
         from areal.experimental.openai import InteractionWithTokenLogpReward
+        from areal.experimental.openai.types import (
+            UNSCORED_EPISODE_BRANCH,
+            resolve_interaction_rollout_reward,
+        )
         from areal.infra import workflow_context
         from areal.infra.processor_cache import ProcessorCallCache
         from areal.infra.workflow_context import WorkflowContext
@@ -154,6 +158,7 @@ class GroupedRolloutWorkflow(RolloutWorkflow):
 
         contract_error: WorkflowContractError | None = None
         unscored_slots: set[int] = set()
+        check_unscored = self.reward_normalization and self.group_size > 1
         pruned: set[int] = set()
 
         async def run_sample(sample_idx: int) -> bool:
@@ -173,18 +178,24 @@ class GroupedRolloutWorkflow(RolloutWorkflow):
             completed_results[sample_idx] = result
             if (
                 result
-                and self.reward_normalization
-                and self.group_size > 1
                 and isinstance(result, dict)
                 and all(
                     isinstance(v, InteractionWithTokenLogpReward)
                     for v in result.values()
                 )
-                and any(v.reward is None for v in result.values())
+                and any(
+                    v.reward is None
+                    and (
+                        check_unscored
+                        or (v.metadata or {}).get(UNSCORED_EPISODE_BRANCH)
+                    )
+                    for v in result.values()
+                )
             ):
                 unscored_slots.add(sample_idx)
+                reason = "reward_normalization" if check_unscored else "episode_reward"
                 self.logger.warning(
-                    f"reward_normalization: rejecting rollout sample_idx={sample_idx} "
+                    f"{reason}: rejecting rollout sample_idx={sample_idx} "
                     "with unscored interactions"
                 )
                 return False
@@ -268,7 +279,11 @@ class GroupedRolloutWorkflow(RolloutWorkflow):
             record_group_metrics = getattr(self.workflow, "record_group_metrics", None)
             if callable(record_group_metrics):
                 rewards = [
-                    result[next(reversed(result))].reward if result else None
+                    resolve_interaction_rollout_reward(
+                        list(result.values()), fallback_to_last=True
+                    )
+                    if result
+                    else None
                     for result in results
                 ]
                 record_group_metrics(data, rewards, self.group_size)
