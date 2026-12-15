@@ -77,7 +77,10 @@ def compute_policy_surrogate(
         # and applies rejection sampling exactly as it does for RL. When rejection
         # sampling is disabled, anchor the policy ratio on the rollout behavior
         # logprobs so decoupled updates retain bounded behavior-policy correction.
-        advantages = (teacher_logp.detach() - logprobs.detach()) * loss_mask
+        safe_teacher_logp = torch.where(
+            loss_mask.bool(), teacher_logp.detach(), logprobs.detach()
+        )
+        advantages = (safe_teacher_logp - logprobs.detach()) * loss_mask
         if rejection_sampling is None:
             prox_logp = old_logp
 

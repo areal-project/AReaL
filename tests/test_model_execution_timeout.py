@@ -247,9 +247,8 @@ async def test_timeout_stream_and_end_session_preserve_typed_evidence(monkeypatc
     assert ended["model_execution_timeout"] is True
     assert ended["system_error"] is False
 
-    response = await srv.invalid_tool_call_error_response(
-        None, ModelExecutionTimeoutError()
-    )
+    handler = srv.app.exception_handlers[ModelExecutionTimeoutError]
+    response = await handler(None, ModelExecutionTimeoutError())
     assert response.status_code == 422
     assert response.headers["x-should-retry"] == "false"
 
