@@ -11,7 +11,12 @@ from areal.api import ModelResponse, RolloutWorkflow
 from areal.api.cli_args import InferenceEngineConfig
 from areal.experimental.openai.types import InteractionWithTokenLogpReward
 from areal.infra.rpc.rtensor import RTensor, TensorShardInfo
-from areal.infra.workflow_executor import WorkflowExecutor, _RolloutTaskInput
+from areal.infra.workflow_executor import (
+    WorkflowContractFailure,
+    WorkflowExecutor,
+    _RolloutTaskInput,
+)
+from areal.v2.inference_service.router.backend import RoutingError
 
 
 class _TrajectoryWorkflow(RolloutWorkflow):
@@ -193,3 +198,44 @@ async def test_filter_rejection_times_out_blocked_remote_cleanup(monkeypatch):
         0.01,
         "node-a:1234",
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("code", "retry_key", "local_rejection"),
+    [
+        ("ACQUIRE_CANCELLED", None, True),
+        ("CONTROL_TIMEOUT", "backend:0", True),
+        ("CONTROL_TIMEOUT", "pool", False),
+        ("CONTROL_TIMEOUT", None, False),
+        ("EXECUTION_UNCERTAIN", None, False),
+    ],
+)
+async def test_workflow_routing_failure_is_scoped_to_episode_when_confirmed(
+    code, retry_key, local_rejection
+):
+    executor, manager = _executor()
+    workflow = _TrajectoryWorkflow(_remote_trajectory([1.0, 1.0]))
+    original_episode = workflow.arun_episode
+    workflow.arun_episode = AsyncMock(
+        side_effect=RoutingError(code, retry_key=retry_key)
+    )
+
+    result = await executor._create_workflow_task(
+        _RolloutTaskInput(task_id=1, data={}, workflow=workflow)
+    )()
+
+    manager.on_rollout_rejected.assert_called_once_with()
+    if local_rejection:
+        assert result.trajectory is None
+        assert result.metrics["rollout/rejected"] == [1.0]
+        workflow.arun_episode = original_episode
+        next_result = await executor._create_workflow_task(
+            _RolloutTaskInput(task_id=2, data={}, workflow=workflow)
+        )()
+        assert next_result.trajectory is not None
+        manager.on_rollout_accepted.assert_called_once_with()
+    else:
+        assert isinstance(result, WorkflowContractFailure)
+        assert result.message == code
+        manager.on_rollout_accepted.assert_not_called()
