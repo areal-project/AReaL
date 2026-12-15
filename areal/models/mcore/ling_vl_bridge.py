@@ -17,6 +17,7 @@ from megatron.core.extensions.transformer_engine import TEColumnParallelLinear
 from megatron.core.models.gpt import GPTModel
 from megatron.core.transformer.attention import Attention
 from torch import nn
+from torch.utils.checkpoint import checkpoint
 
 from areal.engine.megatron_utils.packed_context_parallel import (
     split_packed_seqs_for_context_parallel,
@@ -90,7 +91,14 @@ class LingVLMLASelfAttention(BailingV3MLASelfAttention):
 
 
 class LingVLGPTModel(GPTModel):
-    def __init__(self, *args, vl_config, **kwargs):
+    def __init__(
+        self,
+        *args,
+        vl_config,
+        freeze_vision_model: bool = False,
+        freeze_vision_projection: bool = False,
+        **kwargs,
+    ):
         super().__init__(*args, **kwargs)
         self._vl_config = vl_config
         for layer in self.decoder.layers:
@@ -127,6 +135,10 @@ class LingVLGPTModel(GPTModel):
         if self.pre_process:
             vision = vl_config.vision_config
             self.visual = remote.BailingMoeV3VLVisionModel._from_config(vision)
+            # The checkpoint's ViT implements SDPA for each frame, but its HF
+            # wrapper defaults to eager attention and materializes H x S x S.
+            if self.visual.config._attn_implementation == "eager":
+                self.visual.config._attn_implementation = "sdpa"
             width = (
                 vision.hidden_size * vision.spatial_merge_size**2
                 if getattr(vision, "disable_merger_proj", False)
@@ -137,6 +149,38 @@ class LingVLGPTModel(GPTModel):
                 nn.GELU(),
                 nn.Linear(text.hidden_size, text.hidden_size),
             )
+            if freeze_vision_model:
+                self.visual.requires_grad_(False)
+            if freeze_vision_projection:
+                self.linear_proj.requires_grad_(False)
+            self._freeze_vision_model = freeze_vision_model
+
+    def _project_vision(self, pixels, grid):
+        # Keep the projector in the outer grad context. Even a frozen projector
+        # must pass gradients back to a trainable encoder.
+        with torch.set_grad_enabled(
+            torch.is_grad_enabled() and not self._freeze_vision_model
+        ):
+            encoded = self.visual(pixels.to(self.visual.dtype), grid_thw=grid)
+        return self.linear_proj(encoded)
+
+    def _vision_features(self, pixels, grid):
+        if not torch.is_grad_enabled() or self.config.recompute_granularity != "full":
+            return self._project_vision(pixels, grid)
+        # Vision attention is independent across images. Recompute each image
+        # separately so a long rollout does not retain every ViT activation.
+        sizes = grid.prod(dim=1).tolist()
+        features = []
+        for patches, image_grid in zip(pixels.split(sizes), grid.split(1), strict=True):
+            if self._freeze_vision_model:
+                features.append(self._project_vision(patches, image_grid))
+            else:
+                features.append(
+                    checkpoint(
+                        self._project_vision, patches, image_grid, use_reentrant=False
+                    )
+                )
+        return torch.cat(features)
 
     def _preprocess(self, input_ids, position_ids, *args, **kwargs):
         prepared = super()._preprocess(input_ids, position_ids[0], *args, **kwargs)
@@ -146,9 +190,11 @@ class LingVLGPTModel(GPTModel):
             self._vl_config.text_config.rope_theta
             ** (torch.arange(0, width, 2, device=position_ids.device).float() / width)
         )
-        angles = ling_mrope_angles(
-            position_ids, inv_freq, self._vl_config.text_config.mrope_section
-        )
+        # Training checkpoints store M-RoPE sections on the VL config.
+        sections = getattr(self._vl_config.text_config, "mrope_section", None)
+        if sections is None:
+            sections = self._vl_config.mrope_section
+        angles = ling_mrope_angles(position_ids, inv_freq, sections)
         return (prepared[0], angles, *prepared[2:])
 
     def forward(
@@ -184,9 +230,7 @@ class LingVLGPTModel(GPTModel):
             ):
                 if pixels is None:
                     continue
-                features = self.linear_proj(
-                    self.visual(pixels.to(self.visual.dtype), grid_thw=grid)
-                )
+                features = self._vision_features(pixels, grid)
                 if features.shape[0] != mask.sum().item():
                     raise ValueError(
                         "Ling vision feature count differs from placeholder count"
@@ -232,8 +276,16 @@ class LingVLGPTModel(GPTModel):
 
 
 class LingVLBridge(BailingV3Bridge):
-    def __init__(self, config):
+    def __init__(
+        self,
+        config,
+        *,
+        freeze_vision_model: bool = False,
+        freeze_vision_projection: bool = False,
+    ):
         self.vl_config = config
+        self.freeze_vision_model = freeze_vision_model
+        self.freeze_vision_projection = freeze_vision_projection
         text_config = copy.copy(config.text_config)
         # Reuse the text bridge's KDA component order and expert TP slicing.
         text_config.architectures = ["BailingMoeV3ForCausalLM"]
@@ -294,6 +346,8 @@ class LingVLBridge(BailingV3Bridge):
             model = LingVLGPTModel(
                 config=self.config,
                 vl_config=self.vl_config,
+                freeze_vision_model=self.freeze_vision_model,
+                freeze_vision_projection=self.freeze_vision_projection,
                 transformer_layer_spec=spec,
                 pre_process=pre_process,
                 post_process=post_process,

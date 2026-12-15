@@ -880,3 +880,51 @@ class TestConcatPromptTokenIds:
                 parent=parent_interaction,
                 tokenizer=tokenizer,
             )
+
+
+def test_concat_parent_rerenders_image_placeholder_without_mutating_openai_history(
+    monkeypatch,
+):
+    from types import SimpleNamespace
+
+    from areal.experimental.openai import client
+
+    eos = 99
+    history = [
+        {
+            "role": "user",
+            "content": [
+                {
+                    "type": "image_url",
+                    "image_url": {"url": "data:image/png;base64,AA=="},
+                }
+            ],
+        }
+    ]
+    answer = [{"role": "assistant", "content": "ok"}]
+    child = [{"role": "user", "content": "again"}]
+    parent = InteractionWithTokenLogpReward(
+        messages=history,
+        output_message_list=answer,
+        model_response=ModelResponse(
+            input_tokens=[1, 2],
+            output_tokens=[3, eos],
+            output_logprobs=[-0.1, -0.2],
+            output_versions=[0, 0],
+        ),
+    )
+
+    def render(tokenizer, messages, **kwargs):
+        assert messages[0]["content"] == [{"type": "image"}]
+        assert messages[1:] == answer
+        return [10, eos, 11, eos]
+
+    monkeypatch.setattr(client, "apply_chat_template", render)
+    ids, cutoff, prefix = client._concat_prompt_token_ids_with_parent(
+        child,
+        parent,
+        SimpleNamespace(eos_token_id=eos),
+        full_prompt_token_ids=[10, eos, 11, eos, 12, 13],
+    )
+    assert (ids, cutoff, prefix) == ([1, 2, 3, eos, 12, 13], 3, 4)
+    assert history[0]["content"][0]["type"] == "image_url"

@@ -272,7 +272,7 @@ async def test_poll_404_three_gets_one_launch_one_owned_cancel():
 async def test_stream_detail_probe_can_wait_for_statistics(monkeypatch):
     def stream_info(request):
         assert request.url.path == "/openapi/v1/streams/s"
-        assert request.extensions["timeout"]["read"] == 15.0
+        assert request.extensions["timeout"]["read"] == 30.0
         return httpx.Response(200, json={"stream_id": "s", "status": "ACTIVE"})
 
     cli = ArenaOpenAPIClient("https://arena.invalid", "test")
@@ -837,3 +837,36 @@ async def test_single_failure_boundary_after_eleven_successes(
                 await episode
         assert finished == set(range(11))
         group.workflow._afinalize_processor_cache_group.assert_awaited_once()
+
+
+def test_recovery_clock_reopens_stale_state_and_progress(monkeypatch, tmp_path):
+    import errno
+    import json
+    from pathlib import Path
+
+    from areal.infra.group_recovery import recovery_clock
+
+    clock, progress = tmp_path / "state", tmp_path / "progress"
+    clock.write_text(json.dumps({"generation": 9, "paused": True}))
+    progress.touch()
+    expected = progress.stat().st_mtime_ns
+    read_text, stat = Path.read_text, Path.stat
+    stale_paths = {clock, progress}
+
+    def stale_once(path):
+        if path in stale_paths:
+            stale_paths.remove(path)
+            raise OSError(errno.ESTALE, "stale handle")
+
+    def read_state(path):
+        stale_once(path)
+        return read_text(path)
+
+    def stat_progress(path, *args, **kwargs):
+        stale_once(path)
+        return stat(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", read_state)
+    monkeypatch.setattr(Path, "stat", stat_progress)
+    assert recovery_clock(str(clock), progress) == (9, True, expected)
+    assert not stale_paths

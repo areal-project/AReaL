@@ -964,13 +964,26 @@ class MegatronEngine(TrainEngine):
                 self.config.path, trust_remote_code=True
             )
             architectures = getattr(hf_config, "architectures", None) or []
-            if "BailingMoeV3VLForConditionalGeneration" in architectures:
+            is_ling_vl = "BailingMoeV3VLForConditionalGeneration" in architectures
+            freeze_vision = getattr(self.mcore_config, "freeze_vision_model", None)
+            freeze_projection = getattr(
+                self.mcore_config, "freeze_vision_projection", None
+            )
+            if not is_ling_vl and (
+                freeze_vision is not None or freeze_projection is not None
+            ):
+                raise ValueError("Vision freezing with mbridge requires Ling VL")
+            if is_ling_vl:
                 from transformers import AutoConfig
 
                 from areal.models.mcore.ling_vl_bridge import LingVLBridge
 
                 self.bridge = LingVLBridge(
-                    AutoConfig.from_pretrained(self.config.path, trust_remote_code=True)
+                    AutoConfig.from_pretrained(
+                        self.config.path, trust_remote_code=True
+                    ),
+                    freeze_vision_model=bool(freeze_vision),
+                    freeze_vision_projection=bool(freeze_projection),
                 )
             elif "BailingMoeV3ForCausalLM" in architectures:
                 if self.mcore_config.enable_mtp:
@@ -4141,11 +4154,16 @@ class MegatronEngine(TrainEngine):
         # parallelism while allocating micro-batches. Otherwise a group that is
         # within max_tokens_per_mb before alignment can exceed it in the forward.
         align_to_multiple_of = tp_size * cp_size * 2 if cp_size > 1 else tp_size
-        align_to_multiple_of = (
-            math.lcm(align_to_multiple_of, DEFAULT_VECTORIZED_ALIGNMENT_BYTES)
-            if self.enable_fp8
-            else align_to_multiple_of
-        )
+        if self.enable_fp8:
+            # Blockwise FP8 wgrad needs a multiple of 16 tokens *after* CP
+            # partitioning. Apply this before packing to respect the MB budget.
+            fp8_alignment = DEFAULT_VECTORIZED_ALIGNMENT_BYTES
+            if (
+                self.fp8_config.recipe == "blockwise"
+                and not self.fp8_config.only_routed_experts_fp8
+            ):
+                fp8_alignment = 16 * cp_size
+            align_to_multiple_of = math.lcm(align_to_multiple_of, fp8_alignment)
         mb_list = split_padded_tensor_dict_into_mb_list(
             input_,
             mb_spec,
