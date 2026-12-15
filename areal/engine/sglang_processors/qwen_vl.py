@@ -2,12 +2,14 @@
 """Preserve text-domain visual IDs using explicit real-image offsets."""
 
 from copy import copy
+from typing import Any
 
 import torch
 from sglang.srt.managers.schedule_batch import MultimodalProcessorOutput
 from sglang.srt.multimodal.processors.qwen_vl import QwenVLImageProcessor
 
 from areal.engine.sglang_processors._tensor_storage import compact_mm_item_storage
+from areal.utils.qwen_vl_image import normalize_qwen_image_config
 from areal.utils.sglang_image import (
     IMAGE_SPANS_KEY,
     MM_PLACEHOLDER_MISMATCH,
@@ -29,10 +31,22 @@ class AReaLQwenImageProcessor(QwenVLImageProcessor):
     ]
     gpu_image_decode = False
 
+    @property
+    def image_config(self) -> dict[str, Any]:
+        return self._image_config
+
+    @image_config.setter
+    def image_config(self, config: dict[str, Any] | None) -> None:
+        # SGLang assigns this after _processor and before computing the cache
+        # fingerprint. Both preprocessing paths must see the same bounds.
+        self._image_config = normalize_qwen_image_config(
+            self._processor.image_processor, config
+        )
+
     def resolve_image_token_counts(self, images: list) -> list[int]:
         """Use the same pixel bounds for token expansion and image processing."""
         config = self.image_config
-        if not config or not ("min_pixels" in config or "max_pixels" in config):
+        if "min_pixels" not in config:
             return super().resolve_image_token_counts(images)
 
         # SGLang 0.5.20 passes image_config to the HF processor, but omits

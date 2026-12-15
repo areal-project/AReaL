@@ -60,8 +60,9 @@ in both modes, and cached inputs are separated by compression policy.
 For a controller-managed SGLang 0.5.20 OpenAI proxy, set per-image bounds in
 `sglang.mm_process_config.image`. With alignment enabled, explicit bounds take
 precedence over legacy compression. The proxy passes the bounds directly to HF and skips
-the preliminary PIL resize. An omitted bound retains the model default. For example, to
-limit an image to 1,048,576 pixels:
+the preliminary PIL resize. A bound set to `null` is treated as omitted. If only one
+bound is set, the other retains the model default. The following configuration limits
+each image to 1,048,576 pixels.
 
 ```yaml
 sglang:

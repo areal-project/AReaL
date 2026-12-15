@@ -756,7 +756,9 @@ class RemoteSGLangEngine(InferenceEngine):
             mm_process_config = json.loads(mm_process_config)
         image = (mm_process_config or {}).get("image") or {}
         self.image_pixel_bounds = {
-            key: image[key] for key in ("min_pixels", "max_pixels") if key in image
+            key: image[key]
+            for key in ("min_pixels", "max_pixels")
+            if image.get(key) is not None
         }
         # Pure composition - create internal engine with SGLang backend
         self._engine = RemoteInfEngine(config, SGLangBackend())
