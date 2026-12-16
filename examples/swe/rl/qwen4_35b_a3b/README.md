@@ -1,9 +1,15 @@
 # Qwen4-35B-A3B Arena SWE on eight GPUs
 
-`train.yaml` runs one colocated v1 Megatron and SGLang trainer with Ray and AWEX. It
-samples 12 rollouts per prompt and retains the Arena reward filter. The actor applies
-group mean-only normalization, turn-based GAE, token-mean policy loss, and
-`reuse_train_logp`. The saver exports model weights every 20 steps.
+Use [D2T4](D2T4.md) for long multimodal trajectories. The actor splits attention across
+four tensor-parallel ranks in each of two data-parallel replicas. Each batch contains 16
+prompt groups. The profile uses staged Adam offload and a static memory fraction of 0.70
+for SGLang. Each rank receives one PPO update request with a 21,600-second timeout. The
+original D8T1 actor in `train.yaml` can exhaust GPU memory on long updates.
+
+Both configurations colocate v1 Megatron and SGLang with Ray and AWEX. Each samples 12
+rollouts per prompt and retains the Arena reward filter. The actor applies group
+mean-only normalization, turn-based GAE, token-mean policy loss, and `reuse_train_logp`.
+The saver exports model weights every 20 steps.
 
 The rollout uses eight TP1 SGLang replicas, native multimodal execution, BF16 KV and GDN
 state, Radix Cache, a decode graph cap of 64, TRT-LLM MHA, FlashInfer GDN, and
@@ -60,6 +66,29 @@ For the AWEX weight update, the actor uses the native Qwen4 checkpoint's vision 
 n-gram parameters. AWEX updates the trainable text parameters and preserves the frozen
 state contract already implemented by AReaL.
 
+## Optional runtime features
+
+- For indexed cuDNN QSA, apply `mcore-bridge-1.7.2-tp4.patch` after the Bridge patch
+  above. Follow the [TP4 installation and actor override](runtime/TP4.md). Keep compact
+  QSA and packed GDN enabled.
+
+- For prompts containing literal `<image>` text alongside real images, apply the
+  independent image patch from the SGLang `b69214f3` source root. It works with or
+  without the decode graph patch. The placeholder tests run on CPU against the installed
+  patched SGLang.
+
+  ```bash
+  git apply /path/to/runtime/sglang-b69214f3-image.patch
+  pytest -q /path/to/runtime/check_image_placeholders.py
+  ```
+
+- [Router replay (R3)](D2T4.md#optional-router-replay) defaults to off. Enable all three
+  switches together for this Qwen4-35B-A3B concat profile on SGLang dev554. The rollout
+  worker setting `AREAL_QWEN4_R3_COMPACT=1` selects suffix capture when routes are
+  requested. The worker validates the int32 expert IDs from SGLang and stores one byte
+  per ID for 40 layers with eight experts each. A 256K-token leaf requires 80 MiB for
+  its assembled routes.
+
 ## Launch
 
 Start or attach to a Ray cluster with eight visible GPUs and a worker Python environment
@@ -78,9 +107,11 @@ variables.
 
 ```bash
 python -m examples.swe.train_swe_rl \
-  --config examples/swe/rl/qwen4_35b_a3b/train.yaml
+  --config examples/swe/rl/qwen4_35b_a3b/train_d2t4.yaml
 ```
 
-The original R6 run reached eight rollout replicas, the first Arena task, and W&B
-initialization. This recipe variant still needs an eight-GPU run to verify an optimizer
-step, the following AWEX synchronization, and the 20-step weight export.
+For the D8T1 actor, pass `--config examples/swe/rl/qwen4_35b_a3b/train.yaml`.
+
+Offline tests cover configuration, proxy behavior, route assembly and the optional image
+patch. The combined public runtime still needs an end-to-end eight-GPU check of
+optimizer updates, AWEX synchronization and the 20-step weight export.
