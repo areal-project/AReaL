@@ -281,3 +281,31 @@ def test_export_scalar_key_missing_on_this_rank_does_not_crash():
     assert all_reduce_groups == [dp_group, dp_group]
     assert result["loss_scalar"] == 0.0  # guarded 0/0, not NaN
     assert result["loss_scalar__count"] == 0
+
+
+def test_stat_min_max_report_infinite_extremes():
+    tracker = DistributedStatsTracker()
+    tracker.denominator(n=torch.tensor([True, True, True, False]))
+    tracker.stat(
+        denominator="n",
+        logp=torch.tensor([-float("inf"), -1.0, -2.0, 5.0]),
+        ratio=torch.tensor([1.0, float("inf"), 0.5, -7.0]),
+    )
+
+    stats = tracker.export()
+
+    assert stats["logp/min"] == -float("inf")
+    assert stats["logp/max"] == -1.0
+    assert stats["ratio/min"] == 0.5
+    assert stats["ratio/max"] == float("inf")
+
+
+def test_stat_min_max_omitted_when_mask_is_empty():
+    tracker = DistributedStatsTracker()
+    tracker.denominator(n=torch.tensor([False, False]))
+    tracker.stat(denominator="n", x=torch.tensor([1.0, 2.0]))
+
+    stats = tracker.export()
+
+    assert "x/min" not in stats
+    assert "x/max" not in stats
