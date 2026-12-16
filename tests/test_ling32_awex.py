@@ -468,3 +468,48 @@ def test_ling_packed_mla_partial_block_wire_views():
         assert [v.shape[0] for _, v in views] == [12, 5]
     model.weight_scale_inv = torch.nn.Parameter(torch.ones(17, 32), requires_grad=False)
     assert packed_fp8_receiver(model) is None
+
+
+@pytest.mark.parametrize("fail", [True, False])
+def test_mla_rebuild_restores_packed_scales(monkeypatch, fail):
+    import sys
+
+    from areal.engine.awex.ling32 import rebuild_mla_weights
+
+    model = torch.nn.Module()
+    model.quant_config = SimpleNamespace(weight_block_size=[128, 128])
+    model.kv_b_proj = torch.nn.Linear(512, 2048, bias=False, device="meta")
+    packed = torch.nn.Parameter(torch.ones(1, 2048, dtype=torch.int32).T, False)
+    model.kv_b_proj.weight_scale_inv = packed
+    model.q_proj = torch.nn.Module()
+    model.q_proj.weight_scale_inv = packed
+    model.other = torch.nn.Module()
+    model.other.kv_b_proj = torch.nn.Module()
+    plain = torch.nn.Parameter(torch.ones(16, 4), False)
+    model.other.kv_b_proj.weight_scale_inv = plain
+
+    def unpack(scale, shape, block):
+        assert scale.stride(-1) == 1 and torch.equal(scale, packed)
+        assert shape == (2048, 512) and block == [128, 128]
+        return torch.full((16, 4), 2.0)
+
+    monkeypatch.setitem(
+        sys.modules,
+        "sglang.srt.layers.quantization.fp8_utils",
+        SimpleNamespace(_unpack_ue8m0_scale_for_triton=unpack),
+    )
+
+    def post_load():
+        assert model.q_proj.weight_scale_inv is packed
+        assert model.other.kv_b_proj.weight_scale_inv is plain
+        torch.testing.assert_close(model.kv_b_proj.weight_scale_inv, plain * 2)
+        if fail:
+            raise RuntimeError("post-load failed")
+
+    model.post_load_weights = post_load
+    if fail:
+        with pytest.raises(RuntimeError, match="post-load failed"):
+            rebuild_mla_weights(model)
+    else:
+        rebuild_mla_weights(model)
+    assert model.kv_b_proj.weight_scale_inv is packed
