@@ -143,6 +143,7 @@ def sdk(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> SimpleNamespace:
         ) -> Sandbox:
             expected_image = state.task.get("local_image") or state.task["image"]
             assert image == expected_image and connection_config.use_server_proxy
+            assert kwargs.get("resource") == {"cpu": "2", "memory": "4Gi"}
             return cls("start")
 
         @classmethod
@@ -162,6 +163,7 @@ def sdk(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> SimpleNamespace:
 
         async def run(self, command: str) -> SimpleNamespace:
             if self.phase == "start":
+                assert "core.fileMode false" in command
                 assert "nohup swerex-remote" in command
                 return SimpleNamespace(error=None)
             assert "cd /testbed && bash /tmp/eval.sh" in command
@@ -334,6 +336,8 @@ async def test_submission_grades_native_sse(
         assert outcome.metrics[metric] >= 0
     assert sdk.config["model"]["api_base"] == sdk.proxy.base_url
     assert sdk.config["model"]["api_key"] == sdk.proxy.api_key
+    assert sdk.config["model"]["max_output_tokens"] == 16384
+    assert sdk.config["model"]["completion_kwargs"] == {"timeout": 300.0}
     assert sdk.registered["openai/default"]["supports_vision"]
     assert sdk.config["tools"]["execution_timeout"] == 50
     assert len(sdk.config["tools"]["bundles"]) == 1
@@ -348,6 +352,11 @@ async def test_failure_always_deletes_sandbox(sdk: SimpleNamespace, phase: str) 
     outcome = await sdk.backend.run_episode(sdk.task, sdk.proxy)
     assert outcome.status == "env_error" and outcome.reward is None
     assert sdk.key not in repr(outcome) and sdk.proxy.api_key not in repr(outcome)
+    error_logs = list(Path(sdk.backend.trajectories_dir).glob("*/error.log"))
+    assert len(error_logs) == 1
+    error_text = error_logs[0].read_text(encoding="utf-8")
+    assert "[REDACTED]" in error_text
+    assert sdk.key not in error_text and sdk.proxy.api_key not in error_text
     assert len(sdk.deleted) == 1
     assert sdk.closed == (["start", "verify"] if phase == "verify" else ["start"])
 

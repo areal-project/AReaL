@@ -9,6 +9,7 @@ import os
 import re
 import secrets
 import threading
+import traceback
 import uuid
 from collections.abc import AsyncIterator
 from contextlib import AsyncExitStack, asynccontextmanager
@@ -44,6 +45,13 @@ def _normalize_litellm_model(model: str) -> str:
 
 def _safe_id(value: str) -> str:
     return re.sub(r"[^a-zA-Z0-9_.-]", "_", value)[:100].strip(".") or "episode"
+
+
+def _redact_secrets(text: str, *candidates: str | None) -> str:
+    for secret in candidates:
+        if secret and len(secret) >= 4:
+            text = text.replace(secret, "[REDACTED]")
+    return text
 
 
 def _make_spec(task: dict[str, Any]) -> Any:
@@ -247,12 +255,19 @@ def _deployment_type() -> type:
             from opensandbox import Sandbox
 
             start = monotonic()
-            sb = await Sandbox.create(
-                self.image,
-                connection_config=config,
-                timeout=timedelta(seconds=self.backend.sandbox_timeout),
-                ready_timeout=timedelta(seconds=self.backend.ready_timeout),
-            )
+            resource: dict[str, str] = {}
+            if self.backend.sandbox_cpu:
+                resource["cpu"] = self.backend.sandbox_cpu
+            if self.backend.sandbox_memory:
+                resource["memory"] = self.backend.sandbox_memory
+            create_kwargs: dict[str, Any] = {
+                "connection_config": config,
+                "timeout": timedelta(seconds=self.backend.sandbox_timeout),
+                "ready_timeout": timedelta(seconds=self.backend.ready_timeout),
+            }
+            if resource:
+                create_kwargs["resource"] = resource
+            sb = await Sandbox.create(self.image, **create_kwargs)
             self.sandbox_id = sb.id
             try:
                 await self._launch_runtime(sb, start)
@@ -262,6 +277,7 @@ def _deployment_type() -> type:
         async def _launch_runtime(self, sb: Any, start: float) -> None:
             token = secrets.token_hex(32)
             result = await sb.commands.run(
+                "git -C /testbed config core.fileMode false || true; "
                 "nohup swerex-remote --host 0.0.0.0 --port 8000 "
                 f"--auth-token {token} >/tmp/swerex.log 2>&1 </dev/null &"
             )
@@ -360,6 +376,10 @@ class SWEAgentOpenSandboxBackend:
     ready_timeout: float = 120.0
     sandbox_timeout: int = 3600
     verifier_timeout: int = 600
+    sandbox_cpu: str = "2"
+    sandbox_memory: str = "4Gi"
+    max_output_tokens: int | None = 16384
+    llm_timeout: float | None = 300.0
     temperature: float = 0.0
 
     def _agent(self, proxy: ProxyEndpoint, metrics: dict[str, float]) -> Any:
@@ -379,6 +399,7 @@ class SWEAgentOpenSandboxBackend:
                 bundles.append({**bundle, "path": str(bundle_path)})
         tools["bundles"] = bundles
         model = _normalize_litellm_model(self.model)
+        registered_max_output = self.max_output_tokens or 16384
         with _SDK_LOCK:
             if model not in litellm.model_cost or model.startswith("openai//"):
                 litellm.register_model(
@@ -389,13 +410,13 @@ class SWEAgentOpenSandboxBackend:
                             "supports_function_calling": True,
                             "supports_vision": True,
                             "max_input_tokens": 131072,
-                            "max_output_tokens": 16384,
+                            "max_output_tokens": registered_max_output,
                             "input_cost_per_token": 0,
                             "output_cost_per_token": 0,
                         }
                     }
                 )
-        config["model"] = {
+        model_cfg: dict[str, Any] = {
             "name": model,
             "api_base": proxy.base_url,
             "api_key": proxy.api_key,
@@ -403,6 +424,11 @@ class SWEAgentOpenSandboxBackend:
             "per_instance_cost_limit": 0,
             "per_instance_call_limit": self.max_steps,
         }
+        if self.max_output_tokens is not None:
+            model_cfg["max_output_tokens"] = self.max_output_tokens
+        if self.llm_timeout is not None:
+            model_cfg["completion_kwargs"] = {"timeout": self.llm_timeout}
+        config["model"] = model_cfg
         agent = get_agent_from_config(DefaultAgentConfig.model_validate(config))
         query = agent.model.query
 
@@ -421,7 +447,9 @@ class SWEAgentOpenSandboxBackend:
         agent.model.query = timed_query
         return agent
 
-    def _run(self, task: dict[str, Any], proxy: ProxyEndpoint) -> EpisodeOutcome:
+    def _run(
+        self, task: dict[str, Any], proxy: ProxyEndpoint, output: Path
+    ) -> EpisodeOutcome:
         from sweagent.agent.problem_statement import TextProblemStatement
         from sweagent.environment.repo import PreExistingRepoConfig
         from sweagent.environment.swe_env import SWEEnv
@@ -444,8 +472,6 @@ class SWEAgentOpenSandboxBackend:
             0.0,
         )
         instance = _safe_id(task["instance_id"])
-        suffix = f"{_safe_id(proxy.session_id)}-{uuid.uuid4().hex[:8]}"
-        output = Path(self.trajectories_dir) / f"{instance}-{suffix}"
         output.mkdir(parents=True, mode=0o700, exist_ok=True)
         images_b64 = task.get("images_b64") or []
         issue_text = task["problem_statement"] + "".join(
@@ -501,12 +527,31 @@ class SWEAgentOpenSandboxBackend:
     async def run_episode(
         self, task: dict[str, Any], proxy: ProxyEndpoint
     ) -> EpisodeOutcome:
+        instance = _safe_id(str(task.get("instance_id", "episode")))
+        suffix = f"{_safe_id(proxy.session_id)}-{uuid.uuid4().hex[:8]}"
+        output = Path(self.trajectories_dir) / f"{instance}-{suffix}"
         try:
-            return await asyncio.to_thread(self._run, task, proxy)
+            return await asyncio.to_thread(self._run, task, proxy, output)
         except asyncio.CancelledError:
             raise
         except Exception as exc:
-            _logger().warning("SWE-MM episode failed: %s", type(exc).__name__)
+            error_log = output / "error.log"
+            try:
+                output.mkdir(parents=True, mode=0o700, exist_ok=True)
+                redacted = _redact_secrets(
+                    traceback.format_exc(),
+                    proxy.api_key,
+                    self.opensandbox_api_key,
+                    os.getenv("OPENSANDBOX_API_KEY"),
+                    os.getenv("OPEN_SANDBOX_API_KEY"),
+                    os.getenv("OPENAI_API_KEY"),
+                )
+                error_log.write_text(redacted, encoding="utf-8")
+            except OSError:
+                pass
+            _logger().warning(
+                "SWE-MM episode failed: %s (see %s)", type(exc).__name__, error_log
+            )
             return EpisodeOutcome(
                 status="env_error",
                 reward=None,
