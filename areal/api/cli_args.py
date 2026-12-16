@@ -4328,7 +4328,10 @@ class ValidationSuiteConfig(ValidDatasetConfig):
     top_p: float | None = _eval_field("Nucleus sampling probability in (0, 1].")
     top_k: int | None = _eval_field("Top-k sampling cutoff. Use -1 to disable.")
     max_new_tokens: int | None = _eval_field("Token limit per response.")
-    stop: list[str] | None = _eval_field("Stop strings for generation.")
+    stop: list[str] | None = _eval_field(
+        "Stop strings for generation. Proxy workflows with "
+        "rollout.agent.chat_template_type='concat' do not support nonempty stop strings."
+    )
     input_key: str | None = _eval_field("Prompt column to expose as messages.")
     label_key: str | None = _eval_field("Reference column to expose as answer.")
     workflow: str | None = _eval_field(

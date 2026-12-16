@@ -12,9 +12,46 @@ import torch
 import torch.distributed as dist
 
 from areal.api import WorkflowLike
-from areal.api.cli_args import GenerationHyperparameters, ValidationSuiteConfig
+from areal.api.cli_args import (
+    GenerationHyperparameters,
+    InferenceEngineConfig,
+    TrainDatasetConfig,
+    ValidationSuiteConfig,
+)
 from areal.infra.rpc.rtensor import RTensor, clear_fetch_buffer
 from areal.utils.data import RolloutGroup
+
+
+def validate_shared_data_service(
+    suites: dict[str, ValidationSuiteConfig],
+    remote_train: TrainDatasetConfig | None,
+) -> None:
+    """Check worker and gateway settings before starting the shared data service."""
+    shared: TrainDatasetConfig | ValidationSuiteConfig | None = remote_train
+    owner = "train_dataset"
+    for name, suite in suites.items():
+        if suite.scheduling_spec is None:
+            continue
+        if shared is None:
+            shared = suite
+            owner = f"validation suite {name!r}"
+            continue
+        conflicts = [
+            key
+            for key in (
+                "scheduling_spec",
+                "num_dataset_workers",
+                "num_workers",
+                "setup_timeout",
+            )
+            if getattr(suite, key) != getattr(shared, key)
+        ]
+        if conflicts:
+            raise ValueError(
+                f"Validation suite {name!r} shares the data service with {owner}. "
+                f"Use matching values for {', '.join(conflicts)} or set "
+                "scheduling_spec=null for local loading."
+            )
 
 
 def suite_input(suite: ValidationSuiteConfig, item: dict[str, Any]) -> dict[str, Any]:
@@ -54,8 +91,8 @@ def suite_workflow_kwargs(
             "to override sampling settings"
         )
 
-    # Native workflows consume a generation config. OpenAI agents forward
-    # completion arguments and put backend-specific parameters in extra_body.
+    # Native workflows consume a generation config. Proxy agents translate
+    # completion arguments to the conventions of their client.
     if isinstance(gconfig := kwargs.get("gconfig"), GenerationHyperparameters):
         if suite.temperature is not None:
             sampling["greedy"] = suite.temperature == 0
@@ -72,6 +109,43 @@ def suite_workflow_kwargs(
             "top_k": kwargs.pop("top_k"),
         }
     return kwargs
+
+
+def validate_suite_sampling(
+    name: str,
+    workflow: WorkflowLike,
+    kwargs: dict[str, Any],
+    *,
+    samples: int,
+    rollout: InferenceEngineConfig,
+    needs_proxy: bool,
+) -> None:
+    """Check the parameters actually used by the workflow at evaluation time."""
+    if isinstance(workflow, (str, type)):
+        gconfig = kwargs.get("gconfig")
+    else:
+        # The executor reuses instances and ignores constructor arguments.
+        gconfig = getattr(workflow, "gconfig", None)
+        kwargs = getattr(workflow, "kwargs", None) or {}
+
+    if rollout.deterministic_sampling and samples > 1:
+        if getattr(gconfig, "seed", None) is not None or (
+            needs_proxy and kwargs.get("seed") is not None
+        ):
+            raise ValueError(
+                f"Validation suite {name!r} cannot share a seed across deterministic samples. "
+                "Set seed to null or n_samples to 1."
+            )
+    if (
+        needs_proxy
+        and rollout.agent is not None
+        and rollout.agent.chat_template_type == "concat"
+        and (kwargs.get("stop") or kwargs.get("stop_sequences"))
+    ):
+        raise ValueError(
+            f"Validation suite {name!r} cannot use stop strings with "
+            "rollout.agent.chat_template_type='concat'."
+        )
 
 
 @dataclass

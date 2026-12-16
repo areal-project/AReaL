@@ -58,12 +58,14 @@ valid_dataset:
     path: openai/gsm8k
     type: rl
     batch_size: 256
+    num_workers: 4
     n_samples: 1
     temperature: 0.0
   aime24:
     path: "${oc.env:AIME24_DIR}"
     type: rl
     batch_size: 32
+    num_workers: 4
     n_samples: 4
     temperature: 0.8
 ```
@@ -72,11 +74,23 @@ Use `path` and `type` together or `sources` for a mixture. Each global `batch_si
 be divisible by the data parallel world size. Keep dataset fields and benchmark names on
 separate levels.
 
+In single-controller mode, remote datasets share one data service. The remote training
+dataset sets `scheduling_spec`, `num_dataset_workers`, `num_workers`, and
+`setup_timeout`. If training loads data locally, the first remote validation dataset
+sets them instead. The trainer checks that all remote suites agree on these settings
+before starting the workers. Set `scheduling_spec: null` on a dataset to load it
+locally.
+
 Each benchmark inherits `eval_gconfig.n_samples` and the evaluation workflow passed to
 `trainer.train()`. Set `workflow` to an import path to use another workflow with its own
 defaults. See the {ref}`per-benchmark settings <section-validation-suite>` for sampling
 and column overrides. The math workflow reads `messages` and `answer`. `input_key` wraps
 plain text in a user message and `label_key` selects the answer.
+
+For deterministic sampling with multiple answers per prompt, leave the workflow's `seed`
+unset so each answer gets its own seed. Proxy workflows using
+`rollout.agent.chat_template_type: concat` (required for PRM scoring) cannot use
+nonempty `stop` lists.
 
 Under `eval/<name>/`, `prompt_count` counts prompts, `sample_count` counts scored
 answers, and `mean_reward` averages their scores. A multi-turn answer uses its rollout

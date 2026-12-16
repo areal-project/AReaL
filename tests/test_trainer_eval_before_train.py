@@ -94,7 +94,7 @@ class _FailingPPOActor:
     def prepare_batch(self, *_args, **_kwargs):
         return [{}]
 
-    def compute_advantages(self, _rollout_batch):
+    def compute_advantages(self, _rollout_batch, **_kwargs):
         return [{}]
 
     def get_device_stats(self) -> _FakeDeviceStats:
@@ -634,30 +634,40 @@ def test_training_scopes_match_rollout_backend(
 
 
 @pytest.mark.parametrize(
-    "workflow,defaults,overrides,samples,error",
+    "template,defaults,overrides,samples,error",
     [
         (
-            "math.Agent",
+            "hf",
             {"temperature": 0.5, "max_tokens": 16},
             {"temperature": 0.0},
             None,
             None,
         ),
-        ("math.Agent", {"seed": 0}, {}, 4, "seed"),
-        ("math.Agent", {"seed": 42}, {}, None, "seed"),
-        ("math.Agent", {"seed": 42}, {}, 1, None),
-        (object(), {}, {}, None, None),
-        (object(), {}, {"temperature": 0.0}, None, "workflow class or import path"),
+        ("hf", {"seed": 0}, {}, 4, "seed"),
+        ("hf", {"seed": 42}, {}, None, "seed"),
+        ("hf", {"seed": 42}, {}, 1, None),
+        ("hf", {}, {"stop": ["end"]}, None, None),
+        ("concat", {}, {"stop": ["end"]}, None, "stop.*concat"),
+        ("concat", {"stop": ["end"]}, {}, None, "stop.*concat"),
+        ("concat", {"stop": ["end"]}, {"stop": []}, None, None),
     ],
 )
-def test_suite_workflow_resolution_and_sampling(
-    workflow, defaults, overrides, samples, error
+def test_proxy_suite_workflow_resolution_and_sampling(
+    template, defaults, overrides, samples, error
 ):
     """Each suite validates the settings of its effective workflow before training."""
-    from areal.api.cli_args import DatasetSourceConfig, ValidationSuiteConfig
+    from areal.api.cli_args import (
+        AgentConfig,
+        DatasetSourceConfig,
+        ValidationSuiteConfig,
+    )
 
     trainer = _build_ppo_trainer([])
     trainer.valid_dataloader = None
+    workflow = "areal.workflow.openai.math_agent.MathAgent"
+    trainer.config.rollout.agent = AgentConfig(
+        agent_cls_path=workflow, chat_template_type=template
+    )
     trainer.config.rollout.deterministic_sampling = True
     trainer.config.eval_gconfig = SimpleNamespace(n_samples=4, seed=None)
     trainer.config.valid_dataset = {
@@ -673,7 +683,7 @@ def test_suite_workflow_resolution_and_sampling(
             path="other", workflow="second.Agent", top_p=0.8
         ),
     }
-    trainer._requires_proxy_workflow = lambda wf: wf == "math.Agent"
+    trainer._requires_proxy_workflow = lambda wf: isinstance(wf, str)
     trainer._ensure_proxy_started = Mock()
     expected = (
         pytest.raises(ValueError, match=f"math.*{error}")
@@ -684,8 +694,50 @@ def test_suite_workflow_resolution_and_sampling(
         trainer.train(
             workflow=object(), eval_workflow=workflow, eval_workflow_kwargs=defaults
         )
-    if not error:
+    if error:
+        trainer._ensure_proxy_started.assert_not_called()
+    else:
         assert trainer._suite_workflows == {
             "math": (workflow, defaults | overrides),
             "other": ("second.Agent", {"top_p": 0.8}),
         }
+
+
+@pytest.mark.parametrize(
+    "seed,samples,overrides,error",
+    [
+        (42, 1, {}, None),
+        (42, 4, {}, "seed"),
+        (None, 4, {}, None),
+        (None, 4, {"temperature": 0.0}, "workflow class or import path"),
+    ],
+)
+def test_spmd_suite_reuses_native_workflow_sampling(
+    monkeypatch, seed, samples, overrides, error
+):
+    """An existing workflow keeps its own generation settings when a suite changes k."""
+    from areal.api.cli_args import GenerationHyperparameters, ValidationSuiteConfig
+    from areal.workflow.rlvr import RLVRWorkflow
+
+    monkeypatch.setenv("AREAL_SPMD_MODE", "1")
+    trainer = _build_ppo_trainer([])
+    trainer.valid_dataloader = None
+    trainer.config.rollout.deterministic_sampling = True
+    trainer.config.eval_gconfig = GenerationHyperparameters(n_samples=1, seed=seed)
+    trainer.config.valid_dataset = {
+        "math": ValidationSuiteConfig(path="gsm8k", n_samples=samples, **overrides)
+    }
+    workflow = RLVRWorkflow(
+        reward_fn=lambda *args: 1.0,
+        gconfig=trainer.config.eval_gconfig,
+        tokenizer=SimpleNamespace(pad_token_id=0, eos_token_id=1),
+    )
+    expected = (
+        pytest.raises(ValueError, match=f"math.*{error}")
+        if error
+        else pytest.raises(_StopAfterFirstUpdate)
+    )
+    with expected:
+        trainer.train(workflow=workflow, eval_workflow=workflow)
+    if not error:
+        assert trainer._suite_workflows == {"math": (workflow, {})}

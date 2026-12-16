@@ -68,6 +68,8 @@ from areal.trainer.validation import (
     ValidationTotals,
     suite_input,
     suite_workflow_kwargs,
+    validate_shared_data_service,
+    validate_suite_sampling,
 )
 from areal.utils import logging, perf_tracer, seeding, stats_tracker
 from areal.utils.cleanup import run_batch_cleanups
@@ -241,12 +243,18 @@ class PPOTrainer:
             config.rollout._version != "v1" or not is_single_controller()
         ):
             raise ValueError("Backend routing requires v1 single-controller mode")
+        self.config = config
+        if self._suite_configs and is_single_controller():
+            validate_shared_data_service(
+                self._suite_configs,
+                config.train_dataset if is_remote_dataset(train_dataset) else None,
+            )
+
         rank = int(os.getenv("RANK", "0"))
         if is_single_controller():
             # Set up file logging for controller process
             logging.setup_file_logging(StatsLogger.get_log_path(config.stats_logger))
 
-        self.config = config
         self._r3_moe_config: R3MoEConfig | None = None
         self.mopd_execution_plan = MOPDExecutionPlan.from_config(config)
         self._apply_dte_config_envvars()
@@ -967,13 +975,14 @@ class PPOTrainer:
             kwargs = suite_workflow_kwargs(name, suite, wf, eval_workflow_kwargs)
             needs_proxy = self._requires_proxy_workflow(wf)
             eval_needs_proxy = eval_needs_proxy or needs_proxy
-            samples = suite.n_samples or config.eval_gconfig.n_samples
-            if config.rollout.deterministic_sampling and samples > 1:
-                seed = getattr(kwargs.get("gconfig"), "seed", None)
-                if seed is not None or (needs_proxy and kwargs.get("seed") is not None):
-                    raise ValueError(
-                        f"Validation suite {name!r} cannot share a seed across deterministic samples."
-                    )
+            validate_suite_sampling(
+                name,
+                wf,
+                kwargs,
+                samples=suite.n_samples or config.eval_gconfig.n_samples,
+                rollout=config.rollout,
+                needs_proxy=needs_proxy,
+            )
             if use_ray_scope:
                 kwargs = enter_workflow_scope(
                     self._workflow_scopes, wf, config.cluster.fileroot, kwargs

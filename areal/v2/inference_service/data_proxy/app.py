@@ -986,6 +986,11 @@ def create_app(config: DataProxyConfig) -> FastAPI:
                         style=body.style,
                         trajectory_id=body.trajectory_id,
                         drop_retry_orphans=body.drop_retry_orphans,
+                        include_unscored=(
+                            named_eval
+                            and body.remove_session
+                            and not body.discard_trajectory
+                        ),
                     )
                     grouped_interactions.append(interactions)
                 except KeyError:
@@ -1016,9 +1021,7 @@ def create_app(config: DataProxyConfig) -> FastAPI:
                             is_eval=body.is_eval,
                         )
                     except Exception:
-                        logger.exception(
-                            "PRM runner failed for session %s; rejecting group", sid
-                        )
+                        logger.exception("PRM runner failed for session %s", sid)
                         return None
 
                 # Match v1's independently exported group members. Serial judge
@@ -1031,18 +1034,18 @@ def create_app(config: DataProxyConfig) -> FastAPI:
                             export_session_ids, grouped_interactions, strict=True
                         )
                     ]
-                rejected = False
-                for index, task in enumerate(tasks):
+                # Only named evaluation can use scores from a partial PRM group.
+                grouped_interactions = []
+                for task in tasks:
                     result = task.result()
                     if result is None:
-                        rejected = True
                         continue
                     scored, session_stats = result
-                    grouped_interactions[index] = scored
+                    grouped_interactions.append(scored)
                     # Match v1: successfully scored sessions contribute metrics
                     # even if a different member later rejects the whole group.
                     prm_stats.extend(session_stats)
-                if rejected:
+                if not named_eval and len(grouped_interactions) != len(tasks):
                     grouped_interactions = []
 
             usable_interactions = [

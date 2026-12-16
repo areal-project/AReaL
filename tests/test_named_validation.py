@@ -24,10 +24,15 @@ from areal.api.cli_args import (
     to_structured_cfg,
 )
 from areal.experimental.openai.types import InteractionWithTokenLogpReward
+from areal.infra.data_service.rdataset import RDataset
 from areal.infra.remote_inf_engine import GroupedRolloutWorkflow
 from areal.infra.workflow_executor import _RolloutTaskInput
 from areal.trainer.rl_trainer import PPOTrainer
-from areal.trainer.validation import ValidationTotals, suite_workflow_kwargs
+from areal.trainer.validation import (
+    ValidationTotals,
+    suite_workflow_kwargs,
+    validate_shared_data_service,
+)
 from areal.utils import stats_tracker
 from areal.utils.data import RolloutGroup
 
@@ -133,7 +138,10 @@ def test_independent_workflow_does_not_inherit_default_eval_seed():
 
 
 def test_suite_sampling_overrides_preserve_workflow_defaults():
-    """Native and OpenAI workflows receive equivalent generation controls."""
+    """The same suite controls native generation and both proxy clients."""
+    from areal.workflow.anthropic.math_agent import MathAgent as AnthropicAgent
+    from areal.workflow.openai.math_agent import MathAgent as OpenAIAgent
+
     opts = dict(temperature=0, top_p=0.8, top_k=5, max_new_tokens=64, stop=["end"])
     suite = ValidationSuiteConfig(path="aime", **opts)
     config = GenerationHyperparameters(temperature=0.7)
@@ -143,16 +151,21 @@ def test_suite_sampling_overrides_preserve_workflow_defaults():
     assert native == {"gconfig": config.new(greedy=True, **opts), "tokenizer": "tok"}
     assert not config.greedy and config.temperature == 0.7
 
-    defaults = {"temperature": 0.7, "max_tokens": 100, "extra_body": {"user": "test"}}
+    defaults = {"temperature": 0.7, "max_tokens": 256, "extra_body": {"user": "test"}}
     original = deepcopy(defaults)
-    assert suite_workflow_kwargs("math", suite, "math.Agent", defaults) == {
-        "temperature": 0,
-        "top_p": 0.8,
-        "max_completion_tokens": 64,
-        "stop": ["end"],
-        "extra_body": {"user": "test", "top_k": 5},
-    }
-    assert defaults == original
+    for agent, limit_key, stop_key in (
+        (OpenAIAgent, "max_completion_tokens", "stop"),
+        (AnthropicAgent, "max_tokens", "stop_sequences"),
+    ):
+        kwargs = suite_workflow_kwargs("math", suite, agent, defaults)
+        assert agent(**kwargs).kwargs == {
+            "temperature": 0,
+            "top_p": 0.8,
+            limit_key: 64,
+            stop_key: ["end"],
+            "extra_body": {"user": "test", "top_k": 5},
+        }
+        assert defaults == original
 
 
 @pytest.mark.parametrize("enabled", [False, True])
@@ -213,6 +226,32 @@ def test_suite_loader_sharding(tmp_path, trainer, world_size, options, error):
     assert sorted(answers) == [0, 1, 2]
 
 
+@pytest.mark.parametrize(
+    "overrides,field",
+    [
+        ({"setup_timeout": 600}, "setup_timeout"),
+        ({"num_dataset_workers": 2}, "num_dataset_workers"),
+        ({"num_workers": 4}, "num_workers"),
+        ({"scheduling_spec": {"cpu": 8}}, "scheduling_spec"),
+    ],
+)
+@pytest.mark.parametrize("remote_train", [True, False])
+def test_remote_datasets_require_consistent_service_settings(
+    monkeypatch, remote_train, overrides, field
+):
+    """The training dataset or first remote suite determines the shared service."""
+    monkeypatch.setenv("AREAL_SPMD_MODE", "0")
+    suites = {"local": dict(path="a", scheduling_spec=None, setup_timeout=900)}
+    if not remote_train:
+        suites["first"] = dict(path="c")
+    suites["math"] = dict(path="b", **overrides)
+    config = PPOConfig(valid_dataset=suites)
+    dataset = RDataset(path="train") if remote_train else []
+    owner = "train_dataset" if remote_train else "first"
+    with pytest.raises(ValueError, match=f"math.*{owner}.*{field}"):
+        PPOTrainer(config, train_dataset=dataset)
+
+
 def test_remote_suites_share_controller_and_release_all_sources(monkeypatch, trainer):
     factory = Mock()
     controller = factory.return_value
@@ -228,9 +267,10 @@ def test_remote_suites_share_controller_and_release_all_sources(monkeypatch, tra
     trainer.config = PPOConfig(
         valid_dataset={
             "mix": {"sources": [dict(path=p, type="rl") for p in ("a", "b")]},
-            "other": dict(path="c", type="rl"),
+            "other": dict(path="c", type="rl", batch_size=4),
         }
     )
+    validate_shared_data_service(trainer.config.valid_dataset, remote_train=None)
     for index, suite in enumerate(trainer.config.valid_dataset.values()):
         trainer._create_suite_dataloader(suite, index)
 

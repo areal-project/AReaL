@@ -53,12 +53,14 @@ valid_dataset:
     path: openai/gsm8k
     type: rl
     batch_size: 256
+    num_workers: 4
     n_samples: 1
     temperature: 0.0
   aime24:
     path: "${oc.env:AIME24_DIR}"
     type: rl
     batch_size: 32
+    num_workers: 4
     n_samples: 4
     temperature: 0.8
 ```
@@ -66,9 +68,16 @@ valid_dataset:
 同时指定 `path` 和 `type`，或使用 `sources` 评测混合数据集。每个集的全局 `batch_size` 必须能被数据并行度整除。
 同一层不要混写单集字段和基准名称。
 
+单控制器模式下，远程数据集共用一个数据服务。远程训练集决定 `scheduling_spec`、`num_dataset_workers`、 `num_workers` 和
+`setup_timeout`。如果训练集在本地加载，则由第一个远程验证集决定。训练器会在启动 worker 前检查所有远程验证集的这些设置是否一致。需要本地加载的数据集可设置
+`scheduling_spec: null`。
+
 每个集默认使用 `eval_gconfig.n_samples` 和传给 `trainer.train()` 的评测工作流。将 `workflow`
 设为导入路径可改用其他工作流及其默认参数。 采样和列名选项见{ref}`具名验证集参数 <section-validation-suite>`。数学工作流读取
 `messages` 和 `answer`。`input_key` 指定的纯文本会被包装成一条用户消息，`label_key` 指定答案列。
+
+使用确定性采样且每题生成多个回答时，请将工作流的 `seed` 留空，让每次采样使用独立的种子。代理工作流使用
+`rollout.agent.chat_template_type: concat` 时，`stop` 列表必须为空或省略。PRM 评分要求使用该模板。
 
 在 `eval/<name>/` 下，`prompt_count` 是题数，`sample_count` 是已评分的回答数，`mean_reward` 是这些回答的均分。
 多轮回答优先取 rollout reward，缺省时取最后一行的分数。`log_passrate` 开启的 `pass@k` 表示每题采样 `k` 次、至少一次得分等于 1

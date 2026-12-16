@@ -30,6 +30,7 @@ from areal.reward.prm import (
     PRMScorerResult,
 )
 from areal.reward.prm.export import PRMExportStats
+from areal.trainer.validation import ValidationTotals
 from areal.utils import stats_tracker
 from areal.v2.inference_service.controller.workflow import InferenceServiceWorkflow
 from areal.v2.inference_service.data_proxy.app import create_app
@@ -238,19 +239,36 @@ async def test_v2_export_matches_v1_branch_tensors_and_json_metrics(
 async def test_named_eval_keeps_only_finalized_scores(
     proxy_factory, monkeypatch, style, tensor
 ):
-    """Cover missing, explicit zero, and empty rewards through the real export endpoint."""
+    """The proxy validates recorded replies before deciding which answers count."""
     workflow_context.set(
         workflow_context.WorkflowContext(is_eval=True, eval_suite="math")
     )
     monkeypatch.setattr(workflow_context, "get_httpx_client", AsyncMock())
     client, store = await proxy_factory([], enabled=False)
-    sessions = [store.start_session(name) for name in ("partial", "explicit", "empty")]
     first = _interaction("first")
     last = _interaction("last", parent=first)
     last.reward = None
     explicit = _interaction("explicit")
     explicit.rollout_reward = 0.0
-    for (sid, _), turns in zip(sessions, [[first, last], [explicit], []], strict=True):
+    invalid = _interaction("reasoning-only")
+    invalid.reward = None
+    invalid.metadata["response_parse"] = {
+        "tool_call_parse_failed": False,
+        "has_content": False,
+        "has_tool_calls": False,
+    }
+    unscored = _interaction("unscored")
+    unscored.reward = None
+    episodes = [
+        ([first, last], {"first": 1.0}),
+        ([explicit], 1.0),
+        ([invalid], {}),
+        ([unscored], {}),
+        ([], {}),
+        ([_interaction("failed")], RuntimeError("agent failed")),
+    ]
+    sessions = [store.start_session("group") for _ in episodes]
+    for (sid, _), (turns, _) in zip(sessions, episodes, strict=True):
         for turn in turns:
             if not tensor:
                 turn.model_response = None
@@ -260,16 +278,15 @@ async def test_named_eval_keeps_only_finalized_scores(
         store.get_session_by_api_key(key).set_rewards(rewards or {None: reward})
 
     async def export(_, payload):
-        assert payload["export_session_ids"] == [sid for sid, _ in sessions[:2]]
         response = await _export(client, **payload)
         response.raise_for_status()
         return response.json()
 
-    agent = MagicMock(run=AsyncMock(side_effect=[{"first": 1.0}, 1.0, {}]))
+    agent = MagicMock(run=AsyncMock(side_effect=[reward for _, reward in episodes]))
     workflow = InferenceServiceWorkflow(
         controller=MagicMock(),
         agent=agent,
-        group_size=3,
+        group_size=len(sessions),
         export_style=style,
         serialize_group_samples=True,
     )
@@ -282,10 +299,10 @@ async def test_named_eval_keeps_only_finalized_scores(
     assert workflow._set_last_reward.await_count == 2
     assert store.session_count == 0
     assert ("input_ids" in traj) is tensor
-    assert traj["eval_scores"] == [None, 0.0]
+    assert traj["eval_scores"] == [None, 0.0, 0.0, None]
     metrics = stats_tracker.export_all(reduce_group=None)
     assert metrics["eval/math/workflow/reward"] == 0.0
-    assert metrics["eval/math/workflow/reward__count"] == 1
+    assert metrics["eval/math/workflow/reward__count"] == 2
 
 
 class _RewardScorer(BaseScorer):
@@ -330,11 +347,19 @@ async def test_scoring_precedes_outcome_normalization(proxy_factory):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("failure", ["none", "timeout", "shape", "nan"])
-@pytest.mark.parametrize("normalize", [False, True])
-async def test_failed_scorer_rejects_group_but_retains_successful_session_stats(
-    proxy_factory, failure, normalize
+@pytest.mark.parametrize(
+    "is_eval,suite,normalize,scope",
+    [
+        (False, None, False, "rollout"),
+        (False, None, True, "rollout"),
+        (True, None, False, "eval-rollout"),
+        (True, "math", False, "eval/math/workflow"),
+    ],
+)
+async def test_partial_prm_group_retains_successful_session_stats(
+    proxy_factory, failure, is_eval, suite, normalize, scope
 ):
-    """Unknown scores are not zero; successful-session observations retain v1 meaning."""
+    """All modes retain scorer metrics. Named evaluation also counts usable answers."""
 
     class Scorer(BaseScorer):
         name = "failure"
@@ -356,16 +381,39 @@ async def test_failed_scorer_rejects_group_but_retains_successful_session_stats(
             _add_session(store, "group", [_interaction(name)])
             for name in ("good", "bad")
         ]
-        response = await _export(client, sessions, reward_normalization=normalize)
-    assert response.status_code == 200
-    assert response.json()["traj"] == {}
+        workflow_context.set(
+            workflow_context.WorkflowContext(is_eval=is_eval, eval_suite=suite)
+        )
+        workflow = InferenceServiceWorkflow(
+            controller=MagicMock(),
+            export_style="concat",
+            reward_normalization=normalize,
+        )
+
+        async def export(_, payload):
+            response = await _export(client, **payload)
+            response.raise_for_status()
+            return response.json()
+
+        workflow._request_export = export
+        traj = await workflow._export_interactions(MagicMock(), sessions)
+
     assert store.session_count == 0
-    workflow = InferenceServiceWorkflow(controller=MagicMock())
-    workflow._request_export = AsyncMock(return_value=response.json())
-    assert await workflow._export_interactions(MagicMock(), sessions) == {}
+    if suite:
+        assert traj["input_ids"].shape[0] == 1
+        totals = ValidationTotals(k=2, log_passrate=True)
+        totals.add([traj])
+        assert totals.metrics() == {
+            "prompt_count": 1,
+            "sample_count": 1,
+            "incomplete_prompt_count": 1,
+            "mean_reward": 1.0,
+        }
+    else:
+        assert traj == {}
     metrics = stats_tracker.export_all(reduce_group=None)
-    assert metrics["rollout/prm_turn_reward/failure"] == 0.0
-    assert metrics["rollout/prm_turn_reward/failure__count"] == 1
+    assert metrics[f"{scope}/prm_turn_reward/failure"] == 0.0
+    assert metrics[f"{scope}/prm_turn_reward/failure__count"] == 1
 
 
 @pytest.mark.asyncio
