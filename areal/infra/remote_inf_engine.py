@@ -1174,9 +1174,8 @@ class RemoteInfEngine(InferenceEngine):
         ModelResponse
             The generated response from the model
         """
-        # Create a shallow copy of the input request
-        # we are going to modify it in-place
-        req = req.copy()
+        limits = self.config.generation_limits
+        req = req.copy_for_generation(limits)
 
         # Populate return_routed_experts from config to metadata
         if self.config.return_routed_experts:
@@ -1190,10 +1189,8 @@ class RemoteInfEngine(InferenceEngine):
                 "Please call generate multiple times with n_samples = 1."
             )
 
-        # Validate max_new_tokens
-        max_new_tokens = min(
-            gconfig.max_tokens - len(req.input_ids), gconfig.max_new_tokens
-        )
+        # Resolve once so resumed requests only spend the remaining budget.
+        max_new_tokens = req.effective_max_new_tokens()
         if max_new_tokens <= 0:
             raise RuntimeError(
                 f"max_new_tokens ({max_new_tokens}) is non-positive! "
@@ -1534,11 +1531,15 @@ class RemoteInfEngine(InferenceEngine):
                 len(req.input_ids),
             )
 
-        # Final abort handling
+            # Accepted tokens become part of the expanded prompt on resubmission.
+            if (
+                stop_reason == "abort"
+                and limits.prompt_error(len(req.input_ids)) is not None
+            ):
+                break
+
         if stop_reason == "abort":
-            # If stop_reason is "abort", the only reason we exit the loop is
-            # len(accumulated_output_tokens) >= gconfig.max_new_tokens
-            # so the actual reason is length
+            # Either the output budget or the next prompt's limit was reached.
             stop_reason = "length"
 
         latency = time.perf_counter() - start_time
@@ -2076,6 +2077,7 @@ class RemoteInfEngine(InferenceEngine):
         """Launch a local inference server."""
         server_args["host"] = gethostip()
         server_args["port"] = find_free_ports(1)[0]
+        server_config = self.config.with_server_context(server_args)
         process = self.backend.launch_server(server_args)
         address = format_hostport(server_args["host"], server_args["port"])
         server_info = LocalInfServerInfo(
@@ -2085,6 +2087,7 @@ class RemoteInfEngine(InferenceEngine):
         )
         try:
             self._wait_for_server(address, process=process)
+            self.config = server_config
             self.local_server_processes.append(server_info)
             return server_info
         except (TimeoutError, RuntimeError) as e:
