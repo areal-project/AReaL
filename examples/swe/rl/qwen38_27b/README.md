@@ -24,6 +24,24 @@ overlay providing **Megatron-Core 0.18.2**, **megatron-bridge 0.5.1** and **AWEX
 these installed packages; it does not vendor runtime wheels or private environment
 files.
 
+## Rollout settings
+
+Both 27B presets use EAGLE with three steps, top-k one and four draft tokens. Set
+`QWEN_DRAFT_MODEL` in the site profile when the target checkpoint lacks MTP weights. The
+default is `QWEN_MODEL`. The server window is 262144 tokens. The proxy and generation
+limits reserve four slots for this draft configuration. Update those limits if the
+window or draft size changes.
+
+Full attention uses `trtllm_mha`. The batch of 16 prompts with 12 samples and one
+outstanding version gives 24 requests per replica across 16 replicas. Routing capacity
+and CUDA graph size follow `sglang.max_running_requests`.
+
+The proxy and SGLang use the same explicit image area bounds of 65536 and 1048576 pixels
+per image. The 64-image cap includes all earlier turns.
+
+Both presets use FP32 for SGLang recurrent state and set sampling top-k to 1,000,000 for
+training and evaluation. Model weights remain in BF16.
+
 ## Launch
 
 1. Copy `site.env.example` to `site.env` next to it, or set `QWEN_ENV_FILE` to an

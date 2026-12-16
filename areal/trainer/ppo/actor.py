@@ -20,7 +20,7 @@ from areal.infra import TrainController
 from areal.infra.rpc.serialization import serialize_value
 from areal.trainer.mopd.loss import compose_mopd_loss
 from areal.trainer.mopd.targets import aggregate_mopd_targets
-from areal.trainer.ppo import policy_loss
+from areal.trainer.ppo import drift_audit, policy_loss
 from areal.trainer.ppo.advantage import (
     AdvantageInputs,
     _get_truncated_mask,
@@ -746,6 +746,7 @@ class PPOActor:
             for mb, r3_mb, loss_step in zip(
                 mb_inputs, r3_mb_inputs, loss_steps, strict=True
             ):
+                observer = drift_audit.start() if not self.config.losses else None
                 if self.config.losses:
                     loss_fn = functools.partial(
                         loss_step, current_version=current_version
@@ -753,6 +754,7 @@ class PPOActor:
                 else:
                     loss_fn = functools.partial(
                         grpo_loss_fn,
+                        drift_observer=observer,
                         use_score_centering=self.config.use_score_centering,
                         eps_clip=self.config.eps_clip,
                         eps_clip_higher=self.config.eps_clip_higher,
@@ -776,6 +778,8 @@ class PPOActor:
                         loss_fn=loss_fn,
                         loss_weight_fn=loss_step.loss_weight,
                     )
+                if observer is not None:
+                    drift_audit.finish(observer, current_version)
                 stats_tracker.scalar(**train_stat)
 
     def _split_r3_minibatches(
@@ -1022,6 +1026,7 @@ def grpo_loss_fn(
     vocab_norm_logits: torch.Tensor | None = None,
     use_score_centering: bool = False,
     sc_correction: torch.Tensor | None = None,
+    drift_observer: drift_audit.Observer | None = None,
 ):
     """Compute loss and logging stats using the actor's assembled reduction."""
     if use_score_centering and (
@@ -1227,6 +1232,16 @@ def grpo_loss_fn(
 
     logp_diff = (old_logp - logprobs.detach()) * loss_mask
     logp_abs_diff = logp_diff.abs()
+    if drift_observer is not None:
+        drift_audit.collect(
+            drift_observer,
+            input_data,
+            current_version,
+            loss_mask,
+            old_logp,
+            logprobs,
+            entropy,
+        )
     stats_tracker.stat(
         importance_weight=stat["importance_weight"],
         approx_kl=stat["approx_kl"],
