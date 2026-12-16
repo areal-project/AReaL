@@ -708,6 +708,7 @@ def save_weights_to_hf_with_mbridge_fast(
     max_shard_size_byte: int = int(3e9),
     max_workers: int | None = None,
     fp8_direct_convert: bool = False,
+    is_critic: bool = False,
 ):
     # 1. Prepare some global metadata required for saving the model.
     models = [unwrap_model(model) for model in models]
@@ -725,10 +726,19 @@ def save_weights_to_hf_with_mbridge_fast(
     device = None
     weight_specs = []
     for vpp_rank, model in enumerate(models):
+        # The critic head goes to value_head.pt. A tied HF bridge would otherwise
+        # map it to the same key as the real embedding, even across PP stages.
+        head_params: set[torch.nn.Parameter] = set()
+        if is_critic:
+            head = getattr(unwrap_to_gpt_model(model), "output_layer", None)
+            if head is not None:
+                head_params.update(head.parameters())
         existing_keys = set()
         for name, param in model.named_parameters():
             device = param.device
             existing_keys.add(name)
+            if param in head_params:
+                continue
             global_name = local_to_global_maps[vpp_rank][name]
             weight_specs.append(
                 McoreDistributedWeightSpec(

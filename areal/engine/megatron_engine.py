@@ -3408,7 +3408,7 @@ class MegatronEngine(TrainEngine):
                         target_modules=self.config.target_modules,
                         tf_config=self.tf_config,
                     )
-                elif self.mcore_config.use_mbridge_save:
+                elif self.mcore_config.use_mbridge_save and not self.config.is_critic:
                     # when loading model using AreaL's fast hf load, the safetensor_io is never set
                     if (
                         not hasattr(self.bridge, "safetensor_io")
@@ -3419,6 +3419,12 @@ class MegatronEngine(TrainEngine):
                         )
                     self.bridge.save_weights(models=self.model, weights_path=path)
                 else:
+                    if self.mcore_config.use_mbridge_save and dist.get_rank() == 0:
+                        self.logger.warning(
+                            "Native mbridge save cannot exclude the critic ValueHead. "
+                            "Using AReaL's fast HF exporter for the critic instead, "
+                            "which may increase peak device memory."
+                        )
                     save_weights_to_hf_with_mbridge_fast(
                         bridge=self.bridge,
                         models=self.model,
@@ -3427,6 +3433,7 @@ class MegatronEngine(TrainEngine):
                         max_shard_size_byte=int(3e9),
                         max_workers=None,
                         fp8_direct_convert=self.fp8_direct_convert,
+                        is_critic=self.config.is_critic,
                     )
 
             if self.config.is_critic:
