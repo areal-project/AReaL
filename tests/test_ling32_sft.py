@@ -7,8 +7,8 @@ import pytest
 import torch
 from PIL import Image
 
-from examples.vlm.ling32_flash.prepare_sft import split_rows
-from examples.vlm.ling32_flash.sft_data import normalize_image_tokens, transform_batch
+from examples.vlm.ling32_flash.prepare_sft import normalize_image_tokens, split_rows
+from examples.vlm.ling32_flash.sft_data import load_sft_dataset
 
 
 def test_image_normalization_preserves_text_and_image_boundaries():
@@ -37,49 +37,46 @@ def test_trajectory_splits_keep_diagrams_disjoint():
     assert (train, valid) == split_rows(rows, seed=1, valid_fraction=0.2)
 
 
-@pytest.mark.parametrize("invalid", [None, "prompt", "completion"])
-def test_sft_masks_prompt_and_validates_image_token_alignment(monkeypatch, invalid):
-    from examples.vlm.ling32_flash import sft_data
+def test_sft_rejects_unprocessed_trajectories(tmp_path):
+    from datasets import Dataset
 
-    pixels = torch.ones(8, 12)
-    grid = torch.tensor([[1, 2, 4]])
+    Dataset.from_dict({"input_ids": [[1, 2]], "prompt_len": [1]}).save_to_disk(
+        str(tmp_path)
+    )
+    with pytest.raises(ValueError, match="pretokenized"):
+        load_sft_dataset(str(tmp_path), "train", image_token_id=2)
+
+
+@pytest.mark.parametrize("invalid", ["prompt", "grid", "image_in_answer"])
+def test_check_prompt_and_image_alignment(monkeypatch, invalid):
+    from examples.vlm.ling32_flash import prepare_sft
+
     monkeypatch.setattr(
-        sft_data,
+        prepare_sft,
         "process_prompt",
-        lambda *args: {
+        lambda *_: {
             "input_ids": torch.tensor([[1, 2, 3]]),
-            "pixel_values": pixels,
-            "image_grid_thw": grid,
+            "pixel_values": torch.ones(4, 12),
+            "image_grid_thw": torch.tensor([[1, 2, 4 if invalid == "grid" else 2]]),
         },
     )
-    ids = [1, 2, 3, 4, 5]
-    if invalid == "prompt":
-        ids[1] = 9
-    if invalid == "completion":
-        ids = ids[:3]
-    batch = {
-        "messages": ["prompt"],
-        "images": [[b"image"]],
-        "input_ids": [ids],
-        "prompt_len": [3],
-    }
-    if invalid is not None:
-        with pytest.raises(ValueError):
-            transform_batch(batch, SimpleNamespace())
-        return
-    result = transform_batch(batch, SimpleNamespace())
-    torch.testing.assert_close(
-        result["input_ids"][0], torch.tensor(ids), rtol=0, atol=0
+    row = dict(
+        source_index=0,
+        prompt="bad" if invalid == "prompt" else "abc",
+        prompt_len=3,
+        completion_ids=[2 if invalid == "image_in_answer" else 4],
+        trajectory_file="test",
     )
-    torch.testing.assert_close(
-        result["loss_mask"][0],
-        torch.tensor([False, False, False, True, True]),
-        rtol=0,
-        atol=0,
+    processor = SimpleNamespace(
+        image_token_id=2, image_processor=SimpleNamespace(merge_size=2)
     )
-    assert result["attention_mask"][0].all()
-    assert result["multi_modal_input"][0][0]["pixel_values"] is pixels
-    assert result["multi_modal_input"][0][0]["image_grid_thw"] is grid
+    with pytest.raises(ValueError):
+        prepare_sft.encode_sample(
+            row,
+            [dict(messages="abc", images=[])],
+            processor,
+            SimpleNamespace(decode=lambda ids: "abc"),
+        )
 
 
 def test_sft_converter_excludes_ambiguous_images_and_keeps_provenance(
@@ -94,14 +91,19 @@ def test_sft_converter_excludes_ambiguous_images_and_keeps_provenance(
         decode=lambda ids: bytes(ids).decode(),
     )
     processor = type(
-        "BailingMM2Processor", (), {"image_token": "I", "vision_end_token": "E"}
+        "BailingMM2Processor",
+        (),
+        {
+            "image_token": "I",
+            "vision_end_token": "E",
+            "image_token_id": ord("I"),
+            "image_processor": SimpleNamespace(merge_size=2),
+        },
     )()
     source = [
         {"messages": text, "images": [Image.new("RGB", (2, 2), (i, i, i))]}
         for i, text in enumerate(["IEone", "IEtwo", "IEsame", "IEsame"])
     ]
-    for sample in source:
-        sample["images"][0].format = "JPEG"
     monkeypatch.setattr(
         prepare_sft, "load_hf_processor_and_tokenizer", lambda _: (processor, tokenizer)
     )
@@ -110,7 +112,9 @@ def test_sft_converter_excludes_ambiguous_images_and_keeps_provenance(
         prepare_sft,
         "process_prompt",
         lambda _, text, images: {
-            "input_ids": torch.tensor([list(text.replace("E", "E\n").encode())])
+            "input_ids": torch.tensor([list(text.replace("E", "E\n").encode())]),
+            "pixel_values": torch.ones(4, 12),
+            "image_grid_thw": torch.tensor([[1, 2, 2]]),
         },
     )
     records = []
@@ -154,16 +158,138 @@ def test_sft_converter_excludes_ambiguous_images_and_keeps_provenance(
     )
     dataset = load_from_disk(str(output))
     assert len(dataset["train"]) == len(dataset["validation"]) == 1
-    assert dataset["train"][0]["images"][0].format == "PNG"
-    assert {
-        dataset["train"][0]["source_index"],
-        dataset["validation"][0]["source_index"],
-    } == {0, 1}
-    assert dataset["train"][0]["trajectory_file"] == "1/0.jsonl"
+    for path in (output, output / "train"):
+        sample = load_sft_dataset(str(path), "train", ord("I"))[0]
+        assert sample["loss_mask"].tolist() == [0] * 6 + [1] * 6
+        assert sample["mm_token_type_ids"].tolist() == [1] + [0] * 11
+        assert sample["multi_modal_input"][0]["pixel_values"].shape == (4, 12)
+        assert bytes(sample["input_ids"][6:].tolist()) == b"answer"
+    with pytest.raises(ValueError, match="image token ID"):
+        load_sft_dataset(str(output), "train", 99)
     manifest = json.loads((output / "manifest.json").read_text())
+    assert {
+        manifest[k + "_provenance"][0]["source_index"] for k in ("train", "validation")
+    } == {0, 1}
+    assert manifest["train_provenance"][0]["trajectory_file"] == "1/0.jsonl"
     assert manifest["counts"] == {
         "read": 5,
         "below_reward": 1,
         "ambiguous_source": 1,
         "duplicate": 1,
     }
+
+
+def test_openai_image_order_and_tool_arguments(tmp_path):
+    from examples.vlm.ling32_flash.prepare_messages_sft import normalize_messages
+
+    record = {
+        "messages": [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "inspect"},
+                    {"type": "image_url", "image_url": {"url": "a.png"}},
+                ],
+            },
+            {
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [
+                    {"function": {"name": "lookup", "arguments": '{"n":2}'}}
+                ],
+            },
+            {
+                "role": "tool",
+                "content": [
+                    {
+                        "type": "image_url",
+                        "image_url": {"url": "data:image/png;base64,abc"},
+                    }
+                ],
+            },
+            {"role": "assistant", "content": "answer", "reasoning_content": "thought"},
+        ]
+    }
+    messages, images = normalize_messages(record, tmp_path, False)
+    assert [i["image"] for i in images] == [
+        str(tmp_path / "a.png"),
+        "data:image/png;base64,abc",
+    ]
+    assert messages[0]["content"][-1] == {"type": "image"}
+    assert messages[1]["tool_calls"][0]["function"]["arguments"] == {"n": 2}
+    assert messages[-1]["reasoning_content"] == "thought"
+    assert record["messages"][1]["content"] is None
+
+
+def test_openai_rejects_remote_images_by_default(tmp_path):
+    from examples.vlm.ling32_flash.prepare_messages_sft import normalize_messages
+
+    image = {"type": "image_url", "image_url": {"url": "https://example.org/x.png"}}
+    record = {
+        "messages": [
+            {"role": "user", "content": [image]},
+            {"role": "assistant", "content": "yes"},
+        ]
+    }
+    with pytest.raises(ValueError, match="allow-remote-images"):
+        normalize_messages(record, tmp_path, False)
+
+
+def test_text_only_row_preserves_mixed_batch_image_alignment():
+    from areal.utils.data import collate_samples_to_list, concat_batch
+
+    text = dict(
+        input_ids=[1, 2],
+        loss_mask=[0, 1],
+        mm_token_type_ids=[0, 0],
+        multi_modal_input=[],
+    )
+    image = dict(
+        input_ids=[3, 4, 5],
+        loss_mask=[0, 0, 1],
+        mm_token_type_ids=[0, 1, 0],
+        multi_modal_input=[{"pixel_values": torch.ones(4, 3)}],
+    )
+    batch, _ = concat_batch(collate_samples_to_list([text, image]))
+    assert batch["multi_modal_input"][0] == {}
+    assert batch["multi_modal_input"][1]["pixel_values"].shape == (4, 3)
+
+
+def test_messages_mask_uses_assistant_indices_and_skips_whole_long_rows(
+    tmp_path, monkeypatch
+):
+    from examples.vlm.ling32_flash import prepare_messages_sft as converter
+
+    processor = SimpleNamespace(image_token_id=999)
+    monkeypatch.setattr(
+        converter, "load_hf_processor_and_tokenizer", lambda _: (processor, object())
+    )
+    monkeypatch.setattr(converter, "_patch_chat_template_for_training", lambda _: None)
+
+    def tokenize(messages, tokenizer, *, tools, split_mode, error_indices):
+        assert split_mode == "trajectory" and error_indices == {0}
+        assert tools == []
+        n = len(messages[-1]["content"])
+        return [1] * n, [0] * (n - 1) + [1]
+
+    monkeypatch.setattr(converter, "_tokenize_and_mask", tokenize)
+    path = tmp_path / "messages.jsonl"
+    rows = [
+        dict(
+            tools=[],
+            messages=[
+                dict(role="user", content="first"),
+                dict(role="assistant", content="ignored", weight=0),
+                dict(role="user", content="next"),
+                dict(role="assistant", content=answer),
+            ],
+        )
+        for answer in ("longer", "ok")
+    ]
+    path.write_text("\n".join(map(json.dumps, rows)))
+    result = list(converter.read_rows(path, "model", 2, False))
+    assert len(result) == 1
+    assert result[0]["loss_mask"] == [0, 1]
+    path.write_text('\n{"messages":[]}')
+    with pytest.raises(ValueError, match="messages.jsonl:2"):
+        list(converter.read_rows(path, "model", 2, False))

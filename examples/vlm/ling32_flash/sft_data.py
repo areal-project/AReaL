@@ -1,60 +1,65 @@
 # SPDX-License-Identifier: Apache-2.0
 
-"""Prepare and load image-grounded SFT examples from Ling RL trajectories."""
+"""Arrow schema and loader for pretokenized Ling SFT data."""
 
-import re
-from functools import partial
+import json
+from pathlib import Path
 
-import torch
-from datasets import load_from_disk
-from PIL.Image import Image
+from datasets import Dataset, DatasetDict, Features, Value, load_from_disk
 
-
-def normalize_image_tokens(text: str, image_token: str) -> str:
-    return re.sub("(?:" + re.escape(image_token) + ")+", lambda _: image_token, text)
-
-
-def process_prompt(processor, messages: str, images: list[Image | bytes]):
-    content = [{"type": "image", "image": image} for image in images]
-    images, _, _ = processor.process_vision_info([{"content": content}])
-    return processor(images=images, text=messages, padding=False, return_tensors="pt")
-
-
-def transform_batch(batch, processor):
-    result = {
-        "input_ids": [],
-        "attention_mask": [],
-        "loss_mask": [],
-        "multi_modal_input": [],
+SFT_FEATURES = Features(
+    {
+        "input_ids": [Value("int32")],
+        "loss_mask": [Value("int8")],
+        "mm_token_type_ids": [Value("int8")],
+        "multi_modal_input": [
+            {
+                "pixel_values": [[Value("float32")]],
+                "image_grid_thw": [[Value("int64")]],
+            }
+        ],
     }
-    for messages, images, ids, prompt_len in zip(
-        batch["messages"],
-        batch["images"],
-        batch["input_ids"],
-        batch["prompt_len"],
-        strict=True,
-    ):
-        processed = process_prompt(processor, messages, images)
-        input_ids = torch.tensor(ids, dtype=torch.long)
-        prompt_ids = processed["input_ids"].reshape(-1)
-        if not torch.equal(prompt_ids, input_ids[:prompt_len]):
-            raise ValueError("SFT image processing changed the recorded prompt tokens")
-        if not 0 < prompt_len < len(ids):
-            raise ValueError("SFT requires a nonempty prompt and completion")
-        result["input_ids"].append(input_ids)
-        result["attention_mask"].append(torch.ones_like(input_ids, dtype=torch.bool))
-        result["loss_mask"].append(torch.arange(len(ids)) >= prompt_len)
-        result["multi_modal_input"].append(
-            [
-                {
-                    "pixel_values": processed["pixel_values"],
-                    "image_grid_thw": processed["image_grid_thw"],
-                }
-            ]
+)
+
+
+def save_sft_dataset(
+    dataset: DatasetDict,
+    directory: Path,
+    *,
+    model: str,
+    image_token_id: int,
+    max_length: int,
+    mask_policy: str,
+):
+    """Keep training columns separate from the per-split preprocessing metadata."""
+    dataset.save_to_disk(str(directory))
+    for name, split in dataset.items():
+        metadata = dict(
+            format="areal.swe_sft.pretokenized",
+            version=1,
+            split=name,
+            records=len(split),
+            model_path=model,
+            max_length=max_length,
+            image_token_id=image_token_id,
+            mask_policy=mask_policy,
         )
-    return result
+        (directory / name / ".areal_swe_sft.json").write_text(
+            json.dumps(metadata, indent=2) + "\n"
+        )
 
 
-def load_trajectory_dataset(path: str, split: str, processor):
-    dataset = load_from_disk(path)[split]
-    return dataset.with_transform(partial(transform_batch, processor=processor))
+def load_sft_dataset(path: str, split: str, image_token_id: int) -> Dataset:
+    dataset = load_from_disk(path)
+    directory = Path(path)
+    if isinstance(dataset, DatasetDict):
+        dataset = dataset[split]
+        directory /= split
+    if dataset.features != SFT_FEATURES:
+        raise ValueError(f"Expected pretokenized multimodal SFT data at {directory}")
+    manifest = directory / ".areal_swe_sft.json"
+    if manifest.exists():
+        info = json.loads(manifest.read_text())
+        if info["image_token_id"] != image_token_id:
+            raise ValueError("SFT image token ID does not match the Ling model")
+    return dataset.with_format("torch")
