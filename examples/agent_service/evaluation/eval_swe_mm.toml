@@ -1,0 +1,9 @@
+# SPDX-License-Identifier: Apache-2.0
+
+backend = "examples.agent_service.evaluation.swe_mm_backend:SWEAgentOpenSandboxBackend"
+concurrency = 4
+
+[args]
+max_steps = 35
+tool_execution_timeout = 50
+enable_web_browser = false
