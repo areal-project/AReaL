@@ -1045,6 +1045,33 @@ async def test_engine_direct_http_abort_continuation_uses_lease_versions(
             },
             True,
         ),
+        (
+            400,
+            {
+                "error": {
+                    "message": "Input length (64 tokens) exceeds the maximum allowed length (64 tokens). Use a shorter input or enable --allow-auto-truncate."
+                }
+            },
+            True,
+        ),
+        (
+            400,
+            {
+                "error": {
+                    "message": "Input length (63 tokens) exceeds the maximum allowed length (64 tokens). Use a shorter input or enable --allow-auto-truncate."
+                }
+            },
+            False,
+        ),
+        (
+            400,
+            {
+                "error": {
+                    "message": "Input length (65 tokens) exceeds the maximum allowed length (64 tokens)."
+                }
+            },
+            False,
+        ),
         (400, {"error": {"message": MM_PLACEHOLDER_MISMATCH}}, True),
         (500, {"error": {"message": MM_PLACEHOLDER_MISMATCH}}, False),
         (400, {"error": {"message": MM_PLACEHOLDER_MISMATCH + " extra"}}, False),
