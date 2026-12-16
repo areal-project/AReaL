@@ -1794,11 +1794,18 @@ class PPOTrainer:
                     f"{self.config.gconfig.lora_name}-v0={lora_path}"
                 ]
             engine_cls = RemotevLLMEngine
+            if self._is_v1_awex_colocate(self.config):
+                # AWEX hands the GPU to the actor through /sleep and /wake_up,
+                # which vLLM only serves with sleep mode enabled at startup.
+                self.config.vllm.enable_sleep_mode = True
             server_args = vLLMConfig.build_args(
                 vllm_config=self.config.vllm,
                 tp_size=self.rollout_alloc.parallel.tp_size,
                 pp_size=self.rollout_alloc.parallel.pp_size,
             )
+            if self._is_v1_awex_colocate(self.config):
+                server_args["awex_colocate_mode"] = True
+                server_args["awex_meta_server_addr"] = self._awex_meta_server_addr
             # vLLM does not require LoRA paths during initialization.
             # LoRA is attached to generation requests.
         else:
@@ -2253,10 +2260,10 @@ class PPOTrainer:
                     "weight_update_mode='awex' requires Megatron actor training "
                     f"backend, got {actor_backend!r}."
                 )
-            if rollout_backend != "sglang":
+            if rollout_backend not in ("sglang", "vllm"):
                 raise ValueError(
-                    "weight_update_mode='awex' requires SGLang rollout backend, "
-                    f"got {rollout_backend!r}."
+                    "weight_update_mode='awex' requires an SGLang or vLLM rollout "
+                    f"backend, got {rollout_backend!r}."
                 )
 
         if rollout_backend == "vllm" and self.config.rollout.return_routed_experts:
