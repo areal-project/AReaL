@@ -228,11 +228,13 @@ def resolve_rdma_batch():
         ids = BatchShardRequest.model_validate(payload).shard_ids
         if not 0 < len(ids) <= transport.MAX_SHARDS or len(set(ids)) != len(ids):
             raise ValueError("Invalid shard count")
-        tensors = [rtensor.fetch(sid) for sid in ids]
+        tensors, versions = rtensor.fetch_versioned(ids)
+        if payload.get("offset") and payload.get("versions") != versions:
+            return jsonify({"error": "shard version changed"}), 409
         offer = transport.exports.offer(
             tensors, payload.get("mode"), payload.get("offset"), payload.get("capacity")
         )
-        return jsonify(dict(offer, ids=ids))
+        return jsonify(dict(offer, ids=ids, versions=versions))
     except (TypeError, ValueError):
         return jsonify({"error": "invalid transport request"}), 400
     except KeyError:

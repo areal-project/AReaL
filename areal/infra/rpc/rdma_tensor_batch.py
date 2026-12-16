@@ -124,7 +124,8 @@ def _shm_path(lease: str) -> Path:
 class RegisteredBuffer:
     """One killable native engine. Quarantine its slot until wait() succeeds."""
 
-    def __init__(self):
+    def __init__(self, capacity: int | None = None):
+        self.capacity = capacity if capacity is not None else _capacity()
         self.region = None
         self.process = None
         self.channel = None
@@ -150,7 +151,7 @@ class RegisteredBuffer:
         ip = local_ip()
         fd = os.memfd_create("rtensor")
         try:
-            os.posix_fallocate(fd, 0, _capacity())
+            os.posix_fallocate(fd, 0, self.capacity)
             self.region = mmap.mmap(fd, 0)
             self.channel, child = socket.socketpair(type=socket.SOCK_SEQPACKET)
             self.channel.settimeout(_timeout())
@@ -206,8 +207,11 @@ class RegisteredBuffer:
 class SlotPool:
     """Bound both posted offers and native registrations per worker role."""
 
-    def __init__(self):
-        self.free = [RegisteredBuffer() for _ in range(_limit("BUFFER_COUNT", 2, 8))]
+    def __init__(self, capacity: int):
+        self.capacity = capacity
+        self.free = [
+            RegisteredBuffer(capacity) for _ in range(_limit("BUFFER_COUNT", 2, 8))
+        ]
         self.slots = tuple(self.free)
         self.condition = threading.Condition()
 
@@ -238,7 +242,11 @@ _pools: dict[str, SlotPool] = {}
 def _pool(role: str) -> SlotPool:
     with _pool_lock:
         if role not in _pools:
-            _pools[role] = SlotPool()
+            # Split the original export byte budget equally. Keep the full
+            # import capacity for peers offering larger windows.
+            _pools[role] = SlotPool(
+                _capacity() if role == "import" else _capacity() // 2
+            )
         return _pools[role]
 
 
@@ -327,7 +335,8 @@ class Exports:
             or capacity < 1
         ):
             raise ValueError("Invalid requested window")
-        length = min(total - offset, _capacity(), capacity)
+        pool = _pool(f"export_{mode}")
+        length = min(total - offset, pool.capacity, capacity)
         lease = uuid.uuid4().hex
         offer = dict(
             lease=lease,
@@ -336,7 +345,6 @@ class Exports:
             length=length,
             specs=[[str(t.dtype), list(t.shape)] for t in tensors],
         )
-        pool = _pool("export")
         slot = pool.take()
         path = None
         try:
@@ -393,7 +401,7 @@ class Exports:
                 if mode == "rdma":
                     slot.close()
         finally:
-            _pool("export").put(slot)
+            _pool(f"export_{mode}").put(slot)
         return True
 
 
@@ -426,7 +434,7 @@ def record(mode: str, nbytes: int, *, reason: str = "") -> None:
             _stats["fallback_" + reason] += 1
 
 
-def _validate(offer: dict, peer: str, mode: str, ids: list[str], offset: int) -> list:
+def _validate_identity(offer: dict, mode: str, ids: list[str], offset: int) -> None:
     if (
         not isinstance(offer, dict)
         or offer.get("mode") != mode
@@ -436,6 +444,11 @@ def _validate(offer: dict, peer: str, mode: str, ids: list[str], offset: int) ->
         or uuid.UUID(offer["lease"]).hex != offer["lease"]
     ):
         raise Unavailable("Invalid descriptor identity")
+
+
+def _validate_metadata(
+    offer: dict, peer: str, mode: str, ids: list[str], offset: int
+) -> list:
     specs = offer.get("specs")
     if not isinstance(specs, list) or len(specs) != len(ids):
         raise Unavailable("Invalid descriptor count")
@@ -546,12 +559,15 @@ async def _fetch_admitted(
     unique = list(dict.fromkeys(ids))
     offset = 0
     tensors = None
+    versions = None
     rounds = 0
     resolve_s = read_s = crc_s = copy_s = ack_s = 0.0
     started = time.monotonic()
     while True:
         resolved = time.monotonic()
         payload = dict(shard_ids=unique, mode=mode, offset=offset, capacity=_capacity())
+        if versions is not None:
+            payload["versions"] = versions
         async with session.post(
             url + "/resolve",
             json=payload,
@@ -563,26 +579,49 @@ async def _fetch_admitted(
                 raise Unavailable(f"resolve_{response.status}")
             offer = await response.json()
         resolve_s += time.monotonic() - resolved
-        shapes = _validate(offer, peer, mode, unique, offset)
-        if tensors is None:
-            sizes = {
-                sid: math.prod(shape) * dtype.itemsize
-                for sid, (dtype, shape) in zip(unique, shapes, strict=True)
-            }
-            if (
-                sum(sizes[sid] for sid in ids)
-                > _limit("MAX_BATCH_MIB", 16384, 1048576) * 1024**2
-            ):
-                raise MemoryError("RTensor output exceeds the configured group budget")
-            tensors = [
-                torch.empty(shape, dtype=dtype, device="cpu") for dtype, shape in shapes
-            ]
-            total = sum(t.nbytes for t in tensors)
-        elif shapes != [(t.dtype, list(t.shape)) for t in tensors]:
-            raise Unavailable("Metadata changed during transfer")
-        # Only ACK after native completion. On cancellation the expiry handler
-        # destroys the registration instead of reusing potentially live bytes.
-        native, checksum, copied = await asyncio.to_thread(_consume, offer, tensors)
+        _validate_identity(offer, mode, unique, offset)
+        try:
+            shapes = _validate_metadata(offer, peer, mode, unique, offset)
+            if tensors is None:
+                versions = offer.get("versions")
+                sizes = {
+                    sid: math.prod(shape) * dtype.itemsize
+                    for sid, (dtype, shape) in zip(unique, shapes, strict=True)
+                }
+                if offer["length"] < sum(sizes.values()) and (
+                    not isinstance(versions, list)
+                    or len(versions) != len(unique)
+                    or not all(isinstance(v, str) and v for v in versions)
+                ):
+                    raise Unavailable("Unversioned multi-window transfer")
+                if (
+                    sum(sizes[sid] for sid in ids)
+                    > _limit("MAX_BATCH_MIB", 16384, 1048576) * 1024**2
+                ):
+                    raise MemoryError(
+                        "RTensor output exceeds the configured group budget"
+                    )
+                tensors = [
+                    torch.empty(shape, dtype=dtype, device="cpu")
+                    for dtype, shape in shapes
+                ]
+                total = sum(t.nbytes for t in tensors)
+            elif versions != offer.get("versions"):
+                raise Unavailable("Shard version changed during transfer")
+            elif shapes != [(t.dtype, list(t.shape)) for t in tensors]:
+                raise Unavailable("Metadata changed during transfer")
+        except Exception:
+            # This request owns the lease and no READ was issued.
+            await _release(session, url, headers, offer["lease"])
+            raise
+        try:
+            native, checksum, copied = await asyncio.to_thread(_consume, offer, tensors)
+        except Exception:
+            # SHM access has returned. A failed native READ may still be in
+            # flight, so leave it (and cancelled reads) to expiry/quarantine.
+            if mode == "shm":
+                await _release(session, url, headers, offer["lease"])
+            raise
         read_s += native
         crc_s += checksum
         copy_s += copied

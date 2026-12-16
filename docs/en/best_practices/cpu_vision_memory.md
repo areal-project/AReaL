@@ -13,6 +13,42 @@ These changes address three separate allocation lifetimes:
   resize cache factory. Cache hits reuse resized images without decoding the originals
   again. Consumers still receive independent PIL copies.
 
+## Optional RTensor transport for large CPU tensors
+
+The default transport is HTTP. To transfer tensors between rollout and actor workers
+over RDMA, install the Mooncake TransferEngine wheel matching the worker's CUDA and
+Python versions on **both** peers. AReaL's lockfiles do not install it. A package in the
+base SGLang image may be invisible inside the AReaL virtual environment. The helper runs
+with the worker's `sys.executable`.
+
+For example, for a CUDA 13 deployment using `/opt/.venv`, run the following after
+syncing the environment. Repeat the import check in the actual rollout and actor
+containers, substituting their respective Python paths.
+
+```bash
+uv pip install --python /opt/.venv/bin/python mooncake-transfer-engine-cuda13
+/opt/.venv/bin/python -c 'import sys; from mooncake.engine import TransferEngine; print(sys.executable, TransferEngine)'
+```
+
+Use trusted Linux peers with accessible RDMA devices. Set
+`AREAL_RTENSOR_TRANSPORT=rdma`, `AREAL_RTENSOR_RDMA_DEVICE` (local device selection) and
+`AREAL_RTENSOR_RDMA_TOKEN_FILE` (a private file containing the same random ASCII token
+for this job) on both sides. Control requests carry the token over plaintext HTTP.
+Workers on the same host need a common writable `/dev/shm` mount and the same effective
+user ID. This transport is separate from actor-side node-local sharing below.
+
+Check the first real cross-host fetch for `RTENSOR_TRANSFER mode=rdma` and a nonzero
+byte count. Local transfers log `mode=shm`. Missing Mooncake or a device failure can
+trigger `RTENSOR_HTTP_FALLBACK`. The fallback can reject a large shard if the encoded
+response exceeds `AREAL_RTENSOR_HTTP_MAX_MIB` (default 1024 MiB).
+
+Each producer reserves half its export staging budget for each transport. With
+`AREAL_RTENSOR_BUFFER_COUNT=2` and `AREAL_RTENSOR_BUFFER_MIB=512` (defaults), each
+transport can offer two 256 MiB windows, for 1 GiB total per producer process. Budget
+separately for import buffers, live tensors and actor-side mappings. Treat stored
+tensors as immutable. Replacing a shard invalidates outstanding multi-window fetches,
+which must restart from the beginning.
+
 ## Enable node-local sharing
 
 Set `AREAL_NODE_SHARED_VISION=1` consistently on every actor rank before RPC calls. The

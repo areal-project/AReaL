@@ -786,8 +786,8 @@ class RTensor:
 # =============================================================================
 
 # Global tensor data storage for distributed batch
-# Storage: shard_id -> Tensor
-_storage: dict[str, torch.Tensor] = {}
+# A new generation on every store also covers remove followed by reuse of an ID.
+_storage: dict[str, tuple[torch.Tensor, str]] = {}
 _storage_lock = Lock()
 _storage_stats: dict[str, int] = defaultdict(int)
 
@@ -796,7 +796,7 @@ def _store_local(shard_id: str, tensor: torch.Tensor) -> None:
     """Store a tensor shard in local storage (internal use)."""
     global _storage, _storage_lock, _storage_stats
     with _storage_lock:
-        _storage[shard_id] = tensor
+        _storage[shard_id] = (tensor, uuid.uuid4().hex)
         _storage_stats[shard_id] = tensor.nbytes
 
 
@@ -809,10 +809,17 @@ def fetch(shard_id: str) -> torch.Tensor:
     """Retrieve a tensor shard from global storage."""
     global _storage, _storage_lock
     with _storage_lock:
-        tensor = _storage.get(shard_id)
-        if tensor is None:
+        entry = _storage.get(shard_id)
+        if entry is None:
             raise KeyError(f"Shard {shard_id} not found in storage")
-        return tensor
+        return entry[0]
+
+
+def fetch_versioned(shard_ids: list[str]) -> tuple[list[torch.Tensor], list[str]]:
+    """Capture immutable shard references and their generations under one lock."""
+    with _storage_lock:
+        entries = [_storage[sid] for sid in shard_ids]
+    return [t for t, _ in entries], [version for _, version in entries]
 
 
 def remove(shard_id: str) -> int:

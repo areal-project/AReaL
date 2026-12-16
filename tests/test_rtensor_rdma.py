@@ -2,6 +2,7 @@
 """RTensor transport tests without requiring the optional RDMA engine."""
 
 import asyncio
+import mmap
 import socket
 import subprocess
 import sys
@@ -12,6 +13,7 @@ import pytest
 import torch
 
 from areal.infra.rpc import rdma_tensor_batch as transport
+from areal.infra.rpc import rtensor
 from areal.infra.rpc.rtensor import HttpRTensorBackend, TensorShardInfo
 
 
@@ -22,6 +24,8 @@ def configured(tmp_path, monkeypatch):
     monkeypatch.setenv("AREAL_RTENSOR_TRANSPORT", "rdma")
     monkeypatch.setenv("AREAL_RTENSOR_RDMA_TOKEN_FILE", str(path))
     monkeypatch.setenv("AREAL_RTENSOR_BUFFER_MIB", "1")
+    monkeypatch.setattr(rtensor, "_storage", {})
+    monkeypatch.setattr(rtensor, "_storage_stats", {})
     monkeypatch.setattr(transport, "_pools", {})
     monkeypatch.setattr(transport, "exports", transport.Exports())
     monkeypatch.setattr(transport, "local_ip", lambda: "127.0.0.1")
@@ -132,7 +136,9 @@ def test_descriptor_rejects_wrong_peer_and_overflow(configured):
         dict(specs=[["torch.uint8", [2**50]]]),
     ]:
         with pytest.raises((transport.Unavailable, MemoryError)):
-            transport._validate({**desc, **change}, "127.0.0.2", "rdma", ["s"], 0)
+            offer = {**desc, **change}
+            transport._validate_identity(offer, "rdma", ["s"], 0)
+            transport._validate_metadata(offer, "127.0.0.2", "rdma", ["s"], 0)
 
 
 def test_ack_retry_and_duplicate_id_isolation(configured):
@@ -294,7 +300,7 @@ def test_large_readonly_shm_window_keeps_exact_bfloat16_bits(configured):
 
 
 @pytest.mark.skipif(not sys.platform.startswith("linux"), reason="Requires Linux SHM")
-def test_local_fetch_spans_windows_and_releases_leases(configured, monkeypatch):
+def test_local_fetch_spans_windows_and_releases_leases(configured):
     import threading
 
     from flask import Flask
@@ -308,7 +314,8 @@ def test_local_fetch_spans_windows_and_releases_leases(configured, monkeypatch):
         "a": torch.tensor(7, dtype=torch.int8),
         "b": torch.arange(1024 * 513).reshape(1024, 513).to(torch.bfloat16).T,
     }
-    monkeypatch.setattr(data_blueprint.rtensor, "fetch", data.__getitem__)
+    for sid, tensor in data.items():
+        rtensor.store(sid, tensor)
     with app.test_client() as client:
         for action in ("resolve", "release"):
             assert client.post(f"/data/rdma/{action}", json={}).status_code == 404
@@ -331,6 +338,156 @@ def test_local_fetch_spans_windows_and_releases_leases(configured, monkeypatch):
     assert after["shm_bytes"] - before.get("shm_bytes", 0) == sum(
         t.nbytes for t in data.values()
     )
-    assert after["ack_count"] - before.get("ack_count", 0) == 2
+    assert after["ack_count"] - before.get("ack_count", 0) == 3
     assert after.get("http_count", 0) == before.get("http_count", 0)
+    assert not transport.exports.live
+
+
+@pytest.mark.parametrize("remove_first", [False, True])
+def test_resolve_rejects_replaced_shard_between_windows(configured, remove_first):
+    from flask import Flask
+
+    from areal.infra.rpc.guard import data_blueprint
+
+    app = Flask(__name__)
+    app.register_blueprint(data_blueprint.data_bp)
+    client = app.test_client()
+    headers = {transport.AUTH_HEADER: transport.job_token()}
+    payload = dict(shard_ids=["s"], mode="shm", offset=0, capacity=1024**2)
+    original = torch.zeros(1024**2, dtype=torch.uint8)
+
+    def put(tensor):
+        response = client.put("/data/s", json=data_blueprint.serialize_value(tensor))
+        assert response.status_code == 200
+
+    put(original)
+    first = client.post("/data/rdma/resolve", json=payload, headers=headers).get_json()
+    assert 0 < first["length"] < original.nbytes
+    assert (
+        client.post(
+            "/data/rdma/release", json={"lease": first["lease"]}, headers=headers
+        ).status_code
+        == 200
+    )
+    if remove_first:
+        assert rtensor.remove("s")
+    put(torch.ones_like(original))
+    payload.update(offset=first["length"], versions=first["versions"])
+    assert (
+        client.post("/data/rdma/resolve", json=payload, headers=headers).status_code
+        == 409
+    )
+    assert not transport.exports.live
+
+
+def _fake_registration(slot):
+    if slot.region is None:
+        slot.region = mmap.mmap(-1, slot.capacity)
+    slot.address = 1
+    slot.endpoint = "127.0.0.2:1234"
+
+
+@pytest.mark.parametrize("count", [1, 2])
+def test_stalled_producer_exports_leave_capacity_for_other_transport(
+    configured, monkeypatch, count
+):
+    monkeypatch.setenv("AREAL_RTENSOR_BUFFER_COUNT", str(count))
+    monkeypatch.setattr(transport.RegisteredBuffer, "start", _fake_registration)
+    monkeypatch.setattr(transport, "_timeout", lambda: 1)
+    tensor = torch.ones(1024**2, dtype=torch.uint8)
+    offers = [
+        transport.exports.offer([tensor], mode, 0, tensor.nbytes)
+        for mode in ("rdma", "shm")
+        for _ in range(count)
+    ]
+    assert len(transport.exports.live) == 2 * count
+    assert sum(desc["length"] for desc in offers) == count * transport._capacity()
+    out = torch.empty_like(tensor)
+    transport._consume(offers[-1], [out])
+    n = offers[-1]["length"]
+    torch.testing.assert_close(out[:n], tensor[:n], atol=0, rtol=0)
+    assert transport.exports.release(offers[0]["lease"])
+    replacement = transport.exports.offer([tensor], "rdma", 0, tensor.nbytes)
+    assert replacement["length"] == n
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("scenario", ["budget", "shm_open", "rdma_read", "unversioned"])
+async def test_failed_offer_only_releases_safe_leases(
+    configured, monkeypatch, scenario
+):
+    monkeypatch.setattr(transport.RegisteredBuffer, "start", _fake_registration)
+    mode = "shm" if scenario == "shm_open" else "rdma"
+    tensor = torch.ones(1024**2, dtype=torch.uint8)
+    offer = transport.exports.offer([tensor], mode, 0, tensor.nbytes)
+    offer.update(ids=["s"], versions=["v1"])
+    ids = ["s"]
+    error = transport.Unavailable
+    if scenario == "budget":
+        monkeypatch.setenv("AREAL_RTENSOR_MAX_BATCH_MIB", "1")
+        ids.append("s")
+        error = MemoryError
+    elif scenario == "shm_open":
+        transport._shm_path(offer["lease"]).unlink()
+        error = FileNotFoundError
+    elif scenario == "unversioned":
+        del offer["versions"]
+    else:
+        monkeypatch.setattr(
+            transport.RegisteredBuffer, "read", Mock(side_effect=TimeoutError())
+        )
+        error = TimeoutError
+
+    session = Mock()
+    response = AsyncMock(status=200)
+    response.json.return_value = offer
+    session.post.return_value = response
+    response.__aenter__.return_value = response
+    release = AsyncMock(
+        side_effect=lambda session, url, headers, lease: transport.exports.release(
+            lease
+        )
+    )
+    monkeypatch.setattr(transport, "_release", release)
+    with pytest.raises(error):
+        await transport._fetch_admitted(
+            session, "127.0.0.2:4321", ids, "127.0.0.2", mode
+        )
+    if scenario == "rdma_read":
+        release.assert_not_awaited()
+        assert offer["lease"] in transport.exports.live
+    else:
+        release.assert_awaited_once()
+        assert not transport.exports.live
+
+
+@pytest.mark.asyncio
+async def test_client_rejects_changed_generation_even_if_server_allows_it(configured):
+    """A stale or mixed deployment cannot splice two individually valid windows."""
+    tensor = torch.zeros(16, dtype=torch.uint8)
+    session = Mock()
+    offset = 0
+    version = uuid.uuid4().hex
+
+    def post(url, *, json, **kwargs):
+        nonlocal offset
+        response = AsyncMock(status=200)
+        response.__aenter__.return_value = response
+        if url.endswith("/release"):
+            assert transport.exports.release(json["lease"])
+        else:
+            assert json["offset"] == offset
+            if offset:
+                assert json["versions"] == [version]
+                tensor.fill_(1)
+            offer = transport.exports.offer([tensor], "shm", offset, 8)
+            offer.update(ids=["s"], versions=[uuid.uuid4().hex if offset else version])
+            response.json.return_value = offer
+            offset += 8
+        return response
+
+    session.post.side_effect = post
+    with pytest.raises(transport.Unavailable, match="version changed"):
+        await transport.fetch(session, "127.0.0.1:4321", ["s"])
+    assert offset == 16
     assert not transport.exports.live
