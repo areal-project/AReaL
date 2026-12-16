@@ -231,7 +231,6 @@ perf_tracer:
     enabled: false
 econfig:
   dataset_source: arena
-  arena_tool_call_limit: 480
   arena_base_url: ${oc.env:ARENA_OPENAPI_BASE}
   arena_llm_route_mode: gateway
   arena_task_envs:

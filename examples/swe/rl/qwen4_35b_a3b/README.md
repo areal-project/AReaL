@@ -25,17 +25,6 @@ arguments. The matcher compares a temporary view of the messages. For reordered
 arguments it requires a lossless JSON round trip and ordered tool results linked to
 unique call IDs. The sampled tokens and previous tool results stay intact.
 
-`econfig.arena_tool_call_limit` counts generated tool calls across a Chat session. The
-recipe sets it to 480. The proxy serializes requests within that session and replays an
-immediate retry of the same request, including across streaming and non-streaming
-delivery. When a turn reaches or crosses the limit, the proxy withholds all tools in
-that turn and returns a stop message to the harness. Later requests receive the same
-stop. Training uses the actual sampled turn and its ancestors with zero reward. The
-Arena audit preserves the external score and records generated, released and suppressed
-calls. An absent score can be recovered only for a verified local stop with
-`COLLECT_FAILED`, `NO_OUTPUT`, or a completed task missing its score. Omit the setting
-to disable the limit and retry handling.
-
 ## Runtime
 
 Use a one-node, eight-GPU Blackwell environment with CUDA 13, Qwen4-capable Transformers

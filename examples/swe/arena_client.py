@@ -110,14 +110,6 @@ def _arena_task_type_from_tags(tags: Any) -> str:
     return next(iter(task_types), "unknown")
 
 
-class ArenaMissingScoreError(ArenaAPIError):
-    """A validated terminal task envelope lacked the external score."""
-
-    def __init__(self, message: str, result: ArenaTaskResult):
-        self.result = result
-        super().__init__(message)
-
-
 class ArenaTaskFailedError(ArenaAPIError):
     """Raised when an Arena task reaches a failed terminal status."""
 
@@ -1421,7 +1413,7 @@ class ArenaOpenAPIClient:
                     if on_launch_success is not None:
                         on_launch_success(task_id)
                     return await self._poll_task_result(client, task_id)
-                except (ArenaTaskFailedError, ArenaMissingScoreError):
+                except ArenaTaskFailedError:
                     # The server has already finished this task. Preserve its
                     # failure receipt rather than cancelling a terminal job.
                     raise
@@ -1438,8 +1430,8 @@ class ArenaOpenAPIClient:
             )
 
         if result.score is None:
-            raise ArenaMissingScoreError(
-                "launch_one_task terminal response is missing top-level 'score'", result
+            raise ArenaAPIError(
+                "launch_one_task terminal response is missing top-level 'score'"
             )
         if on_launch_success is not None:
             on_launch_success(task_id if has_task_id else None)
@@ -1602,9 +1594,8 @@ class ArenaOpenAPIClient:
             if result.status in {"DONE", "OK"}:
                 self.last_readable_result = task_id
                 if result.score is None:
-                    raise ArenaMissingScoreError(
-                        "Arena terminal task result is missing top-level 'score'",
-                        result,
+                    raise ArenaAPIError(
+                        "Arena terminal task result is missing top-level 'score'"
                     )
                 return result
             await asyncio.sleep(self.poll_interval)

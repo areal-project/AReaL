@@ -75,7 +75,6 @@ def test_qwen4_d2t4_swe_config(tmp_path, monkeypatch, replay, cudnn_qsa):
     )
     assert config.sglang.speculative_algorithm is None
     assert config.rollout.scheduling_spec[0].env_vars["AREAL_QWEN4_R3_COMPACT"] == "1"
-    assert config.econfig.arena_tool_call_limit == 480
     assert mg.enable_router_replay is replay
     assert config.rollout.return_routed_experts is replay
     assert config.sglang.enable_return_routed_experts is replay

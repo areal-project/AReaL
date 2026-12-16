@@ -153,12 +153,6 @@ class SessionData:
         self.processor_cache = processor_cache
         self.processor_cache_group_id = processor_cache_group_id
         self.metadata = dict(metadata or {})
-        self.tool_call_limit: int | None = self.metadata.get("tool_call_limit")
-        self.tool_budget_lock = asyncio.Lock()
-        self.generated_tool_calls = 0
-        self.released_tool_calls = 0
-        self.last_chat_fingerprint: bytes | None = None
-        self.tool_limit_leaf: str | None = None
 
         self._completed = False
         self._completions = InteractionCache(
@@ -301,17 +295,8 @@ class SessionData:
         response_validator = response_validator_for_policy(response_validation_policy)
         if len(self.completions) == 0:
             return {}
-        cache = self.completions
-        if self.tool_limit_leaf is not None and style == "concat":
-            # Keep precisely the terminal leaf. Its original parent pointers
-            # carry all real prompt, action, logprob and router replay tensors.
-            key = self.tool_limit_leaf
-            leaf = cache[key]
-            leaf.original_reward = leaf.rollout_reward = episode_reward = 0.0
-            cache.set_reward(key, 0.0)
-            cache = InteractionCache.from_dict({key: leaf})
         interactions = finalize_interactions(
-            cache,
+            self.completions,
             style=style,
             reward_discount=discount,
             episode_reward=episode_reward,
