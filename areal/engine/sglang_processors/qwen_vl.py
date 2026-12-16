@@ -1,7 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 """Preserve text-domain visual IDs using explicit real-image offsets."""
 
+import re
 from copy import copy
+from dataclasses import replace
 from typing import Any
 
 import torch
@@ -67,6 +69,26 @@ class AReaLQwenImageProcessor(QwenVLImageProcessor):
         return counts
 
     async def legacy_load_mm_data(self, *args, **kwargs):
+        # SGLang decodes compact IDs before splitting on both Qwen markers
+        # and the legacy /generate sentinel. Once the real markers account
+        # for every image, any extra "<image>" is ordinary sampled text.
+        prompt = kwargs.get("prompt")
+        ids = kwargs.get("input_ids")
+        images = kwargs.get("image_data")
+        tokens = kwargs.get("multimodal_tokens")
+        if (
+            isinstance(ids, list)
+            and images
+            and "<image>" in prompt
+            and prompt.count(tokens.image_token) == len(images)
+            and ids.count(tokens.image_token_id) == len(images)
+        ):
+            # The processor and its compiled patterns are shared across requests.
+            kwargs["multimodal_tokens"] = replace(
+                tokens,
+                image_token_regex=re.compile(re.escape(tokens.image_token)),
+                combined_regex=None,
+            )
         try:
             return await super().legacy_load_mm_data(*args, **kwargs)
         except RuntimeError as exc:

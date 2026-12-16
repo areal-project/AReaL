@@ -8,6 +8,7 @@ from areal.api.io_struct import (
     ModelRequest,
 )
 from areal.infra.remote_inf_engine import RemoteInfEngine
+from areal.utils.generation_context import GenerationLimits
 
 
 def _build_engine(versions_seen):
@@ -15,6 +16,7 @@ def _build_engine(versions_seen):
     engine = RemoteInfEngine.__new__(RemoteInfEngine)
     engine._version = 10
     engine.config = SimpleNamespace(
+        generation_limits=GenerationLimits(),
         use_lora=False,
         request_retries=1,
         request_timeout=1,

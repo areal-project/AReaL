@@ -2049,3 +2049,55 @@ def test_proxy_receives_server_image_pixel_bounds(as_json, image, expected):
         assert engine.image_pixel_bounds == expected
     finally:
         controller.destroy()
+
+
+@pytest.mark.parametrize(("backend", "expected"), [("sglang", 60), ("vllm", 64)])
+@pytest.mark.parametrize("mm_config", [None, {"image": {"max_pixels": 524288}}])
+def test_context_limit_reaches_rollout_and_proxy_engines(backend, expected, mm_config):
+    from unittest.mock import AsyncMock
+
+    from areal.engine import RemoteSGLangEngine, RemotevLLMEngine
+
+    scheduler = MockScheduler()
+    scheduler.create_engine = AsyncMock()
+    controller = RolloutController(
+        inf_engine=RemoteSGLangEngine if backend == "sglang" else RemotevLLMEngine,
+        config=create_test_config(backend=f"{backend}:d1"),
+        scheduler=scheduler,
+    )
+    server_args = (
+        dict(
+            context_length=64,
+            speculative_algorithm="NEXTN",
+            speculative_num_steps=3,
+            speculative_eagle_topk=1,
+            speculative_num_draft_tokens=4,
+        )
+        if backend == "sglang"
+        else {"max_model_len": 64}
+    )
+    if mm_config is not None:
+        server_args["mm_process_config"] = mm_config
+    original = server_args.copy()
+    try:
+        controller.initialize(role="rollout", server_args=server_args)
+        scheduler.fork_workers = Mock(return_value=["proxy-rollout/0"])
+        scheduler.async_call_engine = AsyncMock()
+        controller._proxy_collective_rpc_async = AsyncMock()
+        controller.start_proxy()
+
+        rollout, proxy = scheduler.create_engine.await_args_list
+        for call in (rollout, proxy):
+            assert call.kwargs["config"].effective_context_length == expected
+
+        # Only explicit SGLang image preprocessing crosses as an extra argument.
+        common = {"worker_id", "engine", "engine_name", "config"}
+        assert rollout.kwargs.keys() == common
+        if backend == "sglang" and mm_config is not None:
+            assert proxy.kwargs.keys() == common | {"mm_process_config"}
+            assert proxy.kwargs["mm_process_config"] == mm_config
+        else:
+            assert proxy.kwargs.keys() == common
+        assert server_args == original
+    finally:
+        controller.destroy()
