@@ -1,0 +1,129 @@
+diff --git a/mcore_bridge/model/gpts/qwen4_exp.py b/mcore_bridge/model/gpts/qwen4_exp.py
+index 3034a6b..9140c6c 100644
+--- a/mcore_bridge/model/gpts/qwen4_exp.py
++++ b/mcore_bridge/model/gpts/qwen4_exp.py
+@@ -68,6 +68,9 @@ class Qwen4ExpLayer(TransformerLayer):
+             self.ple = Qwen4ExpTextPLELayer(
+                 config, config.ple_layer_ids.index(self.layer_number), pg_collection=self.pg_collection)
+         self.compact_qsa = get_env_args(QWEN4_COMPACT_QSA_ENV, bool, False)
++        self.cudnn_qsa = (self.compact_qsa and config.tensor_model_parallel_size == 4
++                          and config.sequence_parallel and config.context_parallel_size == 1
++                          and get_env_args('QWEN4_ACTOR_CUDNN_QSA', bool, False))
+         is_linear_attention = self._resolve_is_linear_attention(config)
+         if not is_linear_attention and config.indexer_n_heads is not None:
+             self.self_attention.indexer = QSAIndexer(config, tp_group=self.tp_group)
+@@ -75,6 +78,9 @@ class Qwen4ExpLayer(TransformerLayer):
+                 attn = self.self_attention
+                 attn.core_attention = QSASparseCoreAttention(
+                     attn.core_attention, config, softmax_scale=config.softmax_scale, compact=self.compact_qsa)
++                if self.cudnn_qsa:
++                    attn.core_attention.cudnn_qsa_layer = self.layer_number
++                    attn.core_attention.qsa_tp_group = self.tp_group
+             elif self.compact_qsa:
+                 raise RuntimeError('Qwen4 compact QSA requires the Triton sparse kernel')
+         self.attn_hyper_connection = Qwen4ExpTextGatedResidual(config)
+@@ -265,7 +271,9 @@ class Qwen4ExpLayer(TransformerLayer):
+         cu = Qwen4ExpTextPLELayer._normalize_cu_seqlens(cu, hidden_states.shape[0])
+         hidden_tok = hidden_states.reshape(hidden_states.shape[0], -1)
+         return self.self_attention.indexer.select_token_indices_thd(
+-            hidden_tok, freqs, cu, force_materialize=self.config.context_parallel_size > 1, compact_blocks=self.compact_qsa)
++            hidden_tok, freqs, cu, force_materialize=self.config.context_parallel_size > 1,
++            compact_blocks=self.compact_qsa, layer=self.layer_number if self.cudnn_qsa else 0,
++            recompute=torch.is_grad_enabled())
+
+     def _qsa_select_mask(self, hidden_states, attn_kwargs):
+         # Bool-mask QSA on TE's `arbitrary` mask. Only reached for sbhd with CP==1 --
+diff --git a/mcore_bridge/model/modules/kernels/qsa_kernels.py b/mcore_bridge/model/modules/kernels/qsa_kernels.py
+index aa9cbd1..79d2195 100644
+--- a/mcore_bridge/model/modules/kernels/qsa_kernels.py
++++ b/mcore_bridge/model/modules/kernels/qsa_kernels.py
+@@ -319,6 +319,10 @@ class QSASparseCoreAttention(torch.nn.Module):
+                 raise ValueError('Qwen4 compact QSA requires packed THD with CP=1')
+             cu = _packed_cu_seqlens(packed_seq_params, query.shape[0])
+             scale = self.softmax_scale if self.softmax_scale is not None else query.shape[-1]**-0.5
++            if getattr(self, 'cudnn_qsa_layer', 0):
++                from examples.swe.rl.qwen4_35b_a3b.runtime import tp4_qsa
++                return tp4_qsa.attention(self, _packed_compact_attention, query, key, value, attention_mask,
++                                         cu, scale, self.block_size)
+             return _packed_compact_attention(query, key, value, attention_mask, cu, scale, self.block_size)
+         if attention_mask is not None and attention_mask.dtype in (torch.int32, torch.int64):
+             scale = self.softmax_scale if self.softmax_scale is not None else query.shape[-1]**-0.5
+diff --git a/mcore_bridge/model/modules/qsa_indexer.py b/mcore_bridge/model/modules/qsa_indexer.py
+index 5c00fd4..ada8430 100644
+--- a/mcore_bridge/model/modules/qsa_indexer.py
++++ b/mcore_bridge/model/modules/qsa_indexer.py
+@@ -55,13 +55,14 @@ def _stable_topk_indices(scores: torch.Tensor, k: int) -> torch.Tensor:
+
+
+ @torch.no_grad()
+-def _score_packed_blocks(q, block_keys, cu_seqlens, compress_ratio, block_topk):
++def _score_packed_blocks(q, block_keys, cu_seqlens, compress_ratio, block_topk, *, owner_rank=None):
+     """Score each packed document against its own complete blocks.
+
+     Return pack-space block IDs with the same padded width as global scoring.
+     Invalid entries are identified by ``keep``, including documents without a
+     complete block. Stable sorting retains the earlier block on score ties.
+     """
++    costs = [0] * 4
+     total, heads, dim = q.shape
+     k = min(block_topk, block_keys.shape[0])
+     top_blocks = torch.zeros(total, k, dtype=torch.long, device=q.device)
+@@ -79,10 +80,19 @@ def _score_packed_blocks(q, block_keys, cu_seqlens, compress_ratio, block_topk):
+             chunk = max(1, _QSA_INDEX_SCORE_CHUNK_BYTES // (heads * blocks * 4))
+             for start in range(doc_start, doc_end, chunk):
+                 end = min(start + chunk, doc_end)
++                width = blocks
++                if owner_rank is not None:
++                    # Only the causal prefix can be visible. Retain enough columns for stable ties.
++                    width = max(local_k, (end - doc_start) // compress_ratio)
++                    owner = min(range(4), key=costs.__getitem__)
++                    costs[owner] += (end - start) * (blocks + 2 * width)
++                    if owner != owner_rank:
++                        continue
+                 scores = torch.einsum('thd,kd->thk', q[start:end].float(), keys)
+                 scores = torch.relu(scores).sum(dim=1) / scale
+                 visible = (torch.arange(start, end, device=q.device) - doc_start + 1) // compress_ratio
+-                valid = block_ids[None, :] < visible[:, None]
++                scores = scores[:, :width]
++                valid = block_ids[None, :width] < visible[:, None]
+                 scores.masked_fill_(~valid, float('-inf'))
+                 selected = _stable_topk_indices(scores, local_k)
+                 top_blocks[start:end, :local_k] = selected + block_start
+@@ -326,7 +336,8 @@ class QSAIndexer(nn.Module):
+                                  hidden_tok: torch.Tensor,
+                                  freqs: torch.Tensor,
+                                  cu_seqlens: torch.Tensor,
+-                                 force_materialize: bool = False, *, compact_blocks: bool = False) -> torch.Tensor:
++                                 force_materialize: bool = False, *, compact_blocks: bool = False,
++                                 layer: int = 0, recompute: bool = False) -> torch.Tensor:
+         """QSA selection for packed (thd) inputs, indices in pack space.
+
+         A standalone implementation: it does *not* call
+@@ -360,7 +371,12 @@ class QSAIndexer(nn.Module):
+         doc_lens = (cu_seqlens[1:] - cu_seqlens[:-1]).long()  # [D]
+         D = doc_lens.numel()
+         full_blocks = doc_lens // R  # complete R-blocks per document
+-        max_complete = int(full_blocks.max().item())
++        group = None
++        if compact_blocks and layer:
++            from examples.swe.rl.qwen4_35b_a3b.runtime import tp4_qsa
++            max_complete, group = tp4_qsa.sparse_group(self, full_blocks)
++        else:
++            max_complete = int(full_blocks.max().item())
+         if max_complete <= self.block_topk and not force_materialize and not compact_blocks:
+             return None
+         if compact_blocks:
+@@ -425,7 +441,12 @@ class QSAIndexer(nn.Module):
+
+         # ---- score only in-document blocks, chunked over queries ----
+         q_nblocks = (pos_in_doc + 1) // R  # [T]
+-        top_blocks, keep = _score_packed_blocks(q, block_keys, cu_seqlens, R, self.block_topk)
++        if group is None:
++            top_blocks, keep = _score_packed_blocks(q, block_keys, cu_seqlens, R, self.block_topk)
++        else:
++            top_blocks, keep = tp4_qsa.score(
++                self, group, recompute, layer, _score_packed_blocks, _QSA_INDEX_SCORE_CHUNK_BYTES,
++                q, block_keys, cu_seqlens, R, self.block_topk)
+         k = top_blocks.shape[1]
+
+         if compact_blocks:

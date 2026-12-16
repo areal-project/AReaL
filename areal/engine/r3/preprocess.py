@@ -63,6 +63,23 @@ def decode_sglang_routed_experts(
     return flat.reshape(num_sgl_tokens, -1)
 
 
+def compact_qwen4_routes(rows: np.ndarray) -> np.ndarray:
+    """Validate the 35B-A3B layout before narrowing expert IDs to one byte."""
+    if rows.size != len(rows) * 40 * 8:
+        raise r3_error(
+            "Expected 40 layers and 8 routed experts per token", shape=rows.shape
+        )
+    if rows.size and (rows.min() < 0 or rows.max() > 255):
+        raise r3_error("Qwen4 expert IDs must be in [0, 255]")
+    compact = rows.reshape(len(rows), 40, 8).astype(np.uint8)
+    # Bound scratch memory and preserve the original top-k order for replay.
+    for offset in range(0, len(compact), 4096):
+        ordered = np.sort(compact[offset : offset + 4096], axis=-1)
+        if np.any(ordered[..., 1:] == ordered[..., :-1]):
+            raise r3_error("Duplicate or uninitialized Qwen4 expert IDs", offset=offset)
+    return compact
+
+
 def _reshape_routed_experts(
     routed_experts: np.ndarray,
     *,

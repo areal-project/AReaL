@@ -1,0 +1,23 @@
+# Eight GPUs, with TP4 attention and EP8 MoE on the actor.
+defaults:
+  - train
+  - _self_
+
+actor:
+  backend: megatron:(attn:d2p1t4c1|ffn:d1p1t1e8)
+  # Allow six hours for one optimizer update without resubmitting it.
+  ppo_update_rpc_timeout: 21600.0
+  megatron:
+    cpu_staged_offload:
+      enabled: true
+      buffer_count: 2
+      bucket_size_mb: 128.0
+
+sglang:
+  mem_fraction_static: 0.70
+
+train_dataset:
+  batch_size: 16
+
+econfig:
+  timeout: 5400.0
