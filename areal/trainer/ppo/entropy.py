@@ -3,15 +3,13 @@
 
 from __future__ import annotations
 
-import math
-import os
 from typing import TYPE_CHECKING
 
 import torch
 import torch.distributed as dist
 
 if TYPE_CHECKING:
-    from areal.api.cli_args import PPOActorConfig
+    from areal.api.cli_args import AdaptiveEntropyConfig, PPOActorConfig
     from areal.utils.functional.loss_aggregation import PolicyGradientReduction
 
 
@@ -25,28 +23,19 @@ class AdaptiveEntropy:
     on the actor and are reset to the initial value when it is recreated.
     """
 
-    def __init__(self, target: float, increment: float, maximum: float, initial: float):
-        if not all(math.isfinite(x) for x in (target, increment, maximum, initial)):
-            raise ValueError("Entropy settings must be finite")
-        if target <= 0 or not 0 < increment <= maximum or not 0 <= initial <= maximum:
-            raise ValueError("Invalid entropy target, increment, cap or initial value")
-        self.target = target
-        self.increment = increment
-        self.maximum = maximum
-        self.initial = initial
+    def __init__(self, settings: AdaptiveEntropyConfig):
+        self.target = settings.target
+        self.increment = settings.increment
+        self.maximum = settings.maximum
+        self.initial = settings.initial
         self.level: torch.Tensor | None = None
         self.coefficient: torch.Tensor | None = None
         self.totals: torch.Tensor | None = None
 
     @classmethod
-    def from_env(cls, config: PPOActorConfig) -> AdaptiveEntropy | None:
-        """Opt in on the actor workers by setting AREAL_PPO_ENTROPY_TARGET.
-
-        The INCREMENT, MAX and INITIAL settings use the same prefix.
-        The defaults are experimental and should be tuned for each task.
-        """
-        target = os.getenv("AREAL_PPO_ENTROPY_TARGET")
-        if target is None:
+    def from_config(cls, config: PPOActorConfig) -> AdaptiveEntropy | None:
+        """Build the controller only when the actor opts in."""
+        if config.adaptive_entropy is None:
             return None
         if config.losses or config.use_score_centering:
             raise ValueError(
@@ -63,12 +52,7 @@ class AdaptiveEntropy:
             raise ValueError(
                 "Entropy floor requires ordinary differentiable Megatron logits, token_mean and one PPO minibatch"
             )
-        return cls(
-            float(target),
-            float(os.getenv("AREAL_PPO_ENTROPY_INCREMENT", "0.005")),
-            float(os.getenv("AREAL_PPO_ENTROPY_MAX", "0.02")),
-            float(os.getenv("AREAL_PPO_ENTROPY_INITIAL", "0")),
-        )
+        return cls(config.adaptive_entropy)
 
     def begin(self, device: torch.device) -> None:
         self.totals = torch.zeros(3, device=device, dtype=torch.float32)

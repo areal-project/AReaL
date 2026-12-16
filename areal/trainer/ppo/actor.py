@@ -166,7 +166,7 @@ class PPOActor:
         self.engine = engine
 
         self.advantage_fn = resolve_advantage_fn(config)
-        self._entropy_controller = AdaptiveEntropy.from_env(config)
+        self._entropy_controller = AdaptiveEntropy.from_config(config)
         self.actor_loss = ActorLoss(config) if config.losses else None
 
         self.temperature = config.temperature

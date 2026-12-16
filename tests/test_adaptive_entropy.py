@@ -4,25 +4,83 @@ from unittest.mock import patch
 
 import pytest
 import torch
+from omegaconf import OmegaConf
 
-from areal.api.cli_args import MOPDLossConfig, PPOActorConfig, RejectionSamplingConfig
+from areal.api.cli_args import (
+    AdaptiveEntropyConfig,
+    MOPDLossConfig,
+    PPOActorConfig,
+    PPOConfig,
+    RejectionSamplingConfig,
+    parse_cli_args,
+    save_config,
+    to_structured_cfg,
+)
 from areal.trainer.ppo.actor import PPOActor, grpo_loss_fn
 from areal.trainer.ppo.entropy import AdaptiveEntropy
 from areal.utils.functional.loss_aggregation import TokenMean
 
 
-def test_entropy_disabled_and_unsupported_backend(monkeypatch):
+def test_entropy_disabled_and_unsupported_backend():
     config = PPOActorConfig(backend="fsdp:d1")
-    monkeypatch.delenv("AREAL_PPO_ENTROPY_TARGET", raising=False)
-    assert AdaptiveEntropy.from_env(config) is None
-    monkeypatch.setenv("AREAL_PPO_ENTROPY_TARGET", "0.3")
+    assert AdaptiveEntropy.from_config(config) is None
+    config.adaptive_entropy = AdaptiveEntropyConfig(target=0.3)
     with pytest.raises(ValueError, match="Megatron"):
-        AdaptiveEntropy.from_env(config)
+        AdaptiveEntropy.from_config(config)
+
+
+def test_adaptive_entropy_yaml_override_and_round_trip(tmp_path):
+    path = tmp_path / "training.yaml"
+    path.write_text(
+        """
+actor:
+  experiment_name: test
+  trial_name: test
+  backend: megatron:d1
+  ppo_n_minibatches: 1
+  megatron:
+    entropy_requires_grad: true
+  adaptive_entropy:
+    target: 0.3
+    increment: 0.0005
+    maximum: 0.002
+    initial: 0.001
+"""
+    )
+    raw, _ = parse_cli_args(
+        ["--config", str(path), "actor.adaptive_entropy.target=0.25"]
+    )
+    config = OmegaConf.to_object(to_structured_cfg(raw, PPOConfig).actor)
+    controller = PPOActor(config, engine=None)._entropy_controller
+    assert controller.target == 0.25
+    assert controller.increment == 0.0005
+    assert controller.maximum == 0.002
+    assert controller.initial == 0.001
+    save_config(config, tmp_path)
+    saved = OmegaConf.load(tmp_path / "config.yaml")
+    assert AdaptiveEntropyConfig(**saved.adaptive_entropy) == config.adaptive_entropy
+
+
+@pytest.mark.parametrize(
+    "settings",
+    [
+        {"target": 0},
+        {"target": float("nan")},
+        {"target": 0.25, "increment": 0},
+        {"target": 0.25, "maximum": float("inf")},
+        {"target": 0.25, "increment": 0.03},
+        {"target": 0.25, "initial": -0.1},
+        {"target": 0.25, "initial": 0.03},
+    ],
+)
+def test_invalid_adaptive_entropy_config(settings):
+    with pytest.raises(ValueError, match="adaptive_entropy"):
+        PPOActorConfig(backend="megatron:d1", adaptive_entropy=settings)
 
 
 @pytest.mark.parametrize("initial", [0.0, 0.005])
 def test_entropy_preserves_ppo_denominator_and_masks(initial):
-    ctl = AdaptiveEntropy(0.3, 0.005, 0.02, initial)
+    ctl = AdaptiveEntropy(AdaptiveEntropyConfig(target=0.3, initial=initial))
     logits = torch.tensor([[[2.0, 0.0], [1.0, 0.0], [3.0, 0.0]]], requires_grad=True)
     logp = logits.log_softmax(-1)
     entropy = -(logp.exp() * logp).sum(-1)
@@ -66,7 +124,7 @@ def test_entropy_preserves_ppo_denominator_and_masks(initial):
 
 
 def test_entropy_adjusts_once_per_update_by_token_count():
-    ctl = AdaptiveEntropy(0.3, 0.005, 0.01, 0.0)
+    ctl = AdaptiveEntropy(AdaptiveEntropyConfig(target=0.3, maximum=0.01))
     for values, success, used, following in [
         ([[0.6], [0.1, 0.1, 0.1]], True, 0.0, 0.005),
         ([[0.0]], False, 0.005, 0.005),
@@ -88,7 +146,7 @@ def test_entropy_adjusts_once_per_update_by_token_count():
 
 
 def test_entropy_rejects_detached_input():
-    ctl = AdaptiveEntropy(0.3, 0.005, 0.02, 0.0)
+    ctl = AdaptiveEntropy(AdaptiveEntropyConfig(target=0.3))
     ctl.begin(torch.device("cpu"))
     mask = torch.tensor([True])
     with pytest.raises(RuntimeError, match="detached"):
@@ -96,16 +154,16 @@ def test_entropy_rejects_detached_input():
 
 
 @pytest.mark.parametrize("option", ["losses", "use_score_centering"])
-def test_adaptive_entropy_rejects_incompatible_objectives(monkeypatch, option):
+def test_adaptive_entropy_rejects_incompatible_objectives(option):
     config = PPOActorConfig(backend="megatron:d1")
-    monkeypatch.setenv("AREAL_PPO_ENTROPY_TARGET", "0.3")
+    config.adaptive_entropy = AdaptiveEntropyConfig(target=0.3)
     setattr(config, option, {"entropy": {}} if option == "losses" else True)
     with pytest.raises(ValueError, match="named losses or score centering"):
-        AdaptiveEntropy.from_env(config)
+        AdaptiveEntropy.from_config(config)
 
 
 def test_adaptive_entropy_threshold_applies_to_next_update():
-    controller = AdaptiveEntropy(0.30, 0.005, 0.02, 0.02)
+    controller = AdaptiveEntropy(AdaptiveEntropyConfig(target=0.3, initial=0.02))
     mask = torch.tensor([True, True])
     entropy = torch.tensor([0.02, 1.0], requires_grad=True)
     controller.begin(entropy.device)
@@ -120,7 +178,7 @@ def test_adaptive_entropy_threshold_applies_to_next_update():
 
 
 def test_entropy_rejection_mask_excludes_outliers_from_gradient_and_feedback():
-    ctl = AdaptiveEntropy(0.3, 0.005, 0.02, 0.01)
+    ctl = AdaptiveEntropy(AdaptiveEntropyConfig(target=0.3, initial=0.01))
     h = torch.tensor([[0.1, 1.0]], requires_grad=True)
     logp = torch.tensor([[-1.0, -4.0]], requires_grad=True)
     batch = {
@@ -157,12 +215,10 @@ def test_entropy_rejection_mask_excludes_outliers_from_gradient_and_feedback():
     assert stats["entropy_alpha_next"].item() == pytest.approx(0.015)
 
 
-def test_entropy_actor_opt_in_and_distillation_guard(monkeypatch):
-    config = PPOActorConfig(backend="megatron:d1", ppo_n_minibatches=1)
-    monkeypatch.setenv("AREAL_PPO_ENTROPY_TARGET", "0.25")
-    monkeypatch.setenv("AREAL_PPO_ENTROPY_INCREMENT", "0.001")
-    monkeypatch.setenv("AREAL_PPO_ENTROPY_MAX", "0.002")
-    monkeypatch.setenv("AREAL_PPO_ENTROPY_INITIAL", "0")
+def test_entropy_actor_opt_in_and_distillation_guard():
+    config = PPOActorConfig(
+        backend="megatron:d1", ppo_n_minibatches=1, adaptive_entropy={"target": 0.25}
+    )
     config.megatron.entropy_requires_grad = True
     actor = PPOActor(config, engine=None)
     assert actor._entropy_controller.target == 0.25
@@ -191,11 +247,12 @@ def test_entropy_actor_opt_in_and_distillation_guard(monkeypatch):
         ("enable_tree_training", True),
     ],
 )
-def test_entropy_rejects_incompatible_update_paths(monkeypatch, option, value):
-    monkeypatch.setenv("AREAL_PPO_ENTROPY_TARGET", "0.25")
-    config = PPOActorConfig(backend="megatron:d1", ppo_n_minibatches=1)
+def test_entropy_rejects_incompatible_update_paths(option, value):
+    config = PPOActorConfig(
+        backend="megatron:d1", ppo_n_minibatches=1, adaptive_entropy={"target": 0.25}
+    )
     config.megatron.entropy_requires_grad = True
     obj = config.megatron if hasattr(config.megatron, option) else config
     setattr(obj, option, value)
     with pytest.raises(ValueError, match="Megatron"):
-        AdaptiveEntropy.from_env(config)
+        AdaptiveEntropy.from_config(config)

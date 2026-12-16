@@ -2110,6 +2110,45 @@ class LossTermConfig:
 
 
 @dataclass
+class AdaptiveEntropyConfig:
+    """Adjust the Megatron PPO entropy bonus after each successful update."""
+
+    target: float = field(
+        metadata={"help": "Positive target mean entropy in nats over accepted tokens."},
+    )
+    increment: float = field(
+        default=0.005,
+        metadata={
+            "help": "Positive change in coefficient per update, at most maximum."
+        },
+    )
+    maximum: float = field(
+        default=0.02, metadata={"help": "Upper bound on the entropy coefficient."}
+    )
+    initial: float = field(
+        default=0.0, metadata={"help": "Starting coefficient in [0, maximum]."}
+    )
+
+    def __post_init__(self) -> None:
+        for name in ("target", "increment", "maximum", "initial"):
+            value = getattr(self, name)
+            if (
+                isinstance(value, bool)
+                or not isinstance(value, (int, float))
+                or not math.isfinite(value)
+            ):
+                raise ValueError(
+                    f"actor.adaptive_entropy.{name} must be a finite number"
+                )
+        if self.target <= 0:
+            raise ValueError("actor.adaptive_entropy.target must be positive")
+        if not 0 < self.increment <= self.maximum:
+            raise ValueError("actor.adaptive_entropy requires 0 < increment <= maximum")
+        if not 0 <= self.initial <= self.maximum:
+            raise ValueError("actor.adaptive_entropy requires 0 <= initial <= maximum")
+
+
+@dataclass
 class PPOActorConfig(TrainEngineConfig):
     """Configuration for PPO actor model, a subclass of a TrainEngine."""
 
@@ -2124,6 +2163,14 @@ class PPOActorConfig(TrainEngineConfig):
         default_factory=dict,
         metadata={
             "help": "Named token losses with independent support and reduction. Empty preserves the existing objective; a nonempty mapping replaces it."
+        },
+    )
+
+    adaptive_entropy: AdaptiveEntropyConfig | None = field(
+        default=None,
+        metadata={
+            "help": "Optional adaptive entropy bonus for Megatron PPO. Omit to disable. "
+            "Requires entropy_requires_grad=True, token_mean and one PPO minibatch."
         },
     )
 
@@ -2438,6 +2485,13 @@ class PPOActorConfig(TrainEngineConfig):
             s.enabled and s.coefficient > 0 for s in self.losses.values()
         ):
             raise ValueError("At least one active loss term is required")
+
+        if isinstance(self.adaptive_entropy, Mapping):
+            self.adaptive_entropy = AdaptiveEntropyConfig(**dict(self.adaptive_entropy))
+        if self.adaptive_entropy is not None and not isinstance(
+            self.adaptive_entropy, AdaptiveEntropyConfig
+        ):
+            raise ValueError("actor.adaptive_entropy must be a configuration mapping")
 
         if isinstance(self.advantage, (dict, DictConfig)):
             self.advantage = AdvantageConfig(**dict(self.advantage))
