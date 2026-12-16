@@ -14,6 +14,7 @@ import aiohttp
 import orjson
 import torch
 
+from areal.infra.rpc import rdma_tensor_batch as transport
 from areal.infra.utils.concurrent import run_async_task
 from areal.infra.utils.http import (
     DEFAULT_REQUEST_TIMEOUT,
@@ -200,15 +201,70 @@ class HttpRTensorBackend:
         max_retries: int = 3,
         retry_delay: float = 1.0,
     ) -> list[torch.Tensor]:
+        shard_ids = [shard.shard_id for _, shard in grouped]
+        if not transport.enabled():
+            return await self._fetch_http(
+                session, node_addr, shard_ids, max_retries, retry_delay
+            )
+
+        try:
+            return await transport.fetch(session, node_addr, shard_ids)
+        except (
+            OSError,
+            RuntimeError,
+            TimeoutError,
+            aiohttp.ClientError,
+            transport.Unavailable,
+            ImportError,
+            KeyError,
+            TypeError,
+            ValueError,
+        ) as exc:
+            reason = (
+                str(exc)
+                if isinstance(exc, transport.Unavailable)
+                else type(exc).__name__
+            )
+            logger.warning("RTENSOR_HTTP_FALLBACK peer=%s reason=%s", node_addr, reason)
+        async with transport.inflight_limit("http"):
+            # Preserve the old JSON protocol for mixed deployments. Bound the
+            # amplification from encoding and decoding by fetching one at a time.
+            result = []
+            for sid in shard_ids:
+                (tensor,) = await self._fetch_http(
+                    session, node_addr, [sid], max_retries, retry_delay
+                )
+                transport.record("http", tensor.nbytes, reason=reason)
+                logger.info(
+                    "RTENSOR_TRANSFER mode=http peer=%s bytes=%d reason=%s",
+                    node_addr,
+                    tensor.nbytes,
+                    reason,
+                )
+                result.append(tensor)
+            return result
+
+    async def _fetch_http(
+        self,
+        session: aiohttp.ClientSession,
+        node_addr: str,
+        shard_ids: list[str],
+        max_retries: int,
+        retry_delay: float,
+    ) -> list[torch.Tensor]:
         from areal.infra.rpc.serialization import deserialize_value
 
-        shard_ids = [shard.shard_id for _, shard in grouped]
+        payload: dict[str, Any] = {"shard_ids": shard_ids}
+        limit = None
+        if transport.enabled():
+            limit = transport.fallback_wire_limit()
+            payload["max_response_bytes"] = limit
         url = f"http://{node_addr}/data/batch"
         last_exception = None
 
         for attempt in range(max_retries):
             try:
-                async with session.post(url, json={"shard_ids": shard_ids}) as resp:
+                async with session.post(url, json=payload) as resp:
                     if resp.status != 200:
                         error_body = (await resp.text()).strip()
                         detail = f" body={error_body}" if error_body else ""
@@ -216,14 +272,18 @@ class HttpRTensorBackend:
                             f"Failed to fetch shard batch from {url}: {resp.status}{detail}"
                         )
 
+                    if limit is not None and (
+                        resp.content_length is None or resp.content_length > limit
+                    ):
+                        raise MemoryError("RTensor fallback exceeds wire budget")
                     data_bytes = await resp.read()
                     serialized_data = orjson.loads(data_bytes)
                     tensors = cast(
                         list[torch.Tensor], deserialize_value(serialized_data)
                     )
-                    if len(tensors) != len(grouped):
+                    if len(tensors) != len(shard_ids):
                         raise RuntimeError(
-                            f"Batch fetch from {url} returned {len(tensors)} shards for {len(grouped)} requested"
+                            f"Batch fetch from {url} returned {len(tensors)} shards for {len(shard_ids)} requested"
                         )
                     return tensors
             except (TimeoutError, aiohttp.ClientError) as e:
@@ -245,7 +305,7 @@ class HttpRTensorBackend:
         )
 
     def fetch(self, shards: list[TensorShardInfo]) -> list[torch.Tensor]:
-        """Fetch multiple shards concurrently via HTTP using a single session."""
+        """Fetch shards by peer using HTTP control and the selected data plane."""
         if not shards:
             return []
 
@@ -264,8 +324,11 @@ class HttpRTensorBackend:
                 async def _fetch_node(
                     node_addr: str, grouped: list[tuple[int, TensorShardInfo]]
                 ) -> None:
-                    for start in range(0, len(grouped), self.max_shards_per_request):
-                        chunk = grouped[start : start + self.max_shards_per_request]
+                    limit = self.max_shards_per_request
+                    if transport.enabled():
+                        limit = min(limit, transport.MAX_SHARDS)
+                    for start in range(0, len(grouped), limit):
+                        chunk = grouped[start : start + limit]
                         tensors = await self._fetch_shard_group(
                             session, node_addr, chunk
                         )
