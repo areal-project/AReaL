@@ -115,3 +115,31 @@ def test_ling32_flash_preserves_loaded_linear_weight():
     expected = linear.weight.detach().clone()
     model._initialize_weights(linear, is_remote_code=cls.is_remote_code())
     torch.testing.assert_close(linear.weight, expected, atol=0, rtol=0)
+
+
+def test_ling32_refreshes_cached_module_directory(tmp_path, monkeypatch):
+    import sys
+    from types import SimpleNamespace
+
+    from areal.models.transformers import ling3_2
+
+    # Simulate a peer writing the module while this rank still has a cache miss.
+    cache = str(tmp_path / "modules")
+    config = SimpleNamespace(auto_map={"AutoModelForCausalLM": "modeling.Ling"})
+
+    def prepare(path, filename):
+        assert (path, filename) == (str(tmp_path), "modeling.py")
+        monkeypatch.setitem(sys.path_importer_cache, cache, None)
+
+    class Imported(Exception):
+        pass
+
+    def load(ref, path):
+        assert (ref, path) == ("modeling.Ling", str(tmp_path))
+        assert cache not in sys.path_importer_cache
+        raise Imported
+
+    monkeypatch.setattr(ling3_2, "get_cached_module_file", prepare)
+    monkeypatch.setattr(ling3_2, "get_class_from_dynamic_module", load)
+    with pytest.raises(Imported):
+        ling3_2.load_model_class(tmp_path, config)
