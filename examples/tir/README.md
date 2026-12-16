@@ -225,9 +225,15 @@ tir:
 Notes:
 
 - `daytona_python` keeps Python state across tool calls within one trajectory.
-- The stock `ToolRegistry` uses Daytona's default sandbox settings. If you want to pin a
-  snapshot or custom image, update the `daytona_python` factory in
-  `examples/tir/tool_manager.py`.
+- The tool uses the Daytona v2 API (`daytona>=2.13`). Each trajectory gets its own
+  sandbox, which is deleted when the trajectory ends or, at the latest, after
+  `lifetime_seconds` (default 3600).
+- The stock `ToolRegistry` uses Daytona's default sandbox settings (the platform default
+  image, which installs `ipykernel` on the first run). If you want to pin a registered
+  image (`snapshot=`), a registry image or a `daytona.v2.ImageBuilder` (`image=`),
+  update the `daytona_python` factory in `examples/tir/tool_manager.py`. An image that
+  already ships `ipykernel` avoids the install on every new sandbox and is required with
+  `network_block_all=True`.
 
 ## Data engineering recipe
 
