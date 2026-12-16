@@ -818,6 +818,39 @@ def test_turn_mean_handles_empty_sequences_and_unsigned_rollout_ids(width):
     )
 
 
+@pytest.mark.parametrize("decoupled", [False, True])
+def test_named_mopd_rejection_reuses_train_logp_only_when_decoupled(
+    decoupled: bool,
+) -> None:
+    """Only the training/old ratio exceeds the rejection threshold."""
+    config = PPOActorConfig(
+        use_decoupled_loss=decoupled,
+        recompute_logprob=not decoupled,
+        prox_logp_method="reuse_train_logp",
+        ppo_n_minibatches=1,
+        losses={
+            "teacher": LossTermConfig(
+                implementation="mopd",
+                kwargs={"rejection_sampling": {"action": "mask", "upper": 1.5}},
+            )
+        },
+    )
+    data = _data()
+    x = torch.full_like(data["logprobs"], -1.0, requires_grad=True)
+    old_logp = torch.full_like(x, -2.0)
+    data.update(
+        logprobs=old_logp,
+        prox_logp=None if decoupled else old_logp,
+        mopd_behavior_logprobs=old_logp if decoupled else x.detach(),
+        mopd_teacher_logp_sum=torch.zeros_like(x),
+        mopd_teacher_weight_sum=torch.ones_like(x),
+    )
+    step = ActorLoss(config).prepare(data).for_steps([data])[0]
+    loss = _evaluate(step, data, x)["teacher"]
+    expected = x.new_tensor(0.0 if decoupled else -1.0)
+    torch.testing.assert_close(loss, expected, rtol=0, atol=0)
+
+
 def test_named_mopd_rejection_ignores_non_finite_values_outside_support():
     x = torch.tensor([[-1.0, float("-inf"), float("nan")]], requires_grad=True)
     mask = torch.tensor([[True, False, False]])
