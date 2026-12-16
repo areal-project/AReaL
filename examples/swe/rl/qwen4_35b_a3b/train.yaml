@@ -170,7 +170,7 @@ sglang:
   mem_fraction_static: 0.8
   enable_multimodal: true
   disable_radix_cache: false
-  cuda_graph_max_bs: 64
+  cuda_graph_max_bs_decode: 64
   attention_backend: trtllm_mha
   linear_attn_prefill_backend: flashinfer
   linear_attn_decode_backend: flashinfer

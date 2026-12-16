@@ -3,6 +3,7 @@
 from pathlib import Path
 from unittest.mock import MagicMock
 
+import pytest
 from datasets import Dataset
 
 from examples.swe import train_swe_rl
@@ -13,9 +14,14 @@ from areal.api.cli_args import SGLangConfig
 from areal.engine import sglang_remote
 
 
-def test_qwen4_arena_recipe_configures_swe_training_and_rollout(tmp_path, monkeypatch):
+@pytest.mark.parametrize("recipe_name", ["train.yaml", "train_d2t4.yaml"])
+def test_qwen4_arena_recipe_configures_swe_training_and_rollout(
+    tmp_path, monkeypatch, recipe_name
+):
     recipe = (
-        Path(__file__).resolve().parents[1] / "examples/swe/rl/qwen4_35b_a3b/train.yaml"
+        Path(__file__).resolve().parents[1]
+        / "examples/swe/rl/qwen4_35b_a3b"
+        / recipe_name
     )
     for name, value in {
         "AREAL_OUTPUT_ROOT": str(tmp_path / "outputs"),
@@ -63,7 +69,7 @@ def test_qwen4_arena_recipe_configures_swe_training_and_rollout(tmp_path, monkey
     )
     args = SGLangConfig.build_args(config.sglang, tp_size=1, base_gpu_id=0)
     assert args["attention_backend"] == "trtllm_mha"
-    assert args["cuda_graph_max_bs"] == args["max_running_requests"] == 64
+    assert args["cuda_graph_max_bs_decode"] == args["max_running_requests"] == 64
     assert args["kv_cache_dtype"] == args["mamba_ssm_dtype"] == "bfloat16"
     assert args["moe_runner_backend"] == "flashinfer_cutlass"
     assert (
@@ -89,5 +95,10 @@ def test_qwen4_arena_recipe_configures_swe_training_and_rollout(tmp_path, monkey
     sglang_remote.SGLangBackend().launch_server(
         {**args, "awex_colocate_mode": True, "port": 19000, "nccl_port": 19001}
     )
+    command = launch.call_args.args[0]
+    assert command.count("--cuda-graph-max-bs-decode") == 1
+    assert command[command.index("--cuda-graph-max-bs-decode") + 1] == "64"
+    assert "--cuda-graph-max-bs" not in command
+    assert "--cuda-graph-max-bs-prefill" not in command
     for name in allocation_keys:
         assert launch.call_args.kwargs["env"][name] == "expandable_segments:False"

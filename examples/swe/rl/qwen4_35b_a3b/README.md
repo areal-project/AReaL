@@ -12,10 +12,11 @@ mean-only normalization, turn-based GAE, token-mean policy loss, and `reuse_trai
 The saver exports model weights every 20 steps.
 
 The rollout uses eight TP1 SGLang replicas, native multimodal execution, BF16 KV and GDN
-state, Radix Cache, a decode graph cap of 64, TRT-LLM MHA, FlashInfer GDN, and
-FlashInfer CUTLASS MoE. The cap configures scheduling and graph capture. The number of
-concurrent full-context requests depends on the available KV cache. The forked rollout
-workers disable expandable segments for SGLang's memory saver.
+state, Radix Cache, TRT-LLM MHA, FlashInfer GDN, and FlashInfer CUTLASS MoE. Each
+replica schedules up to 64 requests and captures decode graphs with
+`--cuda-graph-max-bs-decode 64`. The number of concurrent full-context requests depends
+on the available KV cache. The forked rollout workers disable expandable segments for
+SGLang's memory saver.
 
 ## Runtime
 
@@ -28,12 +29,11 @@ repository's default dependency lock.
 
 Each patch in `runtime/` targets one upstream revision.
 
-| Patch                        | Runtime source                                                                                           | Purpose                                                                                    |
-| ---------------------------- | -------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------ |
-| `sglang-b69214f3.patch`      | [SGLang b69214f3](https://github.com/sgl-project/sglang/commit/b69214f35e86050e9e7663fefb0836c2b630b323) | Accept AReaL's `--cuda-graph-max-bs` as the decode graph cap.                              |
-| `awex-aeec8a8.patch`         | [AWEX aeec8a8](https://github.com/inclusionAI/awex/commit/aeec8a87c2ad113fa78cfadef22f33b0a0f5224f)      | Map canonical routed-expert gate and up weights to the `[up, gate]` CUTLASS storage views. |
-| `mcore-bridge-1.7.2.patch`   | [MCore Bridge 1.7.2](https://pypi.org/project/mcore-bridge/1.7.2/)                                       | Use one compact QSA path for the packed CP1 actor and route packed GDN through FlashQLA.   |
-| `megatron-core-0.19.0.patch` | [Megatron Core 0.19.0](https://pypi.org/project/megatron-core/0.19.0/)                                   | Keep the MoE dispatcher from retaining the routing-probability graph after dispatch.       |
+| Patch                        | Runtime source                                                                                      | Purpose                                                                                    |
+| ---------------------------- | --------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------ |
+| `awex-aeec8a8.patch`         | [AWEX aeec8a8](https://github.com/inclusionAI/awex/commit/aeec8a87c2ad113fa78cfadef22f33b0a0f5224f) | Map canonical routed-expert gate and up weights to the `[up, gate]` CUTLASS storage views. |
+| `mcore-bridge-1.7.2.patch`   | [MCore Bridge 1.7.2](https://pypi.org/project/mcore-bridge/1.7.2/)                                  | Use one compact QSA path for the packed CP1 actor and route packed GDN through FlashQLA.   |
+| `megatron-core-0.19.0.patch` | [Megatron Core 0.19.0](https://pypi.org/project/megatron-core/0.19.0/)                              | Keep the MoE dispatcher from retaining the routing-probability graph after dispatch.       |
 
 Apply each patch from the referenced source root, or from the root where the matching
 wheels were unpacked for the two training packages. Use `git apply --check` followed by
@@ -54,9 +54,9 @@ state contract already implemented by AReaL.
   QSA and packed GDN enabled.
 
 - For prompts containing literal `<image>` text alongside real images, apply the
-  independent image patch from the SGLang `b69214f3` source root. It works with or
-  without the decode graph patch. The placeholder tests run on CPU against the installed
-  patched SGLang.
+  independent image patch from the
+  [SGLang b69214f3 source root](https://github.com/sgl-project/sglang/commit/b69214f35e86050e9e7663fefb0836c2b630b323).
+  The placeholder tests run on CPU against the installed patched SGLang.
 
   ```bash
   git apply /path/to/runtime/sglang-b69214f3-image.patch

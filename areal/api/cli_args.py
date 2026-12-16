@@ -2857,6 +2857,15 @@ class SGLangConfig:
     enable_torch_compile: bool = False
     torch_compile_max_bs: int = 32
     cuda_graph_max_bs: int | None = None
+    cuda_graph_max_bs_decode: int | None = field(
+        default=None,
+        kw_only=True,
+        metadata={
+            "help": "Maximum batch size for decode CUDA graphs on SGLang runtimes "
+            "with separate decode and prefill limits. Set only one of "
+            "cuda_graph_max_bs_decode and cuda_graph_max_bs."
+        },
+    )
     cuda_graph_bs: list[int] | None = None
     torchao_config: str = ""
     fp8_gemm_runner_backend: str | None = field(
@@ -3067,6 +3076,12 @@ class SGLangConfig:
             )
         # Map "all-linear" to "all"
         args: dict = conf_as_dict(sglang_config)
+        if args.get("cuda_graph_max_bs_decode") is None:
+            args.pop("cuda_graph_max_bs_decode", None)
+        elif args.get("cuda_graph_max_bs") is not None:
+            raise ValueError(
+                "Set only one of cuda_graph_max_bs and cuda_graph_max_bs_decode"
+            )
         if sglang_config.fp8_gemm_runner_backend is None:
             args.pop("fp8_gemm_runner_backend")
         if sglang_config.moe_runner_backend is None:
