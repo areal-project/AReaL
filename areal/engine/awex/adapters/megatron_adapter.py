@@ -33,6 +33,7 @@ from areal.engine.awex.dte.delta_config import (
     validate_dte_world_size,
 )
 from areal.engine.awex.dte.delta_detect import AdamWInversionDetector
+from areal.engine.awex.memory_trace import trace_memory
 from areal.engine.awex.transport.dtype import align_send_ops_to_recv_dtype
 from areal.engine.awex.transport.metadata import (
     awex_wu_use_group,
@@ -825,7 +826,9 @@ class AwexMegatronAdapter(AwexTrainingAdapter):
             )
 
         torch.cuda.ipc_collect()
+        trace_memory("actor", "before_publish")
         self._prepare_residency_for_publish()
+        trace_memory("actor", "grads_released")
 
         self._lazy_initialize_legacy_colocate()
         parameters = self.get_local_shard_parameters()
@@ -859,9 +862,11 @@ class AwexMegatronAdapter(AwexTrainingAdapter):
         gc.collect()
         torch.cuda.empty_cache()
 
+        trace_memory("actor", "ipc_packed")
         self.release_memory(tags=["weights"])
 
         assert self._legacy_ip_address is not None
+        trace_memory("actor", "weights_released")
         assert self._legacy_physical_gpu_id is not None
         assert self._legacy_logical_train_rank is not None
         assert self._rank_info is not None
@@ -918,12 +923,14 @@ class AwexMegatronAdapter(AwexTrainingAdapter):
 
         # The reader has acknowledged and closed its mapping. Free the packed
         # tensors before signaling write_finished for the remaining lifecycle.
+        trace_memory("actor", "before_ipc_cleanup")
         self._pending_ipc_export = None
         del group_tensors, group_shared
         gc.collect()
         torch.cuda.ipc_collect()
         torch.cuda.empty_cache()
 
+        trace_memory("actor", "ipc_released")
         write_finished_key = f"write_finished{key_suffix}"
         self._legacy_meta_server_client.put_object(write_finished_key, True)
         logger.info("Legacy colocate weight update completed: version=%d", version)
@@ -1060,6 +1067,7 @@ class AwexMegatronAdapter(AwexTrainingAdapter):
         """Free optimizer/grad memory before making weights resident."""
         weights_were_offloaded = self._residency.is_released("weights")
         self._residency.release_memory(tags=["optimizer"])
+        trace_memory("actor", "optimizer_released")
         self._residency.release_grad_memory()
         if weights_were_offloaded:
             self._residency.resume_memory(tags=["weights"])

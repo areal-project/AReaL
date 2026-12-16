@@ -37,6 +37,7 @@ from typing import Any
 
 from areal.engine.awex.frozen_draft import FrozenDraftState, get_draft_model
 from areal.engine.awex.memory_saver import patch_tms_hook_mode
+from areal.engine.awex.memory_trace import trace_memory
 from areal.engine.awex.metadata import serialize_metadata_gc
 from areal.engine.awex.parallel import resolve_scheduler_parallel_attr
 
@@ -410,7 +411,11 @@ class AwexSchedulerPlugin:
                             frozen_draft.tensor_count,
                             frozen_draft.nbytes,
                         )
-                return original_release(filtered, *args, **kwargs)
+                tags = getattr(filtered, "tags", None)
+                trace_memory("rollout", f"before_release_{tags}")
+                result = original_release(filtered, *args, **kwargs)
+                trace_memory("rollout", f"after_release_{tags}")
+                return result
 
         def _resume(request: Any, *args: Any, **kwargs: Any) -> Any:
             filtered = _filtered_request(request, release=False)
@@ -420,7 +425,10 @@ class AwexSchedulerPlugin:
                 )
 
                 return ResumeMemoryOccupationReqOutput()
+            tags = getattr(filtered, "tags", None)
+            trace_memory("rollout", f"before_resume_{tags}")
             result = original_resume(filtered, *args, **kwargs)
+            trace_memory("rollout", f"after_resume_{tags}")
             if _includes_weights(filtered) and frozen_draft is not None:
                 frozen_draft.restore()
                 logger.info("[AWEX] restored frozen draft weights and buffers")
@@ -1182,6 +1190,7 @@ def register_awex_plugin() -> None:
         )
         try:
             plugin.bind()
+            trace_memory("rollout", "scheduler_bound")
             _patch_execute_task_in_model_worker(self, plugin)
         except BaseException:
             logger.exception("[AWEX] Scheduler.__init__ AWEX bind failed")
