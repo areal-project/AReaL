@@ -10,11 +10,6 @@ from transformers import AutoConfig, AutoModelForCausalLM
 
 pytest.importorskip("transformers", minversion="5.2.0")
 
-from tests.experimental.archon.utils import MOE_MODEL_PATHS, setup_environment
-
-from areal.experimental.models.archon import get_model_spec, is_supported_model
-from areal.infra.platforms import current_platform
-
 pytestmark = pytest.mark.skipif(
     not torch.cuda.is_available(), reason="CUDA not available"
 )
@@ -127,8 +122,56 @@ def _capture_archon(
     return out, handles
 
 
+@pytest.mark.parametrize("router_dtype", [None, torch.float32])
+@torch.no_grad()
+def test_qwen3_5_moe_router_matches_hf(router_dtype: torch.dtype | None) -> None:
+    """Verify the selected experts and their weights without a model download."""
+    from transformers.models.qwen3_5_moe.configuration_qwen3_5_moe import (
+        Qwen3_5MoeTextConfig,
+    )
+    from transformers.models.qwen3_5_moe.modeling_qwen3_5_moe import (
+        Qwen3_5MoeTopKRouter,
+    )
+
+    from areal.experimental.models.archon.moe import MoE
+    from areal.experimental.models.archon.qwen3_5.model.args import Qwen3_5ModelArgs
+
+    config = Qwen3_5MoeTextConfig(
+        hidden_size=16, num_experts=4, num_experts_per_tok=2, moe_intermediate_size=16
+    )
+    args = Qwen3_5ModelArgs.from_hf_config(config, router_dtype=router_dtype)
+    assert args.moe_args is not None
+    router = MoE(args.moe_args, args.dim, args.moe_inter_dim).router.to(
+        device="cuda", dtype=torch.bfloat16
+    )
+    reference = Qwen3_5MoeTopKRouter(config).cuda()
+    reference.weight.zero_()
+    reference.weight[:, 0] = torch.arange(config.num_experts, device="cuda")
+    router.gate.weight.copy_(reference.weight)
+    x = torch.ones(2, args.dim, device="cuda", dtype=torch.bfloat16)
+    x[1, 0] = -1
+
+    _, expected, experts = reference(x.float())
+    scores, indices, _ = router(x)
+    assert router.gate(x).dtype == (router_dtype or x.dtype)
+
+    # The two top-k implementations may return experts in different orders.
+    zeros = expected.new_zeros((x.size(0), config.num_experts))
+    torch.testing.assert_close(
+        zeros.scatter(1, indices, scores),
+        zeros.scatter(1, experts, expected),
+        rtol=1e-5,
+        atol=1e-6,
+    )
+
+
 @pytest.mark.slow
 def test_hf_parity_qwen3_5_moe() -> None:
+    from tests.experimental.archon.utils import MOE_MODEL_PATHS, setup_environment
+
+    from areal.experimental.models.archon import get_model_spec, is_supported_model
+    from areal.infra.platforms import current_platform
+
     setup_environment()
 
     model_path = MOE_MODEL_PATHS.get(MODEL_KEY)
