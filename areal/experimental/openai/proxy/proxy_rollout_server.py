@@ -16,7 +16,6 @@ from collections.abc import AsyncGenerator, Iterable, Mapping
 from contextlib import nullcontext
 from typing import TYPE_CHECKING, Any
 
-import aiohttp
 import uvicorn
 from anthropic.types.message import Message
 from fastapi import BackgroundTasks, Depends, FastAPI, HTTPException, Request
@@ -39,11 +38,13 @@ from areal.experimental.openai.tool_call_parser import InvalidToolCallError
 from areal.experimental.openai.types import InteractionWithTokenLogpReward
 from areal.infra.processor_cache import ProcessorCacheRegistry
 from areal.infra.rpc.serialization import deserialize_value, serialize_value
+from areal.infra.utils.http import (
+    context_length_error_message as _backend_context_length_message,
+)
 from areal.infra.utils.http import validate_admin_api_key
 from areal.utils import name_resolve, names, seeding, stats_tracker
 from areal.utils.dynamic_import import import_from_string
 from areal.utils.errors import ModelExecutionTimeoutError
-from areal.utils.generation_context import backend_context_length_message
 from areal.utils.hf_utils import load_hf_processor_and_tokenizer
 from areal.utils.logging import getLogger
 from areal.utils.network import find_free_ports, gethostip
@@ -1097,23 +1098,6 @@ def _prepare_request_messages(messages: Any) -> Any:
             return message_list
         normalized.append(_materialize_iterables(message))
     return _preprocess_messages(normalized)
-
-
-def _backend_context_length_message(error: Exception) -> str | None:
-    """Recognize a bounded backend length rejection without model attribution."""
-    seen: set[int] = set()
-    cause: BaseException | None = error
-    while cause is not None and id(cause) not in seen:
-        seen.add(id(cause))
-        if isinstance(cause, aiohttp.ClientResponseError):
-            # arequest_with_retry retains the bounded response body on the
-            # chained HTTP error. Do not classify arbitrary outer error text.
-            _, separator, body = cause.message.partition("Response body: ")
-            if not separator:
-                return None
-            return backend_context_length_message(cause.status, body)
-        cause = cause.__cause__
-    return None
 
 
 async def _call_client_create(

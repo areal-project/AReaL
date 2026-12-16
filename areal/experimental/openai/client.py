@@ -69,6 +69,7 @@ from areal.experimental.openai.tool_call_parser import (
 )
 from areal.experimental.openai.types import InteractionWithTokenLogpReward
 from areal.infra.processor_cache import ProcessorCallCache
+from areal.infra.utils.http import context_length_error_message
 from areal.utils import logging
 from areal.utils.errors import ContextLengthExceededError
 from areal.utils.generation_context import GenerationLimits
@@ -821,6 +822,21 @@ def _prepare_generation_budget(
     return total, total - prompt_len
 
 
+async def _generate_for_interaction(
+    engine: TRolloutEngine,
+    request: ModelRequest,
+    cache: dict[str, InteractionWithTokenLogpReward] | None,
+    interaction_id: str,
+) -> ModelResponse:
+    """Remove only this pending turn if the server enforces a smaller window."""
+    try:
+        return await engine.agenerate(request)
+    except Exception as exc:
+        if cache is not None and context_length_error_message(exc) is not None:
+            cache.pop(interaction_id, None)
+        raise
+
+
 def _parse_tool_call_arguments(messages: list[dict]) -> list[dict]:
     """Return a new message list with tool_call arguments parsed from JSON strings
     to dicts. Some chat templates (e.g. GLM-5.1) iterate over arguments with
@@ -1479,7 +1495,9 @@ class AsyncCompletionsWithReward(BaseAsyncCompletions):
         )
 
         # Call inference engine
-        response = await self.engine.agenerate(model_request)
+        response = await _generate_for_interaction(
+            self.engine, model_request, cache, completion_id
+        )
         output_text = self.tokenizer.decode(response.output_tokens_without_stop)
         reasoning_prefilled = (
             not self.tool_call_parser_allow_recovery
@@ -1962,7 +1980,9 @@ class AsyncResponsesWithReward(BaseAsyncResponses):
         )
 
         # Call inference engine
-        engine_resp = await self.engine.agenerate(model_request)
+        engine_resp = await _generate_for_interaction(
+            self.engine, model_request, cache, resp_id
+        )
         output_text = self.tokenizer.decode(engine_resp.output_tokens_without_stop)
         reasoning_prefilled = (
             not self.tool_call_parser_allow_recovery
