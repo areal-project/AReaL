@@ -57,6 +57,7 @@ from areal.api.loss import (
     is_named_loss_normalizer,
 )
 from areal.engine.awex.dte.delta_config import DTERuntimeConfig
+from areal.engine.awex.memory_trace import trace_memory
 from areal.engine.core import (
     aggregate_eval_losses,
     compute_microbatch_loss_weight,
@@ -1364,6 +1365,7 @@ class MegatronEngine(TrainEngine):
                     "AWEX weight update requested before adapter initialization"
                 )
             self._awex_adapter.execute_legacy_colocate_weight_update(meta.version or 0)
+            trace_memory("actor", "writer_returned")
             # Do NOT flip is_offload here: residency tracks released memory,
             # and the trainer onloads explicitly
             # at the next train phase. Marking is_offload would make every
@@ -2408,6 +2410,7 @@ class MegatronEngine(TrainEngine):
         self._ensure_ready()
         if self._weight_residency is not None:
             self._weight_residency.ensure_grad_buffers()
+        trace_memory("actor", "before_train")
         input_batched, _ = self._normalize_batch_input(input_)
         with record_training_batch(self, input_batched, self.hf_config):
             self.optimizer_zero_grad()
@@ -2714,6 +2717,7 @@ class MegatronEngine(TrainEngine):
                 group=mpu.get_pipeline_model_parallel_group(),
             )
             data.update(data_list[0])
+        trace_memory("actor", "stats_exported")
         return data
 
     def init_awex_adapter(self, meta_server_addr: str | None = None) -> None:
@@ -2753,6 +2757,7 @@ class MegatronEngine(TrainEngine):
 
     def _log_weight_residency_stats(self, phase: str) -> None:
         """Log per-rank CUDA residency for persistent/AWEX flat buffers."""
+        trace_memory("actor", phase)
         stats = self.get_device_stats()
         rank = dist.get_rank(self.cpu_group)
         self.logger.info(

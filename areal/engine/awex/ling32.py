@@ -9,6 +9,41 @@ import torch
 ARCH = "BailingMoeV3VLForConditionalGeneration"
 
 
+def rebuild_mla_weights(model: torch.nn.Module) -> None:
+    """Give Ling post_load_weights the block scales of the updated FP8 weights."""
+    # Unlike initial loading, AWEX has already requantized for DeepGEMM.
+    # Decode the actual runtime scales, since requantization rounds wire scales.
+    packed = []
+    try:
+        for name, proj in model.named_modules():
+            if name.rsplit(".", 1)[-1] != "kv_b_proj":
+                continue
+            scale = getattr(proj, "weight_scale_inv", None)
+            if scale is None or scale.dtype != torch.int32:
+                continue
+            from sglang.srt.layers.quantization.fp8_utils import (
+                _unpack_ue8m0_scale_for_triton,
+            )
+
+            # A packed [N, 1] view can be contiguous with stride(-1) == N.
+            # The unpacker reinterprets bytes and needs a unit last stride.
+            source = (
+                scale
+                if scale.stride(-1) == 1
+                else scale.clone(memory_format=torch.contiguous_format)
+            )
+            grid = _unpack_ue8m0_scale_for_triton(
+                source, proj.weight.shape, model.quant_config.weight_block_size
+            )
+            packed.append((proj, scale))
+            proj.weight_scale_inv = torch.nn.Parameter(grid, requires_grad=False)
+        # SGLang copies into existing w_kc/w_vc buffers used by CUDA graphs.
+        model.post_load_weights()
+    finally:
+        for proj, scale in packed:
+            proj.weight_scale_inv = scale
+
+
 def _expert_weight(name):
     return ".experts." in name or ".shared_experts." in name
 
