@@ -73,8 +73,10 @@ from areal.utils import logging
 from areal.utils.hf_utils import apply_chat_template
 from areal.utils.qwen_vl_image import (
     prepare_sglang_qwen_images,
+    qwen_image_processor_defaults,
     sglang_image_alignment_enabled,
     sglang_qwen_image_kwargs,
+    with_qwen_image_feature_cache,
 )
 
 if TYPE_CHECKING:
@@ -194,6 +196,7 @@ def _process_multimodal_prompt(
     chat_template_kwargs: dict[str, Any],
     *,
     align_sglang_images: bool = False,
+    image_pixel_bounds: dict[str, int] | None = None,
     processor_cache: ProcessorCallCache | None = None,
 ) -> _PreparedPrompt:
     """Build prompt tokens and vision tensors from inline base64 images only.
@@ -208,7 +211,11 @@ def _process_multimodal_prompt(
     from PIL import Image
     from transformers.image_utils import load_image
 
-    image_kwargs = sglang_qwen_image_kwargs(processor) if align_sglang_images else None
+    image_kwargs = (
+        sglang_qwen_image_kwargs(processor, pixel_bounds=image_pixel_bounds)
+        if align_sglang_images
+        else None
+    )
 
     def decode_image(encoded_image: str):
         match = _DATA_URI_RE.match(encoded_image)
@@ -243,6 +250,7 @@ def _process_multimodal_prompt(
             [lambda encoded=encoded: decode_image(encoded) for encoded in image_data],
             cache=processor_cache,
             image_keys=image_data,
+            pixel_bounds=image_pixel_bounds,
         )
         if aligned_images is None:
             images = [decode_image(encoded) for encoded in image_data]
@@ -269,6 +277,10 @@ def _process_multimodal_prompt(
     text_processor, prompt_text, restore_ids = protect_vision_tokens(
         processor, tokenizer, messages, tools, chat_template_kwargs, prompt_text
     )
+    if wire_image_data is not None:
+        text_processor = with_qwen_image_feature_cache(
+            text_processor, wire_image_data, processor_cache
+        )
     processed = text_processor(
         text=[prompt_text],
         images=images,
@@ -917,6 +929,7 @@ async def _prepare_prompt(
     require_multimodal_processor: bool = False,
     processor_cache: ProcessorCallCache | None = None,
     align_sglang_images: bool = False,
+    image_pixel_bounds: dict[str, int] | None = None,
 ) -> _PreparedPrompt:
     """Prepare text or multimodal prompt data for one agent interaction."""
     chat_template_kwargs = extra_body.get("chat_template_kwargs", {})
@@ -940,6 +953,7 @@ async def _prepare_prompt(
                 tools,
                 chat_template_kwargs,
                 align_sglang_images=align_sglang_images,
+                image_pixel_bounds=image_pixel_bounds,
                 processor_cache=processor_cache,
             )
             if processor_cache is not None:
@@ -955,12 +969,18 @@ async def _prepare_prompt(
                 "openai_multimodal",
                 align_sglang_images,
                 (
+                    image_pixel_bounds,
                     os.environ.get("SGLANG_VLM_QWEN_LIMIT_PIXEL", "false"),
                     os.environ.get("SGLANG_RESIZE_RESAMPLE", ""),
                 )
                 if align_sglang_images
                 else None,
                 id(processor),
+                qwen_image_processor_defaults(
+                    getattr(processor, "image_processor", None)
+                )
+                if align_sglang_images
+                else None,
                 id(tokenizer),
                 tokenizer_messages,
                 image_data,
@@ -1313,6 +1333,7 @@ class AsyncCompletionsWithReward(BaseAsyncCompletions):
             require_multimodal_processor=self.require_multimodal_processor,
             processor_cache=processor_cache,
             align_sglang_images=_is_sglang_backend(self.engine),
+            image_pixel_bounds=getattr(self.engine, "image_pixel_bounds", None),
         )
         prompt_token_ids = prepared_prompt.input_ids
         if interaction is not None and self.processor is not None:
@@ -1852,6 +1873,7 @@ class AsyncResponsesWithReward(BaseAsyncResponses):
             require_multimodal_processor=self.require_multimodal_processor,
             processor_cache=processor_cache,
             align_sglang_images=_is_sglang_backend(self.engine),
+            image_pixel_bounds=getattr(self.engine, "image_pixel_bounds", None),
         )
         prompt_token_ids = prepared_prompt.input_ids
         if self.processor is not None:
@@ -2013,7 +2035,10 @@ class AsyncResponsesWithReward(BaseAsyncResponses):
 
         usage = ResponseUsage(
             input_tokens=len(engine_resp.input_tokens),
-            input_tokens_details=InputTokensDetails(cached_tokens=0),
+            # cache_write_tokens is required from openai 2.5x; older SDKs keep it as an extra field.
+            input_tokens_details=InputTokensDetails(
+                cached_tokens=0, cache_write_tokens=0
+            ),
             output_tokens=len(engine_resp.output_tokens),
             output_tokens_details=OutputTokensDetails(
                 reasoning_tokens=reasoning_token_count

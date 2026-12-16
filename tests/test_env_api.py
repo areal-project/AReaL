@@ -357,3 +357,65 @@ async def test_proxy_workflow_legacy_float_agent_remains_compatible(monkeypatch)
     assert result is not None
     assert client.last_reward == 0.5
     assert result["completion-1"].reward == 0.5
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "result,system_error,overflow,invalid,probe",
+    [
+        (EpisodeOutcome(status="env_error"), False, False, False, True),
+        (EpisodeOutcome(status="env_error"), True, False, False, False),
+        (EpisodeOutcome(reward=1.0), True, False, False, False),
+        (1.0, True, False, False, False),
+        (1.0, True, True, False, False),
+        (1.0, True, False, True, False),
+        (OSError("environment"), False, False, False, True),
+        (OSError("proxy transport"), True, False, False, False),
+    ],
+)
+async def test_failed_slot_routes_only_environment_errors_to_recovery(
+    monkeypatch, result, system_error, overflow, invalid, probe
+):
+    from unittest.mock import Mock
+
+    from areal.infra.group_recovery import GroupRecoveryPolicy
+
+    client = _FakeProxyClient(
+        system_error=system_error, context_overflow=overflow, invalid_tool_json=invalid
+    )
+    client.export_interactions = AsyncMock()
+    _patch_proxy_workflow(monkeypatch, client)
+    backend = _StubBackend()
+    backend.group_recovery = Mock(spec=GroupRecoveryPolicy)
+    workflow = OpenAIProxyWorkflow(
+        mode="inline", agent=backend, proxy_addr="http://proxy.local"
+    )
+    monkeypatch.setattr(workflow, "_grant_capacity", AsyncMock())
+    run_agent = (
+        AsyncMock(side_effect=result)
+        if isinstance(result, Exception)
+        else AsyncMock(return_value=result)
+    )
+    monkeypatch.setattr(workflow, "_run_agent", run_agent)
+    data = {"task_id": "test"}
+    stats_tracker.export_all(reset=True)
+    try:
+        assert await workflow.arun_episode(None, data) is None
+        metrics = stats_tracker.export_all(reset=True)
+        if probe:
+            backend.group_recovery.handle_slot_failure.assert_awaited_once_with(
+                result if isinstance(result, Exception) else None, data
+            )
+        else:
+            backend.group_recovery.handle_slot_failure.assert_not_awaited()
+        if system_error:
+            for name, value in (
+                ("proxy_system_error", True),
+                ("context_overflow", overflow),
+                ("invalid_tool_json", invalid),
+            ):
+                assert metrics[f"rollout/{name}"] == float(value)
+        client.export_interactions.assert_not_awaited()
+        assert client.last_reward is None
+    finally:
+        stats_tracker.export_all(reset=True)

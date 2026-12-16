@@ -17,11 +17,12 @@ import torch
 from areal.api import RolloutWorkflow
 from areal.api.env_api import EpisodeOutcome, ProxyEndpoint
 from areal.infra import workflow_context
+from areal.infra.group_recovery import group_recovery_for
 from areal.utils import logging, stats_tracker
 from areal.utils.perf_tracer import session_context, trace_session
 from areal.utils.stats_tracker import DistributedStatsTracker, ReduceType
 
-from .client_session import OpenAIProxyClient, post_json
+from .client_session import OpenAIProxyClient, post_json_with_retry
 from .server import (
     DEFAULT_ADMIN_API_KEY,
     GRANT_CAPACITY_PATHNAME,
@@ -41,6 +42,8 @@ from ..types import configure_r3_interactions
 
 logger = logging.getLogger("OpenAIProxyWorkflow")
 
+
+_GROUP_FINALIZE_TIMEOUT_SECONDS = 15
 
 HARNESS_OUTCOME_METRIC_CODES = frozenset(
     {
@@ -185,6 +188,7 @@ class OpenAIProxyWorkflow(RolloutWorkflow):
 
         self.mode = mode
         self.agent = agent
+        self.group_recovery = group_recovery_for(agent)
         self.proxy_addr = proxy_addr
         self._admin_api_key = admin_api_key
         self.discount = discount
@@ -194,6 +198,12 @@ class OpenAIProxyWorkflow(RolloutWorkflow):
         self._shared_tensor_resolver = SharedTensorResolver()
         self.r3_num_moe_layers = r3_num_moe_layers
         self.r3_topk = r3_topk
+
+    @property
+    def supports_group_pruning(self) -> bool:
+        # Online sessions belong to external callers. A running process-pool
+        # agent also outlives cancellation of its local waiter.
+        return self.mode == "inline"
 
     def _configure_r3_interactions(
         self,
@@ -426,9 +436,17 @@ class OpenAIProxyWorkflow(RolloutWorkflow):
     def _processor_cache_group_id(
         self, context: workflow_context.WorkflowContext
     ) -> str | None:
-        if self.mode == "online" or context.group_size <= 1 or context.task_id is None:
+        if self.mode == "online":
             return None
         scope = "eval" if context.is_eval else "train"
+        if context.attempt_id and context.task_id is not None:
+            return f"attempt:{scope}:{context.task_id}:{context.attempt_id}"
+        if context.group_size <= 1:
+            return None
+        if context.group_execution_id is not None:
+            return context.group_execution_id
+        if context.task_id is None:
+            return None
         return f"{scope}:{context.task_id}"
 
     async def _afinalize_processor_cache_group(
@@ -439,16 +457,41 @@ class OpenAIProxyWorkflow(RolloutWorkflow):
         if group_id is None:
             return
 
-        http_session = await workflow_context.get_aiohttp_session()
-        try:
-            await post_json(
-                http_session,
-                url=(f"{self.proxy_addr}/{RL_END_PROCESSOR_CACHE_GROUP_PATHNAME}"),
-                payload=ProcessorCacheGroupRequest(group_id=group_id),
-                headers={"Authorization": f"Bearer {self._admin_api_key}"},
-            )
-        finally:
-            self._shared_tensor_resolver.discard(group_id)
+        async def finalize() -> None:
+            try:
+                async with asyncio.timeout(_GROUP_FINALIZE_TIMEOUT_SECONDS):
+                    http_session = await workflow_context.get_aiohttp_session()
+                    await post_json_with_retry(
+                        http_session,
+                        url=f"{self.proxy_addr}/{RL_END_PROCESSOR_CACHE_GROUP_PATHNAME}",
+                        payload=ProcessorCacheGroupRequest(
+                            group_id=group_id,
+                            discard_sessions=context.group_execution_id is not None,
+                            retire_sessions=context.attempt_id is not None,
+                        ),
+                        headers={"Authorization": f"Bearer {self._admin_api_key}"},
+                    )
+            finally:
+                self._shared_tensor_resolver.discard(group_id)
+
+        cleanup = asyncio.create_task(finalize())
+        interrupted = None
+        while not cleanup.done():
+            try:
+                # Wait for completion without forwarding cancellation or raising
+                # the cleanup error before we know the caller's disposition.
+                await asyncio.wait({cleanup})
+            except asyncio.CancelledError as exc:
+                interrupted = exc
+
+        if interrupted is not None:
+            error = None if cleanup.cancelled() else cleanup.exception()
+            if error is not None:
+                logger.warning(
+                    "Failed to finalize cancelled rollout group %s: %s", group_id, error
+                )
+            raise interrupted from error
+        cleanup.result()
 
     def _set_individual_rollout_reward(
         self, interactions: dict[str, InteractionWithTokenLogpReward]
@@ -557,6 +600,16 @@ class OpenAIProxyWorkflow(RolloutWorkflow):
                     num_turns,
                 )
 
+    @staticmethod
+    async def _assign_rewards(proxy_client, rewards):
+        if isinstance(rewards, dict):
+            for completion_id, reward in rewards.items():
+                await proxy_client.set_reward(completion_id, reward)
+        elif isinstance(rewards, float):
+            await proxy_client.set_last_reward(rewards)
+        else:
+            raise ValueError(f"Invalid reward type: {type(rewards)}")
+
     @session_context()
     async def arun_episode(
         self, engine: TRolloutEngine, data: dict[str, Any]
@@ -565,11 +618,15 @@ class OpenAIProxyWorkflow(RolloutWorkflow):
         task_id = context.task_id
         # Qualify the proxy session with the group sample index so each group
         # member owns a distinct, run-stable session namespace.
-        proxy_task_id = (
+        sampling_seed_identity = (
             f"{task_id}:{context.sample_idx}"
             if context.sample_idx is not None
             else str(task_id)
         )
+        # Retries need fresh session IDs but must replay the same sampling stream.
+        proxy_task_id = sampling_seed_identity
+        if context.attempt_id:
+            proxy_task_id = f"{sampling_seed_identity}:{context.attempt_id}"
         processor_cache_group_id = self._processor_cache_group_id(context)
 
         http_session = await workflow_context.get_aiohttp_session()
@@ -638,6 +695,7 @@ class OpenAIProxyWorkflow(RolloutWorkflow):
             processor_cache_group_size=context.group_size,
             shared_tensor_resolver=self._shared_tensor_resolver,
             metadata=await self._get_agent_session_metadata(data),
+            sampling_seed_identity=sampling_seed_identity,
         )
         agent_error: Exception | None = None
         episode_outcome: EpisodeOutcome | None = None
@@ -660,30 +718,26 @@ class OpenAIProxyWorkflow(RolloutWorkflow):
                         rewards = episode_outcome.reward
                 else:
                     rewards = raw_result
-
-                # Assign rewards back according to user code output
-                if episode_outcome is not None and episode_outcome.status != "ok":
-                    pass
-                elif isinstance(rewards, dict):
-                    for completion_id, reward in rewards.items():
-                        await proxy_client.set_reward(completion_id, reward)
-                elif isinstance(rewards, float):
-                    await proxy_client.set_last_reward(rewards)
-                else:
-                    raise ValueError(f"Invalid reward type: {type(rewards)}")
+                if self.group_recovery is None and (
+                    episode_outcome is None or episode_outcome.status == "ok"
+                ):
+                    await self._assign_rewards(proxy_client, rewards)
 
         invalid_tool_json = bool(getattr(proxy_client, "invalid_tool_json", False))
         model_execution_timeout = bool(
             getattr(proxy_client, "model_execution_timeout", False)
         )
-        if episode_outcome is not None and (
-            episode_outcome.status == "env_error" or proxy_client.system_error
+        env_error = (
+            episode_outcome is not None and episode_outcome.status == "env_error"
+        )
+        if env_error or (
+            proxy_client.system_error
+            and (episode_outcome is not None or self.group_recovery is not None)
         ):
             logger.warning(
-                "Env episode rejected with status=%s, reason=%s, "
-                "proxy_system_error=%s.",
-                episode_outcome.status,
-                episode_outcome.reason,
+                "Rejecting rollout slot: status=%s, reason=%s, proxy_system_error=%s.",
+                episode_outcome.status if episode_outcome else None,
+                episode_outcome.reason if episode_outcome else None,
                 proxy_client.system_error,
             )
             stats_tracker.get(workflow_context.stat_scope()).scalar(
@@ -691,12 +745,25 @@ class OpenAIProxyWorkflow(RolloutWorkflow):
                 invalid_tool_json=float(invalid_tool_json),
                 proxy_system_error=float(proxy_client.system_error),
             )
+            if agent_error is not None:
+                await self._call_agent_hook(
+                    "record_failure_disposition",
+                    data,
+                    agent_error,
+                    "system_failure_reject",
+                )
             self._record_episode_outcome_metrics(episode_outcome)
             await self._call_agent_hook(
                 "persist_episode_result",
                 data,
                 None,
             )
+            if (
+                env_error
+                and not proxy_client.system_error
+                and self.group_recovery is not None
+            ):
+                await self.group_recovery.handle_slot_failure(None, data)
             return None
 
         if (
@@ -723,6 +790,17 @@ class OpenAIProxyWorkflow(RolloutWorkflow):
                 agent_error,
                 failure_disposition,
             )
+
+        if self.group_recovery is not None:
+            if agent_error is not None and failure_disposition != "model_failure_zero":
+                await self.group_recovery.handle_slot_failure(agent_error, data)
+                return None
+            if (
+                agent_error is None
+                and (episode_outcome is None or episode_outcome.status == "ok")
+                and not (proxy_client.context_overflow or invalid_tool_json)
+            ):
+                await self._assign_rewards(proxy_client, rewards)
 
         reject_failed_sample = getattr(self.agent, "should_reject_failed_sample", None)
         if (

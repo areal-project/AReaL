@@ -7,6 +7,7 @@ import torch
 
 from areal.api.cli_args import (
     GenerationHyperparameters,
+    LossTermConfig,
     MicroBatchSpec,
     PPOActorConfig,
     RejectionSamplingConfig,
@@ -397,8 +398,9 @@ async def test_interrupted_generation_accumulates_heads_and_versions(monkeypatch
     "tis_cap,icepop_bounds", [(None, None), (2.0, None), (None, (0.5, 5.0))]
 )
 @pytest.mark.usefixtures("isolated_actor_stats_tracker")
+@pytest.mark.parametrize("named", [False, True])
 def test_actor_alignment_and_fsdp_loss_match_dense_with_padding(
-    width, tis_cap, icepop_bounds
+    width, named, tis_cap, icepop_bounds
 ):
     """Exercise real actor alignment and FSDP loss hooks without mocking DTensor."""
     from functools import partial
@@ -423,6 +425,7 @@ def test_actor_alignment_and_fsdp_loss_match_dense_with_padding(
         recompute_logprob=False,
         kl_ctl=0,
         mb_spec=MicroBatchSpec(n_mbs=2),
+        losses={"policy": LossTermConfig(implementation="policy")} if named else {},
     )
     actor = PPOActor(config, SimpleNamespace())
     raw = []
@@ -452,7 +455,24 @@ def test_actor_alignment_and_fsdp_loss_match_dense_with_padding(
             atol=0,
             rtol=0,
         )
-    batch, _ = concat_batch(aligned)
+    batch, meta = concat_batch(aligned)
+    if named:
+        prepared = actor.actor_loss.prepare(batch, meta.traj_group_sizes)
+        (loss_step,) = prepared.for_steps([batch])
+        loss_fn, loss_weight_fn = loss_step, loss_step.loss_weight
+    else:
+        loss_fn = partial(
+            grpo_loss_fn,
+            eps_clip=0.2,
+            eps_clip_higher=None,
+            c_clip=None,
+            use_score_centering=True,
+            rejection_sampling=rejection,
+        )
+
+        def loss_weight_fn(data):
+            return data["loss_mask"].count_nonzero()
+
     mbs = split_padded_tensor_dict_into_mb_list(batch, config.mb_spec)
     mbs.mbs = [pack_tensor_dict(mb) for mb in mbs.mbs]
     mbs = unsqueeze_mb_list(pad_mb_list(mbs))
@@ -494,16 +514,9 @@ def test_actor_alignment_and_fsdp_loss_match_dense_with_padding(
         loss = engine._compute_logprobs_and_loss(
             logits,
             ctx,
-            partial(
-                grpo_loss_fn,
-                eps_clip=0.2,
-                eps_clip_higher=None,
-                c_clip=None,
-                use_score_centering=True,
-                rejection_sampling=rejection,
-            ),
-            lambda data: data["loss_mask"].count_nonzero(),
-            mask.sum(),
+            loss_fn,
+            loss_weight_fn,
+            loss_weight_fn(ctx.mb_input),
         )
         loss.backward()
         expected.backward()

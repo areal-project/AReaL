@@ -39,7 +39,11 @@ from areal.utils import perf_tracer, stats_tracker
 from areal.utils.errors import ModelExecutionTimeoutError
 from areal.utils.logging import getLogger
 from areal.utils.network import find_free_ports, format_host_for_url
-from areal.utils.sglang_image import image_request_kwargs
+from areal.utils.sglang_image import (
+    MM_PLACEHOLDER_MISMATCH,
+    image_request_kwargs,
+    is_image_count_rejection,
+)
 
 logger = getLogger("SGLangRemote")
 
@@ -106,6 +110,8 @@ def _resolve_colocated_base_gpu_id(
 class SGLangBackend:
     """SGLang-specific backend implementation for remote inference."""
 
+    request_id_field = "rid"
+
     def __init__(self) -> None:
         self._readiness_endpoint = "/health"
 
@@ -131,7 +137,7 @@ class SGLangBackend:
 
     @staticmethod
     def is_generation_rejection(status: int, error_body: str) -> bool:
-        """Recognize context validation before SGLang sends to its scheduler.
+        """Recognize input validation before SGLang sends to its scheduler.
 
         Other 400s can originate after scheduling and remain uncertain. A
         truncated or malformed error body cannot establish terminal rejection.
@@ -145,7 +151,9 @@ class SGLangBackend:
         error = payload.get("error") if isinstance(payload, dict) else None
         message = error.get("message") if isinstance(error, dict) else None
         return isinstance(message, str) and (
-            message.startswith(
+            message == MM_PLACEHOLDER_MISMATCH
+            or is_image_count_rejection(message)
+            or message.startswith(
                 "Requested token count exceeds the model's maximum context length"
             )
             or message.startswith(
@@ -736,8 +744,22 @@ class RemoteSGLangEngine(InferenceEngine):
         Configuration for the inference engine
     """
 
-    def __init__(self, config: InferenceEngineConfig):
+    def __init__(
+        self,
+        config: InferenceEngineConfig,
+        *,
+        mm_process_config: str | dict[str, Any] | None = None,
+    ):
         self.config = config
+        # SGLangConfig.build_args serializes the mapping for its CLI.
+        if isinstance(mm_process_config, str):
+            mm_process_config = json.loads(mm_process_config)
+        image = (mm_process_config or {}).get("image") or {}
+        self.image_pixel_bounds = {
+            key: image[key]
+            for key in ("min_pixels", "max_pixels")
+            if image.get(key) is not None
+        }
         # Pure composition - create internal engine with SGLang backend
         self._engine = RemoteInfEngine(config, SGLangBackend())
 

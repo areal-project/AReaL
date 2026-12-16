@@ -1,14 +1,20 @@
 # SPDX-License-Identifier: Apache-2.0
 """Preserve text-domain visual IDs using explicit real-image offsets."""
 
-from dataclasses import replace
+from copy import copy
+from typing import Any
 
 import torch
 from sglang.srt.managers.schedule_batch import MultimodalProcessorOutput
 from sglang.srt.multimodal.processors.qwen_vl import QwenVLImageProcessor
 
 from areal.engine.sglang_processors._tensor_storage import compact_mm_item_storage
-from areal.utils.sglang_image import IMAGE_SPANS_KEY, validate_image_spans
+from areal.utils.qwen_vl_image import normalize_qwen_image_config
+from areal.utils.sglang_image import (
+    IMAGE_SPANS_KEY,
+    MM_PLACEHOLDER_MISMATCH,
+    validate_image_spans,
+)
 
 
 class AReaLQwenImageProcessor(QwenVLImageProcessor):
@@ -25,6 +31,53 @@ class AReaLQwenImageProcessor(QwenVLImageProcessor):
     ]
     gpu_image_decode = False
 
+    @property
+    def image_config(self) -> dict[str, Any]:
+        return self._image_config
+
+    @image_config.setter
+    def image_config(self, config: dict[str, Any] | None) -> None:
+        # SGLang assigns this after _processor and before computing the cache
+        # fingerprint. Both preprocessing paths must see the same bounds.
+        self._image_config = normalize_qwen_image_config(
+            self._processor.image_processor, config
+        )
+
+    def resolve_image_token_counts(self, images: list) -> list[int]:
+        """Use the same pixel bounds for token expansion and image processing."""
+        config = self.image_config
+        if "min_pixels" not in config:
+            return super().resolve_image_token_counts(images)
+
+        # SGLang 0.5.20 passes image_config to the HF processor, but omits
+        # it when counting placeholders. A mismatch retokenizes sampled text.
+        # Call the patch counter directly because some HF processors update
+        # shared class defaults when passed keyword overrides.
+        processor = self._processor.image_processor
+        merge_size = config.get("merge_size") or processor.merge_size
+        counts = []
+        for image in images:
+            height, width = (
+                image.shape[-2:]
+                if isinstance(image, torch.Tensor)
+                else (image.height, image.width)
+            )
+            patches = processor.get_number_of_image_patches(height, width, config)
+            counts.append(int(patches // (merge_size**2)))
+        return counts
+
+    async def legacy_load_mm_data(self, *args, **kwargs):
+        try:
+            return await super().legacy_load_mm_data(*args, **kwargs)
+        except RuntimeError as exc:
+            # SGLang 0.5.20 wraps exhausted media iterators in RuntimeError.
+            # Its HTTP handler returns a request-scoped 400 for ValueError.
+            if isinstance(exc.__context__, StopIteration) and str(exc).startswith(
+                "An exception occurred while loading multimodal data:"
+            ):
+                raise ValueError(MM_PLACEHOLDER_MISMATCH) from None
+            raise
+
     async def process_mm_data_async(
         self, image_data, input_text, request_obj, *args, **kwargs
     ):
@@ -35,7 +88,9 @@ class AReaLQwenImageProcessor(QwenVLImageProcessor):
             native = await super().process_mm_data_async(
                 image_data, input_text, request_obj, *args, **kwargs
             )
-            return replace(native, mm_items=compact_mm_item_storage(native.mm_items))
+            result = copy(native)
+            result.mm_items = compact_mm_item_storage(native.mm_items)
+            return result
         if (
             not isinstance(input_text, list)
             or request_obj.video_data
@@ -66,14 +121,12 @@ class AReaLQwenImageProcessor(QwenVLImageProcessor):
             raise ValueError("Processed image count does not match real-image spans")
         # Keep offsets request-local: native features/grid may be cached.
         # Compact CPU views below while preserving native hashes and CUDA IPC.
-        items = [
-            replace(
-                item,
-                offsets=[tuple(span)],
-                model_specific_data=dict(item.model_specific_data),
-            )
-            for item, span in zip(native.mm_items, spans, strict=True)
-        ]
+        items = []
+        for item, span in zip(native.mm_items, spans, strict=True):
+            request_item = copy(item)
+            request_item.offsets = [tuple(span)]
+            request_item.model_specific_data = dict(item.model_specific_data)
+            items.append(request_item)
         items = compact_mm_item_storage(items)
         rope = self._compute_image_only_mrope_positions_from_offsets(
             input_len=len(input_text),
@@ -84,13 +137,12 @@ class AReaLQwenImageProcessor(QwenVLImageProcessor):
         if rope is None:
             raise ValueError("Real-image spans do not match processed image grids")
         positions, delta = rope
-        return replace(
-            native,
-            input_ids=list(input_text),
-            mm_items=items,
-            padded_input_ids=MultimodalProcessorOutput.build_padded_input_ids(
-                input_text, items
-            ),
-            mrope_positions=positions.squeeze(1),
-            mrope_position_delta=delta,
+        result = copy(native)
+        result.input_ids = list(input_text)
+        result.mm_items = items
+        result.padded_input_ids = MultimodalProcessorOutput.build_padded_input_ids(
+            input_text, items
         )
+        result.mrope_positions = positions.squeeze(1)
+        result.mrope_position_delta = delta
+        return result

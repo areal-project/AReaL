@@ -80,7 +80,8 @@ All configurations are defined in `areal/api/cli_args.py` under `PPOActorConfig`
 ### Policy-gradient Loss Aggregation (`actor.loss_aggregation`)
 
 `token_mean` averages valid tokens, `seq_mean` averages per-response token means,
-`prompt_mean` averages per-prompt token means, and `constant` divides the token-loss
+`prompt_mean` averages per-prompt token means, `turn_mean` averages per-turn token
+means using rollout `turn_ids`, and `constant` divides the token-loss
 sum by the active response count times `actor.loss_aggregation_divisor`.
 
 `prompt_mean` uses the same response-level optimizer schedule as the other
@@ -431,8 +432,10 @@ $$
 
 where $\gamma$ is `actor.discount` and $\lambda$ is the resolved per-trajectory value
 configured by `actor.gae_lambda`. The reward $r_t$ contains the outcome reward increment
-and the token-level KL penalty. EOS-terminated trajectories use zero terminal bootstrap,
-while truncated trajectories without EOS bootstrap from the final value estimate.
+and the token-level KL penalty. EOS-terminated trajectories—and truncated trajectories
+whose outcome reward is kept (`actor.mask_no_eos_with_zero=False`, the default)—use zero
+terminal bootstrap; truncated trajectories bootstrap from the final value estimate only
+when `actor.mask_no_eos_with_zero=True` masks out their terminal reward.
 
 #### Turn-level GAE
 

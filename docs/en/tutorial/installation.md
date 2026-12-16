@@ -19,12 +19,12 @@ The following hardware configuration has been extensively tested:
 | Component                |                                                                                                Version                                                                                                 |
 | ------------------------ | :----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------: |
 | Operating System         |                                                                  CentOS 7 / Ubuntu 22.04 or any system meeting the requirements below                                                                  |
-| NVIDIA Driver            |                                                                                               550.127.08                                                                                               |
-| CUDA                     |                                                                                                  12.8                                                                                                  |
+| NVIDIA Driver            |                                                ≥ 580 (CUDA 13, SGLang and vLLM); the SGLang Docker image also runs on R535–R575 via `cuda-compat-13-0`                                                 |
+| CUDA                     |                                                                                         13.0 (SGLang and vLLM)                                                                                         |
 | Git LFS                  | Required for downloading models, datasets, and AReaL code. See [installation guide](https://docs.github.com/en/repositories/working-with-files/managing-large-files/installing-git-large-file-storage) |
 | Docker                   |                                                                                                 27.5.1                                                                                                 |
 | NVIDIA Container Toolkit |                                         See [installation guide](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/install-guide.html)                                          |
-| AReaL Image              |                                   `ghcr.io/areal-project/areal-runtime:v2.1.1-sglang` (default) or `v2.1.1-vllm`. Includes runtime dependencies and Ray components.                                    |
+| AReaL Image              |                                   `ghcr.io/areal-project/areal-runtime:v2.1.2-sglang` (default) or `v2.1.2-vllm`. Includes runtime dependencies and Ray components.                                    |
 
 **Note**: This tutorial does not cover the installation of NVIDIA Drivers, CUDA, or
 shared storage mounting, as these depend on your specific node configuration and system
@@ -38,15 +38,16 @@ checkpoints and logs.
 
 ### Option 1: Docker (Recommended)
 
-We recommend using Docker with our provided image. The Dockerfile is available in the
-top-level directory of the AReaL repository.
+We recommend using Docker with our provided image. The repository root contains one
+`Dockerfile` for both images. The default variant builds SGLang 0.5.20; pass
+`--build-arg VARIANT=vllm` to build the vLLM image.
 
 ```bash
-docker pull ghcr.io/areal-project/areal-runtime:v2.1.1-sglang
+docker pull ghcr.io/areal-project/areal-runtime:v2.1.2-sglang
 docker run -it --name areal-node1 \
    --privileged --gpus all --network host \
    --shm-size 700g -v /path/to/mount:/path/to/mount \
-   ghcr.io/areal-project/areal-runtime:v2.1.1-sglang \
+   ghcr.io/areal-project/areal-runtime:v2.1.2-sglang \
    /bin/bash
 git clone https://github.com/areal-project/AReaL /path/to/mount/AReaL
 cd /path/to/mount/AReaL
@@ -54,7 +55,7 @@ uv pip install -e . --no-deps
 ```
 
 A vLLM variant of the Docker image is also available at
-`ghcr.io/areal-project/areal-runtime:v2.1.1-vllm`. Replace the image tag in the commands
+`ghcr.io/areal-project/areal-runtime:v2.1.2-vllm`. Replace the image tag in the commands
 above if you prefer vLLM as the inference backend.
 
 ### Option 2: Custom Environment Installation
@@ -103,13 +104,16 @@ virtual environment.
 
 This installs CUDA-dependent training packages (Megatron, Torch Memory Saver) plus
 **SGLang** as the default inference backend. These packages require Linux x86_64 with
-CUDA 12.x and compatible NVIDIA drivers.
+CUDA 13 and NVIDIA driver **580 or newer**: SGLang 0.5.20 uses torch 2.13 and vLLM 0.33
+uses torch 2.14, both built for CUDA 13 (`+cu130`). Only the SGLang Docker image also
+supports older R535–R575 host drivers, through `cuda-compat-13-0`.
 
 #### Using vLLM Instead of SGLang
 
 SGLang and vLLM pin mutually-incompatible `torch` / `torchao` versions, so they live in
 separate pyproject files. The default `pyproject.toml` uses SGLang; for vLLM, use
-`pyproject.vllm.toml`:
+`pyproject.vllm.toml`. It installs vLLM 0.33 with torch 2.14 built for CUDA 13
+(`+cu130`), so the host needs NVIDIA driver 580 or newer:
 
 ```bash
 cp pyproject.vllm.toml pyproject.toml
@@ -125,35 +129,38 @@ uv pip install -r pyproject.vllm.toml --extra cuda
 
 #### Flash Attention Pre-built Wheels
 
-Flash Attention v2 is included in `--extra cuda`, but PyPI only ships source
-distributions that require CUDA compilation (~30 min). To skip compilation, install a
-**pre-built wheel** before running `uv sync`.
+SGLang 0.5.20 (the default `pyproject.toml`) uses **torch 2.13 / CUDA 13** and resolves
+Flash Attention 4 (`flash-attn-4`) through the lockfile. The SGLang Docker image also
+installs pre-built Flash Attention 2 (`flash-attn` 2.8.3, omitting `flash_attn/cute` so
+`flash-attn-4` stays intact) and Flash Attention 3 (`flash-attn-3` 3.0.0) wheels from
+`mjun0812/flash-attention-prebuild-wheels` (`v0.9.47`), so `flash_attention_2`,
+`flash_attention_3`, and `flash_attention_4` all work out of the box.
 
-Flash Attention wheels are linked against a specific PyTorch version at compile time.
-SGLang (the default `pyproject.toml`) uses **torch 2.9** and vLLM
-(`pyproject.vllm.toml`) uses **torch 2.10**, so you must pick the matching wheel.
-Replace `cpXYZ` with your Python version (`cp311` for 3.11, `cp312` for 3.12).
-
-**SGLang** (default, torch 2.9):
+For a custom non-Docker SGLang install on torch 2.13 / CUDA 13, install the locked
+dependencies first and then add the pre-built FA2 / FA3 wheels with `--no-deps`:
 
 ```bash
-# Python 3.12
-uv pip install "https://github.com/mjun0812/flash-attention-prebuild-wheels/releases/download/v0.7.16/flash_attn-2.8.3+cu128torch2.9-cp312-cp312-linux_x86_64.whl"
-# Python 3.11
-# uv pip install "https://github.com/mjun0812/flash-attention-prebuild-wheels/releases/download/v0.7.16/flash_attn-2.8.3+cu128torch2.9-cp311-cp311-linux_x86_64.whl"
-
 uv sync --extra cuda
+# Python 3.12 (add FA2 and FA3 alongside locked FA4)
+uv pip install --no-deps \
+  "https://github.com/mjun0812/flash-attention-prebuild-wheels/releases/download/v0.9.47/flash_attn-2.8.3+cu130torch2.13-cp312-cp312-linux_x86_64.whl" \
+  "https://github.com/mjun0812/flash-attention-prebuild-wheels/releases/download/v0.9.47/flash_attn_3-3.0.0+cu130torch2.13gite2743ab-cp39-abi3-linux_x86_64.whl"
 ```
 
-**vLLM** (torch 2.10, requires `pyproject.vllm.toml`):
+For the separate vLLM environment, Flash Attention v2 wheels are linked against a
+specific PyTorch version at compile time. Install a matching pre-built wheel before
+`uv sync` to avoid compiling it from source. Replace `cpXYZ` with your Python version
+(`cp311` for 3.11, `cp312` for 3.12).
+
+**vLLM** (torch 2.14, CUDA 13, requires `pyproject.vllm.toml`):
 
 ```bash
 cp pyproject.vllm.toml pyproject.toml
 cp uv.vllm.lock uv.lock
 # Python 3.12
-uv pip install "https://github.com/mjun0812/flash-attention-prebuild-wheels/releases/download/v0.7.16/flash_attn-2.8.3+cu128torch2.10-cp312-cp312-linux_x86_64.whl"
+uv pip install "https://github.com/mjun0812/flash-attention-prebuild-wheels/releases/download/v0.10.0/flash_attn-2.8.3+cu130torch2.14-cp312-cp312-linux_x86_64.whl"
 # Python 3.11
-# uv pip install "https://github.com/mjun0812/flash-attention-prebuild-wheels/releases/download/v0.7.16/flash_attn-2.8.3+cu128torch2.10-cp311-cp311-linux_x86_64.whl"
+# uv pip install "https://github.com/mjun0812/flash-attention-prebuild-wheels/releases/download/v0.10.0/flash_attn-2.8.3+cu130torch2.14-cp311-cp311-linux_x86_64.whl"
 
 uv sync --extra cuda
 ```
@@ -172,10 +179,10 @@ You can also install individual extras instead of the full `cuda` bundle:
 - `vllm`: vLLM inference engine (in `pyproject.vllm.toml`)
 - `megatron`: Megatron training backend
 - `tms`: Torch Memory Saver
-- `flash-attn`: Flash Attention v2
 - `kernels`: Hugging Face Kernels runtime
-- `cuda-train`: Training packages only (megatron + tms + kernels, no inference backend)
-- `cuda`: cuda-train + inference backend + flash-attn
+- `cuda-train`: Training packages only (megatron + tms + kernels + torchao, no inference
+  backend)
+- `cuda`: cuda-train + SGLang inference backend (including Flash Attention 4)
 
 ### Using Hugging Face Kernels in Training
 
@@ -215,7 +222,7 @@ fused Adam kernel), install them manually after running `uv sync --extra cuda`:
 | grouped_gemm      | MoE model support in Megatron            | `uv pip install --no-build-isolation git+https://github.com/fanshiqing/grouped_gemm@v1.1.4`                                                                       |
 | NVIDIA apex       | Fused Adam, etc. in Megatron             | `NVCC_APPEND_FLAGS="--threads 4" APEX_PARALLEL_BUILD=8 APEX_CPP_EXT=1 APEX_CUDA_EXT=1 uv pip install --no-build-isolation git+https://github.com/NVIDIA/apex.git` |
 | TransformerEngine | FP8 training, optimized GEMM in Megatron | `uv pip install --no-build-isolation git+https://github.com/NVIDIA/TransformerEngine.git@stable`                                                                  |
-| flash-attn-3      | Flash Attention v3 (Hopper)              | Built from source, see [Dockerfile](https://github.com/areal-project/AReaL/blob/main/Dockerfile)                                                                  |
+| flash-attn-3      | Flash Attention v3 (Ampere / Hopper)     | Pre-built wheel, see [Dockerfile](https://github.com/areal-project/AReaL/blob/main/Dockerfile)                                                                    |
 
 **Important**: These packages require `--no-build-isolation` because they need access to
 the already-installed PyTorch for CUDA compilation. Install PyTorch first via
@@ -240,8 +247,8 @@ installation commands and environment variables.**
 **Notes**:
 
 - FlashMLA and DeepGEMM require Hopper (H100/H800) or newer GPUs.
-- DeepEP requires NVSHMEM for internode and low-latency features. The Docker image
-  installs `nvidia-nvshmem-cu12` via pip, which DeepEP auto-detects.
+- DeepEP requires NVSHMEM for internode and low-latency features. The SGLang image
+  installs `nvidia-nvshmem-cu13` through the lockfile, which DeepEP auto-detects.
 - flash-linear-attention uses pure Triton kernels and works on any GPU.
 - These packages are cloned from GitHub and compiled during Docker build. For manual
   installation, ensure git submodules are initialized

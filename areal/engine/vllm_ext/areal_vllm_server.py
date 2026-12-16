@@ -15,34 +15,50 @@ from vllm.entrypoints.openai.completion.api_router import (
 from vllm.entrypoints.openai.completion.protocol import CompletionRequest
 
 try:
-    # vLLM >= 0.32 moved the serve CLI args and shared protocol out of openai/.
-    from vllm.entrypoints.launchers.cli_args import (
+    # vLLM >= 0.33
+    from vllm.entrypoints.common.cli_args import (
         make_arg_parser,
         validate_parsed_serve_args,
     )
+except ImportError:
+    try:
+        # vLLM 0.32
+        from vllm.entrypoints.launchers.cli_args import (
+            make_arg_parser,
+            validate_parsed_serve_args,
+        )
+    except ImportError:
+        from vllm.entrypoints.openai.cli_args import (
+            make_arg_parser,
+            validate_parsed_serve_args,
+        )
+
+try:
+    # vLLM >= 0.32 moved the shared protocol out of openai/.
     from vllm.entrypoints.serve.engine.protocol import ErrorResponse, OpenAIBaseModel
 except ImportError:
-    from vllm.entrypoints.openai.cli_args import (
-        make_arg_parser,
-        validate_parsed_serve_args,
-    )
     from vllm.entrypoints.openai.engine.protocol import ErrorResponse, OpenAIBaseModel
 
 try:
-    # vLLM >= 0.28 (the XPU wheels) moved these into one module.
+    # vLLM >= 0.28 moved these into serve.utils.api_utils.
     from vllm.entrypoints.serve.utils.api_utils import (
-        cli_env_setup,
         load_aware_call,
         validate_json_request,
         with_cancellation,
     )
 except ImportError:
     from vllm.entrypoints.openai.utils import validate_json_request
-    from vllm.entrypoints.utils import (
-        cli_env_setup,
-        load_aware_call,
-        with_cancellation,
-    )
+    from vllm.entrypoints.utils import load_aware_call, with_cancellation
+
+try:
+    # vLLM >= 0.33
+    from vllm.entrypoints.common.startup import cli_env_setup
+except ImportError:
+    try:
+        # vLLM 0.28 - 0.32
+        from vllm.entrypoints.serve.utils.api_utils import cli_env_setup
+    except ImportError:
+        from vllm.entrypoints.utils import cli_env_setup
 from vllm.logger import init_logger
 from vllm.lora.request import LoRARequest
 from vllm.utils.argparse_utils import FlexibleArgumentParser
