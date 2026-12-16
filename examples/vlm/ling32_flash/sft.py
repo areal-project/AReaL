@@ -4,23 +4,25 @@
 
 import sys
 
-from examples.vlm.ling32_flash.sft_data import load_trajectory_dataset
+from transformers import PretrainedConfig
+
+from examples.vlm.ling32_flash.sft_data import load_sft_dataset
 
 from areal import SFTTrainer
 from areal.api.cli_args import SFTConfig, load_expr_config
-from areal.utils.hf_utils import load_hf_processor_and_tokenizer
 
 
 def main(args):
     config, _ = load_expr_config(args, SFTConfig)
-    processor, _ = load_hf_processor_and_tokenizer(config.tokenizer_path)
-    train_dataset = load_trajectory_dataset(
-        config.train_dataset.path, config.train_dataset.split, processor
+    model_config, _ = PretrainedConfig.get_config_dict(config.actor.path)
+    image_token_id = model_config["image_token_id"]
+    train_dataset = load_sft_dataset(
+        config.train_dataset.path, config.train_dataset.split, image_token_id
     )
     valid_dataset = None
     if config.valid_dataset is not None:
-        valid_dataset = load_trajectory_dataset(
-            config.valid_dataset.path, config.valid_dataset.split, processor
+        valid_dataset = load_sft_dataset(
+            config.valid_dataset.path, config.valid_dataset.split, image_token_id
         )
     with SFTTrainer(config, train_dataset, valid_dataset) as trainer:
         trainer.train()

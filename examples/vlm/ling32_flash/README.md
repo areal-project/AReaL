@@ -144,16 +144,46 @@ LING32_TEST_CP=1 LING32_TEST_MODEL="$MODEL_PATH" \
   python -m pytest tests/test_ling32_cp.py -q
 ```
 
+## Supervised fine-tuning from OpenAI messages
+
+Use one JSON object per line. Each object contains a complete conversation in `messages`
+and an optional `tools` array. For example, a two-turn trajectory is
+
+```jsonl
+{"messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"images/diagram.png"}},{"type":"text","text":"What is the shape?"}]},{"role":"assistant","content":"A square."},{"role":"user","content":"How many sides?"},{"role":"assistant","content":"Four."}]}
+```
+
+```bash
+python -m examples.vlm.ling32_flash.prepare_messages_sft \
+  --model "$MODEL_PATH" \
+  --input train.jsonl --validation validation.jsonl \
+  --output "$SFT_DATASET_PATH" --max-length 262144
+```
+
+- Supply local paths relative to the JSONL file, absolute paths, `file://` paths or
+  base64 image data URLs. Enable HTTP(S) only for trusted inputs with
+  `--allow-remote-images`. Text-only rows and multiple context images are supported.
+- Each conversation becomes one training row. All assistant turns, including
+  `reasoning_content`, `tool_calls` and turn terminators, are supervised by default. Set
+  `weight: 0` on individual assistant messages to keep them as context. The system,
+  developer, user, tool and image tokens are masked.
+- The maximum length includes expanded image tokens. Overlength conversations are
+  skipped intact. Malformed records stop conversion with the file and line.
+- Omit `--validation` for a train-only dataset and set `valid_dataset=null` when
+  training. Set `actor.mb_spec.max_tokens_per_mb` to fit the longest row. The short
+  Geometry3K recipe below defaults to 2,560 tokens.
+- The converter stores FP32 image patches. Allow space for both the temporary Arrow
+  cache and the final dataset during conversion.
+
 ## Supervised fine-tuning from Geometry3K trajectories
 
 Prepare a dataset from a completed GRPO trial's `rollout` directory. The converter
 selects responses with task reward at least 0.9 and joins each prompt to its original
 Geometry3K image. Prompts shared by multiple source diagrams are excluded. It verifies
-the complete prompt token sequence with the released image processor before saving.
-Images are stored losslessly as PNG. Training and validation are grouped by image pixel
-hashes so that repeated diagrams stay in one split. The dataset manifest records filter
-counts, source indices and preparation settings, and every row retains its trajectory
-file, task, sample and policy versions.
+the complete prompt token sequence with the released image processor before saving. The
+converter groups examples by image pixel hash to keep training and validation diagrams
+disjoint. The manifest records the filter counts, source indices, preparation settings
+and per-sample trajectory provenance.
 
 ```bash
 python -m examples.vlm.ling32_flash.prepare_sft \
@@ -164,9 +194,10 @@ python -m examples.vlm.ling32_flash.prepare_sft \
   --max-length 2560 --max-train-samples 256 --max-valid-samples 32
 ```
 
-The SFT loader reconstructs the vision payload on demand and applies loss only to the
-completion tokens. It preserves the generated completion, including any recorded
-termination token. The prompt and image tokens have zero loss weight.
+Training reads only pretokenized Arrow data. Each split contains `input_ids`,
+`loss_mask`, `mm_token_type_ids` and `multi_modal_input` (FP32 pixel values and image
+grids). The converter supervises only completion tokens, including any recorded
+termination token. Use the same Ling model for preparation and training.
 
 `geometry3k_sft_cp.yaml` uses native `SFTTrainer` with Megatron PP2, TP1, CP2, attention
 DP4 and expert EP8 on sixteen GPUs. It retains the RL recipe's BF16 parameters, FP32
