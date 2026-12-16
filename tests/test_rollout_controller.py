@@ -1807,14 +1807,24 @@ async def test_proxy_start_inherits_current_weight_version(version):
 
 
 @pytest.mark.parametrize("as_json", [True, False])
-def test_proxy_receives_server_image_pixel_bounds(as_json):
+@pytest.mark.parametrize(
+    ("image", "expected"),
+    [
+        ({"max_pixels": 524288}, {"max_pixels": 524288}),
+        ({"min_pixels": None, "max_pixels": 524288}, {"max_pixels": 524288}),
+        ({"min_pixels": 4096, "max_pixels": None}, {"min_pixels": 4096}),
+        ({"min_pixels": None, "max_pixels": None}, {}),
+        ({"max_pixels": 0}, {"max_pixels": 0}),
+    ],
+)
+def test_proxy_receives_server_image_pixel_bounds(as_json, image, expected):
     import json
     from unittest.mock import AsyncMock
 
     from areal.engine.sglang_remote import RemoteSGLangEngine
 
     config = create_test_config(backend="sglang:d1")
-    opts = {"image": {"max_pixels": 524288}, "video": {"fps": 2.0}}
+    opts = {"image": image, "video": {"fps": 2.0}}
     server_args = {"mm_process_config": json.dumps(opts) if as_json else opts}
     controller = RolloutController(
         inf_engine=RemoteSGLangEngine, config=config, scheduler=MockScheduler()
@@ -1830,7 +1840,7 @@ def test_proxy_receives_server_image_pixel_bounds(as_json):
         engine = RemoteSGLangEngine(
             config=kw["config"], mm_process_config=kw["mm_process_config"]
         )
-        assert engine.image_pixel_bounds == {"max_pixels": 524288}
+        assert engine.image_pixel_bounds == expected
     finally:
         controller.destroy()
 

@@ -9,6 +9,7 @@ import pytest
 import pytest_asyncio
 from aiohttp import ClientSession, web
 
+from areal.utils.sglang_image import MM_PLACEHOLDER_MISMATCH
 from areal.v2.inference_service.router.app import create_app
 from areal.v2.inference_service.router.backend import (
     Acquire,
@@ -765,6 +766,33 @@ async def test_engine_direct_http_abort_continuation_uses_lease_versions(
             False,
             False,
         ),
+        (400, {"error": {"message": MM_PLACEHOLDER_MISMATCH}}, True, False),
+        (
+            400,
+            {"error": {"message": "No data iterator found for token: <|video_pad|>"}},
+            True,
+            False,
+        ),
+        (
+            500,
+            {"error": {"message": "No data iterator found for token: <|video_pad|>"}},
+            False,
+            False,
+        ),
+        (
+            400,
+            {"error": {"message": "No data iterator found for token: <|video_pad|>."}},
+            False,
+            False,
+        ),
+        (
+            400,
+            {"error": {"message": "No data iterator found for token: unknown"}},
+            False,
+            False,
+        ),
+        (500, {"error": {"message": MM_PLACEHOLDER_MISMATCH}}, False, False),
+        (400, {"error": {"message": MM_PLACEHOLDER_MISMATCH + " extra"}}, False, False),
         (
             400,
             {"error": {"message": "Image count 67 exceeds limit 64 per request."}},
@@ -773,9 +801,61 @@ async def test_engine_direct_http_abort_continuation_uses_lease_versions(
         ),
         (
             400,
+            {"error": {"message": "Image count 1 exceeds limit 0 per request."}},
+            True,
+            False,
+        ),
+        (
+            400,
+            {"error": {"message": "Image count 67 exceeds limit 64 per request"}},
+            False,
+            False,
+        ),
+        (
+            400,
             {
                 "error": {
-                    "message": "Image count 67 exceeds limit 64 per request. Details unknown."
+                    "message": "Image count 67 exceeds limit 64 per request. Extra"
+                }
+            },
+            False,
+            False,
+        ),
+        (
+            400,
+            {"error": {"message": "Image count 64 exceeds limit 64 per request."}},
+            False,
+            False,
+        ),
+        (
+            400,
+            {"error": {"message": "Image count 4 exceeds limit 64 per request."}},
+            False,
+            False,
+        ),
+        (
+            500,
+            {"error": {"message": "Image count 67 exceeds limit 64 per request."}},
+            False,
+            False,
+        ),
+        (
+            400,
+            {"error": {"message": "Video count 7 exceeds limit 4 per request."}},
+            True,
+            False,
+        ),
+        (
+            400,
+            {"error": {"message": "Audio count 2 exceeds limit 1 per request."}},
+            True,
+            False,
+        ),
+        (
+            400,
+            {
+                "error": {
+                    "message": "Image count 1000000000 exceeds limit 1 per request."
                 }
             },
             False,

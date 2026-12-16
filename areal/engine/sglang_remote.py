@@ -41,7 +41,11 @@ from areal.utils.errors import ModelExecutionTimeoutError
 from areal.utils.generation_context import is_sglang_context_rejection
 from areal.utils.logging import getLogger
 from areal.utils.network import find_free_ports, format_host_for_url
-from areal.utils.sglang_image import image_request_kwargs
+from areal.utils.sglang_image import (
+    MM_PLACEHOLDER_MISMATCH,
+    image_request_kwargs,
+    is_image_count_rejection,
+)
 
 logger = getLogger("SGLangRemote")
 
@@ -149,9 +153,12 @@ class SGLangBackend:
         error = payload.get("error") if isinstance(payload, dict) else None
         message = error.get("message") if isinstance(error, dict) else None
         return isinstance(message, str) and (
-            is_sglang_context_rejection(message)
+            message == MM_PLACEHOLDER_MISMATCH
+            or message == "No data iterator found for token: <|video_pad|>"
+            or is_image_count_rejection(message)
+            or is_sglang_context_rejection(message)
             or re.fullmatch(
-                r"(?:Image|Video|Audio) count [0-9]+ exceeds limit [0-9]+ per request\.",
+                r"(?:Video|Audio) count [0-9]+ exceeds limit [0-9]+ per request\.",
                 message,
             )
             is not None
@@ -747,7 +754,9 @@ class RemoteSGLangEngine(InferenceEngine):
             mm_process_config = json.loads(mm_process_config)
         image = (mm_process_config or {}).get("image") or {}
         self.image_pixel_bounds = {
-            key: image[key] for key in ("min_pixels", "max_pixels") if key in image
+            key: image[key]
+            for key in ("min_pixels", "max_pixels")
+            if image.get(key) is not None
         }
         # Pure composition - create internal engine with SGLang backend
         self._engine = RemoteInfEngine(config, SGLangBackend())

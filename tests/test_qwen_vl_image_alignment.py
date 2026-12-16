@@ -304,3 +304,19 @@ def test_explicit_pixel_bounds_defer_resize_to_hf(
         "longest_edge": bounds.get("max_pixels", 16777216),
     }
     assert aligned_processor.image_processor.size["longest_edge"] == 16777216
+
+
+@pytest.mark.parametrize("legacy", ["true", "false"])
+def test_null_bounds_preserve_existing_image_policy(
+    aligned_processor, monkeypatch, legacy
+):
+    monkeypatch.setenv("SGLANG_VLM_QWEN_LIMIT_PIXEL", legacy)
+    bounds = {"min_pixels": None, "max_pixels": None}
+    assert sglang_qwen_image_kwargs(
+        aligned_processor, pixel_bounds=bounds
+    ) == sglang_qwen_image_kwargs(aligned_processor)
+    image = Image.new("RGB", (2048, 16))
+    prepared, _ = prepare_sglang_qwen_images(
+        aligned_processor, [image], pixel_bounds=bounds
+    )
+    assert prepared[0].size == ((2048, 32) if legacy == "true" else image.size)

@@ -2,9 +2,12 @@
 """Preserve text-domain visual IDs using explicit real-image offsets."""
 
 import os
+import re
 from collections.abc import Hashable
 from copy import copy
+from dataclasses import replace
 from hashlib import sha256
+from typing import Any
 
 import torch
 from PIL import Image
@@ -22,7 +25,12 @@ from areal.utils.qwen_image_features import (
     with_cached_qwen_image_processor,
     with_qwen_cpu_token_validation,
 )
-from areal.utils.sglang_image import IMAGE_SPANS_KEY, validate_image_spans
+from areal.utils.qwen_vl_image import normalize_qwen_image_config
+from areal.utils.sglang_image import (
+    IMAGE_SPANS_KEY,
+    MM_PLACEHOLDER_MISMATCH,
+    validate_image_spans,
+)
 
 _IMAGE_DIGEST_KEY = "areal_inline_image_digest"
 _INLINE_IMAGE_MARKER = object()
@@ -143,10 +151,22 @@ class AReaLQwenImageProcessor(QwenVLImageProcessor):
                 )
         return decoded
 
+    @property
+    def image_config(self) -> dict[str, Any]:
+        return self._image_config
+
+    @image_config.setter
+    def image_config(self, config: dict[str, Any] | None) -> None:
+        # SGLang assigns this after _processor and before computing the cache
+        # fingerprint. Both preprocessing paths must see the same bounds.
+        self._image_config = normalize_qwen_image_config(
+            self._processor.image_processor, config
+        )
+
     def resolve_image_token_counts(self, images: list) -> list[int]:
         """Use the same pixel bounds for token expansion and image processing."""
         config = self.image_config
-        if not config or not ("min_pixels" in config or "max_pixels" in config):
+        if "min_pixels" not in config:
             return super().resolve_image_token_counts(images)
 
         # SGLang 0.5.20 passes image_config to the HF processor, but omits
@@ -165,6 +185,40 @@ class AReaLQwenImageProcessor(QwenVLImageProcessor):
             patches = processor.get_number_of_image_patches(height, width, config)
             counts.append(int(patches // (merge_size**2)))
         return counts
+
+    async def legacy_load_mm_data(self, *args, **kwargs):
+        # SGLang decodes compact IDs before splitting on both Qwen markers
+        # and the legacy /generate sentinel. Once the real markers account
+        # for every image, any extra "<image>" is ordinary sampled text.
+        prompt = kwargs.get("prompt")
+        ids = kwargs.get("input_ids")
+        images = kwargs.get("image_data")
+        tokens = kwargs.get("multimodal_tokens")
+        if (
+            isinstance(ids, list)
+            and images
+            and isinstance(prompt, str)
+            and tokens is not None
+            and "<image>" in prompt
+            and prompt.count(tokens.image_token) == len(images)
+            and ids.count(tokens.image_token_id) == len(images)
+        ):
+            # The processor and its compiled patterns are shared across requests.
+            kwargs["multimodal_tokens"] = replace(
+                tokens,
+                image_token_regex=re.compile(re.escape(tokens.image_token)),
+                combined_regex=None,
+            )
+        try:
+            return await super().legacy_load_mm_data(*args, **kwargs)
+        except RuntimeError as exc:
+            # SGLang 0.5.20 wraps exhausted media iterators in RuntimeError.
+            # Its HTTP handler returns a request-scoped 400 for ValueError.
+            if isinstance(exc.__context__, StopIteration) and str(exc).startswith(
+                "An exception occurred while loading multimodal data:"
+            ):
+                raise ValueError(MM_PLACEHOLDER_MISMATCH) from None
+            raise
 
     async def process_mm_data_async(
         self, image_data, input_text, request_obj, *args, **kwargs
