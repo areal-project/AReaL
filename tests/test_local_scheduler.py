@@ -15,6 +15,7 @@ from areal.api.cli_args import (
     SchedulingStrategy,
     SchedulingStrategyType,
 )
+from areal.infra.platforms.cuda import CudaPlatform
 from areal.infra.scheduler.exceptions import (
     EngineCallError,
     EngineCreationError,
@@ -575,6 +576,9 @@ class TestWorkerCreation:
         # Mock the platform to use CUDA_VISIBLE_DEVICES
         mock_platform = Mock()
         mock_platform.device_control_env_var = "CUDA_VISIBLE_DEVICES"
+        mock_platform.get_worker_device_env_vars = (
+            CudaPlatform.get_worker_device_env_vars
+        )
 
         with patch("areal.infra.scheduler.local.current_platform", mock_platform):
             scheduler = create_scheduler(tmp_path)
