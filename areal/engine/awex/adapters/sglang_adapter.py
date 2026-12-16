@@ -17,6 +17,7 @@ import torch
 import torch.distributed as dist
 
 from areal.engine.awex.memory_saver import patch_tms_hook_mode
+from areal.engine.awex.memory_trace import trace_memory
 from areal.engine.awex.metadata import serialize_metadata_gc
 from areal.engine.awex.parallel import resolve_scheduler_parallel_attr
 
@@ -1332,9 +1333,13 @@ class AwexSGLangAdapter(AwexInferenceAdapter):
                     "Qwen4Exp Parameters changed; reconstruct the AWEX reader after recovery"
                 )
             reader.weight_converter.refresh_frozen_contract()
+        trace_memory("rollout", "before_receive")
         reader.update_weights(step_id=version)
+        trace_memory("rollout", "received")
         self._finish_qwen35_fp8_update(version)
+        trace_memory("rollout", "requantized")
         self._rebuild_derived_weights()
+        trace_memory("rollout", "derived_ready")
         logger.info(
             "Legacy SGLang weight update completed: version=%d engine_rank=%d gpu=%d",
             version,
@@ -1355,7 +1360,9 @@ class AwexSGLangAdapter(AwexInferenceAdapter):
     def _rebuild_derived_weights(self) -> None:
         model = self._get_model()
         if type(model).__name__ == "BailingMoeV3VLForConditionalGeneration":
-            model.model.post_load_weights()
+            from areal.engine.awex.ling32 import rebuild_mla_weights
+
+            rebuild_mla_weights(model.model)
             torch.cuda.synchronize()
         reshuffled = _reapply_aiter_moe_layout(model)
         if reshuffled:
