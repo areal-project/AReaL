@@ -17,14 +17,6 @@ FlashInfer CUTLASS MoE. The cap configures scheduling and graph capture. The num
 concurrent full-context requests depends on the available KV cache. The forked rollout
 workers disable expandable segments for SGLang's memory saver.
 
-## Arena Chat trajectories
-
-The recipe uses `match_swe_tool_prefix` with `NormalizeOrderedToolArguments` for concat
-export. Arena can omit assistant reasoning fields and reorder JSON object keys in tool
-arguments. The matcher compares a temporary view of the messages. For reordered
-arguments it requires a lossless JSON round trip and ordered tool results linked to
-unique call IDs. The sampled tokens and previous tool results stay intact.
-
 ## Runtime
 
 Use a one-node, eight-GPU Blackwell environment with CUDA 13, Qwen4-capable Transformers
