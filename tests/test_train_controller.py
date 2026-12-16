@@ -19,7 +19,7 @@ from areal.api import (
     WeightUpdateMeta,
     Worker,
 )
-from areal.api.cli_args import SchedulingSpec, TrainEngineConfig
+from areal.api.cli_args import PPOActorConfig, SchedulingSpec, TrainEngineConfig
 from areal.infra import TrainController
 from areal.infra.controller.train_controller import _merge_tensors
 from areal.infra.rpc.rtensor import RTensor, TensorShardInfo
@@ -176,6 +176,38 @@ def create_mock_rtensor(shard_id: str, node_addr: str) -> RTensor:
 
 
 # ==================== TEST CLASSES ====================
+
+
+@pytest.mark.parametrize("timeout", [0, -1, float("nan"), float("inf"), True])
+def test_ppo_update_rpc_timeout_requires_positive_finite_seconds(timeout):
+    with pytest.raises(ValueError, match="ppo_update_rpc_timeout"):
+        PPOActorConfig(backend="fsdp:d1", ppo_update_rpc_timeout=timeout)
+
+
+def test_ppo_update_rpc_timeout_requires_v1():
+    with pytest.raises(ValueError, match="ppo_update_rpc_timeout"):
+        PPOActorConfig(backend="fsdp:d1", _version="v2", ppo_update_rpc_timeout=10)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "role,method,timeout",
+    [
+        ("actor", "ppo_update", None),
+        ("critic", "ppo_update", 10),
+        ("actor", "compute_advantages", 10),
+    ],
+)
+async def test_ppo_update_rpc_preserves_scheduler_defaults(
+    mock_scheduler, role, method, timeout
+):
+    config = PPOActorConfig(backend="fsdp:d1", ppo_update_rpc_timeout=timeout)
+    controller = TrainController(MockTrainEngine, config, mock_scheduler)
+    controller._worker_role = role
+    controller.workers = [Mock(id=f"{role}/0")]
+    controller.workers_is_dp_head = [True]
+    await controller._call_workers(method, [], {"data": [1]})
+    assert mock_scheduler.engine_calls[0][3] == {"rpc_meta": None, "data": 1}
 
 
 class TestTrainControllerInitialization:

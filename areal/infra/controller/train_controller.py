@@ -21,7 +21,7 @@ from areal.api import (
     WorkflowLike,
 )
 from areal.api.alloc_mode import ModelAllocation
-from areal.api.cli_args import PerfTracerConfig, TrainEngineConfig
+from areal.api.cli_args import PerfTracerConfig, PPOActorConfig, TrainEngineConfig
 from areal.infra.rpc.rtensor import RTensor, RTensorDrainReceipt
 from areal.infra.utils.concurrent import run_async_task
 from areal.utils import logging, stats_tracker
@@ -613,6 +613,20 @@ class TrainController:
         rpc_meta: dict[str, Any] | None = None,
     ):
         """Send dispatched inputs to workers. DP heads get slices, others empty."""
+        rpc_options = {}
+        if (
+            method == "ppo_update"
+            and self._worker_role == "actor"
+            and isinstance(self.config, PPOActorConfig)
+            and self.config.ppo_update_rpc_timeout is not None
+        ):
+            # A timed-out optimizer step may still be running on the worker.
+            # Schedulers count the initial POST as the first attempt.
+            rpc_options = {
+                "http_timeout": self.config.ppo_update_rpc_timeout,
+                "max_retries": 1,
+            }
+
         tasks = []
         dp_idx = 0
         for idx, worker in enumerate(self.workers):
@@ -633,6 +647,7 @@ class TrainController:
                     self._engine_name(idx),
                     *worker_args,
                     rpc_meta=rpc_meta,
+                    **rpc_options,
                     **worker_kwargs,
                 )
             )
