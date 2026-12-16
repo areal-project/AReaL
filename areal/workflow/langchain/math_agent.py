@@ -21,7 +21,7 @@ def math_reward_fn(completions: str, answer: str) -> float:
     """Calculate reward based on math answer correctness."""
     ans = parse(completions)
     gold = parse(answer)
-    return float(verify(ans, gold))
+    return float(verify(gold, ans))
 
 
 # Tool definitions using LangChain's @tool decorator
