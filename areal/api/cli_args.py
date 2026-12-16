@@ -2492,8 +2492,10 @@ class PPOActorConfig(TrainEngineConfig):
 
         from areal.utils.constants import ProxLogpMethod
 
+        method = ProxLogpMethod(self.prox_logp_method)
         if (
-            ProxLogpMethod(self.prox_logp_method) == ProxLogpMethod.REUSE_TRAIN_LOGP
+            self.use_decoupled_loss
+            and method == ProxLogpMethod.REUSE_TRAIN_LOGP
             and self.ppo_n_minibatches > 1
         ):
             logger.warning(
