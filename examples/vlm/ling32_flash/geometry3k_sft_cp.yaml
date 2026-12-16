@@ -78,7 +78,6 @@ train_dataset:
   split: train
   batch_size: 16
   shuffle: true
-  # Process images in the driver to avoid forking W&B's active service threads.
   num_workers: 0
   scheduling_spec: null
 valid_dataset:

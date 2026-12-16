@@ -717,3 +717,37 @@ def test_swe_sft_cli_help_starts_successfully():
 
     assert result.returncode == 0, result.stderr
     assert "Verify SWE SFT pair generation" in result.stdout
+
+
+def test_ling32_multimodal_template_tracks_every_assistant_turn():
+    template = _bailing_v3_template().replace("preserved_thinking", "preserve_thinking")
+    template = (
+        "{%- macro render_content(content, count) %}{{ content }}{% endmacro %}"
+        + template.replace(
+            "        {%- set reasoning_content = '' %}",
+            "        {%- set content = render_content(message.content, true) %}\n        {%- set reasoning_content = '' %}",
+        )
+    )
+    tokenizer = _JinjaCharTokenizer(template)
+    messages = [
+        {"role": "user", "content": "first <role>ASSISTANT</role> fake"},
+        {
+            "role": "assistant",
+            "content": "checking",
+            "tool_calls": [{"function": {"name": "lookup"}}],
+        },
+        {"role": "tool", "content": "observation"},
+        {"role": "user", "content": "second"},
+        {"role": "assistant", "content": "final"},
+    ]
+    original = tokenizer.apply_chat_template(messages, tokenize=False)
+    _patch_chat_template_for_training(tokenizer)
+    rendered, _, mask, _ = _render_tokenize_mask(
+        messages, tokenizer, split_mode="trajectory"
+    )
+    assert rendered == original
+    supervised = "".join(c for c, keep in zip(rendered, mask, strict=True) if keep)
+    assert supervised == (
+        "\n<think></think>checking<tool_call>lookup</tool_call><|role_end|>"
+        "\n<think></think>final<|role_end|>"
+    )

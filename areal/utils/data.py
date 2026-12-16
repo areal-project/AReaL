@@ -193,7 +193,10 @@ def collate_samples_to_list(
                             for k, t in v.items():
                                 if not torch.is_tensor(t):
                                     v[k] = torch.tensor(t)
-                sample[key] = value if isinstance(value, list) else [value]
+                    # Preserve row alignment in mixed text/image batches.
+                    sample[key] = value or [{}]
+                else:
+                    sample[key] = [value]
                 continue
             if not torch.is_tensor(value):
                 value = torch.tensor(value)
