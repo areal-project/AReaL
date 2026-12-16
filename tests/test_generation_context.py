@@ -165,6 +165,77 @@ def test_generation_budget_only_clips_at_usable_context(total, requested, expect
     assert req.effective_max_new_tokens() == min(total - 6, requested)
 
 
+async def _run_generation(monkeypatch, version, backend, config, req, send):
+    if version == "v1":
+        engine_cls = RemoteSGLangEngine if backend == "sglang" else RemotevLLMEngine
+        engine = engine_cls(config)
+        engine._engine.addresses = ["mock-server"]
+        engine._engine._workflow_executor = SimpleNamespace(is_paused=lambda: False)
+        monkeypatch.setattr(
+            remote_inf_engine.workflow_context, "get_aiohttp_session", AsyncMock()
+        )
+        monkeypatch.setattr(remote_inf_engine, "arequest_with_retry", send)
+        engine.set_version(7)
+        return await engine.agenerate(req)
+
+    bridge = _create_inf_bridge(
+        "http://mock-server",
+        PauseState(),
+        DataProxyConfig(
+            backend_type=backend, generation_limits=config.generation_limits
+        ),
+    )
+    monkeypatch.setattr(bridge, "_send_request", send)
+    bridge.set_version(7)
+    try:
+        return await bridge.agenerate(req)
+    finally:
+        await bridge.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("version", ["v1", "v2"])
+@pytest.mark.parametrize("image", [False, True])
+async def test_abort_at_prompt_limit_keeps_partial_output(monkeypatch, version, image):
+    config = InferenceEngineConfig(backend="sglang:d1").with_server_context(
+        dict(
+            context_length=64,
+            speculative_algorithm="EAGLE",
+            speculative_num_steps=3,
+            speculative_eagle_topk=1,
+        )
+    )
+    prompt = [1] * 54 + [99, 99, 99]
+    req = ModelRequest(
+        input_ids=prompt.copy(),
+        image_data=["image"] if image else None,
+        processor=SimpleNamespace(image_token_id=99) if image else None,
+        gconfig=GenerationHyperparameters(max_tokens=64, max_new_tokens=16),
+    )
+    calls = []
+
+    async def send(http_req=None, **kwargs):
+        payload = http_req.payload if http_req else kwargs["payload"]
+        calls.append(
+            (len(payload["input_ids"]), payload["sampling_params"]["max_new_tokens"])
+        )
+        assert len(calls) == 1, "58 expanded tokens cannot be resubmitted"
+        return {
+            "meta_info": {
+                "finish_reason": {"type": "abort"},
+                "output_token_logprobs": [(-0.25, 20)],
+            }
+        }
+
+    result = await _run_generation(monkeypatch, version, "sglang", config, req, send)
+    assert calls == [(55 if image else 57, 3)]
+    assert result.input_tokens == prompt
+    assert result.stop_reason == "length"
+    assert result.output_tokens == [20]
+    assert result.output_logprobs == [-0.25]
+    assert result.output_versions == [7]
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("version", ["v1", "v2"])
 @pytest.mark.parametrize("backend", ["sglang", "vllm"])
@@ -210,42 +281,20 @@ async def test_resume_spends_only_remaining_context(monkeypatch, version, backen
             }
         }
 
-    if version == "v1":
-        engine_cls = RemoteSGLangEngine if is_sglang else RemotevLLMEngine
-        server_args = (
-            dict(
-                context_length=14,
-                speculative_algorithm="EAGLE",
-                speculative_num_steps=5,
-                speculative_eagle_topk=1,
-            )
-            if is_sglang
-            else {"max_model_len": 8}
+    server_args = (
+        dict(
+            context_length=14,
+            speculative_algorithm="EAGLE",
+            speculative_num_steps=5,
+            speculative_eagle_topk=1,
         )
-        config = InferenceEngineConfig(backend=f"{backend}:d1").with_server_context(
-            server_args
-        )
-        engine = engine_cls(config)
-        engine._engine.addresses = ["mock-server"]
-        engine._engine._workflow_executor = SimpleNamespace(is_paused=lambda: False)
-        monkeypatch.setattr(
-            remote_inf_engine.workflow_context, "get_aiohttp_session", AsyncMock()
-        )
-        monkeypatch.setattr(remote_inf_engine, "arequest_with_retry", send)
-        result = await engine.agenerate(req)
-    else:
-        bridge = _create_inf_bridge(
-            "http://mock-server",
-            PauseState(),
-            DataProxyConfig(
-                backend_type=backend, generation_limits=GenerationLimits(8)
-            ),
-        )
-        monkeypatch.setattr(bridge, "_send_request", send)
-        try:
-            result = await bridge.agenerate(req)
-        finally:
-            await bridge.aclose()
+        if is_sglang
+        else {"max_model_len": 8}
+    )
+    config = InferenceEngineConfig(backend=f"{backend}:d1").with_server_context(
+        server_args
+    )
+    result = await _run_generation(monkeypatch, version, backend, config, req, send)
 
     wire_prompt = [10, 99, 11] if is_sglang else req.input_ids
     assert calls == [(wire_prompt, 3), (wire_prompt + [20], 2)]

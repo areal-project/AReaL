@@ -38,12 +38,10 @@ from areal.infra.rpc.guard.data_blueprint import (
 )
 from areal.infra.rpc.rtensor import RTensor
 from areal.infra.rpc.serialization import serialize_value
-from areal.infra.utils.http import create_httpx_client
+from areal.infra.utils.http import context_length_error_message, create_httpx_client
 from areal.utils import logging
 from areal.utils.data import is_multi_modal_key
 from areal.utils.dynamic_import import import_from_string
-from areal.utils.errors import ContextLengthExceededError
-from areal.utils.generation_context import backend_context_length_message
 from areal.utils.seeding import derive_deterministic_seed
 from areal.v2.inference_service.data_proxy.config import DataProxyConfig
 from areal.v2.inference_service.data_proxy.pause import PauseState
@@ -508,13 +506,7 @@ def create_app(config: DataProxyConfig) -> FastAPI:
                 **kwargs,
             )
         except Exception as exc:
-            message = None
-            if isinstance(exc, ContextLengthExceededError):
-                message = str(exc)
-            elif isinstance(exc, httpx.HTTPStatusError):
-                message = backend_context_length_message(
-                    exc.response.status_code, exc.response.text
-                )
+            message = context_length_error_message(exc)
             if message is not None:
                 raise HTTPException(
                     status_code=400,

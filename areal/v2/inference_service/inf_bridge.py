@@ -283,7 +283,12 @@ class InfBridge:
             if stop_reason in ("stop", "tool_calls", "length"):
                 break
 
-            if len(accumulated_tokens) >= ori_max_new_tokens:
+            # Count the expanded prompt, even if the HTTP payload compacts images.
+            next_prompt_len = len(req.input_ids) + len(accumulated_tokens)
+            if (
+                len(accumulated_tokens) >= ori_max_new_tokens
+                or self.generation_limits.prompt_error(next_prompt_len) is not None
+            ):
                 stop_reason = "length"
                 break
 
