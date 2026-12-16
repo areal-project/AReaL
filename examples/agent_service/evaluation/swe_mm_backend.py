@@ -29,6 +29,16 @@ _SDK_LOCK = threading.Lock()
 _TRUST_ENV = ContextVar("swe_mm_trust_env", default=False)
 _KEY_HEADER = "OPEN-SANDBOX-API-KEY"
 _DATA_URI_RE = re.compile(r"data:image/[a-zA-Z0-9.+-]+;base64,[A-Za-z0-9+/=]+")
+_HTML_IMG_DATA_URI_RE = re.compile(
+    r"""<img\b[^>]*?\bsrc=["'](data:image/[a-zA-Z0-9.+-]+;base64,[A-Za-z0-9+/=]+)["'][^>]*?>""",
+    re.IGNORECASE,
+)
+_MD_LINK_DATA_URI_RE = re.compile(
+    r"(?<!!)\[([^\]]*)\]\((data:image/[a-zA-Z0-9.+-]+;base64,[A-Za-z0-9+/=]+)\)"
+)
+_BARE_DATA_URI_RE = re.compile(
+    r"(?<!\()(data:image/[a-zA-Z0-9.+-]+;base64,[A-Za-z0-9+/=]+)"
+)
 _MAX_ENV_PROBLEM_CHARS = 32768
 
 
@@ -53,6 +63,20 @@ def _redact_secrets(text: str, *candidates: str | None) -> str:
     for secret in candidates:
         if secret and len(secret) >= 4:
             text = text.replace(secret, "[REDACTED]")
+    return text
+
+
+def _normalize_issue_markdown(
+    problem_statement: str, images_b64: list[str] | None = None
+) -> str:
+    """Ensure inline base64 images use Markdown syntax SWE-agent parses into image_url."""
+    text = _HTML_IMG_DATA_URI_RE.sub(r"![issue](\1)", problem_statement)
+    text = _MD_LINK_DATA_URI_RE.sub(r"![\1](\2)", text)
+    text = _BARE_DATA_URI_RE.sub(r"![issue](\1)", text)
+    if images_b64:
+        text += "".join(
+            f"\n\n![issue](data:image/png;base64,{image})" for image in images_b64
+        )
     return text
 
 
@@ -409,7 +433,8 @@ class SWEAgentOpenSandboxBackend:
     sandbox_cpu: str = "2"
     sandbox_memory: str = "4Gi"
     max_output_tokens: int | None = 16384
-    llm_timeout: float | None = 300.0
+    llm_timeout: float | None = 600.0
+    llm_retries: int = 2
     temperature: float = 0.0
 
     def _agent(self, proxy: ProxyEndpoint, metrics: dict[str, float]) -> Any:
@@ -453,6 +478,11 @@ class SWEAgentOpenSandboxBackend:
             "temperature": self.temperature,
             "per_instance_cost_limit": 0,
             "per_instance_call_limit": self.max_steps,
+            "retry": {
+                "retries": self.llm_retries,
+                "min_wait": 5,
+                "max_wait": 15,
+            },
         }
         if self.max_output_tokens is not None:
             model_cfg["max_output_tokens"] = self.max_output_tokens
@@ -506,9 +536,8 @@ class SWEAgentOpenSandboxBackend:
         )
         instance = _safe_id(task["instance_id"])
         output.mkdir(parents=True, mode=0o700, exist_ok=True)
-        images_b64 = task.get("images_b64") or []
-        issue_text = task["problem_statement"] + "".join(
-            f"\n\n![issue](data:image/png;base64,{image})" for image in images_b64
+        issue_text = _normalize_issue_markdown(
+            task["problem_statement"], task.get("images_b64")
         )
         issue = OfflineIssue(id=instance, text=issue_text)
         agent = self._agent(proxy, metrics)

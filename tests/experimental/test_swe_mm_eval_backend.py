@@ -15,6 +15,7 @@ import pytest
 
 from examples.agent_service.evaluation.swe_mm_backend import (
     SWEAgentOpenSandboxBackend,
+    _normalize_issue_markdown,
     _normalize_litellm_model,
     _runtime_type,
 )
@@ -27,6 +28,22 @@ def test_backend_pickle_preserves_protocol() -> None:
     restored = pickle.loads(pickle.dumps(backend))
     assert isinstance(restored, EnvBackend)
     assert restored == backend
+
+
+def test_normalize_issue_markdown_converts_html_and_bare_data_uris() -> None:
+    uri = "data:image/png;base64,aW1hZ2U="
+    raw = (
+        f'HTML <img width="400" src="{uri}" /> '
+        f"Link [shot]({uri}) "
+        f"Bare {uri} "
+        f"Existing ![ok]({uri})"
+    )
+    out = _normalize_issue_markdown(raw)
+    assert "<img" not in out
+    assert f"![issue]({uri})" in out
+    assert f"![shot]({uri})" in out
+    assert f"![ok]({uri})" in out
+    assert out.count(f"]({uri})") == 4
 
 
 @pytest.mark.parametrize(
@@ -337,7 +354,12 @@ async def test_submission_grades_native_sse(
     assert sdk.config["model"]["api_base"] == sdk.proxy.base_url
     assert sdk.config["model"]["api_key"] == sdk.proxy.api_key
     assert sdk.config["model"]["max_output_tokens"] == 16384
-    assert sdk.config["model"]["completion_kwargs"] == {"timeout": 300.0}
+    assert sdk.config["model"]["completion_kwargs"] == {"timeout": 600.0}
+    assert sdk.config["model"]["retry"] == {
+        "retries": 2,
+        "min_wait": 5,
+        "max_wait": 15,
+    }
     assert sdk.registered["openai/default"]["supports_vision"]
     assert sdk.config["tools"]["execution_timeout"] == 50
     assert len(sdk.config["tools"]["bundles"]) == 1
