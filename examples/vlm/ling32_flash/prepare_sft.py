@@ -6,19 +6,64 @@ import argparse
 import hashlib
 import json
 import random
+import re
 from collections import Counter, defaultdict
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
+import torch
 from datasets import Dataset, DatasetDict
+from PIL.Image import Image
 
-from examples.vlm.ling32_flash.sft_data import normalize_image_tokens, process_prompt
+from examples.vlm.ling32_flash.sft_data import SFT_FEATURES, save_sft_dataset
 
 from areal.dataset.geometry3k import get_geometry3k_rl_dataset
 from areal.utils import logging
 from areal.utils.hf_utils import load_hf_processor_and_tokenizer
 
 logger = logging.getLogger("LingSFTData")
+
+
+def normalize_image_tokens(text: str, image_token: str) -> str:
+    return re.sub("(?:" + re.escape(image_token) + ")+", lambda _: image_token, text)
+
+
+def process_prompt(processor, messages: str, images: list[Image | bytes]):
+    content = [{"type": "image", "image": image} for image in images]
+    images, _, _ = processor.process_vision_info([{"content": content}])
+    return processor(images=images, text=messages, padding=False, return_tensors="pt")
+
+
+def encode_sample(row, source, processor, tokenizer):
+    sample = source[row["source_index"]]
+    processed = process_prompt(processor, sample["messages"], sample["images"])
+    prompt = processed["input_ids"].reshape(-1)
+    if (
+        len(prompt) != row["prompt_len"]
+        or tokenizer.decode(prompt.tolist()) != row["prompt"]
+    ):
+        raise ValueError(
+            f"Original image does not reproduce prompt in {row['trajectory_file']}"
+        )
+    ids = torch.cat((prompt, torch.tensor(row["completion_ids"])))
+    mask = torch.arange(len(ids)) >= len(prompt)
+    image = ids == processor.image_token_id
+    grid = processed["image_grid_thw"]
+    pixels = processed["pixel_values"]
+    patches = grid.prod(dim=1).sum().item()
+    if (
+        patches != pixels.shape[0]
+        or image.sum().item() * processor.image_processor.merge_size**2 != patches
+    ):
+        raise ValueError("Image tokens, pixels and grid disagree")
+    if (image & mask).any():
+        raise ValueError("Image tokens must not be supervised")
+    return {
+        "input_ids": ids,
+        "loss_mask": mask,
+        "mm_token_type_ids": image.to(torch.int8),
+        "multi_modal_input": [{"pixel_values": pixels, "image_grid_thw": grid}],
+    }
 
 
 def split_rows(rows, seed: int, valid_fraction: float):
@@ -57,7 +102,7 @@ def prepare(args):
 
     counts = Counter()
     prepared = []
-    cached_prompts = {}
+    image_hashes = {}
     seen = set()
     files = sorted(args.rollout.glob("*/*.jsonl"))
     if not files:
@@ -88,41 +133,20 @@ def prepare(args):
             ):
                 counts["invalid_length"] += 1
                 continue
-            if index not in cached_prompts:
-                sample = source[index]
-                processed = process_prompt(
-                    processor, sample["messages"], sample["images"]
-                )
-                cached_prompts[index] = (
-                    sample,
-                    processed["input_ids"].reshape(-1).tolist(),
-                )
-            sample, prompt_ids = cached_prompts[index]
-            if (
-                len(prompt_ids) != row["prompt_len"]
-                or tokenizer.decode(prompt_ids) != row["prompt"]
-            ):
-                raise ValueError(
-                    f"Original image does not reproduce trajectory prompt in {path}"
-                )
             seen.add(identity)
-            # A fresh RGB copy clears PIL's JPEG format metadata. Arrow then
-            # stores PNG, preserving the exact pixels used by the RL processor.
-            images = [image.convert("RGB") for image in sample["images"]]
-            image_hash = hashlib.sha256()
-            for image in images:
-                image_hash.update(str(image.size).encode())
-                image_hash.update(image.tobytes())
+            if index not in image_hashes:
+                digest = hashlib.sha256()
+                for image in source[index]["images"]:
+                    digest.update(str(image.size).encode())
+                    digest.update(image.convert("RGB").tobytes())
+                image_hashes[index] = digest.hexdigest()
             prepared.append(
                 {
-                    "messages": sample["messages"],
-                    "images": images,
-                    "input_ids": prompt_ids + completion_ids,
-                    "prompt_len": len(prompt_ids),
-                    "completion": row["completion"],
-                    "reward": row["reward"],
+                    "prompt": row["prompt"],
+                    "prompt_len": row["prompt_len"],
+                    "completion_ids": completion_ids,
                     "source_index": index,
-                    "image_hash": image_hash.hexdigest(),
+                    "image_hash": image_hashes[index],
                     "trajectory_file": str(path.relative_to(args.rollout)),
                     "task_id": row["task_id"],
                     "sample_idx": row["sample_idx"],
@@ -137,9 +161,6 @@ def prepare(args):
         valid = valid[: args.max_valid_samples]
     if not train or not valid:
         raise ValueError("Both SFT splits must contain examples")
-    dataset = DatasetDict(
-        train=Dataset.from_list(train), validation=Dataset.from_list(valid)
-    )
     manifest = dict(
         source=args.source,
         source_split=args.source_split,
@@ -157,12 +178,42 @@ def prepare(args):
         validation_source_ids=sorted({row["source_index"] for row in valid}),
     )
     args.output.parent.mkdir(parents=True, exist_ok=True)
-    with TemporaryDirectory(dir=args.output.parent, prefix=".ling-sft-") as temporary:
+    with (
+        TemporaryDirectory() as cache,
+        TemporaryDirectory(dir=args.output.parent) as temporary,
+    ):
         staging = Path(temporary) / "dataset"
-        dataset.save_to_disk(str(staging))
+        dataset = DatasetDict()
+        for name, rows in (("train", train), ("validation", valid)):
+            samples = Dataset.from_list(rows)
+            dataset[name] = samples.map(
+                encode_sample,
+                fn_kwargs=dict(source=source, processor=processor, tokenizer=tokenizer),
+                remove_columns=samples.column_names,
+                features=SFT_FEATURES,
+                writer_batch_size=4,
+                cache_file_name=str(Path(cache) / f"{name}.arrow"),
+            )
+            manifest[name + "_provenance"] = [
+                {k: v for k, v in row.items() if k not in ("prompt", "completion_ids")}
+                for row in rows
+            ]
+        save_sft_dataset(
+            dataset,
+            staging,
+            model=args.model,
+            image_token_id=processor.image_token_id,
+            max_length=args.max_length,
+            mask_policy="completion only; zero loss for prompt and images",
+        )
         (staging / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
         staging.rename(args.output)
-    logger.info("Saved %s", manifest)
+    logger.info(
+        "Saved %d train and %d validation samples to %s",
+        len(train),
+        len(valid),
+        args.output,
+    )
 
 
 def main():

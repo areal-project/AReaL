@@ -208,18 +208,21 @@ _BAILING_V3_ASSISTANT_END_WITH_GENERATION = (
 
 def _add_bailing_v3_generation_tags(template):
     """Mark Bailing V3 assistant bodies without changing rendered text."""
-    if "preserved_thinking = true" not in template:
+    start = _BAILING_V3_ASSISTANT_START
+    replacement = _BAILING_V3_ASSISTANT_START_WITH_GENERATION
+    if "preserve_thinking = true" in template:
+        # Ling 3.2 renders multimodal content before processing reasoning.
+        render = "        {%- set content = render_content(message.content, true) %}\n"
+        start = start.replace("\n", "\n" + render, 1)
+        replacement = replacement.replace("\n", "\n" + render, 1)
+    elif "preserved_thinking = true" not in template:
         return None
-    if _BAILING_V3_ASSISTANT_START not in template:
+    if template.count(start) != 1:
         return None
     if template.count(_BAILING_V3_ASSISTANT_END) != 1:
         return None
 
-    patched = template.replace(
-        _BAILING_V3_ASSISTANT_START,
-        _BAILING_V3_ASSISTANT_START_WITH_GENERATION,
-        1,
-    ).replace(
+    patched = template.replace(start, replacement, 1).replace(
         _BAILING_V3_ASSISTANT_END,
         _BAILING_V3_ASSISTANT_END_WITH_GENERATION,
         1,
@@ -318,7 +321,10 @@ def _patch_chat_template_for_training(tokenizer):
     # Bailing V3 adaptive already preserves thinking. Add Transformers'
     # generation tracking around assistant bodies so loss masks do not depend
     # on delimiters that may also occur literally in message payloads.
-    if "preserved_thinking = true" in template and "preserved_thinking or" in template:
+    if any(
+        f"{flag} = true" in template and f"{flag} or" in template
+        for flag in ("preserved_thinking", "preserve_thinking")
+    ):
         patched = _add_bailing_v3_generation_tags(template)
         if patched is None:
             raise ValueError(
