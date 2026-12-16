@@ -2111,7 +2111,7 @@ class LossTermConfig:
 
 @dataclass
 class AdaptiveEntropyConfig:
-    """Adjust the Megatron PPO entropy bonus after each successful update."""
+    """Adjust the entropy bonus after each successful actor update."""
 
     target: float = field(
         metadata={"help": "Positive target mean entropy in nats over accepted tokens."},
@@ -2169,8 +2169,8 @@ class PPOActorConfig(TrainEngineConfig):
     adaptive_entropy: AdaptiveEntropyConfig | None = field(
         default=None,
         metadata={
-            "help": "Optional adaptive entropy bonus for Megatron PPO. Omit to disable. "
-            "Requires entropy_requires_grad=True, token_mean and one PPO minibatch."
+            "help": "Adaptive entropy bonus for Megatron actors. Omit to disable. "
+            "Requires entropy_requires_grad=True, token_mean and ppo_n_minibatches=1."
         },
     )
 

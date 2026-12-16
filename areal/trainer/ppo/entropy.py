@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Optional adaptive entropy regularization for Megatron PPO updates."""
+"""Optional adaptive entropy regularization for Megatron actors."""
 
 from __future__ import annotations
 
@@ -14,7 +14,7 @@ if TYPE_CHECKING:
 
 
 class AdaptiveEntropy:
-    """Adjust the entropy bonus for the next successful PPO update.
+    """Adjust the entropy bonus for the next policy update.
 
     The target is the mean entropy in nats over accepted tokens. Below the
     target, increase the level by one increment up to the cap and apply it
@@ -50,7 +50,7 @@ class AdaptiveEntropy:
             or config.enable_tree_training
         ):
             raise ValueError(
-                "Entropy floor requires ordinary differentiable Megatron logits, token_mean and one PPO minibatch"
+                "Adaptive entropy requires ordinary differentiable Megatron logits, token_mean and ppo_n_minibatches=1"
             )
         return cls(config.adaptive_entropy)
 
@@ -70,7 +70,7 @@ class AdaptiveEntropy:
             raise RuntimeError("The entropy objective received detached entropy")
         assert self.totals is not None and self.coefficient is not None
         h = entropy.float()
-        # The control signal uses accepted tokens, the gradient keeps the PPO denominator.
+        # The control signal uses accepted tokens, the gradient keeps the policy loss denominator.
         self.totals.add_(
             torch.stack(
                 (

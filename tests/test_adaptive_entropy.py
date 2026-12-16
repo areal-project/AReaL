@@ -1,5 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
+from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
@@ -8,6 +10,7 @@ from omegaconf import OmegaConf
 
 from areal.api.cli_args import (
     AdaptiveEntropyConfig,
+    GRPOConfig,
     MOPDLossConfig,
     PPOActorConfig,
     PPOConfig,
@@ -61,6 +64,57 @@ actor:
     assert AdaptiveEntropyConfig(**saved.adaptive_entropy) == config.adaptive_entropy
 
 
+def test_megatron_grpo_recipe_applies_entropy_after_group_normalization():
+    recipe = (
+        Path(__file__).resolve().parents[1] / "examples/math/gsm8k_grpo_megatron.yaml"
+    )
+    raw, _ = parse_cli_args(
+        [
+            "--config",
+            str(recipe),
+            "+actor.megatron.entropy_requires_grad=true",
+            "+actor.adaptive_entropy={target:0.3,initial:0.001}",
+        ]
+    )
+    cfg = OmegaConf.to_object(to_structured_cfg(raw, GRPOConfig).actor)
+    assert cfg.reward_norm.mean_level == "group"
+    n = cfg.reward_norm.group_size
+    h = torch.full((n, 2), 0.1, requires_grad=True)
+
+    def train_batch(batch, *, loss_fn, loss_weight_fn):
+        # Opposite group-relative advantages still receive the same entropy term.
+        assert batch["advantages"][:, 0].min() < 0 < batch["advantages"][:, 0].max()
+        loss = loss_fn(batch["logprobs"], h, batch)
+        loss.backward()
+        return {"update_successful": True}
+
+    engine = SimpleNamespace(
+        train=lambda: None,
+        train_batch=train_batch,
+        get_version=lambda: 0,
+        data_parallel_group=None,
+        device=h.device,
+    )
+    actor = PPOActor(cfg, engine)
+    batch = {
+        "input_ids": torch.zeros(n, 2, dtype=torch.long),
+        "attention_mask": torch.ones(n, 2, dtype=torch.bool),
+        "loss_mask": torch.tensor([[False, True]]).repeat(n, 1),
+        "logprobs": torch.zeros(n, 2),
+        "prox_logp": torch.zeros(n, 2),
+        "rewards": torch.arange(n).float(),
+        "is_truncated": torch.zeros(n, dtype=torch.bool),
+    }
+    with (
+        patch("areal.trainer.ppo.actor.stats_tracker"),
+        patch.object(AdaptiveEntropy, "finish_megatron", AdaptiveEntropy.advance),
+    ):
+        actor.ppo_update(actor.compute_advantages([batch]))
+    expected = torch.zeros_like(h)
+    expected[:, 0] = -0.001 / n
+    torch.testing.assert_close(h.grad, expected, rtol=1e-6, atol=1e-8)
+
+
 @pytest.mark.parametrize(
     "settings",
     [
@@ -79,7 +133,7 @@ def test_invalid_adaptive_entropy_config(settings):
 
 
 @pytest.mark.parametrize("initial", [0.0, 0.005])
-def test_entropy_preserves_ppo_denominator_and_masks(initial):
+def test_entropy_preserves_policy_denominator_and_masks(initial):
     ctl = AdaptiveEntropy(AdaptiveEntropyConfig(target=0.3, initial=initial))
     logits = torch.tensor([[[2.0, 0.0], [1.0, 0.0], [3.0, 0.0]]], requires_grad=True)
     logp = logits.log_softmax(-1)
