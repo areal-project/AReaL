@@ -7,3 +7,7 @@ concurrency = 4
 max_steps = 35
 tool_execution_timeout = 50
 enable_web_browser = false
+sandbox_cpu = "2"
+sandbox_memory = "4Gi"
+max_output_tokens = 16384
+llm_timeout = 300.0
