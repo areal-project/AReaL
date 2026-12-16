@@ -88,6 +88,10 @@ def test_qwen4_arena_recipe_configures_swe_training_and_rollout(tmp_path, monkey
     actor_env = config.actor.scheduling_spec[0].env_vars
     rollout_env = config.rollout.scheduling_spec[0].env_vars
     assert actor_env["PYTORCH_ALLOC_CONF"] == "expandable_segments:True"
+    assert rollout_env["AREAL_QWEN4_R3_COMPACT"] == "1"
+    assert not config.rollout.return_routed_experts
+    assert not config.sglang.enable_return_routed_experts
+    assert not config.actor.megatron.enable_router_replay
     for name in allocation_keys:
         monkeypatch.setenv(name, rollout_env[name])
     launch = MagicMock()

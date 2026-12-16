@@ -33,6 +33,8 @@ rollout:
     mem: 64
     cmd: python -m areal.infra.rpc.rpc_server
     env_vars:
+      # Use dev554 route suffixes when router replay is enabled.
+      AREAL_QWEN4_R3_COMPACT: '1'
       # The forked rollout must use the AWEX memory-saver-compatible allocator.
       PYTORCH_ALLOC_CONF: expandable_segments:False
       PYTORCH_CUDA_ALLOC_CONF: expandable_segments:False
