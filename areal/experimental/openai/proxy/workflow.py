@@ -774,6 +774,27 @@ class OpenAIProxyWorkflow(RolloutWorkflow):
             agent_error = RuntimeError(
                 "Proxy session had a system failure as well as a model failure"
             )
+        limit_receipt = getattr(proxy_client, "tool_limit_receipt", None)
+        tool_limit_reached = False
+        if (
+            isinstance(limit_receipt, dict)
+            and limit_receipt.get("session_id") == proxy_client.session_id
+            and proxy_client.interaction_count > 0
+            and not proxy_client.system_error
+            and not proxy_client.context_overflow
+            and not invalid_tool_json
+            and not model_execution_timeout
+            and self.export_style == "concat"
+        ):
+            tool_limit_reached = (
+                await self._call_agent_hook(
+                    "confirm_tool_limit",
+                    agent_error,
+                    limit_receipt,
+                    proxy_client.tool_call_count,
+                )
+                is True
+            )
         failure_disposition: AgentFailureDisposition | None = None
         if agent_error is not None:
             failure_disposition = self._classify_agent_failure(
@@ -784,6 +805,8 @@ class OpenAIProxyWorkflow(RolloutWorkflow):
                 invalid_tool_json=invalid_tool_json,
                 model_execution_timeout=model_execution_timeout,
             )
+            if tool_limit_reached:
+                failure_disposition = "model_failure_zero"
             await self._call_agent_hook(
                 "record_failure_disposition",
                 data,
@@ -839,9 +862,15 @@ class OpenAIProxyWorkflow(RolloutWorkflow):
             )
             raise agent_error
 
+        await self._call_agent_hook(
+            "record_session_usage",
+            interaction_count=getattr(proxy_client, "interaction_count", 0),
+            tool_call_count=getattr(proxy_client, "tool_call_count", 0),
+        )
         recover_model_failure = (
             proxy_client.context_overflow
             or invalid_tool_json
+            or tool_limit_reached
             or failure_disposition == "model_failure_zero"
             or (episode_outcome is not None and episode_outcome.status == "model_error")
         )
@@ -849,11 +878,12 @@ class OpenAIProxyWorkflow(RolloutWorkflow):
             logger.warning(
                 "Recovering model failure with reward 0: context_overflow=%s, "
                 "invalid_tool_json=%s, model_execution_timeout=%s, "
-                "interactions=%d, agent_error=%s",
+                "interactions=%d, tool_limit_reached=%s, agent_error=%s",
                 proxy_client.context_overflow,
                 invalid_tool_json,
                 model_execution_timeout,
                 proxy_client.interaction_count,
+                tool_limit_reached,
                 agent_error,
             )
             stats_tracker.get(workflow_context.stat_scope()).scalar(

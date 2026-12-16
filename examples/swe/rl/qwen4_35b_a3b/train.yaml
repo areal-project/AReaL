@@ -52,12 +52,13 @@ rollout:
     export_style: concat
     turn_discount: 1.0
     admin_api_key: ${oc.env:SWE_RL_ADMIN_API_KEY}
+    prefix_matcher: examples.swe.ordered_matcher.match_swe_tool_prefix
     message_preprocessors:
     - examples.swe.preprocessors.MergeSystemMessages
     - examples.swe.preprocessors.StripAnthropicBillingHeader
     - examples.swe.preprocessors.StripAllSystemReminders
     - examples.swe.preprocessors.StripAnthropicCacheFields
-    - examples.swe.preprocessors.NormalizeToolCallArguments
+    - examples.swe.ordered_matcher.NormalizeOrderedToolArguments
     engine_max_tokens: 262144
     session_timeout_seconds: 15600
   return_routed_experts: false
@@ -228,6 +229,7 @@ perf_tracer:
     enabled: false
 econfig:
   dataset_source: arena
+  arena_tool_call_limit: 480
   arena_base_url: ${oc.env:ARENA_OPENAPI_BASE}
   arena_llm_route_mode: gateway
   arena_task_envs:

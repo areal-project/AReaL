@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import hashlib
 import hmac
 import inspect
 import json
@@ -13,9 +14,11 @@ import threading
 import time
 import uuid
 from collections.abc import AsyncGenerator, Iterable, Mapping
+from copy import copy
 from typing import TYPE_CHECKING, Any
 
 import aiohttp
+import orjson
 import uvicorn
 from anthropic.types.message import Message
 from fastapi import BackgroundTasks, Depends, FastAPI, HTTPException, Request
@@ -765,6 +768,15 @@ async def start_session(
     return StartSessionResponse(session_id=session_id, api_key=session_api_key)
 
 
+def _count_tool_calls(turn: InteractionWithTokenLogpReward) -> int:
+    """Count parallel calls in one sampled turn, before concat can duplicate it."""
+    return sum(
+        len(message.get("tool_calls") or ())
+        for message in turn.output_message_list or ()
+        if isinstance(message, dict) and message.get("role") == "assistant"
+    )
+
+
 @app.post(f"/{RL_END_SESSION_PATHNAME}")
 async def end_session(session_id: str = Depends(_require_session_key)):
     """End an RL session.
@@ -780,6 +792,11 @@ async def end_session(session_id: str = Depends(_require_session_key)):
             )
         session = _session_cache[session_id]
         interaction_count = len(session.completions)
+        tool_call_count = (
+            sum(_count_tool_calls(turn) for turn in session.completions.values())
+            if session.tool_call_limit is not None
+            else 0
+        )
         invalid_tool_json_message = _session_invalid_tool_errors.get(session_id, "")
 
     if getattr(_engine, "route_client", None) is not None:
@@ -792,6 +809,23 @@ async def end_session(session_id: str = Depends(_require_session_key)):
     return {
         "message": "success",
         "interaction_count": interaction_count,
+        "tool_call_count": tool_call_count,
+        "tool_limit_receipt": (
+            {
+                "session_id": session_id,
+                "leaf": session.tool_limit_leaf,
+                "released": session.released_tool_calls,
+                "generated": session.generated_tool_calls,
+            }
+            if session.tool_limit_leaf
+            and session.tool_limit_leaf == session.completions.last_interaction_id
+            and session.generated_tool_calls == tool_call_count
+            and not session.system_error
+            and not session.context_overflow
+            and not session.model_execution_timeout
+            and not invalid_tool_json_message
+            else None
+        ),
         "context_overflow": session.context_overflow,
         "context_overflow_message": session.context_overflow_message,
         "invalid_tool_json": bool(invalid_tool_json_message),
@@ -1080,6 +1114,47 @@ def _backend_context_length_message(error: Exception) -> str | None:
     return None
 
 
+def _chat_reply(
+    turn: InteractionWithTokenLogpReward, *, stream: bool, stopped: bool
+) -> ChatCompletion | AsyncGenerator[ChatCompletionChunk, None]:
+    """Replay cached output or close the harness without dispatching terminal tools."""
+    completion = turn.completion
+    response = turn.model_response
+    if stopped:
+        # This wire-only acknowledgment never enters the training cache.
+        completion = ChatCompletion(
+            id=completion.id,
+            created=completion.created,
+            model=completion.model,
+            object="chat.completion",
+            usage=completion.usage,
+            choices=[
+                {
+                    "index": 0,
+                    "finish_reason": "stop",
+                    "message": {
+                        "role": "assistant",
+                        "content": "Tool call limit reached.",
+                    },
+                }
+            ],
+        )
+        response = copy(response)
+        response.stop_reason = "stop"
+    if not stream:
+        return completion
+    message = completion.choices[0].message
+    return _openai_client.chat.completions._create_stream(
+        completion_id=completion.id,
+        current_time=completion.created,
+        model=completion.model,
+        output_text=message.content or "",
+        reasoning_text=getattr(message, "reasoning_content", ""),
+        tool_calls=message.tool_calls,
+        response=response,
+    )
+
+
 async def _call_client_create(
     create_fn,
     request: dict[str, Any] | BaseModel,
@@ -1103,6 +1178,73 @@ async def _call_client_create(
         session_data = _session_cache[session_id]
         session_data.update_last_access()
 
+    if not session_data.tool_call_limit or responses_api:
+        return await _create_session_completion(
+            create_fn, request, session_data, extra_ignored_args, stream, responses_api
+        )
+
+    # Serialize only capped Chat requests in this physical session. The client
+    # caches the complete parsed turn before yielding even its first SSE delta.
+    async with session_data.tool_budget_lock:
+        # An earlier request may have held the lock through session cleanup.
+        if (
+            session_data.is_completed
+            or _session_cache.get(session_id) is not session_data
+        ):
+            raise HTTPException(
+                status_code=410, detail="Session already ended or expired"
+            )
+        cache = session_data.completions
+        if session_data.tool_limit_leaf is not None:
+            return _chat_reply(
+                cache[session_data.tool_limit_leaf], stream=stream, stopped=True
+            )
+        body = (
+            request.model_dump(mode="json")
+            if isinstance(request, BaseModel)
+            else dict(request)
+        )
+        body.pop("stream", None)
+        body.pop("stream_options", None)
+        body["store"] = True
+        # Preserve all object ordering, including tool parameter schemas.
+        fingerprint = hashlib.sha256(orjson.dumps(body)).digest()
+        previous = cache.last_interaction_id if cache else None
+        if previous and session_data.last_chat_fingerprint == fingerprint:
+            return _chat_reply(cache[previous], stream=stream, stopped=False)
+        session_data.last_chat_fingerprint = None
+        result = await _create_session_completion(
+            create_fn, body, session_data, extra_ignored_args, stream, responses_api
+        )
+        if not cache or cache.last_interaction_id == previous:
+            return result  # Explicitly auxiliary request, outside the training cache.
+        key = cache.last_interaction_id
+        turn = cache[key]
+        session_data.last_chat_fingerprint = fingerprint
+        session_data.generated_tool_calls += _count_tool_calls(turn)
+        if session_data.generated_tool_calls < session_data.tool_call_limit:
+            session_data.released_tool_calls = session_data.generated_tool_calls
+            return result
+        session_data.tool_limit_leaf = key
+        logger.info(
+            "Arena tool limit reached: calls=%d, turns=%d",
+            session_data.generated_tool_calls,
+            len(cache),
+        )
+        if stream:
+            await result.aclose()
+        return _chat_reply(turn, stream=stream, stopped=True)
+
+
+async def _create_session_completion(
+    create_fn,
+    request: dict[str, Any] | BaseModel,
+    session_data: SessionData,
+    extra_ignored_args: list[str] | None,
+    stream: bool,
+    responses_api: bool,
+) -> ChatCompletion | Response | AsyncGenerator[ChatCompletionChunk, None]:
+    session_id = session_data.session_id
     request_index = (
         session_data.next_sampling_request_index() if _deterministic_sampling else None
     )
@@ -1457,6 +1599,9 @@ async def _deferred_openai_sse_stream(
     async def create_when_resumed():
         # The trainer can pause again before a woken request gets to run.
         while _resume_streams is not None:
+            session = _session_cache.get(session_id)
+            if session is not None and session.tool_limit_leaf:
+                break
             await _resume_streams.wait()
         return await _call_client_create(
             create_fn=_openai_client.chat.completions.create,

@@ -25,6 +25,7 @@ import httpx
 from examples.swe.arena_client import (
     ArenaAPIError,
     ArenaConfigurationError,
+    ArenaMissingScoreError,
     ArenaNotFound,
     ArenaOpenAPIClient,
     ArenaTaskFailedError,
@@ -547,6 +548,14 @@ class ArenaStreamAgentWorkflow(ScopedRolloutWorkflow):
         experiment_name: str = "",
     ) -> None:
         self.econfig = econfig or {}
+        self.tool_call_limit = self.econfig.get("arena_tool_call_limit")
+        if self.tool_call_limit is not None and (
+            type(self.tool_call_limit) is not int or self.tool_call_limit <= 0
+        ):
+            raise ValueError("arena_tool_call_limit must be a positive integer or None")
+        self._session_usage: ContextVar[dict[str, int | bool]] = ContextVar(
+            "arena_session_usage", default={}
+        )
         self.gen_args = gen_args or {}
         self.experiment_name = experiment_name
         self.reject_terminal_task_failures = reject_terminal_task_failures
@@ -1726,6 +1735,56 @@ class ArenaStreamAgentWorkflow(ScopedRolloutWorkflow):
             and disposition == "unknown_failure_reject"
         )
 
+    def confirm_tool_limit(
+        self, error: Exception | None, receipt: dict, generated: int
+    ) -> bool:
+        """Accept a verified stop with a score or a known missing Arena result."""
+        released = receipt.get("released")
+        if not (
+            self.tool_call_limit is not None
+            and isinstance(receipt.get("leaf"), str)
+            and receipt["leaf"]
+            and type(released) is int
+            and 0 <= released < self.tool_call_limit <= generated
+            and receipt.get("generated") == generated
+        ):
+            return False
+        self._session_usage.set(
+            {
+                "released_tool_calls": released,
+                "suppressed_tool_calls": generated - released,
+            }
+        )
+        if error is None:
+            return True
+        if isinstance(error, ArenaMissingScoreError):
+            result = error.result
+            if result.status in {"DONE", "OK"} and result.score is None:
+                self._task_result.set(result)
+                return True
+        if isinstance(error, ArenaTaskFailedError) and error.result is not None:
+            return (
+                error.status in {"COLLECT_FAILED", "NO_OUTPUT"}
+                and error.result.status == error.status
+                and error.result.task_id == error.task_id
+            )
+        return False
+
+    def record_session_usage(
+        self, *, interaction_count: int, tool_call_count: int
+    ) -> None:
+        """Track model turns and generated tool calls separately per episode."""
+        if self.tool_call_limit is None:
+            return
+        usage = {
+            **self._session_usage.get(),
+            "interaction_count": interaction_count,
+            "tool_call_count": tool_call_count,
+            "tool_limit_failure": "suppressed_tool_calls" in self._session_usage.get(),
+        }
+        self._session_usage.set(usage)
+        _record_arena_metrics(**{f"arena/{k}": float(v) for k, v in usage.items()})
+
     def get_episode_reward_for_export(
         self,
         data: dict[str, Any],
@@ -1832,10 +1891,10 @@ class ArenaStreamAgentWorkflow(ScopedRolloutWorkflow):
             self._task_result_dumped.set(False)
             self._task_failure_reason.set(None)
 
-    def get_episode_metadata(self) -> dict[str, str]:
+    def get_episode_metadata(self) -> dict[str, Any]:
         """Return bounded identifiers used to join rollout and Arena audits."""
 
-        metadata: dict[str, str] = {}
+        metadata: dict[str, Any] = dict(self._session_usage.get())
         session_id = self._proxy_session_id.get()
         if session_id:
             metadata["session_id"] = session_id
@@ -1879,6 +1938,8 @@ class ArenaStreamAgentWorkflow(ScopedRolloutWorkflow):
         """Supply generation defaults for requests that omit these fields."""
         del data
         metadata = {"generation_args": dict(self.gen_args)} if self.gen_args else {}
+        if self.tool_call_limit is not None:
+            metadata["tool_call_limit"] = self.tool_call_limit
         auxiliary_prompts = self.econfig.get("arena_auxiliary_system_prompts", [])
         if auxiliary_prompts:
             if not isinstance(auxiliary_prompts, list) or any(
@@ -1958,6 +2019,7 @@ class ArenaStreamAgentWorkflow(ScopedRolloutWorkflow):
         self._task_result_dumped.set(False)
         self._task_failure_reason.set(None)
         self._proxy_session_id.set("")
+        self._session_usage.set({})
         error: BaseException | None = None
         try:
             return await self._run_task(data, **extra_kwargs)
@@ -2678,6 +2740,7 @@ class ArenaStreamAgentWorkflow(ScopedRolloutWorkflow):
                 },
                 "arena_score": result.score,
                 "training_score": training_score,
+                **self._session_usage.get(),
                 "sub_scores": None if sub_scores_truncated else result.sub_scores,
                 "sub_scores_present": result.sub_scores is not None,
                 "sub_scores_size_bytes": sub_scores_size_bytes,

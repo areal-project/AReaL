@@ -27,6 +27,8 @@ class SWEEnvConfig:
         codex_provider: Optional Codex provider override.
         arena_auxiliary_system_prompts: Exact system prompts identifying tool-free
             model calls to exclude from training trajectories. Empty disables exclusion.
+        arena_tool_call_limit: Stop a Chat episode at this many generated tool calls.
+            Use None to disable the limit.
         step_limit: Maximum number of agent interaction steps per episode.
         max_completion_tokens: Maximum completion tokens for the agent LLM.
         timeout: Maximum time allowed for a single episode in seconds.
@@ -113,6 +115,12 @@ class SWEEnvConfig:
         default=1_000_000,
         metadata={
             "help": "Maximum serialized Arena raw payload bytes per audit record."
+        },
+    )
+    arena_tool_call_limit: int | None = field(
+        default=None,
+        metadata={
+            "help": "Stop Arena Chat at this many generated tool calls and train the final chain with zero reward."
         },
     )
     arena_log_per_task_reward: bool = field(

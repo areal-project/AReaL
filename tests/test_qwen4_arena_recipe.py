@@ -49,6 +49,16 @@ def test_qwen4_arena_recipe_configures_swe_training_and_rollout(tmp_path, monkey
     assert config.actor.prox_logp_method == "reuse_train_logp"
     assert config.actor.advantage.outcome_reward_shaping is None
     assert config.rollout.agent.export_style == "concat"
+    assert (
+        config.rollout.agent.prefix_matcher
+        == "examples.swe.ordered_matcher.match_swe_tool_prefix"
+    )
+    assert (
+        trainer.train.call_args.kwargs["workflow_kwargs"]["econfig"][
+            "arena_tool_call_limit"
+        ]
+        == 480
+    )
     assert config.actor.megatron.moe_permute_fusion
     assert config.saver.freq_steps == 20
     assert config.actor.scheduling_spec[0].env_vars["QWEN4_ACTOR_COMPACT_QSA"] == "1"

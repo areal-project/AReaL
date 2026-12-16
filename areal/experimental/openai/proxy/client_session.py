@@ -119,6 +119,8 @@ class OpenAIProxyClient:
         self.session_id: str | None = None
         self._session_api_key: str | None = None
         self.interaction_count = 0
+        self.tool_call_count = 0
+        self.tool_limit_receipt: dict[str, Any] | None = None
         self.context_overflow = False
         self.context_overflow_message = ""
         self.invalid_tool_json = False
@@ -312,6 +314,8 @@ class OpenAIProxyClient:
                 headers=self._session_auth_headers(),
             )
             self.interaction_count = int(data.get("interaction_count", 0))
+            self.tool_call_count = int(data.get("tool_call_count", 0))
+            self.tool_limit_receipt = data.get("tool_limit_receipt")
             self.context_overflow = bool(data.get("context_overflow", False))
             self.context_overflow_message = str(
                 data.get("context_overflow_message", "")
