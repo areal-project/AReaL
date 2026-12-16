@@ -6,6 +6,7 @@ import base64
 import contextlib
 import os
 import pickle
+import re
 from concurrent.futures import ThreadPoolExecutor
 from io import BytesIO
 from types import SimpleNamespace
@@ -24,6 +25,41 @@ from areal.utils.sglang_image import (
     image_prompt_metadata,
     image_request_kwargs,
 )
+
+
+@pytest.mark.asyncio
+async def test_tokenized_qwen_prompt_preserves_literal_image_text():
+    """Only a real Qwen marker consumes an image in a tokenized prompt."""
+    base = pytest.importorskip("sglang.srt.multimodal.processors.base_processor")
+    from areal.engine.sglang_processors.qwen_vl import AReaLQwenImageProcessor
+
+    marker = "<|vision_start|><|image_pad|><|vision_end|>"
+    tokens = base.MultimodalSpecialTokens(
+        image_token=marker,
+        image_token_id=42,
+        image_token_regex=re.compile(re.escape(marker) + r"|<image>"),
+    ).build(None)
+    processor = object.__new__(AReaLQwenImageProcessor)
+    processor.skip_tokenizer_init = True
+    prompt = f"<image>{marker}# hp <image> <y>"
+    processor._tokenizer = Mock()
+    processor._tokenizer.decode.return_value = prompt
+    ids = [1, 2, 3, 41, 42, 43, 4, 5, 6]
+    image = Image.new("RGB", (8, 8))
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        processor.io_executor = executor
+        result = await processor.load_mm_data(ids, tokens, image_data=[image])
+        assert result.input_ids == ids
+        assert result.input_text == prompt
+        assert len(result.images) == 1
+
+        # A subsequent string request still uses the shared /generate sentinel.
+        legacy = await processor.load_mm_data("<image>", tokens, image_data=[image])
+        assert legacy.input_text == marker
+        assert len(legacy.images) == 1
+        processor._tokenizer.decode.return_value = marker * 2 + "<image>"
+        with pytest.raises(ValueError, match="placeholders do not match"):
+            await processor.load_mm_data([41, 42, 43] * 2, tokens, image_data=[image])
 
 
 @pytest.mark.asyncio
@@ -336,6 +372,8 @@ def test_pixel_limits_preserve_sampled_token_boundaries(
     # Sampling may emit two pieces even when the tokenizer prefers one.
     suffix = [hf.tokenizer.convert_tokens_to_ids(piece) for piece in ("x", "yz")]
     assert hf.tokenizer.encode("xyz", add_special_tokens=False) != suffix
+    # The legacy /generate sentinel is plain text in sampled tool code.
+    suffix += hf.tokenizer.encode("# hp <image> <y>", add_special_tokens=False)
     expected = prepared.input_ids + suffix
     wire = image_request_kwargs(
         ModelRequest(input_ids=expected, image_data=images, processor=hf)
