@@ -28,6 +28,8 @@ from areal.api.env_api import EpisodeOutcome, ProxyEndpoint
 _SDK_LOCK = threading.Lock()
 _TRUST_ENV = ContextVar("swe_mm_trust_env", default=False)
 _KEY_HEADER = "OPEN-SANDBOX-API-KEY"
+_DATA_URI_RE = re.compile(r"data:image/[a-zA-Z0-9.+-]+;base64,[A-Za-z0-9+/=]+")
+_MAX_ENV_PROBLEM_CHARS = 32768
 
 
 @lru_cache(maxsize=1)
@@ -52,6 +54,35 @@ def _redact_secrets(text: str, *candidates: str | None) -> str:
         if secret and len(secret) >= 4:
             text = text.replace(secret, "[REDACTED]")
     return text
+
+
+def _jest_worker_count(sandbox_cpu: str) -> int:
+    try:
+        return max(1, int(float(sandbox_cpu)))
+    except (TypeError, ValueError):
+        return 2
+
+
+def _build_startup_command(token: str, jest_workers: int) -> str:
+    jest_wrap = (
+        "for J in /testbed/node_modules/.bin/jest "
+        "/testbed/packages/*/node_modules/.bin/jest; do "
+        'if [ -L "$J" ]; then '
+        'R=$(readlink -f "$J") && [ -f "$R" ] && rm -f "$J" && '
+        "printf '#!/usr/bin/env node\\n"
+        "const a=process.argv.slice(2);\\n"
+        'if(!a.some(x=>x==="-i"||x==="--runInBand"||x==="-w"||'
+        'x==="--maxWorkers"||x.startsWith("--maxWorkers=")||x.startsWith("-w=")))'
+        f'{{process.argv.splice(2,0,"--maxWorkers={jest_workers}");}}\\n'
+        'require("%s");\\n\' "$R" > "$J" && chmod +x "$J"; '
+        "fi; done"
+    )
+    return (
+        "git -C /testbed config core.fileMode false || true; "
+        f"{jest_wrap}; "
+        "nohup swerex-remote --host 0.0.0.0 --port 8000 "
+        f"--auth-token {token} >/tmp/swerex.log 2>&1 </dev/null &"
+    )
 
 
 def _make_spec(task: dict[str, Any]) -> Any:
@@ -276,11 +307,8 @@ def _deployment_type() -> type:
 
         async def _launch_runtime(self, sb: Any, start: float) -> None:
             token = secrets.token_hex(32)
-            result = await sb.commands.run(
-                "git -C /testbed config core.fileMode false || true; "
-                "nohup swerex-remote --host 0.0.0.0 --port 8000 "
-                f"--auth-token {token} >/tmp/swerex.log 2>&1 </dev/null &"
-            )
+            workers = _jest_worker_count(self.backend.sandbox_cpu)
+            result = await sb.commands.run(_build_startup_command(token, workers))
             if result.error:
                 raise RuntimeError("SWE-ReX startup failed")
             endpoint = await sb.get_endpoint(8000)
@@ -346,7 +374,9 @@ def _deployment_type() -> type:
                 )
                 stdout_lines = getattr(result.logs, "stdout", None) or []
                 stderr_lines = getattr(result.logs, "stderr", None) or []
-                output = "\n".join(line.text for line in [*stdout_lines, *stderr_lines])
+                output = "\n".join(
+                    line.text.rstrip("\r\n") for line in [*stdout_lines, *stderr_lines]
+                )
                 if not output.strip():
                     raise RuntimeError("Verifier produced no output")
                 return output
@@ -456,7 +486,10 @@ class SWEAgentOpenSandboxBackend:
 
         class OfflineIssue(TextProblemStatement):
             def get_problem_statement_for_env(self) -> str:
-                return task["problem_statement"]
+                stripped = _DATA_URI_RE.sub(
+                    "[image omitted in env]", task["problem_statement"]
+                )
+                return stripped[:_MAX_ENV_PROBLEM_CHARS]
 
         metrics = dict.fromkeys(
             (

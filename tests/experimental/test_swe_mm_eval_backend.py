@@ -164,6 +164,7 @@ def sdk(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> SimpleNamespace:
         async def run(self, command: str) -> SimpleNamespace:
             if self.phase == "start":
                 assert "core.fileMode false" in command
+                assert "--maxWorkers=2" in command
                 assert "nohup swerex-remote" in command
                 return SimpleNamespace(error=None)
             assert "cd /testbed && bash /tmp/eval.sh" in command
@@ -223,10 +224,9 @@ def sdk(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> SimpleNamespace:
         ) -> SimpleNamespace:
             assert threading.get_ident() != main_thread
             assert "data:image/png;base64," in problem_statement.text
-            assert (
-                problem_statement.get_problem_statement_for_env()
-                == state.task["problem_statement"]
-            )
+            env_problem = problem_statement.get_problem_statement_for_env()
+            assert "data:image/png;base64," not in env_problem
+            assert len(env_problem) <= 32768
             state.outputs.append(output_dir)
             self.model.query()
             asyncio.run(env.deployment.runtime.run_in_session("ls"))
