@@ -33,6 +33,7 @@ from areal.trainer.ppo.advantage_algorithms import (
 from areal.trainer.ppo.advantage_algorithms import (
     _shape_advantages_with_process_weighting as _shape_advantages_with_process_weighting,
 )
+from areal.trainer.ppo.entropy import AdaptiveEntropy
 from areal.trainer.ppo.loss import ActorLoss
 from areal.trainer.ppo.loss_functions import mopd_loss
 from areal.trainer.ppo.loss_functions import policy_loss as policy_token_loss
@@ -158,11 +159,14 @@ def _infer_prompt_lens(
 
 
 class PPOActor:
+    _entropy_controller: AdaptiveEntropy | None = None
+
     def __init__(self, config: PPOActorConfig, engine: TrainEngine):
         self.config = config
         self.engine = engine
 
         self.advantage_fn = resolve_advantage_fn(config)
+        self._entropy_controller = AdaptiveEntropy.from_env(config)
         self.actor_loss = ActorLoss(config) if config.losses else None
 
         self.temperature = config.temperature
@@ -175,6 +179,8 @@ class PPOActor:
 
     def configure_mopd_loss(self, config: MOPDLossConfig) -> None:
         """Bind static MOPD loss settings once on each actor worker."""
+        if self._entropy_controller is not None:
+            raise ValueError("Adaptive entropy with distillation is not supported.")
         if self.config.use_score_centering:
             raise ValueError("Score centering with distillation is not supported.")
         if (
@@ -746,6 +752,9 @@ class PPOActor:
             for mb, r3_mb, loss_step in zip(
                 mb_inputs, r3_mb_inputs, loss_steps, strict=True
             ):
+                controller = self._entropy_controller
+                if controller is not None:
+                    controller.begin(self.engine.device)
                 if self.config.losses:
                     loss_fn = functools.partial(
                         loss_step, current_version=current_version
@@ -753,6 +762,7 @@ class PPOActor:
                 else:
                     loss_fn = functools.partial(
                         grpo_loss_fn,
+                        entropy_controller=controller,
                         use_score_centering=self.config.use_score_centering,
                         eps_clip=self.config.eps_clip,
                         eps_clip_higher=self.config.eps_clip_higher,
@@ -776,6 +786,12 @@ class PPOActor:
                         loss_fn=loss_fn,
                         loss_weight_fn=loss_step.loss_weight,
                     )
+                if controller is not None:
+                    metrics = controller.finish_megatron(
+                        bool(train_stat["update_successful"])
+                    )
+                    for name, value in metrics.items():
+                        stats_tracker.weighted_mean(name, value, torch.ones_like(value))
                 stats_tracker.scalar(**train_stat)
 
     def _split_r3_minibatches(
@@ -1022,13 +1038,16 @@ def grpo_loss_fn(
     vocab_norm_logits: torch.Tensor | None = None,
     use_score_centering: bool = False,
     sc_correction: torch.Tensor | None = None,
+    entropy_controller: AdaptiveEntropy | None = None,
 ):
     """Compute loss and logging stats using the actor's assembled reduction."""
-    if use_score_centering and (
+    if (use_score_centering or entropy_controller is not None) and (
         mopd_loss_config is not None
         or input_data.get("mopd_teacher_logp_sum") is not None
         or input_data.get("teacher_logp") is not None
     ):
+        if entropy_controller is not None:
+            raise ValueError("Adaptive entropy with distillation is not supported.")
         raise ValueError("Score centering with distillation is not supported.")
     denominator_mask = input_data["loss_mask"].bool()
     pg_reduction = (
@@ -1103,6 +1122,7 @@ def grpo_loss_fn(
         return loss
 
     old_logp = input_data["logprobs"]
+    live_entropy = entropy
     entropy = entropy.detach()
     loss, stat, loss_mask, prox_logp_gt = compute_policy_surrogate(
         logprobs,
@@ -1188,6 +1208,11 @@ def grpo_loss_fn(
         rkl_penalty = rkl_penalty / denominator_mask.sum().clamp(min=1)
         loss = rl_loss_weight * loss + distill_loss_weight * rkl_penalty
         rkl_stat = log_ratio.detach() * loss_mask
+
+    if entropy_controller is not None:
+        loss = loss + entropy_controller.penalty(
+            live_entropy, loss_mask & mopd_loss_mask, pg_reduction
+        )
 
     # Match the engine's aggregation across microbatches and data-parallel ranks.
     stats_tracker.weighted_mean(
