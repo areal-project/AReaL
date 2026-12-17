@@ -142,6 +142,7 @@ train_dataset:
   num_workers: 0
   path: ${oc.env:HARBOR_TASKS_DIR}
   type: rl
+  scheduling_spec: null
   dataset_kwargs:
     limit: 256
 

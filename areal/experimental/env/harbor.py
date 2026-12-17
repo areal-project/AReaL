@@ -18,7 +18,7 @@ import re
 from collections.abc import Mapping
 from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 from urllib.parse import urlparse
 from uuid import uuid4
 
@@ -76,6 +76,13 @@ class HarborBackend:
         time and merged underneath explicit constructor arguments.
     reward_key:
         Preferred key in ``TrialResult.verifier_result.rewards`` (default ``"reward"``).
+    reward_aggregation:
+        Fallback policy when ``reward_key`` is absent from a multi-metric
+        ``rewards`` dict: ``"strict"`` (default) rejects ambiguous multi-metric
+        outputs as unscored instead of averaging unrelated metrics; ``"mean"``
+        averages all finite numeric metrics. When ``reward_key`` is explicitly
+        present with an invalid (non-finite / non-numeric) value, the episode
+        is always rejected regardless of ``reward_aggregation``.
     inject_proxy_env:
         Inject ``OPENAI_*`` / ``ANTHROPIC_*`` / ``AREAL_SESSION_ID`` into
         ``AgentConfig.env`` for in-sandbox LLM harnesses (such as ``codex`` or
@@ -84,6 +91,15 @@ class HarborBackend:
     """
 
     name = "harbor"
+
+    _UNSET: Any = object()
+    _DEFAULT_AGENT_NAME = "terminus-2"
+    _DEFAULT_ENVIRONMENT_TYPE = "docker"
+    _DEFAULT_TRIALS_DIR = "/tmp/areal/harbor_trials"
+    _DEFAULT_TIMEOUT_MULTIPLIER = 1.0
+    _DEFAULT_DELETE_ENVIRONMENT = True
+    _DEFAULT_FORCE_BUILD = False
+    _VALID_REWARD_AGGREGATIONS = frozenset({"strict", "mean"})
 
     _NON_LLM_AGENTS = frozenset({"oracle", "nop"})
     _TERMINUS_AGENTS = frozenset({"terminus", "terminus-1", "terminus-2"})
@@ -108,18 +124,18 @@ class HarborBackend:
     def __init__(
         self,
         *,
-        agent_name: str | None = "terminus-2",
+        agent_name: str | None = _UNSET,
         agent_import_path: str | None = None,
         model: str | None = None,
-        environment_type: str = "docker",
-        trials_dir: str | Path = "/tmp/areal/harbor_trials",
-        timeout_multiplier: float = 1.0,
+        environment_type: str = _UNSET,
+        trials_dir: str | Path = _UNSET,
+        timeout_multiplier: float = _UNSET,
         override_timeout_sec: float | None = None,
         override_cpus: int | None = None,
         override_memory_mb: int | None = None,
         override_storage_mb: int | None = None,
-        delete_environment: bool = True,
-        force_build: bool = False,
+        delete_environment: bool = _UNSET,
+        force_build: bool = _UNSET,
         agent_kwargs: Mapping[str, Any] | None = None,
         terminus_kwargs: Mapping[str, Any] | None = None,
         agent_env: Mapping[str, str] | None = None,
@@ -127,6 +143,7 @@ class HarborBackend:
         environment_env: Mapping[str, str] | None = None,
         trial_config_path: str | Path | None = None,
         reward_key: str = "reward",
+        reward_aggregation: Literal["strict", "mean"] = "strict",
         inject_proxy_env: bool = True,
     ) -> None:
         if override_cpus is not None and (
@@ -137,18 +154,91 @@ class HarborBackend:
             raise ValueError(
                 f"override_cpus must be a positive int or None, got {override_cpus!r}"
             )
-        self.agent_name = agent_name
+        if reward_aggregation not in self._VALID_REWARD_AGGREGATIONS:
+            raise ValueError(
+                "reward_aggregation must be 'strict' or 'mean', "
+                f"got {reward_aggregation!r}"
+            )
+
+        self.trial_config_path = (
+            str(trial_config_path) if trial_config_path is not None else None
+        )
+        # Preload at construction time so run_episode never performs blocking
+        # filesystem reads on the async rollout event loop.
+        self._base_trial_config = self._load_base_trial_config(self.trial_config_path)
+        base_agent = self._base_trial_config.get("agent") or {}
+        base_env = self._base_trial_config.get("environment") or {}
+
+        # Preserve base trial_config_path values when constructor kwargs are omitted;
+        # apply defaults only when neither explicit arg nor base config supplies one.
+        if agent_name is self._UNSET:
+            resolved_agent_name = (
+                base_agent["name"]
+                if "name" in base_agent
+                else (
+                    None
+                    if agent_import_path is not None
+                    or base_agent.get("import_path") is not None
+                    else self._DEFAULT_AGENT_NAME
+                )
+            )
+        else:
+            resolved_agent_name = agent_name
+
+        if environment_type is self._UNSET:
+            resolved_env_type = str(
+                base_env.get("type") or self._DEFAULT_ENVIRONMENT_TYPE
+            )
+        else:
+            resolved_env_type = str(environment_type)
+
+        if trials_dir is self._UNSET:
+            resolved_trials_dir = str(
+                self._base_trial_config.get("trials_dir") or self._DEFAULT_TRIALS_DIR
+            )
+        else:
+            resolved_trials_dir = str(trials_dir)
+
+        if timeout_multiplier is self._UNSET:
+            base_tm = self._base_trial_config.get("timeout_multiplier")
+            resolved_timeout_multiplier = float(
+                base_tm if base_tm is not None else self._DEFAULT_TIMEOUT_MULTIPLIER
+            )
+        else:
+            resolved_timeout_multiplier = float(timeout_multiplier)
+
+        if delete_environment is self._UNSET:
+            base_delete = base_env.get("delete")
+            resolved_delete_environment = bool(
+                base_delete
+                if base_delete is not None
+                else self._DEFAULT_DELETE_ENVIRONMENT
+            )
+        else:
+            resolved_delete_environment = bool(delete_environment)
+
+        if force_build is self._UNSET:
+            base_force_build = base_env.get("force_build")
+            resolved_force_build = bool(
+                base_force_build
+                if base_force_build is not None
+                else self._DEFAULT_FORCE_BUILD
+            )
+        else:
+            resolved_force_build = bool(force_build)
+
+        self.agent_name = resolved_agent_name
         self.agent_import_path = agent_import_path
         self.model = model
-        self.environment_type = environment_type
-        self.trials_dir = str(trials_dir)
-        self.timeout_multiplier = float(timeout_multiplier)
+        self.environment_type = resolved_env_type
+        self.trials_dir = resolved_trials_dir
+        self.timeout_multiplier = resolved_timeout_multiplier
         self.override_timeout_sec = override_timeout_sec
         self.override_cpus = override_cpus
         self.override_memory_mb = override_memory_mb
         self.override_storage_mb = override_storage_mb
-        self.delete_environment = bool(delete_environment)
-        self.force_build = bool(force_build)
+        self.delete_environment = resolved_delete_environment
+        self.force_build = resolved_force_build
         self.agent_kwargs = copy.deepcopy(dict(agent_kwargs or {}))
         self.terminus_kwargs = copy.deepcopy(dict(terminus_kwargs or {}))
         self.agent_env = {str(k): str(v) for k, v in (agent_env or {}).items()}
@@ -156,13 +246,8 @@ class HarborBackend:
         self.environment_env = {
             str(k): str(v) for k, v in (environment_env or {}).items()
         }
-        self.trial_config_path = (
-            str(trial_config_path) if trial_config_path is not None else None
-        )
-        # Preload at construction time so run_episode never performs blocking
-        # filesystem reads on the async rollout event loop.
-        self._base_trial_config = self._load_base_trial_config(self.trial_config_path)
         self.reward_key = reward_key
+        self.reward_aggregation = reward_aggregation
         self.inject_proxy_env = bool(inject_proxy_env)
 
     @classmethod
@@ -296,24 +381,37 @@ class HarborBackend:
             return None, {}
 
         numeric_rewards: dict[str, float] = {}
+        raw_has_reward_key = False
         for key, val in rewards.items():
+            key_str = str(key)
+            if key_str == self.reward_key:
+                raw_has_reward_key = True
             if isinstance(val, bool) or not isinstance(val, (int, float)):
                 continue
             fval = float(val)
             if math.isfinite(fval):
-                numeric_rewards[str(key)] = fval
+                numeric_rewards[key_str] = fval
+
+        # If the configured primary reward key was explicitly emitted with an
+        # invalid (non-finite / non-numeric) value, never substitute another metric.
+        if raw_has_reward_key:
+            return numeric_rewards.get(self.reward_key), numeric_rewards
 
         if not numeric_rewards:
             return None, {}
 
-        if self.reward_key in numeric_rewards:
-            primary = numeric_rewards[self.reward_key]
-        elif len(numeric_rewards) == 1:
-            primary = next(iter(numeric_rewards.values()))
-        else:
-            primary = sum(numeric_rewards.values()) / len(numeric_rewards)
+        if len(numeric_rewards) == 1:
+            return next(iter(numeric_rewards.values())), numeric_rewards
 
-        return primary, numeric_rewards
+        if self.reward_aggregation == "mean":
+            return (
+                sum(numeric_rewards.values()) / len(numeric_rewards),
+                numeric_rewards,
+            )
+
+        # Strict mode: refuse to silently average multi-metric outputs with
+        # potentially unrelated semantics or scales when reward_key is absent.
+        return None, numeric_rewards
 
     @staticmethod
     def _timing_seconds(timing: Any) -> float | None:
@@ -554,22 +652,33 @@ class HarborBackend:
         primary_reward, all_rewards = self._extract_reward(raw_rewards)
 
         exceptions = self._collect_exceptions(result)
-        primary_exc = exceptions[0] if exceptions else None
-        exc_type = (
-            str(getattr(primary_exc, "exception_type", ""))
-            if primary_exc is not None
-            else None
-        ) or None
-        exc_msg = (
-            str(getattr(primary_exc, "exception_message", ""))
-            if primary_exc is not None
-            else None
-        ) or None
+        parsed_exceptions: list[tuple[str | None, str | None]] = [
+            (
+                str(getattr(exc, "exception_type", "")) or None,
+                str(getattr(exc, "exception_message", "")) or None,
+            )
+            for exc in exceptions
+        ]
+        non_model_exceptions = [
+            (etype, emsg)
+            for etype, emsg in parsed_exceptions
+            if etype not in self._MODEL_ERROR_TYPES
+        ]
+        has_non_model_exc = bool(non_model_exceptions)
+
+        # Prefer the first non-model (infrastructure) exception when reporting
+        # failures so infra errors following a timeout are never masked.
+        if non_model_exceptions:
+            exc_type, exc_msg = non_model_exceptions[0]
+        elif parsed_exceptions:
+            exc_type, exc_msg = parsed_exceptions[0]
+        else:
+            exc_type, exc_msg = None, None
 
         # Harbor >= 0.28 sets ``reward_valid`` explicitly. Harbor 0.23 does not,
         # and SingleStepTrial still runs the verifier after NonZeroAgentExitCodeError
-        # (including auth/network errors). Only accept a score alongside an
-        # exception when Harbor explicitly marks it valid or when the exception
+        # (including auth/network errors). Only accept a score alongside exceptions
+        # when Harbor explicitly marks it valid or when every recorded exception
         # is a graded model-limit error (e.g. AgentTimeoutError).
         reward_valid = getattr(result, "reward_valid", None)
         if primary_reward is None or reward_valid is False:
@@ -577,7 +686,7 @@ class HarborBackend:
         elif reward_valid is True:
             has_valid_reward = True
         else:
-            has_valid_reward = exc_type is None or exc_type in self._MODEL_ERROR_TYPES
+            has_valid_reward = not has_non_model_exc
 
         metrics: dict[str, float] = {}
         for key, val in all_rewards.items():
@@ -605,6 +714,10 @@ class HarborBackend:
             metadata["harbor_exception_type"] = exc_type
         if exc_msg is not None:
             metadata["harbor_exception_message"] = exc_msg
+        if len(parsed_exceptions) > 1:
+            metadata["harbor_exception_types"] = [
+                etype for etype, _ in parsed_exceptions if etype is not None
+            ]
 
         if has_valid_reward:
             return EpisodeOutcome(
@@ -615,7 +728,7 @@ class HarborBackend:
                 metadata=metadata,
             )
 
-        if exc_type in self._MODEL_ERROR_TYPES:
+        if parsed_exceptions and not has_non_model_exc:
             return EpisodeOutcome(
                 status="model_error",
                 reward=None,

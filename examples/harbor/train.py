@@ -96,7 +96,8 @@ def main(args: list[str]) -> None:
         split=config.train_dataset.split,
         dataset_config=config.train_dataset,
     )
-    if isinstance(train_dataset, Dataset):
+    validated_locally = isinstance(train_dataset, Dataset)
+    if validated_locally:
         config.validate_dataset_size(len(train_dataset))
 
     # Defer trainer import so `python3 examples/harbor/train.py --help` works
@@ -104,6 +105,8 @@ def main(args: list[str]) -> None:
     from areal.trainer import PPOTrainer
 
     with PPOTrainer(config, train_dataset=train_dataset, valid_dataset=None) as trainer:
+        if not validated_locally and hasattr(train_dataset, "__len__"):
+            config.validate_dataset_size(len(train_dataset))
         trainer.train(
             workflow=config.workflow,
             workflow_kwargs=config.build_workflow_kwargs(),

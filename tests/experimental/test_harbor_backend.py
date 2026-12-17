@@ -17,6 +17,7 @@ from types import ModuleType, SimpleNamespace
 from typing import Any
 
 import pytest
+import yaml
 
 from examples.harbor.train import HarborTrainConfig
 
@@ -605,3 +606,194 @@ def test_harbor_train_helpers_select_terminus_options_and_validate_batch_size() 
     cfg_codex.train_dataset.batch_size = 4
     with pytest.raises(ValueError, match="train_dataset.batch_size=4"):
         cfg_codex.validate_dataset_size(1)
+
+
+def test_harbor_backend_preserves_trial_config_defaults_unless_overridden(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    task_dir = tmp_path / "task-base"
+    _create_valid_harbor_task(task_dir)
+    base_cfg = tmp_path / "base_trial.yaml"
+    base_cfg.write_text(
+        yaml.safe_dump(
+            {
+                "trials_dir": str(tmp_path / "custom_trials"),
+                "timeout_multiplier": 2.5,
+                "agent": {"name": "claude-code", "model_name": "default"},
+                "environment": {
+                    "type": "daytona",
+                    "delete": False,
+                    "force_build": True,
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    def _ok_result(cfg: Any) -> Any:
+        return SimpleNamespace(
+            trial_name=cfg.trial_name,
+            trial_uri=f"file://{cfg.trials_dir}/{cfg.trial_name}",
+            task_name="task-base",
+            verifier_result=SimpleNamespace(rewards={"reward": 1.0}),
+            exception_info=None,
+            reward_valid=True,
+        )
+
+    seen_configs, _ = _install_fake_harbor(monkeypatch, result_factory=_ok_result)
+    backend = HarborBackend(trial_config_path=base_cfg)
+    outcome = asyncio.run(
+        backend.run_episode(
+            {"task_id": "t-base", "task_path": str(task_dir)}, _make_proxy()
+        )
+    )
+    assert outcome.status == "ok"
+    cfg = seen_configs[-1]
+    assert cfg.agent.name == "claude-code"
+    assert cfg.environment.type == "daytona"
+    assert cfg.environment.delete is False
+    assert cfg.environment.force_build is True
+    assert cfg.trials_dir == Path(tmp_path / "custom_trials")
+    assert cfg.timeout_multiplier == 2.5
+
+    # Explicit overrides still take precedence over base_trial.yaml.
+    seen_override, _ = _install_fake_harbor(monkeypatch, result_factory=_ok_result)
+    backend_override = HarborBackend(
+        trial_config_path=base_cfg,
+        environment_type="opensandbox",
+        delete_environment=True,
+    )
+    asyncio.run(
+        backend_override.run_episode(
+            {"task_id": "t-override", "task_path": str(task_dir)}, _make_proxy()
+        )
+    )
+    assert seen_override[-1].environment.type == "opensandbox"
+    assert seen_override[-1].environment.delete is True
+
+
+def test_harbor_backend_rejects_invalid_primary_reward_and_ambiguous_multi_metrics(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    task_dir = tmp_path / "task-rewards"
+    _create_valid_harbor_task(task_dir)
+    task = {"task_id": "t-rew", "task_path": str(task_dir)}
+
+    with pytest.raises(ValueError, match="reward_aggregation"):
+        HarborBackend(reward_aggregation="max")  # type: ignore[arg-type]
+
+    # Case 1: configured reward_key is present with NaN -> never substitute runtime.
+    _install_fake_harbor(
+        monkeypatch,
+        result_factory=lambda cfg: SimpleNamespace(
+            trial_name=cfg.trial_name,
+            trial_uri=f"file://{cfg.trials_dir}/{cfg.trial_name}",
+            task_name="task-rewards",
+            verifier_result=SimpleNamespace(
+                rewards={"reward": float("nan"), "runtime": 12.0}
+            ),
+            exception_info=None,
+            reward_valid=True,
+        ),
+    )
+    backend_mean = HarborBackend(trials_dir=tmp_path, reward_aggregation="mean")
+    nan_outcome = asyncio.run(backend_mean.run_episode(task, _make_proxy()))
+    assert nan_outcome.status == "env_error"
+    assert nan_outcome.reward is None
+    assert nan_outcome.metrics["harbor_reward_runtime"] == 12.0
+
+    # Case 2: reward_key absent with multiple numeric metrics -> rejected in strict mode,
+    # averaged only when reward_aggregation="mean" is explicitly configured.
+    _install_fake_harbor(
+        monkeypatch,
+        result_factory=lambda cfg: SimpleNamespace(
+            trial_name=cfg.trial_name,
+            trial_uri=f"file://{cfg.trials_dir}/{cfg.trial_name}",
+            task_name="task-rewards",
+            verifier_result=SimpleNamespace(rewards={"accuracy": 0.8, "latency": 12.0}),
+            exception_info=None,
+            reward_valid=True,
+        ),
+    )
+    backend_strict = HarborBackend(trials_dir=tmp_path)
+    strict_outcome = asyncio.run(backend_strict.run_episode(task, _make_proxy()))
+    assert strict_outcome.status == "env_error"
+    assert strict_outcome.reward is None
+
+    mean_outcome = asyncio.run(backend_mean.run_episode(task, _make_proxy()))
+    assert mean_outcome.status == "ok"
+    assert mean_outcome.reward == pytest.approx(6.4)
+
+
+def test_harbor_backend_infra_exception_after_timeout_vetoes_model_error(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    task_dir = tmp_path / "task-multi-exc"
+    _create_valid_harbor_task(task_dir)
+    task = {"task_id": "t-exc", "task_path": str(task_dir)}
+
+    timeout_exc = SimpleNamespace(
+        exception_type="AgentTimeoutError", exception_message="agent timed out"
+    )
+    infra_exc = SimpleNamespace(
+        exception_type="SandboxDisconnectedError",
+        exception_message="container lost during verification",
+    )
+
+    # Unscored trial with timeout followed by infra failure -> env_error (not model_error).
+    _install_fake_harbor(
+        monkeypatch,
+        result_factory=lambda cfg: SimpleNamespace(
+            trial_name=cfg.trial_name,
+            trial_uri=f"file://{cfg.trials_dir}/{cfg.trial_name}",
+            task_name="task-multi-exc",
+            verifier_result=None,
+            exception_info=timeout_exc,
+            recorded_exceptions=lambda: [timeout_exc, infra_exc],
+            reward_valid=False,
+        ),
+    )
+    backend = HarborBackend(trials_dir=tmp_path)
+    outcome = asyncio.run(backend.run_episode(task, _make_proxy()))
+    assert outcome.status == "env_error"
+    assert outcome.reward is None
+    assert outcome.reason == "SandboxDisconnectedError"
+    assert outcome.metadata["harbor_exception_types"] == [
+        "AgentTimeoutError",
+        "SandboxDisconnectedError",
+    ]
+
+    # Harbor 0.23 (reward_valid absent) with 0.0 reward + trailing infra failure -> env_error.
+    _install_fake_harbor(
+        monkeypatch,
+        result_factory=lambda cfg: SimpleNamespace(
+            trial_name=cfg.trial_name,
+            trial_uri=f"file://{cfg.trials_dir}/{cfg.trial_name}",
+            task_name="task-multi-exc",
+            verifier_result=SimpleNamespace(rewards={"reward": 0.0}),
+            exception_info=timeout_exc,
+            recorded_exceptions=lambda: [timeout_exc, infra_exc],
+        ),
+    )
+    legacy_outcome = asyncio.run(backend.run_episode(task, _make_proxy()))
+    assert legacy_outcome.status == "env_error"
+    assert legacy_outcome.reward is None
+    assert legacy_outcome.reason == "SandboxDisconnectedError"
+
+    # Timeout alone without valid reward -> still classified as model_error.
+    _install_fake_harbor(
+        monkeypatch,
+        result_factory=lambda cfg: SimpleNamespace(
+            trial_name=cfg.trial_name,
+            trial_uri=f"file://{cfg.trials_dir}/{cfg.trial_name}",
+            task_name="task-multi-exc",
+            verifier_result=None,
+            exception_info=timeout_exc,
+            recorded_exceptions=lambda: [timeout_exc],
+            reward_valid=False,
+        ),
+    )
+    timeout_only = asyncio.run(backend.run_episode(task, _make_proxy()))
+    assert timeout_only.status == "model_error"
+    assert timeout_only.reward is None
+    assert timeout_only.reason == "AgentTimeoutError"
