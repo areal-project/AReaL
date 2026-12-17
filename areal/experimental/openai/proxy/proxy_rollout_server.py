@@ -44,6 +44,7 @@ from areal.infra.utils.http import (
 from areal.infra.utils.http import validate_admin_api_key
 from areal.utils import name_resolve, names, seeding, stats_tracker
 from areal.utils.dynamic_import import import_from_string
+from areal.utils.environ import envs
 from areal.utils.errors import ModelExecutionTimeoutError
 from areal.utils.hf_utils import load_hf_processor_and_tokenizer
 from areal.utils.logging import getLogger
@@ -102,7 +103,7 @@ _STREAM_HEARTBEAT_INTERVAL_SECONDS = 30.0
 
 
 # Set AREAL_PROXY_WARN_ONCE=1 to avoid warning spamming
-_warn_once_enabled = os.environ.get("AREAL_PROXY_WARN_ONCE", "0") == "1"
+_warn_once_enabled = envs.AREAL_PROXY_WARN_ONCE.get() == "1"
 _warned_messages: set[str] = set()
 _warn_lock = threading.Lock()
 

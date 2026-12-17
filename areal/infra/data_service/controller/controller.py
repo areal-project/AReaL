@@ -12,7 +12,6 @@ from __future__ import annotations
 
 import asyncio
 import concurrent.futures
-import os
 import sys
 import threading
 import time
@@ -25,6 +24,7 @@ import aiohttp
 from areal.api.scheduler_api import Job
 from areal.infra.data_service.controller.config import DataServiceConfig
 from areal.utils import logging
+from areal.utils.environ import envs
 from areal.utils.network import format_hostport
 
 if TYPE_CHECKING:
@@ -42,7 +42,7 @@ class DataController:
     """
 
     _GUARD_SUFFIX = "-data"
-    _ADMIN_API_KEY = os.environ.get("AREAL_ADMIN_KEY", "areal-data-admin")
+    _ADMIN_API_KEY = envs.AREAL_ADMIN_KEY.get()
 
     def __init__(
         self,

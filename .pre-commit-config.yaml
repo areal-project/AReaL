@@ -101,6 +101,18 @@ repos:
         always_run: false
         require_serial: true
 
+  # Generate environment variable documentation
+  - repo: local
+    hooks:
+      - id: generate-env-docs
+        name: Generate environment variable documentation
+        entry: python docs/generate_env_docs.py
+        language: system
+        files: ^(areal/utils/environ\.py|docs/generate_env_docs\.py)$
+        pass_filenames: false
+        always_run: false
+        require_serial: true
+
   # Ensure SPDX license header in Python source files
   - repo: local
     hooks:
