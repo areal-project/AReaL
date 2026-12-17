@@ -4,15 +4,21 @@ Tests correctness of per-layer optim step against baseline optimizer.step().
 Uses mp.spawn pattern for multi-GPU distributed tests.
 """
 
+from pathlib import Path
+
 import pytest
 import torch
 import torch.distributed as dist
+import torch.distributed.checkpoint as dcp
 import torch.multiprocessing as mp
 from torch.distributed import init_device_mesh
-from torch.distributed.fsdp import CPUOffloadPolicy, MixedPrecisionPolicy
+from torch.distributed.fsdp import CPUOffloadPolicy, MixedPrecisionPolicy, fully_shard
 from transformers import AutoModelForCausalLM, Qwen2Config
 
-from areal.engine.fsdp_utils import PerLayerOptimWrapper, apply_fsdp2
+from areal.api import SaveLoadMeta
+from areal.engine.fsdp_engine import FSDPEngine
+from areal.engine.fsdp_utils import AdamKernel, PerLayerOptimWrapper, apply_fsdp2
+from areal.engine.fsdp_utils.checkpoint import DCPState
 from areal.engine.fsdp_utils.grad import fsdp2_clip_grad_norm
 from areal.engine.fsdp_utils.optimizer import _get_local_tensor
 
@@ -70,12 +76,13 @@ def _create_model_and_fsdp(config, device_mesh, use_cpu_offload=False):
     return model
 
 
-def _clip_grad_norm(model, device_mesh, max_norm=1.0):
+def _clip_grad_norm(model, device_mesh, max_norm=1.0, *, offload_params: bool = False):
     """Clip gradients using AReaL's fsdp2_clip_grad_norm."""
     return fsdp2_clip_grad_norm(
         list(model.parameters()),
         max_norm=max_norm,
         fsdp_group=device_mesh.get_group(),
+        offload_params=offload_params,
     )
 
 
@@ -147,11 +154,10 @@ def _test_correctness_worker(rank, world_size, rendezvous_file, use_cpu_offload)
     device_mesh = _setup_distributed(rank, world_size, rendezvous_file)
     config = _create_tiny_config()
 
-    # --- Baseline: standard optimizer.step() ---
+    # The wrapper always updates on GPU, even with CPU offload. Compare against
+    # GPU AdamW to avoid differences in CPU and GPU bfloat16 rounding.
     torch.manual_seed(42)
-    model_baseline = _create_model_and_fsdp(
-        config, device_mesh, use_cpu_offload=use_cpu_offload
-    )
+    model_baseline = _create_model_and_fsdp(config, device_mesh)
     optimizer_baseline = torch.optim.AdamW(model_baseline.parameters(), lr=1e-3)
 
     torch.manual_seed(100 + rank)
@@ -180,7 +186,7 @@ def _test_correctness_worker(rank, world_size, rendezvous_file, use_cpu_offload)
 
     loss = model_perlayer(input_ids=input_ids).logits.mean()
     loss.backward()
-    _clip_grad_norm(model_perlayer, device_mesh)
+    _clip_grad_norm(model_perlayer, device_mesh, offload_params=use_cpu_offload)
 
     _offload_optimizer_states(optimizer_perlayer)
     torch.cuda.synchronize()
@@ -195,6 +201,58 @@ def _test_correctness_worker(rank, world_size, rendezvous_file, use_cpu_offload)
 
     del model_perlayer, optimizer_perlayer
     dist.destroy_process_group()
+
+
+def _test_dcp_resume_worker(
+    rank: int, world_size: int, rendezvous_file: str, checkpoint: Path
+) -> None:
+    mesh = _setup_distributed(rank, world_size, rendezvous_file)
+    try:
+        torch.manual_seed(42)
+        # Uneven shards exercise both the global shape and the rank offsets.
+        model = fully_shard(torch.nn.Linear(4, 5, bias=False, device="cuda"), mesh=mesh)
+        optimizer = torch.optim.AdamW(model.parameters(), lr=1e-3, fused=True)
+        wrapper = PerLayerOptimWrapper(model, optimizer, device_id=rank)
+        # Exercise the engine's choice of DCP state, including the load path.
+        engine = FSDPEngine.__new__(FSDPEngine)
+        engine._initialized = True
+        engine._cpu_group = mesh.get_group()
+        engine.is_offload = False
+        engine.model = model
+        engine.optimizer = optimizer
+        engine._per_layer_optim_wrapper = wrapper
+        engine.lr_scheduler = torch.optim.lr_scheduler.LambdaLR(
+            optimizer, lambda _: 1.0
+        )
+        meta = SaveLoadMeta(str(checkpoint), "dcp", with_optim=True)
+
+        def advance() -> None:
+            optimizer.zero_grad()
+            model(torch.ones(1, 4, device="cuda")).square().sum().backward()
+            wrapper.step()
+
+        advance()
+        engine.save(meta)
+        moments = optimizer.state[model.weight]
+        expected = {key: value.clone() for key, value in moments.items()}
+        buffers = {key: value.data_ptr() for key, value in moments.items()}
+        advance()
+        uninterrupted = model.weight.to_local().detach().clone()
+
+        optimizer.param_groups[0]["lr"] = 0.0
+        engine.load(meta)
+        assert optimizer.param_groups[0]["lr"] == 1e-3
+        for key, value in expected.items():
+            restored = optimizer.state[model.weight][key]
+            assert restored.is_pinned()
+            assert restored.data_ptr() == buffers[key]
+            torch.testing.assert_close(restored, value, rtol=0, atol=0)
+        advance()
+        torch.testing.assert_close(
+            model.weight.to_local(), uninterrupted, rtol=0, atol=0
+        )
+    finally:
+        dist.destroy_process_group()
 
 
 def _test_multi_step_worker(rank, world_size, rendezvous_file):
@@ -267,6 +325,37 @@ def test_layer_grouping(world_size, tmp_path):
 @pytest.mark.parametrize("world_size,use_cpu_offload", [(2, False), (2, True)])
 def test_correctness(world_size, use_cpu_offload, tmp_path):
     _spawn_test(_test_correctness_worker, world_size, tmp_path, use_cpu_offload)
+
+
+def test_per_layer_dcp_restores_numeric_step_in_place(tmp_path: Path) -> None:
+    """Older Adam checkpoints can store step as a Python number."""
+    dist.init_process_group(
+        "gloo", init_method=(tmp_path / "rdzv").as_uri(), rank=0, world_size=1
+    )
+    try:
+        mesh = init_device_mesh("cpu", (1,))
+        model = fully_shard(torch.nn.Linear(4, 4, bias=False, device="cpu"), mesh=mesh)
+        optimizer = torch.optim.AdamW(model.parameters())
+        state = optimizer.state[model.weight]
+        state.update(AdamKernel().init_param_state(model.weight.to_local()))
+        step = state["step"]
+        checkpoint = DCPState(model, optimizer, per_layer_optim=True)
+        saved = checkpoint.state_dict()
+        saved["optim"]["state"]["weight"]["step"] = 7
+        path = tmp_path / "checkpoint"
+        dcp.save({"dcp": saved}, checkpoint_id=path)
+
+        dcp.load({"dcp": checkpoint}, checkpoint_id=path)
+        assert optimizer.state[model.weight]["step"] is step
+        assert step.item() == 7
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.slow
+def test_per_layer_dcp_resume_matches_uninterrupted_step(tmp_path: Path) -> None:
+    """DCP must keep each rank's Adam moments in pinned CPU memory."""
+    _spawn_test(_test_dcp_resume_worker, 2, tmp_path, tmp_path / "checkpoint")
 
 
 @pytest.mark.slow
