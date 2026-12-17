@@ -15,7 +15,10 @@ try:
     import megatron.core  # noqa: F401
 
     HAS_MEGATRON = True
-except ImportError:
+except ModuleNotFoundError as exc:
+    # Only skip a missing optional package. Report broken transitive imports.
+    if exc.name not in {"megatron", "megatron.core"}:
+        raise
     HAS_MEGATRON = False
 
 requires_megatron = pytest.mark.skipif(
