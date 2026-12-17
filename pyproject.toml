@@ -192,6 +192,9 @@ sandbox = [
 
 [dependency-groups]
 dev = [
+    # CPU HF export regressions use Core and mbridge without Megatron Bridge.
+    "megatron-core==0.17.0; python_version >= '3.12' and sys_platform == 'linux' and platform_machine == 'x86_64'",
+    "mbridge @ git+https://github.com/ISEEKYAN/mbridge.git@310e8fb; python_version >= '3.12' and sys_platform == 'linux' and platform_machine == 'x86_64'",
     "pytest",
     "pytest-asyncio",
     "ipython",

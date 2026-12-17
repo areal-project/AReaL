@@ -3,7 +3,11 @@
 """CPU regression tests for Megatron critic HF export."""
 
 import json
-from types import SimpleNamespace
+import os
+import sys
+from importlib import import_module
+from importlib.util import find_spec
+from types import ModuleType, SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
@@ -65,9 +69,30 @@ def _make_engine(monkeypatch, *, critic: bool, tied: bool, native: bool):
 
 @pytest.fixture
 def single_rank(monkeypatch):
-    """Run the real shard writer and loader with single-rank collectives."""
-    pytest.importorskip("megatron.core")
-    pytest.importorskip("mbridge")
+    """Run the real shard writer on CPU with single-rank collectives."""
+    if not os.getenv("AREAL_IS_IN_CI") and (
+        find_spec("megatron") is None or find_spec("mbridge") is None
+    ):
+        pytest.skip("Megatron Core and mbridge are optional outside CPU CI")
+
+    from areal.utils import torch_npu_compat
+
+    # Other tests may have installed the mbridge TE stub during collection.
+    # Core must take its CPU fallback before mbridge imports the shim.
+    with monkeypatch.context() as core_import:
+        core_import.setitem(sys.modules, "transformer_engine", None)
+        import_module("megatron.core")
+    import_module("areal.utils.mbridge_compat")
+
+    # These training-only patches import MindSpeed on engine startup.
+    prefix = "areal.engine.megatron_utils."
+    triton = ModuleType(prefix + "triton_l2norm_patch")
+    args = ModuleType(prefix + "mindspeed_args_patch")
+    args.ensure_mindspeed_args_sanitized = lambda: None
+    monkeypatch.setitem(sys.modules, triton.__name__, triton)
+    monkeypatch.setitem(sys.modules, args.__name__, args)
+    monkeypatch.setattr(torch_npu_compat, "import_mindspeed_adaptor", lambda: None)
+    assert torch.get_default_device().type == "cpu"
     from areal.engine import megatron_engine
     from areal.models.mcore import hf_save
 
