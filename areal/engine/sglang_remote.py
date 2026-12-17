@@ -153,6 +153,9 @@ class SGLangBackend:
         message = error.get("message") if isinstance(error, dict) else None
         return isinstance(message, str) and (
             message == MM_PLACEHOLDER_MISMATCH
+            # SGLang 0.5.20 raises this ValueError in submit_data_loading_tasks
+            # during tokenization, before sending the request to the scheduler.
+            or message == "No data iterator found for token: <|video_pad|>"
             or is_image_count_rejection(message)
             or is_sglang_context_rejection(message)
         )
