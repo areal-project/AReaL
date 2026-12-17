@@ -84,9 +84,13 @@ jobs:
       - name: Install CPU test environment
         run: |
           uv sync --frozen --group dev
-          # Use the two export dependencies pinned in uv.lock.
-          uv pip install --no-deps megatron-core==0.17.0 \
-            'mbridge @ git+https://github.com/ISEEKYAN/mbridge.git@310e8fb35ccf4fcd4419d32973e563a6d43ee5fb'
+          # Match the NPU image's mbridge dependency and Megatron-LM source revision.
+          mbridge=$(sed -n 's/^[[:space:]]*"\(mbridge @ [^"]*\)".*/\1/p' pyproject.npu.toml)
+          mcore_sha=$(sed -n 's/^ARG MEGATRON_COMMIT=//p' Dockerfile.a3)
+          [[ -n "$mbridge" && "$mcore_sha" =~ ^[0-9a-f]{40}$ ]]
+          # Ignore the default project's megatron-core override for this install.
+          uv pip install --no-config --no-deps "$mbridge" \
+            "megatron-core @ https://github.com/NVIDIA/Megatron-LM/archive/${mcore_sha}.tar.gz"
 
       - name: Verify CPU-only environment
         run: |
