@@ -111,6 +111,11 @@ from areal.engine.megatron_utils.megatron import (
     remove_padding,
 )
 from areal.engine.megatron_utils.megatron_lora import get_vllm_lora_target_modules
+from areal.engine.megatron_utils.muon import (
+    MuonMatrixUpdate,
+    bind_muon,
+    muon_param_overrides,
+)
 from areal.engine.megatron_utils.packed_context_parallel import (
     _VLM_FORWARD_KEYS,
     _is_multi_modal_payload_key,
@@ -3041,11 +3046,16 @@ class MegatronEngine(TrainEngine):
         staged_settings = self.mcore_config.cpu_staged_offload
         staged = staged_settings.enabled
         optimizer_type = self.optimizer_config.type
-        use_dist_muon = optimizer_type == "dist_muon"
+        use_dist_muon = optimizer_type in {"muon", "dist_muon"}
+        if (
+            optimizer_type == "muon"
+            and self.optimizer_config.muon.tp_mode != "duplicated"
+        ):
+            raise ValueError("Muon requires optimizer.muon.tp_mode=duplicated")
 
-        if staged and optimizer_type not in {"adam", "dist_muon"}:
+        if staged and not use_dist_muon and optimizer_type != "adam":
             raise ValueError(
-                "CPU-staged offload supports optimizer.type='adam' or "
+                "CPU-staged offload supports optimizer.type='adam', 'muon' or "
                 f"'dist_muon', got {optimizer_type!r}"
             )
         if use_dist_muon and staged and self.config.use_lora:
@@ -3053,18 +3063,15 @@ class MegatronEngine(TrainEngine):
         if use_dist_muon:
             if self.mcore_config.ddp.use_distributed_optimizer:
                 raise ValueError(
-                    "optimizer.type='dist_muon' requires "
-                    "megatron.ddp.use_distributed_optimizer=false"
+                    "Muon requires megatron.ddp.use_distributed_optimizer=false"
                 )
             if self.mcore_config.use_precision_aware_optimizer:
                 raise ValueError(
-                    "optimizer.type='dist_muon' does not support "
-                    "megatron.use_precision_aware_optimizer=true"
+                    "Muon does not support megatron.use_precision_aware_optimizer=true"
                 )
             if self.mcore_config.overlap_param_gather_with_optimizer_step:
                 raise ValueError(
-                    "optimizer.type='dist_muon' does not support "
-                    "overlap_param_gather_with_optimizer_step"
+                    "Muon does not support overlap_param_gather_with_optimizer_step"
                 )
             if staged and self.mcore_config.ddp.overlap_param_gather:
                 raise ValueError(
@@ -3077,7 +3084,7 @@ class MegatronEngine(TrainEngine):
                     "optimizer.muon.tp_mode='duplicated'"
                 )
             if self.dtype is not torch.bfloat16:
-                raise ValueError("optimizer.type='dist_muon' requires dtype=bfloat16")
+                raise ValueError("Muon requires dtype=bfloat16")
         elif staged and not self.mcore_config.ddp.use_distributed_optimizer:
             raise ValueError(
                 "CPU-staged AdamW requires megatron.ddp.use_distributed_optimizer=true"
@@ -3093,6 +3100,7 @@ class MegatronEngine(TrainEngine):
             "adam",
             "sgd",
             "dist_muon",
+            "muon",
         ], "Only AdamW/SGD/distributed Muon optimizer is supported in this engine."
         if self.optimizer_config.type == "sgd":
             self.logger.warning(
@@ -3167,6 +3175,9 @@ class MegatronEngine(TrainEngine):
                 else staged_adamw_config is not None
                 or self.mcore_config.use_precision_aware_optimizer
             ),
+            # MCore requires FP32 optimizer inputs without PAO. DDP independently
+            # selects the accumulation dtype via grad_reduce_in_fp32. Staged
+            # Muon converts each gradient in its FP32 slot on the compute stream.
             main_grads_dtype=(
                 torch.float32
                 if use_dist_muon
@@ -3192,7 +3203,11 @@ class MegatronEngine(TrainEngine):
         )
 
         optimizer_kwargs = {}
-        if (
+        if optimizer_type == "muon":
+            optimizer_kwargs["config_overrides"] = muon_param_overrides(
+                mcore_opt_config, self.model, self.optimizer_config.muon
+            )
+        elif (
             self.bridge_cls == "mcore-bridge"
             and self.hf_config.model_type == "qwen4_exp"
         ):
@@ -3204,6 +3219,10 @@ class MegatronEngine(TrainEngine):
                 mcore_opt_config
             )
         if staged_muon_config is not None:
+            if optimizer_type == "muon":
+                optimizer_kwargs["matrix_update"] = MuonMatrixUpdate(
+                    self.model, lang_config(self.hf_config), self.optimizer_config.muon
+                )
             self.optimizer = get_megatron_optimizer_with_gpu_staged_muon(
                 mcore_opt_config, self.model, staged_muon_config, **optimizer_kwargs
             )
@@ -3212,6 +3231,13 @@ class MegatronEngine(TrainEngine):
             self.optimizer = get_megatron_optimizer_with_dist_muon(
                 mcore_opt_config, self.model, **optimizer_kwargs
             )
+            if optimizer_type == "muon":
+                bind_muon(
+                    self.optimizer,
+                    self.model,
+                    lang_config(self.hf_config),
+                    self.optimizer_config.muon,
+                )
         elif staged_adamw_config is None:
             self.optimizer = get_megatron_optimizer(
                 mcore_opt_config, self.model, **optimizer_kwargs

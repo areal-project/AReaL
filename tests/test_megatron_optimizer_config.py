@@ -400,12 +400,15 @@ def test_cpu_staged_adamw_config_selects_precision_aware_factory(
     assert config.exp_avg_sq_dtype is torch.float32
 
 
-def test_cpu_staged_dist_muon_selects_layerwise_factory(monkeypatch) -> None:
+@pytest.mark.parametrize("optimizer_type", ["dist_muon", "muon"])
+def test_cpu_staged_dist_muon_selects_layerwise_factory(
+    monkeypatch, optimizer_type
+) -> None:
     """The core Megatron config directly selects the staged Muon factory."""
     captured = {}
     engine = _make_test_engine(
         OptimizerConfig(
-            type="dist_muon",
+            type=optimizer_type,
             muon=MuonOptimizerConfig(momentum=0.91, use_nesterov=True, num_ns_steps=4),
         )
     )
@@ -418,11 +421,17 @@ def test_cpu_staged_dist_muon_selects_layerwise_factory(monkeypatch) -> None:
         ),
     )
 
+    engine.model = [torch.nn.Linear(2, 2, dtype=torch.bfloat16)]
+    engine.hf_config = SimpleNamespace()
+    engine.mcore_config.ddp.grad_reduce_in_fp32 = False
+    engine.mcore_config.main_grads_dtype = "bfloat16"
+
     class FakeMuonOptimizer:
         def bind_managed_checkpoint_process_group(self, group) -> None:
             captured["checkpoint_group"] = group
 
-    def capture_optimizer(config, model, config_arg):
+    def capture_optimizer(config, model, config_arg, **kwargs):
+        captured.update(kwargs)
         captured["config"] = config
         captured["model"] = model
         captured["staged_config"] = config_arg
@@ -448,6 +457,11 @@ def test_cpu_staged_dist_muon_selects_layerwise_factory(monkeypatch) -> None:
         FinetuneSpec(total_train_epochs=1, dataset_size=2, train_batch_size=1)
     )
 
+    if optimizer_type == "muon":
+        assert captured["matrix_update"].options is engine.optimizer_config.muon
+        assert captured["config_overrides"]
+    else:
+        assert "matrix_update" not in captured
     config = captured["config"]
     assert captured["model"] is engine.model
     assert captured["staged_config"].buffer_count == 1
@@ -613,3 +627,63 @@ def test_scheduler_rejects_megatron_only_boundaries_before_optimizer_creation(
 
     with pytest.raises(ValueError, match=match):
         engine._create_optimizer(ft_spec)
+
+
+def test_muon_accumulated_momentum_factory(monkeypatch) -> None:
+    from megatron.core.optimizer.emerging_optimizers import _create_emerging_optimizer
+
+    engine = _make_test_engine(
+        OptimizerConfig(
+            type="muon",
+            muon=MuonOptimizerConfig(
+                split_linear_fc1=True, use_nesterov=True, momentum=0.9
+            ),
+        )
+    )
+    engine.mcore_config.ddp.use_distributed_optimizer = False
+    engine.hf_config = SimpleNamespace()
+    model = torch.nn.Module()
+    model.linear_fc1 = torch.nn.Linear(3, 8, bias=False)
+    model.config = SimpleNamespace(
+        num_attention_heads=1, num_query_groups=1, kv_channels=3
+    )
+    engine.model = [model]
+
+    def factory(config, chunks, *, config_overrides):
+        assert config_overrides
+        assert config.use_layer_wise_distributed_optimizer
+        assert not config.use_distributed_optimizer
+        base, _ = _create_emerging_optimizer(
+            config, [{"params": [model.linear_fc1.weight]}], "muon", chunks, None
+        )
+        return SimpleNamespace(
+            chained_optimizers=[
+                SimpleNamespace(
+                    optimizer=base, float16_groups=[[]], fp32_from_float16_groups=[[]]
+                )
+            ]
+        )
+
+    monkeypatch.setattr(
+        megatron_engine_module, "get_megatron_optimizer_with_dist_muon", factory
+    )
+    monkeypatch.setattr(
+        megatron_engine_module,
+        "OptimizerParamScheduler",
+        lambda *args, **kwargs: object(),
+    )
+    monkeypatch.setattr(
+        megatron_engine_module, "MegatronCheckpointManager", lambda **kwargs: object()
+    )
+    engine._create_optimizer(
+        FinetuneSpec(total_train_epochs=1, dataset_size=2, train_batch_size=1)
+    )
+    base = engine.optimizer.chained_optimizers[0].optimizer
+    assert base.nesterov
+    p = model.linear_fc1.weight
+    p.grad = torch.ones_like(p)
+    base.step()
+    base.step()
+    torch.testing.assert_close(
+        base.state[p]["momentum_buffer"], torch.full_like(p, 1.9)
+    )

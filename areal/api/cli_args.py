@@ -434,7 +434,47 @@ class MuonOptimizerConfig:
     )
     extra_scale_factor: float = 1.0
 
+    # Used by type=muon in both GPU-resident and CPU-staged modes.
+    matched_adamw_rms: float = field(
+        default=0.2,
+        metadata={
+            "help": "Scale each logical matrix by its largest dimension's square root times this RMS. Zero disables scaling."
+        },
+    )
+    split_head: bool = field(
+        default=False,
+        metadata={
+            "help": "Orthogonalize each attention head and its MLA or KDA components separately."
+        },
+    )
+    split_linear_fc1: bool = field(
+        default=False,
+        metadata={
+            "help": "Split gated MLP and expert FC1 into gate and up projections before orthogonalization."
+        },
+    )
+    weight_decay_norm_params: bool = field(
+        default=False,
+        metadata={
+            "help": "Apply decay to vectors except biases and parameters explicitly excluded from decay."
+        },
+    )
+    lr_scale: float = field(
+        default=1.0,
+        metadata={
+            "help": "Multiplier for the scheduled LR bounds of matching parameters."
+        },
+    )
+    lr_scale_patterns: list[str] = field(
+        default_factory=list,
+        metadata={
+            "help": "Shell-style patterns matching full parameter names for LR scaling."
+        },
+    )
+
     def __post_init__(self) -> None:
+        if self.matched_adamw_rms < 0 or self.lr_scale < 0:
+            raise ValueError("Muon RMS and LR scale must be nonnegative")
         if not 0.0 <= self.momentum < 1.0:
             raise ValueError("optimizer.muon.momentum must be in [0, 1)")
         if self.fp32_matmul_prec not in {"low", "medium", "high"}:
@@ -471,9 +511,9 @@ class OptimizerConfig:
         metadata={
             "help": "Optimizer type. For FSDP Engine, adam_bf16 enables memory-efficient BF16 optimizer states. "
             "For Megatron Engine, adam_bf16 requires dtype=bfloat16 and is automatically converted to adam "
-            "with precision-aware optimizer enabled. dist_muon selects Megatron's layer-wise distributed "
+            "with precision-aware optimizer enabled. muon uses accumulated momentum and BF16 Newton-Schulz. dist_muon selects Megatron's layer-wise distributed "
             "Muon optimizer and uses AdamW for scalar/non-matrix parameters.",
-            "choices": ["adam", "sgd", "adam_bf16", "dist_muon"],
+            "choices": ["adam", "sgd", "adam_bf16", "muon", "dist_muon"],
         },
     )
     lr: float = field(default=1e-3, metadata={"help": "Learning rate"})
@@ -498,7 +538,7 @@ class OptimizerConfig:
     )
     muon: MuonOptimizerConfig = field(
         default_factory=MuonOptimizerConfig,
-        metadata={"help": "Muon algorithm settings used when type=dist_muon."},
+        metadata={"help": "Muon algorithm settings used when type=muon or dist_muon."},
     )
     min_lr_ratio: float = field(
         default=0.0,

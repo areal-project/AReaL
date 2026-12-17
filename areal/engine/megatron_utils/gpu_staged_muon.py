@@ -30,6 +30,7 @@ from areal.engine.megatron_utils.gpu_staged_optimizer import (
     GPUStagedAdamW,
     GPUStagedAdamWConfig,
 )
+from areal.engine.megatron_utils.muon import MuonMatrixUpdate
 from areal.engine.megatron_utils.staged_optimizer_runtime import (
     CUDAStagingSlot,
     SlotStateMachine,
@@ -377,12 +378,14 @@ class GPUStagedMuon(torch.optim.Optimizer):
         staged_config: GPUStagedMuonConfig,
         weight_decay_method: str,
         native_optimizer: torch.optim.Optimizer,
+        matrix_update: MuonMatrixUpdate | None = None,
     ) -> None:
         if weight_decay_method != "decoupled":
             raise ValueError("staged Muon MVP requires decoupled weight decay")
         super().__init__(params, defaults={})
         self.staged_config = staged_config
         self._native_template = native_optimizer
+        self._matrix_update = matrix_update
         self._native_unit_optimizers: dict[int, torch.optim.Optimizer] = {}
         self.cpu_slabs: MuonCPUSlabs | None = None
         self._units: tuple[MuonOwnedUnit, ...] = ()
@@ -518,6 +521,8 @@ class GPUStagedMuon(torch.optim.Optimizer):
 
     def _bind_native_unit_optimizers(self) -> None:
         """Bind native Muon steps to persistent views of reusable slot buffers."""
+        if self._matrix_update is not None:
+            return
         for unit_index, unit in enumerate(self._units):
             slot = self._slots[unit_index % len(self._slots)]
             proxy = slot.master[: unit.numel].view_as(unit.param).detach()
@@ -560,6 +565,43 @@ class GPUStagedMuon(torch.optim.Optimizer):
             slot.d2h_done.record(slot.d2h_stream)
         self._runtime.mark_d2h_pending(slot_index)
 
+    def _update_matrix(
+        self,
+        unit: MuonOwnedUnit,
+        slot: CUDAStagingSlot,
+        grad: torch.Tensor,
+        group: dict,
+    ) -> None:
+        # Cast only the current matrix. Keeping a FP32 gradient per model
+        # parameter would defeat BF16 accumulation and the staging memory bound.
+        grad_matrix = slot.grad[: unit.numel].view_as(unit.param)
+        grad_matrix.copy_(grad)
+        if self._matrix_update is not None:
+            master = slot.master[: unit.numel].view_as(unit.param)
+            momentum = slot.momentum[: unit.numel].view_as(unit.param)
+            self._matrix_update(
+                unit.param,
+                master,
+                momentum,
+                grad_matrix,
+                group,
+                self._native_template.pg_collection,
+            )
+        else:
+            native = self._native_unit_optimizers[id(unit.param)]
+            native_group = native.param_groups[0]
+            # Scheduler and checkpoint updates target the outer groups.
+            # Keep the slot's proxy parameter while refreshing settings.
+            native_group.update(
+                {key: value for key, value in group.items() if key != "params"}
+            )
+            proxy = native_group["params"][0]
+            proxy.grad = grad_matrix
+            native.step()
+            master = proxy
+        # Publish before recording compute_done and recycling this slot.
+        unit.param.copy_(master)
+
     def _schedule_update(
         self,
         unit: MuonOwnedUnit,
@@ -587,19 +629,7 @@ class GPUStagedMuon(torch.optim.Optimizer):
             if grad is None:
                 grad = unit.param.grad
             if grad is not None:
-                slot.grad[: unit.numel].copy_(grad.detach().view(-1))
-                grad_matrix = slot.grad[: unit.numel].view_as(unit.param)
-                native = self._native_unit_optimizers[id(unit.param)]
-                native_group = native.param_groups[0]
-                # Scheduler and checkpoint updates target the outer groups.
-                # Keep the slot's proxy parameter while refreshing settings.
-                native_group.update(
-                    {key: value for key, value in group.items() if key != "params"}
-                )
-                proxy = native_group["params"][0]
-                proxy.grad = grad_matrix
-                native.step()
-                unit.param.copy_(proxy)
+                self._update_matrix(unit, slot, grad, group)
             slot.compute_done.record(slot.compute_stream)
 
         with torch.cuda.stream(slot.d2h_stream):
@@ -2892,6 +2922,9 @@ def _make_staged_layerwise_class():
                 flat_sizes, first_param, group_rank = validated[domain]
                 if params_list is None or first_param is None or max(flat_sizes) == 0:
                     continue
+                if len(params_list) == 1:
+                    # A single owner already has the updated weights in place.
+                    continue
                 device = first_param.device
                 dtype = first_param.dtype
                 if device.type != "cuda":
@@ -3468,6 +3501,7 @@ def get_megatron_optimizer_with_gpu_staged_muon(
     model: list[Any],
     staged_config: GPUStagedMuonConfig,
     *,
+    matrix_update: MuonMatrixUpdate | None = None,
     pg_collection: Any | None = None,
     config_overrides: dict[Any, Any] | None = None,
 ) -> Any:
@@ -3664,6 +3698,7 @@ def get_megatron_optimizer_with_gpu_staged_muon(
                 staged_config=staged_config,
                 weight_decay_method=base.weight_decay_method,
                 native_optimizer=base,
+                matrix_update=matrix_update,
             )
             staged_inner.bind_parallel_groups(
                 tp=official.pg_collection.tp,
@@ -3712,6 +3747,9 @@ def get_megatron_optimizer_with_gpu_staged_muon(
     result.configure_managed_checkpoint_schema(
         checkpoint_parameter_names,
         algorithm={
+            **(
+                matrix_update.checkpoint_settings() if matrix_update is not None else {}
+            ),
             "momentum": mcore_config.muon_momentum,
             "use_nesterov": mcore_config.muon_nesterov,
             "fp32_matmul_prec": mcore_config.muon_fp32_matmul_prec,
