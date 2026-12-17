@@ -15,8 +15,7 @@ import copy
 import math
 import os
 import re
-import tomllib
-from collections.abc import Mapping, Sequence
+from collections.abc import Mapping
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -29,195 +28,6 @@ from areal.api.env_api import EpisodeOutcome, ProxyEndpoint
 from areal.utils.logging import getLogger
 
 logger = getLogger("HarborBackend")
-
-_NON_LLM_AGENTS = frozenset({"oracle", "nop"})
-_TERMINUS_AGENTS = frozenset({"terminus", "terminus-1", "terminus-2"})
-_MODEL_ERROR_TYPES = frozenset(
-    {
-        "AgentTimeoutError",
-        "ContextLengthExceededError",
-    }
-)
-_RESERVED_PROXY_ENV_KEYS = frozenset(
-    {
-        "OPENAI_BASE_URL",
-        "OPENAI_API_KEY",
-        "ANTHROPIC_BASE_URL",
-        "ANTHROPIC_API_KEY",
-        "AREAL_SESSION_ID",
-    }
-)
-_RESERVED_TERMINUS_KWARGS = frozenset({"api_base", "session_id"})
-_SAFE_NAME_RE = re.compile(r"[^A-Za-z0-9._-]+")
-
-
-def is_terminus_agent(agent_name: str | None) -> bool:
-    """Return True if *agent_name* refers to a host-side Harbor Terminus harness."""
-    return isinstance(agent_name, str) and agent_name.lower() in _TERMINUS_AGENTS
-
-
-def _import_harbor() -> tuple[Any, Any, Any, Any, Any]:
-    """Lazily import Harbor SDK classes so Harbor remains an optional dependency."""
-    try:
-        from harbor.models.trial.config import (
-            AgentConfig,
-            EnvironmentConfig,
-            TaskConfig,
-            TrialConfig,
-        )
-        from harbor.trial.trial import Trial
-    except ImportError as exc:
-        raise ImportError(
-            "HarborBackend requires the optional 'harbor' package. "
-            "Install it with `pip install harbor`."
-        ) from exc
-    return Trial, TrialConfig, AgentConfig, EnvironmentConfig, TaskConfig
-
-
-def _sanitize_token(value: str, *, max_len: int = 32) -> str:
-    cleaned = _SAFE_NAME_RE.sub("-", value).strip("-.")
-    return (cleaned or "task")[:max_len]
-
-
-def _extract_host(base_url: str) -> str | None:
-    try:
-        parsed = urlparse(base_url)
-    except ValueError:
-        return None
-    return parsed.hostname
-
-
-def _load_base_trial_config(path: str | Path | None) -> dict[str, Any]:
-    if path is None:
-        return {}
-    file_path = Path(path)
-    if not file_path.is_file():
-        raise FileNotFoundError(f"Harbor trial config not found: {file_path}")
-    raw = yaml.safe_load(file_path.read_text(encoding="utf-8"))
-    if raw is None:
-        return {}
-    if not isinstance(raw, dict):
-        raise ValueError(
-            f"Expected a mapping in Harbor trial config {file_path}, "
-            f"got {type(raw).__name__}"
-        )
-    return copy.deepcopy(raw)
-
-
-def _merge_nested_dicts(
-    base: Mapping[str, Any], override: Mapping[str, Any]
-) -> dict[str, Any]:
-    merged: dict[str, Any] = copy.deepcopy(dict(base))
-    for key, val in override.items():
-        if isinstance(val, Mapping) and isinstance(merged.get(key), Mapping):
-            merged[key] = _merge_nested_dicts(merged[key], val)
-        else:
-            merged[key] = copy.deepcopy(val)
-    return merged
-
-
-def _validate_no_reserved_proxy_overrides(
-    *,
-    agent_dict: Mapping[str, Any],
-    agent_kwargs: Mapping[str, Any],
-    agent_env: Mapping[str, Any],
-    is_terminus: bool,
-    inject_proxy_env: bool,
-) -> None:
-    for field_name in ("base_url", "model_api_key_name"):
-        if agent_dict.get(field_name) is not None:
-            raise ValueError(
-                f"Harbor agent.{field_name} is managed per episode by HarborBackend "
-                f"and cannot be set in trial_config_path."
-            )
-
-    if is_terminus:
-        for key in _RESERVED_TERMINUS_KWARGS:
-            if key in agent_kwargs and agent_kwargs[key] is not None:
-                raise ValueError(
-                    f"Harbor agent_kwargs[{key!r}] is managed per episode by "
-                    f"HarborBackend and cannot be overridden."
-                )
-        llm_kwargs = agent_kwargs.get("llm_kwargs")
-        if isinstance(llm_kwargs, Mapping) and llm_kwargs.get("api_key") is not None:
-            raise ValueError(
-                "Harbor agent_kwargs['llm_kwargs']['api_key'] is managed per episode "
-                "by HarborBackend and must not be set in config (doing so would "
-                "serialize credentials into Harbor trial artifacts)."
-            )
-    elif inject_proxy_env:
-        conflicting = sorted(_RESERVED_PROXY_ENV_KEYS.intersection(agent_env))
-        if conflicting:
-            raise ValueError(
-                "Harbor agent_env cannot override proxy-managed keys when "
-                f"inject_proxy_env=True: {', '.join(conflicting)}"
-            )
-
-
-def _bind_host_llm_api_key(trial: Any, api_key: str) -> None:
-    """Attach *api_key* to a host-side Harbor LLM instance without serializing it.
-
-    Harbor writes ``TrialConfig`` to ``lock.json`` during ``Trial.__init__`` before
-    running the agent. Mutating the live ``trial.agent._llm._llm_kwargs`` dict
-    after construction keeps credentials out of both ``lock.json`` and the task
-    container while supporting concurrent episodes with distinct session keys.
-    """
-    agent = getattr(trial, "agent", None)
-    llm = getattr(agent, "_llm", None)
-    llm_kwargs = getattr(llm, "_llm_kwargs", None)
-    if isinstance(llm_kwargs, dict):
-        llm_kwargs["api_key"] = api_key
-
-
-def _extract_reward(
-    rewards: Mapping[str, Any] | None,
-    *,
-    reward_key: str,
-) -> tuple[float | None, dict[str, float]]:
-    if not rewards:
-        return None, {}
-
-    numeric_rewards: dict[str, float] = {}
-    for key, val in rewards.items():
-        if isinstance(val, bool) or not isinstance(val, (int, float)):
-            continue
-        fval = float(val)
-        if math.isfinite(fval):
-            numeric_rewards[str(key)] = fval
-
-    if not numeric_rewards:
-        return None, {}
-
-    if reward_key in numeric_rewards:
-        primary = numeric_rewards[reward_key]
-    elif len(numeric_rewards) == 1:
-        primary = next(iter(numeric_rewards.values()))
-    else:
-        primary = sum(numeric_rewards.values()) / len(numeric_rewards)
-
-    return primary, numeric_rewards
-
-
-def _timing_seconds(timing: Any) -> float | None:
-    if timing is None:
-        return None
-    started = getattr(timing, "started_at", None)
-    finished = getattr(timing, "finished_at", None)
-    if isinstance(started, datetime) and isinstance(finished, datetime):
-        delta = (finished - started).total_seconds()
-        if math.isfinite(delta) and delta >= 0.0:
-            return delta
-    return None
-
-
-def _collect_exceptions(result: Any) -> list[Any]:
-    recorded_fn = getattr(result, "recorded_exceptions", None)
-    if callable(recorded_fn):
-        excs = recorded_fn()
-        if excs:
-            return list(excs)
-    exc = getattr(result, "exception_info", None)
-    return [exc] if exc is not None else []
 
 
 class HarborBackend:
@@ -275,6 +85,26 @@ class HarborBackend:
 
     name = "harbor"
 
+    _NON_LLM_AGENTS = frozenset({"oracle", "nop"})
+    _TERMINUS_AGENTS = frozenset({"terminus", "terminus-1", "terminus-2"})
+    _MODEL_ERROR_TYPES = frozenset(
+        {
+            "AgentTimeoutError",
+            "ContextLengthExceededError",
+        }
+    )
+    _RESERVED_PROXY_ENV_KEYS = frozenset(
+        {
+            "OPENAI_BASE_URL",
+            "OPENAI_API_KEY",
+            "ANTHROPIC_BASE_URL",
+            "ANTHROPIC_API_KEY",
+            "AREAL_SESSION_ID",
+        }
+    )
+    _RESERVED_TERMINUS_KWARGS = frozenset({"api_base", "session_id"})
+    _SAFE_NAME_RE = re.compile(r"[^A-Za-z0-9._-]+")
+
     def __init__(
         self,
         *,
@@ -331,9 +161,181 @@ class HarborBackend:
         )
         # Preload at construction time so run_episode never performs blocking
         # filesystem reads on the async rollout event loop.
-        self._base_trial_config = _load_base_trial_config(self.trial_config_path)
+        self._base_trial_config = self._load_base_trial_config(self.trial_config_path)
         self.reward_key = reward_key
         self.inject_proxy_env = bool(inject_proxy_env)
+
+    @classmethod
+    def is_terminus_agent(cls, agent_name: str | None) -> bool:
+        """Return True if *agent_name* refers to a host-side Harbor Terminus harness."""
+        return (
+            isinstance(agent_name, str) and agent_name.lower() in cls._TERMINUS_AGENTS
+        )
+
+    @staticmethod
+    def _import_harbor() -> tuple[Any, Any, Any, Any, Any]:
+        """Lazily import Harbor SDK classes so Harbor remains an optional dependency."""
+        try:
+            from harbor.models.trial.config import (
+                AgentConfig,
+                EnvironmentConfig,
+                TaskConfig,
+                TrialConfig,
+            )
+            from harbor.trial.trial import Trial
+        except ImportError as exc:
+            raise ImportError(
+                "HarborBackend requires the optional 'harbor' package. "
+                "Install it with `pip install harbor`."
+            ) from exc
+        return Trial, TrialConfig, AgentConfig, EnvironmentConfig, TaskConfig
+
+    @classmethod
+    def _sanitize_token(cls, value: str, *, max_len: int = 32) -> str:
+        cleaned = cls._SAFE_NAME_RE.sub("-", value).strip("-.")
+        return (cleaned or "task")[:max_len]
+
+    @staticmethod
+    def _extract_host(base_url: str) -> str | None:
+        try:
+            parsed = urlparse(base_url)
+        except ValueError:
+            return None
+        return parsed.hostname
+
+    @staticmethod
+    def _load_base_trial_config(path: str | Path | None) -> dict[str, Any]:
+        if path is None:
+            return {}
+        file_path = Path(path)
+        if not file_path.is_file():
+            raise FileNotFoundError(f"Harbor trial config not found: {file_path}")
+        raw = yaml.safe_load(file_path.read_text(encoding="utf-8"))
+        if raw is None:
+            return {}
+        if not isinstance(raw, dict):
+            raise ValueError(
+                f"Expected a mapping in Harbor trial config {file_path}, "
+                f"got {type(raw).__name__}"
+            )
+        return copy.deepcopy(raw)
+
+    @classmethod
+    def _merge_nested_dicts(
+        cls, base: Mapping[str, Any], override: Mapping[str, Any]
+    ) -> dict[str, Any]:
+        merged: dict[str, Any] = copy.deepcopy(dict(base))
+        for key, val in override.items():
+            if isinstance(val, Mapping) and isinstance(merged.get(key), Mapping):
+                merged[key] = cls._merge_nested_dicts(merged[key], val)
+            else:
+                merged[key] = copy.deepcopy(val)
+        return merged
+
+    @classmethod
+    def _validate_no_reserved_proxy_overrides(
+        cls,
+        *,
+        agent_dict: Mapping[str, Any],
+        agent_kwargs: Mapping[str, Any],
+        agent_env: Mapping[str, Any],
+        is_terminus: bool,
+        inject_proxy_env: bool,
+    ) -> None:
+        for field_name in ("base_url", "model_api_key_name"):
+            if agent_dict.get(field_name) is not None:
+                raise ValueError(
+                    f"Harbor agent.{field_name} is managed per episode by HarborBackend "
+                    f"and cannot be set in trial_config_path."
+                )
+
+        if is_terminus:
+            for key in cls._RESERVED_TERMINUS_KWARGS:
+                if key in agent_kwargs and agent_kwargs[key] is not None:
+                    raise ValueError(
+                        f"Harbor agent_kwargs[{key!r}] is managed per episode by "
+                        f"HarborBackend and cannot be overridden."
+                    )
+            llm_kwargs = agent_kwargs.get("llm_kwargs")
+            if (
+                isinstance(llm_kwargs, Mapping)
+                and llm_kwargs.get("api_key") is not None
+            ):
+                raise ValueError(
+                    "Harbor agent_kwargs['llm_kwargs']['api_key'] is managed per episode "
+                    "by HarborBackend and must not be set in config (doing so would "
+                    "serialize credentials into Harbor trial artifacts)."
+                )
+        elif inject_proxy_env:
+            conflicting = sorted(cls._RESERVED_PROXY_ENV_KEYS.intersection(agent_env))
+            if conflicting:
+                raise ValueError(
+                    "Harbor agent_env cannot override proxy-managed keys when "
+                    f"inject_proxy_env=True: {', '.join(conflicting)}"
+                )
+
+    @staticmethod
+    def _bind_host_llm_api_key(trial: Any, api_key: str) -> None:
+        """Attach *api_key* to a host-side Harbor LLM instance without serializing it.
+
+        Harbor writes ``TrialConfig`` to ``lock.json`` during ``Trial.__init__`` before
+        running the agent. Mutating the live ``trial.agent._llm._llm_kwargs`` dict
+        after construction keeps credentials out of both ``lock.json`` and the task
+        container while supporting concurrent episodes with distinct session keys.
+        """
+        agent = getattr(trial, "agent", None)
+        llm = getattr(agent, "_llm", None)
+        llm_kwargs = getattr(llm, "_llm_kwargs", None)
+        if isinstance(llm_kwargs, dict):
+            llm_kwargs["api_key"] = api_key
+
+    def _extract_reward(
+        self, rewards: Mapping[str, Any] | None
+    ) -> tuple[float | None, dict[str, float]]:
+        if not rewards:
+            return None, {}
+
+        numeric_rewards: dict[str, float] = {}
+        for key, val in rewards.items():
+            if isinstance(val, bool) or not isinstance(val, (int, float)):
+                continue
+            fval = float(val)
+            if math.isfinite(fval):
+                numeric_rewards[str(key)] = fval
+
+        if not numeric_rewards:
+            return None, {}
+
+        if self.reward_key in numeric_rewards:
+            primary = numeric_rewards[self.reward_key]
+        elif len(numeric_rewards) == 1:
+            primary = next(iter(numeric_rewards.values()))
+        else:
+            primary = sum(numeric_rewards.values()) / len(numeric_rewards)
+
+        return primary, numeric_rewards
+
+    @staticmethod
+    def _timing_seconds(timing: Any) -> float | None:
+        if timing is None:
+            return None
+        started = getattr(timing, "started_at", None)
+        finished = getattr(timing, "finished_at", None)
+        if isinstance(started, datetime) and isinstance(finished, datetime):
+            delta = (finished - started).total_seconds()
+            if math.isfinite(delta) and delta >= 0.0:
+                return delta
+        return None
+
+    @staticmethod
+    def _collect_exceptions(result: Any) -> list[Any]:
+        recorded_fn = getattr(result, "recorded_exceptions", None)
+        if callable(recorded_fn):
+            excs = recorded_fn()
+            if excs:
+                return list(excs)
+        exc = getattr(result, "exception_info", None)
+        return [exc] if exc is not None else []
 
     def _build_task_dict(self, task: Mapping[str, Any]) -> tuple[dict[str, Any], str]:
         task_path = task.get("task_path") or task.get("path")
@@ -378,8 +380,8 @@ class HarborBackend:
         base_cfg = copy.deepcopy(self._base_trial_config)
         task_dict, task_label = self._build_task_dict(task)
         trial_name = (
-            f"{_sanitize_token(task_label)}-"
-            f"{_sanitize_token(proxy.session_id, max_len=24)}-"
+            f"{self._sanitize_token(task_label)}-"
+            f"{self._sanitize_token(proxy.session_id, max_len=24)}-"
             f"{uuid4().hex[:8]}"
         )
 
@@ -410,23 +412,23 @@ class HarborBackend:
         )
         is_non_llm = (
             isinstance(effective_agent_name, str)
-            and effective_agent_name.lower() in _NON_LLM_AGENTS
+            and effective_agent_name.lower() in self._NON_LLM_AGENTS
         )
-        is_terminus = is_terminus_agent(effective_agent_name)
+        is_terminus = self.is_terminus_agent(effective_agent_name)
         if not is_non_llm and effective_model is not None:
             agent_dict["model_name"] = str(effective_model)
 
         agent_fields = getattr(agent_config_cls, "model_fields", {})
         base_agent_kwargs = copy.deepcopy(agent_dict.get("kwargs") or {})
         if is_terminus and self.terminus_kwargs:
-            merged_agent_kwargs = _merge_nested_dicts(
+            merged_agent_kwargs = self._merge_nested_dicts(
                 self.terminus_kwargs, base_agent_kwargs
             )
-            merged_agent_kwargs = _merge_nested_dicts(
+            merged_agent_kwargs = self._merge_nested_dicts(
                 merged_agent_kwargs, self.agent_kwargs
             )
         else:
-            merged_agent_kwargs = _merge_nested_dicts(
+            merged_agent_kwargs = self._merge_nested_dicts(
                 base_agent_kwargs, self.agent_kwargs
             )
 
@@ -437,7 +439,7 @@ class HarborBackend:
 
         scoped_api_key_env_var: str | None = None
         if not is_non_llm:
-            _validate_no_reserved_proxy_overrides(
+            self._validate_no_reserved_proxy_overrides(
                 agent_dict=agent_dict,
                 agent_kwargs=merged_agent_kwargs,
                 agent_env=explicit_agent_env,
@@ -483,7 +485,7 @@ class HarborBackend:
                     agent_dict["env"] = explicit_agent_env
 
             if "extra_allowed_hosts" in agent_fields:
-                host = _extract_host(proxy.base_url)
+                host = self._extract_host(proxy.base_url)
                 if host:
                     allowed = list(agent_dict.get("extra_allowed_hosts") or [])
                     if host not in allowed:
@@ -509,7 +511,7 @@ class HarborBackend:
             env_dict["override_memory_mb"] = self.override_memory_mb
         if self.override_storage_mb is not None:
             env_dict["override_storage_mb"] = self.override_storage_mb
-        merged_env_kwargs = _merge_nested_dicts(
+        merged_env_kwargs = self._merge_nested_dicts(
             env_dict.get("kwargs") or {}, self.environment_kwargs
         )
         if merged_env_kwargs:
@@ -549,11 +551,9 @@ class HarborBackend:
             if verifier_result is not None
             else None
         )
-        primary_reward, all_rewards = _extract_reward(
-            raw_rewards, reward_key=self.reward_key
-        )
+        primary_reward, all_rewards = self._extract_reward(raw_rewards)
 
-        exceptions = _collect_exceptions(result)
+        exceptions = self._collect_exceptions(result)
         primary_exc = exceptions[0] if exceptions else None
         exc_type = (
             str(getattr(primary_exc, "exception_type", ""))
@@ -577,7 +577,7 @@ class HarborBackend:
         elif reward_valid is True:
             has_valid_reward = True
         else:
-            has_valid_reward = exc_type is None or exc_type in _MODEL_ERROR_TYPES
+            has_valid_reward = exc_type is None or exc_type in self._MODEL_ERROR_TYPES
 
         metrics: dict[str, float] = {}
         for key, val in all_rewards.items():
@@ -588,7 +588,7 @@ class HarborBackend:
             "agent_execution",
             "verifier",
         ):
-            secs = _timing_seconds(getattr(result, field_name, None))
+            secs = self._timing_seconds(getattr(result, field_name, None))
             if secs is not None:
                 metrics[f"harbor_{field_name}_seconds"] = secs
 
@@ -615,7 +615,7 @@ class HarborBackend:
                 metadata=metadata,
             )
 
-        if exc_type in _MODEL_ERROR_TYPES:
+        if exc_type in self._MODEL_ERROR_TYPES:
             return EpisodeOutcome(
                 status="model_error",
                 reward=None,
@@ -637,7 +637,7 @@ class HarborBackend:
     ) -> EpisodeOutcome:
         """Execute one Harbor trial against *proxy* and return an ``EpisodeOutcome``."""
         trial_cls, trial_cfg_cls, agent_cfg_cls, env_cfg_cls, task_cfg_cls = (
-            _import_harbor()
+            self._import_harbor()
         )
         (
             config,
@@ -664,7 +664,7 @@ class HarborBackend:
             else:
                 trial = trial_cls(config)
             if is_terminus:
-                _bind_host_llm_api_key(trial, proxy.api_key)
+                self._bind_host_llm_api_key(trial, proxy.api_key)
             result = await trial.run()
         except asyncio.CancelledError:
             raise
@@ -699,117 +699,3 @@ class HarborBackend:
 
     async def aclose(self) -> None:
         """Each Harbor trial manages and tears down its own sandbox."""
-
-
-def _is_harbor_task_dir(path: Path) -> bool:
-    """Return True if *path* is a valid Harbor task directory.
-
-    Delegates to ``harbor.models.task.task.Task.is_valid_dir`` when the Harbor
-    SDK is installed; otherwise validates ``task.toml`` plus Harbor's required
-    instruction/environment/verifier layout.
-    """
-    if not path.is_dir():
-        return False
-
-    try:
-        from harbor.models.task.task import Task
-    except ImportError:
-        Task = None  # type: ignore[assignment]
-
-    if Task is not None and callable(getattr(Task, "is_valid_dir", None)):
-        try:
-            return bool(Task.is_valid_dir(path))
-        except Exception:
-            return False
-
-    config_path = path / "task.toml"
-    if not config_path.is_file():
-        return False
-    try:
-        config = tomllib.loads(config_path.read_text(encoding="utf-8"))
-    except (OSError, tomllib.TOMLDecodeError):
-        return False
-    if not isinstance(config, dict):
-        return False
-
-    env_cfg = config.get("environment")
-    has_docker_image = isinstance(env_cfg, dict) and bool(env_cfg.get("docker_image"))
-    if not has_docker_image and not (path / "environment").is_dir():
-        return False
-
-    has_steps = isinstance(config.get("steps"), list) and len(config["steps"]) > 0
-    if not has_steps and not (path / "instruction.md").is_file():
-        return False
-
-    verifier_cfg = config.get("verifier")
-    verifier_disabled = isinstance(verifier_cfg, dict) and bool(
-        verifier_cfg.get("disable")
-    )
-    if not verifier_disabled and not (path / "tests").is_dir():
-        return False
-
-    return True
-
-
-def load_harbor_tasks(
-    tasks_dir: str | Path | None = None,
-    *,
-    task_ids: Sequence[str] | None = None,
-    limit: int | None = None,
-) -> list[dict[str, Any]]:
-    """Discover Harbor task directories under *tasks_dir*.
-
-    Parameters
-    ----------
-    tasks_dir:
-        Directory containing one subdirectory per Harbor task (each validated as
-        a Harbor task with ``task.toml``, environment, instruction, and verifier
-        files), or a single task directory. Falls back to the
-        ``HARBOR_TASKS_DIR`` environment variable when omitted.
-    task_ids:
-        Optional allowlist of task directory names (preserves requested order).
-    limit:
-        Optional maximum number of tasks to return.
-    """
-    raw_dir = tasks_dir if tasks_dir is not None else os.environ.get("HARBOR_TASKS_DIR")
-    if not raw_dir:
-        raise ValueError(
-            "Harbor tasks directory is required: pass `tasks_dir` or export "
-            "HARBOR_TASKS_DIR."
-        )
-
-    root = Path(raw_dir).expanduser().resolve()
-    if not root.exists():
-        raise FileNotFoundError(f"Harbor tasks directory not found: {root}")
-
-    if _is_harbor_task_dir(root):
-        discovered = {root.name: root}
-    else:
-        discovered = {
-            child.name: child
-            for child in sorted(root.iterdir(), key=lambda p: p.name)
-            if _is_harbor_task_dir(child)
-        }
-
-    if not discovered:
-        raise ValueError(
-            f"No valid Harbor task directories (containing task.toml, "
-            f"instruction.md, environment/, and tests/) found under {root}"
-        )
-
-    if task_ids is not None:
-        missing = [tid for tid in task_ids if tid not in discovered]
-        if missing:
-            raise ValueError(
-                f"Requested Harbor task_ids not found under {root}: {', '.join(missing)}"
-            )
-        ordered = [(tid, discovered[tid]) for tid in task_ids]
-    else:
-        ordered = list(discovered.items())
-
-    if limit is not None:
-        if limit < 0:
-            raise ValueError(f"limit must be >= 0, got {limit}")
-        ordered = ordered[:limit]
-
-    return [{"task_id": tid, "task_path": str(task_path)} for tid, task_path in ordered]

@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 
-"""Pure-CPU unit tests for ``HarborBackend``, ``load_harbor_tasks``, and ``examples.harbor.train``."""
+"""Pure-CPU unit tests for ``HarborBackend``, ``areal.dataset.harbor``, and ``examples.harbor.train``."""
 
 from __future__ import annotations
 
@@ -18,14 +18,13 @@ from typing import Any
 
 import pytest
 
-from examples.harbor.train import (
-    HarborTrainConfig,
-    build_workflow_kwargs,
-    validate_train_dataset_size,
-)
+from examples.harbor.train import HarborTrainConfig
 
+from areal.api.cli_args import TrainDatasetConfig
 from areal.api.env_api import EnvBackend, ProxyEndpoint
-from areal.experimental.env.harbor import HarborBackend, load_harbor_tasks
+from areal.dataset import get_custom_dataset
+from areal.dataset.harbor import HarborDatasetLoader, get_harbor_rl_dataset
+from areal.experimental.env.harbor import HarborBackend
 
 
 def _serialize_obj(obj: Any) -> Any:
@@ -555,24 +554,41 @@ def test_load_harbor_tasks_validates_structure_ignores_stray_root_instruction(
     _create_valid_harbor_task(tmp_path / "task-b", docker_image="python:3.12-slim")
     _create_valid_harbor_task(tmp_path / "task-a")
 
-    all_tasks = load_harbor_tasks(tmp_path)
+    all_tasks = HarborDatasetLoader.load_rows(tmp_path)
     assert [t["task_id"] for t in all_tasks] == ["task-a", "task-b"]
 
-    selected = load_harbor_tasks(tmp_path, task_ids=["task-b", "task-a"], limit=1)
+    selected = HarborDatasetLoader.load_rows(
+        tmp_path, task_ids=["task-b", "task-a"], limit=1
+    )
     assert selected == [
         {"task_id": "task-b", "task_path": str((tmp_path / "task-b").resolve())}
     ]
 
+    ds = get_harbor_rl_dataset(str(tmp_path), limit=1)
+    assert len(ds) == 1
+    assert ds[0]["task_id"] == "task-a"
+
+    routed_ds = get_custom_dataset(
+        split="train",
+        dataset_config=TrainDatasetConfig(
+            path=str(tmp_path),
+            type="rl",
+            dataset_kwargs={"limit": 2},
+            scheduling_spec=None,
+        ),
+    )
+    assert [row["task_id"] for row in routed_ds] == ["task-a", "task-b"]
+
     with pytest.raises(ValueError, match="not found"):
-        load_harbor_tasks(tmp_path, task_ids=["missing-task"])
+        HarborDatasetLoader.load_rows(tmp_path, task_ids=["missing-task"])
 
 
 def test_harbor_train_helpers_select_terminus_options_and_validate_batch_size() -> None:
-    cfg_terminus = HarborTrainConfig(tasks_dir="/tmp/tasks", agent_name="terminus-2")
+    cfg_terminus = HarborTrainConfig(agent_name="terminus-2")
     cfg_terminus.gconfig.max_new_tokens = 4096
     cfg_terminus.gconfig.temperature = 0.7
     cfg_terminus.gconfig.top_p = 0.95
-    wf_terminus = build_workflow_kwargs(cfg_terminus)
+    wf_terminus = cfg_terminus.build_workflow_kwargs()
     assert wf_terminus["terminus_kwargs"] == {
         "max_turns": 32,
         "temperature": 0.7,
@@ -580,11 +596,12 @@ def test_harbor_train_helpers_select_terminus_options_and_validate_batch_size() 
         "llm_call_kwargs": {"max_tokens": 4096, "top_p": 0.95},
     }
 
-    cfg_codex = HarborTrainConfig(tasks_dir="/tmp/tasks", agent_name="codex")
-    wf_codex = build_workflow_kwargs(cfg_codex)
+    cfg_codex = HarborTrainConfig(agent_name="codex")
+    wf_codex = cfg_codex.build_workflow_kwargs()
     assert wf_codex["terminus_kwargs"] == {}
     assert wf_codex["agent_kwargs"] == {}
 
+    cfg_codex.train_dataset.path = "/tmp/tasks"
     cfg_codex.train_dataset.batch_size = 4
     with pytest.raises(ValueError, match="train_dataset.batch_size=4"):
-        validate_train_dataset_size([{"task_id": "t1", "task_path": "/t1"}], cfg_codex)
+        cfg_codex.validate_dataset_size(1)

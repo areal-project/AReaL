@@ -10,8 +10,6 @@ total_train_steps: 30
 tokenizer_path: ${actor.path}
 
 workflow: areal.experimental.env.harbor.HarborBackend
-tasks_dir: ${oc.env:HARBOR_TASKS_DIR}
-task_limit: 256
 agent_name: terminus-2
 harbor_model: openai/default
 environment_type: docker
@@ -142,8 +140,10 @@ train_dataset:
   shuffle: true
   pin_memory: false
   num_workers: 0
-  path: ""
+  path: ${oc.env:HARBOR_TASKS_DIR}
   type: rl
+  dataset_kwargs:
+    limit: 256
 
 saver:
   experiment_name: ${experiment_name}

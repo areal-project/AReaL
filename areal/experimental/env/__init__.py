@@ -2,7 +2,7 @@
 
 """Experimental environment sessions for agent rollouts."""
 
-from .harbor import HarborBackend, load_harbor_tasks
+from .harbor import HarborBackend
 from .rollout import StepEnvAdapter, StepResult, StepSession, StepSessionFactory
 
 __all__ = [
@@ -11,5 +11,4 @@ __all__ = [
     "StepResult",
     "StepSession",
     "StepSessionFactory",
-    "load_harbor_tasks",
 ]

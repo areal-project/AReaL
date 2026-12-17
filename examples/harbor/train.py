@@ -11,20 +11,17 @@ from pathlib import Path
 from typing import Any
 
 from datasets import Dataset
-from omegaconf import MISSING
 
 from areal.api.cli_args import PPOConfig, load_expr_config
-from areal.experimental.env.harbor import is_terminus_agent, load_harbor_tasks
+from areal.dataset import get_custom_dataset
+from areal.experimental.env.harbor import HarborBackend
 
 
 @dataclass
 class HarborTrainConfig(PPOConfig):
-    """Configure Harbor task discovery and trial execution for an RL training run."""
+    """Configure Harbor backend and trial execution for an RL training run."""
 
     workflow: str = "areal.experimental.env.harbor.HarborBackend"
-    tasks_dir: str = MISSING
-    task_limit: int | None = None
-    eval_task_limit: int | None = None
     agent_name: str = "terminus-2"
     harbor_model: str = "openai/default"
     environment_type: str = "docker"
@@ -40,60 +37,49 @@ class HarborTrainConfig(PPOConfig):
     agent_kwargs: dict[str, Any] = field(default_factory=dict)
     environment_kwargs: dict[str, Any] = field(default_factory=dict)
 
+    def build_workflow_kwargs(self) -> dict[str, Any]:
+        """Build ``HarborBackend`` constructor kwargs from this config."""
+        terminus_kwargs: dict[str, Any] = {}
+        if HarborBackend.is_terminus_agent(self.agent_name):
+            terminus_kwargs = {
+                "max_turns": self.max_turns,
+                "temperature": self.gconfig.temperature,
+                "enable_summarize": False,
+                "llm_call_kwargs": {
+                    "max_tokens": self.gconfig.max_new_tokens,
+                    "top_p": self.gconfig.top_p,
+                },
+            }
 
-def build_workflow_kwargs(config: HarborTrainConfig) -> dict[str, Any]:
-    """Build ``HarborBackend`` constructor kwargs from *config*.
-
-    Terminus-specific options (``max_turns``, ``temperature``,
-    ``enable_summarize``, and ``llm_call_kwargs`` generation budget) are
-    attached via ``terminus_kwargs`` only when ``config.agent_name`` is a
-    Terminus harness so switching to ``codex`` or ``claude-code`` does not
-    pass unsupported options to Harbor's ``AgentFactory``.
-    """
-    terminus_kwargs: dict[str, Any] = {}
-    if is_terminus_agent(config.agent_name):
-        llm_call_kwargs: dict[str, Any] = {
-            "max_tokens": config.gconfig.max_new_tokens,
-            "top_p": config.gconfig.top_p,
+        return {
+            "agent_name": self.agent_name,
+            "model": self.harbor_model,
+            "environment_type": self.environment_type,
+            "trials_dir": self.trials_dir,
+            "timeout_multiplier": self.timeout_multiplier,
+            "override_timeout_sec": self.override_timeout_sec,
+            "override_cpus": self.override_cpus,
+            "override_memory_mb": self.override_memory_mb,
+            "override_storage_mb": self.override_storage_mb,
+            "delete_environment": self.delete_environment,
+            "trial_config_path": self.trial_config_path,
+            "terminus_kwargs": terminus_kwargs,
+            "agent_kwargs": dict(self.agent_kwargs or {}),
+            "environment_kwargs": dict(self.environment_kwargs or {}),
         }
-        terminus_kwargs = {
-            "max_turns": config.max_turns,
-            "temperature": config.gconfig.temperature,
-            "enable_summarize": False,
-            "llm_call_kwargs": llm_call_kwargs,
-        }
 
-    return {
-        "agent_name": config.agent_name,
-        "model": config.harbor_model,
-        "environment_type": config.environment_type,
-        "trials_dir": config.trials_dir,
-        "timeout_multiplier": config.timeout_multiplier,
-        "override_timeout_sec": config.override_timeout_sec,
-        "override_cpus": config.override_cpus,
-        "override_memory_mb": config.override_memory_mb,
-        "override_storage_mb": config.override_storage_mb,
-        "delete_environment": config.delete_environment,
-        "trial_config_path": config.trial_config_path,
-        "terminus_kwargs": terminus_kwargs,
-        "agent_kwargs": dict(config.agent_kwargs or {}),
-        "environment_kwargs": dict(config.environment_kwargs or {}),
-    }
-
-
-def validate_train_dataset_size(
-    train_rows: list[dict[str, Any]], config: HarborTrainConfig
-) -> None:
-    """Reject datasets too small to produce a single full training batch."""
-    batch_size = int(config.train_dataset.batch_size)
-    drop_last = bool(getattr(config.train_dataset, "drop_last", True))
-    if drop_last and len(train_rows) < batch_size:
-        raise ValueError(
-            f"Discovered {len(train_rows)} Harbor task(s) from {config.tasks_dir!r}, "
-            f"which is smaller than train_dataset.batch_size={batch_size} with "
-            "drop_last=True and would produce zero training steps. Add more tasks, "
-            "increase task_limit, or lower train_dataset.batch_size."
-        )
+    def validate_dataset_size(self, dataset_size: int) -> None:
+        """Reject datasets too small to produce a single full training batch."""
+        batch_size = int(self.train_dataset.batch_size)
+        drop_last = bool(getattr(self.train_dataset, "drop_last", True))
+        if drop_last and dataset_size < batch_size:
+            raise ValueError(
+                f"Discovered {dataset_size} Harbor task(s) from "
+                f"{self.train_dataset.path!r}, which is smaller than "
+                f"train_dataset.batch_size={batch_size} with drop_last=True and "
+                "would produce zero training steps. Add more tasks, increase "
+                "train_dataset.dataset_kwargs.limit, or lower train_dataset.batch_size."
+            )
 
 
 def main(args: list[str]) -> None:
@@ -106,10 +92,12 @@ def main(args: list[str]) -> None:
     ):
         os.makedirs(config.cluster.name_resolve.nfs_record_root, exist_ok=True)
 
-    train_rows = load_harbor_tasks(config.tasks_dir, limit=config.task_limit)
-    validate_train_dataset_size(train_rows, config)
-    train_dataset = Dataset.from_list(train_rows)
-    workflow_kwargs = build_workflow_kwargs(config)
+    train_dataset = get_custom_dataset(
+        split=config.train_dataset.split,
+        dataset_config=config.train_dataset,
+    )
+    if isinstance(train_dataset, Dataset):
+        config.validate_dataset_size(len(train_dataset))
 
     # Defer trainer import so `python3 examples/harbor/train.py --help` works
     # cleanly in a fresh process without pulling heavy trainer dependencies first.
@@ -118,7 +106,7 @@ def main(args: list[str]) -> None:
     with PPOTrainer(config, train_dataset=train_dataset, valid_dataset=None) as trainer:
         trainer.train(
             workflow=config.workflow,
-            workflow_kwargs=workflow_kwargs,
+            workflow_kwargs=config.build_workflow_kwargs(),
         )
 
 
