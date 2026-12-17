@@ -22,6 +22,8 @@ from areal.v2.data_engineering import (
 )
 from areal.v2.data_engineering.snapshot import read_jsonl
 
+pytestmark = pytest.mark.slow
+
 
 def config(directory, workers=1, backend="thread", **params):
     return DataJobConfig(

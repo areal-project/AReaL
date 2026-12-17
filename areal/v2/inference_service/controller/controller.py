@@ -348,8 +348,10 @@ class RolloutControllerV2:
         from areal.api.cli_args import SchedulingSpec, SchedulingStrategy
         from areal.api.scheduler_api import Job
 
-        cfg = self.config
-        admin_api_key = self.config.admin_api_key
+        cfg = self.config.with_server_context(
+            None if self.external_mode else server_args
+        )
+        admin_api_key = cfg.admin_api_key
         agent_cfg = self._agent_config
 
         if self.external_mode:
@@ -503,6 +505,11 @@ class RolloutControllerV2:
             "--chat-template-type",
             agent_cfg.chat_template_type,
         ]
+        if cfg.effective_context_length is not None:
+            data_proxy_base_cmd += [
+                "--generation-limits",
+                json.dumps(asdict(cfg.generation_limits)),
+            ]
         if agent_cfg.engine_max_tokens is not None:
             data_proxy_base_cmd += [
                 "--engine-max-tokens",

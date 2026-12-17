@@ -167,14 +167,30 @@ def precompute_tree_attention_data(
 
 if TRITON_AVAILABLE:
 
+    def _prune_tree_attn_fwd_configs(configs, named_args, **kwargs):
+        # Large FP32 tiles exceed the shared-memory limit on some GPUs.
+        # Allow smaller compute tiles for rectangular inputs without changing
+        # the tuning space for the existing square prefill path.
+        query = named_args["Q"]
+        if (
+            query.dtype == torch.float32
+            and query.shape[-1] >= 128
+            and query.shape[2] < named_args["K"].shape[2]
+        ):
+            return configs
+        return [config for config in configs if config.kwargs["BLOCK_M"] == 128]
+
     @triton.autotune(
         configs=[
             triton.Config({"BLOCK_M": 128, "BLOCK_N": 64}, num_warps=4, num_stages=2),
             triton.Config({"BLOCK_M": 128, "BLOCK_N": 64}, num_warps=4, num_stages=3),
             triton.Config({"BLOCK_M": 128, "BLOCK_N": 64}, num_warps=8, num_stages=2),
             triton.Config({"BLOCK_M": 128, "BLOCK_N": 64}, num_warps=8, num_stages=3),
+            triton.Config({"BLOCK_M": 32, "BLOCK_N": 64}, num_warps=4, num_stages=1),
+            triton.Config({"BLOCK_M": 16, "BLOCK_N": 64}, num_warps=4, num_stages=1),
         ],
-        key=["N", "HEAD_DIM"],
+        key=["N_Q", "N_KV", "HEAD_DIM"],
+        prune_configs_by={"early_config_prune": _prune_tree_attn_fwd_configs},
     )
     @triton.jit
     def _tree_attn_fwd_triton(
@@ -213,7 +229,8 @@ if TRITON_AVAILABLE:
         stride_off_q,
         B: tl.constexpr,
         H: tl.constexpr,
-        N: tl.constexpr,
+        N_Q: tl.constexpr,
+        N_KV: tl.constexpr,
         HEAD_DIM: tl.constexpr,
         BLOCK_M: tl.constexpr,
         BLOCK_N: tl.constexpr,
@@ -222,7 +239,7 @@ if TRITON_AVAILABLE:
         """
         Tree attention forward kernel with dense bit-packed mask.
 
-        Grid: (cdiv(N, BLOCK_M), B * H)
+        Grid: (cdiv(N_Q, BLOCK_M), B * H)
         """
         pid_m = tl.program_id(0)
         pid_bh = tl.program_id(1)
@@ -241,12 +258,16 @@ if TRITON_AVAILABLE:
         q_ptrs = (
             Q + qo_offset + offs_m[:, None] * stride_qn + offs_d[None, :] * stride_qd
         )
-        q = tl.load(q_ptrs, mask=offs_m[:, None] < N, other=0.0)
+        q = tl.load(q_ptrs, mask=offs_m[:, None] < N_Q, other=0.0)
 
-        # Get KV block range for this Q block (batch-indexed)
-        kv_start_idx = tl.load(kv_offsets + off_b * stride_off_b + pid_m * stride_off_q)
+        # Sparse offsets always correspond to 128-row Q blocks, even when
+        # the rectangular FP32 fallback uses a smaller compute tile.
+        q_block_idx = pid_m * BLOCK_M // 128
+        kv_start_idx = tl.load(
+            kv_offsets + off_b * stride_off_b + q_block_idx * stride_off_q
+        )
         kv_end_idx = tl.load(
-            kv_offsets + off_b * stride_off_b + (pid_m + 1) * stride_off_q
+            kv_offsets + off_b * stride_off_b + (q_block_idx + 1) * stride_off_q
         )
         num_kv = kv_end_idx - kv_start_idx
 
@@ -270,7 +291,7 @@ if TRITON_AVAILABLE:
                 + offs_n[:, None] * stride_kn
                 + offs_d[None, :] * stride_kd
             )
-            k = tl.load(k_ptrs, mask=offs_n[:, None] < N, other=0.0)
+            k = tl.load(k_ptrs, mask=offs_n[:, None] < N_KV, other=0.0)
 
             v_ptrs = (
                 V
@@ -278,7 +299,7 @@ if TRITON_AVAILABLE:
                 + offs_n[:, None] * stride_vn
                 + offs_d[None, :] * stride_vd
             )
-            v = tl.load(v_ptrs, mask=offs_n[:, None] < N, other=0.0)
+            v = tl.load(v_ptrs, mask=offs_n[:, None] < N_KV, other=0.0)
 
             # Compute QK^T
             qk = tl.dot(q, tl.trans(k))
@@ -290,29 +311,33 @@ if TRITON_AVAILABLE:
                 + offs_m * stride_mask_q
                 + kv_block_idx * stride_mask_k
             )
-            mask_word = tl.load(mask_ptrs, mask=offs_m < N, other=0)  # (BLOCK_M,)
+            mask_word = tl.load(mask_ptrs, mask=offs_m < N_Q, other=0)  # (BLOCK_M,)
 
             # Unpack 64 bits
             bit_indices = tl.arange(0, BLOCK_N)
             mask = ((mask_word[:, None] >> bit_indices[None, :]) & 1) != 0
 
             # Apply bounds mask
-            valid_mask = (offs_m[:, None] < N) & (offs_n[None, :] < N)
+            valid_mask = (offs_m[:, None] < N_Q) & (offs_n[None, :] < N_KV)
             mask = mask & valid_mask
 
             # Apply mask to attention scores
-            # Avoid -inf since -inf - (-inf) = NaN
-            qk = tl.where(mask, qk * qk_scale, -16384.0)
+            qk = tl.where(mask, qk * qk_scale, float("-inf"))
 
             # Online softmax update
             m_ij = tl.max(qk, axis=1)
             m_new = tl.maximum(m_i, m_ij)
 
-            alpha = tl.math.exp2(m_i - m_new)
+            has_m = m_new > float("-inf")
+            alpha = tl.where(
+                has_m & (m_i > float("-inf")), tl.math.exp2(m_i - m_new), 0.0
+            )
             acc = acc * alpha[:, None]
             l_i = l_i * alpha
 
-            p = tl.math.exp2(qk - m_new[:, None])
+            p = tl.where(
+                mask, tl.math.exp2(qk - tl.where(has_m, m_new, 0.0)[:, None]), 0.0
+            )
             l_ij = tl.sum(p, axis=1)
             l_i = l_i + l_ij
 
@@ -322,20 +347,183 @@ if TRITON_AVAILABLE:
             m_i = m_new
 
         # Normalize
-        acc = acc / l_i[:, None]
+        l_safe = tl.where(l_i > 0, l_i, 1.0)
+        acc = tl.where(l_i[:, None] > 0, acc / l_safe[:, None], 0.0)
 
         # Store output
         o_ptrs = (
             o + qo_offset + offs_m[:, None] * stride_on + offs_d[None, :] * stride_od
         )
-        tl.store(o_ptrs, acc.to(o.dtype.element_ty), mask=offs_m[:, None] < N)
+        tl.store(o_ptrs, acc.to(o.dtype.element_ty), mask=offs_m[:, None] < N_Q)
 
         # Store LSE for backward: lse = m + log2(l)
-        lse = m_i + tl.math.log2(l_i)
+        lse = tl.where(l_i > 0, m_i + tl.math.log2(l_safe), float("-inf"))
         lse_ptrs = (
             LSE + off_b * stride_lse_b + off_h * stride_lse_h + offs_m * stride_lse_n
         )
-        tl.store(lse_ptrs, lse, mask=offs_m < N)
+        tl.store(lse_ptrs, lse, mask=offs_m < N_Q)
+
+    @triton.jit
+    def _tree_attn_fwd_splitk_triton(
+        Q,
+        K,
+        V,
+        PartialAcc,
+        PartialM,
+        PartialL,
+        packed_mask,
+        kv_indices,
+        kv_offsets,
+        sm_scale,
+        H: tl.constexpr,
+        N_Q: tl.constexpr,
+        N_KV: tl.constexpr,
+        HEAD_DIM: tl.constexpr,
+        NUM_Q_BLOCKS: tl.constexpr,
+        NUM_SPLITS: tl.constexpr,
+        BLOCK_M: tl.constexpr,
+        Q_TILE_M: tl.constexpr,
+        BLOCK_N: tl.constexpr,
+        GQA_GROUP_SIZE: tl.constexpr,
+    ):
+        """Compute one split's unnormalized softmax accumulators (contiguous inputs)."""
+        pid_m = tl.program_id(0).to(tl.int64)
+        pid_bh = tl.program_id(1).to(tl.int64)
+        pid_s = tl.program_id(2)
+        off_b = pid_bh // H
+
+        q_offset = pid_bh * N_Q * HEAD_DIM
+        kv_offset = (pid_bh // GQA_GROUP_SIZE) * N_KV * HEAD_DIM
+        offs_d = tl.arange(0, HEAD_DIM)
+
+        # Partition the sparse index list, rather than the physical KV blocks.
+        off_idx = off_b * (NUM_Q_BLOCKS + 1) + pid_m
+        kv_start_idx = tl.load(kv_offsets + off_idx)
+        kv_end_idx = tl.load(kv_offsets + off_idx + 1)
+        num_kv = kv_end_idx - kv_start_idx
+        blocks_per_split = tl.cdiv(num_kv, NUM_SPLITS)
+        s_start = pid_s * blocks_per_split
+        s_end = tl.minimum(s_start + blocks_per_split, num_kv)
+
+        qk_scale = sm_scale * 1.44269504
+        bit_indices = tl.arange(0, BLOCK_N)
+
+        # Large FP32 tiles may need subtiles to fit in shared memory. The
+        # sparse block and split partition are unchanged.
+        for tile_m in range(BLOCK_M // Q_TILE_M):
+            offs_m = pid_m * BLOCK_M + tile_m * Q_TILE_M + tl.arange(0, Q_TILE_M)
+            q = tl.load(
+                Q + q_offset + offs_m[:, None] * HEAD_DIM + offs_d[None, :],
+                mask=offs_m[:, None] < N_Q,
+                other=0.0,
+            )
+
+            m_i = tl.full([Q_TILE_M], float("-inf"), dtype=tl.float32)
+            l_i = tl.zeros([Q_TILE_M], dtype=tl.float32)
+            acc = tl.zeros([Q_TILE_M, HEAD_DIM], dtype=tl.float32)
+
+            for i in range(s_start, s_end):
+                kv_block_idx = tl.load(kv_indices + kv_start_idx + i).to(tl.int64)
+                offs_n = kv_block_idx * BLOCK_N + bit_indices
+                kv_offsets_tile = (
+                    kv_offset + offs_n[:, None] * HEAD_DIM + offs_d[None, :]
+                )
+                k = tl.load(K + kv_offsets_tile, mask=offs_n[:, None] < N_KV, other=0.0)
+                v = tl.load(V + kv_offsets_tile, mask=offs_n[:, None] < N_KV, other=0.0)
+
+                mask_word = tl.load(
+                    packed_mask
+                    + (off_b * N_Q + offs_m) * tl.cdiv(N_KV, BLOCK_N)
+                    + kv_block_idx,
+                    mask=offs_m < N_Q,
+                    other=0,
+                )
+                mask = ((mask_word[:, None] >> bit_indices[None, :]) & 1) != 0
+                mask = mask & ((offs_m[:, None] < N_Q) & (offs_n[None, :] < N_KV))
+
+                qk = tl.dot(q, tl.trans(k))
+                qk = tl.where(mask, qk * qk_scale, float("-inf"))
+                m_new = tl.maximum(m_i, tl.max(qk, axis=1))
+
+                # Empty rows contribute no mass; never subtract -inf from -inf.
+                m_safe = tl.where(m_new > float("-inf"), m_new, 0.0)
+                alpha = tl.math.exp2(m_i - m_safe)
+                p = tl.math.exp2(qk - m_safe[:, None])
+                l_i = l_i * alpha + tl.sum(p, axis=1)
+                acc = acc * alpha[:, None] + tl.dot(p.to(v.dtype), v)
+                m_i = m_new
+
+            # Empty rows retain their initial unnormalized accumulators.
+            partial_idx = (pid_bh * NUM_SPLITS + pid_s) * N_Q + offs_m
+            tl.store(
+                PartialAcc + partial_idx[:, None] * HEAD_DIM + offs_d[None, :],
+                acc,
+                mask=offs_m[:, None] < N_Q,
+            )
+            tl.store(PartialM + partial_idx, m_i, mask=offs_m < N_Q)
+            tl.store(PartialL + partial_idx, l_i, mask=offs_m < N_Q)
+
+    @triton.jit
+    def _tree_attn_fwd_splitk_combine_triton(
+        PartialAcc,
+        PartialM,
+        PartialL,
+        o,
+        LSE,
+        N_Q: tl.constexpr,
+        HEAD_DIM: tl.constexpr,
+        NUM_SPLITS: tl.constexpr,
+        BLOCK_S: tl.constexpr,
+    ):
+        """Merge all splits for one query row before normalizing."""
+        off_m = tl.program_id(0).to(tl.int64)
+        pid_bh = tl.program_id(1).to(tl.int64)
+        offs_d = tl.arange(0, HEAD_DIM)
+
+        m_global = tl.full((), float("-inf"), dtype=tl.float32)
+        for s_start in range(0, NUM_SPLITS, BLOCK_S):
+            offs_s = s_start + tl.arange(0, BLOCK_S)
+            s_mask = offs_s < NUM_SPLITS
+            partial_idx = (pid_bh * NUM_SPLITS + offs_s) * N_Q + off_m
+            m_s = tl.load(PartialM + partial_idx, mask=s_mask, other=float("-inf"))
+            m_global = tl.maximum(m_global, tl.max(m_s, axis=0))
+        m_safe = tl.where(m_global > float("-inf"), m_global, 0.0)
+
+        l_global = tl.zeros((), dtype=tl.float32)
+        acc_global = tl.zeros([HEAD_DIM], dtype=tl.float32)
+        for s_start in range(0, NUM_SPLITS, BLOCK_S):
+            offs_s = s_start + tl.arange(0, BLOCK_S)
+            s_mask = offs_s < NUM_SPLITS
+            partial_idx = (pid_bh * NUM_SPLITS + offs_s) * N_Q + off_m
+            m_s = tl.load(PartialM + partial_idx, mask=s_mask, other=float("-inf"))
+            l_s = tl.load(PartialL + partial_idx, mask=s_mask, other=0.0)
+            scale_s = tl.where(m_s > float("-inf"), tl.math.exp2(m_s - m_safe), 0.0)
+            l_global += tl.sum(scale_s * l_s, axis=0)
+
+            acc_s = tl.load(
+                PartialAcc + partial_idx[:, None] * HEAD_DIM + offs_d[None, :],
+                mask=s_mask[:, None],
+                other=0.0,
+            )
+            acc_global += tl.sum(scale_s[:, None] * acc_s, axis=0)
+        l_safe = tl.where(l_global > 0, l_global, 1.0)
+        out = tl.where(l_global > 0, acc_global / l_safe, 0.0)
+        lse = tl.where(l_global > 0, m_global + tl.math.log2(l_safe), float("-inf"))
+
+        out_idx = pid_bh * N_Q + off_m
+        tl.store(o + out_idx * HEAD_DIM + offs_d, out.to(o.dtype.element_ty))
+        tl.store(LSE + out_idx, lse)
+
+    def _select_tree_attn_num_splits(
+        base_programs: int, num_kv_blocks: int, device: torch.device
+    ) -> int:
+        """Fill one SM wave, capped at half the possible KV blocks."""
+        if base_programs == 0 or num_kv_blocks < 8:
+            return 1
+        num_sm = torch.cuda.get_device_properties(device).multi_processor_count
+        if base_programs >= num_sm:
+            return 1
+        return min(triton.cdiv(num_sm, base_programs), 64, num_kv_blocks // 2)
 
     def tree_attention_triton(
         query: torch.Tensor,
@@ -345,22 +533,36 @@ if TRITON_AVAILABLE:
         kv_indices: torch.Tensor,
         kv_offsets: torch.Tensor,
         sm_scale: float | None = None,
+        num_splits: int | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """
         Tree attention forward using precomputed dense bit-packed mask with block skipping.
 
-        Returns output and LSE for backward pass.
+        Supports N_q <= N_kv with a (B, N_q, ceil(N_kv/64)) packed mask.
+        Returns output and LSE for backward pass. If num_splits is None, select
+        the KV split count automatically.
         """
-        B, H, N, D = query.shape
+        B, H, N_q, D = query.shape
+        H_kv, N_kv = key.shape[1:3]
         # Handle GQA
-        assert key.shape[0] == B and key.shape[2] == N and key.shape[3] == D
+        assert key.shape == (B, H_kv, N_kv, D) and N_q <= N_kv
         assert value.shape == key.shape
-        H_kv = key.shape[1]
         assert H % H_kv == 0, f"Query heads {H} must be divisible by KV heads {H_kv}"
         gqa_group_size = H // H_kv
 
         BLOCK_M = 128
         # BLOCK_N is fixed to 64 in the kernel
+        num_q_blocks = triton.cdiv(N_q, BLOCK_M)
+        assert packed_mask.shape == (B, N_q, triton.cdiv(N_kv, 64))
+        num_kv_blocks = packed_mask.shape[2]
+        assert kv_offsets.shape == (B, num_q_blocks + 1)
+
+        if num_splits is None:
+            num_splits = _select_tree_attn_num_splits(
+                num_q_blocks * B * H, num_kv_blocks, query.device
+            )
+        if not 1 <= num_splits <= 65535:
+            raise ValueError("num_splits must be in [1, 65535] (CUDA grid-Z limit)")
 
         if sm_scale is None:
             sm_scale = 1.0 / (D**0.5)
@@ -374,9 +576,64 @@ if TRITON_AVAILABLE:
         value = value.contiguous()
 
         output = torch.empty_like(query)
-        lse = torch.empty(B, H, N, device=query.device, dtype=torch.float32)
+        lse = torch.empty(B, H, N_q, device=query.device, dtype=torch.float32)
 
-        grid = (triton.cdiv(N, BLOCK_M), B * H)
+        if num_splits > 1:
+            # The sparse offsets are built for 128-row Q blocks. Only shrink the
+            # tile when all query rows belong to a single block.
+            split_block_m = BLOCK_M
+            if num_q_blocks == 1:
+                split_block_m = min(BLOCK_M, max(16, triton.next_power_of_2(N_q)))
+            large_fp32 = query.dtype == torch.float32 and D >= 128
+            q_tile_m = min(split_block_m, 32) if large_fp32 else split_block_m
+
+            partial_acc = torch.empty(
+                B, H, num_splits, N_q, D, device=query.device, dtype=torch.float32
+            )
+            partial_m = torch.empty(
+                B, H, num_splits, N_q, device=query.device, dtype=torch.float32
+            )
+            partial_l = torch.empty_like(partial_m)
+            _tree_attn_fwd_splitk_triton[(num_q_blocks, B * H, num_splits)](
+                query,
+                key,
+                value,
+                partial_acc,
+                partial_m,
+                partial_l,
+                packed_mask,
+                kv_indices,
+                kv_offsets,
+                sm_scale,
+                H=H,
+                N_Q=N_q,
+                N_KV=N_kv,
+                HEAD_DIM=D,
+                NUM_Q_BLOCKS=num_q_blocks,
+                NUM_SPLITS=num_splits,
+                BLOCK_M=split_block_m,
+                Q_TILE_M=q_tile_m,
+                BLOCK_N=64,
+                GQA_GROUP_SIZE=gqa_group_size,
+                num_warps=4,
+                num_stages=1 if large_fp32 else 2,
+            )
+            _tree_attn_fwd_splitk_combine_triton[(N_q, B * H)](
+                partial_acc,
+                partial_m,
+                partial_l,
+                output,
+                lse,
+                N_Q=N_q,
+                HEAD_DIM=D,
+                NUM_SPLITS=num_splits,
+                BLOCK_S=min(64, triton.next_power_of_2(num_splits)),
+                num_warps=4,
+            )
+            return output, lse
+
+        def grid(meta):
+            return (triton.cdiv(N_q, meta["BLOCK_M"]), B * H)
 
         _tree_attn_fwd_triton[grid](
             query,
@@ -414,7 +671,8 @@ if TRITON_AVAILABLE:
             kv_offsets.stride(1),
             B=B,
             H=H,
-            N=N,
+            N_Q=N_q,
+            N_KV=N_kv,
             HEAD_DIM=D,
             GQA_GROUP_SIZE=gqa_group_size,
         )
@@ -944,9 +1202,17 @@ if TRITON_AVAILABLE:
             q_indices,
             q_offsets,
             sm_scale,
+            num_splits: int | None = None,
         ):
             output, lse = tree_attention_triton(
-                query, key, value, packed_mask, kv_indices, kv_offsets, sm_scale
+                query,
+                key,
+                value,
+                packed_mask,
+                kv_indices,
+                kv_offsets,
+                sm_scale,
+                num_splits,
             )
             ctx.save_for_backward(
                 query,
@@ -977,6 +1243,10 @@ if TRITON_AVAILABLE:
                 q_indices,
                 q_offsets,
             ) = ctx.saved_tensors
+            if query.shape[2] != key.shape[2]:
+                raise NotImplementedError(
+                    "Tree attention backward requires N_q == N_kv"
+                )
             dq, dk, dv = tree_attention_backward(
                 query,
                 key,
@@ -991,7 +1261,8 @@ if TRITON_AVAILABLE:
                 q_offsets,
                 ctx.sm_scale,
             )
-            return dq, dk, dv, None, None, None, None, None, None
+            # Also support callers of apply() that omit the optional num_splits.
+            return (dq, dk, dv) + (None,) * (len(ctx.needs_input_grad) - 3)
 
     def tree_attention(
         query: torch.Tensor,
@@ -1003,14 +1274,17 @@ if TRITON_AVAILABLE:
         q_indices: torch.Tensor,
         q_offsets: torch.Tensor,
         sm_scale: float | None = None,
+        num_splits: int | None = None,
     ) -> torch.Tensor:
         """
-        Tree attention with backward support.
+        Tree attention with backward support for square inputs.
 
         Args:
-            query, key, value: (B, H, N, D) tensors
+            query: (B, H, N_q, D) tensor
+            key, value: (B, H_kv, N_kv, D) tensors
             packed_mask, kv_indices, kv_offsets, q_indices, q_offsets: from precompute_tree_attention_data
             sm_scale: softmax scale (default: 1/sqrt(D))
+            num_splits: KV split count (default: selected automatically)
         """
         if sm_scale is None:
             sm_scale = 1.0 / (query.shape[-1] ** 0.5)
@@ -1029,6 +1303,7 @@ if TRITON_AVAILABLE:
             q_indices,
             q_offsets,
             sm_scale,
+            num_splits,
         )
 
 else:

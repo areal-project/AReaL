@@ -68,6 +68,7 @@ def test_expired_tokens_have_zero_gradient_without_dropping_trajectory(
             eps_clip=0.2,
             eps_clip_higher=None,
             c_clip=None,
+            use_decoupled_loss=True,
             prox_logp_method="reuse_train_logp",
             loss_step=step,
         )

@@ -884,6 +884,10 @@ class FSDPEngine(TrainEngine):
             )
             if packed_mask_applied:
                 if self.config.attn_impl == "sdpa":
+                    # Llama's mask API expects a tensor or None. With None,
+                    # reset position IDs preserve packed sequence boundaries.
+                    if self.model_config.model_type == "llama":
+                        inputs["attention_mask"] = None
                     # Normally precomputed on CPU in _prepare_mb_list, so this
                     # loop does not sync the device. Fall back for callers that
                     # build micro-batches themselves.
@@ -1233,12 +1237,15 @@ class FSDPEngine(TrainEngine):
         return "mm_token_type_ids" in params
 
     def _create_device_model(self):
-        current_platform.set_device(int(os.environ["LOCAL_RANK"]))
-        current_platform.set_numa_affinity(int(os.environ["LOCAL_RANK"]))
+        device_index = current_platform.local_device_index(
+            int(os.environ["LOCAL_RANK"])
+        )
+        current_platform.set_device(device_index)
+        current_platform.set_numa_affinity(device_index)
         if current_platform.device_type == "cpu":
             self.device = torch.device("cpu")
         else:
-            self.device = torch.device(int(os.environ["LOCAL_RANK"]))
+            self.device = torch.device(device_index)
 
         # Load weights in optimizer_dtype (typically fp32) to maintain
         # master weights. FSDP2 MP casts to compute dtype on-the-fly.
