@@ -107,7 +107,12 @@ repos:
       - id: generate-env-docs
         name: Generate environment variable documentation
         entry: python docs/generate_env_docs.py
-        language: system
+        language: python
+        additional_dependencies:
+          - mdformat==0.7.17
+          - mdformat-gfm
+          - mdformat-tables
+          - mdformat-frontmatter
         files: ^(areal/utils/environ\.py|docs/generate_env_docs\.py)$
         pass_filenames: false
         always_run: false
