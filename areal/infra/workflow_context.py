@@ -32,6 +32,9 @@ class WorkflowContext:
         Whether the workflow is running in evaluation mode.
     task_id : int | None
         The task ID assigned by the workflow executor.
+    prompt_id : str | None
+        Identifier shared by all samples of the same prompt, forwarded to
+        ``ModelRequest.prompt_id`` for SEER scheduling.
     sample_idx : int | None
         Index of this sample within its rollout group, when the workflow runs
         under a grouped workflow. Gives group members a stable identity that
@@ -48,6 +51,7 @@ class WorkflowContext:
 
     is_eval: bool = False
     task_id: int | None = None
+    prompt_id: str | None = None
     sample_idx: int | None = None
     group_size: int = 1
     processor_cache: ProcessorCallCache | None = None
