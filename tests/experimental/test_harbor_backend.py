@@ -700,6 +700,7 @@ def test_harbor_backend_rejects_invalid_primary_reward_and_ambiguous_multi_metri
     nan_outcome = asyncio.run(backend_mean.run_episode(task, _make_proxy()))
     assert nan_outcome.status == "env_error"
     assert nan_outcome.reward is None
+    assert nan_outcome.reason == "invalid_verifier_reward"
     assert nan_outcome.metrics["harbor_reward_runtime"] == 12.0
 
     # Case 2: reward_key absent with multiple numeric metrics -> rejected in strict mode,
@@ -719,6 +720,7 @@ def test_harbor_backend_rejects_invalid_primary_reward_and_ambiguous_multi_metri
     strict_outcome = asyncio.run(backend_strict.run_episode(task, _make_proxy()))
     assert strict_outcome.status == "env_error"
     assert strict_outcome.reward is None
+    assert strict_outcome.reason == "invalid_verifier_reward"
 
     mean_outcome = asyncio.run(backend_mean.run_episode(task, _make_proxy()))
     assert mean_outcome.status == "ok"
@@ -797,3 +799,143 @@ def test_harbor_backend_infra_exception_after_timeout_vetoes_model_error(
     assert timeout_only.status == "model_error"
     assert timeout_only.reward is None
     assert timeout_only.reason == "AgentTimeoutError"
+
+
+def test_harbor_backend_invalid_verifier_output_with_timeout_returns_env_error(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    task_dir = tmp_path / "task-timeout-rewards"
+    _create_valid_harbor_task(task_dir)
+    task = {"task_id": "t-timeout-rew", "task_path": str(task_dir)}
+    timeout_exc = _FakeExceptionInfo("AgentTimeoutError", "agent timed out")
+
+    results = iter(
+        [
+            # Invalid NaN reward + timeout -> env_error (must not become trainable 0).
+            _FakeTrialResult(
+                verifier_result=SimpleNamespace(rewards={"reward": float("nan")}),
+                exception_info=timeout_exc,
+            ),
+            # Non-numeric primary reward + timeout -> env_error.
+            _FakeTrialResult(
+                verifier_result=SimpleNamespace(rewards={"reward": "bad"}),
+                exception_info=timeout_exc,
+            ),
+            # Ambiguous multi-metric output under strict mode + timeout -> env_error.
+            _FakeTrialResult(
+                verifier_result=SimpleNamespace(rewards={"a": 1.0, "b": 0.0}),
+                exception_info=timeout_exc,
+            ),
+            # Absent verifier output + timeout -> model_error.
+            _FakeTrialResult(
+                verifier_result=None,
+                exception_info=timeout_exc,
+                reward_valid=False,
+            ),
+            # Valid zero reward without exception -> ok with 0.0.
+            _FakeTrialResult(
+                verifier_result=SimpleNamespace(rewards={"reward": 0.0}),
+                exception_info=None,
+                reward_valid=True,
+            ),
+            # Valid graded timeout reward -> ok with 0.0.
+            _FakeTrialResult(
+                verifier_result=SimpleNamespace(rewards={"reward": 0.0}),
+                exception_info=timeout_exc,
+                reward_valid=True,
+            ),
+        ]
+    )
+    _install_fake_harbor(monkeypatch, result_factory=lambda _cfg: next(results))
+    backend = HarborBackend(trials_dir=tmp_path)
+
+    for _ in range(3):
+        rejected = asyncio.run(backend.run_episode(task, _make_proxy()))
+        assert rejected.status == "env_error"
+        assert rejected.reward is None
+        assert rejected.reason == "invalid_verifier_reward"
+        assert rejected.metadata["harbor_exception_type"] == "AgentTimeoutError"
+
+    absent_timeout = asyncio.run(backend.run_episode(task, _make_proxy()))
+    assert absent_timeout.status == "model_error"
+    assert absent_timeout.reward is None
+    assert absent_timeout.reason == "AgentTimeoutError"
+
+    valid_zero = asyncio.run(backend.run_episode(task, _make_proxy()))
+    assert valid_zero.status == "ok"
+    assert valid_zero.reward == 0.0
+    assert valid_zero.reason is None
+
+    graded_zero_timeout = asyncio.run(backend.run_episode(task, _make_proxy()))
+    assert graded_zero_timeout.status == "ok"
+    assert graded_zero_timeout.reward == 0.0
+    assert graded_zero_timeout.reason == "AgentTimeoutError"
+
+
+def test_harbor_backend_agent_import_path_overrides_inherited_name_and_rejects_conflict(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    task_dir = tmp_path / "task-custom-agent"
+    _create_valid_harbor_task(task_dir)
+    task = {"task_id": "t-custom", "task_path": str(task_dir)}
+
+    base_cfg = tmp_path / "base_trial.yaml"
+    base_cfg.write_text(
+        yaml.safe_dump(
+            {
+                "agent": {
+                    "name": "terminus-2",
+                    "model_name": "default",
+                    "kwargs": {"parser_name": "xml"},
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    with pytest.raises(ValueError, match="agent_name"):
+        HarborBackend(
+            agent_name="terminus-2",
+            agent_import_path="pkg.mod:Custom",
+        )
+    with pytest.raises(ValueError, match="agent_name"):
+        HarborBackend(
+            trial_config_path=base_cfg,
+            agent_name="terminus-2",
+            agent_import_path="pkg.mod:Custom",
+        )
+
+    seen_configs, _ = _install_fake_harbor(
+        monkeypatch,
+        result_factory=lambda cfg: _FakeTrialResult(
+            trial_name=cfg.trial_name,
+            verifier_result=SimpleNamespace(rewards={"reward": 1.0}),
+            reward_valid=True,
+        ),
+    )
+
+    # Standalone custom agent import path must not populate agent.name.
+    standalone = HarborBackend(
+        trials_dir=tmp_path,
+        agent_import_path="pkg.mod:Custom",
+    )
+    standalone_outcome = asyncio.run(standalone.run_episode(task, _make_proxy()))
+    assert standalone_outcome.status == "ok"
+    assert standalone_outcome.metadata["harbor_agent"] == "pkg.mod:Custom"
+    assert seen_configs[-1].agent.import_path == "pkg.mod:Custom"
+    assert not hasattr(seen_configs[-1].agent, "name")
+
+    # Explicit agent_import_path overrides inherited agent.name from trial_config_path.
+    overriding = HarborBackend(
+        trials_dir=tmp_path,
+        trial_config_path=base_cfg,
+        agent_import_path="pkg.mod:Custom",
+    )
+    override_outcome = asyncio.run(overriding.run_episode(task, _make_proxy()))
+    assert override_outcome.status == "ok"
+    assert override_outcome.metadata["harbor_agent"] == "pkg.mod:Custom"
+    cfg = seen_configs[-1]
+    assert cfg.agent.import_path == "pkg.mod:Custom"
+    assert not hasattr(cfg.agent, "name")
+    assert cfg.agent.kwargs == {"parser_name": "xml"}
+    assert cfg.agent.env["OPENAI_BASE_URL"] == "http://10.0.0.5:8080/v1"

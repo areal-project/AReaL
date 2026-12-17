@@ -160,6 +160,13 @@ class HarborBackend:
                 f"got {reward_aggregation!r}"
             )
 
+        explicit_agent_name = agent_name is not self._UNSET and agent_name is not None
+        if explicit_agent_name and agent_import_path is not None:
+            raise ValueError(
+                "Cannot specify both 'agent_name' and 'agent_import_path'; "
+                "provide only one agent selector."
+            )
+
         self.trial_config_path = (
             str(trial_config_path) if trial_config_path is not None else None
         )
@@ -171,19 +178,25 @@ class HarborBackend:
 
         # Preserve base trial_config_path values when constructor kwargs are omitted;
         # apply defaults only when neither explicit arg nor base config supplies one.
-        if agent_name is self._UNSET:
-            resolved_agent_name = (
-                base_agent["name"]
-                if "name" in base_agent
-                else (
-                    None
-                    if agent_import_path is not None
-                    or base_agent.get("import_path") is not None
-                    else self._DEFAULT_AGENT_NAME
-                )
-            )
-        else:
+        # An explicit agent_import_path clears any inherited agent.name (and vice versa).
+        if agent_import_path is not None:
+            resolved_agent_name = None
+            resolved_agent_import_path: str | None = agent_import_path
+        elif explicit_agent_name:
             resolved_agent_name = agent_name
+            resolved_agent_import_path = None
+        elif agent_name is None:
+            resolved_agent_name = None
+            resolved_agent_import_path = base_agent.get("import_path")
+        elif base_agent.get("name") is not None:
+            resolved_agent_name = base_agent["name"]
+            resolved_agent_import_path = None
+        elif base_agent.get("import_path") is not None:
+            resolved_agent_name = None
+            resolved_agent_import_path = base_agent["import_path"]
+        else:
+            resolved_agent_name = self._DEFAULT_AGENT_NAME
+            resolved_agent_import_path = None
 
         if environment_type is self._UNSET:
             resolved_env_type = str(
@@ -228,7 +241,7 @@ class HarborBackend:
             resolved_force_build = bool(force_build)
 
         self.agent_name = resolved_agent_name
-        self.agent_import_path = agent_import_path
+        self.agent_import_path = resolved_agent_import_path
         self.model = model
         self.environment_type = resolved_env_type
         self.trials_dir = resolved_trials_dir
@@ -376,9 +389,22 @@ class HarborBackend:
 
     def _extract_reward(
         self, rewards: Mapping[str, Any] | None
-    ) -> tuple[float | None, dict[str, float]]:
+    ) -> tuple[float | None, dict[str, float], bool]:
+        """Extract ``(primary_reward, numeric_rewards, reward_rejected)``.
+
+        ``reward_rejected`` is ``True`` only when the verifier produced a
+        non-empty ``rewards`` payload that was invalid (non-numeric / non-finite
+        primary key, no finite numeric values) or ambiguous (multiple numeric
+        metrics without ``reward_key`` under ``strict`` mode). An absent or
+        empty ``rewards`` payload returns ``reward_rejected=False`` so callers
+        can distinguish an unscored timeout from a broken verifier.
+        """
+        if rewards is None:
+            return None, {}, False
+        if not isinstance(rewards, Mapping):
+            return None, {}, True
         if not rewards:
-            return None, {}
+            return None, {}, False
 
         numeric_rewards: dict[str, float] = {}
         raw_has_reward_key = False
@@ -395,23 +421,25 @@ class HarborBackend:
         # If the configured primary reward key was explicitly emitted with an
         # invalid (non-finite / non-numeric) value, never substitute another metric.
         if raw_has_reward_key:
-            return numeric_rewards.get(self.reward_key), numeric_rewards
+            primary = numeric_rewards.get(self.reward_key)
+            return primary, numeric_rewards, primary is None
 
         if not numeric_rewards:
-            return None, {}
+            return None, {}, True
 
         if len(numeric_rewards) == 1:
-            return next(iter(numeric_rewards.values())), numeric_rewards
+            return next(iter(numeric_rewards.values())), numeric_rewards, False
 
         if self.reward_aggregation == "mean":
             return (
                 sum(numeric_rewards.values()) / len(numeric_rewards),
                 numeric_rewards,
+                False,
             )
 
         # Strict mode: refuse to silently average multi-metric outputs with
         # potentially unrelated semantics or scales when reward_key is absent.
-        return None, numeric_rewards
+        return None, numeric_rewards, True
 
     @staticmethod
     def _timing_seconds(timing: Any) -> float | None:
@@ -485,19 +513,32 @@ class HarborBackend:
 
         # ---- AgentConfig ----
         agent_dict = copy.deepcopy(base_cfg.get("agent") or {})
-        effective_agent_name = (
-            task.get("agent_name")
-            if task.get("agent_name") is not None
-            else (
-                self.agent_name
-                if self.agent_name is not None
-                else agent_dict.get("name")
+        task_agent_name = task.get("agent_name")
+        task_agent_import_path = task.get("agent_import_path")
+        if task_agent_name is not None and task_agent_import_path is not None:
+            raise ValueError(
+                "Harbor task dict cannot specify both 'agent_name' and "
+                "'agent_import_path'."
             )
-        )
+        if task_agent_name is not None:
+            effective_agent_name = task_agent_name
+            effective_import_path = None
+        elif task_agent_import_path is not None:
+            effective_agent_name = None
+            effective_import_path = task_agent_import_path
+        else:
+            effective_agent_name = self.agent_name
+            effective_import_path = self.agent_import_path
+
         if effective_agent_name is not None:
             agent_dict["name"] = effective_agent_name
-        if self.agent_import_path is not None:
-            agent_dict["import_path"] = self.agent_import_path
+            agent_dict.pop("import_path", None)
+        elif effective_import_path is not None:
+            agent_dict.pop("name", None)
+            agent_dict["import_path"] = effective_import_path
+        else:
+            agent_dict.pop("name", None)
+            agent_dict.pop("import_path", None)
         if self.override_timeout_sec is not None:
             agent_dict["override_timeout_sec"] = self.override_timeout_sec
 
@@ -632,7 +673,7 @@ class HarborBackend:
             trial_config_cls(**trial_dict),
             scoped_api_key_env_var,
             is_terminus,
-            effective_agent_name,
+            effective_agent_name or effective_import_path,
             effective_env_type,
         )
 
@@ -649,7 +690,7 @@ class HarborBackend:
             if verifier_result is not None
             else None
         )
-        primary_reward, all_rewards = self._extract_reward(raw_rewards)
+        primary_reward, all_rewards, reward_rejected = self._extract_reward(raw_rewards)
 
         exceptions = self._collect_exceptions(result)
         parsed_exceptions: list[tuple[str | None, str | None]] = [
@@ -724,6 +765,19 @@ class HarborBackend:
                 status="ok",
                 reward=primary_reward,
                 reason=exc_type,
+                metrics=metrics,
+                metadata=metadata,
+            )
+
+        if reward_rejected:
+            return EpisodeOutcome(
+                status="env_error",
+                reward=None,
+                reason=(
+                    exc_type
+                    if has_non_model_exc and exc_type
+                    else "invalid_verifier_reward"
+                ),
                 metrics=metrics,
                 metadata=metadata,
             )
