@@ -204,3 +204,17 @@ def test_override_restores_missing_and_empty_values_on_error(monkeypatch):
         raise RuntimeError
     assert field.is_set()
     assert os.environ[field.name] == ""
+
+
+def test_env_var_forbids_direct_truth_or_length_checks(monkeypatch):
+    flag = _load_environ(monkeypatch).envs.DTE_DELTA_TRANSFER
+    with pytest.raises(
+        TypeError,
+        match=r"Use `envs\.DTE_DELTA_TRANSFER\.get\(\)` instead of `envs\.DTE_DELTA_TRANSFER`",
+    ):
+        bool(flag)
+    with pytest.raises(
+        TypeError,
+        match=r"Use `envs\.DTE_DELTA_TRANSFER\.get\(\)` instead of `len\(envs\.DTE_DELTA_TRANSFER\)`",
+    ):
+        len(flag)

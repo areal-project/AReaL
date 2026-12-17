@@ -10,7 +10,7 @@ from dataclasses import dataclass
 from functools import cache
 from logging import Logger
 from types import EllipsisType
-from typing import Any, Generic, TypeVar, cast
+from typing import Any, Generic, NoReturn, TypeVar, cast
 
 T = TypeVar("T")
 _StrT = TypeVar("_StrT", str, str | None)
@@ -245,6 +245,14 @@ class EnvVar(Generic[T]):
                 self.clear()
             else:
                 self.set(previous)
+
+    def __bool__(self) -> NoReturn:
+        target = f"envs.{self.name}" if self.name else type(self).__name__
+        raise TypeError(f"Use `{target}.get()` instead of `{target}`")
+
+    def __len__(self) -> NoReturn:
+        target = f"envs.{self.name}" if self.name else type(self).__name__
+        raise TypeError(f"Use `{target}.get()` instead of `len({target})`")
 
 
 @dataclass
