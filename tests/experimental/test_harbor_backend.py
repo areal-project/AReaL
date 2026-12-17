@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 
-"""Pure-CPU unit tests for ``HarborBackend``, ``examples.harbor.dataset``, and ``examples.harbor.train``."""
+"""Pure-CPU unit tests for ``HarborBackend``, ``load_harbor_tasks``, and ``examples.harbor.train``."""
 
 from __future__ import annotations
 
@@ -18,7 +18,6 @@ from typing import Any
 
 import pytest
 
-from examples.harbor.dataset import load_harbor_tasks
 from examples.harbor.train import (
     HarborTrainConfig,
     build_workflow_kwargs,
@@ -26,7 +25,7 @@ from examples.harbor.train import (
 )
 
 from areal.api.env_api import EnvBackend, ProxyEndpoint
-from areal.experimental.env.harbor import HarborBackend
+from areal.experimental.env.harbor import HarborBackend, load_harbor_tasks
 
 
 def _serialize_obj(obj: Any) -> Any:

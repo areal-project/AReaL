@@ -14,7 +14,7 @@ from datasets import Dataset
 from omegaconf import MISSING
 
 from areal.api.cli_args import PPOConfig, load_expr_config
-from areal.experimental.env.harbor import is_terminus_agent
+from areal.experimental.env.harbor import is_terminus_agent, load_harbor_tasks
 
 
 @dataclass
@@ -105,8 +105,6 @@ def main(args: list[str]) -> None:
         and config.cluster.name_resolve.nfs_record_root
     ):
         os.makedirs(config.cluster.name_resolve.nfs_record_root, exist_ok=True)
-
-    from examples.harbor.dataset import load_harbor_tasks
 
     train_rows = load_harbor_tasks(config.tasks_dir, limit=config.task_limit)
     validate_train_dataset_size(train_rows, config)

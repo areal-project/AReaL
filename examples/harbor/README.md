@@ -25,18 +25,18 @@ export AREAL_PROXY_ADMIN_KEY="$(python3 -c 'import secrets; print(secrets.token_
 
 ## GRPO training
 
-Run the 4-GPU Qwen3-8B + `terminus-2` recipe:
+Run the single-node 8-GPU Qwen3-8B colocated AWEX recipe:
 
 ```bash
 python3 examples/harbor/train.py \
-  --config examples/harbor/config_codecontest_qwen3_8b.yaml
+  --config examples/harbor/codecontests_grpo_awex_colocate.yaml
 ```
 
 Or submit to a Ray cluster via `areal-cli`:
 
 ```bash
 areal train submit examples/harbor/train.py \
-  --config examples/harbor/config_codecontest_qwen3_8b.yaml \
+  --config examples/harbor/codecontests_grpo_awex_colocate.yaml \
   --env HARBOR_TASKS_DIR=/shared/datasets/harbor_codecontests \
   scheduler.type=ray
 ```

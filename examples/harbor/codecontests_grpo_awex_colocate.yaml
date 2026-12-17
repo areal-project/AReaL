@@ -1,17 +1,17 @@
-# Harbor GRPO recipe (Qwen3-8B + terminus-2 on CodeContests).
+# Harbor GRPO recipe (single-node 8-GPU Qwen3-8B, Megatron + SGLang AWEX colocation).
 # Export HARBOR_TASKS_DIR and AREAL_PROXY_ADMIN_KEY before running.
 
-experiment_name: harbor-grpo
-trial_name: qwen3_8b_terminus2
+experiment_name: harbor-codecontests-grpo
+trial_name: qwen3_8b_awex_colocate
 seed: 42
-enable_offload: false
+enable_offload: true
 total_train_epochs: 10
 total_train_steps: 30
 tokenizer_path: ${actor.path}
 
 workflow: areal.experimental.env.harbor.HarborBackend
 tasks_dir: ${oc.env:HARBOR_TASKS_DIR}
-task_limit: 64
+task_limit: 256
 agent_name: terminus-2
 harbor_model: openai/default
 environment_type: docker
@@ -26,7 +26,7 @@ agent_kwargs:
 
 cluster:
   n_nodes: 1
-  n_gpus_per_node: 4
+  n_gpus_per_node: 8
   fileroot: ${oc.env:AREAL_FILEROOT,/tmp/areal/harbor}
   name_resolve:
     type: nfs
@@ -36,14 +36,18 @@ scheduler:
   type: local
 
 rollout:
-  backend: sglang:d1p1t2
+  backend: sglang:d8p1t1
   experiment_name: ${experiment_name}
   trial_name: ${trial_name}
   fileroot: ${cluster.fileroot}
   tokenizer_path: ${tokenizer_path}
   max_concurrent_rollouts: 16
   consumer_batch_size: ${train_dataset.batch_size}
-  max_head_offpolicyness: 1
+  max_head_offpolicyness: 0
+  scheduling_strategy:
+    type: colocation
+    target: actor
+    fork: true
   scheduling_spec: ${actor.scheduling_spec}
   dump_to_file: true
   agent:
@@ -58,7 +62,7 @@ rollout:
     admin_api_key: ${oc.env:AREAL_PROXY_ADMIN_KEY}
 
 gconfig:
-  n_samples: 4
+  n_samples: 8
   min_new_tokens: 1
   max_new_tokens: 4096
   max_tokens: 32768
@@ -67,7 +71,7 @@ gconfig:
   top_p: 1.0
 
 actor:
-  backend: fsdp:d2p1t1
+  backend: megatron:d2p1t4
   experiment_name: ${experiment_name}
   trial_name: ${trial_name}
   path: Qwen/Qwen3-8B
@@ -75,9 +79,9 @@ actor:
   disable_dropout: true
   gradient_checkpointing: true
   dtype: bfloat16
-  attn_impl: sdpa
   mb_spec:
     max_tokens_per_mb: 32768
+    packing_algorithm: ffd
   optimizer:
     type: adam
     lr: 5.0e-6
@@ -108,7 +112,7 @@ actor:
     action: mask
     metric: ratio
     upper: 5.0
-  weight_update_mode: disk
+  weight_update_mode: awex
   max_new_tokens: ${gconfig.max_new_tokens}
   scheduling_spec:
     - task_type: worker
@@ -119,6 +123,8 @@ actor:
         HARBOR_TASKS_DIR: ${oc.env:HARBOR_TASKS_DIR}
         NCCL_DEBUG: WARN
         PYTORCH_CUDA_ALLOC_CONF: expandable_segments:True
+        TMS_INIT_ENABLE: "0"
+        TMS_INIT_ENABLE_CPU_BACKUP: "0"
 
 sglang:
   model_path: ${actor.path}
@@ -126,16 +132,17 @@ sglang:
   skip_tokenizer_init: false
   context_length: 32768
   mem_fraction_static: 0.6
+  enable_memory_saver: true
   dtype: ${actor.dtype}
   log_level: warning
   log_level_http: warning
 
 train_dataset:
-  batch_size: 4
+  batch_size: 16
   shuffle: true
   pin_memory: false
   num_workers: 0
-  path: in_memory
+  path: ""
   type: rl
 
 saver:
