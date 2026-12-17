@@ -6,13 +6,20 @@ split_packed_seqs_for_context_parallel, and that gradients flow correctly
 through the differentiable all-gather.
 """
 
+import sys
 from unittest.mock import MagicMock, patch
 
 import pytest
 import torch
 
 try:
-    import megatron.core  # noqa: F401
+    # Other tests can load mbridge's TE stub during collection (e.g. via
+    # tree attention). Let Core detect that TE is absent, but keep real TE.
+    with pytest.MonkeyPatch.context() as core_import:
+        te = sys.modules.get("transformer_engine")
+        if te is not None and getattr(te, "__spec__", None) is None:
+            core_import.setitem(sys.modules, "transformer_engine", None)
+        import megatron.core  # noqa: F401
 
     HAS_MEGATRON = True
 except ModuleNotFoundError as exc:
