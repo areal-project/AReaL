@@ -85,6 +85,10 @@ if TYPE_CHECKING:
     from areal.experimental.openai import InteractionWithTokenLogpReward
 
 RID_CACHE_SIZE = 128
+# A fenced client rid stays registered while one of its backend requests is in
+# flight or still awaits an acknowledged abort, so the registry grows with the
+# requests a backend serves at once, not with the requests it has served.
+FENCED_RID_CACHE_SIZE = 10_000
 
 logger = logging.getLogger("RemoteInfEngine")
 
@@ -634,6 +638,13 @@ class RemoteInfEngine(InferenceEngine):
         self.rid_to_address = {}
         # Maintain the addresses for the recent 128 requests
         self.rid_queue = []
+        # client rid -> {wire rid: backend address} for requests that
+        # RollPacker-fenced sessions sent without a native request id, so
+        # ``abort_fenced_request(client_rid)`` can still target them. It holds
+        # the ids whose abort is still unacknowledged. Event-loop only.
+        self._fenced_wire_rids: dict[str, dict[str, str]] = {}
+        # Whether the backend can abort a single request by id; asked once.
+        self._request_abort_supported: bool | None = None
         self.addresses = []
         self.server_idx = 0
 
@@ -1046,6 +1057,14 @@ class RemoteInfEngine(InferenceEngine):
                 )
             resolved = self._wrap_openai_agent(workflow, proxy_addr=proxy_addr)
 
+        # Let a resolved plugin workflow bind worker-side context that only the
+        # engine knows here (e.g. the RollPacker packed workflow needs the proxy
+        # address to run agent-like inner workflows).
+        if proxy_addr is not None:
+            binder = getattr(resolved, "bind_proxy_addr", None)
+            if callable(binder):
+                binder(proxy_addr)
+
         if group_size > 1 or group_recovery_for(resolved) is not None:
             resolved = GroupedRolloutWorkflow(
                 resolved,
@@ -1243,6 +1262,22 @@ class RemoteInfEngine(InferenceEngine):
             ):
                 request_ids = SessionRequestIds(session_uuid)
                 call_index = supplied_call_index
+        # RollPacker cancels individual rollout sessions and aborts their
+        # in-flight requests by request id. Without a native request id nothing
+        # would reach the backend and a cancel could only drop the connection,
+        # so mint request ids for fenced sessions and remember them per client
+        # rid (``_fenced_wire_rids``) for ``abort_fenced_request``.
+        from areal.rollpacker.cancel import current_session_fence
+
+        minted_rids = False
+        if (
+            request_ids is None
+            and request_id_field is not None
+            and current_session_fence() is not None
+        ):
+            request_ids = SessionRequestIds(req.rid)
+            call_index = 1
+            minted_rids = True
         send_index = 0
         issued_rids: dict[str, tuple[int, int, str]] = {}
         server_timings: list[SGLangServerTiming] = []
@@ -1256,6 +1291,12 @@ class RemoteInfEngine(InferenceEngine):
             send_index += 1
             rid = request_ids.request_rid(call_index, send_index)
             issued_rids[rid] = (call_index, send_index, backend_addr)
+            if minted_rids:
+                issued = self._fenced_wire_rids.setdefault(req.rid, {})
+                issued[rid] = backend_addr
+                if len(self._fenced_wire_rids) > FENCED_RID_CACHE_SIZE:
+                    oldest_rid = next(iter(self._fenced_wire_rids))
+                    self._fenced_wire_rids.pop(oldest_rid, None)
             logger.debug(
                 "SGLang dispatch rid=%s session_uuid=%s call_index=%d attempt=%d backend=%s",
                 rid,
@@ -1412,11 +1453,17 @@ class RemoteInfEngine(InferenceEngine):
                         "aborted" if parsed.stop_reason == "abort" else "completed",
                     )
 
-                gen_result, request_version = await self.route_client.execute(
-                    session,
-                    current_backend_session.get(),
-                    generate,
-                )
+                try:
+                    gen_result, request_version = await self.route_client.execute(
+                        session,
+                        current_backend_session.get(),
+                        generate,
+                    )
+                except asyncio.CancelledError:
+                    await self._abort_issued_requests(
+                        issued_rids, client_rid=req.rid if minted_rids else None
+                    )
+                    raise
                 if isinstance(gen_result, ModelExecutionTimeoutError):
                     raise gen_result
             else:
@@ -1426,24 +1473,31 @@ class RemoteInfEngine(InferenceEngine):
                     version=request_version,
                 )
                 try:
-                    result = await arequest_with_retry(
-                        session=session,
-                        addr=server_addr,
-                        endpoint=http_req.endpoint,
-                        payload=http_req.payload,
-                        method=http_req.method,
-                        max_retries=self.config.request_retries,
-                        timeout=self.config.request_timeout,
-                        generation_error=getattr(
-                            self.backend, "generation_error", None
-                        ),
-                        on_retry_error=generation_errors.append,
-                        payload_factory=(
-                            (lambda: with_request_id(http_req.payload, server_addr))
-                            if request_ids is not None and request_id_field is not None
-                            else None
-                        ),
-                    )
+                    try:
+                        result = await arequest_with_retry(
+                            session=session,
+                            addr=server_addr,
+                            endpoint=http_req.endpoint,
+                            payload=http_req.payload,
+                            method=http_req.method,
+                            max_retries=self.config.request_retries,
+                            timeout=self.config.request_timeout,
+                            generation_error=getattr(
+                                self.backend, "generation_error", None
+                            ),
+                            on_retry_error=generation_errors.append,
+                            payload_factory=(
+                                (lambda: with_request_id(http_req.payload, server_addr))
+                                if request_ids is not None
+                                and request_id_field is not None
+                                else None
+                            ),
+                        )
+                    except asyncio.CancelledError:
+                        await self._abort_issued_requests(
+                            issued_rids, client_rid=req.rid if minted_rids else None
+                        )
+                        raise
                     if not isinstance(result, dict):
                         raise ValueError(
                             f"Expected JSON dict response, got {type(result).__name__}"
@@ -1457,6 +1511,11 @@ class RemoteInfEngine(InferenceEngine):
                         ) from exc
                     raise
             stop_reason = gen_result.stop_reason
+            # This segment's request ids are no longer in flight; do not abort
+            # them if a later segment is cancelled.
+            if minted_rids:
+                self._retire_fenced_rids(req.rid, issued_rids)
+            issued_rids.clear()
 
             if (
                 req.metadata.get("return_routed_experts", False)
@@ -1835,6 +1894,193 @@ class RemoteInfEngine(InferenceEngine):
     ) -> dict[str, Any] | None:
         """Wait for a specific submitted task to complete."""
         return self.workflow_executor.wait_for_task(task_id, timeout, raise_timeout)
+
+    def cancel_task(self, task_id: int) -> bool:
+        """Cancel a submitted (queued, running, or pending-result) rollout task.
+
+        RollPacker calls this for the loser candidate groups once enough groups
+        have completed. Returns True if the task was tracked and cancellation was
+        requested or applied; False if the task id is unknown or already
+        consumed.
+        """
+        return self.workflow_executor.cancel_task(task_id)
+
+    def wait_quiesce(self, timeout: float = 30.0) -> bool:
+        """Wait until all cancelled tasks have finished cleaning up."""
+        return self.workflow_executor.wait_quiesce(timeout)
+
+    def wait_for_any_task(
+        self,
+        task_ids: list[int],
+        timeout: float | None = None,
+        raise_timeout: bool = False,
+    ) -> tuple[int, dict[str, Any] | None] | None:
+        """Wait for the first completed task among ``task_ids``.
+
+        Returns ``(task_id, trajectory_or_None)`` or ``None`` when timeout
+        elapses and ``raise_timeout`` is False.
+        """
+        return self.workflow_executor.wait_for_any_task(
+            task_ids, timeout=timeout, raise_timeout=raise_timeout
+        )
+
+    async def abort_request(self, request_id: str, address: str | None = None) -> bool:
+        """Best-effort abort of a single in-flight generation request.
+
+        ``request_id`` is the id the backend knows: the one it was sent in the
+        generation request. Uses the backend's per-request abort endpoint
+        (SGLang ``/abort_request`` with ``rid``). Backends without such an
+        endpoint (vLLM) return False and rely on client-side HTTP cancellation.
+        When ``address`` is given (e.g. the backend lease that served the
+        request in route mode) only that backend is contacted; otherwise all
+        configured addresses are tried. Raises on transport failure so callers
+        can wrap it with ``areal.rollpacker.cancel.abort_with_retry``. The
+        requests of a RollPacker-fenced session are aborted through
+        :meth:`abort_fenced_request`, which resolves their backend ids.
+        """
+        if not self._backend_aborts_by_request_id():
+            return False
+        abort_req = self.backend.get_abort_request(request_id)
+        session = await workflow_context.get_aiohttp_session()
+        targets = [address] if address else list(self.addresses)
+        for addr in targets:
+            normalized = str(addr).strip().rstrip("/")
+            for prefix in ("http://", "https://"):
+                if normalized.startswith(prefix):
+                    normalized = normalized[len(prefix) :]
+                    break
+            await arequest_with_retry(
+                session=session,
+                addr=normalized,
+                endpoint=abort_req.endpoint,
+                payload=abort_req.payload,
+                method=abort_req.method,
+                max_retries=1,
+                timeout=min(self.config.request_timeout, 10.0),
+            )
+        return True
+
+    def _backend_aborts_by_request_id(self) -> bool:
+        """Whether the backend can abort a single in-flight request by its id.
+
+        Asked once. A backend without a per-request abort endpoint (vLLM) has
+        dropping the client request as its abort protocol, so no abort is sent,
+        waited for or retried for it.
+        """
+        if self._request_abort_supported is None:
+            declared = getattr(self.backend, "supports_request_abort", None)
+            self._request_abort_supported = (
+                bool(declared)
+                if declared is not None
+                else callable(getattr(self.backend, "get_abort_request", None))
+            )
+        return self._request_abort_supported
+
+    async def abort_fenced_request(self, client_rid: str) -> bool:
+        """Abort the backend requests that a RollPacker-fenced session sent.
+
+        ``client_rid`` is the client-side id of the request. Only the request
+        ids minted for it are sent to the backend: the client rid itself never
+        reaches a backend, also when no id was minted for it or their aborts
+        were already acknowledged. Returns ``False`` while one of them is still
+        unacknowledged, so that the caller may retry.
+        """
+        issued = self._fenced_wire_rids.get(client_rid)
+        if issued is None:
+            return True
+        return await self._abort_mapped_requests(client_rid, issued)
+
+    def _retire_fenced_rids(self, client_rid: str, rids) -> None:
+        """Forget request ids of ``client_rid`` that are no longer in flight."""
+        issued = self._fenced_wire_rids.get(client_rid)
+        if issued is None:
+            return
+        for rid in rids:
+            issued.pop(rid, None)
+        if not issued:
+            self._fenced_wire_rids.pop(client_rid, None)
+
+    async def _abort_mapped_requests(
+        self, client_rid: str, issued: dict[str, str]
+    ) -> bool:
+        """Abort the backend request ids issued for a fenced client rid.
+
+        Ids whose abort was acknowledged are forgotten so a retry only contacts
+        the remaining ones. Returns ``False`` while some id is unacknowledged.
+        """
+        quiescent = True
+        if not self._backend_aborts_by_request_id():
+            # Nothing can be sent for them; the requests are dropped with the
+            # client connection, which is the abort protocol of such a backend.
+            self._retire_fenced_rids(client_rid, tuple(issued))
+            return True
+        for wire_rid, backend_addr in list(issued.items()):
+            try:
+                await self.abort_request(wire_rid, address=backend_addr)
+            except Exception as exc:  # noqa: BLE001 - surfaced through the return value
+                logger.warning(
+                    "Abort of fenced request %s (backend rid %s) failed: %s",
+                    client_rid,
+                    wire_rid,
+                    exc,
+                )
+                quiescent = False
+                continue
+            self._retire_fenced_rids(client_rid, (wire_rid,))
+        return quiescent
+
+    async def _abort_issued_requests(
+        self,
+        issued_rids: dict[str, tuple[int, int, str]],
+        client_rid: str | None = None,
+    ) -> None:
+        """Abort every request id issued for a cancelled ``_agenerate`` call.
+
+        When ``client_rid`` is given the ids were minted for a fenced request
+        and registered for it. Those whose abort ``abort_fenced_request()``
+        already had acknowledged are no longer registered and are not sent
+        again, while an id whose abort fails here stays registered so that
+        ``abort_fenced_request(client_rid)`` can retry it.
+        """
+        if not issued_rids:
+            return
+        from areal.rollpacker.cancel import abort_with_retry, current_session_fence
+
+        # No further request of a fenced session may be issued once the abort
+        # of its in-flight requests has begun.
+        fence = current_session_fence()
+        if fence is not None:
+            fence.close()
+        if client_rid is not None:
+            registered = self._fenced_wire_rids.get(client_rid)
+            if registered is not None:
+                issued_rids = {
+                    rid: correlation
+                    for rid, correlation in issued_rids.items()
+                    if rid in registered
+                }
+                if not issued_rids:
+                    return
+        if not self._backend_aborts_by_request_id():
+            # The requests are dropped with the client connection, which is the
+            # abort protocol of such a backend: nothing is sent or retried.
+            if client_rid is not None:
+                self._retire_fenced_rids(client_rid, tuple(issued_rids))
+            return
+
+        for rid, correlation in list(issued_rids.items()):
+            backend_addr = correlation[2] if len(correlation) >= 3 else None
+            acknowledged = await abort_with_retry(
+                lambda rid=rid, addr=backend_addr: self.abort_request(
+                    rid, address=addr
+                ),
+                max_retries=2,
+                retry_delay=0.05,
+                label=f"agenerate:{rid}",
+                logger=logger,
+            )
+            if acknowledged and client_rid is not None:
+                self._retire_fenced_rids(client_rid, (rid,))
 
     def _wait_for_task_result(
         self, task_id: int, timeout: float | None = None, raise_timeout: bool = True

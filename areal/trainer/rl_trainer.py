@@ -345,6 +345,7 @@ class PPOTrainer:
                 )
 
         steps_per_epoch: int | None = None
+        self.rollpacker_stream = None
         self.train_dataloader: StatefulDataLoader | _EmptyDataLoader
         if self._online_mode:
             if config.total_train_steps is None:
@@ -390,6 +391,41 @@ class PPOTrainer:
                 dataset_config=self.config.train_dataset,
                 rank=self.actor.data_parallel_rank,
                 world_size=self.actor.data_parallel_world_size,
+            )
+
+        rollpacker_config = getattr(config, "rollpacker", None)
+        if rollpacker_config is not None and rollpacker_config.enable:
+            if self._online_mode:
+                raise ValueError(
+                    "rollpacker.enable is not supported in online mode because "
+                    "online mode has no train dataloader to schedule."
+                )
+            from areal.rollpacker import PromptStream, RollPackerDataLoaderAdapter
+
+            # Wrap the dataloader so recover checkpoints persist/restore the
+            # PromptStream scheduling state (deferred queue, unread buffer and
+            # source cursor) through the existing RecoverHandler path.
+            source_dataloader = self.train_dataloader
+            source_batch_size = getattr(source_dataloader, "batch_size", None)
+            if (
+                isinstance(source_batch_size, bool)
+                or not isinstance(source_batch_size, int)
+                or source_batch_size < 1
+            ):
+                # Fallback when a wrapper does not expose batch_size: the
+                # distributed dataloader yields global_bs // dp_world_size.
+                dp_world_size = max(1, int(self.actor.data_parallel_world_size))
+                source_batch_size = max(
+                    1, int(config.train_dataset.batch_size) // dp_world_size
+                )
+            self.rollpacker_stream = PromptStream(
+                source=source_dataloader,
+                batch_size=source_batch_size,
+                extra_prompts=rollpacker_config.extra_prompts,
+                extra_samples=rollpacker_config.extra_samples,
+            )
+            self.train_dataloader = RollPackerDataLoaderAdapter(
+                source_dataloader, self.rollpacker_stream
             )
 
         self.valid_dataloader: StatefulDataLoader | None = None
@@ -869,6 +905,40 @@ class PPOTrainer:
         total_epochs: int | None = None,
         dynamic_filter_kwargs: dict[str, Any] | None = None,
     ):
+        """Run synchronous RL training until ``total_epochs`` are consumed.
+
+        With the RollPacker plugin enabled, the prompts reserved by a training
+        step are only committed once its batch completed advantage computation
+        and post-processing. A step that fails before that point (rollout
+        collection, reward filtering, advantage computation) rolls the
+        reservation back, so a failed step neither consumes nor duplicates
+        prompts.
+        """
+        run = functools.partial(
+            self._train_impl,
+            workflow=workflow,
+            eval_workflow=eval_workflow,
+            workflow_kwargs=workflow_kwargs,
+            eval_workflow_kwargs=eval_workflow_kwargs,
+            dynamic_filter_fn=dynamic_filter_fn,
+            total_epochs=total_epochs,
+            dynamic_filter_kwargs=dynamic_filter_kwargs,
+        )
+        stream = getattr(self, "rollpacker_stream", None)
+        if stream is None:
+            return run()
+        return stream.rollback_on_error(run)
+
+    def _train_impl(
+        self,
+        workflow: WorkflowLike | None = None,
+        eval_workflow: WorkflowLike | None = None,
+        workflow_kwargs: dict[str, Any] | None = None,
+        eval_workflow_kwargs: dict[str, Any] | None = None,
+        dynamic_filter_fn: Callable[[dict[str, Any]], bool] | str | None = None,
+        total_epochs: int | None = None,
+        dynamic_filter_kwargs: dict[str, Any] | None = None,
+    ):
         if dynamic_filter_kwargs and dynamic_filter_fn is None:
             raise ValueError("dynamic_filter_kwargs requires dynamic_filter_fn")
         config = self.config
@@ -948,6 +1018,57 @@ class PPOTrainer:
         elif self._requires_proxy_workflow(workflow):
             self._ensure_proxy_started()
 
+        # RollPacker plugin: when disabled (default), the native synchronous
+        # rollout path below runs byte-for-byte unchanged.
+        rollpacker_config = getattr(config, "rollpacker", None)
+        rollpacker_enabled = bool(
+            rollpacker_config is not None and rollpacker_config.enable
+        )
+        packed_workflow_spec = None
+        packed_workflow_kwargs = None
+        if rollpacker_enabled:
+            if workflow is None:
+                raise ValueError(
+                    "rollpacker.enable requires a workflow; online agent mode "
+                    "(workflow=None) is not supported."
+                )
+            if isinstance(self.rollout, RolloutControllerV2):
+                raise ValueError(
+                    "rollpacker.enable is not supported with the v2 single-controller "
+                    "rollout backend: RolloutControllerV2 only runs agent objects and "
+                    "cannot execute packed RolloutWorkflow groups. Use "
+                    "rollout._version=v1 or the multi-controller launcher."
+                )
+            if self.rollpacker_stream is None:
+                raise RuntimeError(
+                    "RollPacker stream was not initialized during trainer init."
+                )
+            from areal.rollpacker import build_packed_workflow_spec
+
+            packed_workflow_spec, packed_workflow_kwargs = build_packed_workflow_spec(
+                workflow,
+                workflow_kwargs,
+                group_size=config.gconfig.n_samples,
+                extra_samples=rollpacker_config.extra_samples,
+                # v1 controllers serialize the workflow spec across RPC to
+                # remote workers, which cannot ship in-process instances.
+                require_serializable=(isinstance(self.rollout, RolloutController)),
+                reward_normalization=config.gconfig.reward_normalization,
+                reward_normalization_use_std=(
+                    config.gconfig.reward_normalization_use_std
+                ),
+            )
+            step_limit = (
+                min(max_steps, config.total_train_steps)
+                if config.total_train_steps is not None
+                else max_steps
+            )
+            self.rollpacker_stream.max_steps = step_limit
+            # A resumed run restarts at ``start_step``; its committed step
+            # count must agree (also covers checkpoints written without the
+            # plugin).
+            self.rollpacker_stream.completed_steps = start_step
+
         trace_config = (
             config.rollout.agent.rollout_trace
             if config.rollout.agent is not None
@@ -1004,31 +1125,54 @@ class PPOTrainer:
                     },
                 ),
             ):
-                prepare_kwargs = dict(
-                    workflow=workflow,
-                    workflow_kwargs=workflow_kwargs,
-                    should_accept_fn=dynamic_filter_fn,
-                    group_size=config.gconfig.n_samples,
-                    dynamic_bs=config.dynamic_bs,
-                    reward_normalization=config.gconfig.reward_normalization,
-                    drop_incomplete_group=config.gconfig.drop_incomplete_group,
-                    min_usable_group_size=min_usable_group_size,
-                )
-                if dynamic_filter_kwargs:
-                    prepare_kwargs["should_accept_kwargs"] = dynamic_filter_kwargs
-                if is_v1_rollout:
-                    prepare_kwargs["reward_normalization_use_std"] = (
-                        config.gconfig.reward_normalization_use_std
+                if rollpacker_enabled:
+                    from areal.rollpacker import sample_packed_round
+
+                    stream = self.rollpacker_stream
+                    # Rounds stay reserved until the batch completed advantage
+                    # computation (commit_pending below), so a failing step
+                    # rolls them back instead of consuming their prompts.
+                    rollout_batch = _collect_trainable_rollout_batch(
+                        functools.partial(
+                            lambda: sample_packed_round(
+                                self.rollout,
+                                stream,
+                                packed_workflow_spec,
+                                workflow_kwargs=packed_workflow_kwargs,
+                                should_accept_fn=dynamic_filter_fn,
+                                should_accept_kwargs=dynamic_filter_kwargs,
+                                commit=False,
+                            )[0]
+                        ),
+                        dynamic_bs=config.dynamic_bs,
+                        min_batch_size=min_consumer_batch_size,
                     )
-                rollout_batch = _collect_trainable_rollout_batch(
-                    functools.partial(
-                        self.actor.prepare_batch,
-                        self.train_dataloader,
-                        **prepare_kwargs,
-                    ),
-                    dynamic_bs=config.dynamic_bs,
-                    min_batch_size=min_consumer_batch_size,
-                )
+                else:
+                    prepare_kwargs = dict(
+                        workflow=workflow,
+                        workflow_kwargs=workflow_kwargs,
+                        should_accept_fn=dynamic_filter_fn,
+                        group_size=config.gconfig.n_samples,
+                        dynamic_bs=config.dynamic_bs,
+                        reward_normalization=config.gconfig.reward_normalization,
+                        drop_incomplete_group=config.gconfig.drop_incomplete_group,
+                        min_usable_group_size=min_usable_group_size,
+                    )
+                    if dynamic_filter_kwargs:
+                        prepare_kwargs["should_accept_kwargs"] = dynamic_filter_kwargs
+                    if is_v1_rollout:
+                        prepare_kwargs["reward_normalization_use_std"] = (
+                            config.gconfig.reward_normalization_use_std
+                        )
+                    rollout_batch = _collect_trainable_rollout_batch(
+                        functools.partial(
+                            self.actor.prepare_batch,
+                            self.train_dataloader,
+                            **prepare_kwargs,
+                        ),
+                        dynamic_bs=config.dynamic_bs,
+                        min_batch_size=min_consumer_batch_size,
+                    )
             rollout_ended_at = time.time()
             if trace_observer is not None:
                 tracker = stats_tracker.get()
@@ -1198,6 +1342,12 @@ class PPOTrainer:
                         rollout_batch, **advantage_kwargs
                     )
                     self.actor.get_device_stats().log("compute advantages")
+
+            if rollpacker_enabled:
+                # The batch legitimately completed advantage computation and
+                # post-processing: commit the rounds reserved by this step and
+                # defer losing prompts (FIFO) to later rounds.
+                self.rollpacker_stream.commit_pending()
 
             # Wait for async checkpoint staging to complete before modifying parameters
             self.saver.maybe_wait_for_staging()
@@ -1734,6 +1884,39 @@ class PPOTrainer:
         critic.create_process_group(parallel_strategy=alloc.parallel)
         return critic
 
+    def _apply_rollpacker_flow_control(self, config: InferenceEngineConfig) -> None:
+        """Let all prompts of a packed round race when RollPacker is enabled.
+
+        The native rollout flow control admits one training batch per weight
+        version and per dispatcher, which would queue RollPacker's
+        speculative prompts until a regular prompt finishes instead of racing
+        them. Packed rounds are synchronous (0-staleness by construction), so
+        the limits are relaxed on the engine's config copy only; see
+        ``areal/rollpacker/flow_control.py``. Without the plugin this is a
+        no-op.
+        """
+        stream = getattr(self, "rollpacker_stream", None)
+        if stream is None:
+            return
+        from areal.rollpacker.flow_control import apply_rollpacker_flow_control
+
+        decision = apply_rollpacker_flow_control(
+            config,
+            batch_size=stream.batch_size,
+            extra_prompts=stream.extra_prompts,
+            data_parallel_world_size=max(1, int(self.actor.data_parallel_world_size)),
+        )
+        logger.info(
+            "RollPacker rollout flow control: per-version staleness quota "
+            "disabled for rollouts; max_concurrent_rollouts=%d (a packed round "
+            "needs %d)%s.",
+            decision.max_concurrent_rollouts,
+            decision.required_concurrency,
+            " (raised from the configured value)"
+            if decision.raised_concurrency
+            else "",
+        )
+
     def _init_rollout(
         self,
         rollout_config: InferenceEngineConfig,
@@ -1757,6 +1940,8 @@ class PPOTrainer:
             )
             for spec in config.scheduling_spec:
                 spec.gpu = 0
+        else:
+            self._apply_rollpacker_flow_control(config)
 
         # Determine engine class and server args based on backend
         rollout_backend = self.rollout_alloc.backend

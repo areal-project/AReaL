@@ -3497,7 +3497,9 @@ class InferenceEngineConfig:
         default=None,
         metadata={
             "help": "Maximum number of concurrent rollouts to "
-            "the inference engine. Defaults to consumer_batch_size."
+            "the inference engine. Defaults to consumer_batch_size. "
+            "RollPacker raises it to (batch_size + extra_prompts) * "
+            "data_parallel_size for the training rollout when it is smaller."
         },
     )
     queue_size: None | int = field(
@@ -4718,11 +4720,75 @@ class MOPDConfig:
 
 
 @dataclass
+class RollPackerConfig:
+    """Configuration for the RollPacker long-tail batching plugin.
+
+    When ``enable`` is False (default) the trainer follows the native AReaL
+    synchronous rollout path unchanged. When enabled, short rounds submit
+    ``B`` + ``extra_prompts`` prompts with ``G`` + ``extra_samples`` candidates
+    per prompt, accept the first ``B`` complete groups and defer losing
+    prompts FIFO into long rounds that use strictly ``B`` x ``G`` samples.
+    """
+
+    enable: bool = field(
+        default=False,
+        metadata={
+            "help": "Enable RollPacker long-tail batched scheduling. "
+            "When False, native synchronous rollout is used unchanged."
+        },
+    )
+    extra_prompts: int = field(
+        default=0,
+        metadata={
+            "help": "Number of extra speculative prompts (E_p) submitted in "
+            "each short round. Must be non-negative."
+        },
+    )
+    extra_samples: int = field(
+        default=0,
+        metadata={
+            "help": "Number of extra speculative trajectories (E_s) generated "
+            "per prompt inside packed rounds. Long/tail rounds always use 0. "
+            "Must be non-negative."
+        },
+    )
+
+    def __post_init__(self) -> None:
+        if isinstance(self.extra_prompts, bool) or not isinstance(
+            self.extra_prompts, int
+        ):
+            raise ValueError(
+                f"rollpacker.extra_prompts must be an int, got {self.extra_prompts!r}"
+            )
+        if isinstance(self.extra_samples, bool) or not isinstance(
+            self.extra_samples, int
+        ):
+            raise ValueError(
+                f"rollpacker.extra_samples must be an int, got {self.extra_samples!r}"
+            )
+        if self.extra_prompts < 0:
+            raise ValueError(
+                f"rollpacker.extra_prompts must be non-negative, got {self.extra_prompts}"
+            )
+        if self.extra_samples < 0:
+            raise ValueError(
+                f"rollpacker.extra_samples must be non-negative, got {self.extra_samples}"
+            )
+
+
+@dataclass
 class PPOConfig(BaseExperimentConfig):
     """Configuration for Proximal Policy Optimization (PPO) reinforcement learning experiments."""
 
     gconfig: GenerationHyperparameters = field(
         default_factory=GenerationHyperparameters
+    )
+    rollpacker: RollPackerConfig = field(
+        default_factory=RollPackerConfig,
+        metadata={
+            "help": "Configuration of the RollPacker long-tail batched "
+            "scheduling plugin. Disabled by default; see docs/rollpacker.md."
+        },
     )
     eval_gconfig: GenerationHyperparameters | None = field(
         default=None,
