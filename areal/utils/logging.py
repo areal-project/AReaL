@@ -69,6 +69,7 @@ LOGGER_COLORS_EXACT = {
     "SyncRPCServer": "white",
     "RPCSerialization": "white",
     "HttpRTensor": "white",
+    "RTensorTransport": "white",
     # Inference wrappers - white
     "SGLangWrapper": "white",
     "SGLangMTPBridge": "white",

@@ -40,14 +40,19 @@ user ID. This transport is separate from actor-side node-local sharing below.
 Check the first real cross-host fetch for `RTENSOR_TRANSFER mode=rdma` and a nonzero
 byte count. Local transfers log `mode=shm`. Missing Mooncake or a device failure can
 trigger `RTENSOR_HTTP_FALLBACK`. The fallback can reject a large shard if the encoded
-response exceeds `AREAL_RTENSOR_HTTP_MAX_MIB` (default 1024 MiB).
+response exceeds 1 GiB. Set the three worker variables above before the first RTensor
+operation. Each worker reads these settings once. An unknown transport name is an error.
+Loopback addresses use shared memory even when the worker advertises a different network
+address.
 
-Each producer reserves half its export staging budget for each transport. With
-`AREAL_RTENSOR_BUFFER_COUNT=2` and `AREAL_RTENSOR_BUFFER_MIB=512` (defaults), each
-transport can offer two 256 MiB windows, for 1 GiB total per producer process. Budget
-separately for import buffers, live tensors and actor-side mappings. Treat stored
-tensors as immutable. Replacing a shard invalidates outstanding multi-window fetches,
-which must restart from the beginning.
+Each producer reserves two 256 MiB windows for each transport, or 1 GiB total. When all
+windows for a transport are in use, the producer immediately returns HTTP 503 with a
+retry hint. Clients back off for up to 30 seconds so the server can still process
+release requests. A completed read can release its window even if the checksum fails. If
+a native READ might still be in flight, the producer quarantines the registration until
+lease expiry (90 seconds). Budget separately for import buffers, live tensors and
+actor-side mappings. Treat stored tensors as immutable. Replacing a shard invalidates
+outstanding multi-window fetches, which must restart from the beginning.
 
 ## Enable node-local sharing
 

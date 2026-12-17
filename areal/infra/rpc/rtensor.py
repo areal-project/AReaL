@@ -211,22 +211,16 @@ class HttpRTensorBackend:
             return await transport.fetch(session, node_addr, shard_ids)
         except (
             OSError,
-            RuntimeError,
-            TimeoutError,
             aiohttp.ClientError,
-            transport.Unavailable,
-            ImportError,
-            KeyError,
-            TypeError,
-            ValueError,
+            transport.RTensorTransportUnavailableError,
         ) as exc:
             reason = (
                 str(exc)
-                if isinstance(exc, transport.Unavailable)
+                if isinstance(exc, transport.RTensorTransportUnavailableError)
                 else type(exc).__name__
             )
             logger.warning("RTENSOR_HTTP_FALLBACK peer=%s reason=%s", node_addr, reason)
-        async with transport.inflight_limit("http"):
+        async with transport.runtime.inflight_limit("http"):
             # Preserve the old JSON protocol for mixed deployments. Bound the
             # amplification from encoding and decoding by fetching one at a time.
             result = []
@@ -234,7 +228,7 @@ class HttpRTensorBackend:
                 (tensor,) = await self._fetch_http(
                     session, node_addr, [sid], max_retries, retry_delay
                 )
-                transport.record("http", tensor.nbytes, reason=reason)
+                transport.runtime.record("http", tensor.nbytes, reason=reason)
                 logger.info(
                     "RTENSOR_TRANSFER mode=http peer=%s bytes=%d reason=%s",
                     node_addr,
@@ -257,7 +251,7 @@ class HttpRTensorBackend:
         payload: dict[str, Any] = {"shard_ids": shard_ids}
         limit = None
         if transport.enabled():
-            limit = transport.fallback_wire_limit()
+            limit = transport.HTTP_MAX_BYTES
             payload["max_response_bytes"] = limit
         url = f"http://{node_addr}/data/batch"
         last_exception = None
