@@ -3,10 +3,11 @@
 import sys
 from types import ModuleType
 
-from areal.utils.mbridge_compat import _patch_qwen3vl_position_embedding_type
-
 
 def test_qwen3vl_position_embedding_type_guard_preserves_requested_value(monkeypatch):
+    # Importing the compatibility shim during collection masks Core's CPU fallback.
+    from areal.utils.mbridge_compat import _patch_qwen3vl_position_embedding_type
+
     for package_name in ("mbridge", "mbridge.models", "mbridge.models.qwen3_vl"):
         package = ModuleType(package_name)
         package.__path__ = []

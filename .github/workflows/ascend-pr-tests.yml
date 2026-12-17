@@ -73,16 +73,24 @@ jobs:
         uses: astral-sh/setup-uv@v7
         with:
           version: "0.9.18"
-          python-version: "3.11"
+          python-version: "3.12"
           enable-cache: true
           cache-dependency-glob: uv.lock
           save-cache: false
 
       - name: Set up Python
-        run: uv python install 3.11
+        run: uv python install 3.12
 
       - name: Install CPU test environment
-        run: uv sync --frozen --group dev
+        run: |
+          uv sync --frozen --group dev
+          # Match the NPU image's mbridge dependency and Megatron-LM source revision.
+          mbridge=$(sed -n 's/^[[:space:]]*"\(mbridge @ [^"]*\)".*/\1/p' pyproject.npu.toml)
+          mcore_sha=$(sed -n 's/^ARG MEGATRON_COMMIT=//p' Dockerfile.a3)
+          [[ -n "$mbridge" && "$mcore_sha" =~ ^[0-9a-f]{40}$ ]]
+          # Ignore the default project's megatron-core override for this install.
+          uv pip install --no-config --no-deps "$mbridge" \
+            "megatron-core @ https://github.com/NVIDIA/Megatron-LM/archive/${mcore_sha}.tar.gz"
 
       - name: Verify CPU-only environment
         run: |
@@ -215,7 +223,7 @@ jobs:
           mapfile -t cpu_test_files < /tmp/cpu-test-files.txt
           test "${#cpu_test_files[@]}" -gt 0
           printf 'Selected %s CPU test modules\n' "${#cpu_test_files[@]}"
-          uv run pytest -q \
+          uv run pytest -q -rs \
             -p scripts.ci_test_report \
             -m "not npu and not multi_npu and not cuda and not nccl and not sglang and not vllm and not integration" \
             "${cpu_test_files[@]}"
