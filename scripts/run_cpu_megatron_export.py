@@ -55,7 +55,9 @@ def main():
         patch.dict(sys.modules, {triton.__name__: triton, args.__name__: args}),
         patch.object(torch_npu_compat, "import_mindspeed_adaptor", return_value=None),
     ):
-        status = pytest.main(["-v", "-rs", TEST_FILE], plugins=[results])
+        status = pytest.main(
+            ["-v", "-rs", "-p", "scripts.ci_test_report", TEST_FILE], plugins=[results]
+        )
     if status:
         return status
     missing = REQUIRED - results.passed
