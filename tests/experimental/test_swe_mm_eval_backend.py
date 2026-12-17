@@ -434,3 +434,55 @@ async def test_inline_base64_local_image_and_eval_script_list_schema(
     outcome = await sdk.backend.run_episode(sdk.task, sdk.proxy)
     assert outcome.status == "ok" and outcome.reward == 1.0
     assert len(sdk.deleted) == 1
+
+
+def test_train_swe_mm_kwargs_and_dataset_loader(tmp_path: Path) -> None:
+    import json
+
+    from examples.agent_service.evaluation.train_swe_mm import (
+        SWEMMTrainConfig,
+        build_workflow_kwargs,
+        load_swe_mm_dataset,
+    )
+
+    jsonl = tmp_path / "swemm.jsonl"
+    jsonl.write_text(
+        "\n".join(
+            [
+                json.dumps(
+                    {
+                        "instance_id": "a__b-1",
+                        "problem_statement": "bug 1",
+                        "local_image": "img-1:latest",
+                    }
+                ),
+                json.dumps(
+                    {
+                        "instance_id": "a__b-2",
+                        "problem_statement": "bug 2",
+                        "local_image": "img-2:latest",
+                        "images_b64": ["aW1n"],
+                    }
+                ),
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    ds = load_swe_mm_dataset(str(jsonl), min_items=4)
+    assert len(ds) == 4
+    assert "images_b64" in ds.column_names
+
+    cfg = SWEMMTrainConfig(
+        dataset_path=str(jsonl),
+        opensandbox_domain="sandbox.invalid:80",
+        max_steps=40,
+        sandbox_cpu="2",
+        sandbox_memory="4Gi",
+    )
+    kwargs = build_workflow_kwargs(cfg)
+    backend = SWEAgentOpenSandboxBackend(**kwargs)
+    assert isinstance(backend, EnvBackend)
+    assert backend.opensandbox_domain == "sandbox.invalid:80"
+    assert backend.max_steps == 40
+    assert backend.sandbox_cpu == "2" and backend.sandbox_memory == "4Gi"
