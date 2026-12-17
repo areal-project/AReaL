@@ -95,8 +95,10 @@ class DistributedStatsTracker:
     def disable_scope(self):
         tmp = self.scope_stack
         self.scope_stack = []
-        yield
-        self.scope_stack = tmp
+        try:
+            yield
+        finally:
+            self.scope_stack = tmp
 
     @contextmanager
     def record_timing(self, key):
@@ -362,7 +364,12 @@ class DistributedStatsTracker:
         except (AttributeError, RuntimeError, TypeError, ValueError):
             # Unit-test process-group stand-ins and third-party backends may not
             # expose backend metadata. Preserve the existing tensor in that case.
+            backend = None
             device = None
+        if backend == "hccl" and tensor.dtype == torch.float64:
+            # HCCL does not accept FP64 all-reduce inputs. Keep local accumulation
+            # in FP64 and convert only the statistics sent to the collective.
+            tensor = tensor.float()
         if device is not None and tensor.device.type != device:
             tensor = tensor.to(device)
         if op is None:

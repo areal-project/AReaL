@@ -539,6 +539,8 @@ async def test_prepare_prompt_changed_text_reuses_resize_without_encoding(
         calls.append(self.size)
         return resize(self, *args, **kwargs)
 
+    monkeypatch.delenv("AREAL_VLM_ALIGN_SGLANG", raising=False)
+    monkeypatch.setenv("SGLANG_VLM_QWEN_LIMIT_PIXEL", "true")
     monkeypatch.setattr(Image.Image, "resize", counted_resize)
     monkeypatch.setattr(Image.Image, "save", lambda *a, **k: pytest.fail("re-encoding"))
     message = {"role": "user", "content": [{"type": "image"}]}
