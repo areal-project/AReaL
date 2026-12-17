@@ -1,7 +1,5 @@
-# Cost-efficient Harbor GRPO recipe (Qwen3-8B + terminus-2 on CodeContests / TB2).
-# Export HARBOR_TASKS_DIR (path to extracted Harbor task directories) and
-# AREAL_PROXY_ADMIN_KEY before running. For cloud sandboxes, override
-# `environment_type=daytona` and export DAYTONA_API_KEY.
+# Harbor GRPO recipe (Qwen3-8B + terminus-2 on CodeContests).
+# Export HARBOR_TASKS_DIR and AREAL_PROXY_ADMIN_KEY before running.
 
 experiment_name: harbor-grpo
 trial_name: qwen3_8b_terminus2
