@@ -3483,6 +3483,104 @@ class BackendRoutingConfig:
             raise ValueError("An existing backend Router requires admin_api_key")
 
 
+DEFAULT_SEER_MAX_RUNNING_PER_WORKER = 32
+"""Fallback per-worker concurrency when server args expose no limit."""
+
+
+@dataclass
+class SeerRouterConfig:
+    """Online length-aware rollout scheduling plugin (SEER, Probe-then-LPT).
+
+    Disabled by default: when ``enable`` is False, generation requests keep
+    the original routing path with zero behavior or overhead change.
+
+    When enabled, first-turn generation requests pass through an admission
+    queue capped at ``max_running_per_worker * num_workers``. Up to
+    ``probe_k`` samples per prompt (by ``sample_idx``) are admitted first;
+    remaining samples are ordered longest-estimated-first (LPT) using an
+    online length estimate refreshed from real ``completion_tokens``.
+    Multi-turn continuations (``turn_index >= 1``) bypass the admission queue
+    to avoid deadlock. Worker selection spreads samples of the same prompt
+    across DP workers, avoids workers above ``kv_high_watermark``, prefers
+    the worker with the fewest remaining tokens, and pins multi-turn
+    continuations to the worker of their first turn for KV prefix cache reuse.
+    """
+
+    enable: bool = False
+    """Enable SEER scheduling; False keeps the original routing behavior."""
+    probe_k: int = 2
+    """Number of samples per prompt admitted ahead of the LPT queue."""
+    max_running_per_worker: int | None = None
+    """Per-worker concurrency cap. Derived from the inference server's
+    ``max_running_requests`` (SGLang) or ``max_num_seqs`` (vLLM) in
+    ``InferenceEngineConfig.with_server_context`` when left as None."""
+    kv_high_watermark: float = 0.9
+    """Skip workers whose KV cache usage reaches this fraction (when snapshot
+    data is available). Falls back to all workers if every worker is above."""
+    snapshot_interval: float = 0.5
+    """Seconds between background scheduler-load snapshot polls."""
+    snapshot_timeout: float = 0.5
+    """Hard timeout for one worker's snapshot fetch; failures fall back to
+    online EMA estimates silently."""
+    stats_log_interval: float = 5.0
+    """Seconds between periodic SEER statistics log lines."""
+    ema_alpha: float = 0.2
+    """Smoothing factor for per-prompt / global completion-length EMA."""
+    default_estimate_tokens: int = 512
+    """Length estimate used before any sample has completed."""
+
+    def __post_init__(self):
+        if self.probe_k < 0:
+            raise ValueError(f"seer_router.probe_k must be non-negative, got {self.probe_k}")
+        if self.max_running_per_worker is not None and self.max_running_per_worker <= 0:
+            raise ValueError(
+                "seer_router.max_running_per_worker must be positive, "
+                f"got {self.max_running_per_worker}"
+            )
+        if not (0.0 < self.kv_high_watermark <= 1.0):
+            raise ValueError(
+                "seer_router.kv_high_watermark must be in (0, 1], "
+                f"got {self.kv_high_watermark}"
+            )
+        if self.snapshot_interval <= 0 or self.snapshot_timeout <= 0:
+            raise ValueError("seer_router snapshot interval/timeout must be positive")
+        if self.stats_log_interval <= 0:
+            raise ValueError("seer_router.stats_log_interval must be positive")
+        if not (0.0 < self.ema_alpha <= 1.0):
+            raise ValueError(
+                f"seer_router.ema_alpha must be in (0, 1], got {self.ema_alpha}"
+            )
+        if self.default_estimate_tokens <= 0:
+            raise ValueError(
+                "seer_router.default_estimate_tokens must be positive, "
+                f"got {self.default_estimate_tokens}"
+            )
+
+    @property
+    def effective_max_running_per_worker(self) -> int:
+        """Configured per-worker cap, or the built-in fallback."""
+        if self.max_running_per_worker is not None:
+            return self.max_running_per_worker
+        return DEFAULT_SEER_MAX_RUNNING_PER_WORKER
+
+    def with_server_args(
+        self, server_args: Mapping[str, Any] | None
+    ) -> "SeerRouterConfig":
+        """Resolve the per-worker concurrency from inference server arguments."""
+        config = copy(self)
+        if config.max_running_per_worker is None and server_args:
+            for key in ("max_running_requests", "max_num_seqs"):
+                value = server_args.get(key)
+                if (
+                    isinstance(value, int)
+                    and not isinstance(value, bool)
+                    and value > 0
+                ):
+                    config.max_running_per_worker = value
+                    break
+        return config
+
+
 @dataclass
 class InferenceEngineConfig:
     """Configuration for inference servers, including offpolicyness control."""
@@ -3659,6 +3757,8 @@ class InferenceEngineConfig:
     )
     backend_routing: BackendRoutingConfig = field(default_factory=BackendRoutingConfig)
     """v1 direct generation routing; independent of DataProxy owner routing."""
+    seer_router: SeerRouterConfig = field(default_factory=SeerRouterConfig)
+    """Online length-aware scheduling plugin (disabled by default)."""
     poll_interval: float = field(
         default=5.0,
         metadata={
@@ -3702,6 +3802,7 @@ class InferenceEngineConfig:
         if server_args and self.backend != MISSING:
             backend = ModelAllocation.from_str(self.backend).backend
         config.generation_limits = resolve_generation_limits(backend, server_args)
+        config.seer_router = config.seer_router.with_server_args(server_args)
         return config
 
     def __post_init__(self):

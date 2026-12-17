@@ -271,6 +271,28 @@ class VLLMBackend:
         """Get vLLM health check request."""
         return HttpRequest(endpoint="/health", payload={}, method="GET")
 
+    def build_scheduler_load_request(self) -> HttpRequest:
+        """Build a lightweight read-only request for vLLM scheduler load."""
+        return HttpRequest(
+            endpoint="/areal_get_scheduler_load", payload={}, method="GET"
+        )
+
+    def parse_scheduler_load_response(
+        self, response: dict[str, Any]
+    ) -> dict[str, Any]:
+        """Normalize the ``/areal_get_scheduler_load`` payload."""
+        if not isinstance(response, dict):
+            raise ValueError(
+                f"Expected dict scheduler load response, got {type(response).__name__}"
+            )
+        if response.get("error") is not None:
+            raise ValueError(f"Scheduler load unavailable: {response['error']}")
+        return {
+            "running_output_tokens": int(response.get("running_output_tokens", 0) or 0),
+            "kv_cache_usage": float(response.get("kv_cache_usage", 0.0) or 0.0),
+            "running_requests": int(response.get("running_requests", 0) or 0),
+        }
+
     def get_abort_all_request(self) -> HttpRequest:
         raise NotImplementedError("vLLM does not support abort_all_requests")
 
@@ -422,6 +444,10 @@ class RemotevLLMEngine(InferenceEngine):
     async def agenerate(self, req: ModelRequest) -> ModelResponse:
         """Asynchronously generate a response for the given request."""
         return await self._engine.agenerate(req)
+
+    async def get_scheduler_load(self, addr: str) -> dict[str, Any]:
+        """Query one vLLM worker for live scheduler load metrics."""
+        return await self._engine.get_scheduler_load(addr)
 
     def init_weights_update_group(
         self, meta: WeightUpdateMeta, xccl_group_ranks: list[int] | None = None
