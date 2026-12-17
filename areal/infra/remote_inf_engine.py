@@ -1180,11 +1180,21 @@ class RemoteInfEngine(InferenceEngine):
             seer_config.kv_high_watermark,
             "live" if fetcher is not None else "ema-fallback",
         )
+        if getattr(self, "route_client", None) is not None:
+            self._warn_seer_route_client_conflict()
+
+    def _warn_seer_route_client_conflict(self) -> None:
+        getattr(self, "logger", logger).warning(
+            "SEER router is enabled together with backend route_client; "
+            "SEER admission still applies but backend routing decisions "
+            "override SEER worker selection."
+        )
 
     def _seer_request_meta(self, req: ModelRequest) -> SeerRequestMeta:
         """Resolve scheduling metadata from the request and workflow context."""
         ctx = workflow_context.get()
         prompt_id = req.prompt_id
+        metadata_from_context = prompt_id is None
         if prompt_id is None:
             if ctx.prompt_id is not None:
                 prompt_id = ctx.prompt_id
@@ -1193,7 +1203,7 @@ class RemoteInfEngine(InferenceEngine):
             else:
                 prompt_id = req.rid
         sample_idx = int(req.sample_idx)
-        if sample_idx == 0 and ctx.sample_idx:
+        if metadata_from_context and sample_idx == 0 and ctx.sample_idx:
             sample_idx = int(ctx.sample_idx)
         return SeerRequestMeta(
             prompt_id=str(prompt_id),
@@ -1257,6 +1267,8 @@ class RemoteInfEngine(InferenceEngine):
                 return
             raise RuntimeError("Backend routing cannot change during a run")
         self.route_client = RouteClient(**kwargs)
+        if getattr(self, "seer_router", None) is not None:
+            self._warn_seer_route_client_conflict()
 
     def set_sender_state(self, paused: bool, control_seq: int) -> None:
         if self.route_client is not None:

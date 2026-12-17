@@ -745,3 +745,238 @@ def test_multi_turn_workflow_passes_seer_metadata(monkeypatch):
     assert first.turn_index == 0
     assert second.turn_index == 1
     assert "input_ids" in result
+
+
+# ---------------------------------------------------------------------------
+# Regression tests for review fixes
+# ---------------------------------------------------------------------------
+def test_cancelled_waiter_releases_pregranted_slot():
+    async def scenario():
+        router = SeerRouter(
+            SeerRouterConfig(enable=True, probe_k=0, max_running_per_worker=1),
+            ["w0"],
+        )
+        first = await router.acquire(SeerRequestMeta("p0", 0, 0))
+        second_task = asyncio.create_task(
+            router.acquire(SeerRequestMeta("p1", 0, 0))
+        )
+        await asyncio.sleep(0.01)
+        third_task = asyncio.create_task(
+            router.acquire(SeerRequestMeta("p2", 0, 0))
+        )
+        await asyncio.sleep(0.01)
+        # Releasing `first` grants the slot to `second_task` (future resolved),
+        # but cancel it before it resumes.
+        router.release(first, output_tokens=10)
+        second_task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await second_task
+        # The slot granted then abandoned must be handed to `third_task`.
+        third = await asyncio.wait_for(third_task, timeout=1.0)
+        assert third.gate_granted
+        assert router._gate_inflight == 1
+        router.release(third, output_tokens=10)
+        assert router._gate_inflight == 0
+        assert router.stats_snapshot()["inflight"] == 0
+        await _shutdown(router)
+
+    run(scenario())
+
+
+def test_inflight_progress_attributes_snapshot_across_prompts_and_untracked():
+    async def scenario():
+        loads = {
+            "w0": {"running_output_tokens": 0, "kv_cache_usage": 0.1, "running_requests": 0},
+        }
+
+        async def fetcher(addr):
+            return loads[addr]
+
+        router = SeerRouter(
+            SeerRouterConfig(
+                enable=True,
+                probe_k=0,
+                max_running_per_worker=4,
+                snapshot_interval=10.0,
+                snapshot_timeout=0.2,
+            ),
+            ["w0"],
+            snapshot_fetcher=fetcher,
+        )
+        # Two prompts with equal 1000-token history, both in flight on w0.
+        for prompt in ("a", "b"):
+            warm = await router.acquire(SeerRequestMeta(prompt, 0, 0))
+            router.release(warm, output_tokens=1000)
+        ta = await router.acquire(SeerRequestMeta("a", 1, 0))
+        tb = await router.acquire(SeerRequestMeta("b", 1, 0))
+        router.select_worker(ta)
+        router.select_worker(tb)
+
+        # Snapshot has 900 output tokens over the two tracked requests: each
+        # prompt owns 450, not the full 900.
+        loads["w0"].update(
+            running_output_tokens=900, running_requests=2, kv_cache_usage=0.1
+        )
+        await router.refresh_snapshots()
+        assert router._inflight_progress("a") == pytest.approx(450.0)
+        assert router._inflight_progress("b") == pytest.approx(450.0)
+
+        # With two additional untracked requests (4 running, 900 tokens), the
+        # tracked tickets share only half the aggregate -> 225 each.
+        loads["w0"].update(
+            running_output_tokens=900, running_requests=4, kv_cache_usage=0.1
+        )
+        await router.refresh_snapshots()
+        assert router._inflight_progress("a") == pytest.approx(225.0)
+
+        # Completed segments observed by multi-segment requests are added.
+        router.note_ticket_progress(ta, 100)
+        assert router._inflight_progress("a") == pytest.approx(325.0)
+        router.release(ta, output_tokens=1000)
+        router.release(tb, output_tokens=1000)
+        assert not router._inflight_by_prompt
+        assert not router._inflight_on_worker
+        await _shutdown(router)
+
+    run(scenario())
+
+
+def test_worker_remaining_tokens_accounts_for_untracked_output_tokens():
+    async def scenario():
+        loads = {
+            "w0": {"running_output_tokens": 0, "kv_cache_usage": 0.1, "running_requests": 0},
+            "w1": {"running_output_tokens": 0, "kv_cache_usage": 0.1, "running_requests": 0},
+        }
+
+        async def fetcher(addr):
+            return loads[addr]
+
+        router = SeerRouter(
+            SeerRouterConfig(
+                enable=True,
+                probe_k=0,
+                max_running_per_worker=8,
+                snapshot_interval=10.0,
+                snapshot_timeout=0.2,
+            ),
+            ["w0", "w1"],
+            snapshot_fetcher=fetcher,
+        )
+        # Learn a 1000-token global/worker EMA and prompt history.
+        warm = await router.acquire(SeerRequestMeta("long", 0, 0))
+        router.select_worker(warm)
+        router.release(warm, output_tokens=1000)
+        # Put one tracked ticket on each worker.
+        ta = await router.acquire(SeerRequestMeta("long", 1, 0))
+        wa = router.select_worker(ta)
+        tb = await router.acquire(SeerRequestMeta("long", 2, 0))
+        wb = router.select_worker(tb)
+        assert wa != wb
+
+        # On w0: 1 tracked (est 1000) + 1 untracked, snapshot running 1500.
+        # Remaining = 1000 + 1*1000 (untracked uses EMA 1000) - 1500 = 500.
+        # The old formula clamped generated to tracked_est and gave 1000.
+        loads["w0"].update(
+            running_output_tokens=1500, running_requests=2, kv_cache_usage=0.1
+        )
+        # On w1: 1 tracked, 600 generated -> remaining 400.
+        loads["w1"].update(
+            running_output_tokens=600, running_requests=1, kv_cache_usage=0.1
+        )
+        await router.refresh_snapshots()
+        now = router._snapshots["w0"].updated_at
+        assert router._worker_remaining_tokens("w0", now) == pytest.approx(500.0)
+        assert router._worker_remaining_tokens("w1", now) == pytest.approx(400.0)
+        router.release(ta, output_tokens=10)
+        router.release(tb, output_tokens=10)
+        await _shutdown(router)
+
+    run(scenario())
+
+
+def test_snapshot_values_are_sanitized_and_invalid_rejected():
+    async def scenario():
+        payloads = {
+            "w0": {
+                "running_output_tokens": -50,
+                "kv_cache_usage": 1.7,
+                "running_requests": -3,
+            },
+            "w1": {"running_output_tokens": "not-an-int"},
+        }
+
+        async def fetcher(addr):
+            return payloads[addr]
+
+        router = SeerRouter(
+            SeerRouterConfig(
+                enable=True,
+                probe_k=0,
+                max_running_per_worker=2,
+                snapshot_interval=10.0,
+                snapshot_timeout=0.2,
+            ),
+            ["w0", "w1"],
+            snapshot_fetcher=fetcher,
+        )
+        await router.refresh_snapshots()
+        snap = router._snapshots["w0"]
+        assert snap.ok
+        assert snap.running_output_tokens == 0
+        assert snap.running_requests == 0
+        assert snap.kv_cache_usage == 1.0
+        assert not router._snapshots["w1"].ok
+        assert router.stats_snapshot()["snapshot_errors"] == 1
+        await _shutdown(router)
+
+    run(scenario())
+
+
+def test_explicit_request_sample_idx_not_overridden_by_context():
+    config = InferenceEngineConfig(backend="vllm:d2")
+    engine = RemoteInfEngine(config, backend=object())
+    workflow_context.set(WorkflowContext(task_id=7, prompt_id="7", sample_idx=5))
+
+    explicit = ModelRequest(
+        rid="r1", input_ids=[1], prompt_id="p-explicit", sample_idx=0
+    )
+    meta = engine._seer_request_meta(explicit)
+    assert meta.prompt_id == "p-explicit"
+    assert meta.sample_idx == 0
+
+    from_context = ModelRequest(rid="r2", input_ids=[1], prompt_id=None, sample_idx=0)
+    meta_ctx = engine._seer_request_meta(from_context)
+    assert meta_ctx.prompt_id == "7"
+    assert meta_ctx.sample_idx == 5
+
+
+def test_queued_ticket_estimate_refreshed_at_admission():
+    async def scenario():
+        router = SeerRouter(
+            SeerRouterConfig(enable=True, probe_k=0, max_running_per_worker=1),
+            ["w0"],
+        )
+        for prompt, tokens in (("long", 1000), ("short", 100)):
+            warm = await router.acquire(SeerRequestMeta(prompt, 0, 0))
+            router.select_worker(warm)
+            router.release(warm, output_tokens=tokens)
+        router._global_ema_tokens = 300.0
+        blocker = await router.acquire(SeerRequestMeta("blocker", 0, 0))
+        short_task = asyncio.create_task(
+            router.acquire(SeerRequestMeta("short", 1, 0))
+        )
+        await asyncio.sleep(0.01)
+        long_task = asyncio.create_task(
+            router.acquire(SeerRequestMeta("long", 1, 0))
+        )
+        await asyncio.sleep(0.01)
+        router.release(blocker, output_tokens=1)
+        long_ticket = await asyncio.wait_for(long_task, timeout=1.0)
+        assert long_ticket.estimated_tokens == pytest.approx(1000.0)
+        router.release(long_ticket, output_tokens=1000)
+        short_ticket = await asyncio.wait_for(short_task, timeout=1.0)
+        assert short_ticket.estimated_tokens == pytest.approx(100.0)
+        router.release(short_ticket, output_tokens=100)
+        await _shutdown(router)
+
+    run(scenario())
