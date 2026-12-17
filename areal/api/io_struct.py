@@ -51,6 +51,16 @@ class ModelRequest:
     # Native video inputs for SGLang, optionally accompanied by image_data.
     video_data: list[str | dict[str, Any]] | None = None
 
+    # SEER scheduling metadata (see SeerRouterConfig). ``prompt_id`` groups all
+    # samples of the same prompt for length estimation and cross-DP spread;
+    # ``sample_idx`` is the sample index within that prompt's group and is the
+    # probe selector (``sample_idx < probe_k``); ``turn_index`` is 0 for the
+    # first generation turn and >= 1 for multi-turn continuations, which bypass
+    # the admission queue and stick to their bound worker.
+    prompt_id: str | None = None
+    sample_idx: int = 0
+    turn_index: int = 0
+
     def copy_for_generation(self, limits: GenerationLimits) -> "ModelRequest":
         """Validate the expanded prompt and cap the private request's total."""
         error = limits.prompt_error(len(self.input_ids))
@@ -82,6 +92,9 @@ class ModelRequest:
                 if self.vision_msg_vllm is not None
                 else None
             ),
+            prompt_id=self.prompt_id,
+            sample_idx=self.sample_idx,
+            turn_index=self.turn_index,
         )
 
 

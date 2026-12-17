@@ -68,6 +68,13 @@ class MultiTurnWorkflow(RolloutWorkflow):
             add_generation_prompt=True,
         )
         # Run multi-turn rollout until correct
+        ctx = workflow_context.get()
+        prompt_id = (
+            ctx.prompt_id
+            if ctx.prompt_id is not None
+            else (str(ctx.task_id) if ctx.task_id is not None else uuid.uuid4().hex)
+        )
+        sample_idx = int(ctx.sample_idx) if ctx.sample_idx is not None else 0
         t = 0
         reward = 0.0
         discount = 1.0
@@ -81,6 +88,9 @@ class MultiTurnWorkflow(RolloutWorkflow):
                 input_ids=input_ids,
                 gconfig=self.gconfig.new(n_samples=1),
                 tokenizer=self.tokenizer,
+                prompt_id=prompt_id,
+                sample_idx=sample_idx,
+                turn_index=t,
             )
             resp = await engine.agenerate(req)
             # Only the final turn determines whether the trajectory itself was

@@ -45,6 +45,7 @@ from areal.infra import workflow_context
 from areal.infra.group_recovery import group_recovery_for
 from areal.infra.platforms import current_platform
 from areal.infra.rollout_group import run_rollout_group
+from areal.infra.seer_router import SeerRequestMeta, SeerRouter, SeerTicket
 from areal.infra.utils.concurrent import get_executor
 from areal.infra.utils.http import (
     _read_http_error_body,
@@ -143,6 +144,7 @@ class GroupedRolloutWorkflow(RolloutWorkflow):
         group_context = WorkflowContext(
             is_eval=parent.is_eval,
             task_id=parent.task_id,
+            prompt_id=parent.prompt_id,
             group_size=self.group_size,
             processor_cache=shared_processor_cache,
             attempt_id=attempt_id if attempt_id is not None else parent.attempt_id,
@@ -648,6 +650,8 @@ class RemoteInfEngine(InferenceEngine):
         self._proxy_gateway_addr: str | None = None
         self.local_server_processes: list[LocalInfServerInfo] = []
         self.route_client: RouteClient | None = None
+        # SEER online length-aware scheduling plugin (None when disabled).
+        self.seer_router: SeerRouter | None = None
 
     def _wait_for_server(self, address: str, process: subprocess.Popen | None = None):
         """Wait for a server to become healthy."""
@@ -766,6 +770,8 @@ class RemoteInfEngine(InferenceEngine):
         self.server_idx = random.randint(0, len(self.addresses) - 1)
         self.logger.info("Servers are all ready!")
 
+        self._init_seer_router()
+
         self.workflow_executor = WorkflowExecutor(
             config=self.config,
             inference_engine=self,
@@ -782,9 +788,17 @@ class RemoteInfEngine(InferenceEngine):
             if self._workflow_executor is not None:
                 self._workflow_executor.destroy()
         finally:
-            self._run_destroy_callbacks()
-            if len(self.local_server_processes) > 0:
-                self.teardown_server()
+            try:
+                if self.seer_router is not None:
+                    try:
+                        self.seer_router.log_stats()
+                    except Exception:
+                        logger.exception("Failed to log final SEER statistics")
+                    self.seer_router.close()
+            finally:
+                self._run_destroy_callbacks()
+                if len(self.local_server_processes) > 0:
+                    self.teardown_server()
 
     def register_destroy_callback(self, key: str, callback: Callable[[], None]) -> None:
         """Register one idempotent worker-lifetime cleanup callback.
@@ -1127,6 +1141,95 @@ class RemoteInfEngine(InferenceEngine):
             return server
         raise NotImplementedError("Only round-robin scheduling is implemented.")
 
+    def _init_seer_router(self) -> None:
+        """Create the SEER router when ``config.seer_router.enable`` is set."""
+        seer_config = self.config.seer_router
+        if not seer_config.enable:
+            self.seer_router = None
+            return
+        fetcher = None
+        if callable(getattr(self.backend, "build_scheduler_load_request", None)):
+            fetcher = self._fetch_scheduler_load
+        self.seer_router = SeerRouter(
+            seer_config,
+            self.addresses,
+            snapshot_fetcher=fetcher,
+        )
+        getattr(self, "logger", logger).info(
+            "SEER router enabled: workers=%d max_running_per_worker=%d "
+            "global_concurrency=%d probe_k=%d kv_high_watermark=%.2f snapshot=%s",
+            len(self.addresses),
+            self.seer_router.max_running_per_worker,
+            self.seer_router.global_concurrency,
+            seer_config.probe_k,
+            seer_config.kv_high_watermark,
+            "live" if fetcher is not None else "ema-fallback",
+        )
+
+    def _seer_request_meta(self, req: ModelRequest) -> SeerRequestMeta:
+        """Resolve scheduling metadata from the request and workflow context."""
+        ctx = workflow_context.get()
+        prompt_id = req.prompt_id
+        if prompt_id is None:
+            if ctx.prompt_id is not None:
+                prompt_id = ctx.prompt_id
+            elif ctx.task_id is not None:
+                prompt_id = str(ctx.task_id)
+            else:
+                prompt_id = req.rid
+        sample_idx = int(req.sample_idx)
+        if sample_idx == 0 and ctx.sample_idx:
+            sample_idx = int(ctx.sample_idx)
+        return SeerRequestMeta(
+            prompt_id=str(prompt_id),
+            sample_idx=sample_idx,
+            turn_index=int(req.turn_index),
+            rid=req.rid,
+            prompt_len=len(req.input_ids),
+        )
+
+    async def get_scheduler_load(self, addr: str) -> dict[str, Any]:
+        """Query one worker for live scheduler load metrics.
+
+        Returns ``running_output_tokens``, ``kv_cache_usage`` and
+        ``running_requests``. Backends without scheduler introspection report
+        ``supported=False``; callers are expected to fall back to EMA load.
+        """
+        if not callable(getattr(self.backend, "build_scheduler_load_request", None)):
+            return {
+                "running_output_tokens": 0,
+                "kv_cache_usage": 0.0,
+                "running_requests": 0,
+                "supported": False,
+            }
+        return await self._fetch_scheduler_load(addr)
+
+    async def _fetch_scheduler_load(self, addr: str) -> dict[str, Any]:
+        req = self.backend.build_scheduler_load_request()
+        session = await workflow_context.get_aiohttp_session()
+        timeout = aiohttp.ClientTimeout(
+            total=self.config.seer_router.snapshot_timeout
+        )
+        async with session.request(
+            req.method,
+            f"http://{addr}{req.endpoint}",
+            timeout=timeout,
+            allow_redirects=False,
+        ) as response:
+            if response.status >= 400:
+                raise RuntimeError(
+                    f"Scheduler load request to {addr} failed: HTTP {response.status}"
+                )
+            payload = await response.json()
+        parser = getattr(self.backend, "parse_scheduler_load_response", None)
+        if callable(parser):
+            return parser(payload)
+        if not isinstance(payload, dict):
+            raise ValueError(
+                f"Expected JSON dict from {addr}, got {type(payload).__name__}"
+            )
+        return payload
+
     def configure_backend_routing(self, **kwargs) -> None:
         if self.route_client is not None:
             if (
@@ -1162,12 +1265,44 @@ class RemoteInfEngine(InferenceEngine):
         return await self._agenerate(req)
 
     async def _agenerate(self, req: ModelRequest) -> ModelResponse:
+        """Generate a response, routing through SEER when enabled.
+
+        With ``config.seer_router.enable=False`` this is exactly the original
+        generation path. When enabled, first-turn requests are admitted by the
+        Probe-then-LPT queue and dispatched to a length/load-aware worker;
+        completion tokens are reported back to refresh the online length
+        estimates.
+        """
+        if self.seer_router is None:
+            return await self._agenerate_impl(req)
+
+        meta = self._seer_request_meta(req)
+        ticket = await self.seer_router.acquire(meta)
+        output_tokens = 0
+        success = False
+        try:
+            response = await self._agenerate_impl(req, seer_ticket=ticket)
+            output_tokens = len(response.output_tokens)
+            success = True
+            return response
+        finally:
+            self.seer_router.release(
+                ticket,
+                output_tokens=output_tokens if success else ticket.generated_tokens,
+                success=success,
+            )
+
+    async def _agenerate_impl(
+        self, req: ModelRequest, seer_ticket: SeerTicket | None = None
+    ) -> ModelResponse:
         """Asynchronously generate a response for the given request.
 
         Parameters
         ----------
         req : ModelRequest
             The model request containing input data and generation parameters
+        seer_ticket : SeerTicket | None
+            Admission ticket and worker-selection state when SEER is enabled.
 
         Returns
         -------
@@ -1211,7 +1346,9 @@ class RemoteInfEngine(InferenceEngine):
         final_routed_experts: np.ndarray | None = None
 
         # A single "rid" shares the same server to allow KV cache reuse
-        if getattr(self, "route_client", None) is not None:
+        if seer_ticket is not None:
+            server_addr = self.seer_router.select_worker(seer_ticket)
+        elif getattr(self, "route_client", None) is not None:
             server_addr = None  # Each actual execution gets its own lease address.
         elif req.rid in self.rid_to_address:
             server_addr = self.rid_to_address[req.rid]
@@ -1483,6 +1620,10 @@ class RemoteInfEngine(InferenceEngine):
 
             # Update accumulated outputs
             accumulated_output_tokens.extend(gen_result.output_tokens)
+            if seer_ticket is not None:
+                self.seer_router.note_ticket_progress(
+                    seer_ticket, len(accumulated_output_tokens)
+                )
             accumulated_output_logprobs.extend(gen_result.output_logprobs)
             accumulated_versions.extend(
                 [request_version] * len(gen_result.output_tokens)
