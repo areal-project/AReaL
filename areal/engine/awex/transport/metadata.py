@@ -4,7 +4,6 @@
 from __future__ import annotations
 
 import asyncio
-import os
 from typing import Any
 
 import aiohttp  # pyright: ignore[reportMissingImports]
@@ -12,6 +11,7 @@ import aiohttp  # pyright: ignore[reportMissingImports]
 from areal.infra.rpc.serialization import deserialize_value
 from areal.infra.utils.concurrent import run_async_task
 from areal.utils import logging
+from areal.utils.environ import envs
 
 logger = logging.getLogger("AwexHTTP")
 
@@ -23,7 +23,7 @@ def awex_wu_use_group() -> bool:
     can hang during weight update. ``AWEX_WU_USE_GROUP=0`` lets the caller fall back
     to per-op send/recv to bypass the hang. Defaults to ``1`` (True).
     """
-    return bool(int(os.getenv("AWEX_WU_USE_GROUP", "1")))
+    return bool(envs.AWEX_WU_USE_GROUP.get())
 
 
 async def _fetch_kv_metadata(

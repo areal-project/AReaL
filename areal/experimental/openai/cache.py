@@ -16,14 +16,15 @@ import torch
 
 from areal.experimental.openai.types import InteractionWithTokenLogpReward
 from areal.utils import logging
+from areal.utils.environ import envs
 
 logger = logging.getLogger("OpenAICache")
 
 # Debug-only: dumping mismatched parent/child messages is OFF by default because
 # the payloads can contain full conversations. Set the dump dir env var to opt in.
-_MISMATCH_DUMP_DIR_ENV = "AREAL_OPENAI_CACHE_MISMATCH_DUMP_DIR"
-_MISMATCH_DUMP_LIMIT_ENV = "AREAL_OPENAI_CACHE_MISMATCH_DUMP_LIMIT"
-_DEFAULT_MISMATCH_DUMP_LIMIT = 20
+_MISMATCH_DUMP_DIR_ENV = envs.AREAL_OPENAI_CACHE_MISMATCH_DUMP_DIR.name
+_MISMATCH_DUMP_LIMIT_ENV = envs.AREAL_OPENAI_CACHE_MISMATCH_DUMP_LIMIT.name
+_DEFAULT_MISMATCH_DUMP_LIMIT = envs.AREAL_OPENAI_CACHE_MISMATCH_DUMP_LIMIT.default
 
 
 @runtime_checkable

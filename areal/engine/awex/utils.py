@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import os
 
-from areal.utils.environ import get_float_env_var
+from areal.utils.environ import envs
 
 
 def resolve_physical_gpu_id(relative_gpu_id: int) -> int:
@@ -36,4 +36,4 @@ def resolve_physical_gpu_id(relative_gpu_id: int) -> int:
 
 
 def awex_colocate_timeout_s(default: float = 1800.0) -> float:
-    return get_float_env_var("AWEX_COLOCATE_TIMEOUT_S", default)
+    return envs.AWEX_COLOCATE_TIMEOUT_S.get(default)
