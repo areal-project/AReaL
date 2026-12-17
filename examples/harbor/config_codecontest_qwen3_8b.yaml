@@ -1,0 +1,163 @@
+# Cost-efficient Harbor GRPO recipe (Qwen3-8B + terminus-2 on CodeContests / TB2).
+# Export HARBOR_TASKS_DIR (path to extracted Harbor task directories) and
+# AREAL_PROXY_ADMIN_KEY before running. For cloud sandboxes, override
+# `environment_type=daytona` and export DAYTONA_API_KEY.
+
+experiment_name: harbor-grpo
+trial_name: qwen3_8b_terminus2
+seed: 42
+enable_offload: false
+total_train_epochs: 10
+total_train_steps: 30
+tokenizer_path: ${actor.path}
+
+workflow: areal.experimental.env.harbor.HarborBackend
+tasks_dir: ${oc.env:HARBOR_TASKS_DIR}
+task_limit: 64
+agent_name: terminus-2
+harbor_model: openai/default
+environment_type: docker
+trials_dir: ${cluster.fileroot}/harbor_trials
+override_timeout_sec: 600
+override_cpus: 1
+override_memory_mb: 2048
+delete_environment: true
+max_turns: 32
+
+cluster:
+  n_nodes: 1
+  n_gpus_per_node: 4
+  fileroot: ${oc.env:AREAL_FILEROOT,/tmp/areal/harbor}
+  name_resolve:
+    type: nfs
+    nfs_record_root: ${cluster.fileroot}/name_resolve
+
+scheduler:
+  type: local
+
+rollout:
+  backend: sglang:d1p1t2
+  experiment_name: ${experiment_name}
+  trial_name: ${trial_name}
+  fileroot: ${cluster.fileroot}
+  tokenizer_path: ${tokenizer_path}
+  max_concurrent_rollouts: 16
+  consumer_batch_size: ${train_dataset.batch_size}
+  max_head_offpolicyness: 1
+  scheduling_spec: ${actor.scheduling_spec}
+  dump_to_file: true
+  agent:
+    agent_cls_path: ${workflow}
+    mode: inline
+    tool_call_parser: qwen
+    reasoning_parser: qwen3
+    export_style: individual
+    turn_discount: 1.0
+    chat_template_type: hf
+    engine_max_tokens: ${gconfig.max_tokens}
+    admin_api_key: ${oc.env:AREAL_PROXY_ADMIN_KEY}
+
+gconfig:
+  n_samples: 4
+  min_new_tokens: 1
+  max_new_tokens: 4096
+  max_tokens: 32768
+  greedy: false
+  temperature: 1.0
+  top_p: 1.0
+
+actor:
+  backend: fsdp:d2p1t1
+  experiment_name: ${experiment_name}
+  trial_name: ${trial_name}
+  path: Qwen/Qwen3-8B
+  init_from_scratch: false
+  disable_dropout: true
+  gradient_checkpointing: true
+  dtype: bfloat16
+  attn_impl: sdpa
+  mb_spec:
+    max_tokens_per_mb: 32768
+  optimizer:
+    type: adam
+    lr: 5.0e-6
+    weight_decay: 0.01
+    beta1: 0.9
+    beta2: 0.999
+    eps: 1.0e-8
+    lr_scheduler_type: constant
+    gradient_clipping: 1.0
+    warmup_steps_proportion: 0.0
+  reward_norm:
+    mean_level: group
+    std_level: group
+    group_size: ${gconfig.n_samples}
+  adv_norm:
+    mean_level: batch
+    std_level: batch
+  eps_clip: 0.2
+  temperature: ${gconfig.temperature}
+  reward_scaling: 1.0
+  reward_bias: 0.0
+  kl_ctl: 0.0
+  ppo_n_minibatches: 2
+  recompute_logprob: true
+  use_decoupled_loss: true
+  weight_update_mode: disk
+  max_new_tokens: ${gconfig.max_new_tokens}
+  scheduling_spec:
+    - task_type: worker
+      port_count: 4
+      gpu: 1
+      cmd: python3 -m areal.infra.rpc.rpc_server
+      env_vars:
+        HARBOR_TASKS_DIR: ${oc.env:HARBOR_TASKS_DIR}
+        NCCL_DEBUG: WARN
+        PYTORCH_CUDA_ALLOC_CONF: expandable_segments:True
+
+sglang:
+  model_path: ${actor.path}
+  random_seed: ${seed}
+  skip_tokenizer_init: false
+  context_length: 32768
+  mem_fraction_static: 0.6
+  dtype: ${actor.dtype}
+  log_level: warning
+  log_level_http: warning
+
+train_dataset:
+  batch_size: 4
+  shuffle: true
+  pin_memory: false
+  num_workers: 0
+  path: in_memory
+  type: rl
+
+saver:
+  experiment_name: ${experiment_name}
+  trial_name: ${trial_name}
+  fileroot: ${cluster.fileroot}
+
+recover:
+  experiment_name: ${experiment_name}
+  trial_name: ${trial_name}
+  fileroot: ${cluster.fileroot}
+  mode: disabled
+
+evaluator:
+  experiment_name: ${experiment_name}
+  trial_name: ${trial_name}
+  fileroot: ${cluster.fileroot}
+
+stats_logger:
+  experiment_name: ${experiment_name}
+  trial_name: ${trial_name}
+  fileroot: ${cluster.fileroot}
+  wandb:
+    mode: disabled
+
+perf_tracer:
+  experiment_name: ${experiment_name}
+  trial_name: ${trial_name}
+  fileroot: ${cluster.fileroot}
+  enabled: false

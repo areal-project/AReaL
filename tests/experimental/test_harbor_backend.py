@@ -1,0 +1,591 @@
+# SPDX-License-Identifier: Apache-2.0
+
+"""Pure-CPU unit tests for ``HarborBackend``, ``examples.harbor.dataset``, and ``examples.harbor.train``."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import pickle
+import re
+import sys
+from dataclasses import dataclass, field
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from types import ModuleType, SimpleNamespace
+from typing import Any
+
+import pytest
+
+from examples.harbor.dataset import load_harbor_tasks
+from examples.harbor.train import (
+    HarborTrainConfig,
+    build_workflow_kwargs,
+    validate_train_dataset_size,
+)
+
+from areal.api.env_api import EnvBackend, ProxyEndpoint
+from areal.experimental.env.harbor import HarborBackend
+
+
+def _serialize_obj(obj: Any) -> Any:
+    if isinstance(obj, _FakeModel):
+        return {k: _serialize_obj(v) for k, v in obj.__dict__.items()}
+    if isinstance(obj, Path):
+        return str(obj)
+    if isinstance(obj, dict):
+        return {str(k): _serialize_obj(v) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [_serialize_obj(v) for v in obj]
+    return obj
+
+
+class _FakeModel:
+    model_fields: dict[str, Any] = {}
+
+    def __init__(self, **kwargs: Any) -> None:
+        self.__dict__.update(kwargs)
+
+    def model_dump_json(self) -> str:
+        return json.dumps(_serialize_obj(self))
+
+
+class _FakeAgentConfig(_FakeModel):
+    model_fields = {
+        "name": None,
+        "import_path": None,
+        "model_name": None,
+        "base_url": None,
+        "model_api_key_name": None,
+        "override_timeout_sec": None,
+        "extra_allowed_hosts": None,
+        "kwargs": None,
+        "env": None,
+    }
+
+
+class _FakeEnvironmentConfig(_FakeModel):
+    model_fields = {
+        "type": None,
+        "delete": None,
+        "force_build": None,
+        "override_cpus": None,
+        "override_memory_mb": None,
+        "override_storage_mb": None,
+        "kwargs": None,
+        "env": None,
+    }
+
+
+class _FakeTaskConfig(_FakeModel):
+    model_fields = {
+        "path": None,
+        "name": None,
+        "ref": None,
+        "git_url": None,
+        "git_commit_id": None,
+    }
+
+
+class _FakeTrialConfig(_FakeModel):
+    model_fields = {
+        "task": None,
+        "trial_name": None,
+        "trials_dir": None,
+        "timeout_multiplier": None,
+        "agent": None,
+        "environment": None,
+    }
+
+
+@dataclass
+class _FakeTiming:
+    started_at: datetime
+    finished_at: datetime
+
+
+@dataclass
+class _FakeExceptionInfo:
+    exception_type: str
+    exception_message: str = ""
+
+
+@dataclass
+class _FakeHarbor023TrialResult:
+    """Matches Harbor 0.23 TrialResult (no reward_valid or recorded_exceptions)."""
+
+    trial_name: str = "trial-1"
+    trial_uri: str = "file:///tmp/trials/trial-1"
+    task_name: str = "sample-task"
+    verifier_result: Any = None
+    exception_info: Any = None
+    agent_execution: Any = None
+    verifier: Any = None
+
+
+@dataclass
+class _FakeTrialResult:
+    trial_name: str = "trial-1"
+    trial_uri: str = "file:///tmp/trials/trial-1"
+    task_name: str = "sample-task"
+    verifier_result: Any = None
+    exception_info: Any = None
+    reward_valid: bool | None = None
+    agent_execution: Any = None
+    verifier: Any = None
+    extra_exceptions: list[Any] = field(default_factory=list)
+
+    def recorded_exceptions(self) -> list[Any]:
+        out: list[Any] = []
+        if self.exception_info is not None:
+            out.append(self.exception_info)
+        out.extend(self.extra_exceptions)
+        return out
+
+
+def _install_fake_harbor(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    result_factory: Any,
+    use_create_classmethod: bool = True,
+    on_run: Any = None,
+    agent_config_cls: type[_FakeModel] = _FakeAgentConfig,
+) -> tuple[list[Any], list[Any]]:
+    seen_configs: list[Any] = []
+    seen_trials: list[Any] = []
+
+    class _FakeTrial:
+        def __init__(self, config: Any) -> None:
+            self.config = config
+            self.agent = SimpleNamespace(_llm=SimpleNamespace(_llm_kwargs={}))
+            seen_configs.append(config)
+            seen_trials.append(self)
+
+        async def run(self) -> Any:
+            if on_run is not None:
+                on_run(self)
+            return result_factory(self.config)
+
+    if use_create_classmethod:
+
+        @classmethod  # type: ignore[misc]
+        async def _create(cls: Any, config: Any) -> Any:
+            return cls(config)
+
+        _FakeTrial.create = _create  # type: ignore[attr-defined]
+
+    harbor_mod = ModuleType("harbor")
+    models_mod = ModuleType("harbor.models")
+    models_trial_mod = ModuleType("harbor.models.trial")
+    config_mod = ModuleType("harbor.models.trial.config")
+    config_mod.AgentConfig = agent_config_cls  # type: ignore[attr-defined]
+    config_mod.EnvironmentConfig = _FakeEnvironmentConfig  # type: ignore[attr-defined]
+    config_mod.TaskConfig = _FakeTaskConfig  # type: ignore[attr-defined]
+    config_mod.TrialConfig = _FakeTrialConfig  # type: ignore[attr-defined]
+    trial_pkg = ModuleType("harbor.trial")
+    trial_mod = ModuleType("harbor.trial.trial")
+    trial_mod.Trial = _FakeTrial  # type: ignore[attr-defined]
+
+    for name, mod in (
+        ("harbor", harbor_mod),
+        ("harbor.models", models_mod),
+        ("harbor.models.trial", models_trial_mod),
+        ("harbor.models.trial.config", config_mod),
+        ("harbor.trial", trial_pkg),
+        ("harbor.trial.trial", trial_mod),
+    ):
+        monkeypatch.setitem(sys.modules, name, mod)
+
+    return seen_configs, seen_trials
+
+
+def _make_proxy() -> ProxyEndpoint:
+    return ProxyEndpoint(
+        base_url="http://10.0.0.5:8080/v1",
+        api_key="sess-secret-key",
+        session_id="eval-session-42",
+        export_style="individual",
+    )
+
+
+def _create_valid_harbor_task(task_dir: Path, *, docker_image: str = "") -> None:
+    task_dir.mkdir(parents=True, exist_ok=True)
+    if docker_image:
+        (task_dir / "task.toml").write_text(
+            f'[environment]\ndocker_image = "{docker_image}"\n',
+            encoding="utf-8",
+        )
+    else:
+        (task_dir / "task.toml").write_text("[task]\n", encoding="utf-8")
+        (task_dir / "environment").mkdir(exist_ok=True)
+        (task_dir / "environment" / "Dockerfile").write_text(
+            "FROM python:3.12-slim\n", encoding="utf-8"
+        )
+    (task_dir / "instruction.md").write_text("Solve it\n", encoding="utf-8")
+    (task_dir / "tests").mkdir(exist_ok=True)
+    (task_dir / "tests" / "test.sh").write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+
+
+def test_harbor_backend_terminus2_keeps_secret_out_of_config_and_sandbox_env(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    t0 = datetime(2026, 12, 15, 12, 0, 0, tzinfo=UTC)
+    observed_during_run: dict[str, Any] = {}
+
+    def _on_run(trial: Any) -> None:
+        key_var = getattr(trial.config.agent, "model_api_key_name", None)
+        observed_during_run["env_var_name"] = key_var
+        observed_during_run["env_var_val"] = os.environ.get(key_var or "")
+        observed_during_run["runtime_llm_api_key"] = trial.agent._llm._llm_kwargs.get(
+            "api_key"
+        )
+
+    seen_configs, _ = _install_fake_harbor(
+        monkeypatch,
+        result_factory=lambda cfg: _FakeTrialResult(
+            trial_name=cfg.trial_name,
+            task_name="chess-best-move",
+            verifier_result=SimpleNamespace(rewards={"reward": 1.0}),
+            reward_valid=True,
+            agent_execution=_FakeTiming(t0, t0 + timedelta(seconds=12.5)),
+            verifier=_FakeTiming(
+                t0 + timedelta(seconds=12.5), t0 + timedelta(seconds=15.0)
+            ),
+        ),
+        on_run=_on_run,
+    )
+
+    backend = HarborBackend(
+        agent_name="terminus-2",
+        model="openai/qwen3-8b",
+        environment_type="daytona",
+        trials_dir=tmp_path / "trials",
+        override_cpus=2,
+        override_memory_mb=4096,
+        terminus_kwargs={
+            "max_turns": 32,
+            "enable_summarize": False,
+            "llm_call_kwargs": {"max_tokens": 4096},
+        },
+        agent_kwargs={"max_turns": 20},
+    )
+    backend = pickle.loads(pickle.dumps(backend))
+    assert isinstance(backend, EnvBackend)
+
+    outcome = asyncio.run(
+        backend.run_episode(
+            {"task_id": "chess-best-move", "task_path": str(tmp_path / "task1")},
+            _make_proxy(),
+        )
+    )
+
+    assert len(seen_configs) == 1
+    cfg = seen_configs[0]
+    serialized = cfg.model_dump_json()
+    # Secret must never be serialized into TrialConfig / lock.json.
+    assert "sess-secret-key" not in serialized
+    # Host-side Terminus must never forward proxy credentials into container env.
+    assert not hasattr(cfg.agent, "env")
+    assert cfg.task.path == tmp_path / "task1"
+    assert cfg.environment.type == "daytona"
+    assert cfg.environment.override_cpus == 2
+    assert cfg.environment.override_memory_mb == 4096
+    assert cfg.agent.name == "terminus-2"
+    assert cfg.agent.model_name == "openai/qwen3-8b"
+    assert cfg.agent.base_url == "http://10.0.0.5:8080/v1"
+    assert cfg.agent.extra_allowed_hosts == ["10.0.0.5"]
+    assert cfg.agent.kwargs["api_base"] == "http://10.0.0.5:8080/v1"
+    assert cfg.agent.kwargs["session_id"] == "eval-session-42"
+    assert cfg.agent.kwargs["max_turns"] == 20
+    assert cfg.agent.kwargs["enable_summarize"] is False
+    assert cfg.agent.kwargs["llm_call_kwargs"] == {"max_tokens": 4096}
+    assert "llm_kwargs" not in cfg.agent.kwargs
+
+    # Runtime credentials were supplied host-side and cleaned up after run_episode.
+    assert observed_during_run["runtime_llm_api_key"] == "sess-secret-key"
+    assert observed_during_run["env_var_val"] == "sess-secret-key"
+    assert observed_during_run["env_var_name"] not in os.environ
+
+    assert outcome.status == "ok"
+    assert outcome.reward == 1.0
+    assert outcome.reason is None
+    assert outcome.metrics["harbor_reward_reward"] == 1.0
+    assert outcome.metrics["harbor_agent_execution_seconds"] == pytest.approx(12.5)
+    assert outcome.metrics["harbor_verifier_seconds"] == pytest.approx(2.5)
+    assert outcome.metadata["harbor_agent"] == "terminus-2"
+    assert outcome.metadata["harbor_environment"] == "daytona"
+
+
+def test_harbor_backend_codex_ignores_terminus_kwargs_and_templates_env_secret(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    observed_env_value: list[str | None] = []
+
+    def _on_run(trial: Any) -> None:
+        m = re.fullmatch(r"\$\{([^}]+)\}", trial.config.agent.env["OPENAI_API_KEY"])
+        assert m is not None
+        observed_env_value.append(os.environ.get(m.group(1)))
+
+    seen_configs, _ = _install_fake_harbor(
+        monkeypatch,
+        result_factory=lambda cfg: _FakeHarbor023TrialResult(
+            trial_name=cfg.trial_name,
+            verifier_result=SimpleNamespace(rewards={"reward": 1.0}),
+        ),
+        on_run=_on_run,
+    )
+
+    backend = HarborBackend(
+        agent_name="codex",
+        model="default",
+        terminus_kwargs={
+            "max_turns": 32,
+            "temperature": 0.0,
+            "enable_summarize": False,
+        },
+    )
+    outcome = asyncio.run(
+        backend.run_episode({"task_path": str(tmp_path / "t")}, _make_proxy())
+    )
+
+    cfg = seen_configs[0]
+    assert "sess-secret-key" not in cfg.model_dump_json()
+    assert not hasattr(cfg.agent, "kwargs")
+    assert cfg.agent.env["OPENAI_BASE_URL"] == "http://10.0.0.5:8080/v1"
+    assert cfg.agent.env["AREAL_SESSION_ID"] == "eval-session-42"
+    assert cfg.agent.env["OPENAI_API_KEY"].startswith("${AREAL_HARBOR_API_KEY_")
+    assert observed_env_value == ["sess-secret-key"]
+    var_name = cfg.agent.env["OPENAI_API_KEY"][2:-1]
+    assert var_name not in os.environ
+    assert outcome.status == "ok"
+    assert outcome.reward == 1.0
+
+
+def test_harbor_backend_oracle_skips_proxy_and_supports_legacy_trial_init(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    seen_configs, _ = _install_fake_harbor(
+        monkeypatch,
+        result_factory=lambda cfg: _FakeHarbor023TrialResult(
+            trial_name=cfg.trial_name,
+            verifier_result=SimpleNamespace(rewards={"reward": 1}),
+        ),
+        use_create_classmethod=False,
+    )
+
+    backend = HarborBackend(
+        agent_name="oracle",
+        model="openai/ignored",
+        terminus_kwargs={"max_turns": 32},
+    )
+    outcome = asyncio.run(
+        backend.run_episode(
+            {"task_path": str(tmp_path / "task-oracle")},
+            _make_proxy(),
+        )
+    )
+
+    cfg = seen_configs[0]
+    assert cfg.agent.name == "oracle"
+    assert not hasattr(cfg.agent, "base_url")
+    assert not hasattr(cfg.agent, "model_name")
+    assert not hasattr(cfg.agent, "env")
+    assert not hasattr(cfg.agent, "kwargs")
+    assert outcome.status == "ok"
+    assert outcome.reward == 1.0
+
+
+def test_harbor_backend_classifies_harbor023_infra_failure_with_zero_score_as_env_error(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    results = iter(
+        [
+            # Harbor 0.23 runs verifier after NonZeroAgentExitCodeError (e.g. auth/network)
+            # and writes reward=0.0 without reward_valid. Must be rejected as env_error.
+            _FakeHarbor023TrialResult(
+                verifier_result=SimpleNamespace(rewards={"reward": 0.0}),
+                exception_info=_FakeExceptionInfo(
+                    "NonZeroAgentExitCodeError", "401 Unauthorized"
+                ),
+            ),
+            # Harbor 0.23 graded timeout: retain numeric reward.
+            _FakeHarbor023TrialResult(
+                verifier_result=SimpleNamespace(rewards={"reward": 1.0}),
+                exception_info=_FakeExceptionInfo("AgentTimeoutError", "timed out"),
+            ),
+            # Newer Harbor explicitly marks reward_valid=False on timeout.
+            _FakeTrialResult(
+                verifier_result=SimpleNamespace(rewards={"reward": 0.0}),
+                exception_info=_FakeExceptionInfo("AgentTimeoutError", "timed out"),
+                reward_valid=False,
+            ),
+            _FakeTrialResult(
+                verifier_result=None,
+                exception_info=_FakeExceptionInfo(
+                    "EnvironmentStartTimeoutError", "docker pull failed"
+                ),
+                reward_valid=False,
+            ),
+        ]
+    )
+    _install_fake_harbor(monkeypatch, result_factory=lambda _cfg: next(results))
+
+    backend = HarborBackend(agent_name="codex", model="default")
+    task = {"task_path": str(tmp_path / "t")}
+
+    auth_err = asyncio.run(backend.run_episode(task, _make_proxy()))
+    assert auth_err.status == "env_error"
+    assert auth_err.reward is None
+    assert auth_err.reason == "NonZeroAgentExitCodeError"
+
+    graded_timeout = asyncio.run(backend.run_episode(task, _make_proxy()))
+    assert graded_timeout.status == "ok"
+    assert graded_timeout.reward == 1.0
+    assert graded_timeout.reason == "AgentTimeoutError"
+
+    model_err = asyncio.run(backend.run_episode(task, _make_proxy()))
+    assert model_err.status == "model_error"
+    assert model_err.reward is None
+    assert model_err.reason == "AgentTimeoutError"
+
+    env_err = asyncio.run(backend.run_episode(task, _make_proxy()))
+    assert env_err.status == "env_error"
+    assert env_err.reward is None
+    assert env_err.reason == "EnvironmentStartTimeoutError"
+
+
+def test_harbor_backend_rejects_reserved_proxy_overrides_and_preloads_trial_config(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    seen_configs, _ = _install_fake_harbor(
+        monkeypatch,
+        result_factory=lambda cfg: _FakeHarbor023TrialResult(
+            trial_name=cfg.trial_name,
+            verifier_result=SimpleNamespace(rewards={"reward": 1.0}),
+        ),
+    )
+
+    base_cfg_path = tmp_path / "base_trial.yaml"
+    base_cfg_path.write_text(
+        "agent:\n  kwargs:\n    parser_name: xml\n",
+        encoding="utf-8",
+    )
+    backend = HarborBackend(
+        agent_name="terminus-2",
+        trial_config_path=base_cfg_path,
+    )
+    # Delete file before run_episode to prove __init__ preloaded it (no async-loop I/O).
+    base_cfg_path.unlink()
+    outcome = asyncio.run(
+        backend.run_episode({"task_path": str(tmp_path / "t")}, _make_proxy())
+    )
+    assert outcome.status == "ok"
+    assert seen_configs[0].agent.kwargs["parser_name"] == "xml"
+
+    # Reserved proxy overrides must raise ValueError rather than silently bypassing proxy.
+    for bad_backend in (
+        HarborBackend(
+            agent_name="terminus-2",
+            agent_kwargs={"api_base": "https://stale.example/v1"},
+        ),
+        HarborBackend(
+            agent_name="terminus-2",
+            agent_kwargs={"llm_kwargs": {"api_key": "raw-key"}},
+        ),
+        HarborBackend(
+            agent_name="codex",
+            agent_env={"OPENAI_BASE_URL": "https://stale.example/v1"},
+        ),
+    ):
+        with pytest.raises(ValueError, match="Harbor"):
+            asyncio.run(
+                bad_backend.run_episode(
+                    {"task_path": str(tmp_path / "t")}, _make_proxy()
+                )
+            )
+
+
+def test_harbor_backend_validates_override_cpus_and_propagates_cancellation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    with pytest.raises(ValueError, match="override_cpus"):
+        HarborBackend(override_cpus=0.5)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="override_cpus"):
+        HarborBackend(override_cpus=True)  # type: ignore[arg-type]
+
+    def _raise_runtime(_cfg: Any) -> Any:
+        raise RuntimeError("sandbox API 503")
+
+    _install_fake_harbor(monkeypatch, result_factory=_raise_runtime)
+    backend = HarborBackend(agent_name="terminus-2")
+    task = {"task_name": "harbor/hello-world", "ref": "1.0"}
+
+    outcome = asyncio.run(backend.run_episode(task, _make_proxy()))
+    assert outcome.status == "env_error"
+    assert outcome.reason == "RuntimeError: sandbox API 503"
+
+    def _raise_cancel(_cfg: Any) -> Any:
+        raise asyncio.CancelledError()
+
+    _install_fake_harbor(monkeypatch, result_factory=_raise_cancel)
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(backend.run_episode(task, _make_proxy()))
+
+
+def test_load_harbor_tasks_validates_structure_ignores_stray_root_instruction(
+    tmp_path: Path,
+) -> None:
+    # A stray instruction.md at dataset root must not hide valid child tasks.
+    (tmp_path / "instruction.md").write_text("root README\n", encoding="utf-8")
+
+    # Incomplete child directory (missing tests/ and environment/) must be skipped
+    # before applying `limit`.
+    (tmp_path / "00-incomplete").mkdir()
+    (tmp_path / "00-incomplete" / "task.toml").write_text("[task]\n", encoding="utf-8")
+    (tmp_path / "00-incomplete" / "instruction.md").write_text(
+        "no tests\n", encoding="utf-8"
+    )
+
+    _create_valid_harbor_task(tmp_path / "task-b", docker_image="python:3.12-slim")
+    _create_valid_harbor_task(tmp_path / "task-a")
+
+    all_tasks = load_harbor_tasks(tmp_path)
+    assert [t["task_id"] for t in all_tasks] == ["task-a", "task-b"]
+
+    selected = load_harbor_tasks(tmp_path, task_ids=["task-b", "task-a"], limit=1)
+    assert selected == [
+        {"task_id": "task-b", "task_path": str((tmp_path / "task-b").resolve())}
+    ]
+
+    with pytest.raises(ValueError, match="not found"):
+        load_harbor_tasks(tmp_path, task_ids=["missing-task"])
+
+
+def test_harbor_train_helpers_select_terminus_options_and_validate_batch_size() -> None:
+    cfg_terminus = HarborTrainConfig(tasks_dir="/tmp/tasks", agent_name="terminus-2")
+    cfg_terminus.gconfig.max_new_tokens = 4096
+    cfg_terminus.gconfig.temperature = 0.7
+    cfg_terminus.gconfig.top_p = 0.95
+    wf_terminus = build_workflow_kwargs(cfg_terminus)
+    assert wf_terminus["terminus_kwargs"] == {
+        "max_turns": 32,
+        "temperature": 0.7,
+        "enable_summarize": False,
+        "llm_call_kwargs": {"max_tokens": 4096, "top_p": 0.95},
+    }
+
+    cfg_codex = HarborTrainConfig(tasks_dir="/tmp/tasks", agent_name="codex")
+    wf_codex = build_workflow_kwargs(cfg_codex)
+    assert wf_codex["terminus_kwargs"] == {}
+    assert wf_codex["agent_kwargs"] == {}
+
+    cfg_codex.train_dataset.batch_size = 4
+    with pytest.raises(ValueError, match="train_dataset.batch_size=4"):
+        validate_train_dataset_size([{"task_id": "t1", "task_path": "/t1"}], cfg_codex)
