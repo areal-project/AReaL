@@ -1,0 +1,91 @@
+experiment_name: qwen38-27b-vlm-sft
+trial_name: ${oc.env:TRIAL_NAME}
+total_train_epochs: 1
+total_train_steps: 3
+tokenizer_path: ${actor.path}
+
+cluster:
+  n_nodes: 2
+  n_gpus_per_node: 8
+  fileroot: ${oc.env:AREAL_FILEROOT}
+  name_resolve:
+    type: nfs
+    nfs_record_root: ${cluster.fileroot}/name_resolve/${experiment_name}/${trial_name}
+scheduler:
+  type: ray
+
+actor:
+  experiment_name: ${experiment_name}
+  trial_name: ${trial_name}
+  backend: "megatron:d2p1t8c1e1"
+  path: ${oc.env:MODEL_PATH}
+  init_from_scratch: false
+  dtype: bfloat16
+  gradient_checkpointing: true
+  mb_spec:
+    max_tokens_per_mb: ${train_dataset.max_length}
+  megatron:
+    bridge_type: megatron-bridge
+    language_model_only: false
+    freeze_vision_model: true
+    freeze_vision_projection: true
+    freeze_ple_table: true
+    enable_chunked_logits: true
+    lm_head_loss_chunk_size: 1024
+    recompute_granularity: full
+    recompute_method: uniform
+    recompute_num_layers: 1
+    ddp:
+      use_distributed_optimizer: true
+      overlap_grad_reduce: false
+      overlap_param_gather: false
+  optimizer:
+    type: adam
+    lr: 1.0e-5
+    beta1: 0.9
+    beta2: 0.95
+    weight_decay: 0.01
+    lr_scheduler_type: cosine
+    warmup_steps_proportion: 0.0
+    min_lr_ratio: 0.1
+    gradient_clipping: 1.0
+  scheduling_spec:
+    - task_type: worker
+      gpu: 1
+      port_count: 2
+      cmd: python3 -m areal.infra.rpc.rpc_server
+      env_vars:
+        CUDA_DEVICE_MAX_CONNECTIONS: "1"
+
+train_dataset:
+  type: sft
+  path: ${oc.env:SFT_DATASET_PATH}
+  scheduling_spec: null
+  batch_size: 2
+  max_length: 49152
+  shuffle: true
+  drop_last: true
+swe:
+  dump_samples: 0
+
+saver:
+  experiment_name: ${experiment_name}
+  trial_name: ${trial_name}
+  fileroot: ${cluster.fileroot}
+recover:
+  mode: disabled
+  experiment_name: ${experiment_name}
+  trial_name: ${trial_name}
+  fileroot: ${cluster.fileroot}
+evaluator:
+  experiment_name: ${experiment_name}
+  trial_name: ${trial_name}
+  fileroot: ${cluster.fileroot}
+stats_logger:
+  experiment_name: ${experiment_name}
+  trial_name: ${trial_name}
+  fileroot: ${cluster.fileroot}
+  wandb:
+    mode: disabled
+    entity: null
+    project: ${experiment_name}
