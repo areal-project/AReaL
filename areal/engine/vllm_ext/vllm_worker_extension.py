@@ -69,17 +69,18 @@ class VLLMWorkerExtension:
                         running_output_tokens += num_output
 
             kv_cache_usage = None
-            blocked_output_tokens = 0
-            num_preempted = 0
+            num_preemptions = 0
             get_metrics = getattr(scheduler, "get_metrics", None)
             if callable(get_metrics):
                 try:
                     metrics = get_metrics()
                     if isinstance(metrics, dict):
                         usage = metrics.get("gpu_cache_usage_perc")
+                        if usage is None:
+                            usage = metrics.get("kv_cache_usage_perc")
                         if usage is not None:
                             kv_cache_usage = float(usage)
-                        blocked_output_tokens = int(
+                        num_preemptions = int(
                             metrics.get("num_preemptions", 0) or 0
                         )
                 except Exception:  # noqa: BLE001 - optional metrics accessor
@@ -120,8 +121,7 @@ class VLLMWorkerExtension:
                 "running_output_tokens": int(running_output_tokens),
                 "kv_cache_usage": float(kv_cache_usage or 0.0),
                 "running_requests": len(running),
-                "blocked_output_tokens": int(blocked_output_tokens),
-                "num_preempted": int(num_preempted),
+                "num_preemptions": int(num_preemptions),
             }
         except Exception as exc:  # noqa: BLE001 - never fail the server probe
             return {"error": f"{type(exc).__name__}: {exc}"}

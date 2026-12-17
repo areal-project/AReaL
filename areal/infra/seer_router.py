@@ -150,6 +150,7 @@ class SeerRouter:
         self._session_worker: OrderedDict[tuple[str, int], str] = OrderedDict()
         self._inflight: dict[int, SeerTicket] = {}
         self._inflight_on_worker: dict[str, set[int]] = defaultdict(set)
+        self._inflight_by_prompt: dict[str, set[int]] = defaultdict(set)
         self._waiters: dict[int, _Waiter] = {}
         self._gate_inflight = 0
         self._next_seq = 0
@@ -186,26 +187,46 @@ class SeerRouter:
             return self._global_ema_tokens
         return float(self.config.default_estimate_tokens)
 
+    def _tracked_tickets_on_worker(self, worker: str) -> list[SeerTicket]:
+        dispatch_ids = self._inflight_on_worker.get(worker)
+        if not dispatch_ids:
+            return []
+        return [self._inflight[i] for i in dispatch_ids if i in self._inflight]
+
     def _inflight_progress(self, prompt_id: str, now: float | None = None) -> float:
-        """Lower bound on generated tokens of in-flight requests for a prompt."""
+        """Lower bound on generated tokens of in-flight requests for a prompt.
+
+        A worker snapshot reports aggregate ``running_output_tokens`` over every
+        request running there. We attribute that aggregate to tracked tickets on
+        the worker proportionally to their estimates, scaled down by the fraction
+        of untracked requests reported by ``running_requests``, and add each
+        ticket's already-completed segments.
+        """
         now = time.monotonic() if now is None else now
-        entries = [
-            ticket
-            for ticket in self._inflight.values()
-            if ticket.meta.prompt_id == prompt_id and ticket.worker is not None
-        ]
-        if not entries:
+        prompt_ids = self._inflight_by_prompt.get(prompt_id)
+        if not prompt_ids:
             return 0.0
         by_worker: dict[str, list[SeerTicket]] = defaultdict(list)
-        for ticket in entries:
-            by_worker[ticket.worker].append(ticket)
+        for dispatch_id in list(prompt_ids):
+            ticket = self._inflight.get(dispatch_id)
+            if ticket is not None and ticket.worker is not None:
+                by_worker[ticket.worker].append(ticket)
+        if not by_worker:
+            return 0.0
         best = 0.0
         for worker, tickets in by_worker.items():
             snapshot = self._snapshots.get(worker)
             if not self._snapshot_fresh(snapshot, now):
                 continue
-            total_est = sum(max(t.estimated_tokens, 1.0) for t in tickets)
+            tracked = self._tracked_tickets_on_worker(worker)
+            total_est = sum(max(t.estimated_tokens, 1.0) for t in tracked)
+            if total_est <= 0:
+                continue
             running = float(snapshot.running_output_tokens)
+            if snapshot.running_requests > len(tracked):
+                # Untracked requests share the worker aggregate; only credit our
+                # tracked tickets with their proportional share.
+                running *= len(tracked) / max(1, snapshot.running_requests)
             for ticket in tickets:
                 share = running * (max(ticket.estimated_tokens, 1.0) / total_est)
                 progress = ticket.generated_tokens + share
@@ -213,11 +234,21 @@ class SeerRouter:
                     best = progress
         return best
 
-    def _dynamic_estimate(self, ticket: SeerTicket, now: float | None = None) -> float:
-        static = self._static_estimate(ticket.meta.prompt_id)
-        return max(static, ticket.estimated_tokens, self._inflight_progress(
-            ticket.meta.prompt_id, now
-        ))
+    def _dynamic_estimate(
+        self,
+        ticket: SeerTicket,
+        now: float | None = None,
+        inflight_cache: dict[str, float] | None = None,
+    ) -> float:
+        prompt_id = ticket.meta.prompt_id
+        static = self._static_estimate(prompt_id)
+        if inflight_cache is not None and prompt_id in inflight_cache:
+            lower_bound = inflight_cache[prompt_id]
+        else:
+            lower_bound = self._inflight_progress(prompt_id, now)
+            if inflight_cache is not None:
+                inflight_cache[prompt_id] = lower_bound
+        return max(static, ticket.estimated_tokens, lower_bound)
 
     async def acquire(self, meta: SeerRequestMeta) -> SeerTicket:
         """Admit a request through the Probe-then-LPT gate.
@@ -244,6 +275,9 @@ class SeerRouter:
 
         if self._gate_inflight < self.global_concurrency:
             ticket.gate_granted = True
+            ticket.estimated_tokens = max(
+                ticket.estimated_tokens, self.estimate_length(meta.prompt_id)
+            )
             self._gate_inflight += 1
             self._record_admission(ticket)
             ticket.admitted_at = time.monotonic()
@@ -278,7 +312,11 @@ class SeerRouter:
         else:
             self._stats.lpt_dispatches += 1
 
-    def _pick_waiter(self, now: float | None = None) -> _Waiter | None:
+    def _pick_waiter(
+        self,
+        now: float | None = None,
+        inflight_cache: dict[str, float] | None = None,
+    ) -> _Waiter | None:
         candidates = [
             waiter
             for waiter in self._waiters.values()
@@ -289,16 +327,27 @@ class SeerRouter:
         probes = [w for w in candidates if w.ticket.is_probe]
         if probes:
             return min(probes, key=lambda w: w.seq)
-        return max(candidates, key=lambda w: (self._dynamic_estimate(w.ticket, now), -w.seq))
+        return max(
+            candidates,
+            key=lambda w: (
+                self._dynamic_estimate(w.ticket, now, inflight_cache),
+                -w.seq,
+            ),
+        )
 
     def _try_admit(self) -> None:
+        now = time.monotonic()
+        inflight_cache: dict[str, float] = {}
         while self._gate_inflight < self.global_concurrency:
-            waiter = self._pick_waiter()
+            waiter = self._pick_waiter(now, inflight_cache)
             if waiter is None:
                 return
             self._waiters.pop(waiter.seq, None)
             ticket = waiter.ticket
             ticket.gate_granted = True
+            ticket.estimated_tokens = self._dynamic_estimate(
+                ticket, now, inflight_cache
+            )
             self._gate_inflight += 1
             self._record_admission(ticket)
             if not waiter.future.done():
@@ -310,6 +359,9 @@ class SeerRouter:
     def select_worker(self, ticket: SeerTicket) -> str:
         """Choose and bind the target worker for an admitted request."""
         meta = ticket.meta
+        ticket.estimated_tokens = max(
+            ticket.estimated_tokens, self.estimate_length(meta.prompt_id)
+        )
         key = (meta.prompt_id, meta.sample_idx)
         bound = self._session_worker.get(key)
         if bound is not None and bound in self._snapshots:
@@ -403,23 +455,28 @@ class SeerRouter:
             return self._global_ema_tokens
         return float(self.config.default_estimate_tokens)
 
-    def _worker_remaining_tokens(self, worker: str, now: float) -> float:
-        dispatch_ids = self._inflight_on_worker.get(worker)
-        tickets = (
-            [self._inflight[i] for i in dispatch_ids if i in self._inflight]
-            if dispatch_ids
-            else []
+    def _ticket_estimate(self, ticket: SeerTicket) -> float:
+        return max(
+            ticket.estimated_tokens,
+            self._static_estimate(ticket.meta.prompt_id),
         )
-        tracked_est = sum(ticket.estimated_tokens for ticket in tickets)
+
+    def _worker_remaining_tokens(self, worker: str, now: float) -> float:
+        tickets = self._tracked_tickets_on_worker(worker)
+        tracked_est = sum(self._ticket_estimate(ticket) for ticket in tickets)
         snapshot = self._snapshots.get(worker)
         if self._snapshot_fresh(snapshot, now):
             if tickets:
-                generated = min(float(snapshot.running_output_tokens), tracked_est)
-                remaining = max(0.0, tracked_est - generated)
+                # Total output estimate of requests on this worker minus tokens
+                # already generated (reported by the live scheduler snapshot).
                 untracked = max(0, snapshot.running_requests - len(tickets))
-                return remaining + untracked * self._worker_ema(worker)
+                total_est = tracked_est + untracked * self._worker_ema(worker)
+                return max(0.0, total_est - float(snapshot.running_output_tokens))
             if snapshot.running_requests > 0:
-                return snapshot.running_requests * self._worker_ema(worker)
+                total_est = snapshot.running_requests * self._worker_ema(worker)
+                return max(
+                    0.0, total_est - float(snapshot.running_output_tokens)
+                )
             # Residual running tokens with an unknown request count.
             return float(snapshot.running_output_tokens)
         return tracked_est
@@ -428,6 +485,7 @@ class SeerRouter:
         ticket.worker = worker
         self._inflight[ticket.dispatch_id] = ticket
         self._inflight_on_worker[worker].add(ticket.dispatch_id)
+        self._inflight_by_prompt[ticket.meta.prompt_id].add(ticket.dispatch_id)
 
     def note_ticket_progress(self, ticket: SeerTicket, generated_tokens: int) -> None:
         """Publish tokens generated so far by a multi-segment request."""
@@ -450,11 +508,18 @@ class SeerRouter:
             self._gate_inflight = max(0, self._gate_inflight - 1)
 
         self._inflight.pop(ticket.dispatch_id, None)
+        prompt_set = self._inflight_by_prompt.get(ticket.meta.prompt_id)
+        if prompt_set is not None:
+            prompt_set.discard(ticket.dispatch_id)
+            if not prompt_set:
+                self._inflight_by_prompt.pop(ticket.meta.prompt_id, None)
         worker = ticket.worker
         if worker is not None:
             worker_set = self._inflight_on_worker.get(worker)
             if worker_set is not None:
                 worker_set.discard(ticket.dispatch_id)
+                if not worker_set:
+                    self._inflight_on_worker.pop(worker, None)
 
             self._stats.worker_tokens[worker] = (
                 self._stats.worker_tokens.get(worker, 0) + output_tokens
@@ -576,12 +641,15 @@ class SeerRouter:
                 snapshot.ok = False
                 continue
             try:
-                snapshot.running_output_tokens = int(
-                    payload.get("running_output_tokens", 0) or 0
+                snapshot.running_output_tokens = max(
+                    0, int(payload.get("running_output_tokens", 0) or 0)
                 )
-                snapshot.kv_cache_usage = float(payload.get("kv_cache_usage", 0.0) or 0.0)
-                snapshot.running_requests = int(
-                    payload.get("running_requests", 0) or 0
+                snapshot.kv_cache_usage = min(
+                    1.0,
+                    max(0.0, float(payload.get("kv_cache_usage", 0.0) or 0.0)),
+                )
+                snapshot.running_requests = max(
+                    0, int(payload.get("running_requests", 0) or 0)
                 )
             except (TypeError, ValueError):
                 self._stats.snapshot_errors += 1
@@ -624,7 +692,8 @@ class SeerRouter:
             "SEER stats | inflight=%d queued=%d worker_tokens=%s tok_skew=%.3f "
             "queued_waits=%d lpt_dispatches=%d probe_dispatches=%d "
             "bypass_dispatches=%d fallback_routes=%d snapshot_errors=%d "
-            "sticky_hits=%d kv_skipped=%d",
+            "sticky_hits=%d kv_skipped=%d kv_overload_fallbacks=%d "
+            "observed_samples=%d",
             stats["inflight"],
             stats["queued"],
             stats["worker_tokens"],
@@ -637,6 +706,8 @@ class SeerRouter:
             stats["snapshot_errors"],
             stats["sticky_hits"],
             stats["kv_skipped"],
+            stats["kv_overload_fallbacks"],
+            stats["observed_samples"],
         )
         return stats
 
