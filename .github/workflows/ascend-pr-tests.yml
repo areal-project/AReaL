@@ -187,6 +187,7 @@ jobs:
             cd "${base_dir}"
             "${GITHUB_WORKSPACE}/.venv/bin/python" scripts/select_cpu_tests.py \
               --ignore tests/experimental/archon \
+              --ignore tests/test_megatron_critic_hf_export.py \
               > /tmp/base-cpu-test-files.txt
             mapfile -t base_cpu_test_files < /tmp/base-cpu-test-files.txt
             test "${#base_cpu_test_files[@]}" -gt 0
@@ -211,6 +212,7 @@ jobs:
 
           uv run python scripts/select_cpu_tests.py \
             --ignore tests/experimental/archon \
+            --ignore tests/test_megatron_critic_hf_export.py \
             > /tmp/cpu-test-files.txt
           mapfile -t cpu_test_files < /tmp/cpu-test-files.txt
           test "${#cpu_test_files[@]}" -gt 0
@@ -246,9 +248,68 @@ jobs:
           fi
           uv run python scripts/ci_test_report.py summarize "${report_args[@]}"
 
+  cpu-megatron-export:
+    name: cpu-megatron-export
+    if: github.repository == 'areal-project/AReaL'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      TORCH_DEVICE_BACKEND_AUTOLOAD: "0"
+      CUDA_VISIBLE_DEVICES: ""
+      PYTEST_DISABLE_PLUGIN_AUTOLOAD: "1"
+      HF_HUB_OFFLINE: "1"
+      OMP_NUM_THREADS: "1"
+
+    steps:
+      - uses: actions/checkout@v6
+      - uses: astral-sh/setup-uv@v7
+        with:
+          version: "0.9.18"
+          python-version: "3.12"
+          enable-cache: true
+          cache-dependency-glob: uv.lock
+          save-cache: false
+
+      - name: Install the CPU test environment and export dependencies
+        run: |
+          uv sync --frozen --group dev --python 3.12 --no-install-project
+          # Use only the two export packages from the locked Megatron extra.
+          uv pip install --no-deps megatron-core==0.17.0 \
+            'mbridge @ git+https://github.com/ISEEKYAN/mbridge.git@310e8fb35ccf4fcd4419d32973e563a6d43ee5fb'
+
+      - name: Require the critic and actor HF export tests to pass
+        run: .venv/bin/python -m scripts.run_cpu_megatron_export
+
+  npu-test-scope:
+    if: github.repository == 'areal-project/AReaL' && github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    outputs:
+      cpu_only: ${{ steps.scope.outputs.cpu_only }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 2
+      - id: scope
+        name: Check for isolated CPU export test changes
+        run: |
+          # Compare the PR merge commit against its base parent. Keep NPU
+          # coverage for mixed PRs and workflow changes without export tests.
+          export_files=(scripts/run_cpu_megatron_export.py tests/test_megatron_critic_hf_export.py)
+          if ! git diff --quiet HEAD^1 HEAD -- "${export_files[@]}" &&
+            git diff --quiet HEAD^1 HEAD -- . \
+              ':(exclude).github/workflows/ascend-pr-tests.yml' \
+              ':(exclude)scripts/run_cpu_megatron_export.py' \
+              ':(exclude)tests/test_megatron_critic_hf_export.py'; then
+            echo "cpu_only=true" >> "$GITHUB_OUTPUT"
+          fi
+
   npu-pr-tests:
     name: npu-pr-tests
-    if: github.repository == 'areal-project/AReaL'
+    needs: npu-test-scope
+    if: >-
+      !cancelled() && github.repository == 'areal-project/AReaL' &&
+      (github.event_name == 'workflow_dispatch' ||
+       (needs.npu-test-scope.result == 'success' && needs.npu-test-scope.outputs.cpu_only != 'true'))
     runs-on: linux-aarch64-a3-800i-8
     timeout-minutes: 135
     container:
