@@ -35,11 +35,7 @@ from areal.utils.data import (
     tensor_container_to,
 )
 from areal.utils.dataloader import create_dataloader
-from areal.utils.environ import (
-    get_bool_env_var,
-    is_single_controller,
-    rank_in_env_filter,
-)
+from areal.utils.environ import envs, is_single_controller
 from areal.utils.evaluator import Evaluator
 from areal.utils.hf_utils import load_hf_processor_and_tokenizer
 from areal.utils.perf_tracer import Category
@@ -162,12 +158,8 @@ class SFTTrainer:
     def train(self):
         config = self.config
         rank = int(os.getenv("RANK", "0"))
-        memory_profile_this_rank = rank_in_env_filter(
-            "AREAL_MEMORY_PROFILER_RANKS", rank
-        )
-        torch_profiler_profile_memory = get_bool_env_var(
-            "AREAL_TORCH_PROFILER_PROFILE_MEMORY", default="true"
-        )
+        memory_profile_this_rank = envs.AREAL_MEMORY_PROFILER_RANKS.matches(rank)
+        torch_profiler_profile_memory = envs.AREAL_TORCH_PROFILER_PROFILE_MEMORY.get()
         start_step = (
             self.recover_info.last_step_info.next().global_step
             if self.recover_info is not None

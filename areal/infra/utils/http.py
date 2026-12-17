@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import asyncio
-import os
 from collections.abc import Callable
 from http import HTTPStatus
 from typing import Any
@@ -16,6 +15,7 @@ from tenacity import (
 )
 
 from areal.utils import logging
+from areal.utils.environ import envs
 from areal.utils.errors import ContextLengthExceededError
 from areal.utils.generation_context import backend_context_length_message
 from areal.utils.network import format_hostport, gethostip, split_hostport
@@ -89,7 +89,7 @@ def validate_admin_api_key(
     if host in ("0.0.0.0", "::"):
         resolved_host = gethostip()
 
-    allow_override = os.environ.get("AREAL_ALLOW_DEFAULT_ADMIN_KEY", "0") == "1"
+    allow_override = envs.AREAL_ALLOW_DEFAULT_ADMIN_KEY.get() == "1"
     if resolved_host in _LOOPBACK_HOSTS or allow_override:
         logger.warning(
             "Using default admin API key. Change '%s' before exposing this "

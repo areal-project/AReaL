@@ -5,6 +5,8 @@ import os
 
 import torch
 
+from areal.utils.environ import envs
+
 from .platform import Platform
 
 
@@ -17,7 +19,7 @@ class XpuPlatform(Platform):
     ray_experimental_noset: str = ""
     communication_backend: str = "xccl"
     # Index of the worker's first device among the devices it sees.
-    device_offset_env_var: str = "AREAL_XPU_DEVICE_OFFSET"
+    device_offset_env_var: str = envs.AREAL_XPU_DEVICE_OFFSET.name
 
     def clear_memory(self) -> None:
         self.synchronize()
