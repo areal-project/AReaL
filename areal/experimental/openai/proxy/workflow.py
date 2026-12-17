@@ -19,6 +19,7 @@ from areal.api.env_api import EpisodeOutcome, ProxyEndpoint
 from areal.infra import workflow_context
 from areal.infra.group_recovery import group_recovery_for
 from areal.utils import logging, stats_tracker
+from areal.utils.environ import envs
 from areal.utils.perf_tracer import session_context, trace_session
 from areal.utils.stats_tracker import DistributedStatsTracker, ReduceType
 
@@ -121,9 +122,9 @@ def _wrap_run(agent: Any, data: dict[str, Any], extra_envs: dict[str, str]):
         proxy = ProxyEndpoint(
             base_url=base_url,
             api_key=api_key,
-            session_id=extra_envs.get("AREAL_SESSION_ID", "subproc"),
+            session_id=envs.AREAL_SESSION_ID.get(environ=extra_envs),
             protocol=protocol,
-            export_style=extra_envs.get("AREAL_EXPORT_STYLE"),
+            export_style=envs.AREAL_EXPORT_STYLE.get(environ=extra_envs),
         )
         return asyncio.run(agent.run_episode(data, proxy))
     return asyncio.run(agent.run(data))
@@ -265,8 +266,8 @@ class OpenAIProxyWorkflow(RolloutWorkflow):
                 "OPENAI_API_KEY": session_api_key,
                 "ANTHROPIC_BASE_URL": self.proxy_addr,
                 "ANTHROPIC_API_KEY": session_api_key,
-                "AREAL_SESSION_ID": session_id or "subproc",
-                "AREAL_EXPORT_STYLE": self.export_style,
+                envs.AREAL_SESSION_ID.name: session_id or "subproc",
+                envs.AREAL_EXPORT_STYLE.name: self.export_style,
             }
             loop = asyncio.get_running_loop()
             return await loop.run_in_executor(

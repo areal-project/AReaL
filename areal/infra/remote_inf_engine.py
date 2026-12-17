@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import os
 import random
 import shutil
 import subprocess
@@ -57,6 +56,7 @@ from areal.infra.utils.proc import kill_process_tree
 from areal.utils import logging, name_resolve, names, stats_tracker
 from areal.utils.data import RolloutGroup, concat_padded_tensors, get_batch_size
 from areal.utils.dynamic_import import bind_filter_kwargs, import_from_string
+from areal.utils.environ import envs
 from areal.utils.errors import ModelExecutionTimeoutError
 from areal.utils.network import (
     find_free_ports,
@@ -746,7 +746,7 @@ class RemoteInfEngine(InferenceEngine):
                     "Failed to get server addresses from name_resolve, "
                     "falling back to environment variable."
                 )
-                addrs_str = os.getenv("AREAL_LLM_SERVER_ADDRS")
+                addrs_str = envs.AREAL_LLM_SERVER_ADDRS.get()
                 if addrs_str:
                     # When addr is not provided, fallback to reading addrs from env var
                     self.addresses = addrs_str.split(",")

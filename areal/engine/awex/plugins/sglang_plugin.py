@@ -60,7 +60,7 @@ def assert_alloc_conf_supports_memory_saver(conf: str) -> None:
 assert_alloc_conf_supports_memory_saver(os.environ.get("PYTORCH_CUDA_ALLOC_CONF", ""))
 
 from areal.utils import pkg_version  # noqa: E402
-from areal.utils.environ import get_float_env_var  # noqa: E402
+from areal.utils.environ import envs  # noqa: E402
 from areal.utils.logging import getLogger  # noqa: E402
 
 logger = getLogger("AwexSGLangPlugin")
@@ -177,11 +177,11 @@ def _resolve_transfer_rank(
     multi-GPU server, every TP/PP scheduler inherits the same environment.
     Subtract the server's logical base GPU before adding the dense transfer base.
     """
-    explicit_rank = os.environ.get("AWEX_TRANSFER_RANK")
+    explicit_rank = envs.AWEX_TRANSFER_RANK.get()
     if explicit_rank is not None:
-        transfer_rank = int(explicit_rank)
+        transfer_rank = explicit_rank
     else:
-        explicit_base = os.environ.get("AWEX_TRANSFER_RANK_BASE")
+        explicit_base = os.environ.get(envs.AWEX_TRANSFER_RANK_BASE.name)
         env_rank = os.environ.get("RANK")
         env_world_size = os.environ.get("WORLD_SIZE")
         if (
@@ -247,9 +247,7 @@ class AwexSchedulerPlugin:
         # Unknown/legacy senders retain conservative visual-cache invalidation.
         self._visual_embeddings_frozen = False
         self._visual_embeddings_initialized = False
-        self._paused_poll_interval_s = max(
-            0.0, get_float_env_var("AWEX_PAUSED_POLL_INTERVAL_S", 0.01)
-        )
+        self._paused_poll_interval_s = max(0.0, envs.AWEX_PAUSED_POLL_INTERVAL_S.get())
 
     @staticmethod
     def _int_attr(scheduler: Any, name: str, default: int) -> int:
@@ -321,7 +319,7 @@ class AwexSchedulerPlugin:
             f"[AWEX] AwexSchedulerPlugin bound {len(methods)} methods to scheduler",
         )
 
-        meta_server_addr = os.environ.get("AWEX_META_SERVER_ADDR")
+        meta_server_addr = envs.AWEX_META_SERVER_ADDR.get()
         if meta_server_addr:
             model = getattr(
                 getattr(
@@ -678,7 +676,7 @@ class AwexSchedulerPlugin:
             )
 
         def _maybe_restore_decode_metrics(stage, batch, result):
-            if os.environ.get("AREAL_AWEX_FORCE_SGLANG_METRICS", "1") != "1":
+            if envs.AREAL_AWEX_FORCE_SGLANG_METRICS.get() != "1":
                 return
             if stage != "after_process_batch_result" or batch is None:
                 return
@@ -923,11 +921,11 @@ class AwexSchedulerPlugin:
         _ver_key = _writer_version_key(_get_ip(), physical_gpu_id)
         writer_version_poll_timeout_s = max(
             0.1,
-            get_float_env_var("AWEX_WRITER_VERSION_POLL_TIMEOUT_S", 5.0),
+            envs.AWEX_WRITER_VERSION_POLL_TIMEOUT_S.get(),
         )
         writer_version_log_interval_s = max(
             writer_version_poll_timeout_s,
-            get_float_env_var("AWEX_WRITER_VERSION_LOG_INTERVAL_S", 60.0),
+            envs.AWEX_WRITER_VERSION_LOG_INTERVAL_S.get(),
         )
         last_writer_wait_log_s = 0.0
         version = None
@@ -956,7 +954,7 @@ class AwexSchedulerPlugin:
         retries = 0
         # Slow online environments can spend tens of minutes between updates.
         # Keep the reader alive across transient wait timeouts.
-        max_retries = int(os.environ.get("AWEX_READER_MAX_RETRIES", "1000"))
+        max_retries = envs.AWEX_READER_MAX_RETRIES.get()
 
         while True:
             try:
@@ -1156,7 +1154,7 @@ def register_awex_plugin() -> None:
             "(pid=%s, CUDA_VISIBLE_DEVICES=%s, AWEX_META_SERVER_ADDR=%s)",
             os.getpid(),
             os.environ.get("CUDA_VISIBLE_DEVICES", ""),
-            os.environ.get("AWEX_META_SERVER_ADDR", ""),
+            envs.AWEX_META_SERVER_ADDR.get(""),
         )
         try:
             _orig_init(self, *args, **kwargs)
@@ -1241,7 +1239,7 @@ def awex_run_scheduler_process(*args, **kwargs):
     """
     import os
 
-    meta_addr = os.environ.get("AWEX_META_SERVER_ADDR")
+    meta_addr = envs.AWEX_META_SERVER_ADDR.get()
     logger.info(
         "[AWEX] awex_run_scheduler_process starting "
         "(pid=%s, meta_server=%s, CUDA_VISIBLE_DEVICES=%s)",
@@ -1273,7 +1271,7 @@ if __name__ == "__main__":
         "(pid=%s, CUDA_VISIBLE_DEVICES=%s, AWEX_META_SERVER_ADDR=%s)",
         os.getpid(),
         os.environ.get("CUDA_VISIBLE_DEVICES", ""),
-        os.environ.get("AWEX_META_SERVER_ADDR", ""),
+        envs.AWEX_META_SERVER_ADDR.get(""),
     )
 
     from sglang.srt.entrypoints.http_server import launch_server

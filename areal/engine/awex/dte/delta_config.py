@@ -14,7 +14,7 @@ from typing import Any
 import torch
 import torch.distributed as dist
 
-from areal.utils.environ import get_bool_env_var, get_env_var
+from areal.utils.environ import envs
 
 _DTE_MISSING_MSG = (
     "DTE separation delta transfer requires the 'dte' package "
@@ -22,9 +22,6 @@ _DTE_MISSING_MSG = (
     "lazily. Install it with `pip install -e <path>/delta-transfer-engine` "
     "(local dev) or add DTE_SRC to PYTHONPATH."
 )
-
-_DTE_TRUTHY_VALUES = ("1", "true", "yes", "on")
-_DTE_FALSY_VALUES = ("0", "false", "no", "off")
 
 
 def validate_dte_world_size(
@@ -107,28 +104,10 @@ class DTERuntimeConfig:
     @classmethod
     def from_env(cls) -> DTERuntimeConfig:
         """Snapshot DTE runtime settings from the worker environment."""
-        anchor_value = get_env_var(
-            "DTE_DELTA_ANCHOR_INTERVAL",
-            "0",
-            fallback_names=("AWEX_DELTA_ANCHOR_INTERVAL",),
-        )
-        assert anchor_value is not None
-        anchor_interval = int(anchor_value)
+        anchor_interval = envs.DTE_DELTA_ANCHOR_INTERVAL.get()
         return cls(
-            delta_transfer=get_bool_env_var(
-                "DTE_DELTA_TRANSFER",
-                fallback_names=("AWEX_DELTA_TRANSFER",),
-                truthy_values=_DTE_TRUTHY_VALUES,
-                falsy_values=_DTE_FALSY_VALUES,
-                strip_value=True,
-            ),
-            separation_weight_update=get_bool_env_var(
-                "DTE_SEPARATION_WEIGHT_UPDATE",
-                fallback_names=("AWEX_SEPARATION_WEIGHT_UPDATE",),
-                truthy_values=_DTE_TRUTHY_VALUES,
-                falsy_values=_DTE_FALSY_VALUES,
-                strip_value=True,
-            ),
+            delta_transfer=envs.DTE_DELTA_TRANSFER.get(),
+            separation_weight_update=envs.DTE_SEPARATION_WEIGHT_UPDATE.get(),
             anchor_interval=anchor_interval,
         )
 
