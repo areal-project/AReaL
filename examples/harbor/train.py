@@ -7,12 +7,11 @@ from __future__ import annotations
 import os
 import sys
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 
 from datasets import Dataset
 from omegaconf import MISSING
-
-from examples.harbor.dataset import load_harbor_tasks
 
 from areal.api.cli_args import PPOConfig, load_expr_config
 from areal.experimental.env.harbor import is_terminus_agent
@@ -107,12 +106,14 @@ def main(args: list[str]) -> None:
     ):
         os.makedirs(config.cluster.name_resolve.nfs_record_root, exist_ok=True)
 
+    from examples.harbor.dataset import load_harbor_tasks
+
     train_rows = load_harbor_tasks(config.tasks_dir, limit=config.task_limit)
     validate_train_dataset_size(train_rows, config)
     train_dataset = Dataset.from_list(train_rows)
     workflow_kwargs = build_workflow_kwargs(config)
 
-    # Defer trainer import so `python -m examples.harbor.train --help` works
+    # Defer trainer import so `python3 examples/harbor/train.py --help` works
     # cleanly in a fresh process without pulling heavy trainer dependencies first.
     from areal.trainer import PPOTrainer
 
@@ -124,4 +125,11 @@ def main(args: list[str]) -> None:
 
 
 if __name__ == "__main__":
-    main(sys.argv[1:])
+    # Ensure the repo root is importable when invoked as `python3 examples/harbor/train.py`
+    # and route through the canonical module name so RPC workers deserialize HarborTrainConfig.
+    _repo_root = str(Path(__file__).resolve().parents[2])
+    if _repo_root not in sys.path:
+        sys.path.insert(0, _repo_root)
+    from examples.harbor.train import main as canonical_main
+
+    canonical_main(sys.argv[1:])

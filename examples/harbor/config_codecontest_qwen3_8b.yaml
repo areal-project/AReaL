@@ -23,6 +23,8 @@ override_cpus: 1
 override_memory_mb: 2048
 delete_environment: true
 max_turns: 32
+agent_kwargs:
+  record_terminal_session: false
 
 cluster:
   n_nodes: 1
@@ -103,6 +105,11 @@ actor:
   ppo_n_minibatches: 2
   recompute_logprob: true
   use_decoupled_loss: true
+  rejection_sampling:
+    level: token
+    action: mask
+    metric: ratio
+    upper: 5.0
   weight_update_mode: disk
   max_new_tokens: ${gconfig.max_new_tokens}
   scheduling_spec:
