@@ -4,6 +4,7 @@
 import json
 import os
 import sys
+from collections.abc import Callable
 from dataclasses import asdict
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -14,6 +15,7 @@ if TYPE_CHECKING:
     from examples.swe.utils import ArenaStreamConfig, SWEPPOConfig
 
     from areal.dataset.arena_stream import ArenaStreamDataset
+    from areal.infra import RolloutController
 
 
 def decorate_controller(controller):
@@ -29,6 +31,10 @@ def decorate_controller(controller):
         return initialize(**{**kwargs, "server_args": server_args})
 
     controller.initialize = initialize_model
+    return decorate_proxy(controller)
+
+
+def decorate_proxy(controller):
     start_proxy = controller.start_proxy
 
     def start():
@@ -216,7 +222,15 @@ def prepare_arena_training_dataset(
     return dataset
 
 
-def main(profile, args):
+def main(
+    profile,
+    args,
+    *,
+    controller_decorator: Callable[["RolloutController"], "RolloutController"] = (
+        decorate_controller
+    ),
+    on_streams_resolved: Callable[[list["ArenaStreamConfig"]], None] | None = None,
+):
     if profile not in ("swe", "swe-eval"):
         raise ValueError("Expected swe or swe-eval")
     evaluation_only = profile == "swe-eval"
@@ -258,6 +272,8 @@ def main(profile, args):
     config.econfig.arena_streams = streams
     config.econfig.arena_streams_file = ""
     config.econfig.arena_streams_yaml_b64 = ""
+    if on_streams_resolved is not None:
+        on_streams_resolved(streams)
     if evaluation_only:
         validate_evaluation_only(config, dataset)
     if not evaluation_only:
@@ -291,8 +307,9 @@ def main(profile, args):
     # This public controller hook supplies SGLang options missing from the config
     # schema. Restore the factory even if initialization or training fails.
     factory = RemoteSGLangEngine.as_controller
+    factory_descriptor = vars(RemoteSGLangEngine)["as_controller"]
     RemoteSGLangEngine.as_controller = staticmethod(
-        lambda *args, **kwargs: decorate_controller(factory(*args, **kwargs))
+        lambda *args, **kwargs: controller_decorator(factory(*args, **kwargs))
     )
     try:
         with RecipeTrainer(
@@ -311,7 +328,7 @@ def main(profile, args):
                 eval_workflow_kwargs=kwargs if evaluation_only else None,
             )
     finally:
-        RemoteSGLangEngine.as_controller = staticmethod(factory)
+        RemoteSGLangEngine.as_controller = factory_descriptor
 
 
 if __name__ == "__main__":

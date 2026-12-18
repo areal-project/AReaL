@@ -68,11 +68,11 @@ def test_recipe_required_recovery_checks_loaded_state_before_training(
             events.append("trained")
 
     class RemoteEngine:
-        @staticmethod
-        def as_controller(*args, **kwargs):
-            return object()
+        @classmethod
+        def as_controller(cls, *args, **kwargs):
+            return cls()
 
-    original_factory = RemoteEngine.as_controller
+    original_factory = vars(RemoteEngine)["as_controller"]
     monkeypatch.setitem(areal.__dict__, "PPOTrainer", Trainer)
     monkeypatch.setattr(cli_args, "load_expr_config", lambda *args: (config, None))
     monkeypatch.setattr(sglang_remote, "RemoteSGLangEngine", RemoteEngine)
@@ -99,7 +99,8 @@ def test_recipe_required_recovery_checks_loaded_state_before_training(
     else:
         train_rl.main(profile, [])
         assert events == ["initialized", "entered", "trained", "closed"]
-    assert RemoteEngine.as_controller is original_factory
+    assert vars(RemoteEngine)["as_controller"] is original_factory
+    assert type(RemoteEngine.as_controller()) is RemoteEngine
     if profile == "swe-eval":
         assert config.recover.mode == "disabled"
         assert config.total_train_steps == 0
