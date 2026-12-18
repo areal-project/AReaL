@@ -1613,6 +1613,14 @@ class TrainEngineConfig:
     )
 
     # Scheduling
+    gpu_devices: list[int] | None = field(
+        default=None,
+        metadata={
+            "help": "Ordered GPU IDs from the LocalScheduler device pool, partitioned "
+            "by worker rank. Supported by training controller v2. Set explicit lists on "
+            "all GPU roles for a fixed layout. None uses automatic allocation."
+        },
+    )
     scheduling_spec: tuple[SchedulingSpec, ...] = field(
         default_factory=lambda: (
             SchedulingSpec(cmd="python -m areal.infra.rpc.rpc_server"),
@@ -1676,6 +1684,8 @@ class TrainEngineConfig:
 
     def __post_init__(self):
         """Validate scheduling_spec length and config combinations."""
+        if self.gpu_devices is not None and self._version != "v2":
+            raise ValueError("gpu_devices requires training controller v2")
         if self.logprobs_chunk_size <= 0:
             raise ValueError(
                 f"logprobs_chunk_size must be positive, got {self.logprobs_chunk_size}"
@@ -3318,6 +3328,14 @@ class InferenceEngineConfig:
             "help": "The grace period after calling /pause_generation. Wait until all requests have been dropped."
         },
     )
+    gpu_devices: list[int] | None = field(
+        default=None,
+        metadata={
+            "help": "Ordered GPU IDs from the LocalScheduler device pool, partitioned "
+            "by inference replica and TP/PP rank. Supported by rollout controller v2 "
+            "for locally launched model servers. None uses automatic allocation."
+        },
+    )
     scheduling_spec: tuple[SchedulingSpec, ...] = field(
         default_factory=lambda: (
             SchedulingSpec(cmd="python -m areal.infra.rpc.rpc_server"),
@@ -3415,6 +3433,8 @@ class InferenceEngineConfig:
 
     def __post_init__(self):
         """Validate scheduling_spec length."""
+        if self.gpu_devices is not None and self._version != "v2":
+            raise ValueError("gpu_devices requires rollout controller v2")
         if len(self.scheduling_spec) not in (1, 2):
             raise ValueError(
                 f"scheduling_spec must contain 1 or 2 SchedulingSpec, "
@@ -4427,6 +4447,44 @@ class MOPDConfig:
 
 
 @dataclass
+class ElasticConfig:
+    """Online elastic scheduling inputs and shared run directory for PPO."""
+
+    run_dir: str = field(
+        metadata={"help": "Shared directory for online elastic events and snapshots."}
+    )
+    catalog: str = field(
+        metadata={"help": "Root directory of the hardware/model profile catalog."}
+    )
+    settings: str = field(
+        metadata={"help": "Path to the elastic evaluator settings JSON file."}
+    )
+    devices: list[str] = field(
+        default_factory=list,
+        metadata={
+            "help": "Allocated GPU pool entries in 'node:gpu_id' order for elastic reconfiguration."
+        },
+    )
+    poll_seconds: float = field(
+        default=10.0,
+        metadata={"help": "Control-plane polling interval in seconds."},
+    )
+    rollout_concurrency_mode: str = field(
+        default="shared",
+        metadata={
+            "choices": ["shared", "per_replica"],
+            "help": "Rollout admission: shared (batch_size × max_staleness active sessions across replicas) or per_replica (batch_size per replica).",
+        },
+    )
+
+    def __post_init__(self):
+        if self.rollout_concurrency_mode not in {"shared", "per_replica"}:
+            raise ValueError(
+                f"Unknown rollout_concurrency_mode: {self.rollout_concurrency_mode}"
+            )
+
+
+@dataclass
 class PPOConfig(BaseExperimentConfig):
     """Configuration for Proximal Policy Optimization (PPO) reinforcement learning experiments."""
 
@@ -4464,6 +4522,14 @@ class PPOConfig(BaseExperimentConfig):
             "help": "Enable dynamic batch sizing in prepare_batch. When True, batch collection "
             "stops when (accepted + rejected) >= batch_size, returning only accepted results. "
             "This results in variable-sized batches of valid data."
+        },
+    )
+
+    elastic: ElasticConfig | None = field(
+        default=None,
+        kw_only=True,
+        metadata={
+            "help": "Optional online elastic Actor/Rollout scheduling configuration."
         },
     )
 
