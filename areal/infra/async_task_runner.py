@@ -11,6 +11,7 @@ that processes tasks from an input queue and places results in an output queue.
 """
 
 import asyncio
+import collections
 import queue
 import threading
 import time
@@ -196,6 +197,9 @@ class AsyncTaskRunner(Generic[T]):
         self.output_queue: queue.Queue[TimedResult[T]] = queue.Queue(
             maxsize=max_queue_size
         )
+        # Results taken from output_queue by a wait() that then raised; the
+        # next wait() returns them first so they are not lost.
+        self._unclaimed_results: collections.deque[TimedResult[T]] = collections.deque()
 
         # Async loop coordination
         self._loop_ready = threading.Event()
@@ -579,7 +583,8 @@ class AsyncTaskRunner(Generic[T]):
         Raises
         ------
         TimeoutError
-            If timeout expires before `count` results are available.
+            If timeout expires before `count` results are available. The
+            results received so far are kept and returned by the next call.
         RuntimeError
             If the background thread exits before results are ready.
 
@@ -599,27 +604,38 @@ class AsyncTaskRunner(Generic[T]):
         deadline = start_time + timeout
         results_to_return: list[TimedResult[T]] = []
 
-        while len(results_to_return) < count:
-            self._check_thread_health()
+        try:
+            while len(results_to_return) < count:
+                try:
+                    results_to_return.append(self._unclaimed_results.popleft())
+                    continue
+                except IndexError:
+                    pass
 
-            if self.exiting.is_set():
-                raise RuntimeError(
-                    "AsyncTaskRunner is exiting, cannot wait for results."
-                )
+                self._check_thread_health()
 
-            remaining = deadline - time.perf_counter()
-            if remaining <= 0:
-                raise TimeoutError(
-                    f"Timed out waiting for {count} results, only received {len(results_to_return)}."
-                )
+                if self.exiting.is_set():
+                    raise RuntimeError(
+                        "AsyncTaskRunner is exiting, cannot wait for results."
+                    )
 
-            try:
-                wait_time = min(self.poll_sleep_time, remaining)
-                result = self.output_queue.get(timeout=wait_time)
-            except queue.Empty:
-                continue
+                remaining = deadline - time.perf_counter()
+                if remaining <= 0:
+                    raise TimeoutError(
+                        f"Timed out waiting for {count} results, only received {len(results_to_return)}."
+                    )
 
-            results_to_return.append(result)
+                try:
+                    wait_time = min(self.poll_sleep_time, remaining)
+                    result = self.output_queue.get(timeout=wait_time)
+                except queue.Empty:
+                    continue
+
+                results_to_return.append(result)
+        except BaseException:
+            # These results already left output_queue; hand them to the next call.
+            self._unclaimed_results.extendleft(reversed(results_to_return))
+            raise
 
         if with_timing:
             return results_to_return
@@ -651,7 +667,7 @@ class AsyncTaskRunner(Generic[T]):
         tuple[int, int]
             (input_queue_size, output_queue_size)
         """
-        return self.input_queue.qsize(), self.output_queue.qsize()
+        return self.input_queue.qsize(), self.get_output_queue_size()
 
     def get_input_queue_size(self) -> int:
         """Get current size of the input queue.
@@ -669,9 +685,9 @@ class AsyncTaskRunner(Generic[T]):
         Returns
         -------
         int
-            Number of completed results waiting in the output queue.
+            Number of completed results not yet returned by wait().
         """
-        return self.output_queue.qsize()
+        return self.output_queue.qsize() + len(self._unclaimed_results)
 
     def _signal_new_input(self):
         loop = self._loop
