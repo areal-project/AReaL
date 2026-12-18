@@ -184,6 +184,64 @@ def test_pure_named_mopd_plans_proximal_forward_for_effective_rejection(mode, ex
         assert plan.requires_prox_logp is expected
 
 
+@pytest.mark.parametrize(
+    ("action", "m2_threshold", "prox_logp_method", "expected"),
+    [
+        ("mask", None, "recompute", True),
+        ("mask", None, "reuse_train_logp", False),
+        ("clamp", None, "recompute", False),
+        ("clamp", None, "reuse_train_logp", False),
+        ("clamp", 0.1, "recompute", True),
+        ("clamp", 0.1, "reuse_train_logp", False),
+    ],
+)
+def test_pure_mopd_execution_plan_prox_logp_for_rejection_and_m2po(
+    action, m2_threshold, prox_logp_method, expected
+):
+    actor = PPOActorConfig(
+        backend=MEGATRON_BACKEND,
+        weight_update_mode="awex",
+        scheduling_spec=(SchedulingSpec(port_count=3),),
+        use_decoupled_loss=True,
+        ppo_n_minibatches=1,
+        prox_logp_method=prox_logp_method,
+        m2_threshold=m2_threshold,
+        rejection_sampling=RejectionSamplingConfig(action=action, upper=2.0),
+    )
+    config = _ppo_config(_mopd_config(), actor=actor)
+
+    plan = MOPDExecutionPlan.from_config(config)
+
+    assert plan is not None
+    assert not plan.requires_rl
+    assert plan.requires_prox_logp is expected
+
+
+def test_pure_named_mopd_clamp_skips_proximal_forward():
+    actor = PPOActorConfig(
+        backend=MEGATRON_BACKEND,
+        weight_update_mode="awex",
+        scheduling_spec=(SchedulingSpec(port_count=3),),
+        use_decoupled_loss=True,
+        prox_logp_method="recompute",
+        losses={
+            "distill": LossTermConfig(
+                implementation="mopd",
+                kwargs={
+                    "rejection_sampling": {"action": "clamp", "upper": 2.0},
+                },
+            )
+        },
+    )
+    config = _ppo_config(_mopd_config(), actor=actor)
+
+    plan = MOPDExecutionPlan.from_config(config)
+
+    assert plan is not None
+    assert not plan.requires_rl
+    assert plan.requires_prox_logp is False
+
+
 def test_mopd_forked_rollout_requires_worker_and_nccl_ports():
     actor = PPOActorConfig(
         backend=MEGATRON_BACKEND,

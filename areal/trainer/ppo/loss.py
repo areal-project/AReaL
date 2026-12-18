@@ -115,6 +115,7 @@ def _bind_loss_function(
             validate_importance_ratio_cap(options["importance_ratio_cap"])
         if (
             options["rejection_sampling"] is not None
+            and options["rejection_sampling"].action == "mask"
             and not config.use_decoupled_loss
             and not config.recompute_logprob
         ):
