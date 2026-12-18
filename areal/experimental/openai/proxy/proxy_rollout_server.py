@@ -59,6 +59,7 @@ from .server import (
     FetchSharedTensorsResponse,
     ProcessorCacheGroupRequest,
     SessionData,
+    SessionExportStarted,
     SetRewardRequest,
     StartSessionRequest,
     StartSessionResponse,
@@ -641,31 +642,16 @@ def set_reward(
     request: SetRewardRequest, session_id: str = Depends(_require_session_key)
 ):
     """Set reward for an interaction in a session."""
-    interaction_id = request.interaction_id
-    reward = request.reward
-
     with _lock:
-        if session_id not in _session_cache:
-            raise HTTPException(
-                status_code=410, detail=f"Session {session_id} already ended or expired"
-            )
-        session_data = _session_cache[session_id]
-
-    session_data.update_last_access()
-
-    completions = session_data.completions
-    if interaction_id is None:
-        # Take the last interaction id
-        if len(completions) == 0:
-            logger.error(f"No interactions in session {session_id}")
-            raise HTTPException(status_code=400, detail="No interactions in session")
-        interaction_id = completions.last_interaction_id
-    elif interaction_id not in completions:
-        logger.error(f"Interaction {interaction_id} not found in session {session_id}")
-        raise HTTPException(
-            status_code=400, detail=f"Interaction {interaction_id} not found"
-        )
-    session_data.completions.set_reward(interaction_id, reward)
+        session_data = _session_cache.get(session_id)
+    if session_data is None:
+        raise HTTPException(status_code=410, detail="Session already ended or expired")
+    try:
+        session_data.set_reward(request)
+    except SessionExportStarted as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     return {"message": "success"}
 
 
@@ -824,7 +810,7 @@ async def _deferred_openai_sse_stream(
             # create() caches the prompt before awaiting inference.
             interaction = session.completions.get(stream_id)
             if interaction is not None and interaction.completion is None:
-                session.completions.pop(stream_id)
+                del session.completions[stream_id]
 
     create_task = asyncio.create_task(create_when_resumed())
     try:
@@ -1165,16 +1151,17 @@ async def export_trajectories(
     # Wait for session to complete (non-blocking, outside lock)
     await session_data.wait_for_finish()
 
-    # Export interactions
+    # Claim the session before discounting so a concurrent export cannot reuse it.
+    with _lock:
+        if _session_cache.get(session_id) is not session_data:
+            raise HTTPException(status_code=409, detail="Session already consumed")
+        _session_cache.pop(session_id)
+        _remove_api_keys_for_session(session_id)
+
     interactions = session_data.export_interactions(
         discount=request.discount,
         style=request.style,
     )
-
-    # Remove session from cache and clean up API key mapping
-    with _lock:
-        _session_cache.pop(session_id, None)
-        _remove_api_keys_for_session(session_id)
 
     # Grouped inline/subproc sessions export only multimodal tensor references.
     # The workflow fetches each unique tensor once through the group endpoint.

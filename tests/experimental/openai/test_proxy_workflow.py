@@ -27,7 +27,8 @@ class _EmptyProxyClient:
     async def __aexit__(self, exc_type, exc, traceback):
         return None
 
-    async def set_last_reward(self, reward):
+    async def set_last_reward(self, reward, *, final_task_reward):
+        assert final_task_reward
         return None
 
     async def export_interactions(self, *, discount, style):
