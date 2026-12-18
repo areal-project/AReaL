@@ -3,71 +3,28 @@
 from __future__ import annotations
 
 import asyncio
+import time
 from typing import TYPE_CHECKING, Any
 
 from areal.infra.sandbox import DaytonaClientManager
+from areal.infra.sandbox._sdk import (
+    DEFAULT_SANDBOX_LIFETIME_SECONDS,
+    acreate_sandbox,
+    aresolve_image,
+    drop_keyboard_interrupt,
+    format_interpreter_error,
+    is_timed_out,
+    load_daytona_v2,
+)
 from areal.utils import logging
 
 from .base import BaseTool, ToolCallStatus, ToolDescription, ToolMarkers, ToolType
 from .python_tool import extract_python_code
 
 if TYPE_CHECKING:
-    from daytona import Image, Resources
+    from daytona.v2 import ImageBuilder, Resources
 
 logger = logging.getLogger("DaytonaPythonTool")
-
-CreateSandboxFromImageParams = None
-CreateSandboxFromSnapshotParams = None
-DaytonaError = None
-DaytonaNotFoundError = None
-
-
-def _load_daytona_sdk() -> dict[str, Any]:
-    global CreateSandboxFromImageParams
-    global CreateSandboxFromSnapshotParams
-    global DaytonaError
-    global DaytonaNotFoundError
-
-    if all(
-        value is not None
-        for value in (
-            CreateSandboxFromImageParams,
-            CreateSandboxFromSnapshotParams,
-            DaytonaError,
-            DaytonaNotFoundError,
-        )
-    ):
-        return {
-            "CreateSandboxFromImageParams": CreateSandboxFromImageParams,
-            "CreateSandboxFromSnapshotParams": CreateSandboxFromSnapshotParams,
-            "DaytonaError": DaytonaError,
-            "DaytonaNotFoundError": DaytonaNotFoundError,
-        }
-
-    try:
-        from daytona import (
-            CreateSandboxFromImageParams as ImportedCreateSandboxFromImageParams,
-        )
-        from daytona import (
-            CreateSandboxFromSnapshotParams as ImportedCreateSandboxFromSnapshotParams,
-        )
-        from daytona import DaytonaError as ImportedDaytonaError
-        from daytona import DaytonaNotFoundError as ImportedDaytonaNotFoundError
-    except ImportError as exc:
-        raise ImportError(
-            "DaytonaPythonTool requires the optional 'daytona' dependency. Install it with `uv sync --extra sandbox`."
-        ) from exc
-
-    CreateSandboxFromImageParams = ImportedCreateSandboxFromImageParams
-    CreateSandboxFromSnapshotParams = ImportedCreateSandboxFromSnapshotParams
-    DaytonaError = ImportedDaytonaError
-    DaytonaNotFoundError = ImportedDaytonaNotFoundError
-    return {
-        "CreateSandboxFromImageParams": CreateSandboxFromImageParams,
-        "CreateSandboxFromSnapshotParams": CreateSandboxFromSnapshotParams,
-        "DaytonaError": DaytonaError,
-        "DaytonaNotFoundError": DaytonaNotFoundError,
-    }
 
 
 class DaytonaPythonTool(BaseTool):
@@ -77,20 +34,20 @@ class DaytonaPythonTool(BaseTool):
         debug_mode: bool = False,
         *,
         snapshot: str | None = None,
-        image: str | Image | None = None,
+        image: str | ImageBuilder | None = None,
         resources: Resources | None = None,
         env_vars: dict[str, str] | None = None,
         network_block_all: bool = False,
         labels: dict[str, str] | None = None,
         create_timeout: float = 60.0,
+        lifetime_seconds: int = DEFAULT_SANDBOX_LIFETIME_SECONDS,
+        region: str | None = None,
     ):
         super().__init__(timeout, debug_mode)
         if image is not None and snapshot is not None:
             raise ValueError("Pass either snapshot or image, not both")
-        if resources is not None and image is None:
-            raise ValueError(
-                "Daytona resources require image-based sandbox creation in SDK 0.167.0"
-            )
+        if lifetime_seconds < 1:
+            raise ValueError("lifetime_seconds must be at least 1")
 
         self.snapshot = snapshot
         self.image = image
@@ -99,9 +56,12 @@ class DaytonaPythonTool(BaseTool):
         self.network_block_all = network_block_all
         self.labels = dict(labels or {})
         self.create_timeout = create_timeout
+        self.lifetime_seconds = lifetime_seconds
+        self.region = region
         self._sandbox_id: str | None = None
+        self._sandbox = None
+        self._sandbox_client = None
         self._sandbox_lock = asyncio.Lock()
-        self._sdk: dict[str, Any] | None = None
 
     @property
     def tool_type(self) -> ToolType:
@@ -130,46 +90,42 @@ class DaytonaPythonTool(BaseTool):
     def execute(self, parameters: dict[str, Any]) -> tuple[str, ToolCallStatus]:
         raise NotImplementedError("DaytonaPythonTool is async-only; use aexecute().")
 
-    def _build_create_params(self):
-        assert self._sdk is not None
-
-        if self.image is not None:
-            return self._sdk["CreateSandboxFromImageParams"](
-                image=self.image,
-                resources=self.resources,
-                language="python",
-                env_vars=self.env_vars or None,
-                network_block_all=self.network_block_all,
-                labels=self.labels or None,
-                ephemeral=True,
-            )
-
-        return self._sdk["CreateSandboxFromSnapshotParams"](
-            snapshot=self.snapshot,
-            language="python",
-            env_vars=self.env_vars or None,
-            network_block_all=self.network_block_all,
-            labels=self.labels or None,
-            ephemeral=True,
-        )
-
     async def _aget_sandbox(self):
-        self._sdk = _load_daytona_sdk()
+        load_daytona_v2()
         client = await DaytonaClientManager.get_client()
 
-        if self._sandbox_id is not None:
-            return await client.get(self._sandbox_id)
-
         async with self._sandbox_lock:
-            if self._sandbox_id is not None:
-                return await client.get(self._sandbox_id)
+            if self._sandbox is not None and self._sandbox_client is client:
+                return self._sandbox
 
-            sandbox = await client.create(
-                self._build_create_params(),
-                timeout=self.create_timeout,
-            )
-            self._sandbox_id = sandbox.id
-            logger.debug("Created Daytona sandbox %s", self._sandbox_id)
+            if self._sandbox_id is not None:
+                # The shared client was recreated for another event loop.
+                sandbox = await client.v2.get(self._sandbox_id)
+            else:
+                image = await aresolve_image(
+                    client.v2,
+                    image=self.image,
+                    snapshot=self.snapshot,
+                    region=self.region,
+                    timeout=self.create_timeout,
+                )
+                sandbox = await acreate_sandbox(
+                    client.v2,
+                    image=image,
+                    resources=self.resources,
+                    env=self.env_vars,
+                    labels=self.labels,
+                    network_block_all=self.network_block_all,
+                    lifetime_seconds=self.lifetime_seconds,
+                    persistent=False,
+                    region=self.region,
+                    create_timeout=self.create_timeout,
+                )
+                self._sandbox_id = sandbox.id
+                logger.debug("Created Daytona sandbox %s", self._sandbox_id)
+
+            self._sandbox = sandbox
+            self._sandbox_client = client
             return sandbox
 
     async def aexecute(self, parameters: dict[str, Any]) -> tuple[str, ToolCallStatus]:
@@ -181,38 +137,42 @@ class DaytonaPythonTool(BaseTool):
             logger.debug("[FAKE] Executing Daytona Python code: %s", code[:100])
             return "dummy python output", ToolCallStatus.SUCCESS
 
+        sdk = load_daytona_v2()
         try:
             sandbox = await self._aget_sandbox()
-            result = await sandbox.code_interpreter.run_code(code, timeout=self.timeout)
-        except Exception as exc:
-            daytona_error = _load_daytona_sdk()["DaytonaError"]
-            if isinstance(exc, daytona_error):
-                return str(exc), ToolCallStatus.ERROR
-            raise
+            started = time.monotonic()
+            # Runs without an explicit context share one Python kernel, so state
+            # persists across tool calls within the trajectory.
+            result = await sandbox.run_code(
+                code, language="python", timeout=self.timeout
+            )
+            elapsed = time.monotonic() - started
+        except sdk.DaytonaError as exc:
+            return str(exc), ToolCallStatus.ERROR
+
+        output_parts = [
+            part.rstrip()
+            for part in (result.logs.stdout, result.logs.stderr)
+            if part and part.rstrip()
+        ]
+
+        if is_timed_out(result, elapsed=elapsed, timeout=self.timeout):
+            output_parts = [
+                part
+                for part in (
+                    result.logs.stdout.rstrip(),
+                    drop_keyboard_interrupt(result.logs.stderr).rstrip(),
+                    f"Timeout Error: execution exceeded {self.timeout} seconds",
+                )
+                if part
+            ]
+            return "\n".join(output_parts), ToolCallStatus.ERROR
 
         if result.error is not None:
-            error_lines = []
-            if result.stdout.strip():
-                error_lines.append(result.stdout.strip())
-            if result.stderr.strip():
-                error_lines.append(result.stderr.strip())
-            if result.error.traceback.strip():
-                traceback_text = result.error.traceback.strip()
-                if not traceback_text.startswith("Traceback"):
-                    error_lines.append("Traceback (most recent call last):")
-                error_lines.append(traceback_text)
-            else:
-                error_lines.append("Traceback (most recent call last):")
-                error_lines.append(f"{result.error.name}: {result.error.value}")
+            output_parts.append(format_interpreter_error(result.error))
+            return "\n".join(output_parts), ToolCallStatus.ERROR
 
-            return "\n".join(error_lines), ToolCallStatus.ERROR
-
-        output = "\n".join(
-            part.rstrip()
-            for part in (result.stdout, result.stderr)
-            if part and part.rstrip()
-        )
-        return output, ToolCallStatus.SUCCESS
+        return "\n".join(output_parts), ToolCallStatus.SUCCESS
 
     async def _aclose(self) -> None:
         if self._sandbox_id is None:
@@ -220,13 +180,14 @@ class DaytonaPythonTool(BaseTool):
 
         sandbox_id = self._sandbox_id
         self._sandbox_id = None
+        self._sandbox = None
+        self._sandbox_client = None
 
+        sdk = load_daytona_v2()
         try:
-            self._sdk = _load_daytona_sdk()
             client = await DaytonaClientManager.get_client()
-            sandbox = await client.get(sandbox_id)
-            await sandbox.delete(timeout=self.create_timeout)
-        except self._sdk["DaytonaNotFoundError"]:
+            await client.v2.delete(sandbox_id, timeout=self.create_timeout)
+        except sdk.NotFoundError:
             logger.debug("Daytona sandbox already deleted")
         except Exception as exc:
             logger.warning("DaytonaPythonTool cleanup error: %s", exc)

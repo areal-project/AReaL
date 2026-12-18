@@ -111,6 +111,7 @@ LOGGER_COLORS_EXACT = {
     "UnknownPlatform": "light_cyan",
     # Sandbox backends
     "DaytonaClientManager": "blue",
+    "DaytonaSandbox": "blue",
     "DaytonaRunner": "light_cyan",
     "DaytonaPythonTool": "light_purple",
     "HarborBackend": "light_cyan",
