@@ -1250,10 +1250,13 @@ def pad_packed_tensor_dict(
             elif key == "max_seqlen":
                 sequence_padded_data["max_seqlen"] = max_seqlens_padded
             elif key == "position_ids":
-                if len(value.shape) == 2 and value.shape[1] == 3:
-                    # [total_seq_len, channel] for qwen2.5 vl, channel==3 for t,h,w
+                if len(value.shape) == 2:
+                    # [total_seq_len, channel] for Qwen-VL mRoPE: channel==3 for
+                    # t,h,w, or 4 with a leading text-position row for Qwen3.5
                     new_value = torch.zeros(
-                        (padded_shape[0], 3), dtype=value.dtype, device=value.device
+                        (padded_shape[0], value.shape[1]),
+                        dtype=value.dtype,
+                        device=value.device,
                     )
                     for i in range(batch_size):
                         new_start = cu_seqlens_padded[i]
@@ -1270,7 +1273,7 @@ def pad_packed_tensor_dict(
                                 pad_length, dtype=torch.long, device=value.device
                             )
                             .unsqueeze(1)
-                            .expand(-1, 3)
+                            .expand(-1, value.shape[1])
                         )
                 else:
                     new_value = torch.zeros(
@@ -1348,12 +1351,13 @@ def pad_packed_tensor_dict(
         elif key == "max_seqlen":
             padded_data[key] = new_max_seqlen
         elif key == "position_ids":
-            # [total_seqlen, channel] for qwen2.5 vl, channel==3 for t,h,w
-            if len(value.shape) == 2 and value.shape[1] == 3:
+            # [total_seqlen, channel] for Qwen-VL mRoPE: channel==3 for t,h,w,
+            # or 4 with a leading text-position row for Qwen3.5
+            if len(value.shape) == 2:
                 pad = (
                     torch.arange(pad_length, dtype=torch.long, device=value.device)
                     .unsqueeze(1)
-                    .expand(-1, 3)
+                    .expand(-1, value.shape[1])
                 )
                 padded_tensor = torch.cat([value, pad])
             else:
