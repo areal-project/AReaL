@@ -133,6 +133,87 @@ def _infer_prompt_lens(
     return torch.where(has_gen, first_gen_idx, attention_mask.long().sum(-1))
 
 
+def _segment_individual_turns(
+    data: dict[str, Any], meta: TrajBatchMeta
+) -> dict[str, Any]:
+    """Compact right-padded text rows after the individual PPO targets are fixed."""
+    token_fields = {"input_token_loss_mask", "versions", "turn_ids", "mtp_version_mask"}
+    prediction_fields = {
+        "loss_mask",
+        "logprobs",
+        "advantages",
+        "returns",
+        "values",
+        "prox_logp",
+        "ref_logp",
+        "policy_version_mask",
+    }
+    row_fields = {
+        "input_ids",
+        "attention_mask",
+        "original_rewards",
+        "position_ids",
+        "mm_token_type_ids",
+        "multi_modal_input",
+    }
+    ids = data["input_ids"]
+    generated = data.get("input_token_loss_mask")
+    if (
+        ids.device.type != "cpu"
+        or not meta.rollout_groups
+        or generated is None
+        or data.keys() - token_fields - prediction_fields - row_fields
+        or any(v is None for v in data.values())
+        or any(data.get("multi_modal_input", ()))
+        or ("mm_token_type_ids" in data and data["mm_token_type_ids"].any())
+    ):
+        return data
+
+    # Unlabelled rows have no proven session membership. Never join siblings.
+    counts = [
+        count
+        for group, rows in zip(meta.rollout_groups, meta.traj_group_sizes, strict=True)
+        for count in (group.row_counts if group else (1,) * rows)
+    ]
+    if len(counts) == len(ids):
+        return data
+    attn = data["attention_mask"].bool()
+    generated = generated.bool()
+    end = attn.sum(1)
+    start = end - generated.sum(1)
+    pos = torch.arange(ids.shape[1], device=ids.device)
+    valid = (start > 0) & (start < end)
+    valid &= (attn == (pos < end[:, None])).all(1)
+    valid &= (generated == (attn & (pos >= start[:, None]))).all(1)
+    valid &= (data["loss_mask"].bool() == generated.roll(-1, 1)).all(1)
+    join = valid[:-1] & valid[1:] & (end[:-1] <= start[1:])
+    for key in {"input_ids", "position_ids"} & data.keys():
+        x = data[key]
+        if x.shape != ids.shape:
+            return data
+        join &= ((x[:-1] == x[1:]) | ~attn[:-1]).all(1)
+    last = torch.ones_like(valid)
+    last[:-1] = ~join
+    last[torch.tensor(counts, device=ids.device).cumsum(0) - 1] = True
+    if last.all():
+        return data
+
+    # The final row contains the exact causal input. Only transplant supervision
+    # from earlier responses. Their logits predict tokens one position ahead.
+    keep = last.nonzero().flatten()
+    packed = {
+        k: [v[i] for i in keep.tolist()] if k == "multi_modal_input" else v[keep]
+        for k, v in data.items()
+    }
+    src, col = (generated & ~last[:, None]).nonzero(as_tuple=True)
+    dst = last.cumsum(0)[src]
+    for keys, offset in ((token_fields, 0), (prediction_fields, 1)):
+        index = col - offset
+        for key in keys & data.keys():
+            packed[key][dst, index] = data[key][src, index]
+    return packed
+
+
 class PPOActor:
     def __init__(self, config: PPOActorConfig, engine: TrainEngine):
         self.config = config
@@ -441,9 +522,15 @@ class PPOActor:
         data: list[dict[str, Any]],
         *,
         max_head_offpolicyness: int | None = None,
+        segmented_reuse: bool = False,
     ) -> None:
         batched, meta = concat_batch(data)
-        self._ppo_update(batched, meta, max_head_offpolicyness=max_head_offpolicyness)
+        self._ppo_update(
+            batched,
+            meta,
+            max_head_offpolicyness=max_head_offpolicyness,
+            segmented_reuse=segmented_reuse,
+        )
         log_arena_stream_training_counts(meta, batched["loss_mask"])
 
     def _ppo_update(
@@ -452,6 +539,7 @@ class PPOActor:
         meta: TrajBatchMeta | None = None,
         *,
         max_head_offpolicyness: int | None = None,
+        segmented_reuse: bool = False,
     ) -> None:
         if self.config.loss_aggregation != "token_mean" and (
             data.get("teacher_logp") is not None
@@ -641,6 +729,31 @@ class PPOActor:
             group_sizes=meta.traj_group_sizes if meta is not None else None,
         )
         stage_batch_for_engine(data, self.engine)
+        cfg = self.config
+        # Reshaping rows must preserve optimizer boundaries and token-wise loss weights.
+        if (
+            segmented_reuse
+            and meta is not None
+            and cfg.ppo_n_minibatches == 1
+            and cfg.mb_spec.granularity == 1
+            and cfg.disable_dropout
+            and not cfg.enable_tree_training
+            and not cfg.megatron.enable_mtp
+            and not cfg.use_score_centering
+            and not cfg.megatron.moe_z_loss_coeff
+            and not cfg.megatron.moe_router_bias_update_rate
+            and self._mopd_loss_config is None
+            and self.m2_threshold is None
+            and cfg.loss_aggregation == "token_mean"
+            and cfg.importance_sampling_level == "token"
+            and (
+                cfg.rejection_sampling is None
+                or cfg.rejection_sampling.level == "token"
+            )
+            and cfg.prox_logp_method
+            not in (PROX_LOGP_METHOD_LOGLINEAR, PROX_LOGP_METHOD_METRICS)
+        ):
+            data = _segment_individual_turns(data, meta)
         # NOTE: calling engine.train() is critical to enabling gradient checkpointing
         self.engine.train()
         routed_experts, routing_valid = pop_r3_tensors(data)

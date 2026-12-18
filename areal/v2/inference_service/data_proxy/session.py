@@ -13,7 +13,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
 
-from pydantic import BaseModel
+from pydantic import BaseModel, model_validator
 
 from areal.experimental.openai.cache import InteractionCache, PrefixMatcher
 from areal.experimental.openai.finalization import finalize_interactions
@@ -61,9 +61,17 @@ class SetRewardRequest(BaseModel):
     """Request to set reward for an interaction."""
 
     interaction_id: str | None = None
-    reward: float
+    reward: float | None = None
     rewards: dict[str, float] | None = None
     model: str | None = None
+    execution_failed: bool = False
+
+    @model_validator(mode="after")
+    def validate_outcome(self) -> SetRewardRequest:
+        has_reward = self.reward is not None or self.rewards is not None
+        if self.execution_failed == has_reward:
+            raise ValueError("Provide either rewards or an execution failure")
+        return self
 
 
 class ExportTrajectoriesRequest(BaseModel):
@@ -110,6 +118,10 @@ class RewardResult:
 class ReadyNotification:
     session_id: str
     trajectory_id: int
+    version: int | None = None
+    input_tokens: int = 0
+    output_tokens: int = 0
+    turn_lengths: tuple[tuple[int, int], ...] = ()
 
 
 @dataclass
@@ -120,6 +132,9 @@ class ReadyTrajectory:
     interaction_id: str
     completions: InteractionCache
     created_at: float
+    version: int | None = None
+    input_tokens: int = 0
+    output_tokens: int = 0
     needs_online_callback: bool = False
     callback_delivered: bool = False
 
@@ -152,6 +167,7 @@ class SessionData:
         processor_cache_group_id: str | None = None,
     ):
         self.session_id = session_id
+        self.execution_failed = False
         self.processor_cache = processor_cache
         self.processor_cache_group_id = processor_cache_group_id
         self.sampling_seed_identity = sampling_seed_identity or session_id
@@ -230,6 +246,15 @@ class SessionData:
         if resolved_interaction_id is None:
             raise ValueError("No reward has been set for the active trajectory")
 
+        responses = [
+            item.model_response
+            for item in completions.values()
+            if getattr(item, "model_response", None) is not None
+        ]
+        versions = [int(v) for mr in responses for v in (mr.output_versions or ())]
+        min_ver = min(versions) if versions else None
+        max_in = max((len(mr.input_tokens) for mr in responses), default=0)
+        max_out = max((len(mr.output_tokens) for mr in responses), default=0)
         trajectory_id = self._next_trajectory_id
         self._next_trajectory_id += 1
         ready = ReadyTrajectory(
@@ -237,6 +262,9 @@ class SessionData:
             interaction_id=resolved_interaction_id,
             completions=completions,
             created_at=now,
+            version=min_ver,
+            input_tokens=max_in,
+            output_tokens=max_out,
             needs_online_callback=True,
         )
         self._ready_trajectories[trajectory_id] = ready
@@ -269,6 +297,12 @@ class SessionData:
         """Record reward for the active trajectory."""
         return self.set_rewards({interaction_id: reward})
 
+    def mark_execution_failed(self) -> None:
+        with self._lock:
+            if self._ready_trajectories or self._last_set_reward_time is not None:
+                raise ValueError("Session already rewarded")
+            self.execution_failed = True
+
     def set_rewards(
         self,
         rewards: Mapping[str | None, float],
@@ -284,6 +318,8 @@ class SessionData:
             raise ValueError("No rewards provided")
 
         with self._lock:
+            if self.execution_failed:
+                raise ValueError("Session execution failed")
             now = time.time()
             self._last_access_time = now
 
@@ -336,6 +372,17 @@ class SessionData:
                 ReadyNotification(
                     session_id=self.session_id,
                     trajectory_id=ready.trajectory_id,
+                    version=ready.version,
+                    input_tokens=ready.input_tokens,
+                    output_tokens=ready.output_tokens,
+                    turn_lengths=tuple(
+                        (
+                            len(item.model_response.input_tokens),
+                            len(item.model_response.output_tokens),
+                        )
+                        for item in ready.completions.values()
+                        if getattr(item, "model_response", None) is not None
+                    ),
                 )
                 for ready in self._ready_trajectories.values()
                 if ready.needs_online_callback and not ready.callback_delivered
