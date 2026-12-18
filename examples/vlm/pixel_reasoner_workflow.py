@@ -455,12 +455,27 @@ class _CachedVideoProcessor:
         }
 
 
-class PixelReasonerWorkflow(RolloutWorkflow):
-    """One independent training row per turn, one logical rollout per episode.
+def _find_kth(tokens: list[int], target: int, k: int) -> int:
+    """Return the index of the k-th (1-based) occurrence of target, or -1."""
+    if k <= 0:
+        return -1
+    seen = 0
+    for idx, token in enumerate(tokens):
+        if token == target:
+            seen += 1
+            if seen == k:
+                return idx
+    return -1
 
-    Re-rendered history need not preserve the sampled token prefix. Earlier
-    responses are masked as context in later rows; their actions are trained
-    exactly once in the row that generated them.
+
+class PixelReasonerWorkflow(RolloutWorkflow):
+    """Multi-turn visual-tool RL workflow with TITO concat trajectory export.
+
+    Each subsequent turn stitches the newly rendered tool-response suffix onto
+    the parent's exact sampled token prefix (Token-In-Token-Out) and links
+    ``parent`` with ``chat_template_type='concat'``. Only leaf interactions are
+    exported, producing one merged training row per episode with exact per-turn
+    loss masks, logprobs, weight versions, and turn IDs.
     """
 
     def __init__(
@@ -731,7 +746,9 @@ class PixelReasonerWorkflow(RolloutWorkflow):
             {"role": "system", "content": VIDEO_SYSTEM if video else SYSTEM},
             {"role": "user", "content": content},
         ]
-        interactions = {}
+        interactions: dict[str, InteractionWithTokenLogpReward] = {}
+        parent: InteractionWithTokenLogpReward | None = None
+        parent_wire_tokens: list[int] | None = None
         used = 0
         reward = 0.0
         truncated = True
@@ -751,6 +768,54 @@ class PixelReasonerWorkflow(RolloutWorkflow):
                 video,
                 image_pixel_bounds=image_pixel_bounds,
             )
+            turn_parent: InteractionWithTokenLogpReward | None = None
+            if parent is not None:
+                eos_id = self.tokenizer.eos_token_id
+                if (
+                    eos_id is not None
+                    and parent.model_response is not None
+                    and parent.mm_token_type_ids is not None
+                    and parent.model_response.output_tokens
+                    and parent.model_response.output_tokens[-1] == eos_id
+                ):
+                    parent_tokens = (
+                        parent.model_response.input_tokens
+                        + parent.model_response.output_tokens
+                    )
+                    parent_eos_count = parent_tokens.count(eos_id)
+                    cutoff = _find_kth(input_ids, eos_id, parent_eos_count)
+                    wire_ok = True
+                    wire_cutoff = -1
+                    if video is not None:
+                        wire_cutoff = (
+                            _find_kth(wire_ids, eos_id, parent_eos_count)
+                            if wire_ids is not None and parent_wire_tokens is not None
+                            else -1
+                        )
+                        wire_ok = (
+                            wire_cutoff != -1
+                            and wire_ids is not None
+                            and wire_cutoff + 1 < len(wire_ids)
+                        )
+                    if cutoff != -1 and cutoff + 1 < len(input_ids) and wire_ok:
+                        stitched_ids = parent_tokens + input_ids[cutoff + 1 :]
+                        stitched_types = (
+                            list(parent.mm_token_type_ids)
+                            + [0] * parent.model_response.output_len
+                            + token_types[cutoff + 1 :]
+                        )
+                        if len(stitched_types) == len(stitched_ids):
+                            input_ids = stitched_ids
+                            token_types = stitched_types
+                            if (
+                                video is not None
+                                and wire_ids is not None
+                                and parent_wire_tokens is not None
+                            ):
+                                wire_ids = (
+                                    parent_wire_tokens + wire_ids[wire_cutoff + 1 :]
+                                )
+                            turn_parent = parent
             budget = min(
                 self.gconfig.max_new_tokens,
                 self.gconfig.max_tokens - len(input_ids),
@@ -799,9 +864,20 @@ class PixelReasonerWorkflow(RolloutWorkflow):
                 prompt_token_ids=input_ids,
                 mm_token_type_ids=token_types,
                 multi_modal_input=mm_input,
-                metadata={"pixel": {"is_video": video is not None, "turn": turn}},
+                parent=turn_parent,
+                chat_template_type="concat",
+                metadata={
+                    "pixel": {
+                        "is_video": video is not None,
+                        "turn": turn,
+                        "num_turns": turn + 1,
+                    }
+                },
             )
             interactions[request.rid] = interaction
+            parent = interaction
+            if video is not None and wire_ids is not None:
+                parent_wire_tokens = wire_ids + response.output_tokens
             used += response.output_len
             text = self.tokenizer.decode(
                 response.output_tokens_without_stop, skip_special_tokens=False
@@ -877,16 +953,24 @@ class PixelReasonerWorkflow(RolloutWorkflow):
             messages.append({"role": "tool", "content": feedback})
         if not interactions:
             return None
-        for turn, interaction in enumerate(interactions.values()):
-            interaction.reward = interaction.rollout_reward = reward
-            tensors = interaction.to_tensor_dict()
+        parent_ids = {
+            id(inter.parent)
+            for inter in interactions.values()
+            if inter.parent is not None
+        }
+        exported = {
+            rid: inter
+            for rid, inter in interactions.items()
+            if id(inter) not in parent_ids
+        }
+        for inter in exported.values():
+            inter.reward = inter.rollout_reward = reward
+            tensors = inter.to_tensor_dict()
             tensors["is_truncated"] = torch.tensor([truncated], dtype=torch.bool)
-            # Each row has its own context, while turn_ids retain episode order.
-            tensors["turn_ids"][tensors["loss_mask"].bool()] = turn
         stats_tracker.get(workflow_context.stat_scope()).scalar(
             reward=reward,
             num_turns=len(interactions),
             truncated=int(truncated),
             output_tokens=used,
         )
-        return interactions
+        return exported
