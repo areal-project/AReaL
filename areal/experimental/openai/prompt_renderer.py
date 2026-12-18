@@ -12,10 +12,10 @@ This module provides incremental prompt rendering:
 2. Turns 2..N render only the newly appended delta messages against a bounded
    synthetic context, appending the resulting token slice to the parent's base
    prefix.
-3. Automatically probes tokenizer template capability on first use to ensure
-   100% token-for-token mathematical identity with canonical full-history
-   rendering, safely falling back to full-history rendering for dynamic or
-   unsupported templates.
+3. On first use, the renderer compares incremental and full rendering on
+   sample conversations. The probes establish token parity only for those
+   examples. If a probe rules out prefix reuse, the caller renders the full
+   history.
 """
 
 from __future__ import annotations
@@ -88,7 +88,7 @@ def has_superseded_reasoning(messages: Iterable[dict[str, Any]] | None) -> bool:
 
 
 class IncrementalPromptRenderer:
-    """Renders multi-turn agent prompts incrementally with token parity guarantees."""
+    """Render multi-turn prompts incrementally for supported chat templates."""
 
     _capability_cache: dict[tuple[Any, ...], tuple[bool, bool]] = {}
     _dummy_d0_cache: dict[tuple[Any, ...], int] = {}
