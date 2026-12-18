@@ -87,7 +87,8 @@ async def test_discounted_individual_rows_keep_episode_reference(
         async def __aexit__(self, *args):
             return None
 
-        async def set_last_reward(self, reward):
+        async def set_last_reward(self, reward, *, final_task_reward):
+            assert final_task_reward is True
             cache.set_last_reward(reward)
 
         async def export_interactions(self, *, discount, style):
