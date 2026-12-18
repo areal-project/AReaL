@@ -6,6 +6,7 @@ from contextlib import contextmanager
 from typing import Any
 
 import torch
+import torch.distributed as dist
 
 from areal.api import TrainEngine
 from areal.api.cli_args import MOPDLossConfig, PPOActorConfig, RejectionSamplingConfig
@@ -507,6 +508,16 @@ class PPOActor:
         *,
         max_head_offpolicyness: int | None = None,
     ) -> None:
+        prepare_m2po = (
+            self.config.m2po_optimizer_minibatch and self.m2_threshold is not None
+        )
+        if prepare_m2po:
+            dp_size = (
+                dist.get_world_size(self.engine.data_parallel_group)
+                if dist.is_initialized()
+                else 1
+            )
+            _validate_m2po_batch(data, self.config.prox_logp_method, dp_size)
         if (
             not self.config.losses
             and self.config.loss_aggregation != "token_mean"
@@ -746,6 +757,8 @@ class PPOActor:
             for mb, r3_mb, loss_step in zip(
                 mb_inputs, r3_mb_inputs, loss_steps, strict=True
             ):
+                if prepare_m2po:
+                    _prepare_m2po_minibatch(mb, self.m2_threshold)
                 if self.config.losses:
                     loss_fn = functools.partial(
                         loss_step, current_version=current_version
@@ -997,6 +1010,50 @@ class PPOActorControllerV2(GatewayTrainController):
         self._gateway_post("/ppo/actor/update", payload)
 
 
+_M2PO_MASK = "_actor_loss_m2po_mask"
+
+
+def _validate_m2po_batch(
+    data: dict[str, Any], prox_logp_method: str, dp_size: int
+) -> None:
+    """Reject unsupported selection scopes before any optimizer step."""
+    if dp_size != 1:
+        raise ValueError(
+            "Optimizer-minibatch M2PO selection currently requires data parallel "
+            "size 1; selection across data-parallel ranks is not implemented."
+        )
+    if prox_logp_method not in (
+        PROX_LOGP_METHOD_RECOMPUTE,
+        PROX_LOGP_METHOD_METRICS,
+    ):
+        raise ValueError(
+            "Optimizer-minibatch M2PO selection requires cached proximal "
+            "log-probabilities (prox_logp_method='recompute' or 'metrics')."
+        )
+    prox_logp = data.get("prox_logp")
+    if not isinstance(prox_logp, torch.Tensor):
+        raise ValueError("Optimizer-minibatch M2PO selection requires prox_logp.")
+    for key in ("logprobs", "loss_mask"):
+        if data[key].shape != prox_logp.shape or data[key].device != prox_logp.device:
+            raise ValueError(
+                f"M2PO prox_logp and {key} must have matching shape and device."
+            )
+    torch._assert_async(
+        torch.isfinite(prox_logp).all(), "M2PO prox_logp must be finite."
+    )
+
+
+@torch.no_grad()
+def _prepare_m2po_minibatch(data: dict[str, Any], m2_threshold: float) -> None:
+    """Select once, after policy-version filtering and before engine splitting."""
+    mask = data["loss_mask"].bool()
+    if "policy_version_mask" in data:
+        mask = mask & data["policy_version_mask"].bool()
+    data[_M2PO_MASK] = policy_loss._apply_m2po_masking(
+        data["logprobs"], data["prox_logp"], mask, m2_threshold
+    )
+
+
 def grpo_loss_fn(
     logprobs: torch.Tensor,
     entropy: torch.Tensor,
@@ -1037,6 +1094,10 @@ def grpo_loss_fn(
     loss_mask = denominator_mask
     if "policy_version_mask" in input_data:
         loss_mask = loss_mask & input_data["policy_version_mask"].bool()
+    if m2_threshold is not None and _M2PO_MASK in input_data:
+        # The optimizer minibatch already selected these tokens before packing.
+        loss_mask = loss_mask & input_data[_M2PO_MASK]
+        m2_threshold = None
     if mopd_loss_config is not None and mopd_loss_config.rl_coefficient == 0:
         teacher_logp_sum = input_data.get("mopd_teacher_logp_sum")
         teacher_weight_sum = input_data.get("mopd_teacher_weight_sum")
