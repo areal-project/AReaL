@@ -1967,6 +1967,7 @@ class PPOTrainer:
             self.train_dataloader,
             tokenizer=self.tokenizer,
             processor=self.processor,
+            inference_engine=self.rollout,
         )
 
         if not is_single_controller():
