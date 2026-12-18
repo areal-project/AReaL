@@ -99,6 +99,7 @@ from areal.engine.fsdp_utils.attn_impl import (
     register_packed_sdpa,
 )
 from areal.engine.fsdp_utils.checkpoint import DCPState
+from areal.engine.fsdp_utils.gdn_packing import isolate_packed_gated_delta_net_conv
 from areal.engine.fsdp_utils.grad import fsdp2_clip_grad_norm
 from areal.engine.fsdp_utils.optimizer import AnyPrecisionAdamW, PerLayerOptimWrapper
 from areal.engine.fsdp_utils.parallel import ParallelHelper, parallelize_model
@@ -1316,6 +1317,10 @@ class FSDPEngine(TrainEngine):
             )
         if self.config.use_kernels:
             model.use_kernels = True
+        if is_qwen3_5_model(self.model_config.model_type):
+            # Packed micro-batches otherwise leak across samples through the
+            # GatedDeltaNet short conv.
+            isolate_packed_gated_delta_net_conv(model)
         self.logger.info(
             f"Model creation and loading time: {time.perf_counter() - tik:.2f}s"
         )
