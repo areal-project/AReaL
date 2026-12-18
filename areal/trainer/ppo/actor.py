@@ -34,7 +34,7 @@ from areal.trainer.ppo.advantage_algorithms import (
     _shape_advantages_with_process_weighting as _shape_advantages_with_process_weighting,
 )
 from areal.trainer.ppo.loss import ActorLoss
-from areal.trainer.ppo.loss_functions import mopd_loss
+from areal.trainer.ppo.loss_functions import mopd_loss, reference_kl_loss
 from areal.trainer.ppo.loss_functions import policy_loss as policy_token_loss
 from areal.trainer.ppo.loss_reduction import (
     PreparedLossStep,
@@ -201,6 +201,8 @@ class PPOActor:
         if self._mopd_loss_config is not None and self._mopd_loss_config != config:
             raise RuntimeError("MOPD loss configuration is already bound")
         if self.config.losses:
+            if config.rl_coefficient == 0:
+                self.actor_loss.bind_pure_mopd_rejection()
             self.actor_loss.bind_mopd_importance_cap(config.importance_ratio_cap)
         self._mopd_loss_config = config
 
@@ -767,6 +769,10 @@ class PPOActor:
                         sapo_tau_neg=self.config.sapo_tau_neg,
                         use_cispo_loss=self.config.use_cispo_loss,
                         use_decoupled_loss=self.config.use_decoupled_loss,
+                        use_kl_loss=self.config.use_kl_loss,
+                        kl_loss_coef=self.config.kl_loss_coef,
+                        kl_loss_type=self.config.kl_loss_type,
+                        kl_loss_clip=self.config.kl_loss_clip,
                         loss_step=loss_step,
                         mopd_loss_config=self._mopd_loss_config,
                     )
@@ -1014,6 +1020,10 @@ def grpo_loss_fn(
     sapo_tau_neg: float = 1.05,
     use_cispo_loss: bool = False,
     use_decoupled_loss: bool = False,
+    use_kl_loss: bool = False,
+    kl_loss_coef: float = 0.0,
+    kl_loss_type: str = "low_var_kl",
+    kl_loss_clip: float | None = 10.0,
     loss_step: PreparedLossStep | None = None,
     mopd_loss_config: MOPDLossConfig | None = None,
     vocab_min_logits: torch.Tensor | None = None,
@@ -1037,6 +1047,28 @@ def grpo_loss_fn(
     loss_mask = denominator_mask
     if "policy_version_mask" in input_data:
         loss_mask = loss_mask & input_data["policy_version_mask"].bool()
+
+    def finalize_loss(loss: torch.Tensor, kl_mask: torch.Tensor) -> torch.Tensor:
+        # Filtering changes the numerator only. Use the same reduction and
+        # microbatch weights for the actor loss and its explicit KL contribution.
+        mass = pg_reduction.normalizer()
+        if use_kl_loss:
+            token_kl = reference_kl_loss(
+                outputs={"logprobs": logprobs},
+                batch=input_data,
+                mask=kl_mask,
+                kl_loss_type=kl_loss_type,
+                kl_loss_clip=kl_loss_clip,
+            )
+            weighted_kl = kl_loss_coef * pg_reduction.aggregate(token_kl, kl_mask)
+            loss = loss + weighted_kl
+            stats_tracker.scalar(kl_loss_coef=kl_loss_coef)
+            stats_tracker.weighted_mean(
+                "weighted_explicit_kl_loss/avg", weighted_kl, mass
+            )
+        stats_tracker.weighted_mean("actor_loss/avg", loss, mass)
+        return loss
+
     if mopd_loss_config is not None and mopd_loss_config.rl_coefficient == 0:
         teacher_logp_sum = input_data.get("mopd_teacher_logp_sum")
         teacher_weight_sum = input_data.get("mopd_teacher_weight_sum")
@@ -1095,12 +1127,7 @@ def grpo_loss_fn(
             entropy=entropy.detach().float(),
             denominator="n_mopd_tokens",
         )
-        stats_tracker.weighted_mean(
-            "actor_loss/avg",
-            loss,
-            pg_reduction.normalizer(),
-        )
-        return loss
+        return finalize_loss(loss, loss_mask)
 
     old_logp = input_data["logprobs"]
     entropy = entropy.detach()
@@ -1129,7 +1156,7 @@ def grpo_loss_fn(
     # M2 and rejection narrow both numerators while the engine weight remains
     # the original valid-token count. Keep both objectives on that denominator.
     mopd_normalization_mask = denominator_mask
-    mopd_loss_mask = stat.get("behave_mask", loss_mask).bool()
+    retained_mask = stat.get("behave_mask", loss_mask).bool()
 
     teacher_logp = input_data.get("teacher_logp")
     rl_loss_weight = input_data.get("rl_loss_weight", 1.0)
@@ -1167,7 +1194,7 @@ def grpo_loss_fn(
             old_logprobs=behavior_logp,
             teacher_logp_sum=mopd_teacher_logp_sum,
             teacher_weight_sum=teacher_weight_sum,
-            loss_mask=mopd_loss_mask,
+            loss_mask=retained_mask,
             normalization_mask=mopd_normalization_mask,
         )
         rkl_stat = mopd_stats["reverse_kl"].float()
@@ -1188,13 +1215,6 @@ def grpo_loss_fn(
         rkl_penalty = rkl_penalty / denominator_mask.sum().clamp(min=1)
         loss = rl_loss_weight * loss + distill_loss_weight * rkl_penalty
         rkl_stat = log_ratio.detach() * loss_mask
-
-    # Match the engine's aggregation across microbatches and data-parallel ranks.
-    stats_tracker.weighted_mean(
-        "actor_loss/avg",
-        loss,
-        pg_reduction.normalizer(),
-    )
 
     # Log training statistics
     stats_tracker.denominator(
@@ -1316,7 +1336,9 @@ def grpo_loss_fn(
         compute_logp_mask=compute_logp_mask,
     )
 
-    return loss
+    # A retained token's importance weight can underflow to zero. It still
+    # contributes to reference KL even when behave_mask excludes it.
+    return finalize_loss(loss, stat.get("rejection_loss_mask", loss_mask))
 
 
 # =============================================================================
