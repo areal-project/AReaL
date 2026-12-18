@@ -16,6 +16,7 @@ import torch
 
 from areal.api import RolloutWorkflow
 from areal.api.env_api import EpisodeOutcome, ProxyEndpoint
+from areal.experimental.openai.finalization import EPISODE_TERMINAL_FILTERED
 from areal.infra import workflow_context
 from areal.infra.group_recovery import group_recovery_for
 from areal.utils import logging, stats_tracker
@@ -39,7 +40,11 @@ if TYPE_CHECKING:
     from ..types import InteractionWithTokenLogpReward
     from .proxy_gateway import CompletedSessionInfo
 
-from ..types import configure_r3_interactions
+from ..types import (
+    UNSCORED_EPISODE_BRANCH,
+    configure_r3_interactions,
+    resolve_interaction_rollout_reward,
+)
 
 logger = logging.getLogger("OpenAIProxyWorkflow")
 
@@ -549,10 +554,11 @@ class OpenAIProxyWorkflow(RolloutWorkflow):
     def _record_interaction_stats(
         interactions: dict[str, InteractionWithTokenLogpReward],
         *,
+        score: float | None,
         is_harness_error: bool = False,
         harness_outcome_code: str | None = None,
     ) -> None:
-        """Record terminal reward and turns in the last exported interaction.
+        """Record the logical rollout score and turns in the last exported interaction.
 
         Concat exports contain cumulative turns; individual exports describe
         only their final sequence. Episodes without usable exports are absent.
@@ -562,8 +568,8 @@ class OpenAIProxyWorkflow(RolloutWorkflow):
 
         interaction = interactions[next(reversed(interactions))]
         tracker = stats_tracker.get(workflow_context.stat_scope())
-        if interaction.reward is not None:
-            tracker.scalar(reward=interaction.reward)
+        if score is not None:
+            tracker.scalar(reward=score)
         if interaction.has_tensor_data:
             try:
                 turn_ids = interaction.to_tensor_dict().get("turn_ids")
@@ -607,7 +613,7 @@ class OpenAIProxyWorkflow(RolloutWorkflow):
             for completion_id, reward in rewards.items():
                 await proxy_client.set_reward(completion_id, reward)
         elif isinstance(rewards, float):
-            await proxy_client.set_last_reward(rewards)
+            await proxy_client.set_last_reward(rewards, final_task_reward=True)
         else:
             raise ValueError(f"Invalid reward type: {type(rewards)}")
 
@@ -679,6 +685,9 @@ class OpenAIProxyWorkflow(RolloutWorkflow):
             self._stamp_interaction_metadata(interactions, episode_metadata)
             self._record_interaction_stats(
                 interactions,
+                score=resolve_interaction_rollout_reward(
+                    list(interactions.values()), fallback_to_last=True
+                ),
                 is_harness_error=bool(episode_metadata.get("harness_failed"))
                 or episode_metadata.get("arena_status") == "HARNESS_FAILED",
                 harness_outcome_code=episode_metadata.get("harness_outcome_code"),
@@ -701,6 +710,7 @@ class OpenAIProxyWorkflow(RolloutWorkflow):
         agent_error: Exception | None = None
         episode_outcome: EpisodeOutcome | None = None
         rewards: float | dict[str, float] | None = None
+        task_reward_submitted = False
         async with proxy_client:
             # Run the user code.
             try:
@@ -723,6 +733,7 @@ class OpenAIProxyWorkflow(RolloutWorkflow):
                     episode_outcome is None or episode_outcome.status == "ok"
                 ):
                     await self._assign_rewards(proxy_client, rewards)
+                    task_reward_submitted = isinstance(rewards, float)
 
         invalid_tool_json = bool(getattr(proxy_client, "invalid_tool_json", False))
         model_execution_timeout = bool(
@@ -846,6 +857,9 @@ class OpenAIProxyWorkflow(RolloutWorkflow):
             or failure_disposition == "model_failure_zero"
             or (episode_outcome is not None and episode_outcome.status == "model_error")
         )
+        # Episode-level scoring is an agent opt-in, including a zero return.
+        episode_reward: float | None = None
+        export_kwargs = {}
         if recover_model_failure:
             logger.warning(
                 "Recovering model failure with reward 0: context_overflow=%s, "
@@ -862,7 +876,7 @@ class OpenAIProxyWorkflow(RolloutWorkflow):
                 invalid_tool_json=float(invalid_tool_json),
                 proxy_system_error=float(proxy_client.system_error),
             )
-            if proxy_client.interaction_count == 0:
+            if proxy_client.interaction_count == 0 and not task_reward_submitted:
                 self._record_episode_outcome_metrics(episode_outcome)
                 await self._call_agent_hook(
                     "persist_episode_result",
@@ -870,38 +884,34 @@ class OpenAIProxyWorkflow(RolloutWorkflow):
                     None,
                 )
                 return None
-            await proxy_client.set_last_reward(0.0)
+            if task_reward_submitted:
+                # The scalar was written before end_session reported the failure.
+                # A background request may now be the newest interaction.
+                export_kwargs["reset_task_reward"] = True
+            else:
+                await proxy_client.set_last_reward(0.0, final_task_reward=True)
+            episode_reward = await self._call_agent_hook(
+                "get_failure_reward_for_export",
+                data,
+                export_style=self.export_style,
+            )
         else:
             stats_tracker.get(workflow_context.stat_scope()).scalar(
                 context_overflow=0.0,
                 invalid_tool_json=0.0,
                 proxy_system_error=float(proxy_client.system_error),
             )
+            if agent_error is None and isinstance(rewards, float):
+                episode_reward = await self._call_agent_hook(
+                    "get_episode_reward_for_export",
+                    data,
+                    rewards,
+                    export_style=self.export_style,
+                )
 
-        # Request episode-return assignment while the proxy still owns the full
-        # parent graph. This is an explicit agent opt-in, never a scalar default.
-        export_kwargs = {}
-        if recover_model_failure:
-            episode_reward = await self._call_agent_hook(
-                "get_failure_reward_for_export",
-                data,
-                export_style=self.export_style,
-            )
-            if episode_reward is not None:
-                export_kwargs["episode_reward"] = episode_reward
-        elif (
-            agent_error is None
-            and not recover_model_failure
-            and isinstance(rewards, float)
-        ):
-            episode_reward = await self._call_agent_hook(
-                "get_episode_reward_for_export",
-                data,
-                rewards,
-                export_style=self.export_style,
-            )
-            if episode_reward is not None:
-                export_kwargs["episode_reward"] = episode_reward
+        if episode_reward is not None:
+            export_kwargs["episode_reward"] = episode_reward
+            if not recover_model_failure:
                 policy = await self._call_agent_hook(
                     "get_response_validation_policy_for_export",
                     data,
@@ -921,9 +931,16 @@ class OpenAIProxyWorkflow(RolloutWorkflow):
         )
         self._configure_r3_interactions(interactions)
 
-        if not interactions:
+        if not interactions or (
+            episode_reward is not None
+            and any(
+                leaf.metadata.get(EPISODE_TERMINAL_FILTERED)
+                for leaf in interactions.values()
+            )
+        ):
             logger.warning(
-                "Task %s exported no usable interactions; trajectory will be rejected.",
+                "Task %s exported no usable interactions or episode reward; "
+                "trajectory will be rejected.",
                 task_id,
             )
             self._record_episode_outcome_metrics(episode_outcome)
@@ -949,22 +966,29 @@ class OpenAIProxyWorkflow(RolloutWorkflow):
         episode_metadata["session_id"] = proxy_client.session_id
         self._stamp_interaction_metadata(interactions, episode_metadata)
 
-        # Record stats
-        last_id = list(interactions.keys())[-1]
-        if last_id:
-            last_reward = interactions[last_id].reward
-            await self._call_agent_hook(
-                "persist_episode_result",
-                data,
-                last_reward,
-            )
-            self._record_interaction_stats(
-                interactions,
-                is_harness_error=bool(episode_metadata.get("harness_failed"))
-                or episode_metadata.get("arena_status") == "HARNESS_FAILED",
-                harness_outcome_code=episode_metadata.get("harness_outcome_code"),
-            )
-            self._record_episode_outcome_metrics(episode_outcome)
-            self.record_episode_metrics(data, last_reward)
+        score = resolve_interaction_rollout_reward(
+            list(interactions.values()), fallback_to_last=True
+        )
+        await self._call_agent_hook("persist_episode_result", data, score)
+        self._record_interaction_stats(
+            interactions,
+            score=score,
+            is_harness_error=bool(episode_metadata.get("harness_failed"))
+            or episode_metadata.get("arena_status") == "HARNESS_FAILED",
+            harness_outcome_code=episode_metadata.get("harness_outcome_code"),
+        )
+        self._record_episode_outcome_metrics(episode_outcome)
+        self.record_episode_metrics(data, score)
+
+        if episode_reward is not None and not context.is_eval:
+            unscored = [leaf for leaf in interactions.values() if leaf.reward is None]
+            if unscored:
+                if context.sample_idx is None:
+                    logger.warning("Task %s has an unscored episode branch", task_id)
+                    return None
+                # The group consumes this local marker before converting rows to
+                # tensors. It still retains the observed score for pass@k.
+                for leaf in unscored:
+                    leaf.metadata[UNSCORED_EPISODE_BRANCH] = True
 
         return interactions
