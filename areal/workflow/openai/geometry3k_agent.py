@@ -13,6 +13,7 @@ from PIL.Image import Image as ImageObject
 
 from areal.api import AsyncRewardWrapper
 from areal.api.io_struct import detect_image_mime
+from areal.workflow.openai.sampling import chat_completion_kwargs
 
 
 def format_reward(predict_str: str) -> float:
@@ -110,13 +111,7 @@ class Geometry3KAgent:
     """Run a single OpenAI Chat Completions request on Geometry3K images."""
 
     def __init__(self, **kwargs: Any):
-        self.kwargs = kwargs.copy()
-        max_new_tokens = self.kwargs.pop("max_new_tokens", None)
-        self.kwargs.pop("max_turns", None)
-        if max_new_tokens is not None and "max_tokens" not in self.kwargs:
-            self.kwargs["max_tokens"] = max_new_tokens
-        else:
-            self.kwargs.pop("max_tokens", None)
+        self.kwargs = chat_completion_kwargs(**kwargs)
         self._reward_fn = AsyncRewardWrapper(geometry3k_reward_fn)
 
     async def run(self, data: dict[str, Any], **extra_kwargs: Any) -> float:

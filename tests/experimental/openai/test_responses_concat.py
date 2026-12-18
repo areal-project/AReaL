@@ -57,7 +57,10 @@ async def test_responses_output_roundtrip_links_parent_and_preserves_actions(
         base_url="http://test.invalid/v1",
     )
     try:
-        first = await client.responses.create(input=[message], max_output_tokens=8)
+        first = await client.responses.create(
+            input=[message], max_output_tokens=8, top_k=3
+        )
+        assert requests[0].gconfig.top_k == 3
         second = await client.responses.create(
             input=[message, *first.output, message], max_output_tokens=8
         )

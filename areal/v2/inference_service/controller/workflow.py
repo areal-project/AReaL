@@ -142,11 +142,9 @@ class InferenceServiceWorkflow(RolloutWorkflow):
             "drop_retry_orphans": self.drop_retry_orphans,
             "reward_normalization": self.reward_normalization,
             "discard_trajectory": discard_trajectory,
-            "is_eval": context.is_eval,
+            **context.export_options(),
             "min_usable_group_size": min_usable_group_size,
         }
-        if context.eval_suite is not None:
-            payload["eval_suite"] = context.eval_suite
         if export_session_ids is not None:
             payload["export_session_ids"] = export_session_ids
         data = await self._request_export(session, payload)
@@ -240,7 +238,7 @@ class InferenceServiceWorkflow(RolloutWorkflow):
                     if rewards:
                         step_rewards = {str(k): float(v) for k, v in rewards.items()}
                         final_reward = float(next(reversed(rewards.values())))
-                    elif context.is_eval and context.eval_suite is not None:
+                    elif context.score_responses:
                         # Response validation may still reject an unscored reply.
                         return session_id, None
                     else:
@@ -353,7 +351,7 @@ class InferenceServiceWorkflow(RolloutWorkflow):
             return None
 
         tracker = stats_tracker.get(workflow_context.stat_scope())
-        # Named suites report the retained scores after response validation.
+        # Prefer the retained scores after response validation.
         scores = traj.get("eval_scores", (reward for _, reward in completed))
         for score in scores:
             if score is not None:

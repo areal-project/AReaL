@@ -109,8 +109,8 @@ def _teacher(scheduler: _LocalRPCScheduler, engine_type: str = "rollout") -> Any
 
 def _trainer(teacher: Any, engine_type: str = "rollout") -> PPOTrainer:
     trainer = PPOTrainer.__new__(PPOTrainer)
+    trainer._validation_suites = []
     trainer.config = SimpleNamespace(
-        valid_dataset=None,
         scheduler=SimpleNamespace(type="local"),
         total_train_epochs=1,
         total_train_steps=None,

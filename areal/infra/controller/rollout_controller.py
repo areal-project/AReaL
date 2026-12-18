@@ -183,6 +183,7 @@ class _RemoteRolloutTaskInput:
     should_accept_kwargs: dict[str, Any] | None = None
     arena_stream_dataloader: ArenaStreamDataLoader | None = None
     eval_suite: str | None = None
+    collect_eval_scores: bool = False
 
 
 class RolloutController:
@@ -1354,6 +1355,7 @@ class RolloutController:
                     http_timeout=self.config.request_timeout,
                     is_eval=pending_task.is_eval,
                     eval_suite=pending_task.eval_suite,
+                    collect_eval_scores=pending_task.collect_eval_scores,
                     group_size=pending_task.group_size,
                     min_usable_group_size=pending_task.min_usable_group_size,
                     task_id=task_id,
@@ -1482,6 +1484,7 @@ class RolloutController:
         reward_normalization_use_std: bool = True,
         should_accept_kwargs: dict[str, Any] | None = None,
         eval_suite: str | None = None,
+        collect_eval_scores: bool = False,
     ) -> int:
         validate_rollout_group_sizes(group_size, min_usable_group_size)
 
@@ -1507,6 +1510,7 @@ class RolloutController:
             mopd_route=mopd_route,
             is_eval=is_eval,
             eval_suite=eval_suite,
+            collect_eval_scores=collect_eval_scores,
             group_size=group_size,
             min_usable_group_size=min_usable_group_size,
             proxy_addr=proxy_addr,

@@ -698,6 +698,7 @@ class TestRolloutControllerSubmitAndWait:
             workflow_kwargs={},
             is_eval=True,
             eval_suite="math500",
+            collect_eval_scores=True,
             group_size=4,
         )
         controller.wait(count=1, timeout=5.0)
@@ -707,6 +708,7 @@ class TestRolloutControllerSubmitAndWait:
         submit_kwargs = submit_calls[0][3]
         assert "is_eval" in submit_kwargs and submit_kwargs["is_eval"] is True
         assert submit_kwargs["eval_suite"] == "math500"
+        assert submit_kwargs["collect_eval_scores"] is True
         assert "group_size" in submit_kwargs and submit_kwargs["group_size"] == 4
 
         controller.destroy()

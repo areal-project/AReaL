@@ -28,10 +28,8 @@ from areal.experimental.openai.anthropic import (
 from areal.experimental.openai.client import ArealOpenAI
 from areal.experimental.openai.types import (
     InteractionWithTokenLogpReward,
-    concat_string_interactions,
-    concat_tensor_interactions,
+    concat_interactions,
     configure_r3_interactions,
-    interaction_eval_scores,
     normalize_group_rewards,
 )
 from areal.infra.rpc.guard.data_blueprint import (
@@ -66,7 +64,7 @@ from areal.v2.inference_service.vllm.bridge import VLLMBridgeBackend
 
 logger = logging.getLogger("InferenceDataProxy")
 
-_INLINE_TRAJECTORY_FIELDS = frozenset(("rewards", "original_rewards"))
+_INLINE_TRAJECTORY_FIELDS = frozenset(("rewards", "original_rewards", "eval_scores"))
 
 
 def _remotize_trajectory(traj: dict[str, Any], node_addr: str) -> dict[str, Any]:
@@ -930,7 +928,6 @@ def create_app(config: DataProxyConfig) -> FastAPI:
                 status_code=400,
                 detail="session_ids must be a non-empty list",
             )
-        named_eval = body.is_eval and body.eval_suite is not None
         export_session_ids = (
             body.session_ids
             if body.export_session_ids is None
@@ -982,12 +979,12 @@ def create_app(config: DataProxyConfig) -> FastAPI:
                     continue
                 try:
                     _, interactions = session.export_trajectory(
-                        discount=None if named_eval else body.discount,
+                        discount=body.reward_discount,
                         style=body.style,
                         trajectory_id=body.trajectory_id,
                         drop_retry_orphans=body.drop_retry_orphans,
                         include_unscored=(
-                            named_eval
+                            body.score_responses
                             and body.remove_session
                             and not body.discard_trajectory
                         ),
@@ -1034,7 +1031,7 @@ def create_app(config: DataProxyConfig) -> FastAPI:
                             export_session_ids, grouped_interactions, strict=True
                         )
                     ]
-                # Only named evaluation can use scores from a partial PRM group.
+                # Per-answer evaluation can retain a partial PRM group.
                 grouped_interactions = []
                 for task in tasks:
                     result = task.result()
@@ -1045,7 +1042,7 @@ def create_app(config: DataProxyConfig) -> FastAPI:
                     # Match v1: successfully scored sessions contribute metrics
                     # even if a different member later rejects the whole group.
                     prm_stats.extend(session_stats)
-                if not named_eval and len(grouped_interactions) != len(tasks):
+                if not body.score_responses and len(grouped_interactions) != len(tasks):
                     grouped_interactions = []
 
             usable_interactions = [
@@ -1086,7 +1083,7 @@ def create_app(config: DataProxyConfig) -> FastAPI:
                 last_interaction = interactions[next(reversed(interactions))]
                 for interaction in interactions.values():
                     interaction.rollout_index = rollout_index
-                    if not named_eval:
+                    if not body.score_responses:
                         interaction.rollout_reward = last_interaction.reward
                 merged.update(interactions)
 
@@ -1096,15 +1093,13 @@ def create_app(config: DataProxyConfig) -> FastAPI:
                 topk=config.r3_topk,
             )
 
-            if not merged:
-                traj = {}
-            elif all(v.has_tensor_data for v in merged.values()):
-                traj = concat_tensor_interactions(merged)
-                traj = _remotize_trajectory(traj, node_addr=config.serving_addr)
-            else:
-                traj = concat_string_interactions(merged)
-            if named_eval and merged:
-                traj["eval_scores"] = interaction_eval_scores(merged)
+            traj = {}
+            if merged:
+                traj = concat_interactions(
+                    merged, collect_eval_scores=body.score_responses
+                )
+                if "input_ids" in traj:
+                    traj = _remotize_trajectory(traj, node_addr=config.serving_addr)
 
             serialized = serialize_value(traj)
             if prm_stats is not None:

@@ -11,7 +11,7 @@ from dataclasses import MISSING as dataclass_missing
 from dataclasses import asdict, dataclass, field, fields
 from enum import Enum
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, ClassVar, Literal, Self, TypeGuard, TypeVar
+from typing import TYPE_CHECKING, Any, ClassVar, Literal, TypeVar
 
 import uvloop
 import yaml
@@ -4293,25 +4293,6 @@ class ValidDatasetConfig(_DatasetConfig):
         default=False, metadata={"help": "Drop the last incomplete batch"}
     )
 
-    @classmethod
-    def _from_input(cls, value: Any) -> Self:
-        """Accept Python inputs as well as dataclasses already parsed by OmegaConf."""
-        if isinstance(value, cls):
-            return value
-        if isinstance(value, ValidDatasetConfig):
-            return cls(**vars(value))
-        if isinstance(value, Mapping):
-            return OmegaConf.to_object(OmegaConf.merge(cls, value))
-        raise ValueError("Expected a dataset configuration under valid_dataset")
-
-
-def _is_named_validation(value: Any) -> TypeGuard[Mapping[str, Any]]:
-    return (
-        isinstance(value, Mapping)
-        and bool(value)
-        and not any(f.name in value for f in fields(ValidDatasetConfig))
-    )
-
 
 def _eval_field(help_text: str, default: Any = None) -> Any:
     return field(default=default, metadata={"help": help_text})
@@ -4340,8 +4321,8 @@ class ValidationSuiteConfig(ValidDatasetConfig):
 
     def __post_init__(self) -> None:
         super().__post_init__()
-        if not self.sources and (not self.path or not self.path.strip()):
-            raise ValueError("validation suite needs a nonempty path or sources")
+        if self.path is not None and not self.path.strip():
+            raise ValueError("validation suite path must be nonempty")
         if self.n_samples is not None and self.n_samples < 1:
             raise ValueError("validation suite n_samples must be positive")
         if self.temperature is not None and not 0 <= self.temperature < math.inf:
@@ -4354,6 +4335,39 @@ class ValidationSuiteConfig(ValidDatasetConfig):
             raise ValueError("validation suite top_k must be positive or -1")
         if self.max_new_tokens is not None and self.max_new_tokens < 1:
             raise ValueError("validation suite max_new_tokens must be positive")
+
+
+@dataclass
+class RLValidDatasetConfig(ValidDatasetConfig):
+    """PPO and GRPO validation data, either a single dataset or named suites."""
+
+    suites: dict[str, ValidationSuiteConfig] = field(
+        default_factory=dict,
+        metadata={
+            "help": "Named benchmarks, e.g. `valid_dataset.suites.aime24.n_samples`. "
+            "Each entry uses [ValidationSuiteConfig](section-validation-suite). "
+            "Mutually exclusive with path, type and sources."
+        },
+    )
+
+    def __post_init__(self) -> None:
+        super().__post_init__()
+        if self.suites and (
+            self.path is not None or self.type is not None or self.sources
+        ):
+            raise ValueError(
+                "valid_dataset.suites cannot be combined with path, type or sources"
+            )
+        for name in self.suites:
+            if (
+                not isinstance(name, str)
+                or not name
+                or name != name.strip()
+                or "/" in name
+            ):
+                raise ValueError(
+                    f"Invalid validation suite name {name!r}. Use a nonempty metric name without slashes or surrounding whitespace."
+                )
 
 
 @dataclass
@@ -4752,14 +4766,6 @@ class MOPDConfig:
                 )
 
 
-if TYPE_CHECKING:
-    _RLValidDataset = ValidDatasetConfig | dict[str, ValidationSuiteConfig]
-else:
-    # OmegaConf cannot represent a union of containers. to_structured_cfg
-    # selects the matching schema before merging the user configuration.
-    _RLValidDataset = Any
-
-
 @dataclass
 class PPOConfig(BaseExperimentConfig):
     """Configuration for Proximal Policy Optimization (PPO) reinforcement learning experiments."""
@@ -4801,8 +4807,8 @@ class PPOConfig(BaseExperimentConfig):
         },
     )
 
-    valid_dataset: _RLValidDataset | None = _eval_field(
-        "One validation dataset or a mapping of benchmark names to datasets."
+    valid_dataset: RLValidDatasetConfig | None = _eval_field(
+        "Use valid_dataset.path or valid_dataset.sources for one dataset, or valid_dataset.suites for named benchmarks."
     )
     log_passrate: bool = _eval_field(
         "Report pass@k on named validation datasets. A reward of 1 counts as correct.",
@@ -4811,22 +4817,16 @@ class PPOConfig(BaseExperimentConfig):
 
     def __post_init__(self):
         """Validate the eval generation config."""
-        if _is_named_validation(self.valid_dataset):
-            suites: dict[str, ValidationSuiteConfig] = {}
-            for name, entry in self.valid_dataset.items():
-                if (
-                    not isinstance(name, str)
-                    or not name
-                    or name != name.strip()
-                    or "/" in name
-                ):
-                    raise ValueError(
-                        f"Invalid validation suite name {name!r}. Use a nonempty metric name without slashes or surrounding whitespace."
-                    )
-                suites[name] = ValidationSuiteConfig._from_input(entry)
-            self.valid_dataset = suites
-        elif self.valid_dataset is not None:
-            self.valid_dataset = ValidDatasetConfig._from_input(self.valid_dataset)
+        # Python callers can pass a mapping or an existing single dataset config.
+        if isinstance(self.valid_dataset, Mapping):
+            data = OmegaConf.to_container(OmegaConf.create(self.valid_dataset))
+            self.valid_dataset = OmegaConf.to_object(
+                OmegaConf.merge(RLValidDatasetConfig, data)
+            )
+        elif self.valid_dataset is not None and not isinstance(
+            self.valid_dataset, ValidDatasetConfig
+        ):
+            raise ValueError("Expected a dataset configuration under valid_dataset")
         if self.teacher is not None and self.mopd is not None:
             raise ValueError("teacher and mopd cannot be configured at the same time")
         if self.mopd is not None:
@@ -4925,9 +4925,14 @@ class PPOConfig(BaseExperimentConfig):
 
         assert self.mopd is not None
         self._validate_mopd_dataset_sources("train_dataset", self.train_dataset)
-        if isinstance(self.valid_dataset, dict):
-            for name, suite in self.valid_dataset.items():
-                self._validate_mopd_dataset_sources(f"valid_dataset.{name}", suite)
+        if (
+            isinstance(self.valid_dataset, RLValidDatasetConfig)
+            and self.valid_dataset.suites
+        ):
+            for name, suite in self.valid_dataset.suites.items():
+                self._validate_mopd_dataset_sources(
+                    f"valid_dataset.suites.{name}", suite
+                )
         elif self.valid_dataset is not None:
             self._validate_mopd_dataset_sources("valid_dataset", self.valid_dataset)
         if self.mopd.loss.distillation_coefficient == 0:
@@ -5102,16 +5107,6 @@ def to_structured_cfg(cfg, config_cls):
     # Merge with the default configuration.
     # The yaml and commandline can omit some default values defined in python dataclasses.
     default_cfg = OmegaConf.structured(config_cls)
-    if (
-        isinstance(config_cls, type)
-        and issubclass(config_cls, PPOConfig)
-        and cfg.get("valid_dataset") is not None
-    ):
-        default_cfg.valid_dataset = (
-            DictConfig({}, key_type=str, element_type=ValidationSuiteConfig)
-            if _is_named_validation(cfg["valid_dataset"])
-            else OmegaConf.structured(ValidDatasetConfig)
-        )
     cfg = OmegaConf.merge(default_cfg, cfg)
     return cfg
 

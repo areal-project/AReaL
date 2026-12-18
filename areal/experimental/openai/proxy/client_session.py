@@ -176,6 +176,7 @@ class OpenAIProxyClient:
         episode_reward: float | None = None,
         response_validation_policy: ResponseValidationPolicy = "final_response",
         eval_suite: str | None = None,
+        collect_eval_scores: bool = False,
     ) -> dict[str, InteractionWithTokenLogpReward]:
         """Export interactions for this session via HTTP.
 
@@ -210,7 +211,9 @@ class OpenAIProxyClient:
             Explicitly allow an empty final response for externally scored
             artifacts. Requires a concat episode reward and no PRM runner.
         eval_suite : str, optional
-            Named validation suite for scoring and process-reward metrics.
+            Named validation suite for process-reward metrics.
+        collect_eval_scores : bool, optional
+            Preserve raw response scores, including missing ones, for evaluation.
 
         Returns
         -------
@@ -238,6 +241,8 @@ class OpenAIProxyClient:
         }
         if eval_suite is not None:
             payload["eval_suite"] = eval_suite
+        if collect_eval_scores:
+            payload["collect_eval_scores"] = True
         if episode_reward is not None:
             payload["episode_reward"] = episode_reward
         if response_validation_policy != "final_response":

@@ -76,6 +76,7 @@ def categorize_dataclasses(
     dataset_configs = [
         "TrainDatasetConfig",
         "ValidDatasetConfig",
+        "RLValidDatasetConfig",
         "ValidationSuiteConfig",
     ]
     system_configs = [
@@ -277,16 +278,6 @@ def generate_config_section(
             "-",
         )
 
-        # to_structured_cfg selects the schema dynamically for PPO and GRPO.
-        if field_name == "valid_dataset" and issubclass(
-            config_class, cli_args_module.PPOConfig
-        ):
-            field_type = "`ValidDatasetConfig` &#124; `dict[str, ValidationSuiteConfig]` &#124; None"
-            help_text = (
-                "Use [one dataset](section-valid-dataset) (`valid_dataset.path`) "
-                "or [named datasets](section-validation-suite) (`valid_dataset.aime24.path`)."
-            )
-
         # Get choices if available
         choices = field.metadata.get("choices")
         if choices:
@@ -374,29 +365,10 @@ python3 train.py --config path/to/config.yaml actor.lr=1e-4 seed=42
 
     doc += "---\n\n"
 
-    descriptions = {
-        "ValidationSuiteConfig": (
-            """在 `valid_dataset` 下按名称分组。每组沿用[单集字段](section-valid-dataset)，
-也可单独设置 `valid_dataset.aime24.n_samples` 等采样参数。
-
-用 `path` 和 `type` 或 `sources` 指定数据源。全局 `batch_size` 须能被数据并行度整除。
-顶层 `log_passrate: true` 开启 `pass@k`。详见 [YAML 示例](tutorial/eval.md)。"""
-            if lang == "zh"
-            else """Group [dataset fields](section-valid-dataset) by name under `valid_dataset`.
-Override sampling per benchmark with keys such as `valid_dataset.aime24.n_samples`.
-
-Use `path` and `type` together or specify `sources`. Each global `batch_size` must be
-divisible by the data parallel world size. Set `log_passrate: true` at the top level
-for `pass@k`. See the [YAML examples](tutorial/eval.md)."""
-        )
-    }
-
     # Generate documentation sections automatically
     for category_name, class_list in categories.items():
         for class_name, cls in class_list:
-            doc += generate_config_section(
-                cls, all_dataclasses, description=descriptions.get(class_name, "")
-            )
+            doc += generate_config_section(cls, all_dataclasses)
 
     return doc
 

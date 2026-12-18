@@ -43,9 +43,7 @@ from areal.v2.inference_service.router.client import backend_session
 from areal.v2.inference_service.router.backend import RoutingError
 from areal.experimental.openai.types import (
     InteractionWithTokenLogpReward,
-    concat_string_interactions,
-    concat_tensor_interactions,
-    interaction_eval_scores,
+    concat_interactions,
 )
 from areal.utils import logging, perf_tracer, stats_tracker
 from areal.infra.utils.concurrent import get_executor
@@ -257,6 +255,7 @@ class _RolloutTaskInput:
     should_accept_fn: Callable[[dict[str, Any]], bool] | None = None
     is_eval: bool = False
     eval_suite: str | None = None
+    collect_eval_scores: bool = False
 
 
 @dataclass(frozen=True)
@@ -1411,11 +1410,13 @@ class WorkflowExecutor:
             perf_tracer.set_task_id(task_id)
 
             # Set workflow execution context
-            workflow_context.set(
-                WorkflowContext(
-                    is_eval=pending_task.is_eval, task_id=task_id, eval_suite=suite
-                )
+            context = WorkflowContext(
+                is_eval=pending_task.is_eval,
+                task_id=task_id,
+                eval_suite=suite,
+                collect_eval_scores=pending_task.collect_eval_scores,
             )
+            workflow_context.set(context)
 
             manager = self.staleness_manager
             traj: dict[str, Any] | None = None
@@ -1473,21 +1474,12 @@ class WorkflowExecutor:
                         trajectory_metadata = [
                             dict(v.metadata or {}) for v in traj.values()
                         ]
-                    scores = None
-                    if suite is not None:
-                        try:
-                            scores = interaction_eval_scores(traj)
-                        except (TypeError, ValueError) as exc:
-                            raise WorkflowContractError(str(exc)) from exc
-                    if all(v.has_tensor_data for v in traj.values()):
-                        try:
-                            traj = concat_tensor_interactions(traj)
-                        except (TypeError, ValueError) as exc:
-                            raise WorkflowContractError(str(exc)) from exc
-                    else:
-                        traj = concat_string_interactions(traj)
-                    if scores is not None:
-                        traj["eval_scores"] = scores
+                    try:
+                        traj = concat_interactions(
+                            traj, collect_eval_scores=context.score_responses
+                        )
+                    except (TypeError, ValueError) as exc:
+                        raise WorkflowContractError(str(exc)) from exc
 
                 assert traj is None or isinstance(traj, dict), traj
                 if traj is not None and "input_ids" in traj:
@@ -1630,6 +1622,7 @@ class WorkflowExecutor:
         is_eval: bool = False,
         callback_addr: str | None = None,
         eval_suite: str | None = None,
+        collect_eval_scores: bool = False,
     ) -> int:
         """Submit a rollout request to the workflow executor.
 
@@ -1648,6 +1641,7 @@ class WorkflowExecutor:
             task_id=task_id,
             is_eval=is_eval,
             eval_suite=eval_suite,
+            collect_eval_scores=collect_eval_scores,
         )
 
         # Delegate to dispatcher

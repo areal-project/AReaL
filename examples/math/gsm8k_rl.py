@@ -1,7 +1,7 @@
 import sys
 
 from areal import PPOTrainer
-from areal.api.cli_args import GRPOConfig, ValidDatasetConfig, load_expr_config
+from areal.api.cli_args import GRPOConfig, load_expr_config
 from areal.dataset import get_custom_dataset
 from areal.utils.hf_utils import load_hf_tokenizer
 
@@ -16,7 +16,7 @@ def main(args):
         tokenizer=tokenizer,
     )
     valid_dataset = None
-    if isinstance(config.valid_dataset, ValidDatasetConfig):
+    if config.valid_dataset is not None and not config.valid_dataset.suites:
         valid_dataset = get_custom_dataset(
             split="test",
             dataset_config=config.valid_dataset,

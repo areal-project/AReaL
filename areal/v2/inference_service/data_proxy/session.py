@@ -16,7 +16,7 @@ from typing import Any
 from pydantic import BaseModel
 
 from areal.experimental.openai.cache import InteractionCache, PrefixMatcher
-from areal.experimental.openai.finalization import finalize_interactions
+from areal.experimental.openai.finalization import ExportOptions, finalize_interactions
 from areal.experimental.openai.types import InteractionWithTokenLogpReward
 from areal.infra.processor_cache import ProcessorCacheRegistry, ProcessorCallCache
 from areal.reward.prm.export import PRMExportStats
@@ -66,7 +66,7 @@ class SetRewardRequest(BaseModel):
     model: str | None = None
 
 
-class ExportTrajectoriesRequest(BaseModel):
+class ExportTrajectoriesRequest(ExportOptions):
     """Request to export trajectories for one or more sessions.
 
     ``session_ids`` owns cleanup for the whole group. ``export_session_ids`` may
@@ -80,14 +80,9 @@ class ExportTrajectoriesRequest(BaseModel):
     min_usable_group_size: int = 1
     group_id: str | None = None
     trajectory_id: int | None = None
-    discount: float = 1.0
-    style: str = "individual"
     remove_session: bool = True
-    drop_retry_orphans: bool = False
     reward_normalization: bool = False
     discard_trajectory: bool = False
-    is_eval: bool = False
-    eval_suite: str | None = None
 
 
 class ExportTrajectoriesResponse(BaseModel):

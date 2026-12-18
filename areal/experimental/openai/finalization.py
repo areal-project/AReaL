@@ -6,12 +6,33 @@ from collections.abc import Callable
 from typing import Literal
 
 import torch
+from pydantic import BaseModel
 
 from areal.experimental.openai.cache import InteractionCache
 from areal.experimental.openai.types import InteractionWithTokenLogpReward
 
 ResponseValidator = Callable[[InteractionWithTokenLogpReward], str | None]
 ResponseValidationPolicy = Literal["final_response", "artifact_reward"]
+
+
+class ExportOptions(BaseModel):
+    """Common proxy export policy. Training and legacy evaluation use discounted rewards."""
+
+    discount: float = 1.0
+    style: str = "individual"
+    drop_retry_orphans: bool = False
+    is_eval: bool = False
+    eval_suite: str | None = None
+    collect_eval_scores: bool = False
+
+    @property
+    def score_responses(self) -> bool:
+        return self.is_eval and self.collect_eval_scores
+
+    @property
+    def reward_discount(self) -> float | None:
+        # Discounting would replace an unscored answer with a zero.
+        return None if self.score_responses else self.discount
 
 
 def final_response_error(interaction: InteractionWithTokenLogpReward) -> str | None:

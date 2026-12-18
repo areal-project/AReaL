@@ -1881,6 +1881,7 @@ class AsyncResponsesWithReward(BaseAsyncResponses):
             max_new_tokens = 512  # Default value
             logger.warning("max_output_tokens not specified, defaulting to 512.")
 
+        top_k = kwargs.get("top_k")
         stop = kwargs.get("stop", None)
         if stop is not None and self.chat_template_type == "concat":
             logger.warning(
@@ -1901,6 +1902,7 @@ class AsyncResponsesWithReward(BaseAsyncResponses):
                 engine_max_tokens=self.engine_max_tokens,
             ),
             top_p=top_p_val,
+            top_k=int(top_k) if top_k is not None else GenerationHyperparameters.top_k,
             stop=stop,
             greedy=temp == 0,
             frequency_penalty=frequency_penalty,

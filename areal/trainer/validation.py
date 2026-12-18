@@ -2,11 +2,13 @@
 
 """Prepare evaluation prompts and sampling arguments and count logical rollouts."""
 
+from __future__ import annotations
+
 import math
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from itertools import accumulate
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import torch
 import torch.distributed as dist
@@ -15,22 +17,78 @@ from areal.api import WorkflowLike
 from areal.api.cli_args import (
     GenerationHyperparameters,
     InferenceEngineConfig,
+    RLValidDatasetConfig,
     TrainDatasetConfig,
     ValidationSuiteConfig,
+    ValidDatasetConfig,
 )
-from areal.infra.rpc.rtensor import RTensor, clear_fetch_buffer
+from areal.dataset.mopd import is_remote_dataset
+from areal.infra.rpc.rtensor import RTensor
 from areal.utils.data import RolloutGroup
+
+if TYPE_CHECKING:
+    from datasets import Dataset
+    from torchdata.stateful_dataloader import StatefulDataLoader
+
+
+@dataclass
+class EvaluationSuite:
+    """All inputs to one evaluation loop. Single-dataset evaluation has no name."""
+
+    name: str | None
+    loader: StatefulDataLoader
+    n_samples: int
+    config: ValidationSuiteConfig | None = None
+    workflow: WorkflowLike | None = None
+    kwargs: dict[str, Any] | None = None
+
+
+def validation_datasets(
+    config: ValidDatasetConfig | None,
+    supplied: Dataset | Mapping[str, Dataset] | None,
+) -> list[tuple[str | None, ValidDatasetConfig, Dataset | None]]:
+    """Match datasets to their configs. Only named suites allow automatic loading."""
+    if not isinstance(config, RLValidDatasetConfig) or not config.suites:
+        if isinstance(supplied, Mapping):
+            raise ValueError("A dataset mapping requires valid_dataset.suites")
+        return [] if config is None or supplied is None else [(None, config, supplied)]
+
+    if supplied is None:
+        supplied = {}
+    if not isinstance(supplied, Mapping):
+        raise ValueError("valid_dataset.suites requires a mapping of names to datasets")
+    unknown = supplied.keys() - config.suites.keys()
+    if unknown:
+        raise ValueError(f"Unknown validation suite names: {sorted(unknown)}")
+    for name, suite in config.suites.items():
+        if name in supplied:
+            if supplied[name] is None:
+                raise ValueError(f"Expected a dataset for validation suite {name!r}")
+        elif not suite.sources and not (suite.path and suite.type):
+            raise ValueError(
+                f"Validation suite {name!r} needs a supplied dataset, path and type, or sources"
+            )
+    return [(name, suite, supplied.get(name)) for name, suite in config.suites.items()]
 
 
 def validate_shared_data_service(
-    suites: dict[str, ValidationSuiteConfig],
+    datasets: list[tuple[str | None, ValidDatasetConfig, Dataset | None]],
     remote_train: TrainDatasetConfig | None,
 ) -> None:
     """Check worker and gateway settings before starting the shared data service."""
-    shared: TrainDatasetConfig | ValidationSuiteConfig | None = remote_train
+    shared: TrainDatasetConfig | ValidDatasetConfig | None = remote_train
     owner = "train_dataset"
-    for name, suite in suites.items():
-        if suite.scheduling_spec is None:
+    for name, suite, dataset in datasets:
+        if name is None:
+            continue  # Preserve single-dataset registration behavior.
+        if dataset is not None:
+            if not is_remote_dataset(dataset):
+                continue
+            if suite.scheduling_spec is None:
+                raise ValueError(
+                    f"Remote validation suite {name!r} needs a scheduling_spec"
+                )
+        elif suite.scheduling_spec is None:
             continue
         if shared is None:
             shared = suite
@@ -54,14 +112,15 @@ def validate_shared_data_service(
             )
 
 
-def suite_input(suite: ValidationSuiteConfig, item: dict[str, Any]) -> dict[str, Any]:
+def suite_input(
+    suite: ValidationSuiteConfig | None, item: dict[str, Any]
+) -> dict[str, Any]:
     """Expose selected columns to evaluation workflows without mutating the dataset."""
-    if suite.input_key is None and suite.label_key is None:
+    if suite is None or (suite.input_key is None and suite.label_key is None):
         return item
     data = item.copy()
     if suite.input_key is not None:
         prompt = item[suite.input_key]
-        data.pop("messages_chat", None)  # MathAgent prefers it over messages.
         data["messages"] = (
             [{"role": "user", "content": prompt}] if isinstance(prompt, str) else prompt
         )
@@ -99,16 +158,7 @@ def suite_workflow_kwargs(
         kwargs["gconfig"] = gconfig.new(**sampling)
         return kwargs
 
-    kwargs.update(sampling)
-    if suite.max_new_tokens is not None:
-        kwargs.pop("max_tokens", None)
-        kwargs["max_completion_tokens"] = kwargs.pop("max_new_tokens")
-    if suite.top_k is not None:
-        kwargs["extra_body"] = {
-            **(kwargs.get("extra_body") or {}),
-            "top_k": kwargs.pop("top_k"),
-        }
-    return kwargs
+    return kwargs | sampling
 
 
 def validate_suite_sampling(
@@ -140,12 +190,49 @@ def validate_suite_sampling(
         needs_proxy
         and rollout.agent is not None
         and rollout.agent.chat_template_type == "concat"
-        and (kwargs.get("stop") or kwargs.get("stop_sequences"))
+        and kwargs.get("stop", kwargs.get("stop_sequences"))
     ):
         raise ValueError(
             f"Validation suite {name!r} cannot use stop strings with "
             "rollout.agent.chat_template_type='concat'."
         )
+
+
+def evaluation_scores(
+    results: list[dict[str, Any] | None],
+) -> list[Sequence[float | None]]:
+    """Fetch native rewards together while the collection loop owns the batches."""
+    rows = RTensor.localize(
+        [
+            result.get("rewards") if result and "eval_scores" not in result else None
+            for result in results
+        ]
+    )
+    return [
+        _prompt_scores(result, rewards)
+        for result, rewards in zip(results, rows, strict=True)
+    ]
+
+
+def _prompt_scores(
+    result: dict[str, Any] | None, rewards: torch.Tensor | None
+) -> Sequence[float | None]:
+    if not result:
+        return ()
+    if "eval_scores" in result:
+        return result["eval_scores"]
+    group: RolloutGroup | None = result.get("rollout_group")
+    if group is None:
+        return ()
+    if rewards is None:
+        return group.rewards
+    group = group.validate_rows(len(rewards))
+    # One multi-turn answer can occupy multiple training rows.
+    row_scores = rewards.detach().cpu().tolist()
+    return [
+        ref if ref is not None else row_scores[end - 1]
+        for ref, end in zip(group.rewards, accumulate(group.row_counts), strict=True)
+    ]
 
 
 @dataclass
@@ -158,50 +245,16 @@ class ValidationTotals:
     passed: int = 0
     incomplete: int = 0
 
-    def add(self, results: list[dict[str, Any] | None]) -> None:
-        self.prompts += len(results)
-        # Only tensor workflows without interaction scores need row rewards.
-        rows = [
-            result.get("rewards") if result and "eval_scores" not in result else None
-            for result in results
-        ]
-        try:
-            local_rows = RTensor.localize(rows)
-            for result, rewards in zip(results, local_rows, strict=True):
-                scores = [
-                    score
-                    for score in self._scores(result, rewards)
-                    if score is not None and math.isfinite(score)
-                ]
-                self.incomplete += int(len(scores) != self.k)
-                self.samples += len(scores)
-                self.reward_sum += sum(scores)
-                if self.log_passrate:
-                    self.passed += int(1.0 in scores)
-        finally:
-            clear_fetch_buffer(r.shard.shard_id for r in rows if isinstance(r, RTensor))
-
-    @staticmethod
-    def _scores(
-        result: dict[str, Any] | None, rewards: torch.Tensor | None
-    ) -> Sequence[float | None]:
-        if not result:
-            return ()
-        if "eval_scores" in result:
-            return result["eval_scores"]
-        group: RolloutGroup | None = result.get("rollout_group")
-        if group is None:
-            return ()
-        if rewards is None:
-            return group.rewards
-        group = group.validate_rows(len(rewards))
-        # A logical multi-turn answer can occupy several training rows.
-        row_scores = rewards.detach().cpu().tolist()
-        ends = accumulate(group.row_counts)
-        return [
-            ref if ref is not None else row_scores[end - 1]
-            for ref, end in zip(group.rewards, ends, strict=True)
-        ]
+    def add(self, prompts: Sequence[Sequence[float | None]]) -> None:
+        """Count each prompt once, keeping missing scores distinct from zero."""
+        for prompt in prompts:
+            scores = [s for s in prompt if s is not None and math.isfinite(s)]
+            self.prompts += 1
+            self.incomplete += int(len(scores) != self.k)
+            self.samples += len(scores)
+            self.reward_sum += sum(scores)
+            if self.log_passrate:
+                self.passed += int(1.0 in scores)
 
     def metrics(
         self, *, reduce_group: dist.ProcessGroup | None = None

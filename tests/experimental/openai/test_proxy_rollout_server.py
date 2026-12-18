@@ -2257,6 +2257,7 @@ class TestExportTrajectories:
         is_eval: bool,
         suite: str | None,
         style: str,
+        collect: bool,
     ) -> tuple[dict[str, float | None], dict]:
         """Round-trip a finished session through the proxy client and server."""
         session = SessionData(session_id="task")
@@ -2287,27 +2288,36 @@ class TestExportTrajectories:
             )
             client.session_id = session.session_id
             exported = await client.export_interactions(
-                style=style, is_eval=is_eval, eval_suite=suite
+                style=style,
+                is_eval=is_eval,
+                eval_suite=suite,
+                collect_eval_scores=collect,
             )
         scores = {key: turn.reward for key, turn in exported.items()}
         return scores, transport.post.call_args.kwargs["json"]
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
-        "is_eval,suite,style,unscored_reward",
+        "is_eval,suite,collect,style,unscored_reward",
         [
-            (False, None, "individual", 0.0),
-            (True, None, "individual", 0.0),
-            (True, "math", "individual", None),
-            (True, "math", "concat", None),
+            (False, None, False, "individual", 0.0),
+            (True, None, False, "individual", 0.0),
+            (True, "math", False, "individual", 0.0),
+            (True, None, True, "individual", None),
+            (True, "math", True, "individual", None),
+            (True, "math", True, "concat", None),
         ],
     )
     async def test_client_exports_rewards_by_mode(
-        self, is_eval, suite, style, unscored_reward
+        self, is_eval, suite, collect, style, unscored_reward
     ):
         """Only discounted exports fill an unscored response with zero."""
         scores, payload = await self._export_rewards(
-            {"wrong": 0.0, "unscored": None}, is_eval=is_eval, suite=suite, style=style
+            {"wrong": 0.0, "unscored": None},
+            is_eval=is_eval,
+            suite=suite,
+            style=style,
+            collect=collect,
         )
         assert scores == {"wrong": 0.0, "unscored": unscored_reward}
         assert payload["is_eval"] is is_eval
@@ -2335,7 +2345,7 @@ class TestExportTrajectories:
         monkeypatch.setattr(stats_tracker, "TRACKERS", {})
         for suite, rewards in [("math", {"correct": 1.0}), ("qa", {"unscored": None})]:
             scores, _ = await self._export_rewards(
-                rewards, is_eval=True, suite=suite, style="concat"
+                rewards, is_eval=True, suite=suite, style="concat", collect=True
             )
             assert scores == rewards
 

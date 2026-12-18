@@ -20,11 +20,13 @@ class MathAgent:
     def __init__(self, **kwargs):
         # Store kwargs for client.messages.create call
         self.kwargs = kwargs.copy()
-        # The shared proxy workflow uses OpenAI names for sampling overrides.
-        # Preserve an explicit Anthropic limit when the caller supplies both.
-        limit = self.kwargs.pop("max_completion_tokens", None)
+        # A suite's output cap overrides the default client-specific limit.
+        limit = self.kwargs.pop("max_new_tokens", None)
+        default_limit = self.kwargs.pop("max_completion_tokens", None)
         if limit is not None:
-            self.kwargs.setdefault("max_tokens", limit)
+            self.kwargs["max_tokens"] = limit
+        elif default_limit is not None:
+            self.kwargs.setdefault("max_tokens", default_limit)
         if "stop" in self.kwargs:
             self.kwargs["stop_sequences"] = self.kwargs.pop("stop")
         self.kwargs.pop("max_turns", None)

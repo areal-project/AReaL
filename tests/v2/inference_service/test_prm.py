@@ -166,16 +166,18 @@ class _TrajectoryScorer(BaseTrajectoryScorer):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "is_eval,eval_suite,scope",
+    "is_eval,eval_suite,collect,scope",
     [
-        (False, None, "rollout"),
-        (True, None, "eval-rollout"),
-        (True, "math", "eval/math/workflow"),
+        (False, None, False, "rollout"),
+        (True, None, False, "eval-rollout"),
+        (True, "math", False, "eval/math/workflow"),
+        (True, None, True, "eval-rollout"),
+        (True, "math", True, "eval/math/workflow"),
     ],
 )
 @pytest.mark.parametrize("dense", [False, True])
 async def test_v2_export_matches_v1_branch_tensors_and_json_metrics(
-    proxy_factory, dense, is_eval, eval_suite, scope
+    proxy_factory, dense, is_eval, eval_suite, collect, scope
 ):
     """Shared ancestors get branch-local scores; transport preserves v1 contracts."""
     root = _interaction("root")
@@ -197,11 +199,17 @@ async def test_v2_export_matches_v1_branch_tensors_and_json_metrics(
     async with client:
         sid = _add_session(store, "v2", [root, a, b])
         cached_root = root.to_tensor_dict()
-        response = await _export(client, [sid], is_eval=is_eval, eval_suite=eval_suite)
+        response = await _export(
+            client,
+            [sid],
+            is_eval=is_eval,
+            eval_suite=eval_suite,
+            collect_eval_scores=collect,
+        )
     assert response.status_code == 200
     data = response.json()
     actual = deserialize_value(data["traj"])
-    if eval_suite:
+    if collect:
         assert actual["eval_scores"] == [1.0]
     else:
         assert "eval_scores" not in actual
@@ -219,7 +227,9 @@ async def test_v2_export_matches_v1_branch_tensors_and_json_metrics(
 
     # Exercise the real workflow consumer, including pydantic JSON reconstruction.
     workflow_context.set(
-        workflow_context.WorkflowContext(is_eval=is_eval, eval_suite=eval_suite)
+        workflow_context.WorkflowContext(
+            is_eval=is_eval, eval_suite=eval_suite, collect_eval_scores=collect
+        )
     )
     assert workflow_context.stat_scope() == scope
     workflow = InferenceServiceWorkflow(controller=MagicMock())
@@ -227,6 +237,10 @@ async def test_v2_export_matches_v1_branch_tensors_and_json_metrics(
     await workflow._export_interactions(MagicMock(), [sid])
     assert workflow._request_export.call_args.args[1]["is_eval"] is is_eval
     assert workflow._request_export.call_args.args[1].get("eval_suite") == eval_suite
+    assert (
+        workflow._request_export.call_args.args[1].get("collect_eval_scores", False)
+        is collect
+    )
     assert stats_tracker.export_all(reduce_group=None) == pytest.approx(
         expected_metrics
     )
@@ -241,7 +255,9 @@ async def test_named_eval_keeps_only_finalized_scores(
 ):
     """The proxy validates recorded replies before deciding which answers count."""
     workflow_context.set(
-        workflow_context.WorkflowContext(is_eval=True, eval_suite="math")
+        workflow_context.WorkflowContext(
+            is_eval=True, eval_suite="math", collect_eval_scores=True
+        )
     )
     monkeypatch.setattr(workflow_context, "get_httpx_client", AsyncMock())
     client, store = await proxy_factory([], enabled=False)
@@ -348,18 +364,20 @@ async def test_scoring_precedes_outcome_normalization(proxy_factory):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("failure", ["none", "timeout", "shape", "nan"])
 @pytest.mark.parametrize(
-    "is_eval,suite,normalize,scope",
+    "is_eval,suite,collect,normalize,scope",
     [
-        (False, None, False, "rollout"),
-        (False, None, True, "rollout"),
-        (True, None, False, "eval-rollout"),
-        (True, "math", False, "eval/math/workflow"),
+        (False, None, False, False, "rollout"),
+        (False, None, False, True, "rollout"),
+        (True, None, False, False, "eval-rollout"),
+        (True, "math", False, False, "eval/math/workflow"),
+        (True, None, True, False, "eval-rollout"),
+        (True, "math", True, False, "eval/math/workflow"),
     ],
 )
 async def test_partial_prm_group_retains_successful_session_stats(
-    proxy_factory, failure, is_eval, suite, normalize, scope
+    proxy_factory, failure, is_eval, suite, collect, normalize, scope
 ):
-    """All modes retain scorer metrics. Named evaluation also counts usable answers."""
+    """Per-answer evaluation retains usable answers independently of the metric scope."""
 
     class Scorer(BaseScorer):
         name = "failure"
@@ -382,7 +400,9 @@ async def test_partial_prm_group_retains_successful_session_stats(
             for name in ("good", "bad")
         ]
         workflow_context.set(
-            workflow_context.WorkflowContext(is_eval=is_eval, eval_suite=suite)
+            workflow_context.WorkflowContext(
+                is_eval=is_eval, eval_suite=suite, collect_eval_scores=collect
+            )
         )
         workflow = InferenceServiceWorkflow(
             controller=MagicMock(),
@@ -399,10 +419,10 @@ async def test_partial_prm_group_retains_successful_session_stats(
         traj = await workflow._export_interactions(MagicMock(), sessions)
 
     assert store.session_count == 0
-    if suite:
+    if collect:
         assert traj["input_ids"].shape[0] == 1
         totals = ValidationTotals(k=2, log_passrate=True)
-        totals.add([traj])
+        totals.add([traj["eval_scores"]])
         assert totals.metrics() == {
             "prompt_count": 1,
             "sample_count": 1,

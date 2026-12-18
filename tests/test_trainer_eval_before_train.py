@@ -13,6 +13,7 @@ from areal.trainer.dpo_trainer import DPOTrainer
 from areal.trainer.rl_trainer import PPOTrainer
 from areal.trainer.rw_trainer import RWTrainer
 from areal.trainer.sft_trainer import SFTTrainer
+from areal.trainer.validation import EvaluationSuite
 from areal.utils import stats_logger as stats_logger_module
 from areal.utils.stats_logger import StatsLogger
 
@@ -156,6 +157,7 @@ def _build_supervised_trainer(
 
 def _build_ppo_trainer(events: list[tuple], *, recovered: bool = False):
     trainer = PPOTrainer.__new__(PPOTrainer)
+    trainer._validation_suites = []
     trainer.mopd_execution_plan = None
     trainer.config = SimpleNamespace(
         valid_dataset=None,
@@ -482,7 +484,7 @@ def test_ppo_initial_eval_offloads_rollout_when_evaluation_fails(monkeypatch):
     events: list[str] = []
     trainer = PPOTrainer.__new__(PPOTrainer)
     trainer.eval_rollout = object()
-    trainer.valid_dataloader = object()
+    trainer._validation_suites = [EvaluationSuite(None, [], 1, workflow=object())]
     trainer.evaluator = _CallbackEvaluator()
     trainer._should_offload_rollout = True
     trainer._onload_rollout = lambda *, is_eval: events.append(f"onload:{is_eval}")
@@ -495,10 +497,7 @@ def test_ppo_initial_eval_offloads_rollout_when_evaluation_fails(monkeypatch):
     trainer._evaluate_fn = fail_evaluation
 
     with pytest.raises(RuntimeError, match="evaluation failed"):
-        trainer._evaluate_before_train(
-            eval_workflow=object(),
-            eval_workflow_kwargs=None,
-        )
+        trainer._evaluate_before_train()
 
     assert events == ["onload:True", "evaluate", "offload:True"]
 
@@ -508,14 +507,10 @@ def test_ppo_consumes_initial_eval_without_complete_evaluation_inputs():
     evaluator = _RecordingEvaluator()
     trainer = PPOTrainer.__new__(PPOTrainer)
     trainer.eval_rollout = object()
-    trainer.valid_dataloader = object()
-    trainer._suite_workflows = {}
+    trainer._validation_suites = [EvaluationSuite(None, [], 1)]
     trainer.evaluator = evaluator
 
-    ran = trainer._evaluate_before_train(
-        eval_workflow=None,
-        eval_workflow_kwargs=None,
-    )
+    ran = trainer._evaluate_before_train()
 
     assert ran is False
     assert evaluator.callbacks == [None]
@@ -600,6 +595,7 @@ def test_training_scopes_match_rollout_backend(
 
     trainer = _build_ppo_trainer([])
     trainer.config.rollout._version = version
+    trainer._validation_suites = [EvaluationSuite(None, [], 1)]
     trainer.config.scheduler.type = scheduler
     trainer.config.cluster = SimpleNamespace(fileroot=str(tmp_path))
     trainer._workflow_scopes = ExitStack()
@@ -663,14 +659,13 @@ def test_proxy_suite_workflow_resolution_and_sampling(
     )
 
     trainer = _build_ppo_trainer([])
-    trainer.valid_dataloader = None
     workflow = "areal.workflow.openai.math_agent.MathAgent"
     trainer.config.rollout.agent = AgentConfig(
         agent_cls_path=workflow, chat_template_type=template
     )
     trainer.config.rollout.deterministic_sampling = True
     trainer.config.eval_gconfig = SimpleNamespace(n_samples=4, seed=None)
-    trainer.config.valid_dataset = {
+    suites = {
         "math": ValidationSuiteConfig(
             sources=[
                 DatasetSourceConfig(path="gsm8k", type="rl"),
@@ -683,6 +678,12 @@ def test_proxy_suite_workflow_resolution_and_sampling(
             path="other", workflow="second.Agent", top_p=0.8
         ),
     }
+    trainer._validation_suites = [
+        EvaluationSuite(
+            name, [], cfg.n_samples or trainer.config.eval_gconfig.n_samples, cfg
+        )
+        for name, cfg in suites.items()
+    ]
     trainer._requires_proxy_workflow = lambda wf: isinstance(wf, str)
     trainer._ensure_proxy_started = Mock()
     expected = (
@@ -697,7 +698,7 @@ def test_proxy_suite_workflow_resolution_and_sampling(
     if error:
         trainer._ensure_proxy_started.assert_not_called()
     else:
-        assert trainer._suite_workflows == {
+        assert {s.name: (s.workflow, s.kwargs) for s in trainer._validation_suites} == {
             "math": (workflow, defaults | overrides),
             "other": ("second.Agent", {"top_p": 0.8}),
         }
@@ -721,12 +722,10 @@ def test_spmd_suite_reuses_native_workflow_sampling(
 
     monkeypatch.setenv("AREAL_SPMD_MODE", "1")
     trainer = _build_ppo_trainer([])
-    trainer.valid_dataloader = None
     trainer.config.rollout.deterministic_sampling = True
     trainer.config.eval_gconfig = GenerationHyperparameters(n_samples=1, seed=seed)
-    trainer.config.valid_dataset = {
-        "math": ValidationSuiteConfig(path="gsm8k", n_samples=samples, **overrides)
-    }
+    config = ValidationSuiteConfig(path="gsm8k", n_samples=samples, **overrides)
+    trainer._validation_suites = [EvaluationSuite("math", [], samples, config)]
     workflow = RLVRWorkflow(
         reward_fn=lambda *args: 1.0,
         gconfig=trainer.config.eval_gconfig,
@@ -740,4 +739,5 @@ def test_spmd_suite_reuses_native_workflow_sampling(
     with expected:
         trainer.train(workflow=workflow, eval_workflow=workflow)
     if not error:
-        assert trainer._suite_workflows == {"math": (workflow, {})}
+        (suite,) = trainer._validation_suites
+        assert suite.workflow is workflow and suite.kwargs == {}

@@ -879,9 +879,7 @@ class OpenAIProxyWorkflow(RolloutWorkflow):
 
         # Request episode-return assignment while the proxy still owns the full
         # parent graph. This is an explicit agent opt-in, never a scalar default.
-        export_kwargs = {}
-        if context.eval_suite is not None:
-            export_kwargs["eval_suite"] = context.eval_suite
+        export_kwargs = context.export_options()
         if recover_model_failure:
             episode_reward = await self._call_agent_hook(
                 "get_failure_reward_for_export",
@@ -917,7 +915,6 @@ class OpenAIProxyWorkflow(RolloutWorkflow):
             discount=self.discount,
             style=self.export_style,
             drop_retry_orphans=self.drop_retry_orphans,
-            is_eval=workflow_context.get().is_eval,
             **export_kwargs,
         )
         self._configure_r3_interactions(interactions)

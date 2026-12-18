@@ -5,7 +5,7 @@ from __future__ import annotations
 import functools
 import os
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from contextlib import ExitStack
 from copy import deepcopy
 from typing import TYPE_CHECKING, Any, cast
@@ -65,11 +65,14 @@ from areal.trainer.mopd.teacher_manager import (
 )
 from areal.trainer.mopd.teacher_phase import MOPDTeacherPhase
 from areal.trainer.validation import (
+    EvaluationSuite,
     ValidationTotals,
+    evaluation_scores,
     suite_input,
     suite_workflow_kwargs,
     validate_shared_data_service,
     validate_suite_sampling,
+    validation_datasets,
 )
 from areal.utils import logging, perf_tracer, seeding, stats_tracker
 from areal.utils.cleanup import run_batch_cleanups
@@ -214,7 +217,7 @@ class PPOTrainer:
         self,
         config: PPOConfig,
         train_dataset: Dataset | None = None,
-        valid_dataset: Dataset | None = None,
+        valid_dataset: Dataset | Mapping[str, Dataset] | None = None,
     ):
         self._workflow_scopes = ExitStack()
         try:
@@ -237,16 +240,17 @@ class PPOTrainer:
         self,
         config: PPOConfig,
         train_dataset: Dataset | None = None,
-        valid_dataset: Dataset | None = None,
+        valid_dataset: Dataset | Mapping[str, Dataset] | None = None,
     ):
         if config.rollout.backend_routing.enabled and (
             config.rollout._version != "v1" or not is_single_controller()
         ):
             raise ValueError("Backend routing requires v1 single-controller mode")
         self.config = config
-        if self._suite_configs and is_single_controller():
+        datasets = validation_datasets(config.valid_dataset, valid_dataset)
+        if datasets and is_single_controller():
             validate_shared_data_service(
-                self._suite_configs,
+                datasets,
                 config.train_dataset if is_remote_dataset(train_dataset) else None,
             )
 
@@ -266,7 +270,6 @@ class PPOTrainer:
             self.scheduler = self._init_scheduler()
         self.data_controller: DataController | None = None
         self._train_rdataset: RDataset | RoutedDataset | None = None
-        self._valid_rdataset: RDataset | RoutedDataset | None = None
         self._suite_rdatasets: dict[str, RDataset | RoutedDataset] = {}
 
         # Set seed.
@@ -408,33 +411,14 @@ class PPOTrainer:
                 world_size=self.actor.data_parallel_world_size,
             )
 
-        self.valid_dataloader: StatefulDataLoader | None = None
-        if (
-            isinstance(self.config.valid_dataset, ValidDatasetConfig)
-            and valid_dataset is not None
-        ):
-            if is_single_controller() and is_remote_dataset(valid_dataset):
-                valid_dataset.connect(
-                    self._validation_data_controller(self.config.valid_dataset),
-                    dataset_id=f"{config.experiment_name}_{config.trial_name}_valid",
-                    tokenizer_or_processor_path=config.tokenizer_path,
-                    shuffle=self.config.valid_dataset.shuffle,
-                    drop_last=self.config.valid_dataset.drop_last,
-                )
-                self._valid_rdataset = valid_dataset
-
-            self.valid_dataloader = self._create_dataloader(
-                valid_dataset,
-                dataset_config=self.config.valid_dataset,
-                rank=self.actor.data_parallel_rank,
-                world_size=self.actor.data_parallel_world_size,
-            )
-
-        self._suite_loaders = {
-            name: self._create_suite_dataloader(suite, index)
-            for index, (name, suite) in enumerate(self._suite_configs.items())
-        }
-        self._suite_workflows: dict[str, tuple[WorkflowLike, dict | None]] = {}
+        self._validation_suites = [
+            self._create_validation_suite(name, cfg, dataset, index)
+            for index, (name, cfg, dataset) in enumerate(datasets)
+        ]
+        # Existing callers access the single validation loader directly.
+        self.valid_dataloader = next(
+            (s.loader for s in self._validation_suites if s.name is None), None
+        )
 
         # -- FinetuneSpec -----------------------------------------------------
         if self._online_mode:
@@ -662,9 +646,7 @@ class PPOTrainer:
 
     def _should_initialize_eval_rollout(self) -> bool:
         """Return whether this trainer has evaluation data to serve."""
-        return not self._online_mode and (
-            self.valid_dataloader is not None or bool(self._suite_loaders)
-        )
+        return not self._online_mode and bool(self._validation_suites)
 
     @staticmethod
     def _is_colocation(strategy: SchedulingStrategy | None) -> bool:
@@ -949,48 +931,12 @@ class PPOTrainer:
                 config.cluster.fileroot,
                 workflow_kwargs,
             )
-            if not self._suite_configs:
-                eval_workflow_kwargs = enter_workflow_scope(
-                    self._workflow_scopes,
-                    eval_workflow,
-                    config.cluster.fileroot,
-                    eval_workflow_kwargs,
-                )
         workflow_kwargs = self._maybe_inject_r3_workflow_kwargs(
             workflow, workflow_kwargs
         )
-        if not self._suite_configs:
-            eval_workflow_kwargs = self._maybe_inject_r3_workflow_kwargs(
-                eval_workflow, eval_workflow_kwargs
-            )
-
-        self._suite_workflows = {}
-        eval_needs_proxy = False
-        for name, suite in self._suite_configs.items():
-            wf = suite.workflow or eval_workflow
-            if wf is None:
-                raise ValueError(
-                    f"Validation suite {name!r} requires a workflow or a default eval_workflow"
-                )
-            kwargs = suite_workflow_kwargs(name, suite, wf, eval_workflow_kwargs)
-            needs_proxy = self._requires_proxy_workflow(wf)
-            eval_needs_proxy = eval_needs_proxy or needs_proxy
-            validate_suite_sampling(
-                name,
-                wf,
-                kwargs,
-                samples=suite.n_samples or config.eval_gconfig.n_samples,
-                rollout=config.rollout,
-                needs_proxy=needs_proxy,
-            )
-            if use_ray_scope:
-                kwargs = enter_workflow_scope(
-                    self._workflow_scopes, wf, config.cluster.fileroot, kwargs
-                )
-            self._suite_workflows[name] = (
-                wf,
-                self._maybe_inject_r3_workflow_kwargs(wf, kwargs),
-            )
+        eval_needs_proxy = self._resolve_eval_workflows(
+            eval_workflow, eval_workflow_kwargs, use_ray_scope=use_ray_scope
+        )
 
         # Initialize proxy workers if not using RolloutWorkflow
         if workflow is None:
@@ -1028,10 +974,7 @@ class PPOTrainer:
             )
             self._rollout_trace_observer.start()
 
-        if self.recover_info is None and self._evaluate_before_train(
-            eval_workflow=eval_workflow,
-            eval_workflow_kwargs=eval_workflow_kwargs,
-        ):
+        if self.recover_info is None and self._evaluate_before_train():
             self._export_and_commit_stats(
                 epoch=-1,
                 epoch_step=-1,
@@ -1431,8 +1374,6 @@ class PPOTrainer:
                 ),
             ):
                 self._evaluate(
-                    eval_workflow=eval_workflow,
-                    eval_workflow_kwargs=eval_workflow_kwargs,
                     epoch=epoch,
                     epoch_step=step,
                     global_step=global_step,
@@ -1549,7 +1490,6 @@ class PPOTrainer:
                 logger.warning("saver.finalize() failed during close", exc_info=True)
         for attr, rdataset in (
             ("_train_rdataset", getattr(self, "_train_rdataset", None)),
-            ("_valid_rdataset", getattr(self, "_valid_rdataset", None)),
             *getattr(self, "_suite_rdatasets", {}).items(),
         ):
             if rdataset is not None:
@@ -1645,11 +1585,6 @@ class PPOTrainer:
         """Export delta weight-transfer config to worker runtime switches."""
         apply_dte_config_envvars(self.config)
 
-    @property
-    def _suite_configs(self) -> dict[str, ValidationSuiteConfig]:
-        dataset = self.config.valid_dataset
-        return dataset if isinstance(dataset, dict) else {}
-
     def _validation_data_controller(self, config: ValidDatasetConfig) -> DataController:
         # Local training may not have started a data service.
         if self.data_controller is None:
@@ -1663,30 +1598,46 @@ class PPOTrainer:
             )
         return self.data_controller
 
-    def _create_suite_dataloader(
-        self, suite: ValidationSuiteConfig, index: int
-    ) -> StatefulDataLoader:
-        dataset = get_custom_dataset(
-            split=suite.split,
-            dataset_config=suite,
-            tokenizer=self.tokenizer,
-            processor=self.processor,
-        )
+    def _create_validation_suite(
+        self,
+        name: str | None,
+        config: ValidDatasetConfig,
+        dataset: Dataset | None,
+        index: int,
+    ) -> EvaluationSuite:
+        if dataset is None:
+            dataset = get_custom_dataset(
+                split=config.split,
+                dataset_config=config,
+                tokenizer=self.tokenizer,
+                processor=self.processor,
+            )
         if is_single_controller() and is_remote_dataset(dataset):
-            dataset_id = f"{self.config.experiment_name}_{self.config.trial_name}_valid_suite_{index}"
+            suffix = "valid" if name is None else f"valid_suite_{index}"
+            dataset_id = (
+                f"{self.config.experiment_name}_{self.config.trial_name}_{suffix}"
+            )
             self._suite_rdatasets[dataset_id] = dataset
             dataset.connect(
-                self._validation_data_controller(suite),
+                self._validation_data_controller(config),
                 dataset_id=dataset_id,
                 tokenizer_or_processor_path=self.config.tokenizer_path,
-                shuffle=suite.shuffle,
-                drop_last=suite.drop_last,
+                shuffle=config.shuffle,
+                drop_last=config.drop_last,
             )
-        return self._create_dataloader(
+        loader = self._create_dataloader(
             dataset,
-            dataset_config=suite,
+            dataset_config=config,
             rank=self.actor.data_parallel_rank,
             world_size=self.actor.data_parallel_world_size,
+        )
+        options = config if isinstance(config, ValidationSuiteConfig) else None
+        return EvaluationSuite(
+            name=name,
+            loader=loader,
+            n_samples=(options.n_samples if options else None)
+            or self.config.eval_gconfig.n_samples,
+            config=options,
         )
 
     def _create_dataloader(
@@ -2084,11 +2035,44 @@ class PPOTrainer:
             engines["critic"] = self.critic
         return engines
 
-    def _evaluate_fn(
+    def _resolve_eval_workflows(
         self,
-        eval_workflow: WorkflowLike,
-        eval_workflow_kwargs,
-    ):
+        workflow: WorkflowLike | None,
+        defaults: dict[str, Any] | None,
+        *,
+        use_ray_scope: bool,
+    ) -> bool:
+        """Bind each loader to its workflow and report whether any requires a proxy."""
+        needs_proxy = False
+        for suite in self._validation_suites:
+            wf = (suite.config.workflow if suite.config else None) or workflow
+            kwargs = defaults
+            proxy = self._requires_proxy_workflow(wf)
+            if suite.config is not None:
+                assert suite.name is not None
+                if wf is None:
+                    raise ValueError(
+                        f"Validation suite {suite.name!r} requires a workflow or a default eval_workflow"
+                    )
+                kwargs = suite_workflow_kwargs(suite.name, suite.config, wf, defaults)
+                validate_suite_sampling(
+                    suite.name,
+                    wf,
+                    kwargs,
+                    samples=suite.n_samples,
+                    rollout=self.config.rollout,
+                    needs_proxy=proxy,
+                )
+            needs_proxy = needs_proxy or proxy
+            if use_ray_scope:
+                kwargs = enter_workflow_scope(
+                    self._workflow_scopes, wf, self.config.cluster.fileroot, kwargs
+                )
+            suite.workflow = wf
+            suite.kwargs = self._maybe_inject_r3_workflow_kwargs(wf, kwargs)
+        return needs_proxy
+
+    def _evaluate_fn(self) -> None:
         routed = self.config.rollout.backend_routing.enabled
         if routed:
             # Both controllers own the same physical pool. Evaluation is an
@@ -2097,83 +2081,60 @@ class PPOTrainer:
             self.eval_rollout.pause()
             self.eval_rollout.resume()
         try:
-            self._collect_eval_results(eval_workflow, eval_workflow_kwargs)
+            for suite in self._validation_suites:
+                self._collect_eval_results(suite)
+            if not is_single_controller():
+                dist.barrier(group=self.actor.cpu_group)
+                current_platform.synchronize()
         finally:
             if routed:
                 self.eval_rollout.pause()
 
-    def _collect_eval_results(
-        self,
-        eval_workflow: WorkflowLike,
-        eval_workflow_kwargs,
-    ):
-        if self._suite_configs:
-            for name, suite in self._suite_configs.items():
-                self._collect_suite_results(name, suite)
-        elif self.actor.is_data_parallel_head():
-            cnt = 0
-            for data in self.valid_dataloader:
-                for item in data:
-                    self.eval_rollout.submit(
-                        item,
-                        eval_workflow,
-                        eval_workflow_kwargs,
-                        group_size=self.config.eval_gconfig.n_samples,
-                        is_eval=True,
-                        reward_normalization=False,
-                        drop_incomplete_group=False,
-                    )
-                    cnt += 1
-            if cnt:
-                results = self.eval_rollout.wait(cnt, timeout=None)
-                if is_single_controller():
-                    # Evaluation has no training step to release the rollout RTensors.
-                    self.actor.clear_batches(results)
-
-        if not is_single_controller():
-            dist.barrier(group=self.actor.cpu_group)
-            current_platform.synchronize()
-
-    def _collect_suite_results(self, name: str, suite: ValidationSuiteConfig) -> None:
-        k = suite.n_samples or self.config.eval_gconfig.n_samples
-        totals = ValidationTotals(k, self.config.log_passrate)
+    def _collect_eval_results(self, suite: EvaluationSuite) -> None:
+        totals = (
+            ValidationTotals(suite.n_samples, self.config.log_passrate)
+            if suite.config is not None
+            else None
+        )
         if self.actor.is_data_parallel_head():
-            workflow, kwargs = self._suite_workflows[name]
-            cnt = 0
-            for data in self._suite_loaders[name]:
-                for item in data:
+            count = 0
+            for batch in suite.loader:
+                for item in batch:
                     self.eval_rollout.submit(
-                        suite_input(suite, item),
-                        workflow,
-                        kwargs,
-                        group_size=k,
+                        suite_input(suite.config, item),
+                        suite.workflow,
+                        suite.kwargs,
+                        group_size=suite.n_samples,
                         is_eval=True,
-                        eval_suite=name,
+                        eval_suite=suite.name,
+                        collect_eval_scores=totals is not None,
                         reward_normalization=False,
                         drop_incomplete_group=False,
                     )
-                    cnt += 1
-            if cnt:
-                results = self.eval_rollout.wait(cnt, timeout=None)
+                    count += 1
+            if count:
+                results = self.eval_rollout.wait(count, timeout=None)
                 try:
-                    totals.add(results)
+                    if totals is not None:
+                        totals.add(evaluation_scores(results))
                 finally:
                     if is_single_controller():
                         self.actor.clear_batches(results)
 
-        # Ranks without local prompts must participate in the same reduction.
-        group = None if is_single_controller() else self.actor.cpu_group
-        stats_tracker.get(f"eval/{name}").scalar(**totals.metrics(reduce_group=group))
+        if totals is not None:
+            # All ranks participate, including those without local prompts.
+            group = None if is_single_controller() else self.actor.cpu_group
+            stats_tracker.get(f"eval/{suite.name}").scalar(
+                **totals.metrics(reduce_group=group)
+            )
 
-    def _evaluate_before_train(
-        self,
-        eval_workflow: WorkflowLike | None,
-        eval_workflow_kwargs,
-    ) -> bool:
-        if self.eval_rollout is None or (
-            (self.valid_dataloader is None or eval_workflow is None)
-            and not self._suite_workflows
-        ):
+    def _has_eval_workflow(self) -> bool:
+        return self.eval_rollout is not None and any(
+            suite.workflow is not None for suite in self._validation_suites
+        )
+
+    def _evaluate_before_train(self) -> bool:
+        if not self._has_eval_workflow():
             return self.evaluator.evaluate_before_train(None)
 
         def evaluate_fn() -> None:
@@ -2188,10 +2149,7 @@ class PPOTrainer:
                         args={"global_step": -1},
                     ),
                 ):
-                    self._evaluate_fn(
-                        eval_workflow=eval_workflow,
-                        eval_workflow_kwargs=eval_workflow_kwargs,
-                    )
+                    self._evaluate_fn()
             finally:
                 if self._should_offload_rollout:
                     self._offload_rollout(is_eval=True)
@@ -2208,25 +2166,11 @@ class PPOTrainer:
             current_platform.synchronize()
         return evaluated
 
-    def _evaluate(
-        self,
-        eval_workflow: WorkflowLike | None,
-        eval_workflow_kwargs,
-        epoch: int,
-        epoch_step: int,
-        global_step: int,
-    ):
-        if self.eval_rollout is None or (
-            (self.valid_dataloader is None or eval_workflow is None)
-            and not self._suite_workflows
-        ):
+    def _evaluate(self, epoch: int, epoch_step: int, global_step: int) -> None:
+        if not self._has_eval_workflow():
             return
         self.evaluator.evaluate(
-            functools.partial(
-                self._evaluate_fn,
-                eval_workflow=eval_workflow,
-                eval_workflow_kwargs=eval_workflow_kwargs,
-            ),
+            self._evaluate_fn,
             epoch,
             epoch_step,
             global_step,

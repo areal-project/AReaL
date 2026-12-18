@@ -773,6 +773,7 @@ class InferenceEngine(abc.ABC):
         reward_normalization_use_std: bool = True,
         should_accept_kwargs: dict[str, Any] | None = None,
         eval_suite: str | None = None,
+        collect_eval_scores: bool = False,
     ) -> int:
         """Submit a request to the inference engine and return immediately.
 
@@ -807,6 +808,8 @@ class InferenceEngine(abc.ABC):
             The task ID to use. If None, a new task ID will be generated internally.
         eval_suite : str, optional
             Name of the validation suite for workflow metrics.
+        collect_eval_scores : bool, optional
+            Export undiscounted per-answer scores during evaluation. Defaults to False.
         is_eval : bool, optional
             Whether this is an evaluation workflow. Affects variables like trajectory dump path
             and statistics keys. By default False.

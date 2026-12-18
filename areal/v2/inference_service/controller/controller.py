@@ -1260,6 +1260,7 @@ class RolloutControllerV2:
         min_usable_group_size: int = 1,
         should_accept_kwargs: dict[str, Any] | None = None,
         eval_suite: str | None = None,
+        collect_eval_scores: bool = False,
     ) -> int:
         self._ensure_initialized()
         validate_rollout_group_sizes(group_size, min_usable_group_size)
@@ -1281,6 +1282,7 @@ class RolloutControllerV2:
             task_id=task_id,
             is_eval=is_eval,
             eval_suite=eval_suite,
+            collect_eval_scores=collect_eval_scores,
         )
 
     def wait(

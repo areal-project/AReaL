@@ -6,6 +6,7 @@ import asyncio
 import threading
 from contextvars import ContextVar
 from dataclasses import dataclass
+from typing import Any
 
 import aiohttp
 import httpx
@@ -46,6 +47,8 @@ class WorkflowContext:
         Identifies one execution even when a logical task is retried.
     eval_suite : str | None
         Named validation suite used to scope workflow metrics.
+    collect_eval_scores : bool
+        Request per-answer evaluation scores independently of the metrics namespace.
     """
 
     is_eval: bool = False
@@ -56,6 +59,20 @@ class WorkflowContext:
     attempt_id: str | None = None
     group_execution_id: str | None = None
     eval_suite: str | None = None
+    collect_eval_scores: bool = False
+
+    @property
+    def score_responses(self) -> bool:
+        return self.is_eval and self.collect_eval_scores
+
+    def export_options(self) -> dict[str, Any]:
+        """Use the same scoring policy and metric scope for both proxy protocols."""
+        options: dict[str, Any] = {"is_eval": self.is_eval}
+        if self.eval_suite is not None:
+            options["eval_suite"] = self.eval_suite
+        if self.score_responses:
+            options["collect_eval_scores"] = True
+        return options
 
 
 _current_context: ContextVar[WorkflowContext] = ContextVar(

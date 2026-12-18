@@ -43,6 +43,7 @@ def test_cli_reference_shows_both_validation_formats_for_ppo_and_grpo(lang: str)
             if line.startswith("| `valid_dataset`")
         )
         assert "ValidDatasetConfig" in row
-        assert ("dict[str, ValidationSuiteConfig]" in row) == (name != "sft")
+        assert ("RLValidDatasetConfig" in row) == (name != "sft")
 
-    assert "valid_dataset.aime24.n_samples" in doc
+    assert "valid_dataset.suites.aime24.n_samples" in doc
+    assert "(section-validation-suite)=" in doc

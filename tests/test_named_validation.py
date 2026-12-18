@@ -18,6 +18,7 @@ from areal.api.cli_args import (
     GRPOConfig,
     InferenceEngineConfig,
     PPOConfig,
+    RLValidDatasetConfig,
     ValidationSuiteConfig,
     ValidDatasetConfig,
     save_config,
@@ -30,8 +31,11 @@ from areal.infra.workflow_executor import _RolloutTaskInput
 from areal.trainer.rl_trainer import PPOTrainer
 from areal.trainer.validation import (
     ValidationTotals,
+    evaluation_scores,
+    suite_input,
     suite_workflow_kwargs,
     validate_shared_data_service,
+    validation_datasets,
 )
 from areal.utils import stats_tracker
 from areal.utils.data import RolloutGroup
@@ -57,20 +61,26 @@ def test_valid_dataset_supports_single_and_named_benchmarks(tmp_path):
         dataset_kwargs={"subset": "algebra"},
     )
     single = _parse_config(valid_dataset=dataset)
-    assert single.valid_dataset == ValidDatasetConfig(**dataset)
+    assert single.valid_dataset == RLValidDatasetConfig(**dataset)
 
     aime = dict(path="aime", type="rl", temperature=0, n_samples=4)
     config = _parse_config(
         valid_dataset={
-            "math": dataset,
-            "aime": dict(aime, batch_size="${valid_dataset.math.batch_size}"),
+            "suites": {
+                "math": dataset,
+                "aime": dict(
+                    aime, batch_size="${valid_dataset.suites.math.batch_size}"
+                ),
+            }
         }
     )
-    assert config.valid_dataset["math"] == ValidationSuiteConfig(**dataset)
-    assert config.valid_dataset["aime"] == ValidationSuiteConfig(**aime, batch_size=16)
+    assert config.valid_dataset.suites["math"] == ValidationSuiteConfig(**dataset)
+    assert config.valid_dataset.suites["aime"] == ValidationSuiteConfig(
+        **aime, batch_size=16
+    )
     save_config(config, tmp_path)
     saved = OmegaConf.load(tmp_path / "config.yaml")
-    assert saved.valid_dataset.math.split == "validation"
+    assert saved.valid_dataset.suites.math.split == "validation"
     assert (
         OmegaConf.to_object(to_structured_cfg(saved, GRPOConfig)).valid_dataset
         == config.valid_dataset
@@ -81,38 +91,107 @@ def test_python_valid_dataset_accepts_dataset_configs_and_mappings():
     """Python callers can reuse an existing dataset config under a benchmark name."""
     dataset = {"path": "math", "type": "rl", "batch_size": 16}
     single = PPOConfig(valid_dataset=dataset)
-    assert single.valid_dataset == ValidDatasetConfig(**dataset)
-    named = PPOConfig(valid_dataset={"math": single.valid_dataset, "other": dataset})
+    assert single.valid_dataset == RLValidDatasetConfig(**dataset)
+    named = PPOConfig(
+        valid_dataset={
+            "suites": {"math": ValidDatasetConfig(**dataset), "other": dataset}
+        }
+    )
     assert (
-        named.valid_dataset["math"]
-        == named.valid_dataset["other"]
+        named.valid_dataset.suites["math"]
+        == named.valid_dataset.suites["other"]
         == ValidationSuiteConfig(**dataset)
     )
+
+
+def test_custom_validation_data_preserves_single_and_partial_mapping_inputs(
+    trainer, monkeypatch
+):
+    """Custom datasets bypass the default loader, including an empty dataset."""
+    single = ValidDatasetConfig(batch_size=2)
+    data = [{"answer": 0}]
+    assert validation_datasets(single, data) == [(None, single, data)]
+    assert validation_datasets(single, None) == []
+
+    cfg = RLValidDatasetConfig(
+        suites={
+            "custom": ValidationSuiteConfig(batch_size=2),
+            "fallback": ValidationSuiteConfig(
+                path="math", type="rl", split="test", scheduling_spec=None
+            ),
+        }
+    )
+    loaded = Mock(return_value=data)
+    monkeypatch.setattr("areal.trainer.rl_trainer.get_custom_dataset", loaded)
+    custom = []
+    inputs = validation_datasets(cfg, {"custom": custom})
+    suites = [
+        trainer._create_validation_suite(name, options, dataset, i)
+        for i, (name, options, dataset) in enumerate(inputs)
+    ]
+    assert suites[0].loader.dataset is custom
+    assert suites[1].loader.dataset is data
+    loaded.assert_called_once_with(
+        split="test",
+        dataset_config=cfg.suites["fallback"],
+        tokenizer=None,
+        processor=None,
+    )
+
+
+@pytest.mark.parametrize(
+    "supplied, error",
+    [
+        ({"unconfigured": []}, "unconfigured"),
+        ([], "mapping"),
+        ({"math": None}, "Expected a dataset"),
+        (None, "math.*supplied dataset"),
+    ],
+)
+def test_validation_data_requires_matching_suite_sources(supplied, error):
+    """Fail before launching workers for invalid or missing dataset inputs."""
+    config = PPOConfig(valid_dataset={"suites": {"math": {"n_samples": 2}}})
+    with pytest.raises(ValueError, match=error):
+        PPOTrainer(config, train_dataset=[], valid_dataset=supplied)
 
 
 def test_named_valid_dataset_keeps_mixtures():
     """A mixture of sources is one benchmark with its own loader options."""
     entry = {"sources": [{"path": "math", "type": "rl"}], "split": "validation"}
-    config = _parse_config(valid_dataset={"mix": entry})
-    mix = config.valid_dataset["mix"]
+    config = _parse_config(valid_dataset={"suites": {"mix": entry}})
+    mix = config.valid_dataset.suites["mix"]
     assert mix.sources[0].path == "math" and mix.type is None
     assert mix.split == "validation"
 
 
+@pytest.mark.parametrize(
+    "source", [{"path": "a"}, {"type": "rl"}, {"sources": [dict(path="a", type="rl")]}]
+)
+def test_single_and_named_sources_are_mutually_exclusive(source):
+    """The typed suites mapping can reuse field names without selecting a different schema."""
+    suites = {"path": {"path": "math", "type": "rl"}}
+    config = _parse_config(valid_dataset={"suites": suites})
+    assert config.valid_dataset.suites["path"].path == "math"
+    with pytest.raises(ValueError, match="suites cannot be combined"):
+        _parse_config(valid_dataset={"suites": suites, **source})
+
+
 def test_named_valid_dataset_rejects_invalid_entries():
-    """Unknown options and ambiguous or missing dataset sources fail before loading."""
+    """Unknown options and ambiguous dataset sources fail before loading."""
     with pytest.raises(ValueError, match="valid_dataset"):
         PPOConfig(valid_dataset=[{"path": "math"}])
     with pytest.raises(ConfigKeyError):
-        _parse_config(valid_dataset={"math": {"path": "math", "batch_sze": 8}})
+        _parse_config(
+            valid_dataset={"suites": {"math": {"path": "math", "batch_sze": 8}}}
+        )
     with pytest.raises(ConfigKeyError):
-        _parse_config(valid_dataset={"path": "a", "math": {"path": "b"}})
-    with pytest.raises(ValueError, match="path or sources"):
-        _parse_config(valid_dataset={"math": {"n_samples": 4}})
+        _parse_config(valid_dataset={"math": {"path": "b"}})
     with pytest.raises(ValueError, match="cannot be combined"):
         _parse_config(
             valid_dataset={
-                "math": {"path": "a", "sources": [{"path": "b", "type": "rl"}]}
+                "suites": {
+                    "math": {"path": "a", "sources": [{"path": "b", "type": "rl"}]}
+                }
             }
         )
 
@@ -121,7 +200,7 @@ def test_named_valid_dataset_rejects_invalid_entries():
 def test_invalid_suite_config_rejected(name, k):
     """Invalid counts and names cannot silently merge metric namespaces."""
     with pytest.raises(ValueError, match="validation suite"):
-        PPOConfig(valid_dataset={name: {"path": "data", "n_samples": k}})
+        PPOConfig(valid_dataset={"suites": {name: {"path": "data", "n_samples": k}}})
 
 
 def test_independent_workflow_does_not_inherit_default_eval_seed():
@@ -129,10 +208,14 @@ def test_independent_workflow_does_not_inherit_default_eval_seed():
         rollout=InferenceEngineConfig(deterministic_sampling=True),
         eval_gconfig=GenerationHyperparameters(n_samples=1, seed=42),
         valid_dataset={
-            "math": dict(path="math", type="rl", workflow="other.Agent", n_samples=4)
+            "suites": {
+                "math": dict(
+                    path="math", type="rl", workflow="other.Agent", n_samples=4
+                )
+            }
         },
     )
-    suite = config.valid_dataset["math"]
+    suite = config.valid_dataset.suites["math"]
     defaults = {"gconfig": config.eval_gconfig}
     assert suite_workflow_kwargs("math", suite, suite.workflow, defaults) == {}
 
@@ -153,26 +236,44 @@ def test_suite_sampling_overrides_preserve_workflow_defaults():
 
     defaults = {"temperature": 0.7, "max_tokens": 256, "extra_body": {"user": "test"}}
     original = deepcopy(defaults)
-    for agent, limit_key, stop_key in (
-        (OpenAIAgent, "max_completion_tokens", "stop"),
-        (AnthropicAgent, "max_tokens", "stop_sequences"),
-    ):
-        kwargs = suite_workflow_kwargs("math", suite, agent, defaults)
-        assert agent(**kwargs).kwargs == {
-            "temperature": 0,
-            "top_p": 0.8,
-            limit_key: 64,
-            stop_key: ["end"],
-            "extra_body": {"user": "test", "top_k": 5},
-        }
-        assert defaults == original
+    kwargs = suite_workflow_kwargs("math", suite, "custom.Agent", defaults)
+    assert kwargs == defaults | opts
+    assert OpenAIAgent(**kwargs).kwargs == {
+        "temperature": 0,
+        "top_p": 0.8,
+        "max_completion_tokens": 64,
+        "stop": ["end"],
+        "extra_body": {"user": "test", "top_k": 5},
+    }
+    assert AnthropicAgent(**kwargs).kwargs == {
+        "temperature": 0,
+        "top_p": 0.8,
+        "max_tokens": 64,
+        "top_k": 5,
+        "stop_sequences": ["end"],
+        "extra_body": {"user": "test"},
+    }
+    assert defaults == original
+
+
+def test_prompt_mapping_preserves_source_columns_and_chat_fallback():
+    """An explicit prompt wins while the source row and its chat form stay intact."""
+    from areal.workflow.openai.math_agent import _chat_messages
+
+    chat = [{"role": "user", "content": "original"}]
+    row = {"messages": "rendered", "messages_chat": chat, "question": "new"}
+    mapped = suite_input(ValidationSuiteConfig(input_key="question"), row)
+    assert _chat_messages(mapped) == [{"role": "user", "content": "new"}]
+    assert mapped["messages_chat"] == chat
+    assert _chat_messages(row) == chat
+    assert row["messages"] == "rendered"
 
 
 @pytest.mark.parametrize("enabled", [False, True])
 def test_passrate_requires_exact_success_reward(enabled):
     """Only reward 1 is a pass, including when rewards can exceed one."""
     totals = ValidationTotals(2, log_passrate=enabled)
-    totals.add([{"eval_scores": [0.5, 1.5]}, {"eval_scores": [0, 1]}])
+    totals.add([[0.5, 1.5], [0, 1]])
     assert totals.metrics().get("pass@2") == (0.5 if enabled else None)
 
 
@@ -185,6 +286,8 @@ def trainer(monkeypatch):
     trainer.tokenizer = trainer.processor = None
     trainer.actor = Mock()
     trainer.actor.is_data_parallel_head.return_value = True
+    trainer.actor.data_parallel_rank = 0
+    trainer.actor.data_parallel_world_size = 1
     return trainer
 
 
@@ -214,13 +317,13 @@ def test_suite_loader_sharding(tmp_path, trainer, world_size, options, error):
     if error:
         trainer.actor.data_parallel_rank = 0
         with pytest.raises(ValueError, match=error):
-            trainer._create_suite_dataloader(suite, 0)
+            trainer._create_validation_suite("math", suite, None, 0)
         return
 
     answers = []
     for rank in range(world_size):
         trainer.actor.data_parallel_rank = rank
-        loader = trainer._create_suite_dataloader(suite, 0)
+        loader = trainer._create_validation_suite("math", suite, None, 0).loader
         assert loader.batch_size == options["batch_size"] // world_size
         answers.extend(item["answer"] for batch in loader for item in batch)
     assert sorted(answers) == [0, 1, 2]
@@ -241,11 +344,13 @@ def test_remote_datasets_require_consistent_service_settings(
 ):
     """The training dataset or first remote suite determines the shared service."""
     monkeypatch.setenv("AREAL_SPMD_MODE", "0")
-    suites = {"local": dict(path="a", scheduling_spec=None, setup_timeout=900)}
+    suites = {
+        "local": dict(path="a", type="rl", scheduling_spec=None, setup_timeout=900)
+    }
     if not remote_train:
-        suites["first"] = dict(path="c")
-    suites["math"] = dict(path="b", **overrides)
-    config = PPOConfig(valid_dataset=suites)
+        suites["first"] = dict(path="c", type="rl")
+    suites["math"] = dict(path="b", type="rl", **overrides)
+    config = PPOConfig(valid_dataset={"suites": suites})
     dataset = RDataset(path="train") if remote_train else []
     owner = "train_dataset" if remote_train else "first"
     with pytest.raises(ValueError, match=f"math.*{owner}.*{field}"):
@@ -266,13 +371,18 @@ def test_remote_suites_share_controller_and_release_all_sources(monkeypatch, tra
     trainer.actor.data_parallel_world_size = 1
     trainer.config = PPOConfig(
         valid_dataset={
-            "mix": {"sources": [dict(path=p, type="rl") for p in ("a", "b")]},
-            "other": dict(path="c", type="rl", batch_size=4),
+            "suites": {
+                "mix": {"sources": [dict(path=p, type="rl") for p in ("a", "b")]},
+                "other": dict(batch_size=4),
+                "custom": dict(setup_timeout=900),
+            }
         }
     )
-    validate_shared_data_service(trainer.config.valid_dataset, remote_train=None)
-    for index, suite in enumerate(trainer.config.valid_dataset.values()):
-        trainer._create_suite_dataloader(suite, index)
+    supplied = {"custom": [{"x": 1}], "other": RDataset(path="c", type="rl")}
+    datasets = validation_datasets(trainer.config.valid_dataset, supplied)
+    validate_shared_data_service(datasets, remote_train=None)
+    for index, (name, config, dataset) in enumerate(datasets):
+        trainer._create_validation_suite(name, config, dataset, index)
 
     controller.initialize.assert_called_once()
     calls = controller.register_dataset.call_args_list
@@ -298,7 +408,7 @@ def test_multiturn_scores_prefer_rollout_reference_then_terminal_row(
     if rewards is not None:
         result["rewards"] = torch.tensor(rewards)
     totals = ValidationTotals(2, log_passrate=True)
-    totals.add([result])
+    totals.add(evaluation_scores([result]))
     assert totals.metrics() == {
         "prompt_count": 1,
         "sample_count": 2,
@@ -311,7 +421,7 @@ def test_multiturn_scores_prefer_rollout_reference_then_terminal_row(
         "rollout_group": RolloutGroup((1, 1)),
         "rewards": torch.tensor([1.0, torch.nan]),
     }
-    totals.add([None, {"interactions": []}, partial])
+    totals.add(evaluation_scores([None, {"interactions": []}, partial]))
     assert totals.metrics() == {
         "prompt_count": 4,
         "sample_count": 3,
@@ -342,11 +452,12 @@ async def test_grouped_evaluation_distinguishes_missing_scores_from_zero(
         data={},
         is_eval=True,
         eval_suite="math",
+        collect_eval_scores=True,
         workflow=GroupedRolloutWorkflow(workflow, 2, executor.logger),
     )
     result = await executor._create_workflow_task(task)()
     totals = ValidationTotals(2, log_passrate=True)
-    totals.add([result.trajectory])
+    totals.add(evaluation_scores([result.trajectory]))
     metrics = totals.metrics()
     missing = second_reward is None
     assert metrics["prompt_count"] == 1
@@ -384,7 +495,7 @@ async def test_named_evaluation_tracks_tensor_fields_and_scores_per_suite():
         )
         result = await executor._create_workflow_task(task)()
         assert result is not None
-        totals[name].add([result.trajectory])
+        totals[name].add(evaluation_scores([result.trajectory]))
 
     assert totals["math"].metrics() == {
         "prompt_count": 2,
@@ -398,26 +509,34 @@ async def test_named_evaluation_tracks_tensor_fields_and_scores_per_suite():
 def test_suites_submit_separate_groups_and_export_step_metrics(trainer):
     """Named datasets support different group sizes and a short last batch."""
     trainer.config.log_passrate = True
-    trainer.config.valid_dataset = {
-        "math": ValidationSuiteConfig(path="math", n_samples=1),
-        "aime": ValidationSuiteConfig(
-            path="aime", input_key="question", label_key="gold"
-        ),
-    }
+    trainer.config.valid_dataset = RLValidDatasetConfig(
+        suites={
+            "math": ValidationSuiteConfig(batch_size=2, n_samples=1, temperature=0),
+            "aime": ValidationSuiteConfig(
+                workflow="aime_wf",
+                temperature=0.7,
+                input_key="question",
+                label_key="gold",
+            ),
+        }
+    )
     trainer.config.eval_gconfig.n_samples = 2
-    trainer.valid_dataloader = None
     row = {"question": "1+1", "gold": "2"}
-    trainer._suite_loaders = {"math": [[{}, {}], [{}]], "aime": [[row]]}
-    trainer._suite_workflows = {
-        "math": ("math_wf", {"temperature": 0}),
-        "aime": ("aime_wf", {"temperature": 0.7}),
-    }
+    datasets = validation_datasets(
+        trainer.config.valid_dataset, {"math": [{}, {}, {}], "aime": [row]}
+    )
+    trainer._validation_suites = [
+        trainer._create_validation_suite(name, cfg, dataset, i)
+        for i, (name, cfg, dataset) in enumerate(datasets)
+    ]
+    trainer._resolve_eval_workflows("math_wf", None, use_ray_scope=False)
     trainer.eval_rollout = Mock()
     batches = [[{"eval_scores": [s]} for s in (0, 1, 1)], [{"eval_scores": [0, 1]}]]
     trainer.eval_rollout.wait.side_effect = batches
-    trainer._evaluate_fn(None, None)
+    trainer._evaluate_fn()
 
     calls = trainer.eval_rollout.submit.call_args_list
+    assert all(call.kwargs["collect_eval_scores"] for call in calls)
     assert [
         (c.args[1], c.args[2], c.kwargs["group_size"], c.kwargs["eval_suite"])
         for c in calls

@@ -1948,9 +1948,8 @@ async def export_trajectories(
             session_id,
         )
     # Discounting fills missing terminal scores with zero for training.
-    named_eval = request.is_eval and request.eval_suite is not None
     interactions = session_data.export_interactions(
-        discount=None if named_eval else request.discount,
+        discount=request.reward_discount,
         style=request.style,
         drop_retry_orphans=request.drop_retry_orphans,
         **export_kwargs,
