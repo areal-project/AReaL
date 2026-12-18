@@ -76,9 +76,14 @@ class MathVerifyWorker:
         try:
             if self.timeout is None:
                 return self._verify_impl(response, ground_truth)
-            with concurrent.futures.ThreadPoolExecutor(max_workers=1) as executor:
+            # Do not use ``with``: its exit waits for the worker thread, which
+            # would defeat the timeout when parsing hangs.
+            executor = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+            try:
                 future = executor.submit(self._verify_impl, response, ground_truth)
                 return future.result(timeout=self.timeout)
+            finally:
+                executor.shutdown(wait=False, cancel_futures=True)
         except concurrent.futures.TimeoutError:
             logger.warning(
                 f"Timeout ({self.timeout}s) in MathVerifyWorker.verify for "
