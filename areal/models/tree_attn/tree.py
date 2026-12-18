@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Literal
 
 import torch
 import torch.distributed as dist
@@ -21,6 +21,9 @@ from areal.api.cli_args import MicroBatchSpec
 from areal.infra.platforms import current_platform
 from areal.models.tree_attn.constants import BLOCK_SIZE, USE_TRITON_TREE_ATTN
 from areal.models.tree_attn.module_fsdp import create_block_mask_from_dense
+from areal.models.tree_attn.prefix_pack_scheduler import (
+    pack_sequences_for_areal_tree_attn,
+)
 from areal.models.tree_attn.triton_kernel import (
     TRITON_AVAILABLE,
     TreeAttentionData,
@@ -289,6 +292,7 @@ def build_packed_tree_batch(
     pad_to_maximum: bool = True,
     dp_group: dist.ProcessGroup | None = None,
     parallel_size: int = 1,
+    packing_strategy: Literal["greedy", "prefix_pack"] = "greedy",
 ) -> MicroBatchList:
     """Build a MicroBatchList from input data using greedy trie packing.
 
@@ -359,8 +363,17 @@ def build_packed_tree_batch(
             f"parallel_size={parallel_size}) when pad_to_maximum=True."
         )
 
-    # Build tries using greedy packing
-    tries, num_tokens_list = _greedy_build_tries(data, max_tokens_per_tree)
+    if packing_strategy not in ("greedy", "prefix_pack"):
+        raise ValueError(
+            f"Unsupported packing_strategy: {packing_strategy!r}; "
+            "expected 'greedy' or 'prefix_pack'."
+        )
+
+    # Build tries using requested packing strategy
+    if packing_strategy == "prefix_pack":
+        tries, num_tokens_list = _prefix_pack_build_tries(data, max_tokens_per_tree)
+    else:
+        tries, num_tokens_list = _greedy_build_tries(data, max_tokens_per_tree)
 
     # Synchronize number of trees across dp_group.
     if dist.is_initialized():
@@ -532,6 +545,38 @@ def _greedy_build_tries(
     tries = [_compress_trie(f["root"]) for f in forests]
     num_tokens_list = [f["nodes"] for f in forests]
 
+    return tries, num_tokens_list
+
+
+@trace_perf("tree_attn._prefix_pack_build_tries")
+def _prefix_pack_build_tries(
+    data: dict[str, Any],
+    max_tokens_per_tree: int,
+) -> tuple[list[TrieNode], list[int]]:
+    """Build tries using prefix-aware LCP/RMQ/DP grouping."""
+    sequences = _extract_sequences(data)
+    if not sequences:
+        return [], []
+    for seq in sequences:
+        if len(seq) > max_tokens_per_tree:
+            raise ValueError(
+                f"Sequence length {len(seq)} exceeds max_tokens_per_tree "
+                f"{max_tokens_per_tree}; adjust limit or split sequences."
+            )
+
+    grouped_trees = pack_sequences_for_areal_tree_attn(
+        sequences, max_tokens_per_tree=max_tokens_per_tree, num_ranks=1
+    )[0]
+
+    tries: list[TrieNode] = []
+    num_tokens_list: list[int] = []
+    for tree_id, seq_ids in enumerate(grouped_trees):
+        root = _BuildNode(tree_id, -1, -1)
+        all_nodes: list[_BuildNode] = []
+        for seq_id in seq_ids:
+            _insert_sequence(root, all_nodes, sequences[seq_id], tree_id, seq_id)
+        tries.append(_compress_trie(root))
+        num_tokens_list.append(len(all_nodes))
     return tries, num_tokens_list
 
 
