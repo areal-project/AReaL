@@ -1099,6 +1099,15 @@ class MegatronEngineConfig:
             ),
         },
     )
+    checkpoint_writer: str = field(
+        default="mcore",
+        metadata={
+            "help": (
+                "Megatron DCP writer: 'mcore' (default) or 'streaming' to stage "
+                "and write one tensor at a time. Streaming requires async_save=false."
+            )
+        },
+    )
     use_checkpoint_opt_param_scheduler: bool = True
 
     # Deterministic Option
@@ -1344,6 +1353,14 @@ class MegatronEngineConfig:
                 "freeze_vision_model and freeze_vision_projection require "
                 "bridge_type='megatron-bridge' or Ling VL mbridge; Qwen4-Exp with mcore-bridge "
                 "already freezes its complete visual module by default"
+            )
+        if self.checkpoint_writer not in ("mcore", "streaming"):
+            raise ValueError(
+                "megatron.checkpoint_writer must be 'mcore' or 'streaming'"
+            )
+        if self.checkpoint_writer == "streaming" and self.async_save:
+            raise ValueError(
+                "megatron.checkpoint_writer=streaming requires async_save=false"
             )
         if self.cpu_staged_offload.enabled and self.async_save:
             raise ValueError(
