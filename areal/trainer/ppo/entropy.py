@@ -3,10 +3,10 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from typing import TYPE_CHECKING
 
 import torch
-import torch.distributed as dist
 
 if TYPE_CHECKING:
     from areal.api.cli_args import AdaptiveEntropyConfig, PPOActorConfig
@@ -20,7 +20,7 @@ class AdaptiveEntropy:
     target, increase the level by one increment up to the cap and apply it
     on the next update. At or above the target, decrease the level and
     temporarily disable the bonus. The level and active coefficient live
-    on the actor and are reset to the initial value when it is recreated.
+    on the actor and are restored with its optimizer state.
     """
 
     def __init__(self, settings: AdaptiveEntropyConfig):
@@ -28,37 +28,36 @@ class AdaptiveEntropy:
         self.increment = settings.increment
         self.maximum = settings.maximum
         self.initial = settings.initial
-        self.level: torch.Tensor | None = None
-        self.coefficient: torch.Tensor | None = None
         self.totals: torch.Tensor | None = None
+        self.load_state_dict({})
 
     @classmethod
     def from_config(cls, config: PPOActorConfig) -> AdaptiveEntropy | None:
-        """Build the controller only when the actor opts in."""
         if config.adaptive_entropy is None:
             return None
-        if config.losses or config.use_score_centering:
-            raise ValueError(
-                "Adaptive entropy cannot be combined with named losses or score centering"
-            )
-        if (
-            not config.backend.startswith("megatron:")
-            or not config.megatron.entropy_requires_grad
-            or config.megatron.lm_head_loss_chunk_size
-            or config.loss_aggregation != "token_mean"
-            or config.ppo_n_minibatches != 1
-            or config.enable_tree_training
-        ):
-            raise ValueError(
-                "Adaptive entropy requires ordinary differentiable Megatron logits, token_mean and ppo_n_minibatches=1"
-            )
         return cls(config.adaptive_entropy)
+
+    def state_dict(self) -> dict[str, float]:
+        """Snapshot the two replicated scalars at an optimizer step boundary."""
+        return {"level": float(self.level), "coefficient": float(self.coefficient)}
+
+    def load_state_dict(self, state: dict[str, float]) -> None:
+        """Older checkpoints start at the configured initial value."""
+        level = state["level"] if state else self.initial
+        coefficient = state["coefficient"] if state else self.initial
+        self.level = torch.tensor(level, dtype=torch.float32, device="cpu")
+        self.coefficient = torch.tensor(coefficient, dtype=torch.float32, device="cpu")
+        if not 0 <= self.coefficient <= self.level <= self.maximum:
+            raise ValueError(
+                "Invalid adaptive entropy state for the configured maximum"
+            )
+        self._active = bool(self.coefficient)
+        self.totals = None
 
     def begin(self, device: torch.device) -> None:
         self.totals = torch.zeros(3, device=device, dtype=torch.float32)
-        if self.level is None:
-            self.level = self.totals.new_tensor(self.initial)
-            self.coefficient = self.level
+        self.level = self.level.to(device)
+        self.coefficient = self.coefficient.to(device)
 
     def penalty(
         self,
@@ -68,46 +67,41 @@ class AdaptiveEntropy:
     ) -> torch.Tensor:
         if not entropy.requires_grad:
             raise RuntimeError("The entropy objective received detached entropy")
-        assert self.totals is not None and self.coefficient is not None
-        h = entropy.float()
-        # The control signal uses accepted tokens, the gradient keeps the policy loss denominator.
+        assert self.totals is not None
+        if mask.shape != entropy.shape:
+            raise ValueError("Entropy and accepted mask must have the same shape")
+        h = entropy if self._active else entropy.detach()
+        entropy_sum = torch.where(mask, h.float(), 0.0).sum()
+        # Feedback uses accepted tokens. The loss keeps the policy denominator.
+        denominator = reduction.normalizer().float()
         self.totals.add_(
             torch.stack(
-                (
-                    torch.where(mask, h.detach(), 0.0).sum(),
-                    mask.count_nonzero().float(),
-                    reduction.normalizer().float(),
-                )
+                (entropy_sum.detach(), mask.count_nonzero().float(), denominator)
             )
         )
-        return -self.coefficient * reduction.aggregate(h, mask)
+        if not self._active:
+            return entropy_sum.new_zeros(())
+        return -self.coefficient * (entropy_sum / denominator.clamp_min(1))
 
     @torch.no_grad()
-    def finish_megatron(self, successful: bool) -> dict[str, torch.Tensor]:
-        from megatron.core import parallel_state as mpu
-
+    def advance(
+        self,
+        successful: bool,
+        *,
+        reduce_totals: Callable[[torch.Tensor], None] | None = None,
+    ) -> dict[str, torch.Tensor]:
         assert self.totals is not None
-        # CP reconstruction and TP softmax already expose the complete sequence
-        # and vocabulary. Only the last stage has accumulated the loss.
-        dist.all_reduce(self.totals, group=mpu.get_data_parallel_group())
-        dist.broadcast(
-            self.totals,
-            src=mpu.get_pipeline_model_parallel_last_rank(),
-            group=mpu.get_pipeline_model_parallel_group(),
-        )
-        return self.advance(successful)
-
-    @torch.no_grad()
-    def advance(self, successful: bool) -> dict[str, torch.Tensor]:
-        assert (
-            self.totals is not None
-            and self.level is not None
-            and self.coefficient is not None
-        )
+        if reduce_totals is not None:
+            reduce_totals(self.totals)
         total, count, denominator = self.totals.unbind()
         mean = total / count.clamp_min(1)
         low = mean < self.target
         used = self.coefficient
+        loss = (
+            -used * total / denominator.clamp_min(1)
+            if self._active
+            else total.new_zeros(())
+        )
         if successful:
             valid = (count > 0) & torch.isfinite(mean)
             level = (
@@ -115,6 +109,8 @@ class AdaptiveEntropy:
             ).clamp(0, self.maximum)
             self.level = torch.where(valid, level, self.level)
             self.coefficient = torch.where(valid, torch.where(low, level, 0.0), used)
+            # Read the gate once at the update boundary, never per microbatch.
+            self._active = bool(self.coefficient)
         self.totals = None
         return {
             "entropy_alpha": used,
@@ -122,5 +118,5 @@ class AdaptiveEntropy:
             "entropy_level_next": self.level,
             "entropy_accepted": mean,
             "entropy_accepted_tokens": count,
-            "entropy_loss": -used * total / denominator.clamp_min(1),
+            "entropy_loss": loss,
         }

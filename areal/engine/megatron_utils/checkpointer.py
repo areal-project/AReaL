@@ -21,6 +21,7 @@ import random
 from collections.abc import Callable
 from functools import partial
 from importlib import metadata
+from typing import TYPE_CHECKING
 
 import numpy as np
 import torch
@@ -46,6 +47,9 @@ from areal.engine.megatron_utils.optimizer_chain import (
 )
 from areal.infra.platforms import current_platform
 from areal.utils import logging, stats_tracker
+
+if TYPE_CHECKING:
+    from torch.distributed.checkpoint.stateful import Stateful
 
 logger = logging.getLogger("MegatronCheckpointer")
 
@@ -295,6 +299,7 @@ class MegatronCheckpointManager:
         self.model = model
         self.optimizer = optimizer
         self.lr_scheduler = lr_scheduler
+        self.optimizer_step_states: dict[str, Stateful] = {}
 
         self.use_distributed_optimizer = use_distributed_optimizer
         assert self.use_distributed_optimizer, (
@@ -452,6 +457,12 @@ class MegatronCheckpointManager:
             if self.lr_scheduler is not None:
                 lr_state_dict = self.lr_scheduler.state_dict()
                 state_dict["lr_scheduler"] = lr_state_dict
+
+            # Replicated scalars live in DCP common state. Loading returns
+            # that state without requesting keys absent from old checkpoints.
+            if not is_loading:
+                for name, component in self.optimizer_step_states.items():
+                    state_dict[name] = component.state_dict()
 
         # RNG States State Dict
         if with_rng:
@@ -612,6 +623,8 @@ class MegatronCheckpointManager:
                 f"Loaded optimizer checkpoint from {local_path}",
                 rank=self.rank,
             )
+            for name, component in self.optimizer_step_states.items():
+                component.load_state_dict(state_dict.get(name, {}))
             if self.use_checkpoint_opt_param_scheduler:
                 assert "lr_scheduler" in state_dict, (
                     f"LR scheduler state dict not found in {state_dict.keys()}. Please check the checkpoint file "

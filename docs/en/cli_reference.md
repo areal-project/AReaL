@@ -960,12 +960,19 @@ Configuration for Weights & Biases experiment tracking.
 
 Adjust the entropy bonus after each successful actor update.
 
-| Parameter   | Type  | Default      | Description                                                 |
-| ----------- | ----- | ------------ | ----------------------------------------------------------- |
-| `target`    | float | **Required** | Positive target mean entropy in nats over accepted tokens.  |
-| `increment` | float | `0.005`      | Positive change in coefficient per update, at most maximum. |
-| `maximum`   | float | `0.02`       | Upper bound on the entropy coefficient.                     |
-| `initial`   | float | `0.0`        | Starting coefficient in \[0, maximum\].                     |
+Below target, raise the stored level and apply it on the next update. At or above
+target, lower the level and immediately disable the next bonus to avoid further entropy
+pressure. Keeping the level allows rapid reactivation. With the defaults, crossing above
+target at the cap and then below it changes the level from 0.02 to 0.015 to 0.02, while
+the active coefficient goes from 0.02 to 0 to 0.02. Repeated crossings can cause
+oscillation. Optimizer checkpoints restore both values.
+
+| Parameter   | Type  | Default      | Description                                                                                                  |
+| ----------- | ----- | ------------ | ------------------------------------------------------------------------------------------------------------ |
+| `target`    | float | **Required** | Positive target mean entropy in nats over accepted tokens at actor.temperature.                              |
+| `increment` | float | `0.005`      | Positive step size for the stored level, at most maximum.                                                    |
+| `maximum`   | float | `0.02`       | Upper bound on the entropy coefficient.                                                                      |
+| `initial`   | float | `0.0`        | Starting level and coefficient in \[0, maximum\]. Nonzero values apply a bonus before the first measurement. |
 
 (section-advantage)=
 

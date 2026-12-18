@@ -2,6 +2,7 @@
 
 import functools
 import math
+from collections.abc import Callable
 from contextlib import contextmanager
 from typing import Any
 
@@ -161,12 +162,19 @@ def _infer_prompt_lens(
 class PPOActor:
     _entropy_controller: AdaptiveEntropy | None = None
 
-    def __init__(self, config: PPOActorConfig, engine: TrainEngine):
+    def __init__(
+        self,
+        config: PPOActorConfig,
+        engine: TrainEngine,
+        *,
+        entropy_reducer: Callable[[torch.Tensor], None] | None = None,
+    ):
         self.config = config
         self.engine = engine
 
         self.advantage_fn = resolve_advantage_fn(config)
         self._entropy_controller = AdaptiveEntropy.from_config(config)
+        self._entropy_reducer = entropy_reducer
         self.actor_loss = ActorLoss(config) if config.losses else None
 
         self.temperature = config.temperature
@@ -217,6 +225,11 @@ class PPOActor:
         logger.info("=" * 70)
         logger.info("PPOActor Configuration")
         logger.info("=" * 70)
+
+        if config.adaptive_entropy is not None:
+            logger.info(
+                f"Adaptive entropy: {config.adaptive_entropy}, temperature={config.temperature}"
+            )
 
         # Log PPO mode and proximal policy computation
         if config.use_score_centering:
@@ -787,11 +800,17 @@ class PPOActor:
                         loss_weight_fn=loss_step.loss_weight,
                     )
                 if controller is not None:
-                    metrics = controller.finish_megatron(
-                        bool(train_stat["update_successful"])
+                    metrics = controller.advance(
+                        bool(train_stat["update_successful"]),
+                        reduce_totals=self._entropy_reducer,
                     )
                     for name, value in metrics.items():
-                        stats_tracker.weighted_mean(name, value, torch.ones_like(value))
+                        weight = (
+                            metrics["entropy_accepted_tokens"]
+                            if name == "entropy_accepted"
+                            else torch.ones_like(value)
+                        )
+                        stats_tracker.weighted_mean(name, value, weight)
                 stats_tracker.scalar(**train_stat)
 
     def _split_r3_minibatches(
@@ -1149,7 +1168,7 @@ def grpo_loss_fn(
     # M2 and rejection narrow both numerators while the engine weight remains
     # the original valid-token count. Keep both objectives on that denominator.
     mopd_normalization_mask = denominator_mask
-    mopd_loss_mask = stat.get("behave_mask", loss_mask).bool()
+    accepted_mask = stat.get("behave_mask", loss_mask).bool()
 
     teacher_logp = input_data.get("teacher_logp")
     rl_loss_weight = input_data.get("rl_loss_weight", 1.0)
@@ -1187,7 +1206,7 @@ def grpo_loss_fn(
             old_logprobs=behavior_logp,
             teacher_logp_sum=mopd_teacher_logp_sum,
             teacher_weight_sum=teacher_weight_sum,
-            loss_mask=mopd_loss_mask,
+            loss_mask=accepted_mask,
             normalization_mask=mopd_normalization_mask,
         )
         rkl_stat = mopd_stats["reverse_kl"].float()
@@ -1211,7 +1230,7 @@ def grpo_loss_fn(
 
     if entropy_controller is not None:
         loss = loss + entropy_controller.penalty(
-            live_entropy, loss_mask & mopd_loss_mask, pg_reduction
+            live_entropy, accepted_mask, pg_reduction
         )
 
     # Match the engine's aggregation across microbatches and data-parallel ranks.
@@ -1330,7 +1349,6 @@ def grpo_loss_fn(
         )
 
     # Log proximal approximation metrics
-    compute_logp_mask = stat.get("behave_mask", loss_mask)
     _log_proximal_approximation_stats(
         prox_logp_method=prox_logp_method,
         prox_logp_gt=prox_logp_gt,
@@ -1338,7 +1356,7 @@ def grpo_loss_fn(
         logprobs=logprobs.detach(),
         versions=input_data.get("versions"),
         current_version=current_version,
-        compute_logp_mask=compute_logp_mask,
+        compute_logp_mask=accepted_mask,
     )
 
     return loss

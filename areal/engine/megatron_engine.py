@@ -4596,7 +4596,18 @@ class MegatronPPOActor(MegatronEngine):
         from areal.trainer.ppo.actor import PPOActor
 
         super().__init__(config)
-        self.actor = PPOActor(config, self)
+        self.actor = PPOActor(config, self, entropy_reducer=self._reduce_entropy_totals)
+
+    @staticmethod
+    def _reduce_entropy_totals(totals: torch.Tensor) -> None:
+        # TP and CP already expose the full vocabulary and sequence. Only the
+        # last pipeline stage has computed the loss and accumulated feedback.
+        dist.all_reduce(totals, group=mpu.get_data_parallel_group())
+        dist.broadcast(
+            totals,
+            src=mpu.get_pipeline_model_parallel_last_rank(),
+            group=mpu.get_pipeline_model_parallel_group(),
+        )
 
     def initialize(
         self,
@@ -4606,6 +4617,9 @@ class MegatronPPOActor(MegatronEngine):
         **kwargs,
     ) -> None:
         super().initialize(addr, ft_spec, *args, **kwargs)
+        controller = self.actor._entropy_controller
+        if controller is not None and self.checkpointer is not None:
+            self.checkpointer.optimizer_step_states["adaptive_entropy"] = controller
 
     def configure_mopd_loss(self, config) -> None:
         self.actor.configure_mopd_loss(config)
