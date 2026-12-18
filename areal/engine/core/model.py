@@ -91,6 +91,20 @@ def is_qwen3_5_model(model_type: str) -> bool:
     return model_type in ["qwen3_5", "qwen3_5_text", "qwen3_5_moe", "qwen3_5_moe_text"]
 
 
+def is_qwen3_5_vl_model(model_type: str) -> bool:
+    return model_type in ["qwen3_5", "qwen3_5_moe"]
+
+
+def uses_qwen_vl_mrope(model_type: str) -> bool:
+    """Qwen VLMs that need mRoPE position ids and a vision tower shielded from
+    text packing kwargs.
+
+    Broader than ``is_qwen_vl_model``, which also selects the Qwen-VL weight-name
+    mapping for weight sync that Qwen3.5 does not share.
+    """
+    return is_qwen_vl_model(model_type) or is_qwen3_5_vl_model(model_type)
+
+
 class SequencePackingMode(str, Enum):
     WRAPPER_THD = "wrapper_thd"
     MODEL_THD = "model_thd"
