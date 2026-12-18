@@ -70,6 +70,11 @@ Use `implementation: my_package.my_module.scale_outcome` and `kwargs: {factor: 0
 The module must be available on every actor worker. Functions must preserve tensor row
 order, grouping, and device. Do not modify the input mapping or its tensors in place.
 
+In v1 proxy workflows, an agent can provide extra outcome inputs with
+`augment_exported_interactions(interactions)`. It runs after response validation and
+before grouping. Add row-aligned tensors to each interaction's tensor dictionary and
+provide the same tensor keys for every interaction in the batch.
+
 When reward normalization uses explicit logical rollout references, custom shaping must
 also return `OutcomeResult.normalization_rewards`: one shaped reference per logical
 rollout, before bias, scaling, and clipping. Read the raw references and row mapping

@@ -9,12 +9,16 @@ rollouts and routes requests to the wrong proxy session.
 """
 
 import asyncio
+import math
 import os
 import sys
 import time
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from areal.utils import logging
+
+if TYPE_CHECKING:
+    from areal.experimental.openai.types import InteractionWithTokenLogpReward
 
 logger = logging.getLogger("AReaL-SWEAgent")
 
@@ -120,6 +124,8 @@ class SWEAgentWorkflow:
         gen_args: Generation arguments (unused; token limits come from
             the AReaL-SWEAgent config YAML).
         timeout: Maximum time allowed for a single episode (default: 1800s).
+        export_reward_validation_mask: Include response validation in exported rows.
+        export_episode_reward: Supply the task score for concat export.
     """
 
     def __init__(
@@ -127,16 +133,54 @@ class SWEAgentWorkflow:
         econfig: dict | None = None,
         gen_args: dict | None = None,
         timeout: float = 1800.0,
+        *,
+        export_reward_validation_mask: bool = False,
+        export_episode_reward: bool = False,
     ):
         if econfig is None:
             econfig = {}
         self.econfig = econfig
         self.gen_args = gen_args or {}
         self.timeout = econfig.get("timeout", timeout)
+        self.export_reward_validation_mask = export_reward_validation_mask
+        self.export_episode_reward = export_episode_reward
 
         # Ensure AReaL-SWEAgent is importable at construction time so we get an early
         # warning if the path is wrong, rather than failing mid-training.
         _ensure_aweagent_importable(_configured_aweagent_root(econfig))
+
+    def augment_exported_interactions(
+        self, interactions: dict[str, "InteractionWithTokenLogpReward"]
+    ) -> None:
+        """Expose row validity when binary shaping is enabled."""
+        if self.export_reward_validation_mask:
+            from examples.swe.efficiency import add_reward_validation_mask
+
+            add_reward_validation_mask(interactions)
+
+    def get_episode_reward_for_export(
+        self, data: dict[str, Any], reward: float, *, export_style: str
+    ) -> float | None:
+        """Use the final task score for opted-in concat exports."""
+        if (
+            self.export_episode_reward
+            and export_style == "concat"
+            and math.isfinite(reward)
+        ):
+            return reward
+        return None
+
+    def get_failure_reward_for_export(
+        self, data: dict[str, Any], *, export_style: str
+    ) -> float | None:
+        """Apply the same concat scoring rules to recovered model failures."""
+        return self.get_episode_reward_for_export(data, 0.0, export_style=export_style)
+
+    def get_response_validation_policy_for_export(
+        self, data: dict[str, Any], reward: float, *, export_style: str
+    ) -> str:
+        """Apply the usual response checks to every retained JSONL leaf."""
+        return "all_leaves"
 
     async def run(
         self, data: dict[str, Any], **extra_kwargs: Any
