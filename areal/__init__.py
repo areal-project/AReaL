@@ -4,17 +4,21 @@
 
 from .version import __version__  # noqa
 
-from .infra import (
-    RolloutController,
-    StalenessManager,
-    TrainController,
-    WorkflowExecutor,
-    current_platform,
-    workflow_context,
-)
-
 
 def __getattr__(name: str):
+    if name in (
+        "RolloutController",
+        "StalenessManager",
+        "TrainController",
+        "WorkflowExecutor",
+        "current_platform",
+        "workflow_context",
+    ):
+        from . import infra
+
+        value = getattr(infra, name)
+        globals()[name] = value
+        return value
     if name in ("DPOTrainer", "PPOTrainer", "RWTrainer", "SFTTrainer"):
         from .trainer import DPOTrainer, PPOTrainer, RWTrainer, SFTTrainer
 
