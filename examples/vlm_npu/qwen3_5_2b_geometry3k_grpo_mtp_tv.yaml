@@ -110,12 +110,6 @@ actor:
     mtp_tv_two_step_chain: true
     mtp_tv_topk: 64
     mtp_tv_proj_chunk_size: 512
-    mtp_tv_col_chunk_size: 16384
-    mtp_tv_tau: 0.0
-    mtp_tv_global_denom: true
-    mtp_tv_fullvocab_teacher: true
-    mtp_tv_use_teacher_cache: true
-    mtp_tv_drain: false
     mtp_tv_diagnostics: false
     mtp_grad_clip_mode: grouped
     mtp_lr: 5.0e-6

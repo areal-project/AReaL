@@ -47,7 +47,7 @@ def test_streaming_lse_and_teacher_topk_matches_dense_fullvocab():
     w = torch.randn(vocab, hidden, dtype=torch.float32)
 
     p_stream, idx_stream, lse_stream = compute_chunk_teacher_distribution(
-        h, w, topk=topk, col_chunk_size=64, global_denom=True
+        h, w, topk=topk, col_chunk_size=64
     )
 
     logits_ref = h @ w.t()
@@ -60,13 +60,6 @@ def test_streaming_lse_and_teacher_topk_matches_dense_fullvocab():
     torch.testing.assert_close(p_stream, p_ref, rtol=1e-5, atol=1e-5)
     assert (p_stream.sum(dim=-1) < 1.0).all()
 
-    p_renorm, _, _ = compute_chunk_teacher_distribution(
-        h, w, topk=topk, col_chunk_size=64, global_denom=False
-    )
-    torch.testing.assert_close(
-        p_renorm.sum(dim=-1), torch.ones(rows), rtol=1e-5, atol=1e-5
-    )
-
 
 def test_analytical_tv_gradient_matches_autograd_and_zero_row_sum():
     torch.manual_seed(42)
@@ -77,7 +70,7 @@ def test_analytical_tv_gradient_matches_autograd_and_zero_row_sum():
     row_mask = torch.tensor([1, 1, 0, 1, 1, 0, 1, 1], dtype=torch.float32)
 
     p_topk, top_idx, _ = compute_chunk_teacher_distribution(
-        t_h, w, topk=topk, col_chunk_size=32, global_denom=True
+        t_h, w, topk=topk, col_chunk_size=32
     )
 
     loss_row, dh_hard, diag_hard = compute_chunk_tv_grad_h(
@@ -193,7 +186,6 @@ def test_surrogate_forward_parity_and_single_bptt_isolation():
         col_chunk_size=32,
         topk=16,
         weight=0.1,
-        drain=False,
     )
 
     loss, diag = _compute_tv_surrogate_loss(
@@ -244,16 +236,13 @@ def test_global_denom_perfect_alignment_equals_exact_tail_floor():
     align = build_pos1_pos2_alignment(
         torch.ones(10, dtype=torch.long), torch.zeros(10, dtype=torch.long)
     )
-    cfg = MtpTVConfig(
-        enabled=True, two_step_chain=False, topk=8, col_chunk_size=16, global_denom=True
-    )
+    cfg = MtpTVConfig(enabled=True, two_step_chain=False, topk=8, col_chunk_size=16)
 
     p_ref, _, _ = compute_chunk_teacher_distribution(
         trunk.index_select(0, align.target1_idx),
         w,
         topk=8,
         col_chunk_size=16,
-        global_denom=True,
     )
     valid = align.m1 > 0
     expected_p_tail = float((1.0 - p_ref.sum(dim=-1))[valid].mean().item())
@@ -381,7 +370,6 @@ def test_chunked_lm_head_cli_args_and_denominator_override_equivalence():
         mtp_tv_two_step_chain=True,
         mtp_grad_clip_mode="grouped",
         mtp_lr=5.0e-6,
-        mtp_weight_decay=0.02,
     )
     assert cfg.chunked_lm_head_size == 1024
     assert cfg.mtp_loss_type == "tv"
@@ -521,7 +509,6 @@ def test_grouped_grad_clip_inline_step_and_decoupled_mtp_lr():
             [model],
             grad_clip_mode="grouped",
             mtp_lr=5.0e-6,
-            mtp_weight_decay=0.02,
         )
         is True
     )
@@ -530,13 +517,13 @@ def test_grouped_grad_clip_inline_step_and_decoupled_mtp_lr():
     assert sub.param_groups[1]["is_mtp"] is True
     assert sub.param_groups[2]["is_mtp"] is True
     assert sub.param_groups[1]["lr"] == 5.0e-6
-    assert sub.param_groups[1]["weight_decay"] == 0.02
+    assert sub.param_groups[1]["weight_decay"] == 0.01
     assert sub.param_groups[2]["weight_decay"] == 0.0
 
     # Simulate policy scheduler decaying all groups to 0, then re-enforcing mtp_lr.
     for g in chained.param_groups:
         g["lr"] = 0.0
-    assert apply_mtp_absolute_lr(chained, 5.0e-6, 0.02) == 2
+    assert apply_mtp_absolute_lr(chained, 5.0e-6) == 2
     assert sub.param_groups[0]["lr"] == 0.0
     assert sub.param_groups[1]["lr"] == 5.0e-6
 

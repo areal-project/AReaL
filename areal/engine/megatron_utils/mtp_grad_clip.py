@@ -7,10 +7,10 @@ Provides two orthogonal optimizer extensions when ``enable_mtp_training=True``:
 1. **Decoupled MTP learning rate (``megatron.mtp_lr``)**:
    Places MTP draft-head parameters into dedicated ``param_groups`` inside the
    existing Megatron optimizer (via ``scale_lr_cond`` or ``config_overrides``),
-   and locks those groups to the configured absolute ``mtp_lr`` (and optional
-   ``mtp_weight_decay``) independent of ``actor.optimizer.lr`` and its LR
-   scheduler. Works cleanly with ``DistributedOptimizer`` and ``swap_optimizer``
-   without touching optimizer-private CPU buffers.
+   and locks those groups to the configured absolute ``mtp_lr`` independent of
+   ``actor.optimizer.lr`` and its LR scheduler. Works cleanly with
+   ``DistributedOptimizer`` and ``swap_optimizer`` without touching
+   optimizer-private CPU buffers.
 
 2. **Grouped gradient clipping (``megatron.mtp_grad_clip_mode='grouped'``)**:
    Because MTP distillation gradients are typically an order of magnitude larger
@@ -156,7 +156,6 @@ def build_mtp_optimizer_kwargs(
     models: list[torch.nn.Module],
     *,
     mtp_lr: float,
-    mtp_weight_decay: float | None = None,
 ) -> dict[str, Any]:
     """Build ``get_megatron_optimizer`` kwargs to isolate MTP ``param_groups``.
 
@@ -199,8 +198,6 @@ def build_mtp_optimizer_kwargs(
         mtp_opt_cfg.lr = float(mtp_lr)
         if hasattr(mtp_opt_cfg, "min_lr"):
             mtp_opt_cfg.min_lr = float(mtp_lr)
-        if mtp_weight_decay is not None and hasattr(mtp_opt_cfg, "weight_decay"):
-            mtp_opt_cfg.weight_decay = float(mtp_weight_decay)
         return {"config_overrides": {ParamKey(attr="_areal_is_mtp_param"): mtp_opt_cfg}}
 
     raise RuntimeError(
@@ -259,7 +256,6 @@ def mark_and_validate_mtp_param_groups(
 def apply_mtp_absolute_lr(
     optimizer: Any,
     mtp_lr: float,
-    mtp_weight_decay: float | None = None,
 ) -> int:
     """Enforce exact absolute ``mtp_lr`` on MTP ``param_groups`` without touching policy."""
     updated = 0
@@ -279,8 +275,6 @@ def apply_mtp_absolute_lr(
             if not group.get("is_mtp", False):
                 continue
             group["lr"] = float(mtp_lr)
-            if mtp_weight_decay is not None and group.get("wd_mult", 1.0) != 0.0:
-                group["weight_decay"] = float(mtp_weight_decay)
             updated += 1
     return updated
 
@@ -382,7 +376,6 @@ def install_mtp_optimizer_patches(
     *,
     grad_clip_mode: str = "global",
     mtp_lr: float | None = None,
-    mtp_weight_decay: float | None = None,
 ) -> bool:
     """Install grouped gradient clipping and/or decoupled absolute ``mtp_lr``.
 
@@ -412,12 +405,11 @@ def install_mtp_optimizer_patches(
         n_mtp_groups, n_pol_groups = mark_and_validate_mtp_param_groups(
             optimizer, models
         )
-        apply_mtp_absolute_lr(optimizer, mtp_lr, mtp_weight_decay)
+        apply_mtp_absolute_lr(optimizer, mtp_lr)
         logger.info(
-            "[MTP-OPT] Isolated MTP param_groups: mtp_lr=%.3e mtp_wd=%s "
+            "[MTP-OPT] Isolated MTP param_groups: mtp_lr=%.3e "
             "mtp_groups=%d policy_groups=%d mtp_params=%d",
             mtp_lr,
-            mtp_weight_decay,
             n_mtp_groups,
             n_pol_groups,
             len(mtp_param_ids),

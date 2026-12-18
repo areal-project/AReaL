@@ -1121,55 +1121,6 @@ class MegatronEngineConfig:
         },
     )
 
-    mtp_tv_col_chunk_size: int = field(
-        default=16384,
-        metadata={
-            "help": "Column tile width for streaming FP32 log-sum-exp in TV "
-            "distillation."
-        },
-    )
-
-    mtp_tv_tau: float = field(
-        default=0.0,
-        metadata={
-            "help": "Sigmoid smoothing temperature for the TV indicator "
-            "1[q_j <= p_j]; 0.0 uses the exact hard step indicator."
-        },
-    )
-
-    mtp_tv_global_denom: bool = field(
-        default=True,
-        metadata={
-            "help": "Normalize teacher top-K probabilities by the exact full-vocab "
-            "global LSE denominator (True) rather than renormalizing inside top-K."
-        },
-    )
-
-    mtp_tv_fullvocab_teacher: bool = field(
-        default=True,
-        metadata={
-            "help": "Gather teacher top-K candidates across tensor-parallel ranks "
-            "within each row chunk to select the exact global top-K."
-        },
-    )
-
-    mtp_tv_use_teacher_cache: bool = field(
-        default=True,
-        metadata={
-            "help": "Cache computed teacher top-K distributions per chunk within "
-            "a microbatch."
-        },
-    )
-
-    mtp_tv_drain: bool = field(
-        default=False,
-        metadata={
-            "help": "Drain analytical TV gradients chunk-by-chunk via "
-            "torch.autograd.backward instead of accumulating a single inline "
-            "straight-through surrogate scalar."
-        },
-    )
-
     mtp_tv_diagnostics: bool = field(
         default=False,
         metadata={
@@ -1195,14 +1146,6 @@ class MegatronEngineConfig:
             "help": "Optional absolute learning rate for the MTP draft head, "
             "decoupled from actor.optimizer.lr and its LR scheduler via dedicated "
             "optimizer param_groups."
-        },
-    )
-
-    mtp_weight_decay: float | None = field(
-        default=None,
-        metadata={
-            "help": "Optional independent weight decay for MTP draft head "
-            "param_groups when mtp_lr is set. None inherits actor.optimizer.weight_decay."
         },
     )
 
@@ -1272,26 +1215,11 @@ class MegatronEngineConfig:
             raise ValueError(
                 f"mtp_tv_proj_chunk_size must be >= 1, got {self.mtp_tv_proj_chunk_size}"
             )
-        if self.mtp_tv_col_chunk_size < 1:
-            raise ValueError(
-                f"mtp_tv_col_chunk_size must be >= 1, got {self.mtp_tv_col_chunk_size}"
-            )
-        if not math.isfinite(self.mtp_tv_tau) or self.mtp_tv_tau < 0:
-            raise ValueError(
-                f"mtp_tv_tau must be finite and non-negative, got {self.mtp_tv_tau}"
-            )
         if self.mtp_lr is not None and (
             not math.isfinite(self.mtp_lr) or self.mtp_lr < 0
         ):
             raise ValueError(
                 f"mtp_lr must be finite and non-negative, got {self.mtp_lr}"
-            )
-        if self.mtp_weight_decay is not None and (
-            not math.isfinite(self.mtp_weight_decay) or self.mtp_weight_decay < 0
-        ):
-            raise ValueError(
-                "mtp_weight_decay must be finite and non-negative, got "
-                f"{self.mtp_weight_decay}"
             )
         if self.enable_mtp_training and self.bridge_type != "megatron-bridge":
             raise ValueError(

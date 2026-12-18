@@ -1451,7 +1451,6 @@ class MegatronEngine(TrainEngine):
             apply_mtp_absolute_lr(
                 self.optimizer,
                 mtp_abs_lr,
-                self.mcore_config.mtp_weight_decay,
             )
         with trace_scope("megatron_engine.step"):
             update_successful, grad_norm, _ = self.optimizer.step()
@@ -1489,7 +1488,6 @@ class MegatronEngine(TrainEngine):
             apply_mtp_absolute_lr(
                 self.optimizer,
                 mtp_abs_lr,
-                self.mcore_config.mtp_weight_decay,
             )
 
     def forward_backward_batch(
@@ -2644,7 +2642,6 @@ class MegatronEngine(TrainEngine):
                     mcore_opt_config,
                     self.model,
                     mtp_lr=self._mtp_absolute_lr,
-                    mtp_weight_decay=self.mcore_config.mtp_weight_decay,
                 )
 
         self.optimizer = get_megatron_optimizer(
@@ -2660,7 +2657,6 @@ class MegatronEngine(TrainEngine):
                 self.model,
                 grad_clip_mode=self.mcore_config.mtp_grad_clip_mode,
                 mtp_lr=self._mtp_absolute_lr,
-                mtp_weight_decay=self.mcore_config.mtp_weight_decay,
             )
 
         warmup_steps_proportion = self.optimizer_config.warmup_steps_proportion
@@ -2696,7 +2692,6 @@ class MegatronEngine(TrainEngine):
             apply_mtp_absolute_lr(
                 self.optimizer,
                 self._mtp_absolute_lr,
-                self.mcore_config.mtp_weight_decay,
             )
 
         # MegatronCheckpointManager now only support distributed optimizer which lora does not support

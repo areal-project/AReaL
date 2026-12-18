@@ -73,11 +73,6 @@ class MtpTVConfig:
     proj_chunk_size: int = 512
     col_chunk_size: int = 16384
     topk: int = 64
-    tau: float = 0.0
-    global_denom: bool = True
-    fullvocab_teacher: bool = True
-    use_teacher_cache: bool = True
-    drain: bool = False
     diagnostics: bool = False
     pos1_strict_mask: bool = True
     temperature: float = 1.0
@@ -97,19 +92,7 @@ class MtpTVConfig:
             proj_chunk_size=max(
                 1, int(getattr(mcore_config, "mtp_tv_proj_chunk_size", 512))
             ),
-            col_chunk_size=max(
-                1, int(getattr(mcore_config, "mtp_tv_col_chunk_size", 16384))
-            ),
             topk=max(1, int(getattr(mcore_config, "mtp_tv_topk", 64))),
-            tau=max(0.0, float(getattr(mcore_config, "mtp_tv_tau", 0.0))),
-            global_denom=bool(getattr(mcore_config, "mtp_tv_global_denom", True)),
-            fullvocab_teacher=bool(
-                getattr(mcore_config, "mtp_tv_fullvocab_teacher", True)
-            ),
-            use_teacher_cache=bool(
-                getattr(mcore_config, "mtp_tv_use_teacher_cache", True)
-            ),
-            drain=bool(getattr(mcore_config, "mtp_tv_drain", False)),
             diagnostics=bool(getattr(mcore_config, "mtp_tv_diagnostics", False)),
             temperature=float(temperature),
         )
@@ -456,7 +439,6 @@ def _streaming_lse_and_optional_topk(
     col_chunk_size: int,
     temperature: float = 1.0,
     topk: int = 0,
-    fullvocab_gather: bool = True,
     tp_group: dist.ProcessGroup | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
     """Compute exact full-vocab FP32 LSE (and optional global top-K) via column tiling."""
@@ -504,7 +486,7 @@ def _streaming_lse_and_optional_topk(
     else:
         lse = m_loc + torch.log(s_loc.clamp_min(1e-38))
 
-    if topk > 0 and tp_world > 1 and fullvocab_gather:
+    if topk > 0 and tp_world > 1:
         assert top_vals is not None and top_idx is not None
         vals_list = [torch.empty_like(top_vals) for _ in range(tp_world)]
         idx_list = [torch.empty_like(top_idx) for _ in range(tp_world)]
@@ -528,11 +510,9 @@ def compute_chunk_teacher_distribution(
     topk: int = 64,
     col_chunk_size: int = 16384,
     temperature: float = 1.0,
-    global_denom: bool = True,
-    fullvocab_teacher: bool = True,
     tp_group: dist.ProcessGroup | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Compute teacher ``(p_topk, topk_global_idx, lse_global)`` for a row chunk."""
+    """Compute exact global-denominator teacher ``(p_topk, topk_global_idx, lse_global)``."""
     lse_t, top_vals, top_idx = _streaming_lse_and_optional_topk(
         teacher_hidden.detach(),
         weight_local.detach(),
@@ -540,14 +520,10 @@ def compute_chunk_teacher_distribution(
         col_chunk_size=col_chunk_size,
         temperature=temperature,
         topk=topk,
-        fullvocab_gather=fullvocab_teacher,
         tp_group=tp_group,
     )
     assert top_vals is not None and top_idx is not None
-    if global_denom:
-        p_topk = torch.exp(top_vals - lse_t.unsqueeze(-1))
-    else:
-        p_topk = torch.softmax(top_vals, dim=-1)
+    p_topk = torch.exp(top_vals - lse_t.unsqueeze(-1))
     return p_topk, top_idx, lse_t
 
 
@@ -738,27 +714,19 @@ def _compute_tv_surrogate_loss(
             f"h1={h1_c.shape[0]}, h2={h2_c.shape[0]}."
         )
 
-    teacher_cache: dict[int, tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = {}
     chunk_size = cfg.proj_chunk_size
 
-    def _get_teacher_chunk(target_indices: torch.Tensor, cache_key: int):
-        if cfg.use_teacher_cache and cache_key in teacher_cache:
-            return teacher_cache[cache_key]
+    def _get_teacher_chunk(target_indices: torch.Tensor):
         t_h = trunk_c.index_select(0, target_indices)
-        res = compute_chunk_teacher_distribution(
+        return compute_chunk_teacher_distribution(
             t_h,
             weight_local,
             bias_local,
             topk=cfg.topk,
             col_chunk_size=cfg.col_chunk_size,
             temperature=cfg.temperature,
-            global_denom=cfg.global_denom,
-            fullvocab_teacher=cfg.fullvocab_teacher,
             tp_group=tp_group,
         )
-        if cfg.use_teacher_cache:
-            teacher_cache[cache_key] = res
-        return res
 
     prows: list[torch.Tensor] = []
     real_sum = torch.zeros((), dtype=torch.float32, device=device)
@@ -772,13 +740,12 @@ def _compute_tv_surrogate_loss(
     for chunk_idx in range(num_chunks):
         s0 = chunk_idx * chunk_size
         s1 = min(s0 + chunk_size, n)
-        is_last = chunk_idx == num_chunks - 1
 
         m1_chunk = alignment.m1[s0:s1]
         t1_idx = alignment.target1_idx[s0:s1]
         h1_chunk = h1_c[s0:s1]
 
-        p_t1, idx_t1, _ = _get_teacher_chunk(t1_idx, cache_key=chunk_idx * 2)
+        p_t1, idx_t1, _ = _get_teacher_chunk(t1_idx)
         loss_row1, dh1, d1 = compute_chunk_tv_grad_h(
             h1_chunk,
             p_t1,
@@ -786,7 +753,6 @@ def _compute_tv_surrogate_loss(
             m1_chunk,
             weight_local,
             bias_local,
-            tau=cfg.tau,
             col_chunk_size=cfg.col_chunk_size,
             temperature=cfg.temperature,
             tp_group=tp_group,
@@ -803,7 +769,7 @@ def _compute_tv_surrogate_loss(
             t2_idx = alignment.target2_idx[s0:s1]
             h2_chunk = h2_c[s0:s1]
 
-            p_t2, idx_t2, _ = _get_teacher_chunk(t2_idx, cache_key=chunk_idx * 2 + 1)
+            p_t2, idx_t2, _ = _get_teacher_chunk(t2_idx)
             loss_row2, dh2, d2 = compute_chunk_tv_grad_h(
                 h2_chunk,
                 p_t2,
@@ -811,7 +777,6 @@ def _compute_tv_surrogate_loss(
                 m2_chunk,
                 weight_local,
                 bias_local,
-                tau=cfg.tau,
                 col_chunk_size=cfg.col_chunk_size,
                 temperature=cfg.temperature,
                 tp_group=tp_group,
@@ -838,22 +803,13 @@ def _compute_tv_surrogate_loss(
             chunk_proxy = prow1.sum()
             real_sum.add_((loss_row1 * m1_chunk).sum())
 
-        if cfg.drain and chunk_proxy.requires_grad:
-            torch.autograd.backward(
-                chunk_proxy * cfg.weight,
-                retain_graph=not is_last,
-            )
-        else:
-            prows.append(chunk_proxy)
+        prows.append(chunk_proxy)
 
     n1_denom = p1_count.clamp_min(1.0)
     real_scalar = real_sum / n1_denom
 
-    if cfg.drain:
-        total_loss = real_scalar * cfg.weight
-    else:
-        comb = torch.stack(prows).sum()
-        total_loss = (real_scalar + (comb - comb.detach())) * cfg.weight
+    comb = torch.stack(prows).sum()
+    total_loss = (real_scalar + (comb - comb.detach())) * cfg.weight
 
     diag = {
         "mtp_pos1_loss": float((p1_loss_sum / n1_denom).item()),
@@ -1091,8 +1047,6 @@ def compute_mtp_tv_loss(
         batch.setdefault("mtp_tv_diag", {})
         batch["mtp_tv_diag"].update(agg_diag)
 
-    if cfg.drain:
-        return main_hidden
     if _MTP_CHUNKED_BWD_ACTIVE.get():
         # Stash MTP root for chunked LM-head dual-root backward.
         push_mtp_chunked_bwd(loss_scalar, torch.ones_like(loss_scalar))
@@ -1298,16 +1252,10 @@ def install_mtp_tv_wiring(mcore_config: Any, *, temperature: float = 1.0) -> boo
     _patch_mtp_block_for_two_step_chain()
     logger.info(
         "[MTP-TV] Installed TV distillation wiring: two_step_chain=%s, weight=%s, "
-        "proj_chunk=%d, col_chunk=%d, topk=%d, tau=%s, global_denom=%s, "
-        "fullvocab=%s, drain=%s",
+        "proj_chunk=%d, topk=%d",
         cfg.two_step_chain,
         cfg.weight,
         cfg.proj_chunk_size,
-        cfg.col_chunk_size,
         cfg.topk,
-        cfg.tau,
-        cfg.global_denom,
-        cfg.fullvocab_teacher,
-        cfg.drain,
     )
     return True
