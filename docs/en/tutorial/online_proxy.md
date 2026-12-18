@@ -218,8 +218,9 @@ the interaction. By calling `start_session` multiple times, the old session is
 automatically ended, its trajectory exported for training, and a new session starts with
 the same API key. No reconfiguration of your application is needed between episodes.
 
-For details of training the OpenClaw agent, see
-[OpenClaw example](../../../examples/openclaw/README.md).
+The
+[OpenClaw example](https://github.com/areal-project/AReaL/tree/main/examples/openclaw)
+demonstrates this workflow with ZeroClaw.
 
 ## Authentication
 

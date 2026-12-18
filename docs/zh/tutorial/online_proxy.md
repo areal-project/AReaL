@@ -196,7 +196,8 @@ AReaL 内置了速率限制，称为**新鲜度控制（staleness control）**�
 核心使用差异在于，OpenClaw 示例在整个交互过程中使用**固定的** API 密钥。 通过多次调用
 `start_session`，旧会话会自动结束，其轨迹导出用于训练，然后使用相同的 API 密钥启动新会话。两轮之间无需重新配置您的应用程序。
 
-有关训练 OpenClaw 智能体的详细信息，请参阅 [OpenClaw 示例](../../../examples/openclaw/README.md)。
+[OpenClaw 示例](https://github.com/areal-project/AReaL/tree/main/examples/openclaw)使用
+ZeroClaw 演示了这一流程。
 
 ## 认证机制
 
