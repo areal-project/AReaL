@@ -212,6 +212,25 @@ generation，但恢复仍使用 `LATEST` 选中的 generation。指针成功切�
 1. 训练从 `last_step_info.next().global_step` 继续
 1. 推理引擎权重同步以匹配恢复的状态
 
+### 从旧版 Megatron critic 检查点重启
+
+旧版 Megatron critic 可能在 DDP 完成优化器分桶后才安装 ValueHead。这类检查点中有模型权重，但优化器状态中缺少 ValueHead
+对应的部分。即使并行配置不变，加载优化器时也可能因分桶大小不匹配而失败。
+
+对于标准 Megatron DDP，保持实验名、试次名和并行配置不变，**启动新的训练进程**。此恢复方式要求
+`optimizer_cpu_offload=False`。首次重启时保留原有恢复配置，并覆盖以下字段。
+
+```yaml
+recover:
+  mode: auto
+  no_load_optim: true
+  no_save_optim: false
+```
+
+训练会恢复模型权重、随机数状态、数据读取位置和训练步数。**Actor 和 critic 都会使用新初始化的优化器和学习率调度器**，原有的 Adam
+动量和学习率预热进度会丢失。学习率调度器从第 0 步重新计数，因此剩余训练步数可能不足以让余弦衰减达到
+`min_lr`。等新的恢复检查点保存完成并包含优化器状态后，后续重启请移除 `no_load_optim` 覆盖项。常规断点续训保持默认值即可。
+
 ## 最佳实践
 
 ### 频率指南

@@ -1422,8 +1422,10 @@ class MegatronEngine(TrainEngine):
         binder = getattr(self, "_qwen4_awex_frozen_binder", None)
         if binder is not None:
             binder.invalidate()
+        # Model-only DCP loads also need the optimizer's resident master weights.
         with self._checkpoint_aware_context(
-            with_model=True, with_optimizer=meta.with_optim
+            with_model=True,
+            with_optimizer=meta.with_optim or meta.weight_format == "dcp",
         ):
             if meta.weight_format == "hf":
                 if meta.with_optim:
