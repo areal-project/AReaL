@@ -2113,6 +2113,57 @@ class LossTermConfig:
 
 
 @dataclass
+class AdaptiveEntropyConfig:
+    """Adjust the entropy bonus after each successful actor update.
+
+    Below target, raise the stored level and apply it on the next update.
+    At or above target, lower the level and immediately disable the next
+    bonus to avoid further entropy pressure. Keeping the level allows rapid
+    reactivation. With the defaults, crossing above target at the cap and
+    then below it changes the level from 0.02 to 0.015 to 0.02, while the
+    active coefficient goes from 0.02 to 0 to 0.02. Repeated crossings can
+    cause oscillation. Optimizer checkpoints restore both values.
+    """
+
+    target: float = field(
+        metadata={
+            "help": "Positive target mean entropy in nats over accepted tokens at actor.temperature."
+        },
+    )
+    increment: float = field(
+        default=0.005,
+        metadata={"help": "Positive step size for the stored level, at most maximum."},
+    )
+    maximum: float = field(
+        default=0.02, metadata={"help": "Upper bound on the entropy coefficient."}
+    )
+    initial: float = field(
+        default=0.0,
+        metadata={
+            "help": "Starting level and coefficient in [0, maximum]. Nonzero values apply a bonus before the first measurement."
+        },
+    )
+
+    def __post_init__(self) -> None:
+        for name in ("target", "increment", "maximum", "initial"):
+            value = getattr(self, name)
+            if (
+                isinstance(value, bool)
+                or not isinstance(value, (int, float))
+                or not math.isfinite(value)
+            ):
+                raise ValueError(
+                    f"actor.adaptive_entropy.{name} must be a finite number"
+                )
+        if self.target <= 0:
+            raise ValueError("actor.adaptive_entropy.target must be positive")
+        if not 0 < self.increment <= self.maximum:
+            raise ValueError("actor.adaptive_entropy requires 0 < increment <= maximum")
+        if not 0 <= self.initial <= self.maximum:
+            raise ValueError("actor.adaptive_entropy requires 0 <= initial <= maximum")
+
+
+@dataclass
 class PPOActorConfig(TrainEngineConfig):
     """Configuration for PPO actor model, a subclass of a TrainEngine."""
 
@@ -2127,6 +2178,14 @@ class PPOActorConfig(TrainEngineConfig):
         default_factory=dict,
         metadata={
             "help": "Named token losses with independent support and reduction. Empty preserves the existing objective; a nonempty mapping replaces it."
+        },
+    )
+
+    adaptive_entropy: AdaptiveEntropyConfig | None = field(
+        default=None,
+        metadata={
+            "help": "Adaptive entropy bonus for Megatron actors. Omit to disable. "
+            "Requires entropy_requires_grad=True, token_mean and ppo_n_minibatches=1."
         },
     )
 
@@ -2442,6 +2501,13 @@ class PPOActorConfig(TrainEngineConfig):
         ):
             raise ValueError("At least one active loss term is required")
 
+        if isinstance(self.adaptive_entropy, Mapping):
+            self.adaptive_entropy = AdaptiveEntropyConfig(**dict(self.adaptive_entropy))
+        if self.adaptive_entropy is not None and not isinstance(
+            self.adaptive_entropy, AdaptiveEntropyConfig
+        ):
+            raise ValueError("actor.adaptive_entropy must be a configuration mapping")
+
         if isinstance(self.advantage, (dict, DictConfig)):
             self.advantage = AdvantageConfig(**dict(self.advantage))
         if not isinstance(self.advantage, AdvantageConfig):
@@ -2619,6 +2685,29 @@ class PPOActorConfig(TrainEngineConfig):
                 )
 
         super().__post_init__()
+        if self.adaptive_entropy is not None:
+            from areal.api.alloc_mode import ModelAllocation
+
+            if self.losses or self.use_score_centering:
+                raise ValueError(
+                    "Adaptive entropy cannot be combined with named losses or score centering"
+                )
+            if self.is_critic or self.megatron.mtp_only:
+                raise ValueError(
+                    "Adaptive entropy requires a trainable policy and does not support is_critic or mtp_only"
+                )
+            if (
+                ModelAllocation.from_str(self.backend, name="actor").backend
+                != "megatron"
+                or not self.megatron.entropy_requires_grad
+                or self.megatron.lm_head_loss_chunk_size
+                or self.loss_aggregation != "token_mean"
+                or self.ppo_n_minibatches != 1
+                or self.enable_tree_training
+            ):
+                raise ValueError(
+                    "Adaptive entropy requires ordinary differentiable Megatron logits, token_mean and ppo_n_minibatches=1"
+                )
         if self.use_score_centering:
             if (
                 not self.backend.startswith(("fsdp:", "megatron:"))
@@ -4760,6 +4849,12 @@ class PPOConfig(BaseExperimentConfig):
 
     def __post_init__(self):
         """Validate the eval generation config."""
+        if self.actor.adaptive_entropy is not None and (
+            self.teacher is not None or self.mopd is not None
+        ):
+            raise ValueError(
+                "Adaptive entropy cannot be combined with teacher or mopd distillation"
+            )
         if self.teacher is not None and self.mopd is not None:
             raise ValueError("teacher and mopd cannot be configured at the same time")
         if self.mopd is not None:
