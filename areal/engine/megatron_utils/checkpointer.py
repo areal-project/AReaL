@@ -186,11 +186,22 @@ def _run_checkpoint_publication(rank: int, finalize_fn: Callable[[], None]) -> N
 
 
 def save_dist_checkpointing(
-    sharded_state_dict, ckpt_path, async_save=False
+    sharded_state_dict, ckpt_path, async_save=False, checkpoint_writer: str = "mcore"
 ) -> AsyncRequest | None:
     validate_sharding_integrity = True
     # Get checkpointing strategies
-    save_strategy = get_default_save_sharded_strategy("torch_dist")
+    if checkpoint_writer == "streaming":
+        if async_save:
+            raise ValueError("Streaming checkpoints require synchronous saving")
+        from areal.engine.megatron_utils.streaming_checkpoint import (
+            StreamingSaveStrategy,
+        )
+
+        save_strategy = StreamingSaveStrategy()
+    elif checkpoint_writer == "mcore":
+        save_strategy = get_default_save_sharded_strategy("torch_dist")
+    else:
+        raise ValueError(f"Unknown Megatron checkpoint writer: {checkpoint_writer!r}")
     save_strategy = FullyParallelSaveStrategyWrapper(
         save_strategy, mpu.get_data_parallel_group(with_context_parallel=True)
     )
@@ -291,6 +302,7 @@ class MegatronCheckpointManager:
         use_checkpoint_opt_param_scheduler: bool = False,
         use_dist_checkpointing: bool = True,
         async_save: bool = False,
+        checkpoint_writer: str = "mcore",
     ):
         self.model = model
         self.optimizer = optimizer
@@ -304,6 +316,7 @@ class MegatronCheckpointManager:
         self.rank = torch.distributed.get_rank()
         self.use_dist_checkpointing = use_dist_checkpointing
         self.async_save = async_save
+        self.checkpoint_writer = checkpoint_writer
         self.load_failed = False
         # AsyncCallsQueue manages outstanding background save processes.
         # Created only when async_save is enabled; sync path keeps zero overhead.
@@ -662,6 +675,7 @@ class MegatronCheckpointManager:
             sharded_state_dict=state_dict,
             ckpt_path=dist_checkpoint_path,
             async_save=self.async_save,
+            checkpoint_writer=self.checkpoint_writer,
         )
 
         if self.async_save:
