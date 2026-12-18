@@ -827,6 +827,37 @@ class TestPackedContextParallelForward:
         assert prepared.padded_mbs[0]["cu_seqlens"].tolist() == [0, 14_010, 14_080]
 
     @pytest.mark.parametrize(
+        ("bridge_type", "expect_types"),
+        [("mbridge", False), ("megatron-bridge", True), ("mcore-bridge", True)],
+    )
+    def test_forward_modality_ids_by_bridge(
+        self, monkeypatch, bridge_type, expect_types
+    ):
+        from areal.engine.megatron_utils import packed_context_parallel as packing
+
+        model = MagicMock(return_value=torch.ones(2, 3, 4))
+        monkeypatch.setattr(packing.mpu, "is_pipeline_last_stage", lambda **kw: True)
+        types = torch.tensor([0, 1, 1, 0, 1])
+        packing.packed_context_parallel_forward(
+            model,
+            {
+                "input_ids": torch.arange(5),
+                "cu_seqlens": torch.tensor([0, 3, 5], dtype=torch.int32),
+                "max_seqlen": 3,
+                "mm_token_type_ids": types,
+            },
+            is_vision_model=True,
+            bridge_type=bridge_type,
+        )
+        if expect_types:
+            assert model.call_args.kwargs["mm_token_type_ids"].tolist() == [
+                [0, 1, 1],
+                [0, 1, 0],
+            ]
+        else:
+            assert "mm_token_type_ids" not in model.call_args.kwargs
+
+    @pytest.mark.parametrize(
         ("use_padded_seq", "expected_mask"),
         [
             (False, None),
