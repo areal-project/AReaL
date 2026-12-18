@@ -46,6 +46,10 @@ _XPU_WORKER_CLS = "areal.engine.vllm_ext.xpu_worker.ArealXPUWorker"
 class VLLMBackend:
     """vLLM-specific backend implementation for remote inference."""
 
+    # vLLM has no endpoint that aborts a single request: closing the client
+    # connection is its abort protocol.
+    supports_request_abort = False
+
     @staticmethod
     def build_server_env(env: Mapping[str, str]) -> dict[str, str]:
         _env = dict(env)
@@ -274,6 +278,19 @@ class VLLMBackend:
     def get_abort_all_request(self) -> HttpRequest:
         raise NotImplementedError("vLLM does not support abort_all_requests")
 
+    def get_abort_request(self, request_id: str) -> HttpRequest:
+        """vLLM has no per-request abort RPC endpoint.
+
+        Cancelling the client HTTP request (closing the connection) is the vLLM
+        abort protocol; this method exists for interface parity with the SGLang
+        backend. ``VLLMBackend.supports_request_abort`` tells
+        ``RemoteInfEngine`` not to send or retry per-request aborts.
+        """
+        raise NotImplementedError(
+            "vLLM backend aborts requests by closing the client connection; "
+            "no explicit per-request abort endpoint exists"
+        )
+
     def get_offload_request(self, tags: list[str] | None = None) -> HttpRequest:
         """Get vLLM offload request.
 
@@ -493,6 +510,22 @@ class RemotevLLMEngine(InferenceEngine):
     ) -> dict[str, Any] | None:
         """Wait for a specific task to complete by task_id."""
         return self._engine.wait_for_task(task_id, timeout, raise_timeout)
+
+    def cancel_task(self, task_id: int) -> bool:
+        return self._engine.cancel_task(task_id)
+
+    def wait_quiesce(self, timeout: float = 30.0) -> bool:
+        return self._engine.wait_quiesce(timeout)
+
+    def wait_for_any_task(
+        self,
+        task_ids: list[int],
+        timeout: float | None = None,
+        raise_timeout: bool = False,
+    ) -> tuple[int, dict[str, Any] | None] | None:
+        return self._engine.wait_for_any_task(
+            task_ids, timeout=timeout, raise_timeout=raise_timeout
+        )
 
     def _wait_for_task_result(
         self, task_id: int, timeout: float | None = None, raise_timeout: bool = True

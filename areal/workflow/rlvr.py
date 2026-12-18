@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 
+import asyncio
 import uuid
 from collections.abc import Callable
 from typing import Any
@@ -133,7 +134,22 @@ class RLVRWorkflow(RolloutWorkflow):
             Model response and reward value.
         """
         async with atrace_session_phase("generate"):
-            resp = await engine.agenerate(req)
+            # RollPacker session fence: a cancelled/closed rollout session must
+            # not issue late inference requests, and cancellation closes the
+            # fence so any racing late response is rejected.
+            from areal.rollpacker.cancel import (
+                current_session_fence,
+                ensure_session_open,
+            )
+
+            ensure_session_open()
+            try:
+                resp = await engine.agenerate(req)
+            except asyncio.CancelledError:
+                fence = current_session_fence()
+                if fence is not None:
+                    fence.close()
+                raise
 
         reward = await self._compute_rewards(resp, prompt_str, task_data)
 
