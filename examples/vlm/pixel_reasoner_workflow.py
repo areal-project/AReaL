@@ -1,5 +1,6 @@
 """Multi-turn Pixel visual-tool episodes for RL training."""
 
+import ast
 import asyncio
 import itertools
 import json
@@ -9,6 +10,7 @@ import subprocess
 import tempfile
 import unicodedata
 from copy import copy, deepcopy
+from fractions import Fraction
 from pathlib import Path
 from typing import Any
 
@@ -91,7 +93,7 @@ def bounded_image(image: Image.Image, max_pixels: int) -> Image.Image:
 
 
 def crop_image(image: Image.Image, arguments: dict) -> Image.Image:
-    """Normalized coordinates, with 0.1 padding as in the original collector."""
+    """Normalized [0, 1] (or Qwen-VL [0, 1000]) coordinates with 0.1 padding."""
     box = arguments.get("bbox_2d")
     if (
         not isinstance(box, list)
@@ -100,20 +102,24 @@ def crop_image(image: Image.Image, arguments: dict) -> Image.Image:
             isinstance(v, bool)
             or not isinstance(v, (int, float))
             or not math.isfinite(v)
-            or not 0 <= v <= 1
+            or not 0 <= v <= 1000
             for v in box
         )
     ):
-        raise ValueError("bbox_2d must contain four finite coordinates in [0,1]")
-    x1, y1, x2, y2 = box
+        raise ValueError(
+            "bbox_2d must contain four finite coordinates in [0,1] (or [0,1000])"
+        )
+    x1, y1, x2, y2 = (float(v) for v in box)
+    if max(x1, y1, x2, y2) > 1.0:
+        x1, y1, x2, y2 = x1 / 1000.0, y1 / 1000.0, x2 / 1000.0, y2 / 1000.0
     if x1 >= x2 or y1 >= y2:
         raise ValueError("Require x1<x2 and y1<y2")
     crop = image.crop(
         (
-            max(0, x1 - 0.1) * image.width,
-            max(0, y1 - 0.1) * image.height,
-            min(1, x2 + 0.1) * image.width,
-            min(1, y2 + 0.1) * image.height,
+            max(0.0, x1 - 0.1) * image.width,
+            max(0.0, y1 - 0.1) * image.height,
+            min(1.0, x2 + 0.1) * image.width,
+            min(1.0, y2 + 0.1) * image.height,
         )
     )
     if min(crop.size) <= 28:
@@ -215,19 +221,57 @@ def split_reasoning(text: str) -> tuple[str, str]:
     return "", text
 
 
+_VALID_TOOLS = {"crop_image_normalized", "select_frames"}
+
+
+def _parse_xml_tool_call(payload: str) -> dict | None:
+    """Parse Qwen3.5 native XML tool_call format: <function=name><parameter=k>v</parameter></function>."""
+    fn_match = re.fullmatch(
+        r"\s*<function=([A-Za-z0-9_]+)>\s*(.*?)\s*</function>\s*", payload, re.S
+    )
+    if not fn_match:
+        return None
+    name, body = fn_match.group(1), fn_match.group(2)
+    arguments: dict[str, Any] = {}
+    for param_name, raw_val in re.findall(
+        r"<parameter=([A-Za-z0-9_]+)>\s*(.*?)\s*</parameter>", body, re.S
+    ):
+        val_str = raw_val.strip()
+        try:
+            arguments[param_name] = json.loads(val_str)
+        except json.JSONDecodeError:
+            try:
+                arguments[param_name] = ast.literal_eval(val_str)
+            except (ValueError, SyntaxError):
+                arguments[param_name] = val_str
+    return {"name": name, "arguments": arguments}
+
+
 def get_action(content: str) -> dict | None:
     if "<tool_call>" not in content and "</tool_call>" not in content:
         return None
     matches = re.findall(r"<tool_call>\s*(.*?)\s*</tool_call>", content, re.S)
-    if len(matches) != 1 or not content.rstrip().endswith("</tool_call>"):
+    trailing = (
+        content.rsplit("</tool_call>", 1)[-1].strip()
+        if "</tool_call>" in content
+        else ""
+    )
+    if len(matches) != 1 or trailing not in {"", ".", "。", "```"}:
         raise ValueError("Expected one complete tool_call at the end")
-    action = json.loads(matches[0])
+    raw = matches[0].strip()
+    if raw.startswith("```"):
+        raw = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw, flags=re.S).strip()
+    action = _parse_xml_tool_call(raw)
+    if action is None:
+        action = json.loads(raw)
     if (
         not isinstance(action, dict)
-        or action.get("name") not in {"crop_image_normalized", "select_frames"}
+        or action.get("name") not in _VALID_TOOLS
         or not isinstance(action.get("arguments"), dict)
     ):
-        raise ValueError("Expected crop_image_normalized with arguments")
+        raise ValueError(
+            "Expected crop_image_normalized or select_frames with arguments"
+        )
     return action
 
 
@@ -244,19 +288,134 @@ def boxed_answer(text: str) -> str | None:
     return None
 
 
-def verify(content: str, answers: list[str]) -> dict:
-    """Normalized boxed-answer exact match for a single reference label."""
-    prediction = boxed_answer(content)
-    if prediction is None or len(answers) != 1:
-        return {"status": "needs_review", "prediction": prediction}
+def _strip_latex_wrappers(value: str) -> str:
+    """Remove common LaTeX presentation wrappers around answers."""
+    text = unicodedata.normalize("NFKC", value).strip()
+    if len(text) >= 2 and text[0] == "$" and text[-1] == "$":
+        text = text[1:-1].strip()
+    prev = None
+    while prev != text:
+        prev = text
+        text = re.sub(
+            r"^\\(?:text|mathrm|mathbf|textbf|textit|operatorname)\s*\{(.*)\}$",
+            r"\1",
+            text,
+            flags=re.S,
+        ).strip()
+    text = text.replace(r"\%", "%").replace(r"\$", "$").replace(r"\,", "")
+    text = re.sub(r"\s*%\s*$", "%", text)
+    if text.endswith(".") and not re.search(r"\d\.$", text):
+        text = text[:-1].strip()
+    return text
 
-    def normalize(value):
-        return " ".join(unicodedata.normalize("NFKC", value).split()).casefold()
 
-    gold = boxed_answer(answers[0])
-    matched = normalize(prediction) == normalize(
-        gold if gold is not None else answers[0]
+def _normalize_text(value: str) -> str:
+    return " ".join(_strip_latex_wrappers(value).split()).casefold()
+
+
+def _extract_choice_letter(value: str) -> str | None:
+    cleaned = _strip_latex_wrappers(value)
+    match = re.fullmatch(
+        r"(?:option\s+|choice\s+|answer\s*[:\-]?\s*)?\(?([A-Fa-f])\)?(?:\s*[\.\:\)\-].*)?",
+        cleaned,
+        flags=re.I | re.S,
     )
+    if match:
+        rest = cleaned[match.start(1) + 1 :]
+        if not rest or not rest[0].isalpha():
+            return match.group(1).upper()
+    return None
+
+
+def _parse_numeric(value: str) -> tuple[float, bool] | None:
+    """Return (float_value, is_percent) for clean numeric/fraction/currency strings."""
+    cleaned = _strip_latex_wrappers(value)
+    is_percent = cleaned.endswith("%")
+    if is_percent:
+        cleaned = cleaned[:-1].strip()
+    # Strip optional leading currency symbol ($, €, £, ¥).
+    cleaned = re.sub(r"^[€$£¥]\s*", "", cleaned)
+    cleaned = cleaned.replace(",", "").strip()
+    frac_match = re.fullmatch(r"\\d?frac\{([^{}]+)\}\{([^{}]+)\}", cleaned)
+    if frac_match:
+        cleaned = f"{frac_match.group(1).strip()}/{frac_match.group(2).strip()}"
+    if re.fullmatch(r"[+-]?\d+(?:\.\d+)?/[+-]?\d+(?:\.\d+)?", cleaned):
+        try:
+            num, den = cleaned.split("/", 1)
+            if float(den) != 0:
+                return float(Fraction(num) / Fraction(den)), is_percent
+        except (ValueError, ZeroDivisionError):
+            return None
+    if re.fullmatch(r"[+-]?(?:\d+(?:\.\d*)?|\.\d+)", cleaned):
+        try:
+            val = float(cleaned)
+            if math.isfinite(val):
+                return val, is_percent
+        except ValueError:
+            return None
+    return None
+
+
+def _expand_gold_candidates(raw_answer: str) -> list[str]:
+    """Unwrap \\boxed{...}, Python list literals like ['704', '704 calories'], and eq RHS."""
+    boxed = boxed_answer(raw_answer)
+    base = (boxed if boxed is not None else raw_answer).strip()
+    candidates: list[str] = []
+    if base.startswith("[") and base.endswith("]"):
+        try:
+            parsed = ast.literal_eval(base)
+        except (ValueError, SyntaxError):
+            parsed = None
+        if isinstance(parsed, (list, tuple)) and parsed:
+            candidates.extend(str(item) for item in parsed if str(item).strip())
+    if not candidates:
+        candidates.append(base)
+    # Also accept the RHS of simple equation labels such as "4 - 3 = 1".
+    expanded: list[str] = []
+    for item in candidates:
+        expanded.append(item)
+        if "=" in item:
+            rhs = item.rsplit("=", 1)[-1].strip()
+            if rhs and rhs not in expanded:
+                expanded.append(rhs)
+    return expanded
+
+
+def _matches_candidate(prediction: str, gold: str) -> bool:
+    norm_pred = _normalize_text(prediction)
+    norm_gold = _normalize_text(gold)
+    if norm_pred == norm_gold:
+        return True
+    # Single-letter multiple-choice gold (A-F): match "B", "(B)", "B.", "B: foo", "Option B".
+    if re.fullmatch(r"[a-f]", norm_gold):
+        pred_letter = _extract_choice_letter(prediction)
+        if pred_letter is not None and pred_letter.casefold() == norm_gold:
+            return True
+    # Numeric / percentage / fraction / comma-separated / currency equivalence.
+    pred_num = _parse_numeric(prediction)
+    gold_num = _parse_numeric(gold)
+    if pred_num is not None and gold_num is not None:
+        p_val, p_pct = pred_num
+        g_val, g_pct = gold_num
+        if p_pct == g_pct and math.isclose(p_val, g_val, rel_tol=1e-4, abs_tol=1e-6):
+            return True
+        # Match 15% vs 0.15 only when one is explicitly a percent and the other is in (0, 1].
+        if p_pct != g_pct:
+            pct_val, raw_val = (p_val, g_val) if p_pct else (g_val, p_val)
+            if math.isclose(pct_val / 100.0, raw_val, rel_tol=1e-4, abs_tol=1e-6):
+                return True
+    return False
+
+
+def verify(content: str, answers: list[str]) -> dict:
+    """Normalized boxed-answer verification supporting list labels, choices, and numbers."""
+    prediction = boxed_answer(content)
+    if prediction is None or not answers:
+        return {"status": "needs_review", "prediction": prediction}
+    candidates: list[str] = []
+    for raw in answers:
+        candidates.extend(_expand_gold_candidates(raw))
+    matched = any(_matches_candidate(prediction, cand) for cand in candidates)
     return {
         "status": "matched" if matched else "needs_review",
         "prediction": prediction,
@@ -335,7 +494,14 @@ class PixelReasonerWorkflow(RolloutWorkflow):
         self.reward_fn = AsyncRewardWrapper(pixel_reward_fn)
         self._video_groups: dict[ProcessorCallCache, dict[tuple, asyncio.Task]] = {}
 
-    def prepare(self, messages: list[dict], images: list[Image.Image], video=None):
+    def prepare(
+        self,
+        messages: list[dict],
+        images: list[Image.Image],
+        video=None,
+        *,
+        image_pixel_bounds: dict[str, int] | None = None,
+    ):
         """Prepare exact actor tokens/features and separate native video wire IDs."""
         template_kwargs = dict(enable_thinking=True, preserve_thinking=True)
         prompt = self.processor.apply_chat_template(
@@ -355,6 +521,7 @@ class PixelReasonerWorkflow(RolloutWorkflow):
                 None,
                 template_kwargs,
                 align_sglang_images=True,
+                image_pixel_bounds=image_pixel_bounds,
                 processor_cache=workflow_context.get().processor_cache,
             )
             return (
@@ -391,6 +558,7 @@ class PixelReasonerWorkflow(RolloutWorkflow):
             images,
             cache=workflow_context.get().processor_cache,
             image_keys=image_data,
+            pixel_bounds=image_pixel_bounds,
         )
         processor = self.processor
         if getattr(processor, "video_processor", None) is not None:
@@ -409,7 +577,11 @@ class PixelReasonerWorkflow(RolloutWorkflow):
             padding=False,
             return_tensors="pt",
             **(
-                {"images_kwargs": sglang_qwen_image_kwargs(self.processor)}
+                {
+                    "images_kwargs": sglang_qwen_image_kwargs(
+                        self.processor, pixel_bounds=image_pixel_bounds
+                    )
+                }
                 if aligned
                 else {}
             ),
@@ -564,6 +736,7 @@ class PixelReasonerWorkflow(RolloutWorkflow):
         reward = 0.0
         truncated = True
         turns = itertools.count() if self.max_turns is None else range(self.max_turns)
+        image_pixel_bounds = getattr(engine, "image_pixel_bounds", None)
         for turn in turns:
             (
                 input_ids,
@@ -571,7 +744,13 @@ class PixelReasonerWorkflow(RolloutWorkflow):
                 token_types,
                 mm_input,
                 wire_ids,
-            ) = await asyncio.to_thread(self.prepare, messages, images, video)
+            ) = await asyncio.to_thread(
+                self.prepare,
+                messages,
+                images,
+                video,
+                image_pixel_bounds=image_pixel_bounds,
+            )
             budget = min(
                 self.gconfig.max_new_tokens,
                 self.gconfig.max_tokens - len(input_ids),
@@ -641,6 +820,8 @@ class PixelReasonerWorkflow(RolloutWorkflow):
                         completions=answer, answer=data["answer"]
                     )
                     break
+                if self.max_turns is not None and turn + 1 >= self.max_turns:
+                    break
                 arguments = action["arguments"]
                 if action["name"] == "select_frames":
                     if not video:
@@ -681,7 +862,16 @@ class PixelReasonerWorkflow(RolloutWorkflow):
                         ]
                     )
             except (ValueError, KeyError, TypeError) as error:
+                if self.max_turns is not None and turn + 1 >= self.max_turns:
+                    break
                 feedback = [{"type": "text", "text": f"Execution error: {error}"}]
+            if self.max_turns is not None and turn + 2 == self.max_turns:
+                feedback.append(
+                    {
+                        "type": "text",
+                        "text": r"This is your final turn. Do not call any more tools; provide your final answer in \boxed{}.",
+                    }
+                )
             # A real tool response keeps the last user query fixed in Qwen's
             # Thinking template, preserving prior reasoning without re-training it.
             messages.append({"role": "tool", "content": feedback})
