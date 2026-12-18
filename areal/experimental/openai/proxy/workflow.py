@@ -50,6 +50,9 @@ logger = logging.getLogger("OpenAIProxyWorkflow")
 
 
 _GROUP_FINALIZE_TIMEOUT_SECONDS = 15
+# Recovery requires a positive retirement acknowledgement. Allow all ten
+# 10s POST attempts and their capped exponential backoff (32.5s in total).
+_ATTEMPT_RETIRE_TIMEOUT_SECONDS = 150
 
 HARNESS_OUTCOME_METRIC_CODES = frozenset(
     {
@@ -464,8 +467,15 @@ class OpenAIProxyWorkflow(RolloutWorkflow):
             return
 
         async def finalize() -> None:
+            timeout = (
+                _ATTEMPT_RETIRE_TIMEOUT_SECONDS
+                if context.attempt_id is not None
+                else _GROUP_FINALIZE_TIMEOUT_SECONDS
+            )
+            loop = asyncio.get_running_loop()
+            started = loop.time()
             try:
-                async with asyncio.timeout(_GROUP_FINALIZE_TIMEOUT_SECONDS):
+                async with asyncio.timeout(timeout):
                     http_session = await workflow_context.get_aiohttp_session()
                     await post_json_with_retry(
                         http_session,
@@ -479,6 +489,15 @@ class OpenAIProxyWorkflow(RolloutWorkflow):
                     )
             finally:
                 self._shared_tensor_resolver.discard(group_id)
+                elapsed = loop.time() - started
+                if elapsed >= _GROUP_FINALIZE_TIMEOUT_SECONDS:
+                    logger.warning(
+                        "Slow rollout cleanup for %s on %s: %.2fs (limit %ss)",
+                        group_id,
+                        self.proxy_addr,
+                        elapsed,
+                        timeout,
+                    )
 
         cleanup = asyncio.create_task(finalize())
         interrupted = None
