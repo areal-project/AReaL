@@ -19,6 +19,7 @@ import asyncio
 import base64
 import functools
 import json
+import os
 import shlex
 import uuid
 from collections.abc import Mapping
@@ -151,6 +152,11 @@ class OpenSandboxConfig:
     create_timeout: float = 120.0
     # Per-run code timeout used when the caller does not pass one.
     default_timeout: int = 30
+    # Whether the SDK reaches the sandbox through the server proxy. `None`
+    # inherits OPEN_SANDBOX_USE_SERVER_PROXY (or the SDK default when unset):
+    # against a remote server the sandbox's private IP is not reachable
+    # directly, so health checks need the server proxy.
+    use_server_proxy: bool | None = None
 
     def __post_init__(self) -> None:
         if self.image is None and self.snapshot_id is None:
@@ -169,6 +175,10 @@ class OpenSandboxConfig:
             raise ValueError(
                 f"default_timeout must be positive, got {self.default_timeout}"
             )
+        if self.use_server_proxy is None:
+            env_val = os.environ.get("OPEN_SANDBOX_USE_SERVER_PROXY")
+            if env_val is not None:
+                self.use_server_proxy = str(env_val).lower() in ("1", "true", "yes", "on")
         self.env_vars = dict(self.env_vars)
         self.metadata = {**DEFAULT_METADATA, **self.metadata}
 
@@ -180,6 +190,8 @@ class OpenSandboxConfig:
             connection_kwargs["api_key"] = self.api_key
         if self.domain is not None:
             connection_kwargs["domain"] = self.domain
+        if self.use_server_proxy is not None:
+            connection_kwargs["use_server_proxy"] = self.use_server_proxy
 
         kwargs: dict[str, Any] = {
             "env": dict(self.env_vars) or None,
@@ -258,6 +270,7 @@ class OpenSandboxSession:
         domain: str | None = None,
         create_timeout: float = 120.0,
         default_timeout: int = 30,
+        use_server_proxy: bool | None = None,
     ):
         config = OpenSandboxConfig(
             image=image,
@@ -272,6 +285,7 @@ class OpenSandboxSession:
             domain=domain,
             create_timeout=create_timeout,
             default_timeout=default_timeout,
+            use_server_proxy=use_server_proxy,
         )
         self.config = config
         self._sdk = load_opensandbox_sdk()

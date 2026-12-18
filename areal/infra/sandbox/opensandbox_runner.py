@@ -57,6 +57,7 @@ class OpenSandboxRunner:
         domain: str | None = None,
         create_timeout: float = 120.0,
         default_timeout: int = 30,
+        use_server_proxy: bool | None = None,
     ):
         config = OpenSandboxConfig(
             image=image,
@@ -71,6 +72,7 @@ class OpenSandboxRunner:
             domain=domain,
             create_timeout=create_timeout,
             default_timeout=default_timeout,
+            use_server_proxy=use_server_proxy,
         )
         self.config = config
         self._sdk = load_opensandbox_sdk()

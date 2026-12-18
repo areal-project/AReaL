@@ -44,6 +44,7 @@ class OpenSandboxPythonTool(BaseTool):
         api_key: str | None = None,
         domain: str | None = None,
         create_timeout: float = 120.0,
+        use_server_proxy: bool | None = None,
     ):
         super().__init__(timeout, debug_mode)
         self._session = OpenSandboxSession(
@@ -59,6 +60,7 @@ class OpenSandboxPythonTool(BaseTool):
             domain=domain,
             create_timeout=create_timeout,
             default_timeout=timeout,
+            use_server_proxy=use_server_proxy,
         )
 
     @property
