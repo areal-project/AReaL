@@ -242,6 +242,97 @@ class TestEndSessionInteractionCount:
 # ---------------------------------------------------------------------------
 
 
+def _add_response(session, key):
+    row = InteractionWithTokenLogpReward(
+        messages=[{"role": "user", "content": key}],
+        output_message_list=[{"role": "assistant", "content": "answer"}],
+    )
+    row.interaction_id = key
+    session.completions[key] = row
+    return row
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("finish_first", [False, True])
+async def test_final_reward_retry_keeps_original_response(monkeypatch, finish_first):
+    monkeypatch.setattr(srv, "_capacity", 1)
+    async with _client() as client:
+        start = await client.post(
+            "/rl/start_session", headers=_admin_headers(), json={"task_id": "t"}
+        )
+        sid = start.json()["session_id"]
+        headers = {"Authorization": "Bearer " + start.json()["api_key"]}
+        session = srv._session_cache[sid]
+        _add_response(session, "task")
+        payload = {"reward": 1.0, "final_task_reward": True}
+        if finish_first:
+            await client.post("/rl/end_session", headers=headers)
+        else:
+            # Simulate a committed write whose acknowledgement was lost.
+            first = await client.post("/rl/set_reward", headers=headers, json=payload)
+            assert first.status_code == 200
+        background = _add_response(session, "background")
+        retry = await client.post("/rl/set_reward", headers=headers, json=payload)
+        assert retry.status_code == 200
+        if not finish_first:
+            await client.post("/rl/end_session", headers=headers)
+        response = await client.post(
+            "/export_trajectories", headers=_admin_headers(), json={"session_id": sid}
+        )
+        assert response.status_code == 200
+        rows = deserialize_interactions(response.json()["interactions"])
+        assert list(rows) == ["task"]
+        assert rows["task"].reward == 1.0
+        assert background.reward is None
+        assert session.completions.total_reward == 1.0
+        assert sid not in srv._session_cache
+
+
+def test_final_reward_refreshes_cached_tensor_without_changing_shape():
+    session = SessionData("cached")
+    row = _add_response(session, "task")
+    row._cache = {"rewards": torch.zeros((1, 1), device="cpu")}
+    session.set_reward(srv.SetRewardRequest(reward=2.0, final_task_reward=True))
+    session.finish()
+    rows = session.export_interactions(1.0, "individual")
+    restored = deserialize_interactions(srv.serialize_interactions(rows))
+    rewards = restored["task"].to_tensor_dict()["rewards"]
+    assert rewards.shape == (1, 1)
+    assert rewards.item() == 2.0
+
+
+def test_per_turn_scores_do_not_freeze_session():
+    session = SessionData("online")
+    for key, reward in [("a", 1.0), ("b", 2.0)]:
+        _add_response(session, key)
+        session.set_reward(srv.SetRewardRequest(reward=reward))
+    session.finish()
+    rows = session.export_interactions(1.0, "individual")
+    assert [row.reward for row in rows.values()] == [3.0, 2.0]
+    with pytest.raises(srv.SessionExportStarted):
+        session.export_interactions(1.0, "individual")
+    with pytest.raises(srv.SessionExportStarted):
+        session.set_reward(srv.SetRewardRequest(reward=5.0))
+
+
+def test_failed_final_write_cannot_score_later_response():
+    session = SessionData("missing")
+    with pytest.raises(ValueError):
+        session.set_reward(srv.SetRewardRequest(reward=1.0, final_task_reward=True))
+    _add_response(session, "late")
+    session.finish()
+    assert session.export_interactions(1.0, "individual") == {}
+
+
+def test_late_continuation_rejects_ambiguous_export():
+    session = SessionData("ambiguous")
+    original = _add_response(session, "a")
+    session.set_reward(srv.SetRewardRequest(reward=1.0, final_task_reward=True))
+    _add_response(session, "b").parent = original
+    session.finish()
+    assert session.export_interactions(1.0, "individual") == {}
+
+
 class TestExportTrajectories:
     """Tests for the export_trajectories endpoint.
 

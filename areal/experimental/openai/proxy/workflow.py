@@ -304,7 +304,7 @@ class OpenAIProxyWorkflow(RolloutWorkflow):
                 for completion_id, reward in rewards.items():
                     await proxy_client.set_reward(completion_id, reward)
             elif isinstance(rewards, float):
-                await proxy_client.set_last_reward(rewards)
+                await proxy_client.set_last_reward(rewards, final_task_reward=True)
             else:
                 raise ValueError(f"Invalid reward type: {type(rewards)}")
 
