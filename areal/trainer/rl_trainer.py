@@ -5,7 +5,7 @@ from __future__ import annotations
 import functools
 import os
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from copy import deepcopy
 from typing import TYPE_CHECKING, Any, cast
 
@@ -87,6 +87,7 @@ if TYPE_CHECKING:
     from areal.experimental.engine.archon_engine import ArchonPPOActor, ArchonPPOCritic
     from areal.trainer.ppo.actor import PPOActorController
     from areal.trainer.ppo.critic import PPOCriticController
+    from areal.v2.reconfiguration import Device
 
 logger = logging.getLogger("RLTrainer")
 
@@ -198,14 +199,38 @@ class _EmptyDataLoader:
 
 
 class PPOTrainer:
+    _elastic_controller = None
+
     def __init__(
         self,
         config: PPOConfig,
         train_dataset: Dataset | None = None,
         valid_dataset: Dataset | None = None,
+        *,
+        reconfiguration_devices: Sequence[Device] | None = None,
     ):
+        """With a Ray pool, actor/rollout gpu_devices index reconfiguration_devices.
+
+        LocalScheduler accepts node-local GPU IDs. Layout requests on either
+        scheduler identify each GPU by its worker node IP and local ID.
+        """
+        if config.elastic is not None:
+            from areal.elastic.controller import configure_devices
+
+            config = deepcopy(config)
+            reconfiguration_devices = configure_devices(config, reconfiguration_devices)
+        self._reconfiguration_devices = (
+            tuple(reconfiguration_devices)
+            if reconfiguration_devices is not None
+            else None
+        )
+        self._reconfiguration_pool: list[int] | None = None
         try:
             self._init_impl(config, train_dataset, valid_dataset)
+            if config.elastic is not None:
+                from areal.elastic.controller import ElasticController
+
+                self._elastic_controller = ElasticController(self)
         except Exception:
             logger.error(
                 "PPOTrainer construction failed; tearing down partially "
@@ -423,8 +448,12 @@ class PPOTrainer:
 
         # Initialize engines first — the scheduler must know about roles
         # before the data controller can colocate with them.
+        self._reconfiguration_pool = self._prepare_reconfiguration_pool()
         engine_init_kwargs = {"addr": None, "ft_spec": ft_spec}
-        self.actor.initialize(**engine_init_kwargs, role="actor")
+        actor_init_kwargs = dict(engine_init_kwargs)
+        if self._reconfiguration_pool is not None:
+            actor_init_kwargs["worker_gpu_devices"] = self._reconfiguration_pool
+        self.actor.initialize(**actor_init_kwargs, role="actor")
         if self.config.mopd is not None:
             self.actor.configure_mopd_loss(self.config.mopd.loss)
         if self.critic is not None:
@@ -688,10 +717,27 @@ class PPOTrainer:
         ):
             engine.offload()
 
+    def _is_awex_detached(self) -> bool:
+        """Whether ElasticController / LivePrimitives temporarily detached AWEX."""
+        connected = getattr(
+            self.actor,
+            "is_weight_update_connected",
+            getattr(self.actor, "_weight_update_connected", True),
+        )
+        return not bool(connected)
+
     def _update_weights_and_publish_version(
         self, meta: WeightUpdateMeta, new_version: int
     ) -> None:
         """Update weights, publish their version, and discard stale AWEX requests."""
+        if self._is_awex_detached():
+            # Decoupled transition mode: advance Actor version without pausing
+            # serving or broadcasting over AWEX until attach_awex() reconnects.
+            self.actor.set_version(new_version)
+            if self.critic is not None:
+                self.critic.set_version(new_version)
+            return
+
         self.actor.update_weights(meta)
 
         self.actor.set_version(new_version)
@@ -859,6 +905,8 @@ class PPOTrainer:
         dynamic_filter_fn: Callable[[dict[str, Any]], bool] | str | None = None,
         total_epochs: int | None = None,
         dynamic_filter_kwargs: dict[str, Any] | None = None,
+        *,
+        segmented_reuse: bool = True,
     ):
         if dynamic_filter_kwargs and dynamic_filter_fn is None:
             raise ValueError("dynamic_filter_kwargs requires dynamic_filter_fn")
@@ -885,13 +933,6 @@ class PPOTrainer:
             self.teacher
             if config.teacher is not None and config.teacher.engine_type == "train"
             else None
-        )
-        min_consumer_batch_size = (
-            _minimum_consumer_batch_size(
-                self.actor, self.critic, self.ref, train_teacher
-            )
-            if is_single_controller()
-            else 1
         )
         start_step = (
             self.recover_info.last_step_info.next().global_step
@@ -974,6 +1015,13 @@ class PPOTrainer:
                     prepare_kwargs["reward_normalization_use_std"] = (
                         config.gconfig.reward_normalization_use_std
                     )
+                min_consumer_batch_size = (
+                    _minimum_consumer_batch_size(
+                        self.actor, self.critic, self.ref, train_teacher
+                    )
+                    if is_single_controller()
+                    else 1
+                )
                 rollout_batch = _collect_trainable_rollout_batch(
                     functools.partial(
                         self.actor.prepare_batch,
@@ -983,6 +1031,9 @@ class PPOTrainer:
                     dynamic_bs=config.dynamic_bs,
                     min_batch_size=min_consumer_batch_size,
                 )
+                if self._elastic_controller is not None:
+                    self._elastic_controller.on_actor_batch(rollout_batch)
+                    self._elastic_controller.begin_training_step()
             if self._should_offload_rollout:
                 self._offload_rollout()
             elif self._is_v1_awex_colocate(self.config):
@@ -1169,6 +1220,13 @@ class PPOTrainer:
                     if config.rollout.mask_stale_tokens
                     else {}
                 )
+                agent = config.rollout.agent
+                if (
+                    segmented_reuse
+                    and agent is not None
+                    and agent.export_style == "individual"
+                ):
+                    update_kwargs["segmented_reuse"] = True
                 self.actor.ppo_update(adv_batch, **update_kwargs)
                 self.actor.step_lr_scheduler()
                 self.actor.get_device_stats().log("ppo update")
@@ -1230,7 +1288,10 @@ class PPOTrainer:
                 actor_stats_before_exchange = self.actor.export_stats()
 
             # pause inference for updating weights, save, and evaluation
-            self.rollout.pause()
+            rollout_paused = False
+            if not self._is_awex_detached():
+                self.rollout.pause()
+                rollout_paused = True
 
             # Actor already onloaded; engine-internal _offload_aware_context
             # calls in update_weights/save are no-ops.
@@ -1352,8 +1413,14 @@ class PPOTrainer:
             if not self._is_final_train_step(
                 global_step=global_step, max_steps=max_steps
             ):
-                self.rollout.resume()
+                if self._elastic_controller is not None:
+                    self._elastic_controller.end_training_step()
+                    self._elastic_controller.at_boundary()
+                if rollout_paused:
+                    self.rollout.resume()
             else:
+                if self._elastic_controller is not None:
+                    self._elastic_controller.end_training_step()
                 logger.info(
                     "Skipping rollout resume after final training step "
                     "(global_step=%s)",
@@ -1402,7 +1469,78 @@ class PPOTrainer:
             and next_step >= self.config.total_train_steps
         )
 
+    def _prepare_reconfiguration_pool(self) -> list[int] | None:
+        devices = getattr(self, "_reconfiguration_devices", None)
+        if devices is None:
+            return None
+        from areal.utils.network import gethostip
+        from areal.v2.reconfiguration import Device, ExecutionLayout, RayDevicePool
+
+        config = self.config
+        ray_pool = RayDevicePool.for_scheduler(self.scheduler)
+        if (
+            (not isinstance(self.scheduler, LocalScheduler) and ray_pool is None)
+            or config.actor._version != "v2"
+            or config.rollout._version != "v2"
+            or self.actor_alloc.backend != "megatron"
+            or self.rollout_alloc.backend != "sglang"
+            or config.actor.use_lora
+        ):
+            raise ValueError(
+                "Trainer reconfiguration requires a local or Ray GPU pool and v2 Megatron/SGLang full-model training"
+            )
+        if (
+            self.critic is not None
+            or self.ref is not None
+            or config.teacher is not None
+            or config.mopd is not None
+            or self._should_initialize_eval_rollout()
+            or self._is_actor_rollout_colocated(config)
+        ):
+            raise ValueError(
+                "Trainer reconfiguration currently covers disjoint Actor/rollout without auxiliary or evaluation models"
+            )
+        if (
+            not devices
+            or any(not isinstance(device, Device) for device in devices)
+            or len(set(devices)) != len(devices)
+        ):
+            raise ValueError("reconfiguration_devices must identify unique GPUs")
+        if ray_pool is None:
+            if {device.node for device in devices} != {gethostip()}:
+                raise ValueError("LocalScheduler requires devices on the Trainer node")
+            pool = [device.gpu for device in devices]
+        else:
+            pool = [ray_pool.slots[device] for device in devices]
+        if not set(pool).issubset(self.scheduler.gpu_devices):
+            raise ValueError(
+                "Reconfiguration pool must belong to the allocated scheduler devices"
+            )
+        for engine, alloc in (
+            (config.actor, self.actor_alloc),
+            (config.rollout, self.rollout_alloc),
+        ):
+            active = ExecutionLayout.from_gpu_slots(
+                engine.backend, engine.gpu_devices or [], ray_pool
+            )
+            if len(active.devices) != alloc.parallel.world_size or not set(
+                active.devices
+            ).issubset(devices):
+                raise ValueError(
+                    "Initial layouts must identify active devices within the reconfiguration pool"
+                )
+        if set(config.actor.gpu_devices) & set(config.rollout.gpu_devices):
+            raise ValueError("Initial Actor and rollout devices must be disjoint")
+        if ray_pool is not None:
+            parallel = self.rollout_alloc.parallel
+            ray_pool.rollout_groups(
+                config.rollout.gpu_devices, parallel.tp_size, parallel.pp_size
+            )
+        return pool
+
     def close(self):
+        if self._elastic_controller is not None:
+            self._elastic_controller.close()
         # P87: must tolerate a partially-constructed trainer (called from
         # __init__'s failure path), and one engine's destroy() failure must
         # not keep the remaining workers alive.
@@ -1490,7 +1628,10 @@ class PPOTrainer:
         if cfg.type == "local":
             return LocalScheduler(exp_config=self.config)
         elif cfg.type == "ray":
-            return RayScheduler(exp_config=self.config)
+            return RayScheduler(
+                exp_config=self.config,
+                reconfiguration_devices=self._reconfiguration_devices,
+            )
         elif cfg.type == "slurm":
             return SlurmScheduler(exp_config=self.config)
         raise NotImplementedError(f"Unknown scheduler type: {cfg.type}")
@@ -1745,6 +1886,9 @@ class PPOTrainer:
             role="rollout",
             server_args=server_args,
         )
+        pool = getattr(self, "_reconfiguration_pool", None)
+        if not is_eval and pool is not None:
+            init_kwargs["guard_gpu_devices"] = pool
         if config._version == "v2" and self.config.rollout.return_routed_experts:
             r3_config = self._resolve_actor_r3_moe_config()
             init_kwargs["r3_num_moe_layers"] = r3_config.num_moe_layers
@@ -1850,6 +1994,20 @@ class PPOTrainer:
             tokenizer=self.tokenizer,
             processor=self.processor,
         )
+        if hasattr(self.rollout, "set_latest_weight_path"):
+            hf_dir = os.path.join(
+                Saver.get_model_save_root(
+                    self.config.experiment_name,
+                    self.config.trial_name,
+                    self.config.cluster.fileroot,
+                    name="default",
+                ),
+                f"epoch{epoch}epochstep{epoch_step}globalstep{global_step}",
+            )
+            if os.path.isdir(hf_dir):
+                self.rollout.set_latest_weight_path(
+                    hf_dir, version=self.actor.get_version()
+                )
         if self.critic is not None:
             self.saver.save(
                 self.critic,

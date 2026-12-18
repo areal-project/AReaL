@@ -22,8 +22,13 @@ class RpcProxy:
     """
 
     def __init__(self, port_args: PortArgs, result_ipc: str) -> None:
+        from sglang.srt.managers import io_struct
         from sglang.srt.utils.network import get_zmq_socket
 
+        # 0.5.20 negotiates msgpack vs pickle in these helpers, exactly as
+        # Engine.collective_rpc does. Earlier releases used raw pyobj.
+        self._send = getattr(io_struct, "sock_send", zmq.Socket.send_pyobj)
+        self._recv = getattr(io_struct, "sock_recv", zmq.Socket.recv_pyobj)
         self._rpc_ctx = zmq.Context(1)
         self._rpc_socket = get_zmq_socket(
             self._rpc_ctx, zmq.DEALER, port_args.rpc_ipc_name, True
@@ -35,8 +40,8 @@ class RpcProxy:
 
     def collective_rpc(self, method: str, **kwargs: Any) -> None:
         req = RpcReqInput(method=method, parameters=kwargs if kwargs else None)
-        self._rpc_socket.send_pyobj(req)
-        resp: RpcReqOutput = self._rpc_socket.recv_pyobj()
+        self._send(self._rpc_socket, req)
+        resp: RpcReqOutput = self._recv(self._rpc_socket)
         assert isinstance(resp, RpcReqOutput)
         if not resp.success:
             raise RuntimeError(f"RPC {method} failed: {resp.message}")

@@ -253,6 +253,8 @@ def _create_inf_bridge(
         max_resubmit_retries=config.max_resubmit_retries,
         resubmit_wait=config.resubmit_wait,
         return_routed_experts=config.return_routed_experts,
+        router_addr=config.router_addr,
+        admin_api_key=config.admin_api_key,
     )
 
 
@@ -295,6 +297,10 @@ async def _post_online_ready_callback(
                 json={
                     "session_id": notification.session_id,
                     "trajectory_id": notification.trajectory_id,
+                    "version": notification.version,
+                    "input_tokens": notification.input_tokens,
+                    "output_tokens": notification.output_tokens,
+                    "turn_lengths": notification.turn_lengths,
                 },
                 headers={"Authorization": f"Bearer {admin_api_key}"},
                 timeout=timeout,
@@ -326,19 +332,41 @@ async def _post_online_ready_callback(
         return False
 
 
+async def _release_router_sessions(app: FastAPI, session_ids: list[str]) -> None:
+    cfg: DataProxyConfig = app.state.config
+    if not cfg.router_addr or not session_ids:
+        return
+    url = f"{cfg.router_addr.rstrip('/')}/elastic/release_session"
+    headers = (
+        {"Authorization": f"Bearer {cfg.admin_api_key}"} if cfg.admin_api_key else {}
+    )
+    try:
+        if app.state.http_client is not None:
+            await app.state.http_client.post(
+                url, json={"session_ids": session_ids}, headers=headers, timeout=5.0
+            )
+        else:
+            async with create_httpx_client(timeout=5.0) as c:
+                await c.post(
+                    url, json={"session_ids": session_ids}, headers=headers, timeout=5.0
+                )
+    except httpx.HTTPError:
+        pass
+
+
 async def _flush_ready_trajectories(app: FastAPI) -> None:
     store: SessionStore = app.state.session_store
     config: DataProxyConfig = app.state.config
-    http_client: httpx.AsyncClient | None = getattr(app.state, "http_client", None)
+    http_client: httpx.AsyncClient | None = app.state.http_client
 
-    for ready_result in store.finalize_rewarded_trajectories():
+    finalized = store.finalize_rewarded_trajectories()
+    for ready_result in finalized:
         logger.info(
             "Trajectory ready: session=%s trajectory=%s interactions=%s",
             ready_result.session_id,
             ready_result.trajectory_id,
             ready_result.interaction_count,
         )
-
     pending_notifications = store.pending_online_callbacks()
 
     async def _deliver(
@@ -465,18 +493,28 @@ def create_app(config: DataProxyConfig) -> FastAPI:
 
     app = FastAPI(title="AReaL Data Proxy", lifespan=lifespan)
     app.state.prm_runner = None
+    app.state.http_client = None
     _registered_models: dict[str, dict[str, str | None]] = {}
 
     async def _create_internal_chat_result(
         body_json: dict[str, Any],
         session: SessionData | None,
     ) -> tuple[Any, bool]:
+        if session is not None and session.execution_failed:
+            raise HTTPException(status_code=409, detail="Session execution failed")
         areal_client: ArealOpenAI | None = app.state.areal_client
         if areal_client is None:
             raise HTTPException(status_code=503, detail="Inference backend unavailable")
 
         kwargs = dict(body_json)
         kwargs.pop("model", None)
+        # Associate backend calls with the public session used by the workload client.
+        metadata = dict(kwargs.get("metadata") or {})
+        metadata.pop("areal_session_id", None)
+        if session is not None:
+            metadata["areal_session_id"] = session.session_id
+        if metadata or "metadata" in kwargs:
+            kwargs["metadata"] = metadata
         is_streaming = bool(kwargs.get("stream", False))
         kwargs.setdefault("temperature", 1.0)
         kwargs.setdefault("top_p", 1.0)
@@ -523,7 +561,7 @@ def create_app(config: DataProxyConfig) -> FastAPI:
         pause_state: PauseState = app.state.pause_state
         return DataProxyHealthResponse(
             status="ok",
-            backend=config.backend_addr,
+            backend=app.state.config.backend_addr,
             sessions=store.session_count,
             paused=await pause_state.is_paused(),
             version=app.state.version,
@@ -536,6 +574,36 @@ def create_app(config: DataProxyConfig) -> FastAPI:
     # =========================================================================
     # Pause/Resume — internal control plane (no auth at data proxy level)
     # =========================================================================
+
+    def require_bridge(request: Request) -> InfBridge:
+        _require_admin_key(request, app.state.session_store)
+        if app.state.inf_bridge is None:
+            raise HTTPException(
+                status_code=503, detail="No inference backend configured"
+            )
+        return app.state.inf_bridge
+
+    @app.post("/hold_generation")
+    async def hold_generation(request: Request):
+        await require_bridge(request).hold_generation()
+        return {"status": "ok"}
+
+    @app.post("/wait_generation_idle")
+    async def wait_generation_idle(request: Request):
+        await require_bridge(request).wait_generation_idle()
+        return {"status": "ok"}
+
+    @app.post("/interrupt_generation")
+    async def interrupt_generation(request: Request):
+        if app.state.config.backend_type != "sglang":
+            raise HTTPException(status_code=400, detail="Requires SGLang")
+        await require_bridge(request).interrupt_sglang_generation()
+        return {"status": "ok"}
+
+    @app.post("/release_generation")
+    async def release_generation(request: Request):
+        await require_bridge(request).release_generation()
+        return {"status": "ok"}
 
     @app.post("/pause_generation", response_model=PauseGenerationResponse)
     async def pause_generation():
@@ -649,6 +717,22 @@ def create_app(config: DataProxyConfig) -> FastAPI:
                 status_code=401, detail="Invalid or expired session API key."
             )
 
+        if body.execution_failed:
+            try:
+                session.mark_execution_failed()
+            except ValueError as exc:
+                raise HTTPException(status_code=409, detail=str(exc)) from exc
+            store.remove_session(session.session_id, expected_session=session)
+            await _release_router_sessions(app, [session.session_id])
+            return SetRewardResponse(
+                message="execution_failed",
+                interaction_count=0,
+                session_id=session.session_id,
+                trajectory_id=None,
+                trajectory_ready=False,
+                ready_transition=False,
+            )
+
         try:
             if body.rewards is not None:
                 if not body.rewards:
@@ -657,6 +741,7 @@ def create_app(config: DataProxyConfig) -> FastAPI:
                     )
                 reward_result = session.set_rewards(body.rewards)
             else:
+                assert body.reward is not None
                 reward_result = session.set_reward(
                     interaction_id=body.interaction_id,
                     reward=body.reward,
@@ -664,6 +749,8 @@ def create_app(config: DataProxyConfig) -> FastAPI:
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
+        if reward_result.ready_transition:
+            await _release_router_sessions(app, [reward_result.session_id])
         return SetRewardResponse(
             message="success",
             interaction_count=reward_result.interaction_count,
@@ -1118,12 +1205,10 @@ def create_app(config: DataProxyConfig) -> FastAPI:
         _require_admin_key(request, store)
         body = await request.json()
         new_addr = body.get("backend_addr")
-        if not new_addr:
+        if not isinstance(new_addr, str) or not new_addr:
             raise HTTPException(status_code=400, detail="backend_addr is required")
         pause_state: PauseState = app.state.pause_state
         tok: TokenizerProxy = app.state.tokenizer
-
-        old_inf_bridge: InfBridge | None = app.state.inf_bridge
 
         # Recreate InfBridge + ArealOpenAI with new backend address
         new_inf_bridge = _create_inf_bridge(new_addr, pause_state, app.state.config)
@@ -1139,13 +1224,12 @@ def create_app(config: DataProxyConfig) -> FastAPI:
         # Swap references first so new requests immediately use the new bridge.
         from dataclasses import replace as _dc_replace
 
+        old_inf_bridge = app.state.inf_bridge
         new_config = _dc_replace(app.state.config, backend_addr=new_addr)
         app.state.config = new_config
         app.state.inf_bridge = new_inf_bridge
         app.state.areal_client = new_areal_client
 
-        # Close old InfBridge after the swap so in-flight requests that already
-        # hold a reference to the old bridge can still finish their HTTP calls.
         if old_inf_bridge is not None:
             await old_inf_bridge.aclose()
 

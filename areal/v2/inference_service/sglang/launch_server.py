@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import os
 import sys
+from importlib.metadata import version
 
 
 # ---- BEGIN AREAL ----
@@ -43,7 +44,7 @@ def normalize_rocm_attention_backend(server_args) -> bool:
 # ---- END AREAL ----
 
 
-def areal_launch_server(server_args) -> None:
+def areal_launch_server(server_args, ranks=()) -> None:
     # ---- BEGIN AREAL ----
     from areal.v2.inference_service.sglang.routed_experts_compat import (
         normalize_routed_experts_server_args,
@@ -54,6 +55,31 @@ def areal_launch_server(server_args) -> None:
     normalize_routed_experts_server_args(server_args)
     normalize_rocm_attention_backend(server_args)
     # ---- END AREAL ----
+
+    from areal.v2.inference_service.sglang.scheduler import (
+        areal_run_scheduler_process,
+        areal_run_scheduler_process_0520,
+        create_result_ipc,
+    )
+    # ---- END AREAL ----
+
+    # ---- BEGIN AREAL ----
+    result_ipc = create_result_ipc()
+    # ---- END AREAL ----
+
+    sglang_0520 = version("sglang") == "0.5.20"
+    if sglang_0520 and os.environ.get("AREAL_FRONT_GROUP"):
+        from areal.v2.inference_service.sglang.shared_backend import run, supported
+
+        # Resolve device and topology before selecting the shared text frontend.
+        server_args.resolve_once()
+        from sglang.srt.arg_groups.overrides import resolved_view
+
+        if supported(resolved_view(server_args)):
+            return run(server_args, areal_run_scheduler_process_0520, result_ipc, ranks)
+
+    for _, command in ranks:
+        command.close()
 
     from sglang.srt.entrypoints.engine import Engine, init_tokenizer_manager
     from sglang.srt.entrypoints.http_server import (
@@ -68,30 +94,28 @@ def areal_launch_server(server_args) -> None:
         register_awex_endpoints,
     )
     from areal.v2.inference_service.sglang.rpc_proxy import RpcProxy
-    from areal.v2.inference_service.sglang.scheduler import (
-        areal_run_scheduler_process,
-        create_result_ipc,
+    # ---- END AREAL ----
+
+    launched = Engine._launch_subprocesses(
+        server_args=server_args,
+        init_tokenizer_manager_func=init_tokenizer_manager,
+        run_scheduler_process_func=(
+            areal_run_scheduler_process_0520
+            if sglang_0520
+            else areal_run_scheduler_process
+        ),
+        run_detokenizer_process_func=run_detokenizer_process,
     )
-    # ---- END AREAL ----
-
-    # ---- BEGIN AREAL ----
-    result_ipc = create_result_ipc()
-    # ---- END AREAL ----
-
+    if sglang_0520:
+        # The newer engine also returns handles for weight-cache daemons.
+        *launched, _weight_cache_daemons = launched
     (
         tokenizer_manager,
         template_manager,
         port_args,
         scheduler_init_result,
         subprocess_watchdog,
-    ) = Engine._launch_subprocesses(
-        server_args=server_args,
-        init_tokenizer_manager_func=init_tokenizer_manager,
-        # ---- BEGIN AREAL ----
-        run_scheduler_process_func=areal_run_scheduler_process,
-        # ---- END AREAL ----
-        run_detokenizer_process_func=run_detokenizer_process,
-    )
+    ) = launched
 
     # ---- BEGIN AREAL ----
     if tokenizer_manager is None:
@@ -119,7 +143,7 @@ def areal_launch_server(server_args) -> None:
         # ---- END AREAL ----
 
 
-if __name__ == "__main__":
+def main(ranks):
     from sglang.srt.server_args import prepare_server_args
     from sglang.srt.utils import kill_process_tree
     from sglang.srt.utils.common import suppress_noisy_warnings
@@ -129,6 +153,13 @@ if __name__ == "__main__":
     server_args = prepare_server_args(sys.argv[1:])
 
     try:
-        areal_launch_server(server_args)
+        areal_launch_server(server_args, ranks)
     finally:
         kill_process_tree(os.getpid(), include_parent=False)
+
+
+if __name__ == "__main__":
+    from areal.v2.inference_service.sglang.rank_launch import start_ranks
+
+    with start_ranks() as ranks:
+        main(ranks)
