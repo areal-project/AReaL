@@ -1,5 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
+import json
+
 import pytest
 from openai.types.chat import ChatCompletionToolParam
 
@@ -514,6 +516,7 @@ class TestIncrementalRenderingGuards:
         "parent_tools,current_tools",
         [
             ([WEATHER_TOOL], [WEATHER_TOOL, CALCULATOR_TOOL]),
+            ([WEATHER_TOOL], [json.loads(json.dumps(WEATHER_TOOL, sort_keys=True))]),
             ([WEATHER_TOOL, CALCULATOR_TOOL], [WEATHER_TOOL]),
             ([WEATHER_TOOL], None),
             (None, [WEATHER_TOOL]),

@@ -52,11 +52,11 @@ _THINK_END = "</think>"
 
 
 def tools_signature(tools: Iterable[ChatCompletionToolParam] | None) -> str:
-    """Return a stable signature for the tool set rendered into a prompt prefix."""
+    """Preserve field order because chat templates can render it in the prompt."""
     if not tools:
         return ""
     try:
-        return json.dumps(list(tools), sort_keys=True, default=str)
+        return json.dumps(list(tools), default=str)
     except (TypeError, ValueError):
         return repr(list(tools))
 
