@@ -216,7 +216,7 @@ def _create_valid_harbor_task(task_dir: Path, *, docker_image: str = "") -> None
             encoding="utf-8",
         )
     else:
-        (task_dir / "task.toml").write_text("[task]\n", encoding="utf-8")
+        (task_dir / "task.toml").write_text('version = "1.0"\n', encoding="utf-8")
         (task_dir / "environment").mkdir(exist_ok=True)
         (task_dir / "environment" / "Dockerfile").write_text(
             "FROM python:3.12-slim\n", encoding="utf-8"
@@ -547,7 +547,9 @@ def test_load_harbor_tasks_validates_structure_ignores_stray_root_instruction(
     # Incomplete child directory (missing tests/ and environment/) must be skipped
     # before applying `limit`.
     (tmp_path / "00-incomplete").mkdir()
-    (tmp_path / "00-incomplete" / "task.toml").write_text("[task]\n", encoding="utf-8")
+    (tmp_path / "00-incomplete" / "task.toml").write_text(
+        'version = "1.0"\n', encoding="utf-8"
+    )
     (tmp_path / "00-incomplete" / "instruction.md").write_text(
         "no tests\n", encoding="utf-8"
     )
