@@ -214,6 +214,12 @@ class TIRWorkflow(RolloutWorkflow):
                 and stop_reason == "stop"
                 and tool_start_idx != -1
             ):
+                # Keep the final answer turn, but do not dispatch another tool.
+                # Text that matches no tool is still handled as NOT_FOUND below.
+                if turn >= self.max_turns:
+                    manager = tool_manager or self.tool_manager
+                    if manager.router.route(completions_str[tool_start_idx:]):
+                        break
                 tool_results, tool_status = await self._execute_tools(
                     completions_str[tool_start_idx:], tool_manager
                 )

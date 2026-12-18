@@ -28,6 +28,7 @@ from areal.infra.utils.launcher import (
 )
 from areal.infra.utils.proc import kill_process_tree
 from areal.utils import logging, name_resolve, names
+from areal.utils.environ import envs
 from areal.utils.network import find_free_ports, format_hostport, gethostip
 
 logger = logging.getLogger("SGLangWrapper")
@@ -133,9 +134,9 @@ class SGLangServerWrapper:
                     "Cross-nodes SGLang only supports utilizing all gpus in one node"
                 )
             cross_nodes = True
-            node_rank = int(os.environ["AREAL_SGLANG_MULTI_NODE_RANK"])
-            master_addr = os.environ["AREAL_SGLANG_MULTI_NODE_MASTER_ADDR"]
-            master_port = int(os.environ["AREAL_SGLANG_MULTI_NODE_MASTER_PORT"])
+            node_rank = int(os.environ[envs.AREAL_SGLANG_MULTI_NODE_RANK.name])
+            master_addr = os.environ[envs.AREAL_SGLANG_MULTI_NODE_MASTER_ADDR.name]
+            master_port = int(os.environ[envs.AREAL_SGLANG_MULTI_NODE_MASTER_PORT.name])
         else:
             node_rank = 0
             master_addr = None
@@ -206,11 +207,13 @@ class SGLangServerWrapper:
 
     def launch_one_server(self, cmd, host_ip, server_port, node_rank):
         custom_env = None
-        awex_meta_addr = os.environ.get("AWEX_META_SERVER_ADDR")
+        awex_meta_addr = envs.AWEX_META_SERVER_ADDR.get()
         if awex_meta_addr:
-            custom_env = {"AWEX_META_SERVER_ADDR": awex_meta_addr}
+            custom_env = {envs.AWEX_META_SERVER_ADDR.name: awex_meta_addr}
             cmd = [
-                "areal.engine.awex.sglang_plugin" if c == "sglang.launch_server" else c
+                "areal.engine.awex.plugins.sglang_plugin"
+                if c == "sglang.launch_server"
+                else c
                 for c in cmd
             ]
         server_process = launch_server_cmd(cmd, custom_env=custom_env)

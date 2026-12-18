@@ -62,7 +62,10 @@ def tools_signature(tools: Iterable[ChatCompletionToolParam] | None) -> str:
 
 
 def contains_reasoning(message: dict[str, Any]) -> bool:
-    """Check whether a message carries an inline reasoning block."""
+    """Recognize both the client's separate reasoning and inline think blocks."""
+    reasoning = message.get("reasoning_content")
+    if isinstance(reasoning, str) and reasoning:
+        return True
     content = message.get("content")
     return isinstance(content, str) and _THINK_END in content
 

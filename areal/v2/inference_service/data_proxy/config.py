@@ -3,6 +3,7 @@
 from dataclasses import dataclass, field
 
 from areal.api.cli_args import PRMConfig
+from areal.utils.generation_context import GenerationLimits
 
 
 @dataclass
@@ -26,6 +27,7 @@ class DataProxyConfig:
 
     # ArealOpenAI client parameters (forwarded from AgentConfig)
     tool_call_parser: str = "qwen"
+    tool_call_parser_allow_recovery: bool = True
     reasoning_parser: str = "qwen3"
     engine_max_tokens: int | None = None
     chat_template_type: str = "hf"
@@ -37,6 +39,9 @@ class DataProxyConfig:
     message_preprocessors: tuple[str, ...] = ()
     prefix_matcher: str | None = None
     prm: PRMConfig = field(default_factory=PRMConfig)
+
+    # Backend capacity is independent of client defaults.
+    generation_limits: GenerationLimits = field(default_factory=GenerationLimits)
 
     def __post_init__(self) -> None:
         if self.prm.enabled and self.prm.scorers and self.prm.error_policy != "reject":

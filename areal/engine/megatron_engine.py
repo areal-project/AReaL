@@ -12,7 +12,7 @@ import re
 import struct
 from collections.abc import Callable, Iterator
 from concurrent.futures import Future
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from datetime import datetime
 from typing import TYPE_CHECKING, Any
 
@@ -56,6 +56,7 @@ from areal.api.loss import (
     LossValue,
     is_named_loss_normalizer,
 )
+from areal.engine.awex.dte.delta_config import DTERuntimeConfig
 from areal.engine.core import (
     aggregate_eval_losses,
     compute_microbatch_loss_weight,
@@ -70,11 +71,16 @@ from areal.engine.core.distributed import (
 from areal.engine.core.model import (
     SequencePackingMode,
     disable_dropout_in_model,
+    is_qwen3_5_model,
     is_valid_vision_model,
     lang_config,
     requires_padded_seq,
     resolve_sequence_packing_mode,
     validate_model_packed_seq_dependencies,
+)
+from areal.engine.megatron_utils.activation_storage import (
+    install_activation_storage_tracking,
+    track_activation_storage,
 )
 from areal.engine.megatron_utils.bailing_v3 import (
     BailingV3MlaWeightPairs,
@@ -84,6 +90,10 @@ from areal.engine.megatron_utils.bailing_v3 import (
 from areal.engine.megatron_utils.checkpointer import MegatronCheckpointManager
 from areal.engine.megatron_utils.deterministic import set_deterministic_algorithms
 from areal.engine.megatron_utils.fp8 import FP8BlockwiseTensorHelper
+from areal.engine.megatron_utils.gpu_staged_optimizer import (
+    GPUStagedAdamWConfig,
+    get_megatron_optimizer_with_gpu_staged_adamw,
+)
 from areal.engine.megatron_utils.loss import (
     compute_global_token_count,
     scale_named_loss_for_native,
@@ -199,7 +209,6 @@ from areal.utils.offload import is_tms_enabled, torch_memory_saver
 from areal.utils.perf_tracer import trace_perf, trace_scope
 from areal.utils.seeding import get_seed
 from areal.utils.training_metrics import export_training_metrics, record_training_batch
-from areal.v2.weight_update.awex.delta_config import DTERuntimeConfig
 
 if TYPE_CHECKING:
     from megatron.bridge.peft.lora import LoRA as MegatronBridgeLoRA
@@ -211,7 +220,7 @@ if TYPE_CHECKING:
         PPOActorConfig,
         PPOCriticConfig,
     )
-    from areal.engine.awex.colocate_writer import AwexWeightPublisher
+    from areal.engine.awex.adapters.megatron_adapter import AwexMegatronAdapter
     from areal.engine.megatron_utils.weight_residency import MegatronWeightResidency
 
 
@@ -430,7 +439,7 @@ class MegatronEngine(TrainEngine):
         self.is_offload: bool = False
         self._offload_depth: int = 0
         self._weight_residency: MegatronWeightResidency | None = None
-        self._awex_publisher: AwexWeightPublisher | None = None
+        self._awex_adapter: AwexMegatronAdapter | None = None
         self._dte_runtime_config = DTERuntimeConfig.from_env()
         self._warned_unbounded_microbatch = False
         self.enable_tree_training: bool = self.config.enable_tree_training
@@ -574,9 +583,12 @@ class MegatronEngine(TrainEngine):
         if is_tms_enabled():
             torch_memory_saver.hook_mode = "preload"
 
-        current_platform.set_device(int(os.environ["LOCAL_RANK"]))
-        current_platform.set_numa_affinity(int(os.environ["LOCAL_RANK"]))
-        self.device = torch.device(int(os.environ["LOCAL_RANK"]))
+        device_index = current_platform.local_device_index(
+            int(os.environ["LOCAL_RANK"])
+        )
+        current_platform.set_device(device_index)
+        current_platform.set_numa_affinity(device_index)
+        self.device = torch.device(device_index)
         self.rank = int(os.environ["RANK"])
         self.world_size = int(os.environ["WORLD_SIZE"])
         self.is_pp_head = (
@@ -1224,8 +1236,8 @@ class MegatronEngine(TrainEngine):
             self._init_weight_update_from_distributed(meta)
             self.weight_update_group_initialized = True
         elif meta.type == "awex":
-            publisher = self._ensure_awex_publisher()
-            publisher.init_colocate_weight_update(
+            adapter = self._ensure_awex_adapter()
+            adapter.init_legacy_colocate_weight_update(
                 meta_server_addr=meta.nccl_master_address,
                 pair_name=meta.nccl_group_name or "default",
                 transfer_rank=self.rank or 0,
@@ -1270,6 +1282,7 @@ class MegatronEngine(TrainEngine):
         drop_incomplete_group: bool = False,
         min_usable_group_size: int = 1,
         reward_normalization_use_std: bool = True,
+        should_accept_kwargs: dict[str, Any] | None = None,
     ) -> list[dict[str, Any]]:
         self._check_rollout_engine_connected()
         return self.rollout_coordinator.prepare_batch(
@@ -1277,6 +1290,7 @@ class MegatronEngine(TrainEngine):
             workflow=workflow,
             workflow_kwargs=workflow_kwargs,
             should_accept_fn=should_accept_fn,
+            should_accept_kwargs=should_accept_kwargs,
             group_size=group_size,
             min_usable_group_size=min_usable_group_size,
             dynamic_bs=dynamic_bs,
@@ -1289,7 +1303,7 @@ class MegatronEngine(TrainEngine):
         self._check_rollout_engine_connected()
         if meta.type == "awex":
             # Colocate mode flow (mirrors the AWEX reference integration):
-            # 1. execute_colocate_weight_update: release grad → convert → offload
+            # 1. execute_legacy_colocate_weight_update: release grad → convert → offload
             #    weights → signal offloaded → IPC serialize → wait reader done →
             #    cleanup shared → signal write_finished
             # 2. finish: wait all infer engines done → cleanup MetaServer keys
@@ -1297,11 +1311,11 @@ class MegatronEngine(TrainEngine):
             # actor worker returns. Calling back into the rollout from this RPC
             # creates a nested controller/rollout call while the actor collective
             # is still active and deadlocks at the final barrier.
-            if self._awex_publisher is None:
+            if self._awex_adapter is None:
                 raise RuntimeError(
-                    "AWEX weight update requested before publisher initialization"
+                    "AWEX weight update requested before adapter initialization"
                 )
-            self._awex_publisher.execute_colocate_weight_update(meta.version or 0)
+            self._awex_adapter.execute_legacy_colocate_weight_update(meta.version or 0)
             # Do NOT flip is_offload here: residency tracks released memory,
             # and the trainer onloads explicitly
             # at the next train phase. Marking is_offload would make every
@@ -1310,7 +1324,7 @@ class MegatronEngine(TrainEngine):
 
             dist.barrier(group=self.cpu_group)
 
-            self._awex_publisher.finish_colocate_weight_update(
+            self._awex_adapter.finish_legacy_colocate_weight_update(
                 training_world_size=dist.get_world_size(self.cpu_group)
             )
 
@@ -1339,8 +1353,10 @@ class MegatronEngine(TrainEngine):
             # coalesced all-gather transient.
             self._weight_residency.release_grad_memory()
             gc.collect()
-            torch.cuda.empty_cache()
-        with self._offload_aware_context():
+            current_platform.clear_memory()
+        with self._checkpoint_aware_context(
+            with_model=True, with_optimizer=meta.with_optim
+        ):
             if meta.weight_format == "hf":
                 if meta.with_optim:
                     raise ValueError(
@@ -1406,13 +1422,20 @@ class MegatronEngine(TrainEngine):
         binder = getattr(self, "_qwen4_awex_frozen_binder", None)
         if binder is not None:
             binder.invalidate()
-        with self._offload_aware_context():
+        with self._checkpoint_aware_context(
+            with_model=True, with_optimizer=meta.with_optim
+        ):
             if meta.weight_format == "hf":
                 if meta.with_optim:
                     raise ValueError(
                         "HF format does not support optimizer state loading, please use DCP format instead."
                     )
-                self._load_model_from_hf(meta.path)
+                if self.checkpointer is None:
+                    self._load_model_from_hf(meta.path)
+                else:
+                    self.checkpointer.load_model_weights_only(
+                        functools.partial(self._load_model_from_hf, meta.path)
+                    )
             elif meta.weight_format == "dcp":
                 if self.checkpointer is None:
                     raise NotImplementedError(
@@ -1425,6 +1448,32 @@ class MegatronEngine(TrainEngine):
                 )
             else:
                 raise ValueError(f"Unknown weight format {meta.weight_format}. ")
+
+    @contextmanager
+    def _checkpoint_aware_context(self, *, with_model: bool, with_optimizer: bool):
+        """Lease AWEX-released resources without onloading managed state."""
+        if self._weight_residency is None:
+            with self._offload_aware_context():
+                yield
+            return
+
+        lease = self._weight_residency.checkpoint_residency(
+            with_model=with_model, with_optimizer=with_optimizer
+        )
+        with lease:
+            if with_model:
+                self._assert_checkpoint_model_resident()
+            yield
+
+    def _assert_checkpoint_model_resident(self) -> None:
+        """Reject checkpoint access to AWEX-resized model storage."""
+        for chunk_index, chunk in enumerate(self.model):
+            for name, param in chunk.named_parameters():
+                if param.numel() and param.untyped_storage().nbytes() == 0:
+                    raise RuntimeError(
+                        "AWEX model weights are not resident for checkpoint: "
+                        f"chunk={chunk_index}, parameter={name!r}"
+                    )
 
     @contextmanager
     def _offload_aware_context(self):
@@ -2034,21 +2083,26 @@ class MegatronEngine(TrainEngine):
                 and self.sequence_packing_mode == SequencePackingMode.WRAPPER_THD
                 and self.hf_config.architectures == ["Qwen4ExpForConditionalGeneration"]
             )
-            # Qwen4Exp's wrapper retains the visual embedding forward while
-            # bypassing only the inner language model's final projection. Its
-            # mRoPE and token masks are prepared before the shared THD/CP split.
+            qwen35_model_thd = self.use_model_packed_seq and is_qwen3_5_model(
+                self.hf_config.model_type
+            )
+            # Both wrappers retain visual embedding/fusion and mRoPE before
+            # their THD/CP split. Hidden-state mode bypasses only the inner
+            # language model's final projection, so image/video inputs do not
+            # change the chunked LM Head's hidden-state or label contract.
             if (
                 use_chunked_lm_head
-                and not qwen4_wrapper_thd
+                and not (qwen4_wrapper_thd or qwen35_model_thd)
                 and (
                     has_vision_inputs
                     or (self.is_vision_model and not self.use_padded_seq)
                 )
             ):
                 raise NotImplementedError(
-                    "chunked LM Head vision inputs require the Qwen4Exp "
-                    "mcore-bridge WRAPPER_THD path; padded BSHD is supported "
-                    "only for text-only models such as Qwen3.5"
+                    "chunked LM Head vision inputs require Qwen3.5 "
+                    "megatron-bridge model-owned THD or Qwen4Exp "
+                    "mcore-bridge wrapper-owned THD; text-only Qwen3.5 "
+                    "also supports padded BSHD"
                 )
 
             # MTP training: pass the token loss mask through the model's actual
@@ -2079,6 +2133,19 @@ class MegatronEngine(TrainEngine):
                         f"{input_ids.shape}."
                     )
                 mb_input.padded_mb["mtp_loss_mask"] = mtp_loss_mask
+                mtp_version_mask = mb_input.padded_mb.get("mtp_version_mask")
+                if (
+                    mtp_version_mask is not None
+                    and mtp_version_mask.shape != input_ids.shape
+                ):
+                    raise ValueError(
+                        "MTP version mask must match input_ids before layout "
+                        f"conversion, got {mtp_version_mask.shape} and {input_ids.shape}."
+                    )
+            else:
+                # The actor carries this mask with policy-version filtering,
+                # but it only applies to an active MTP training objective.
+                mb_input.padded_mb.pop("mtp_version_mask", None)
 
             output = packed_context_parallel_forward(
                 model,
@@ -2220,6 +2287,17 @@ class MegatronEngine(TrainEngine):
                     )
                     cp_inputs = dict(mb_input.orig_mb)
                     cp_inputs["_cp_local_labels"] = cp_labels
+                    if (
+                        getattr(self.config, "use_score_centering", False)
+                        and "sampler_head_ids" in mb_input.padded_mb
+                    ):
+                        # Plain forward_batch requests do not carry sampler heads.
+                        for key in ("sampler_head_ids", "sampler_head_logprobs"):
+                            cp_inputs[f"_cp_local_{key}"] = (
+                                split_packed_seqs_for_context_parallel(
+                                    mb_input.padded_mb[key], padded_cu_seqlens
+                                )
+                            )
                     cp_inputs["_cp_padded_cu_seqlens"] = padded_cu_seqlens
                     cp_inputs["_cp_padding_length"] = mb_input.padding_length
                     cp_inputs["_cp_old_cu_seqlens"] = mb_input.old_cu_seqlens
@@ -2346,11 +2424,39 @@ class MegatronEngine(TrainEngine):
                     total_token_count=total_token_count,
                 )
 
-            self.forward_backward_batch(
-                mb_list,
-                process_output,
-                forward_only=False,
-            )
+            activation_context = nullcontext()
+            if self._weight_residency is not None:
+                install_activation_storage_tracking()
+                model_chunks = (
+                    self.model
+                    if isinstance(self.model, (list, tuple))
+                    else [self.model]
+                )
+                protected_tensors = [
+                    tensor
+                    for model_chunk in model_chunks
+                    # Megatron DDP shadows nn.Module.buffers with its grad buffers.
+                    for tensor in (
+                        *model_chunk.parameters(),
+                        *torch.nn.Module.buffers(model_chunk),
+                    )
+                ]
+                activation_context = track_activation_storage(protected_tensors)
+            with activation_context as activation_tracker:
+                self.forward_backward_batch(
+                    mb_list,
+                    process_output,
+                    forward_only=False,
+                )
+
+            if activation_tracker is not None:
+                released_storages, released_bytes = activation_tracker.release()
+                if released_storages:
+                    self.logger.debug(
+                        "Released %d retained Megatron/TE activation storages (%.3f GiB)",
+                        released_storages,
+                        released_bytes / 1024**3,
+                    )
 
             # Step 4: Optimizer step
             stats = self.optimizer_step()
@@ -2563,14 +2669,14 @@ class MegatronEngine(TrainEngine):
         return data
 
     def init_awex_adapter(self, meta_server_addr: str | None = None) -> None:
-        """Create the AWEX publisher early for colocated weight transfer.
+        """Create the AWEX adapter early for colocated weight transfer.
 
         Must be called before offload() in colocate mode so that offload uses
         flat-buffer residency instead of TMS, which is all-or-nothing and can
         OOM when SGLang already occupies the GPU.
         """
-        publisher = self._ensure_awex_publisher()
-        publisher.eager_publish_train_info(meta_server_addr)
+        adapter = self._ensure_awex_adapter()
+        adapter.eager_publish_train_info(meta_server_addr)
 
     def _ensure_weight_residency(self) -> MegatronWeightResidency:
         if self._weight_residency is None:
@@ -2582,16 +2688,16 @@ class MegatronEngine(TrainEngine):
             self.logger.info("Created Megatron weight residency manager")
         return self._weight_residency
 
-    def _ensure_awex_publisher(self) -> AwexWeightPublisher:
+    def _ensure_awex_adapter(self) -> AwexMegatronAdapter:
         residency = self._ensure_weight_residency()
-        if self._awex_publisher is None:
-            from areal.engine.awex.colocate_writer import AwexWeightPublisher
+        if self._awex_adapter is None:
+            from areal.engine.awex.adapters.megatron_adapter import AwexMegatronAdapter
 
-            self._awex_publisher = AwexWeightPublisher(self, residency)
-            self.logger.info("Created AWEX weight publisher")
-        elif self._awex_publisher.residency is not residency:
-            raise RuntimeError("AWEX publisher does not own the engine residency")
-        return self._awex_publisher
+            self._awex_adapter = AwexMegatronAdapter(self, residency)
+            self.logger.info("Created AWEX weight adapter")
+        elif self._awex_adapter.residency is not residency:
+            raise RuntimeError("AWEX adapter does not share the engine residency")
+        return self._awex_adapter
 
     def init_weight_residency_adapter(self) -> None:
         """Enable DDP-flat-buffer residency without AWEX publication state."""
@@ -2723,6 +2829,11 @@ class MegatronEngine(TrainEngine):
     def _normalize_adam_bf16_config(self) -> None:
         if self.optimizer_config is None or self.optimizer_config.type != "adam_bf16":
             return
+        if self.mcore_config.cpu_staged_offload.enabled:
+            raise ValueError(
+                "optimizer.type='adam_bf16' is not supported with "
+                "megatron.cpu_staged_offload.enabled=true; use optimizer.type='adam'"
+            )
 
         self.logger.info(
             "Detected 'adam_bf16' optimizer with Megatron Engine. "
@@ -2747,29 +2858,7 @@ class MegatronEngine(TrainEngine):
         if not self.enable_fp8:
             return
         fp8_config = self.fp8_config
-        special_mappings = {"mode": "fp8"}
-        # Fields that use the same name in both configs (no prefix needed)
-        same_fields = {
-            "tp_only_amax_red",
-            "first_last_layers_bf16",
-            "num_layers_at_start_in_bf16",
-            "num_layers_at_end_in_bf16",
-        }
-        # All other fields get the `fp8_` prefix
-        for field in dataclasses.fields(fp8_config):
-            fp8_field = field.name
-            if fp8_field in special_mappings:
-                tf_field = special_mappings[fp8_field]
-            elif fp8_field in same_fields:
-                tf_field = fp8_field
-            else:
-                tf_field = f"fp8_{fp8_field}"
-            if hasattr(self.tf_config, tf_field):
-                setattr(self.tf_config, tf_field, getattr(fp8_config, fp8_field))
-            else:
-                self.logger.warning(
-                    f"Unknown FP8 field in TransformerConfig: {fp8_field}"
-                )
+        fp8_config.apply_to(self.tf_config)
         self.logger.info(
             f"FP8 training enabled: mode={fp8_config.mode}, "
             f"recipe={fp8_config.recipe}, "
@@ -2778,12 +2867,29 @@ class MegatronEngine(TrainEngine):
         # fp8_param_gather is passed from make_mcore_model()
 
     def _validate_fp8_consistency(self):
-        """Validate that FP8 configuration is consistent.
-
-        If either training uses FP8, quantization_config must exist
-        and quant_method must be "fp8" (weights must be FP8).
-        """
+        """Validate source storage separately from FP8 compute precision."""
         train_fp8 = self.enable_fp8
+        if (
+            train_fp8
+            and self.bridge_cls == "megatron-bridge"
+            and self.hf_config.model_type in ("qwen3_5", "qwen3_5_text")
+        ):
+            if (
+                self.dtype != torch.bfloat16
+                or self.fp8_config.param
+                or self.mcore_config.ddp.fp8_param_gather
+            ):
+                raise ValueError(
+                    "Qwen3.5 FP8 with Megatron-Bridge requires BF16 parameter "
+                    "storage: set dtype=bfloat16, fp8_config.param=false and "
+                    "ddp.fp8_param_gather=false."
+                )
+            if self.quantization_config:
+                raise ValueError(
+                    "Load a BF16 Qwen3.5 checkpoint for FP8 training; configure the "
+                    "FP8 rollout checkpoint separately in sglang.model_path."
+                )
+            return
         weights_fp8 = (
             self.quantization_config is not None
             and self.quantization_config.get("quant_method", None) == "fp8"
@@ -2874,6 +2980,19 @@ class MegatronEngine(TrainEngine):
             return
         assert self.model is not None and len(self.model) > 0
 
+        staged_settings = self.mcore_config.cpu_staged_offload
+        staged = staged_settings.enabled
+        optimizer_type = self.optimizer_config.type
+        if staged and optimizer_type != "adam":
+            raise ValueError(
+                "CPU-staged offload supports optimizer.type='adam', "
+                f"got {optimizer_type!r}"
+            )
+        if staged and not self.mcore_config.ddp.use_distributed_optimizer:
+            raise ValueError(
+                "CPU-staged AdamW requires megatron.ddp.use_distributed_optimizer=true"
+            )
+
         use_distributed_optimizer = (
             False
             if self.config.use_lora
@@ -2883,7 +3002,7 @@ class MegatronEngine(TrainEngine):
         assert self.optimizer_config.type in [
             "adam",
             "sgd",
-        ], "Only AdamW/sgd optimizer is supported in this engine."
+        ], "Only AdamW/SGD optimizer is supported in this engine."
         if self.optimizer_config.type == "sgd":
             self.logger.warning(
                 "Using the 'sgd' optimizer with Megatron may be less stable. Consider using the 'adam' (AdamW) optimizer for improved stability."
@@ -2908,6 +3027,14 @@ class MegatronEngine(TrainEngine):
                 f"total_train_steps={total_train_steps}"
             )
 
+        staged_adamw_config = (
+            GPUStagedAdamWConfig(
+                buffer_count=staged_settings.buffer_count,
+                bucket_size_mb=staged_settings.bucket_size_mb,
+            )
+            if staged and optimizer_type == "adam"
+            else None
+        )
         # Make megatron optimizer config
         mcore_opt_config = MCoreOptimizerConfig(
             optimizer=self.optimizer_config.type,
@@ -2927,14 +3054,28 @@ class MegatronEngine(TrainEngine):
                 self.mcore_config.overlap_param_gather_with_optimizer_step
             ),
             use_precision_aware_optimizer=(
-                self.mcore_config.use_precision_aware_optimizer
+                staged_adamw_config is not None
+                or self.mcore_config.use_precision_aware_optimizer
             ),
             main_grads_dtype=getattr(torch, self.mcore_config.main_grads_dtype),
-            main_params_dtype=getattr(torch, self.mcore_config.main_params_dtype),
-            exp_avg_dtype=getattr(torch, self.mcore_config.exp_avg_dtype),
-            exp_avg_sq_dtype=getattr(torch, self.mcore_config.exp_avg_sq_dtype),
+            main_params_dtype=(
+                torch.float32
+                if staged_adamw_config is not None
+                else getattr(torch, self.mcore_config.main_params_dtype)
+            ),
+            exp_avg_dtype=(
+                torch.float32
+                if staged_adamw_config is not None
+                else getattr(torch, self.mcore_config.exp_avg_dtype)
+            ),
+            exp_avg_sq_dtype=(
+                torch.float32
+                if staged_adamw_config is not None
+                else getattr(torch, self.mcore_config.exp_avg_sq_dtype)
+            ),
         )
 
+        optimizer_kwargs = {}
         if (
             self.bridge_cls == "mcore-bridge"
             and self.hf_config.model_type == "qwen4_exp"
@@ -2943,14 +3084,17 @@ class MegatronEngine(TrainEngine):
                 qwen4_exp_optimizer_overrides,
             )
 
+            optimizer_kwargs["config_overrides"] = qwen4_exp_optimizer_overrides(
+                mcore_opt_config
+            )
+        if staged_adamw_config is None:
             self.optimizer = get_megatron_optimizer(
-                mcore_opt_config,
-                self.model,
-                config_overrides=qwen4_exp_optimizer_overrides(mcore_opt_config),
+                mcore_opt_config, self.model, **optimizer_kwargs
             )
         else:
-            self.optimizer = get_megatron_optimizer(mcore_opt_config, self.model)
-
+            self.optimizer = get_megatron_optimizer_with_gpu_staged_adamw(
+                mcore_opt_config, self.model, staged_adamw_config, **optimizer_kwargs
+            )
         if mcore_opt_config.optimizer_cpu_offload:
             from areal.engine.megatron_utils.hybrid_optimizer import (
                 install_hybrid_optimizer_checkpoint_compat,
@@ -2985,7 +3129,6 @@ class MegatronEngine(TrainEngine):
         )
         self.lr_scheduler = lr_scheduler
 
-        # MegatronCheckpointManager now only support distributed optimizer which lora does not support
         if not self.config.use_lora:
             self.checkpointer = MegatronCheckpointManager(
                 model=self.model,
@@ -3638,6 +3781,12 @@ class MegatronEngine(TrainEngine):
                     base_model_name_or_path=base_model_path or self.config.path,
                 )
             else:
+                if self._mtp_head_dropped and os.path.realpath(
+                    path
+                ) == os.path.realpath(self.bridge.hf_pretrained.state.source.path):
+                    raise ValueError(
+                        "HF export must not overwrite the frozen MTP source directory"
+                    )
                 # When the MTP head was dropped (enable_mtp=False), the export
                 # yields no mtp.* tensors and strict=True would silently skip
                 # every source shard containing an MTP key -- discarding the
@@ -3670,7 +3819,7 @@ class MegatronEngine(TrainEngine):
             dist.barrier(group=self.cpu_group)
             return
         else:
-            if self.mcore_config.use_mbridge_save:
+            if self.mcore_config.use_mbridge_save and not self.config.is_critic:
                 source_config = (
                     load_hf_config_snapshot(base_model_path)
                     if dist.get_rank() == 0
@@ -3693,6 +3842,12 @@ class MegatronEngine(TrainEngine):
                         source_config=source_config,
                     )
             else:
+                if self.mcore_config.use_mbridge_save and dist.get_rank() == 0:
+                    self.logger.warning(
+                        "Native mbridge save cannot exclude the critic ValueHead. "
+                        "Using AReaL's fast HF exporter for the critic instead, "
+                        "which may increase peak GPU memory."
+                    )
                 save_weights_to_hf_with_mbridge_fast(
                     bridge=self.bridge,
                     models=self.model,
@@ -3701,6 +3856,7 @@ class MegatronEngine(TrainEngine):
                     max_shard_size_byte=int(3e9),
                     max_workers=None,
                     fp8_direct_convert=self.fp8_direct_convert,
+                    is_critic=self.config.is_critic,
                 )
 
             if self.config.is_critic:
@@ -3711,9 +3867,19 @@ class MegatronEngine(TrainEngine):
                 tokenizer.save_pretrained(path)
             if processor is not None:
                 processor.save_pretrained(path)
-            if self._mtp_head_dropped:
-                self._scrub_mtp_from_saved_config(path)
-                self._rebuild_index_from_saved_shards(path)
+            if self._mtp_head_dropped and not self.config.use_lora:
+                from areal.utils.mtp_checkpoint import restore_frozen_mtp_weights
+
+                restored = False
+                if self.bridge_cls == "megatron-bridge":
+                    # The bridge resolves Hub IDs to the actual local weights.
+                    # base_model_path controls exported assets, not provenance.
+                    restored = restore_frozen_mtp_weights(
+                        str(self.bridge.hf_pretrained.state.source.path), path
+                    )
+                if not restored:
+                    self._scrub_mtp_from_saved_config(path)
+                    self._rebuild_index_from_saved_shards(path)
 
         current_platform.synchronize()
         dist.barrier(group=self.cpu_group)
@@ -3937,10 +4103,21 @@ class MegatronEngine(TrainEngine):
             n_mbs=requested_n_mbs,
             n_mbs_divisor=pp_size,
         )
+        # Account for the per-sequence padding required by context/sequence
+        # parallelism while allocating micro-batches. Otherwise a group that is
+        # within max_tokens_per_mb before alignment can exceed it in the forward.
+        align_to_multiple_of = tp_size * cp_size * 2 if cp_size > 1 else tp_size
+        align_to_multiple_of = (
+            math.lcm(align_to_multiple_of, DEFAULT_VECTORIZED_ALIGNMENT_BYTES)
+            if self.enable_fp8
+            else align_to_multiple_of
+        )
         mb_list = split_padded_tensor_dict_into_mb_list(
             input_,
             mb_spec,
             group=mpu.get_data_parallel_group(),
+            seq_align_to=align_to_multiple_of,
+            padded=self.sequence_packing_mode == SequencePackingMode.PADDED,
             allow_transport_padding=allow_transport_padding,
         )
         mb_list.mbs = [pack_tensor_dict(mb) for mb in mb_list.mbs]
@@ -3949,12 +4126,6 @@ class MegatronEngine(TrainEngine):
         # The default BSHD/model-owned THD path cannot, because reconstruction
         # would turn that segment into a synthetic batch row. Every layout
         # still aligns each real sequence for Megatron parallelism.
-        align_to_multiple_of = tp_size * cp_size * 2 if cp_size > 1 else tp_size
-        align_to_multiple_of = (
-            math.lcm(align_to_multiple_of, DEFAULT_VECTORIZED_ALIGNMENT_BYTES)
-            if self.enable_fp8
-            else align_to_multiple_of
-        )
         assert self.sequence_packing_mode is not None
         mb_list = prepare_microbatches_for_sequence_layout(
             mb_list,
@@ -4060,7 +4231,61 @@ class MegatronEngine(TrainEngine):
                 "Tree training with critic model is not supported yet."
             )
         if not self.config.is_critic:
-            if self.enable_tree_training:
+            sc_kwargs = {}
+            cp_padded_cu_seqlens = inputs.get("_cp_padded_cu_seqlens")
+            if getattr(self.config, "use_score_centering", False):
+                if self.enable_tree_training or isinstance(output, ChunkedLMHeadOutput):
+                    raise ValueError(
+                        "Score centering requires ordinary packed Megatron logits."
+                    )
+                from areal.utils.score_centering import (
+                    resolve_score_centering_rejection,
+                    score_centering_logprobs,
+                )
+
+                labels = inputs.get("_cp_local_labels")
+                if labels is None:
+                    labels = torch.roll(inputs["input_ids"], shifts=-1, dims=-1)
+                ids = inputs.get(
+                    "_cp_local_sampler_head_ids", inputs["sampler_head_ids"]
+                )
+                q = inputs.get(
+                    "_cp_local_sampler_head_logprobs", inputs["sampler_head_logprobs"]
+                )
+                if (
+                    ids.ndim != 2
+                    or ids.shape[0] != output.shape[0]
+                    or ids.shape != q.shape
+                ):
+                    raise ValueError(
+                        "Packed sampler heads must have shape [real_tokens, K]."
+                    )
+                logprobs, entropy, correction = score_centering_logprobs(
+                    output,
+                    labels,
+                    ids,
+                    q,
+                    chunk_size=self.config.logprobs_chunk_size,
+                    **resolve_score_centering_rejection(
+                        getattr(self.config, "rejection_sampling", None)
+                    ),
+                    tp_group=mpu.get_tensor_model_parallel_group()
+                    if mpu.get_tensor_model_parallel_world_size() > 1
+                    else None,
+                    vocab_size=lang_config(self.hf_config).vocab_size,
+                )
+                sc_kwargs["sc_correction"] = correction
+                vocab_min_logits = output.detach().min(-1).values.float()
+                vocab_max_logits = output.detach().max(-1).values.float()
+                vocab_mean_logits = output.detach().mean(-1, dtype=torch.float32)
+                vocab_norm_logits = torch.linalg.vector_norm(
+                    output.detach(),
+                    dim=-1,
+                    dtype=torch.float64
+                    if output.dtype == torch.float64
+                    else torch.float32,
+                ).float()
+            elif self.enable_tree_training:
                 # Handle dummy trie (empty tree for DP synchronization)
                 # When trie has no sequences, return zero loss with grad connection
                 trie_node = inputs.get("trie_node")
@@ -4104,7 +4329,6 @@ class MegatronEngine(TrainEngine):
                     chunk_size=self.config.logprobs_chunk_size,
                 )
             else:
-                cp_padded_cu_seqlens = inputs.get("_cp_padded_cu_seqlens")
                 if isinstance(output, ChunkedLMHeadOutput):
                     (
                         logprobs,
@@ -4141,66 +4365,69 @@ class MegatronEngine(TrainEngine):
                             self.mcore_config.entropy_requires_grad,
                         ),
                     )
-                if cp_padded_cu_seqlens is not None:
-                    logprobs = reassemble_cp_packed_logprobs(
-                        logprobs, cp_padded_cu_seqlens
-                    )
-                    entropy = reassemble_cp_packed_logprobs(
-                        entropy, cp_padded_cu_seqlens
-                    )
-                    vocab_min_logits = reassemble_cp_packed_logprobs(
-                        vocab_min_logits, cp_padded_cu_seqlens
-                    )
-                    vocab_max_logits = reassemble_cp_packed_logprobs(
-                        vocab_max_logits, cp_padded_cu_seqlens
-                    )
-                    vocab_mean_logits = reassemble_cp_packed_logprobs(
-                        vocab_mean_logits, cp_padded_cu_seqlens
-                    )
-                    vocab_norm_logits = reassemble_cp_packed_logprobs(
-                        vocab_norm_logits, cp_padded_cu_seqlens
-                    )
-                    cp_padding_length = inputs.get("_cp_padding_length", 0)
-                    cp_old_cu_seqlens = inputs.get("_cp_old_cu_seqlens")
-                    logprobs = unpad_logits(
-                        logprobs,
+            if cp_padded_cu_seqlens is not None:
+                logprobs = reassemble_cp_packed_logprobs(logprobs, cp_padded_cu_seqlens)
+                entropy = reassemble_cp_packed_logprobs(entropy, cp_padded_cu_seqlens)
+                vocab_min_logits = reassemble_cp_packed_logprobs(
+                    vocab_min_logits, cp_padded_cu_seqlens
+                )
+                vocab_max_logits = reassemble_cp_packed_logprobs(
+                    vocab_max_logits, cp_padded_cu_seqlens
+                )
+                vocab_mean_logits = reassemble_cp_packed_logprobs(
+                    vocab_mean_logits, cp_padded_cu_seqlens
+                )
+                vocab_norm_logits = reassemble_cp_packed_logprobs(
+                    vocab_norm_logits, cp_padded_cu_seqlens
+                )
+                cp_padding_length = inputs.get("_cp_padding_length", 0)
+                cp_old_cu_seqlens = inputs.get("_cp_old_cu_seqlens")
+                logprobs = unpad_logits(
+                    logprobs,
+                    cp_padding_length,
+                    cp_padded_cu_seqlens,
+                    cp_old_cu_seqlens,
+                )
+                entropy = unpad_logits(
+                    entropy,
+                    cp_padding_length,
+                    cp_padded_cu_seqlens,
+                    cp_old_cu_seqlens,
+                )
+                vocab_min_logits = unpad_logits(
+                    vocab_min_logits,
+                    cp_padding_length,
+                    cp_padded_cu_seqlens,
+                    cp_old_cu_seqlens,
+                )
+                vocab_max_logits = unpad_logits(
+                    vocab_max_logits,
+                    cp_padding_length,
+                    cp_padded_cu_seqlens,
+                    cp_old_cu_seqlens,
+                )
+                vocab_mean_logits = unpad_logits(
+                    vocab_mean_logits,
+                    cp_padding_length,
+                    cp_padded_cu_seqlens,
+                    cp_old_cu_seqlens,
+                )
+                vocab_norm_logits = unpad_logits(
+                    vocab_norm_logits,
+                    cp_padding_length,
+                    cp_padded_cu_seqlens,
+                    cp_old_cu_seqlens,
+                )
+                if "sc_correction" in sc_kwargs:
+                    sc_kwargs["sc_correction"] = unpad_logits(
+                        reassemble_cp_packed_logprobs(
+                            sc_kwargs["sc_correction"], cp_padded_cu_seqlens
+                        ),
                         cp_padding_length,
                         cp_padded_cu_seqlens,
                         cp_old_cu_seqlens,
                     )
-                    entropy = unpad_logits(
-                        entropy,
-                        cp_padding_length,
-                        cp_padded_cu_seqlens,
-                        cp_old_cu_seqlens,
-                    )
-                    vocab_min_logits = unpad_logits(
-                        vocab_min_logits,
-                        cp_padding_length,
-                        cp_padded_cu_seqlens,
-                        cp_old_cu_seqlens,
-                    )
-                    vocab_max_logits = unpad_logits(
-                        vocab_max_logits,
-                        cp_padding_length,
-                        cp_padded_cu_seqlens,
-                        cp_old_cu_seqlens,
-                    )
-                    vocab_mean_logits = unpad_logits(
-                        vocab_mean_logits,
-                        cp_padding_length,
-                        cp_padded_cu_seqlens,
-                        cp_old_cu_seqlens,
-                    )
-                    vocab_norm_logits = unpad_logits(
-                        vocab_norm_logits,
-                        cp_padding_length,
-                        cp_padded_cu_seqlens,
-                        cp_old_cu_seqlens,
-                    )
-                    inputs = {
-                        k: v for k, v in inputs.items() if not k.startswith("_cp_")
-                    }
+                inputs = {k: v for k, v in inputs.items() if not k.startswith("_cp_")}
 
             loss = loss_fn(
                 logprobs,
@@ -4210,6 +4437,7 @@ class MegatronEngine(TrainEngine):
                 vocab_max_logits=vocab_max_logits,
                 vocab_mean_logits=vocab_mean_logits,
                 vocab_norm_logits=vocab_norm_logits,
+                **sc_kwargs,
             )
         else:
             values = output.squeeze(-1)

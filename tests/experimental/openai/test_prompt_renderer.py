@@ -434,6 +434,47 @@ class TestIncrementalRenderingGuards:
             tokenize=True,
         )
 
+    def test_separate_reasoning_falls_back_after_tool_loop(self, qwen3_tokenizer):
+        """The client returns reasoning separately from the tool call's content."""
+        history = [
+            {"role": "user", "content": "Weather in Paris?"},
+            {
+                "role": "assistant",
+                "content": "",
+                "reasoning_content": "check weather",
+                "tool_calls": [
+                    {
+                        "id": "c1",
+                        "type": "function",
+                        "function": {
+                            "name": "get_weather",
+                            "arguments": {"location": "Paris"},
+                        },
+                    }
+                ],
+            },
+            {"role": "tool", "tool_call_id": "c1", "content": "20C"},
+        ]
+        assert IncrementalPromptRenderer.is_history_safe(qwen3_tokenizer, history)
+        _, base_ids = IncrementalPromptRenderer.render_initial(
+            qwen3_tokenizer, history, tools=[WEATHER_TOOL]
+        )
+        delta = [
+            {"role": "assistant", "content": "It is 20C."},
+            {"role": "user", "content": "What about Rome?"},
+        ]
+        assert (
+            IncrementalPromptRenderer.render_incremental(
+                qwen3_tokenizer,
+                base_ids,
+                delta,
+                tools=[WEATHER_TOOL],
+                parent_tools_signature=tools_signature([WEATHER_TOOL]),
+                parent_messages=history,
+            )
+            is None
+        )
+
     def test_reasoning_history_allowed_for_qwen25(self, qwen25_tokenizer):
         """Qwen2.5 never rewrites history, so reasoning is safe to cache."""
         messages = [

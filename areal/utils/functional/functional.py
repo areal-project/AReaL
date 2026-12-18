@@ -450,7 +450,13 @@ def compute_binary_kl_divergence(
     """
     p = torch.clamp(torch.exp(log_p), eps, 1.0 - eps)
     q = torch.clamp(torch.exp(log_q), eps, 1.0 - eps)
-    return p * torch.log(p / q) + (1 - p) * torch.log((1 - p) / (1 - q))
+    # The upper clamp can round to one; use the zero-mass convention 0*log(0)=0.
+    return (
+        torch.special.xlogy(p, p)
+        - torch.special.xlogy(p, q)
+        + torch.special.xlog1py(1 - p, -p)
+        - torch.special.xlog1py(1 - p, -q)
+    )
 
 
 def ppo_actor_loss_fn(
@@ -494,7 +500,8 @@ def ppo_actor_loss_fn(
         eps_clip: PPO clipping factor for policy ratio.
         loss_mask: Mask for valid tokens (1 = valid).
         eps_clip_higher: Upper clipping factor (decoupled clipping). None = use eps_clip.
-        c_clip: Dual clipping factor, must be > 1.0. None disables dual clipping.
+        c_clip: Dual-Clip PPO factor (Ye et al., AAAI 2020, https://arxiv.org/abs/1912.09729),
+            must be > 1.0. None disables dual clipping.
         rejection_sampling: Rejection sampling configuration. None disables filtering.
         importance_sampling_level: Level at which to compute importance sampling ratios.
             - 'token': Per-token ratios (standard PPO)
@@ -539,7 +546,8 @@ def ppo_actor_loss_fn(
         )
     elif importance_sampling_level == "token":
         # Standard PPO: per-token ratio
-        ratio = torch.where(stat_loss_mask, torch.exp(logprobs - proximal_logprobs), 0)
+        log_ratio = torch.where(stat_loss_mask, logprobs - proximal_logprobs, 0.0)
+        ratio = torch.where(stat_loss_mask, log_ratio.exp(), 0.0)
     else:
         raise ValueError(
             f"Invalid importance_sampling_level: {importance_sampling_level}. "

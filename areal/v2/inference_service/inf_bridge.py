@@ -18,6 +18,7 @@ import numpy as np
 
 from areal.api.io_struct import HttpRequest
 from areal.utils import logging, stats_tracker
+from areal.utils.generation_context import GenerationLimits
 from areal.v2.inference_service.backend import InfBridgeBackend
 
 if TYPE_CHECKING:
@@ -56,6 +57,8 @@ class InfBridge:
         Sleep duration (seconds) between pause-state polls.
     version:
         Initial weight version.
+    generation_limits:
+        Inference server limits for the prompt and the complete request.
     """
 
     def __init__(
@@ -68,8 +71,10 @@ class InfBridge:
         resubmit_wait: float = 0.5,
         version: int = 0,
         return_routed_experts: bool = False,
+        generation_limits: GenerationLimits | None = None,
     ) -> None:
         self.backend = backend
+        self.generation_limits = generation_limits or GenerationLimits()
         self.backend_addr = backend_addr.rstrip("/")
         self.pause_state = pause_state
         self.request_timeout = request_timeout
@@ -174,7 +179,7 @@ class InfBridge:
                 f"InfBridge only supports n_samples=1, got {req.gconfig.n_samples}"
             )
 
-        req = req.copy()
+        req = req.copy_for_generation(self.generation_limits)
         if self.return_routed_experts:
             req.metadata["return_routed_experts"] = True
         requested_routing = bool(req.metadata.get("return_routed_experts", False))
@@ -223,6 +228,8 @@ class InfBridge:
                 remaining,
             )
 
+            # A weight update may complete before this segment's response arrives.
+            request_version = self._version
             data = await self._send_request(http_req)
             result = self.backend.parse_generation_response(data)
 
@@ -238,7 +245,7 @@ class InfBridge:
 
             accumulated_tokens.extend(result.output_tokens)
             accumulated_logprobs.extend(result.output_logprobs)
-            accumulated_versions.extend([self._version] * len(result.output_tokens))
+            accumulated_versions.extend([request_version] * len(result.output_tokens))
             stop_reason = cast(_StopReason, result.stop_reason)
 
             if result.routed_experts is not None:
@@ -276,7 +283,12 @@ class InfBridge:
             if stop_reason in ("stop", "tool_calls", "length"):
                 break
 
-            if len(accumulated_tokens) >= ori_max_new_tokens:
+            # Count the expanded prompt, even if the HTTP payload compacts images.
+            next_prompt_len = len(req.input_ids) + len(accumulated_tokens)
+            if (
+                len(accumulated_tokens) >= ori_max_new_tokens
+                or self.generation_limits.prompt_error(next_prompt_len) is not None
+            ):
                 stop_reason = "length"
                 break
 

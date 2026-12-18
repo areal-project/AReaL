@@ -20,11 +20,17 @@ from examples.swe.arena_config import (
     build_weighted_arena_rows,
     load_arena_stream_configs,
 )
+from examples.swe.arena_dataset_snapshot import load_arena_dataset_snapshot
+from examples.swe.arena_reward_mapping import (
+    load_harness_mapping,
+    prepare_reward_mapping,
+)
 from examples.swe.utils import ArenaRewardRefConfig, ArenaStreamConfig, SWEPPOConfig
 
-from areal import PPOTrainer
 from areal.api.cli_args import load_expr_config
+from areal.dataset.arena_stream import ArenaStreamDataset
 from areal.utils import logging
+from areal.utils.environ import is_single_controller
 
 logger = logging.getLogger("SWETrain")
 
@@ -148,15 +154,52 @@ def _resolve_arena_stream(
         configured,
         stream_id=resolved_stream_id,
         llm_protocol=llm_protocol,
-        expected_reward_ref=actual_reward_ref,
+        expected_reward_ref=(
+            ArenaRewardRefConfig()
+            if configured.reward_mapping_file
+            else actual_reward_ref
+        ),
     )
-    rows = client.get_all_dataset_rows(resolved_stream_id, llm_protocol)
+    rows = (
+        load_arena_dataset_snapshot(
+            client,
+            configured.dataset_snapshot_file,
+            resolved_stream_id,
+            llm_protocol,
+        )
+        if configured.dataset_snapshot_file
+        else client.get_all_dataset_rows(resolved_stream_id, llm_protocol)
+    )
+    mapping = (
+        prepare_reward_mapping(
+            client,
+            resolved_stream_id,
+            rows,
+            configured.reward_mapping_file,
+            stream=stream,
+        )
+        if configured.reward_mapping_file
+        else {}
+    )
+    harnesses = (
+        load_harness_mapping(configured.reward_mapping_file, resolved_stream_id)
+        if configured.reward_mapping_file
+        else {}
+    )
     for row in rows:
+        if harnesses:
+            row["harness"] = configured.harness_override or harnesses[row["data_id"]]
+            row["llm_protocol"] = (
+                llm_protocol
+                if configured.harness_override
+                else infer_llm_protocol_from_harness(row["harness"])
+            )
+        reward_ref = mapping[row["data_id"]] if mapping else actual_reward_ref
         row.update(
             {
                 "arena_stream_name": resolved.name,
-                "reward_ref_key": actual_reward_ref.key,
-                "reward_ref_version": actual_reward_ref.version,
+                "reward_ref_key": reward_ref.key,
+                "reward_ref_version": reward_ref.version,
             }
         )
     return resolved, rows
@@ -281,7 +324,23 @@ def _resolve_aweagent_root(econfig) -> str:
     )
 
 
+def wrap_arena_training_dataset(
+    dataset: Dataset, streams: list[ArenaStreamConfig], config: SWEPPOConfig
+) -> Dataset | ArenaStreamDataset:
+    """Enable source replacement feedback for supported Arena training paths."""
+    if len(streams) > 1 and config.rollout._version == "v1" and is_single_controller():
+        return ArenaStreamDataset(dataset, stream_key="arena_stream_name")
+    if len(streams) > 1:
+        logger.warning(
+            "Per-stream rejection compensation requires the v1 single-controller "
+            "rollout path; using the ordinary mixture dataloader."
+        )
+    return dataset
+
+
 def main(args):
+    from areal import PPOTrainer
+
     warnings.filterwarnings("ignore", category=UserWarning, module="pydantic")
 
     config, _ = load_expr_config(args, SWEPPOConfig)
@@ -299,6 +358,9 @@ def main(args):
             econfig, size_multiple=config.train_dataset.batch_size
         )
         valid_dataset = train_dataset
+        train_dataset = wrap_arena_training_dataset(
+            train_dataset, resolved_streams, config
+        )
         econfig.arena_streams = resolved_streams
         econfig.arena_streams_yaml_b64 = ""
         econfig.arena_streams_file = ""
@@ -344,7 +406,9 @@ def main(args):
         timeout=econfig.timeout,
     )
     if econfig.dataset_source == "arena":
-        workflow_kwargs["experiment_name"] = config.experiment_name
+        workflow_kwargs["experiment_name"] = (
+            f"{config.experiment_name}-{config.trial_name}"
+        )
 
     # Eval workflow with lower temperature for deterministic evaluation
     eval_workflow_kwargs = workflow_kwargs.copy()
@@ -364,6 +428,7 @@ def main(args):
             eval_workflow=None,
             eval_workflow_kwargs=eval_workflow_kwargs,
             dynamic_filter_fn=getattr(config, "should_accept_fn", None),
+            dynamic_filter_kwargs=getattr(config, "should_accept_kwargs", {}),
         )
 
 

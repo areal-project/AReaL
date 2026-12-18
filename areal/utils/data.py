@@ -250,6 +250,40 @@ def _pad_cat_dim0(tensors: list[torch.Tensor], pad_value: float = 0.0) -> torch.
         for i in range(1, ndim):
             max_shape[i - 1] = max(max_shape[i - 1], t.shape[i])
 
+    # Small rollout groups are faster with padding and cat than per-input copies.
+    if len(tensors) >= 16:
+        padded_shape = torch.Size(max_shape)
+        if all(t.shape[1:] == padded_shape for t in tensors):
+            return torch.cat(tensors, dim=0)
+
+        first = tensors[0]
+        if (
+            type(first) is torch.Tensor
+            and not first.is_quantized
+            and all(
+                type(t) is torch.Tensor
+                and t.dtype == first.dtype
+                and t.device == first.device
+                and t.layout == torch.strided
+                and t.is_contiguous()
+                and not t.requires_grad
+                and all(size > 0 for size in t.shape[1:])
+                for t in tensors
+            )
+        ):
+            result = first.new_full(
+                (sum(t.shape[0] for t in tensors), *max_shape), pad_value
+            )
+            offset = 0
+            for t in tensors:
+                slices = (
+                    slice(offset, offset + t.shape[0]),
+                    *(slice(0, size) for size in t.shape[1:]),
+                )
+                result[slices].copy_(t)
+                offset += t.shape[0]
+            return result
+
     padded_tensors = []
     for t in tensors:
         pad_sizes = [max_shape[i - 1] - t.shape[i] for i in range(1, ndim)]
@@ -315,6 +349,8 @@ def concat_padded_tensors(
         values = [td[key] for td in tensor_dicts]
         if isinstance(values[0], torch.Tensor):
             pv = 0.0 if key == "attention_mask" else pad_value
+            if key == "sampler_head_logprobs":
+                pv = -float("inf")
             result[key] = _pad_cat_dim0(values, pad_value=pv)
         elif isinstance(values[0], list):
             result[key] = [item for v in values for item in v]
@@ -347,6 +383,9 @@ def split_and_unpad_tensor(
 
     When traj_seqlens is None and result is a dict with attention_mask,
     seqlens are auto-derived via attention_mask.sum(-1).max() per group.
+    Multimodal lists (``multi_modal_input*``) contain one entry per batch row
+    and are split by trajectory group. Other non-tensor metadata is copied
+    unchanged into each trajectory.
     """
     if result is None:
         return None
@@ -374,10 +413,24 @@ def split_and_unpad_tensor(
                 splits = _unpad_splits(
                     list(value.split(traj_group_sizes, dim=0)),
                     traj_seqlens,
-                    seq_dim=1 if key == "routed_experts" else -1,
+                    seq_dim=1
+                    if key
+                    in ("routed_experts", "sampler_head_ids", "sampler_head_logprobs")
+                    else -1,
                 )
                 for i, s in enumerate(splits):
                     split_result[i][key] = s
+            elif is_multi_modal_key(key) and isinstance(value, list):
+                if len(value) != total:
+                    raise ValueError(
+                        f"{key} must contain {total} batch rows, got {len(value)}"
+                    )
+                offset = 0
+                for i, group_size in enumerate(traj_group_sizes):
+                    split_result[i][key] = copy.deepcopy(
+                        value[offset : offset + group_size]
+                    )
+                    offset += group_size
             else:
                 for i in range(n_trajs):
                     split_result[i][key] = copy.deepcopy(value)
@@ -391,10 +444,13 @@ class RolloutGroup:
 
     Workflows own optional raw reward references. A reference is required when
     reward normalization consumes a rollout whose row rewards differ.
+    ``arena_stream_name`` identifies the source Arena dataset for training counts
+    without adding non-tensor fields to packed model inputs.
     """
 
     row_counts: tuple[int, ...]
     rewards: tuple[float | None, ...] = ()
+    arena_stream_name: str | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "row_counts", tuple(self.row_counts))
@@ -416,7 +472,7 @@ class RolloutGroup:
     def validate_rows(self, rows: int) -> "RolloutGroup":
         # RPC restores dataclass fields without running the constructor and
         # encodes tuples as lists. Revalidate at the consuming boundary.
-        group = RolloutGroup(self.row_counts, self.rewards)
+        group = RolloutGroup(self.row_counts, self.rewards, self.arena_stream_name)
         if sum(group.row_counts) != rows:
             raise ValueError(
                 f"rollout row_counts sum to {sum(group.row_counts)}, expected {rows}"
@@ -532,7 +588,9 @@ def unpack_sequence(
     raise ValueError("Either cu_seqlens or input_lens must be provided.")
 
 
-def allocate_balanced_mbs(mb_spec: MicroBatchSpec, lens: list[int]) -> list[list[int]]:
+def allocate_balanced_mbs(
+    mb_spec: MicroBatchSpec, lens: list[int], padded: bool = False
+) -> list[list[int]]:
     """Allocate sequences into balanced micro-batches using the configured algorithm.
 
     The packing algorithm is determined by ``mb_spec.packing_algorithm``:
@@ -548,7 +606,11 @@ def allocate_balanced_mbs(mb_spec: MicroBatchSpec, lens: list[int]) -> list[list
         List of lists of indices, one per micro-batch.
     """
     assert mb_spec.max_tokens_per_mb is not None
-    allocate_fn = get_allocate_fn(getattr(mb_spec, "packing_algorithm", "ffd"))
+    allocate_fn = (
+        seqpack.padded_allocate
+        if padded
+        else get_allocate_fn(getattr(mb_spec, "packing_algorithm", "ffd"))
+    )
     group_indices = allocate_fn(
         lens,
         mb_spec.max_tokens_per_mb,
@@ -563,8 +625,9 @@ def allocate_balanced_mbs_synced(
     mb_spec: MicroBatchSpec,
     lens: list[int],
     group: dist.ProcessGroup | None = None,
+    padded: bool = False,
 ) -> list[list[int]]:
-    group_indices = allocate_balanced_mbs(mb_spec, lens)
+    group_indices = allocate_balanced_mbs(mb_spec, lens, padded=padded)
     if not dist.is_initialized():
         return group_indices
     all_n_mbs = [None for _ in range(dist.get_world_size(group))]
@@ -572,7 +635,10 @@ def allocate_balanced_mbs_synced(
     if all(mbs == len(group_indices) for mbs in all_n_mbs):
         return group_indices
     return allocate_balanced_mbs_synced(
-        MicroBatchSpec.new(mb_spec, n_mbs=max(all_n_mbs)), lens, group=group
+        MicroBatchSpec.new(mb_spec, n_mbs=max(all_n_mbs)),
+        lens,
+        group=group,
+        padded=padded,
     )
 
 
@@ -597,8 +663,9 @@ def pack_tensor_dict(data: dict[str, Any]) -> dict[str, Any]:
     max_seqlen = lens.max().item()
     cu_seqlens = torch.cumsum(lens, dim=0, dtype=torch.int32)
     cu_seqlens = F.pad(cu_seqlens, (1, 0), value=0)
+    # Read all lengths at once: on accelerators every .item() is a host sync.
+    lens_list = lens.tolist()
 
-    total_length = int(cu_seqlens[-1].item())
     # Pack tensors
     packed_data = {}
     for key, value in data.items():
@@ -613,15 +680,9 @@ def pack_tensor_dict(data: dict[str, Any]) -> dict[str, Any]:
             and value.shape[0] == bs
             and value.shape[1] == seq_len
         ):
-            packed_tensor = torch.empty(
-                (total_length, *value.shape[2:]), dtype=value.dtype, device=value.device
+            packed_data[key] = torch.cat(
+                [row[:n] for row, n in zip(value.unbind(0), lens_list)]
             )
-            # Fill the packed tensor with values from the original tensor
-            for i in range(bs):
-                start = cu_seqlens[i].item()
-                end = cu_seqlens[i + 1].item()
-                packed_tensor[start:end] = value[i][: end - start]
-            packed_data[key] = packed_tensor
         else:
             packed_data[key] = value
 
@@ -882,6 +943,8 @@ def split_padded_tensor_dict_into_mb_list(
     allow_transport_padding: bool = False,
     *,
     sync_mbs: bool = True,
+    seq_align_to: int | None = None,
+    padded: bool = False,
 ) -> MicroBatchList:
     """Split a padded dict of tensors into micro-batches based on the attention mask.
 
@@ -889,6 +952,11 @@ def split_padded_tensor_dict_into_mb_list(
         data (Dict): Dictionary containing padded tensors.
         mb_spec (MicroBatchSpec): Specification for micro-batch splitting.
         group (Optional[dist.ProcessGroup]): Process group for distributed synchronization.
+        seq_align_to: Optional per-sequence alignment applied after packing. When set,
+            aligned lengths are used for micro-batch allocation so padding cannot make
+            a micro-batch exceed ``max_tokens_per_mb``.
+        padded: Budget the rectangular forward input (batch size times aligned
+            maximum sequence length), grouping similar lengths together.
         allow_transport_padding: Add model-valid rows when execution requires
             more micro-batches than local semantic data can provide.
         sync_mbs: Synchronize micro-batch counts across ranks. Engines that pad
@@ -926,27 +994,37 @@ def split_padded_tensor_dict_into_mb_list(
                 f"Batch size {bs} cannot divide granularity {granularity}."
             )
         max_seqlen = data["attention_mask"].shape[1]
-        seq_lens = data["attention_mask"].sum(1).long().cpu().numpy().tolist()
+        seq_lens_array = data["attention_mask"].sum(1).long().cpu().numpy()
+        seq_lens = seq_lens_array.tolist()
+        packing_seq_lens = seq_lens_array
+        if seq_align_to is not None:
+            if seq_align_to <= 0:
+                raise ValueError(f"seq_align_to must be positive, got {seq_align_to}.")
+            packing_seq_lens = (
+                (packing_seq_lens + seq_align_to - 1) // seq_align_to * seq_align_to
+            )
+        grouped_lens = packing_seq_lens.reshape(bs // granularity, granularity)
         input_lens = (
-            data["attention_mask"]
-            .view(bs // granularity, granularity, -1)
-            .sum(dim=(1, 2))
-            .long()
-            .cpu()
-            .numpy()
+            grouped_lens.max(axis=1) * granularity
+            if padded
+            else grouped_lens.sum(axis=1)
         )
-        if transport_dummy_count:
+        if transport_dummy_count and not padded:
             input_lens[-transport_dummy_count // granularity :] = 0
 
         if not allow_transport_padding:
             group_indices = (
-                allocate_balanced_mbs_synced(allocation_spec, input_lens, group=group)
+                allocate_balanced_mbs_synced(
+                    allocation_spec, input_lens, group=group, padded=padded
+                )
                 if sync_mbs
-                else allocate_balanced_mbs(allocation_spec, input_lens)
+                else allocate_balanced_mbs(allocation_spec, input_lens, padded=padded)
             )
             break
 
-        group_indices = allocate_balanced_mbs(allocation_spec, input_lens)
+        group_indices = allocate_balanced_mbs(
+            allocation_spec, input_lens, padded=padded
+        )
         if not sync_mbs or not dist.is_initialized():
             break
         all_n_mbs: list[int | None] = [None] * dist.get_world_size(group)
@@ -965,7 +1043,7 @@ def split_padded_tensor_dict_into_mb_list(
     for key, value in data.items():
         if key in multimodal_keys:
             continue
-        if key == "position_ids" or (
+        if key in ("position_ids", "sampler_head_ids", "sampler_head_logprobs") or (
             torch.is_tensor(value) and value.numel() == bs * max_seqlen
         ):
             # NOTE: qwen2.5-vl position_ids.numel() == bs * max_seqlen * 3
@@ -1205,6 +1283,14 @@ def pad_packed_tensor_dict(
                             new_end - new_start, dtype=value.dtype, device=value.device
                         )
                 sequence_padded_data[key] = new_value
+            elif key in ("sampler_head_ids", "sampler_head_logprobs"):
+                fill = float("-inf") if key == "sampler_head_logprobs" else 0
+                new_value = value.new_full((padded_shape[0], *value.shape[1:]), fill)
+                for i in range(batch_size):
+                    start, end = cu_seqlens[i], cu_seqlens[i + 1]
+                    new_start = cu_seqlens_padded[i]
+                    new_value[new_start : new_start + end - start] = value[start:end]
+                sequence_padded_data[key] = new_value
             elif torch.is_tensor(value) and value.numel() == total_length:
                 new_value = torch.full(
                     padded_shape,
@@ -1274,6 +1360,10 @@ def pad_packed_tensor_dict(
                 pad = torch.arange(pad_length, dtype=torch.long, device=value.device)
                 padded_tensor = torch.cat([value, pad])
             padded_data[key] = padded_tensor
+        elif key in ("sampler_head_ids", "sampler_head_logprobs"):
+            fill = float("-inf") if key == "sampler_head_logprobs" else 0
+            pad = value.new_full((pad_length, *value.shape[1:]), fill)
+            padded_data[key] = torch.cat([value, pad], dim=0)
         elif torch.is_tensor(value) and value.numel() == total_length:
             # Pad the tensor to the new total length
             padded_tensor = torch.nn.functional.pad(
@@ -1383,7 +1473,9 @@ def pad_mb_list(
         }
         padded_mb_inputs.append(padded_mb)
         pad_lengths.append(pad_len)
-        pad_to_lengths.append(pad_to_length)
+        pad_to_lengths.append(
+            (align_to_length if align_to_length is not None else length) + pad_len
+        )
         old_cu_seqlens_list.append(old_cu_seqlens)
         align_to_lengths.append(align_to_length)
     mb_list.padded_mbs = padded_mb_inputs
@@ -2027,6 +2119,53 @@ def cycle_dataloader(dataloader: StatefulDataLoader, num_cycles: int = -1):
             break
 
 
+@dataclass(frozen=True)
+class LogicalRolloutRewards:
+    """Raw references and row indices for a batch of logical rollouts."""
+
+    references: torch.Tensor
+    explicit: torch.Tensor
+    row_to_rollout: torch.Tensor
+    first_rows: torch.Tensor
+
+
+def resolve_logical_rollout_rewards(
+    row_rewards: torch.Tensor, meta: TrajBatchMeta
+) -> LogicalRolloutRewards:
+    """Use the explicit reference or first row of each logical rollout.
+
+    Callers decide whether they can consume differing row scores without an
+    explicit reference. Pass floating-point row rewards to preserve fractional
+    references.
+    """
+    counts: list[int] = []
+    references: list[float | None] = []
+    groups = meta.rollout_groups or [None] * meta.n_trajs
+    for group, rows in zip(groups, meta.traj_group_sizes, strict=True):
+        counts.extend(group.row_counts if group is not None else [1] * rows)
+        references.extend(group.rewards if group is not None else [None] * rows)
+    repeats = torch.tensor(counts, device=row_rewards.device, dtype=torch.long)
+    first_rows = repeats.cumsum(0) - repeats
+    row_to_rollout = torch.repeat_interleave(
+        torch.arange(len(counts), device=row_rewards.device),
+        repeats,
+        output_size=row_rewards.shape[0],
+    )
+    explicit = torch.tensor(
+        [reward is not None for reward in references],
+        device=row_rewards.device,
+        dtype=torch.bool,
+    )
+    rewards = torch.where(
+        explicit,
+        row_rewards.new_tensor(
+            [reward if reward is not None else 0.0 for reward in references]
+        ),
+        row_rewards[first_rows],
+    )
+    return LogicalRolloutRewards(rewards, explicit, row_to_rollout, first_rows)
+
+
 def normalize_rollout_rewards(
     row_rewards: torch.Tensor,
     norm: "Normalization",
@@ -2036,10 +2175,13 @@ def normalize_rollout_rewards(
     reward_scaling: float = 1.0,
     reward_clip: float = float("inf"),
     unpenalized_rewards: torch.Tensor | None = None,
+    normalization_rewards: torch.Tensor | None = None,
+    require_shaped_references: bool = False,
     reduce_group=None,
 ) -> torch.Tensor:
     """Normalize row scores against one reference per logical rollout.
 
+    Shaped ``normalization_rewards``, when supplied, override raw references.
     Explicit references bypass row-length penalties; all scores share the
     actor's bias, scaling and clipping. Missing references require equal rows.
     """
@@ -2048,31 +2190,36 @@ def normalize_rollout_rewards(
     )
     if norm.mean_level is None and norm.std_level is None:
         return scores.float()
-    counts: list[int] = []
-    explicit: list[float | None] = []
-    groups = meta.rollout_groups or [None] * meta.n_trajs
-    for group, rows in zip(groups, meta.traj_group_sizes):
-        counts.extend(group.row_counts if group is not None else [1] * rows)
-        explicit.extend(group.rewards if group is not None else [None] * rows)
-    repeats = torch.tensor(counts, device=row_rewards.device, dtype=torch.long)
-    starts = repeats.cumsum(0) - repeats
-    member = torch.repeat_interleave(
-        torch.arange(len(counts), device=row_rewards.device),
-        repeats,
-        output_size=row_rewards.shape[0],
-    )
-    supplied = torch.tensor(
-        [r is not None for r in explicit], device=row_rewards.device, dtype=torch.bool
-    )
-    reference = torch.where(
-        supplied,
-        scores.new_tensor([r if r is not None else 0.0 for r in explicit]),
-        row_rewards[starts],
-    )
-    equal_rows = row_rewards == reference[member]
-    if unpenalized_rewards is not None:
-        equal_rows &= unpenalized_rewards == unpenalized_rewards[starts][member]
-    invalid_reference = torch.any(~supplied[member] & ~equal_rows)
+    layout = resolve_logical_rollout_rewards(row_rewards.to(scores.dtype), meta)
+    reference = layout.references
+    member = layout.row_to_rollout
+    if normalization_rewards is not None:
+        if not isinstance(normalization_rewards, torch.Tensor):
+            raise TypeError("normalization_rewards must be a tensor")
+        if (
+            normalization_rewards.shape != reference.shape
+            or normalization_rewards.device != row_rewards.device
+        ):
+            raise ValueError(
+                "normalization_rewards must match the logical rollout count and reward device"
+            )
+        if not torch.is_floating_point(normalization_rewards):
+            raise TypeError("normalization_rewards must be floating-point")
+        torch._assert_async(
+            torch.all(torch.isfinite(normalization_rewards)),
+            "normalization_rewards must be finite",
+        )
+        reference = normalization_rewards
+        invalid_reference = torch.zeros((), dtype=torch.bool, device=row_rewards.device)
+    else:
+        equal_rows = row_rewards == reference[member]
+        if unpenalized_rewards is not None:
+            equal_rows &= (
+                unpenalized_rewards == unpenalized_rewards[layout.first_rows][member]
+            )
+        invalid_reference = torch.any(~layout.explicit[member] & ~equal_rows)
+        if require_shaped_references:
+            invalid_reference |= layout.explicit.any()
     if dist.is_initialized() and (
         norm.mean_level == "batch" or norm.std_level == "batch"
     ):
@@ -2080,7 +2227,8 @@ def normalize_rollout_rewards(
     torch._assert_async(
         ~invalid_reference,
         "Split rollout row rewards differ; supply an explicit rollout_reward "
-        "for reward normalization.",
+        "for reward normalization. Custom outcome shaping of explicit references "
+        "requires normalization_rewards.",
     )
     reference = ((reference + reward_bias) * reward_scaling).clamp(
         min=-reward_clip, max=reward_clip
@@ -2155,8 +2303,14 @@ class Normalization:
         group_sizes: list[int] | None = None,
         group_member_counts: list[int] | None = None,
     ) -> torch.Tensor:
-        if loss_mask is not None and loss_mask.sum().item() == 0:
-            return x.float()
+        if loss_mask is not None:
+            has_valid = (loss_mask > 0).any().to(torch.int32)
+            if dist.is_initialized() and (
+                self.mean_level == "batch" or self.std_level == "batch"
+            ):
+                dist.all_reduce(has_valid, op=dist.ReduceOp.MAX, group=reduce_group)
+            if has_valid.item() == 0:
+                return x.float()
         mean, scale = self.affine_parameters(
             x,
             loss_mask,
@@ -2165,9 +2319,10 @@ class Normalization:
             group_sizes,
             group_member_counts,
         )
-        centered = x - mean
         if loss_mask is not None:
-            centered = centered * loss_mask
+            centered = torch.where(loss_mask > 0, x - mean, 0.0) * loss_mask
+        else:
+            centered = x - mean
         return (centered / scale).float()
 
     @torch.no_grad()
@@ -2309,7 +2464,7 @@ class Normalization:
             x_sum = x.sum(dim=dim, keepdim=True)
         else:
             mask = mask.to(dtype)
-            x_masked = x * mask
+            x_masked = torch.where(mask > 0, x, 0.0) * mask
             factor = mask.sum(dim, keepdim=True)
             x_sum = x_masked.sum(dim=dim, keepdim=True)
 
@@ -2368,9 +2523,8 @@ class Normalization:
             x_sum_sq = (x_centered**2).sum(dim=dim, keepdim=True)
         else:
             mask = mask.to(dtype)
-            x_masked = x * mask
             factor = mask.sum(dim, keepdim=True)
-            x_centered = x_masked - mean * mask  # only apply mean where mask is 1
+            x_centered = torch.where(mask > 0, x - mean, 0.0) * mask
             x_sum_sq = (x_centered**2).sum(dim=dim, keepdim=True)
 
         if dist.is_initialized() and all_reduce:

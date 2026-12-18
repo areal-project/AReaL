@@ -6,6 +6,7 @@ import functools
 import os
 import time
 from collections.abc import Callable
+from contextlib import ExitStack
 from copy import deepcopy
 from typing import TYPE_CHECKING, Any, cast
 
@@ -49,6 +50,7 @@ from areal.infra import (
 from areal.infra.data_service import DataController
 from areal.infra.data_service.controller.config import DataServiceConfig
 from areal.infra.data_service.rdataset import RDataset
+from areal.infra.group_recovery import enter_workflow_scope
 from areal.infra.utils.concurrent import call_maybe_async
 from areal.infra.workflow_executor import (
     MAX_CONSECUTIVE_EMPTY_ROLLOUT_ROUNDS,
@@ -69,6 +71,7 @@ from areal.utils.evaluator import Evaluator
 from areal.utils.hf_utils import load_hf_processor_and_tokenizer
 from areal.utils.perf_tracer import Category
 from areal.utils.recover import RecoverHandler
+from areal.utils.rollout_timeperf import RolloutTraceObserver
 from areal.utils.saver import Saver
 from areal.utils.stats_logger import StatsLogger
 from areal.v2.inference_service.controller.controller import (
@@ -204,6 +207,7 @@ class PPOTrainer:
         train_dataset: Dataset | None = None,
         valid_dataset: Dataset | None = None,
     ):
+        self._workflow_scopes = ExitStack()
         try:
             self._init_impl(config, train_dataset, valid_dataset)
         except Exception:
@@ -212,7 +216,12 @@ class PPOTrainer:
                 "created workers",
                 exc_info=True,
             )
-            self.close()
+            try:
+                self.close()
+            except Exception:
+                logger.warning(
+                    "Cleanup failed after trainer construction error", exc_info=True
+                )
             raise
 
     def _init_impl(
@@ -221,6 +230,10 @@ class PPOTrainer:
         train_dataset: Dataset | None = None,
         valid_dataset: Dataset | None = None,
     ):
+        if config.rollout.backend_routing.enabled and (
+            config.rollout._version != "v1" or not is_single_controller()
+        ):
+            raise ValueError("Backend routing requires v1 single-controller mode")
         rank = int(os.getenv("RANK", "0"))
         if is_single_controller():
             # Set up file logging for controller process
@@ -728,19 +741,25 @@ class PPOTrainer:
         epoch: int,
         epoch_step: int,
         global_step: int,
+        actor_stats_before_exchange: dict[str, float] | None = None,
         prepared_stats: dict[str, Any] | None = None,
     ) -> None:
         """Commit prepared evaluation stats, or export then restore AWEX KV."""
         if prepared_stats is not None:
+            stats = dict(actor_stats_before_exchange or {})
+            stats.update(prepared_stats)
             if self.eval_rollout is not None:
-                prepared_stats.update(self.eval_rollout.export_stats())
+                stats.update(self.eval_rollout.export_stats())
             # Eval and clear-batch timings were recorded after the early actor
             # export. Drain only local CPU statistics, not another GPU RPC.
-            prepared_stats.update(stats_tracker.export_all())
-            self._commit_stats(epoch, epoch_step, global_step, prepared_stats)
+            stats.update(stats_tracker.export_all())
+            self._commit_stats(epoch, epoch_step, global_step, stats)
             return
         self._export_and_commit_stats(
-            epoch=epoch, epoch_step=epoch_step, global_step=global_step
+            epoch=epoch,
+            epoch_step=epoch_step,
+            global_step=global_step,
+            actor_stats_before_exchange=actor_stats_before_exchange,
         )
         if self.eval_rollout is None:
             self._restore_awex_rollout_after_stats()
@@ -809,6 +828,9 @@ class PPOTrainer:
             if cleanup_error is None:
                 cleanup_error = exc
 
+        if cleanup_error is not None:
+            raise cleanup_error
+
         try:
             with (
                 stats_tracker.record_timing("rollout_resume"),
@@ -845,7 +867,10 @@ class PPOTrainer:
         eval_workflow_kwargs: dict[str, Any] | None = None,
         dynamic_filter_fn: Callable[[dict[str, Any]], bool] | str | None = None,
         total_epochs: int | None = None,
+        dynamic_filter_kwargs: dict[str, Any] | None = None,
     ):
+        if dynamic_filter_kwargs and dynamic_filter_fn is None:
+            raise ValueError("dynamic_filter_kwargs requires dynamic_filter_fn")
         config = self.config
         is_v1_rollout = config.rollout._version == "v1"
         if (
@@ -889,6 +914,19 @@ class PPOTrainer:
             raise ValueError(f"Total epochs must be positive: {total_epochs}")
         steps_per_epoch = len(self.train_dataloader)
         max_steps = total_epochs * steps_per_epoch
+        if is_v1_rollout and config.scheduler.type == "ray" and is_single_controller():
+            workflow_kwargs = enter_workflow_scope(
+                self._workflow_scopes,
+                workflow,
+                config.cluster.fileroot,
+                workflow_kwargs,
+            )
+            eval_workflow_kwargs = enter_workflow_scope(
+                self._workflow_scopes,
+                eval_workflow,
+                config.cluster.fileroot,
+                eval_workflow_kwargs,
+            )
         workflow_kwargs = self._maybe_inject_r3_workflow_kwargs(
             workflow, workflow_kwargs
         )
@@ -909,6 +947,28 @@ class PPOTrainer:
                 )
         elif self._requires_proxy_workflow(workflow):
             self._ensure_proxy_started()
+
+        trace_config = (
+            config.rollout.agent.rollout_trace
+            if config.rollout.agent is not None
+            else None
+        )
+        if (
+            is_v1_rollout
+            and isinstance(self.rollout, RolloutController)
+            and self.rollout.proxy_addrs
+            and trace_config is not None
+            and trace_config.enabled
+        ):
+            self._rollout_trace_observer = RolloutTraceObserver(
+                self.rollout.proxy_addrs,
+                config.rollout.agent.admin_api_key
+                if config.rollout.agent is not None
+                else "",
+                logger,
+                use_sglang_server_timing=config.rollout.backend.startswith("sglang:"),
+            )
+            self._rollout_trace_observer.start()
 
         if self.recover_info is None and self._evaluate_before_train(
             eval_workflow=eval_workflow,
@@ -931,6 +991,8 @@ class PPOTrainer:
 
             if self._should_offload_rollout:
                 self._onload_rollout()
+            rollout_started_at = time.time()
+            trace_observer = getattr(self, "_rollout_trace_observer", None)
             with (
                 stats_tracker.record_timing("rollout"),
                 perf_tracer.trace_scope(
@@ -952,6 +1014,8 @@ class PPOTrainer:
                     drop_incomplete_group=config.gconfig.drop_incomplete_group,
                     min_usable_group_size=min_usable_group_size,
                 )
+                if dynamic_filter_kwargs:
+                    prepare_kwargs["should_accept_kwargs"] = dynamic_filter_kwargs
                 if is_v1_rollout:
                     prepare_kwargs["reward_normalization_use_std"] = (
                         config.gconfig.reward_normalization_use_std
@@ -965,6 +1029,12 @@ class PPOTrainer:
                     dynamic_bs=config.dynamic_bs,
                     min_batch_size=min_consumer_batch_size,
                 )
+            rollout_ended_at = time.time()
+            if trace_observer is not None:
+                tracker = stats_tracker.get()
+                with tracker.lock:
+                    rollout_seconds = tracker.stats["timeperf/rollout"][-1]
+                trace_observer.request_poll()
             if self._should_offload_rollout:
                 self._offload_rollout()
             elif self._is_v1_awex_colocate(self.config):
@@ -1146,7 +1216,12 @@ class PPOTrainer:
                     args={"global_step": global_step},
                 ),
             ):
-                self.actor.ppo_update(adv_batch)
+                update_kwargs = (
+                    {"max_head_offpolicyness": config.rollout.max_head_offpolicyness}
+                    if config.rollout.mask_stale_tokens
+                    else {}
+                )
+                self.actor.ppo_update(adv_batch, **update_kwargs)
                 self.actor.step_lr_scheduler()
                 self.actor.get_device_stats().log("ppo update")
 
@@ -1194,6 +1269,17 @@ class PPOTrainer:
                     epoch_step=step,
                     global_step=global_step,
                 )
+
+            # Actor statistics contain detached per-token CUDA clones until
+            # export(reset=True).  In AWEX colocation those clones otherwise
+            # survive through weight exchange and overlap SGLang's resumed
+            # weights by several GiB.  Aggregate them to Python scalars before
+            # the ownership handoff, then carry the scalars to the normal
+            # end-of-step commit point.  A post-exchange export still collects
+            # controller/update timing recorded after this boundary.
+            actor_stats_before_exchange = None
+            if self._is_v1_awex_colocate(config):
+                actor_stats_before_exchange = self.actor.export_stats()
 
             # pause inference for updating weights, save, and evaluation
             self.rollout.pause()
@@ -1260,6 +1346,13 @@ class PPOTrainer:
                         cleanups.append(
                             ("ref", lambda: self.ref.clear_batches(rollout_batch))
                         )
+                    if self.teacher is not None:
+                        cleanups.append(
+                            (
+                                "teacher",
+                                lambda: self.teacher.clear_batches(rollout_batch),
+                            )
+                        )
                     if self.data_controller is not None:
                         cleanups.append(
                             ("data", lambda: self.data_controller.clear_batches())
@@ -1294,10 +1387,33 @@ class PPOTrainer:
                 category=Category.INSTR,
                 args={"global_step": global_step},
             ):
+                if trace_observer is not None:
+                    try:
+                        target_gen = trace_observer.request_poll()
+                        trace_observer.wait_for_poll(target_gen, timeout=0.5)
+                        attributed = trace_observer.attribute_step(
+                            rollout_started_at, rollout_ended_at, rollout_seconds
+                        )
+                    except Exception:
+                        logger.exception("Rollout trace attribution failed")
+                        attributed = {
+                            name: rollout_seconds if name == "other" else 0.0
+                            for name in trace_observer.PHASES
+                        }
+                    stats_tracker.get().scalar(
+                        **{
+                            f"timeperf/rollout/{phase}": seconds
+                            for phase, seconds in attributed.items()
+                            if phase != "generate_pending"
+                            or trace_observer.use_sglang_server_timing
+                        }
+                    )
+                    trace_observer.prune_completed(rollout_ended_at)
                 self._export_stats_then_restore_awex_rollout(
                     epoch=epoch,
                     epoch_step=step,
                     global_step=global_step,
+                    actor_stats_before_exchange=actor_stats_before_exchange,
                     prepared_stats=prepared_stats,
                 )
 
@@ -1364,6 +1480,9 @@ class PPOTrainer:
         # P87: must tolerate a partially-constructed trainer (called from
         # __init__'s failure path), and one engine's destroy() failure must
         # not keep the remaining workers alive.
+        trace_observer = getattr(self, "_rollout_trace_observer", None)
+        if trace_observer is not None:
+            trace_observer.close()
         saver = getattr(self, "saver", None)
         if saver is not None:
             try:
@@ -1410,7 +1529,15 @@ class PPOTrainer:
                     logger.warning(
                         f"{attr}.destroy() failed during close", exc_info=True
                     )
-        perf_tracer.save(force=True)
+        scopes = getattr(self, "_workflow_scopes", None)
+        try:
+            if scopes is not None:
+                scopes.close()
+        finally:
+            try:
+                perf_tracer.save(force=True)
+            except Exception:
+                logger.warning("perf_tracer.save() failed during close", exc_info=True)
 
     def _config_perf_tracer(self):
         rank = int(os.getenv("RANK", "0"))
@@ -1680,7 +1807,7 @@ class PPOTrainer:
             )
 
         if not is_single_controller():
-            engine = engine_cls(config)
+            engine = engine_cls(config.with_server_context(server_args))
             engine.initialize(
                 train_data_parallel_size=self.actor_alloc.parallel.dp_size
             )
@@ -1711,6 +1838,8 @@ class PPOTrainer:
             assert len(self.rollout.server_infos) > 0
             init_kwargs["server_infos"] = self.rollout.server_infos
             init_kwargs["role"] = "eval-rollout"
+            if config._version == "v1" and config.backend_routing.enabled:
+                init_kwargs["backend_router_owner"] = self.rollout
         controller.initialize(**init_kwargs)
         return controller
 
@@ -1749,7 +1878,7 @@ class PPOTrainer:
                 f"Invalid teacher rollout backend: {rollout_alloc.backend}, expected sglang or vllm"
             )
         if not is_single_controller():
-            engine = engine_cls(config)
+            engine = engine_cls(config.with_server_context(server_args))
             engine.initialize(
                 train_data_parallel_size=self.actor_alloc.parallel.dp_size
             )
@@ -1855,6 +1984,24 @@ class PPOTrainer:
         eval_workflow: WorkflowLike,
         eval_workflow_kwargs,
     ):
+        routed = self.config.rollout.backend_routing.enabled
+        if routed:
+            # Both controllers own the same physical pool. Evaluation is an
+            # exclusive sender phase even without memory offloading (including
+            # evaluate-before-train); restore only the eval member here.
+            self.eval_rollout.pause()
+            self.eval_rollout.resume()
+        try:
+            self._collect_eval_results(eval_workflow, eval_workflow_kwargs)
+        finally:
+            if routed:
+                self.eval_rollout.pause()
+
+    def _collect_eval_results(
+        self,
+        eval_workflow: WorkflowLike,
+        eval_workflow_kwargs,
+    ):
         if self.actor.is_data_parallel_head():
             cnt = 0
             for data in self.valid_dataloader:
@@ -1912,6 +2059,12 @@ class PPOTrainer:
                     self._offload_rollout(is_eval=True)
 
         evaluated = self.evaluator.evaluate_before_train(evaluate_fn)
+        if (
+            evaluated
+            and self.config.rollout.backend_routing.enabled
+            and not self._should_offload_rollout
+        ):
+            self.rollout.resume()
         if evaluated and not is_single_controller():
             dist.barrier(group=self.actor.cpu_group)
             current_platform.synchronize()
@@ -1945,9 +2098,16 @@ class PPOTrainer:
             dist.barrier(group=self.actor.cpu_group)
             current_platform.synchronize()
 
-    def _export_and_commit_stats(self, epoch: int, epoch_step: int, global_step: int):
+    def _export_and_commit_stats(
+        self,
+        epoch: int,
+        epoch_step: int,
+        global_step: int,
+        actor_stats_before_exchange: dict[str, float] | None = None,
+    ):
         # Upload statistics to the logger (e.g., wandb)
-        stats = self.actor.export_stats()
+        stats = dict(actor_stats_before_exchange or {})
+        stats.update(self.actor.export_stats())
         stats.update(self.rollout.export_stats())
         if self.eval_rollout is not None:
             stats.update(self.eval_rollout.export_stats())
@@ -1961,6 +2121,33 @@ class PPOTrainer:
         if not is_single_controller():
             dist.barrier(group=self.actor.cpu_group)
             current_platform.synchronize()
+
+    def _validate_weight_update_model(self) -> None:
+        """Reject Qwen2/Qwen2.5 text models on the Megatron AWEX path."""
+        actor = self.config.actor
+        # Controller v2 selects disk for LoRA and AWEX otherwise, regardless
+        # of weight_update_mode. FSDP uses HF parameter layout and bypasses
+        # the Megatron model converter. Controller v1 dispatches on the field.
+        if actor._version == "v2" and (
+            actor.use_lora or self.actor_alloc.backend != "megatron"
+        ):
+            return
+        if actor._version == "v1" and actor.weight_update_mode in ("disk", "xccl"):
+            return
+
+        from transformers import PretrainedConfig
+
+        # Read the checkpoint metadata, not its directory/repository name. Qwen2.5
+        # text models also identify as Qwen2ForCausalLM, unlike Qwen2.5-VL.
+        model_config, _ = PretrainedConfig.get_config_dict(actor.path)
+        if model_config.get("model_type") == "qwen2" or "Qwen2ForCausalLM" in (
+            model_config.get("architectures") or []
+        ):
+            raise ValueError(
+                "Qwen2/Qwen2.5 text models do not support Megatron AWEX weight updates. "
+                "For v1, set actor.weight_update_mode=disk or xccl. "
+                "For v2, set actor.use_lora=True to select disk adapter updates."
+            )
 
     def _resolve_actor_r3_moe_config(self) -> R3MoEConfig:
         if self._r3_moe_config is None:
@@ -2101,6 +2288,7 @@ class PPOTrainer:
                 f"actor._version ('{actor_version}') and rollout._version "
                 f"('{rollout_version}') must match. Both must be 'v1' or both 'v2'."
             )
+        self._validate_weight_update_model()
         if self.config.mopd is not None:
             requires_teacher_scoring = (
                 self.mopd_execution_plan is not None
@@ -2212,5 +2400,10 @@ class PPOTrainer:
     def __exit__(self, exc_type, exc_value, traceback):
         if exc_type is not None:
             logger.error(f"Training failed with exception: {exc_value}", exc_info=True)
-        self.close()
+        try:
+            self.close()
+        except Exception:
+            if exc_type is None:
+                raise
+            logger.warning("Cleanup failed after training error", exc_info=True)
         return False

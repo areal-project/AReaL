@@ -14,6 +14,7 @@ import aiohttp
 import orjson
 import torch
 
+from areal.infra.rpc import rdma_tensor_batch as transport
 from areal.infra.utils.concurrent import run_async_task
 from areal.infra.utils.http import (
     DEFAULT_REQUEST_TIMEOUT,
@@ -200,15 +201,64 @@ class HttpRTensorBackend:
         max_retries: int = 3,
         retry_delay: float = 1.0,
     ) -> list[torch.Tensor]:
+        shard_ids = [shard.shard_id for _, shard in grouped]
+        if not transport.enabled():
+            return await self._fetch_http(
+                session, node_addr, shard_ids, max_retries, retry_delay
+            )
+
+        try:
+            return await transport.fetch(session, node_addr, shard_ids)
+        except (
+            OSError,
+            aiohttp.ClientError,
+            transport.RTensorTransportUnavailableError,
+        ) as exc:
+            reason = (
+                str(exc)
+                if isinstance(exc, transport.RTensorTransportUnavailableError)
+                else type(exc).__name__
+            )
+            logger.warning("RTENSOR_HTTP_FALLBACK peer=%s reason=%s", node_addr, reason)
+        async with transport.runtime.inflight_limit("http"):
+            # Preserve the old JSON protocol for mixed deployments. Bound the
+            # amplification from encoding and decoding by fetching one at a time.
+            result = []
+            for sid in shard_ids:
+                (tensor,) = await self._fetch_http(
+                    session, node_addr, [sid], max_retries, retry_delay
+                )
+                transport.runtime.record("http", tensor.nbytes, reason=reason)
+                logger.info(
+                    "RTENSOR_TRANSFER mode=http peer=%s bytes=%d reason=%s",
+                    node_addr,
+                    tensor.nbytes,
+                    reason,
+                )
+                result.append(tensor)
+            return result
+
+    async def _fetch_http(
+        self,
+        session: aiohttp.ClientSession,
+        node_addr: str,
+        shard_ids: list[str],
+        max_retries: int,
+        retry_delay: float,
+    ) -> list[torch.Tensor]:
         from areal.infra.rpc.serialization import deserialize_value
 
-        shard_ids = [shard.shard_id for _, shard in grouped]
+        payload: dict[str, Any] = {"shard_ids": shard_ids}
+        limit = None
+        if transport.enabled():
+            limit = transport.HTTP_MAX_BYTES
+            payload["max_response_bytes"] = limit
         url = f"http://{node_addr}/data/batch"
         last_exception = None
 
         for attempt in range(max_retries):
             try:
-                async with session.post(url, json={"shard_ids": shard_ids}) as resp:
+                async with session.post(url, json=payload) as resp:
                     if resp.status != 200:
                         error_body = (await resp.text()).strip()
                         detail = f" body={error_body}" if error_body else ""
@@ -216,14 +266,18 @@ class HttpRTensorBackend:
                             f"Failed to fetch shard batch from {url}: {resp.status}{detail}"
                         )
 
+                    if limit is not None and (
+                        resp.content_length is None or resp.content_length > limit
+                    ):
+                        raise MemoryError("RTensor fallback exceeds wire budget")
                     data_bytes = await resp.read()
                     serialized_data = orjson.loads(data_bytes)
                     tensors = cast(
                         list[torch.Tensor], deserialize_value(serialized_data)
                     )
-                    if len(tensors) != len(grouped):
+                    if len(tensors) != len(shard_ids):
                         raise RuntimeError(
-                            f"Batch fetch from {url} returned {len(tensors)} shards for {len(grouped)} requested"
+                            f"Batch fetch from {url} returned {len(tensors)} shards for {len(shard_ids)} requested"
                         )
                     return tensors
             except (TimeoutError, aiohttp.ClientError) as e:
@@ -245,7 +299,7 @@ class HttpRTensorBackend:
         )
 
     def fetch(self, shards: list[TensorShardInfo]) -> list[torch.Tensor]:
-        """Fetch multiple shards concurrently via HTTP using a single session."""
+        """Fetch shards by peer using HTTP control and the selected data plane."""
         if not shards:
             return []
 
@@ -264,8 +318,11 @@ class HttpRTensorBackend:
                 async def _fetch_node(
                     node_addr: str, grouped: list[tuple[int, TensorShardInfo]]
                 ) -> None:
-                    for start in range(0, len(grouped), self.max_shards_per_request):
-                        chunk = grouped[start : start + self.max_shards_per_request]
+                    limit = self.max_shards_per_request
+                    if transport.enabled():
+                        limit = min(limit, transport.MAX_SHARDS)
+                    for start in range(0, len(grouped), limit):
+                        chunk = grouped[start : start + limit]
                         tensors = await self._fetch_shard_group(
                             session, node_addr, chunk
                         )
@@ -481,15 +538,29 @@ class RTensor:
             # split_and_unpad_tensor auto-derives trim lengths from attention_mask.
             attn_mask = obj.get("attention_mask")
             if isinstance(attn_mask, torch.Tensor) and attn_mask.ndim >= 2:
-                from areal.utils.data import split_and_unpad_tensor
+                from areal.utils.data import is_multi_modal_key, split_and_unpad_tensor
+
+                # Compaction trims token padding, but split_and_unpad_tensor
+                # deep-copies non-tensor fields. Keep immutable vision tensors
+                # out of that copy so aliases across trajectories still reach
+                # the root call's tensor memo.
+                shared_multimodal = (
+                    {k: v for k, v in obj.items() if is_multi_modal_key(k)}
+                    if tensor_memo is not None
+                    else {}
+                )
+                compact_input = {
+                    k: v for k, v in obj.items() if k not in shared_multimodal
+                }
 
                 compacted = split_and_unpad_tensor(
-                    obj,
+                    compact_input,
                     n_trajs=1,
                     traj_group_sizes=[attn_mask.shape[0]],
                 )
                 if compacted is not None:
                     obj = compacted[0]
+                    obj.update(shared_multimodal)
             return {
                 k: RTensor._remotize_recursive(v, node_addr, tensor_memo)
                 for k, v in obj.items()
@@ -709,8 +780,8 @@ class RTensor:
 # =============================================================================
 
 # Global tensor data storage for distributed batch
-# Storage: shard_id -> Tensor
-_storage: dict[str, torch.Tensor] = {}
+# A new generation on every store also covers remove followed by reuse of an ID.
+_storage: dict[str, tuple[torch.Tensor, str]] = {}
 _storage_lock = Lock()
 _storage_stats: dict[str, int] = defaultdict(int)
 
@@ -719,7 +790,7 @@ def _store_local(shard_id: str, tensor: torch.Tensor) -> None:
     """Store a tensor shard in local storage (internal use)."""
     global _storage, _storage_lock, _storage_stats
     with _storage_lock:
-        _storage[shard_id] = tensor
+        _storage[shard_id] = (tensor, uuid.uuid4().hex)
         _storage_stats[shard_id] = tensor.nbytes
 
 
@@ -732,10 +803,17 @@ def fetch(shard_id: str) -> torch.Tensor:
     """Retrieve a tensor shard from global storage."""
     global _storage, _storage_lock
     with _storage_lock:
-        tensor = _storage.get(shard_id)
-        if tensor is None:
+        entry = _storage.get(shard_id)
+        if entry is None:
             raise KeyError(f"Shard {shard_id} not found in storage")
-        return tensor
+        return entry[0]
+
+
+def fetch_versioned(shard_ids: list[str]) -> tuple[list[torch.Tensor], list[str]]:
+    """Capture immutable shard references and their generations under one lock."""
+    with _storage_lock:
+        entries = [_storage[sid] for sid in shard_ids]
+    return [t for t, _ in entries], [version for _, version in entries]
 
 
 def remove(shard_id: str) -> int:
