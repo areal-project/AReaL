@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 
+import json
 import os
 import subprocess
 import sys
@@ -35,6 +36,7 @@ from areal.infra.platforms import current_platform
 from areal.infra.utils.launcher import TRITON_CACHE_PATH
 from areal.infra.workflow_executor import WorkflowTaskResult
 from areal.utils import logging, perf_tracer, stats_tracker
+from areal.utils.generation_context import is_vllm_context_rejection
 from areal.utils.network import format_host_for_url
 from areal.utils.vllm_response import parse_vllm_generation_response
 
@@ -45,6 +47,30 @@ _XPU_WORKER_CLS = "areal.engine.vllm_ext.xpu_worker.ArealXPUWorker"
 
 class VLLMBackend:
     """vLLM-specific backend implementation for remote inference."""
+
+    @staticmethod
+    def is_generation_rejection(status: int, error_body: str) -> bool:
+        """Recognize context validation before vLLM schedules a request.
+
+        Other 400s can originate after scheduling and remain uncertain. A
+        truncated or malformed error body cannot establish terminal rejection.
+        """
+        if status != 400:
+            return False
+        try:
+            payload = json.loads(error_body)
+        except (ValueError, TypeError):
+            return False
+        if not isinstance(payload, dict):
+            return False
+        error = payload.get("error")
+        if isinstance(error, dict):
+            message = error.get("message")
+        elif payload.get("object") == "error":
+            message = payload.get("message")
+        else:
+            message = None
+        return isinstance(message, str) and is_vllm_context_rejection(message)
 
     @staticmethod
     def build_server_env(env: Mapping[str, str]) -> dict[str, str]:
