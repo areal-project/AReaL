@@ -8,9 +8,10 @@ from unittest.mock import AsyncMock, Mock, call, create_autospec
 
 import pytest
 
-from areal.api.cli_args import RecoverConfig
+from areal.api.cli_args import EvaluatorConfig, RecoverConfig
 from areal.api.io_struct import FinetuneSpec, StepInfo, WeightUpdateMeta
 from areal.utils import checkpoint_pointer
+from areal.utils.evaluator import Evaluator
 from areal.utils.recover import (
     RecoverHandler,
     RecoverInfo,
@@ -444,6 +445,88 @@ class TestRecoverHandler:
             os.path.join(save_root, checkpoint_pointer.LEGACY_MANIFEST_DIRNAME)
         )
         assert checkpoint_pointer.read_latest(save_root) is None
+
+    @pytest.mark.parametrize(
+        ("freq_kwargs", "num_steps", "dump_at", "expected"),
+        [
+            ({"freq_steps": 2}, 4, 1, [1, 3]),
+            ({"freq_epochs": 2}, 16, 3, [7, 15]),
+        ],
+        ids=["freq_steps", "freq_epochs"],
+    )
+    def test_evaluator_resumed_from_dump_keeps_cadence(
+        self, tmp_path, monkeypatch, freq_kwargs, num_steps, dump_at, expected
+    ):
+        """Trainers evaluate after the recover dump of the same step.
+
+        The dumped evaluator state must already account for that step, or a
+        resumed run replays that check and shifts the evaluation cadence.
+        """
+        handler = self._make_handler(str(tmp_path), "on")
+        handler.freq_ctl = Mock()
+        handler.freq_ctl.check.return_value = True
+        handler.freq_ctl.state_dict.return_value = {}
+        engine = Mock()
+        engine.config = SimpleNamespace(
+            backend="fsdp:d1", megatron=SimpleNamespace(async_save=False)
+        )
+        dumped = []
+        monkeypatch.setattr(
+            RecoverInfo, "dump", lambda info, _dir: dumped.append(info.evaluator_info)
+        )
+        steps_per_epoch = handler.ft_spec.steps_per_epoch
+
+        def make_evaluator():
+            config = EvaluatorConfig(
+                experiment_name="test_exp",
+                trial_name="test_trial",
+                fileroot=str(tmp_path),
+                **freq_kwargs,
+            )
+            return Evaluator(config, handler.ft_spec)
+
+        def run_steps(evaluator, steps, dump_at=None):
+            evaluated = []
+            saver, _, stats_logger, dataloader = self._dump_dependencies()
+            for global_step in steps:
+                step_info = StepInfo(
+                    epoch=global_step // steps_per_epoch,
+                    epoch_step=global_step % steps_per_epoch,
+                    global_step=global_step,
+                    steps_per_epoch=steps_per_epoch,
+                )
+                if global_step == dump_at:
+                    handler.dump(
+                        engine, step_info, saver, evaluator, stats_logger, dataloader
+                    )
+                evaluator.evaluate(
+                    lambda step=global_step: evaluated.append(step),
+                    epoch=step_info.epoch,
+                    step=step_info.epoch_step,
+                    global_step=global_step,
+                )
+            return evaluated
+
+        assert run_steps(make_evaluator(), range(num_steps)) == expected
+
+        before_crash = run_steps(make_evaluator(), range(dump_at + 1), dump_at=dump_at)
+        resumed = make_evaluator()
+        resumed.load_state_dict(dumped[-1])
+        after_resume = run_steps(resumed, range(dump_at + 1, num_steps))
+        assert before_crash + after_resume == expected
+
+    def test_dump_skipped_leaves_evaluator_untouched(self, tmp_path):
+        handler = self._make_handler(str(tmp_path), "on")
+        handler.freq_ctl = Mock()
+        handler.freq_ctl.check.return_value = False
+        saver, evaluator, stats_logger, dataloader = self._dump_dependencies()
+
+        handler.dump(
+            Mock(), self._step_info(handler), saver, evaluator, stats_logger, dataloader
+        )
+
+        evaluator.should_evaluate.assert_not_called()
+        evaluator.state_dict.assert_not_called()
 
     @pytest.mark.parametrize("mode", ["on", "auto"])
     def test_load_rejects_gateway_train_controller(self, mode):
