@@ -43,10 +43,7 @@ class SGLangBridgeBackend:
             )
 
         # Compute effective max_new_tokens
-        max_new_tokens = min(
-            gconfig.max_tokens - len(req.input_ids),
-            gconfig.max_new_tokens,
-        )
+        max_new_tokens = req.effective_max_new_tokens()
 
         sampling_params: dict[str, Any] = {
             "top_p": gconfig.top_p,

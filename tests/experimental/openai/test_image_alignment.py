@@ -391,3 +391,34 @@ async def test_changed_text_prompt_reuses_decoded_history(
         rtol=0,
         atol=0,
     )
+
+
+@pytest.mark.asyncio
+async def test_processor_default_change_with_identical_prompt(processor):
+    processor.image_processor.valid_kwargs = SimpleNamespace(
+        __annotations__={"do_normalize": bool}
+    )
+    processor.image_processor.do_normalize = True
+    buffer = BytesIO()
+    Image.new("RGB", (64, 64), "red").save(buffer, format="PNG")
+    kwargs = dict(
+        processor=processor,
+        tokenizer=SimpleNamespace(eos_token_id=2),
+        tokenizer_messages=[],
+        concat_messages=[],
+        image_data=[base64.b64encode(buffer.getvalue()).decode()],
+        parent=None,
+        chat_template_type="hf",
+        tools=None,
+        extra_body={},
+        processor_cache=ProcessorCallCache(),
+        align_sglang_images=True,
+    )
+    with patch(
+        "areal.experimental.openai.client.apply_chat_template", return_value="prompt"
+    ):
+        await _prepare_prompt(**kwargs)
+        processor.image_processor.do_normalize = False
+        await _prepare_prompt(**kwargs)
+        await _prepare_prompt(**kwargs)
+    assert processor.calls == 2

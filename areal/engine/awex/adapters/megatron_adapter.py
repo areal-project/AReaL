@@ -48,6 +48,7 @@ from areal.engine.awex.utils import (
 )
 from areal.engine.megatron_utils.weight_residency import MegatronWeightResidency
 from areal.utils import logging
+from areal.utils.environ import envs
 
 if TYPE_CHECKING:
     from areal.engine.megatron_engine import MegatronEngine
@@ -118,7 +119,7 @@ class AwexMegatronAdapter(AwexTrainingAdapter):
 
     def eager_publish_train_info(self, meta_server_addr: str | None) -> None:
         """Publish train world metadata before the colocated reader starts."""
-        addr = meta_server_addr or os.environ.get("AWEX_META_SERVER_ADDR", "")
+        addr = meta_server_addr or envs.AWEX_META_SERVER_ADDR.get("")
         if not addr:
             return
         from areal.engine.awex.metadata import build_awex_train_info
@@ -275,11 +276,11 @@ class AwexMegatronAdapter(AwexTrainingAdapter):
         from awex.meta.meta_server import MetaServerClient, start_meta_server
 
         if not meta_server_addr:
-            meta_server_addr = os.environ.get("AWEX_META_SERVER_ADDR", "")
+            meta_server_addr = envs.AWEX_META_SERVER_ADDR.get("")
         if not meta_server_addr:
             host, port = start_meta_server()
             meta_server_addr = f"{host}:{port}"
-            os.environ["AWEX_META_SERVER_ADDR"] = meta_server_addr
+            os.environ[envs.AWEX_META_SERVER_ADDR.name] = meta_server_addr
             logger.info("Started MetaServer at %s", meta_server_addr)
 
         host, port = meta_server_addr.rsplit(":", 1)

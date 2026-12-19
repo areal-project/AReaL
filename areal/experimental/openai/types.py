@@ -16,6 +16,8 @@ from areal.api import ModelResponse
 from areal.engine.r3.preprocess import preprocess_routed_experts_batch
 from areal.utils.data import RolloutGroup, concat_padded_tensors, get_batch_size
 
+UNSCORED_EPISODE_BRANCH = "unscored_episode_branch"
+
 
 class ApiType(str, Enum):
     """API type for interaction."""
@@ -361,9 +363,12 @@ def configure_r3_interactions(
         _configure(interaction)
 
 
-def _interaction_rollout_reward(
+def resolve_interaction_rollout_reward(
     interactions: list[InteractionWithTokenLogpReward],
+    *,
+    fallback_to_last: bool = False,
 ) -> float | None:
+    """Read the explicit score shared by all rows of one logical rollout."""
     references = {
         v.rollout_reward for v in interactions if v.rollout_reward is not None
     }
@@ -371,6 +376,8 @@ def _interaction_rollout_reward(
         raise ValueError("Interactions in one rollout must share rollout_reward")
     reference = next(iter(references), None)
     RolloutGroup((len(interactions),), (reference,))
+    if reference is None and fallback_to_last:
+        return interactions[-1].reward
     return reference
 
 
@@ -382,7 +389,7 @@ def _interaction_groups(
     for interaction in interactions.values():
         members.setdefault(interaction.rollout_index or 0, []).append(interaction)
     for member in members.values():
-        reference = _interaction_rollout_reward(member)
+        reference = resolve_interaction_rollout_reward(member)
         score = member[-1].reward if reference is None else reference
         yield member, reference, score
 
@@ -484,7 +491,7 @@ def normalize_logical_rollout_rewards(
     for result in results:
         assert result is not None
         interactions = list(result.values())
-        reference = _interaction_rollout_reward(interactions)
+        reference = resolve_interaction_rollout_reward(interactions)
         if any(v.reward is None for v in interactions):
             return False
         if reference is None:

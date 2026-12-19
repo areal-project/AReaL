@@ -12,8 +12,9 @@ from typing import TYPE_CHECKING, Any
 
 from pydantic import BaseModel, Field
 
-from areal.experimental.openai.cache import InteractionCache
+from areal.experimental.openai.cache import ExportValidationError, InteractionCache
 from areal.experimental.openai.finalization import (
+    EpisodeRewardError,
     ExportOptions,
     ResponseValidationPolicy,
     finalize_interactions,
@@ -107,6 +108,8 @@ class SetRewardRequest(BaseModel):
 
     interaction_id: str | None = None
     reward: float
+    # Only a workflow's final scalar result identifies the task boundary.
+    final_task_reward: bool = False
 
 
 class ExportTrajectoriesRequest(ExportOptions):
@@ -114,9 +117,12 @@ class ExportTrajectoriesRequest(ExportOptions):
 
     session_id: str
     supports_shared_tensor_references: bool = False
-    # Explicit agent opt-in; applied before serialization when PRM is disabled.
+    # Explicit agent opt-in for episode rewards, applied before PRM scoring.
     episode_reward: float | None = Field(default=None, allow_inf_nan=False)
     response_validation_policy: ResponseValidationPolicy = "final_response"
+    reset_task_reward: bool = False
+    # Consume a rejected session without finalizing or scoring its rows.
+    discard: bool = False
 
 
 class ExportTrajectoriesResponse(BaseModel):
@@ -124,11 +130,16 @@ class ExportTrajectoriesResponse(BaseModel):
 
     interactions: dict[str, Any]
     tensor_reference_group_id: str | None = None
+    task_reward_reset: bool = False
 
 
 # =============================================================================
 # Session Data
 # =============================================================================
+
+
+class SessionExportStarted(RuntimeError):
+    """An export already owns the session's rewards."""
 
 
 class SessionData:
@@ -154,6 +165,7 @@ class SessionData:
         self.metadata = dict(metadata or {})
 
         self._completed = False
+        self._export_started = False
         self._completions = InteractionCache(
             session_id=session_id,
             prefix_matcher=prefix_matcher,
@@ -208,9 +220,13 @@ class SessionData:
             return time.time() - self._last_access_time > timeout_seconds
 
     def finish(self):
-        self._completed = True
-        self._end_time = time.time()
-        self._completed_event.set()
+        with self._lock:
+            if self._completed:
+                return
+            self.completions.freeze_task_interactions()
+            self._completed = True
+            self._end_time = time.time()
+            self._completed_event.set()
 
     def mark_context_overflow(self, message: str) -> None:
         """Mark the session as recoverable after a context-length failure."""
@@ -267,6 +283,38 @@ class SessionData:
     def completions(self):
         return self._completions
 
+    def set_reward(
+        self,
+        interaction_id: str | None,
+        reward: float,
+        *,
+        final_task_reward: bool = False,
+    ) -> None:
+        """Serialize external writes with the start of export, including retries."""
+        with self._lock:
+            if self._export_started:
+                raise SessionExportStarted("Session export already started")
+            self._last_access_time = time.time()
+            if interaction_id is None:
+                try:
+                    self.completions.set_last_reward(
+                        reward, final_task_reward=final_task_reward
+                    )
+                except StopIteration as exc:
+                    raise ValueError("No interactions in session") from exc
+                return
+            if final_task_reward:
+                raise ValueError("A final task reward requires interaction_id=null")
+            target = interaction_id
+            if target not in self.completions:
+                target = self.stream_completion_aliases.get(
+                    interaction_id, interaction_id
+                )
+            try:
+                self.completions.set_reward(target, reward)
+            except KeyError as exc:
+                raise ValueError(f"Interaction {interaction_id} not found") from exc
+
     async def wait_for_finish(self, timeout: float | None = None) -> bool:
         loop = asyncio.get_running_loop()
         deadline = time.monotonic() + timeout if timeout else None
@@ -286,22 +334,47 @@ class SessionData:
         *,
         episode_reward: float | None = None,
         response_validation_policy: ResponseValidationPolicy = "final_response",
+        reset_task_reward: bool = False,
+        discard: bool = False,
     ) -> dict[str, InteractionWithTokenLogpReward]:
         if response_validation_policy == "artifact_reward" and (
             episode_reward is None or style != "concat"
         ):
-            raise ValueError("Artifact reward policy requires a concat episode reward")
+            raise EpisodeRewardError(
+                "Artifact reward policy requires a concat episode reward"
+            )
+        if response_validation_policy == "all_leaves" and (
+            episode_reward is None or style != "concat"
+        ):
+            raise EpisodeRewardError(
+                "All-leaves policy requires a concat episode reward"
+            )
         response_validator = response_validator_for_policy(response_validation_policy)
-        if len(self.completions) == 0:
+        # Group recovery can still submit a score after finish(). Claim the
+        # rewards only at export, before reset and any asynchronous PRM work.
+        with self._lock:
+            if self._export_started:
+                raise SessionExportStarted("Session export already started")
+            self._export_started = True
+        if discard:
             return {}
-        interactions = finalize_interactions(
-            self.completions,
-            style=style,
-            reward_discount=discount,
-            episode_reward=episode_reward,
-            response_validator=response_validator,
-            drop_retry_orphans=drop_retry_orphans,
-        )
+        try:
+            interactions = finalize_interactions(
+                self.completions,
+                style=style,
+                scope_to_task=True,
+                reward_discount=discount,
+                episode_reward=episode_reward,
+                reset_task_reward=reset_task_reward,
+                response_validator=response_validator,
+                validate_all_leaves=response_validation_policy == "all_leaves",
+                drop_retry_orphans=drop_retry_orphans,
+            )
+        except ExportValidationError:
+            # A rejected request can be corrected before scoring starts.
+            with self._lock:
+                self._export_started = False
+            raise
         for interaction in interactions.values():
             # Interaction-specific values override session defaults.
             interaction.metadata = {**self.metadata, **interaction.metadata}

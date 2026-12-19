@@ -342,6 +342,13 @@ frameworks and SDKs:
   [LangChain example](https://github.com/areal-project/AReaL/blob/main/areal/workflow/langchain/math_agent.py)
   for details.
 
+- The
+  **[OpenEnv examples](https://github.com/areal-project/AReaL/tree/main/examples/openenv)**
+  include a single-step Echo check that runs without model inference. The Echo training
+  example returns zero rewards. For per-turn rewards, use GridWorld. It sets
+  `reward_mode` to `dense` and `rollout.agent.export_style` to `individual` so each
+  completion receives its own discounted return.
+
 ## Online Mode
 
 For scenarios where the agent code runs _outside_ of AReaL (e.g., external agent

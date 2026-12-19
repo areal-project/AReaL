@@ -1863,7 +1863,7 @@ class PPOTrainer:
             )
 
         if not is_single_controller():
-            engine = engine_cls(config)
+            engine = engine_cls(config.with_server_context(server_args))
             engine.initialize(
                 train_data_parallel_size=self.actor_alloc.parallel.dp_size
             )
@@ -1934,7 +1934,7 @@ class PPOTrainer:
                 f"Invalid teacher rollout backend: {rollout_alloc.backend}, expected sglang or vllm"
             )
         if not is_single_controller():
-            engine = engine_cls(config)
+            engine = engine_cls(config.with_server_context(server_args))
             engine.initialize(
                 train_data_parallel_size=self.actor_alloc.parallel.dp_size
             )

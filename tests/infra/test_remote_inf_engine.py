@@ -35,6 +35,26 @@ def test_wait_for_server_dead_process_raises_runtime_error_with_returncode():
 
 
 @pytest.mark.parametrize(
+    ("backend", "server_args", "expected"),
+    [
+        ("vllm:d1", {"max_model_len": 64}, 64),
+        ("sglang:d1", {"context_length": 128}, 128),
+    ],
+)
+def test_local_server_context_limit(backend, server_args, expected, monkeypatch):
+    engine = RemoteInfEngine(
+        InferenceEngineConfig(backend=backend), backend=mock.Mock()
+    )
+    monkeypatch.setattr(remote_inf_engine, "gethostip", lambda: "127.0.0.1")
+    monkeypatch.setattr(remote_inf_engine, "find_free_ports", lambda n: [30000])
+    monkeypatch.setattr(engine, "_wait_for_server", mock.Mock())
+
+    engine.launch_server(server_args)
+
+    assert engine.config.effective_context_length == expected
+
+
+@pytest.mark.parametrize(
     "failure", [TimeoutError("timed out"), RuntimeError("process died")]
 )
 def test_launch_server_shuts_down_the_server_on_any_launch_failure(failure):

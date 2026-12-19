@@ -11,17 +11,22 @@ Routes:
 - ``PUT    /data/<shard_id>``  — store a single shard
 - ``GET    /data/<shard_id>``  — retrieve a single shard
 - ``POST   /data/batch``       — retrieve multiple shards
+- ``POST   /data/rdma/resolve`` — lease a CPU tensor window
+- ``POST   /data/rdma/release`` — acknowledge a completed window
 - ``DELETE /data/clear``       — clear specified shards
 """
 
 from __future__ import annotations
 
 import traceback
+from typing import Literal
 
 import orjson
+import torch
 from flask import Blueprint, Response, jsonify, request
-from pydantic import BaseModel, ValidationError
+from pydantic import BaseModel, Field, ValidationError, field_validator
 
+from areal.infra.rpc import rdma_tensor_batch as transport
 from areal.infra.rpc import rtensor
 from areal.infra.rpc.serialization import deserialize_value, serialize_value
 from areal.utils import logging
@@ -44,6 +49,30 @@ class ShardListRequest(BaseModel):
 
 class BatchShardRequest(ShardListRequest):
     """Request to retrieve multiple tensor shards."""
+
+    max_response_bytes: int | None = Field(default=None, gt=0, strict=True)
+
+
+class ResolveRequest(ShardListRequest):
+    mode: Literal["shm", "rdma"]
+    offset: int = Field(ge=0, strict=True)
+    capacity: int = Field(gt=0, strict=True)
+    versions: list[str] | None = None
+
+    @field_validator("shard_ids")
+    @classmethod
+    def validate_ids(cls, ids: list[str]) -> list[str]:
+        if not 0 < len(ids) <= transport.MAX_SHARDS or len(set(ids)) != len(ids):
+            raise ValueError("Invalid shard count")
+        return ids
+
+
+class ReleaseRequest(BaseModel):
+    lease: str = Field(pattern=r"^[0-9a-f]{32}$")
+
+
+def _error(message: str, status: int) -> tuple[Response, int]:
+    return jsonify({"status": "error", "message": message}), status
 
 
 class ClearShardRequest(ShardListRequest):
@@ -149,8 +178,21 @@ def retrieve_batch_data_many():
                 400,
             )
 
+        limit = payload_model.max_response_bytes
+        if limit is not None:
+            limit = min(limit, transport.HTTP_MAX_BYTES)
+            # Legacy JSON expands BF16 to FP32, then base64-encodes the bytes.
+            wire_size = sum(
+                4 * ((t.nbytes * (2 if t.dtype == torch.bfloat16 else 1) + 2) // 3)
+                for t in data
+            )
+            if wire_size > limit:
+                return _error("fallback exceeds wire budget", 413)
+
         serialized_data = serialize_value(data)
         data_bytes = orjson.dumps(serialized_data)
+        if limit is not None and len(data_bytes) > limit:
+            return _error("fallback exceeds wire budget", 413)
         logger.debug(
             "Retrieved %s batch shards (size=%s bytes)",
             len(shard_ids),
@@ -197,3 +239,49 @@ def clear_batch_data():
     except Exception as e:
         logger.error(f"Error clearing batch data: {e}")
         return jsonify({"status": "error", "message": str(e)}), 500
+
+
+@data_bp.route("/data/rdma/resolve", methods=["POST"])
+def resolve_rdma_batch():
+    """Offer one window of a batch on the requested data plane."""
+    if not transport.authorized(request.headers.get(transport.AUTH_HEADER, "")):
+        return _error("transport not available", 404)
+    try:
+        payload = ResolveRequest.model_validate(request.get_json(silent=True))
+    except ValidationError:
+        return _error("invalid transport request", 400)
+    ids = payload.shard_ids
+    try:
+        tensors, versions = rtensor.fetch_versioned(ids)
+    except KeyError:
+        return _error("unknown shard", 404)
+    if payload.offset and payload.versions != versions:
+        return _error("shard version changed", 409)
+    try:
+        offer = transport.runtime.exports.offer(
+            tensors, payload.mode, payload.offset, payload.capacity
+        )
+    except ValueError:
+        return _error("invalid requested window", 400)
+    except transport.ExportBusy:
+        response, status = _error("export busy", 503)
+        response.headers["Retry-After"] = "0"
+        return response, status
+    except (OSError, transport.RTensorTransportUnavailableError) as exc:
+        logger.warning("RTENSOR_OFFER_FAILED reason=%s", type(exc).__name__)
+        return _error("no transfer window available", 503)
+    return jsonify(dict(offer, ids=ids, versions=versions))
+
+
+@data_bp.route("/data/rdma/release", methods=["POST"])
+def release_rdma_batch():
+    """Idempotent acknowledgement for exactly one completed lease."""
+    if not transport.authorized(request.headers.get(transport.AUTH_HEADER, "")):
+        return _error("transport not available", 404)
+    try:
+        payload = ReleaseRequest.model_validate(request.get_json(silent=True))
+    except ValidationError:
+        return _error("invalid release request", 400)
+    if not transport.runtime.exports.release(payload.lease):
+        return _error("unknown lease", 409)
+    return jsonify({"status": "ok"})

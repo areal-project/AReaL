@@ -599,7 +599,13 @@ class TestRolloutControllerV2Construction:
             ]
 
             await controller._async_initialize(
-                server_args=None,
+                server_args=dict(
+                    context_length=64,
+                    speculative_algorithm="EAGLE",
+                    speculative_num_steps=3,
+                    speculative_eagle_topk=1,
+                    speculative_num_draft_tokens=4,
+                ),
                 server_infos=[
                     LocalInfServerInfo(
                         host="127.0.0.1", port=30000, process=MagicMock()
@@ -617,6 +623,12 @@ class TestRolloutControllerV2Construction:
         # Pre-existing SGLang servers still use token-backed inference, not api_url.
         backend_arg = data_proxy_cmd.index("--backend-addr")
         assert data_proxy_cmd[backend_arg + 1] == "http://127.0.0.1:30000"
+        limit_arg = data_proxy_cmd.index("--generation-limits")
+        assert json.loads(data_proxy_cmd[limit_arg + 1]) == {
+            "context_length": 60,
+            "prompt_limit": 58,
+        }
+        assert "--engine-max-tokens" not in data_proxy_cmd
         assert "--set-reward-finish-timeout" in data_proxy_cmd
         assert "7.5" in data_proxy_cmd
         assert "--callback-server-addr" in data_proxy_cmd
