@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import os
+from typing import Any
 
 from agents import (
     Agent,
@@ -16,6 +17,7 @@ from openai import AsyncOpenAI
 from openai.types.chat import ChatCompletion
 
 from areal.api import AsyncRewardWrapper
+from areal.workflow.openai.sampling import chat_completion_kwargs
 
 
 def math_reward_fn(completions: str, answer: str) -> float:
@@ -24,15 +26,19 @@ def math_reward_fn(completions: str, answer: str) -> float:
     return float(verify(ans, gold))
 
 
+def _chat_messages(data: dict[str, Any]) -> list[dict[str, Any]]:
+    """Prefer structured messages, falling back to the chat form of rendered text."""
+    messages = data.get("messages")
+    if isinstance(messages, list):
+        return messages
+    if data.get("messages_chat"):
+        return data["messages_chat"]
+    return [{"role": "user", "content": data["messages"]}]
+
+
 class MathAgent:
     def __init__(self, **kwargs):
-        self.kwargs = kwargs.copy()
-        max_new_tokens = self.kwargs.pop("max_new_tokens", None)
-        self.kwargs.pop("max_turns", None)
-        if max_new_tokens is not None and "max_tokens" not in self.kwargs:
-            self.kwargs["max_tokens"] = max_new_tokens
-        else:
-            self.kwargs.pop("max_tokens", None)
+        self.kwargs = chat_completion_kwargs(**kwargs)
         self._reward_fn = AsyncRewardWrapper(math_reward_fn)
 
     async def run(self, data: dict, **extra_kwargs):
@@ -42,9 +48,7 @@ class MathAgent:
         client = AsyncOpenAI(
             base_url=base_url, api_key=api_key, http_client=http_client, max_retries=0
         )
-        messages = data.get("messages_chat") or data["messages"]
-        if isinstance(messages, str):
-            messages = [{"role": "user", "content": messages}]
+        messages = _chat_messages(data)
         comp: ChatCompletion = await client.chat.completions.create(
             messages=messages, model="default", **self.kwargs
         )
@@ -57,23 +61,14 @@ class MathAgent:
 class MultiTurnMathAgent:
     def __init__(self, max_turns: int = 8, **kwargs):
         self.max_turns = max_turns
-        self.kwargs = kwargs.copy()
-        max_new_tokens = self.kwargs.pop("max_new_tokens", None)
-        if max_new_tokens is not None and "max_tokens" not in self.kwargs:
-            self.kwargs["max_tokens"] = max_new_tokens
-        else:
-            self.kwargs.pop("max_tokens", None)
+        self.kwargs = chat_completion_kwargs(**kwargs)
         self._reward_fn = AsyncRewardWrapper(math_reward_fn)
 
     async def run(self, data: dict, **extra_kwargs):
         http_client = extra_kwargs.get("http_client", None)
         base_url = extra_kwargs.get("base_url", None) or os.getenv("OPENAI_BASE_URL")
         api_key = extra_kwargs.get("api_key", None) or os.getenv("OPENAI_API_KEY")
-        messages = list(data.get("messages_chat") or data["messages"])
-        if isinstance(messages, str):
-            messages = [{"role": "user", "content": messages}]
-        else:
-            messages = [m for m in messages]
+        messages = list(_chat_messages(data))
         rewards = {}
         client = AsyncOpenAI(
             base_url=base_url, api_key=api_key, http_client=http_client, max_retries=0
@@ -146,13 +141,15 @@ def sqrt(a: float) -> float:
 class MathToolAgent:
     def __init__(self, max_turns: int | None = None, **kwargs):
         self.max_turns = max_turns
-        self.kwargs = kwargs.copy()
-        # `max_tokens` is the prompt + completion budget. ModelSettings.max_tokens
-        # is the per-call output cap, so it takes `max_completion_tokens`.
-        self.kwargs.pop("max_tokens", None)
-        max_completion_tokens = self.kwargs.pop("max_completion_tokens", None)
-        if max_completion_tokens is not None:
-            self.kwargs["max_tokens"] = max_completion_tokens
+        # ModelSettings.max_tokens is the output cap, not the total budget.
+        kwargs.pop("max_tokens", None)
+        limit = kwargs.pop("max_new_tokens", kwargs.pop("max_completion_tokens", None))
+        if limit is not None:
+            kwargs["max_tokens"] = limit
+        extra = {key: kwargs.pop(key) for key in ("top_k", "stop") if key in kwargs}
+        if extra:
+            kwargs["extra_body"] = {**(kwargs.get("extra_body") or {}), **extra}
+        self.kwargs = kwargs
         self._reward_fn = AsyncRewardWrapper(math_reward_fn)
 
     async def run(self, data: dict, **extra_kwargs):

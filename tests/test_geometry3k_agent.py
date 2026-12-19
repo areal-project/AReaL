@@ -98,7 +98,11 @@ async def test_geometry3k_agent_run_uses_proxy_client_and_returns_reward(monkeyp
     async def fake_create(**kwargs):
         captured["request"] = kwargs
         return SimpleNamespace(
-            choices=[SimpleNamespace(message=SimpleNamespace(content="final answer"))]
+            choices=[
+                SimpleNamespace(
+                    message=SimpleNamespace(content=r"<think>Solve.</think>\boxed{42}")
+                )
+            ]
         )
 
     fake_client = SimpleNamespace(
@@ -110,13 +114,13 @@ async def test_geometry3k_agent_run_uses_proxy_client_and_returns_reward(monkeyp
         return fake_client
 
     monkeypatch.setattr(geometry3k_agent, "AsyncOpenAI", fake_openai_client)
-    monkeypatch.setattr(geometry3k_agent, "acc_reward", lambda *_: 1.0)
-    monkeypatch.setattr(geometry3k_agent, "format_reward", lambda *_: 1.0)
 
     agent = geometry3k_agent.Geometry3KAgent(
         temperature=0.8,
         max_tokens=128,
-        max_completion_tokens=64,
+        max_completion_tokens=100,
+        max_new_tokens=64,
+        top_k=5,
     )
     reward = await agent.run(
         {
@@ -147,5 +151,6 @@ async def test_geometry3k_agent_run_uses_proxy_client_and_returns_reward(monkeyp
     assert captured["request"]["model"] == "default"
     assert captured["request"]["temperature"] == pytest.approx(0.8)
     assert captured["request"]["max_completion_tokens"] == 64
+    assert captured["request"]["extra_body"] == {"top_k": 5}
     assert "max_tokens" not in captured["request"]
     assert captured["request"]["messages"][0]["content"][0]["type"] == "image_url"

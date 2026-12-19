@@ -16,6 +16,7 @@ import torch
 from areal.api.cli_args import PRMConfig, PRMScorerConfig
 from areal.experimental.openai.cache import InteractionCache
 from areal.experimental.openai.types import InteractionWithTokenLogpReward
+from areal.infra.workflow_context import rollout_stat_scope
 from areal.utils import logging, stats_tracker
 from areal.utils.dynamic_import import import_from_string
 from areal.utils.stats_tracker import ReduceType
@@ -220,9 +221,14 @@ def _record_structured_metric(
             tracker.stat(denominator, ReduceType.SUM, **{key: value})
 
 
-def record_prm_results(results: list[PRMTurnResult], *, is_eval: bool = False) -> None:
+def record_prm_results(
+    results: list[PRMTurnResult],
+    *,
+    is_eval: bool = False,
+    eval_suite: str | None = None,
+) -> None:
     """Publish committed turn results without weakening caller-level atomicity."""
-    tracker = stats_tracker.get("eval-rollout" if is_eval else "rollout")
+    tracker = stats_tracker.get(rollout_stat_scope(is_eval, eval_suite))
     for record in results:
         tracker.scalar(**{f"prm_turn_reward/{record.scorer_name}": record.reward})
         for observation in record.observations:

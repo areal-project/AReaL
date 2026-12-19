@@ -2,6 +2,7 @@
 
 from __future__ import annotations  # noqa
 
+from collections.abc import Iterator
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any
@@ -380,26 +381,63 @@ def resolve_interaction_rollout_reward(
     return reference
 
 
+def _interaction_groups(
+    interactions: dict[str, InteractionWithTokenLogpReward],
+) -> Iterator[tuple[list[InteractionWithTokenLogpReward], float | None, float | None]]:
+    """Group turns in rollout order and resolve scores before tensor conversion."""
+    members: dict[int, list[InteractionWithTokenLogpReward]] = {}
+    for interaction in interactions.values():
+        members.setdefault(interaction.rollout_index or 0, []).append(interaction)
+    for member in members.values():
+        reference = resolve_interaction_rollout_reward(member)
+        score = member[-1].reward if reference is None else reference
+        yield member, reference, score
+
+
+def interaction_eval_scores(
+    interactions: dict[str, InteractionWithTokenLogpReward],
+) -> list[float | None]:
+    """Retain missing terminal scores that training tensors would fill with zero."""
+    return [score for _, _, score in _interaction_groups(interactions)]
+
+
 def concat_tensor_interactions(
     interactions: dict[str, InteractionWithTokenLogpReward],
+    *,
+    collect_eval_scores: bool = False,
 ) -> dict[str, Any]:
     """Export tensor rows while retaining the wrapper's logical membership."""
     batches = []
     counts: list[int] = []
     rewards: list[float | None] = []
-    members: dict[int, list[InteractionWithTokenLogpReward]] = {}
-    for interaction in interactions.values():
-        index = (
-            interaction.rollout_index if interaction.rollout_index is not None else 0
-        )
-        members.setdefault(index, []).append(interaction)
-    for member in members.values():
+    scores: list[float | None] = []
+    for member, reference, score in _interaction_groups(interactions):
+        if collect_eval_scores:
+            scores.append(score)
         tensors = [v.to_tensor_dict() for v in member]
         batches.extend(tensors)
         counts.append(sum(get_batch_size(t) for t in tensors))
-        rewards.append(resolve_interaction_rollout_reward(member))
+        rewards.append(reference)
     result = concat_padded_tensors(batches)
     result["rollout_group"] = RolloutGroup(tuple(counts), tuple(rewards))
+    if collect_eval_scores:
+        result["eval_scores"] = scores
+    return result
+
+
+def concat_interactions(
+    interactions: dict[str, InteractionWithTokenLogpReward],
+    *,
+    collect_eval_scores: bool,
+) -> dict[str, Any]:
+    """Export tensor or external-API responses with the same per-answer scores."""
+    if all(v.has_tensor_data for v in interactions.values()):
+        return concat_tensor_interactions(
+            interactions, collect_eval_scores=collect_eval_scores
+        )
+    result: dict[str, Any] = concat_string_interactions(interactions)
+    if collect_eval_scores:
+        result["eval_scores"] = interaction_eval_scores(interactions)
     return result
 
 

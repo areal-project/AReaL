@@ -34,6 +34,75 @@ python3 examples/math/gsm8k_eval.py \
     cluster.n_nodes=12
 ```
 
+## 在 PPO 或 GRPO 训练中评测一个或多个验证集
+
+单集沿用原有的 `valid_dataset` 字段和指标名称。
+
+```yaml
+valid_dataset: {path: openai/gsm8k, type: rl, split: test, batch_size: 256}
+```
+
+多集在 `valid_dataset.suites` 下按名称分组。使用 `examples/math/gsm8k_rl.py` 时，将 `AIME24_DIR` 指向用
+Hugging Face 的 `save_to_disk` 保存的数据集目录。以下两个验证集共用评测 worker，每 10 步使用同一份权重评测一次。
+
+```yaml
+evaluator:
+  experiment_name: ${experiment_name}
+  trial_name: ${trial_name}
+  fileroot: ${cluster.fileroot}
+  freq_steps: 10
+log_passrate: true
+valid_dataset:
+  suites:
+    gsm8k:
+      path: openai/gsm8k
+      type: rl
+      batch_size: 256
+      num_workers: 4
+      n_samples: 1
+      temperature: 0.0
+    aime24:
+      path: "${oc.env:AIME24_DIR}"
+      type: rl
+      batch_size: 32
+      num_workers: 4
+      n_samples: 4
+      temperature: 0.8
+```
+
+在各验证集内同时指定 `path` 和 `type`，或使用 `sources` 评测混合数据集。上述字段不能与 `suites` 同级。每个验证集的全局
+`batch_size` 必须能被数据并行度整除。
+
+如果训练脚本自行构建数据集，可以按名称将数据集传给 `PPOTrainer`。例如，直接传入 AIME24 数据集，同时按上面的配置加载 GSM8K。
+
+```python
+trainer = PPOTrainer(
+    config,
+    train_dataset=train_dataset,
+    valid_dataset={"aime24": aime_dataset},
+)
+```
+
+传入的名称必须与配置中的验证集名称一致。该验证集可以省略 `path`、`type` 和 `sources`，仍沿用配置中的加载和采样参数。 训练器会调用
+`get_custom_dataset()` 加载其余验证集。
+
+单控制器模式下，远程数据集共用一个数据服务。远程训练集决定 `scheduling_spec`、`num_dataset_workers`、 `num_workers` 和
+`setup_timeout`。如果训练集在本地加载，则由第一个远程验证集决定。训练器会在启动 worker 前检查所有远程验证集的这些设置是否一致。需要本地加载的数据集可设置
+`scheduling_spec: null`。
+
+每个集默认使用 `eval_gconfig.n_samples` 和传给 `trainer.train()` 的评测工作流。将 `workflow`
+设为导入路径可改用其他工作流及其默认参数。 采样和列名选项见{ref}`具名验证集参数 <section-validation-suite>`。数学工作流读取
+`messages` 和 `answer`。`input_key` 指定的纯文本会被包装成一条用户消息，`label_key` 指定答案列。自定义 Agent 接收
+`max_new_tokens`、`top_k` 等同名采样参数，并自行转换为 SDK 所需的参数。
+
+使用确定性采样且每题生成多个回答时，请将工作流的 `seed` 留空，让每次采样使用独立的种子。代理工作流使用
+`rollout.agent.chat_template_type: concat` 时，`stop` 列表必须为空或省略。PRM 评分要求使用该模板。
+
+在 `eval/<name>/` 下，`prompt_count` 是题数，`sample_count` 是已评分的回答数，`mean_reward` 是这些回答的均分。
+多轮回答优先取 rollout reward，缺省时取最后一行的分数。`log_passrate` 开启的 `pass@k` 表示每题采样 `k` 次、至少一次得分等于 1
+的题目占比。缺少评分的题目计入 `incomplete_prompt_count`，该集在这一步省略 `pass@k`。部分 PRM
+评分失败时，已评分的回答仍计入样本数和均分。工作流指标位于 `eval/<name>/workflow/`。
+
 ## 评估指标
 
 为您的任务选择合适的数据集和指标，然后将评估逻辑集成到工作流中。请参阅[智能体 RL 指南](./agentic_rl.md)了解详情。
@@ -181,7 +250,8 @@ eval_stats = eval_rollout.export_stats()
 
 ## 配置
 
-评估重用了与训练相同的配置结构。您可以直接将现有的训练配置与评估脚本一起使用。
+独立评测脚本 `gsm8k_eval.py` 使用 `valid_dataset` 的单集写法。可以在 `examples/math/gsm8k_grpo.yaml`
+中设置以下参数。
 
 ```yaml
 experiment_name: gsm8k-eval
@@ -211,7 +281,8 @@ actor:
       cmd: python3 -m areal.infra.rpc.rpc_server
 
 valid_dataset:
-  name: gsm8k
+  path: openai/gsm8k
+  type: rl
   split: test
   batch_size: 32
 ```

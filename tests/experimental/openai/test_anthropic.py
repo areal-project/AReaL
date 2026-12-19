@@ -25,11 +25,12 @@ def test_anthropic_stream_queues_are_isolated(monkeypatch):
     assert first is not second
 
 
-def test_translate_anthropic_request_preserves_tool_round_trip():
+def test_translate_anthropic_request_preserves_sampling_and_tool_round_trip():
     translated = translate_anthropic_request(
         {
             "model": "claude-compatible",
             "max_tokens": 64,
+            "stop_sequences": ["<end>"],
             "tools": [
                 {
                     "name": "Read",
@@ -66,6 +67,9 @@ def test_translate_anthropic_request_preserves_tool_round_trip():
         }
     )
 
+    assert translated["max_tokens"] == 64
+    assert translated["stop"] == ["<end>"]
+    assert "stop_sequences" not in translated
     tool_call = translated["messages"][0]["tool_calls"][0]
     assert tool_call["id"] == "tool-1"
     assert tool_call["function"]["name"] == "Read"

@@ -183,6 +183,8 @@ class OpenAIProxyClient:
         episode_reward: float | None = None,
         response_validation_policy: ResponseValidationPolicy = "final_response",
         reset_task_reward: bool = False,
+        eval_suite: str | None = None,
+        collect_eval_scores: bool = False,
     ) -> dict[str, InteractionWithTokenLogpReward]:
         """Export interactions for this session via HTTP.
 
@@ -209,7 +211,7 @@ class OpenAIProxyClient:
             retries the same request, leaving the proxy with two completions
             for the same input messages.
         is_eval : bool
-            Route process-reward metrics to the eval-rollout scope.
+            Route process-reward metrics to the evaluation scope.
         episode_reward : float, optional
             Assign an episode return to disjoint concat segments before tensor
             serialization and optional PRM scoring.
@@ -220,6 +222,10 @@ class OpenAIProxyClient:
         reset_task_reward : bool
             Zero the previously scored task response during model failure recovery.
             The episode reward must be zero or omitted.
+        eval_suite : str, optional
+            Named validation suite for process-reward metrics.
+        collect_eval_scores : bool, optional
+            Preserve raw response scores, including missing ones, for evaluation.
 
         Returns
         -------
@@ -246,6 +252,10 @@ class OpenAIProxyClient:
             ),
             "is_eval": is_eval,
         }
+        if eval_suite is not None:
+            payload["eval_suite"] = eval_suite
+        if collect_eval_scores:
+            payload["collect_eval_scores"] = True
         if episode_reward is not None:
             payload["episode_reward"] = episode_reward
         if reset_task_reward:

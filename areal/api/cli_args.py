@@ -4321,6 +4321,82 @@ class ValidDatasetConfig(_DatasetConfig):
     )
 
 
+def _eval_field(help_text: str, default: Any = None) -> Any:
+    return field(default=default, metadata={"help": help_text})
+
+
+@dataclass
+class ValidationSuiteConfig(ValidDatasetConfig):
+    """A named validation dataset with optional RL sampling overrides."""
+
+    n_samples: int | None = _eval_field(
+        "Answers per prompt. Defaults to eval_gconfig.n_samples."
+    )
+    temperature: float | None = _eval_field("Zero enables greedy decoding.")
+    top_p: float | None = _eval_field("Nucleus sampling probability in (0, 1].")
+    top_k: int | None = _eval_field("Top-k sampling cutoff. Use -1 to disable.")
+    max_new_tokens: int | None = _eval_field("Token limit per response.")
+    stop: list[str] | None = _eval_field(
+        "Stop strings for generation. Proxy workflows with "
+        "rollout.agent.chat_template_type='concat' do not support nonempty stop strings."
+    )
+    input_key: str | None = _eval_field("Prompt column to expose as messages.")
+    label_key: str | None = _eval_field("Reference column to expose as answer.")
+    workflow: str | None = _eval_field(
+        "Generation workflow import path. Defaults to eval_workflow."
+    )
+
+    def __post_init__(self) -> None:
+        super().__post_init__()
+        if self.path is not None and not self.path.strip():
+            raise ValueError("validation suite path must be nonempty")
+        if self.n_samples is not None and self.n_samples < 1:
+            raise ValueError("validation suite n_samples must be positive")
+        if self.temperature is not None and not 0 <= self.temperature < math.inf:
+            raise ValueError(
+                "validation suite temperature must be finite and nonnegative"
+            )
+        if self.top_p is not None and not 0 < self.top_p <= 1:
+            raise ValueError("validation suite top_p must be in (0, 1]")
+        if self.top_k is not None and self.top_k != -1 and self.top_k < 1:
+            raise ValueError("validation suite top_k must be positive or -1")
+        if self.max_new_tokens is not None and self.max_new_tokens < 1:
+            raise ValueError("validation suite max_new_tokens must be positive")
+
+
+@dataclass
+class RLValidDatasetConfig(ValidDatasetConfig):
+    """PPO and GRPO validation data, either a single dataset or named suites."""
+
+    suites: dict[str, ValidationSuiteConfig] = field(
+        default_factory=dict,
+        metadata={
+            "help": "Named benchmarks, e.g. `valid_dataset.suites.aime24.n_samples`. "
+            "Each entry uses [ValidationSuiteConfig](section-validation-suite). "
+            "Mutually exclusive with path, type and sources."
+        },
+    )
+
+    def __post_init__(self) -> None:
+        super().__post_init__()
+        if self.suites and (
+            self.path is not None or self.type is not None or self.sources
+        ):
+            raise ValueError(
+                "valid_dataset.suites cannot be combined with path, type or sources"
+            )
+        for name in self.suites:
+            if (
+                not isinstance(name, str)
+                or not name
+                or name != name.strip()
+                or "/" in name
+            ):
+                raise ValueError(
+                    f"Invalid validation suite name {name!r}. Use a nonempty metric name without slashes or surrounding whitespace."
+                )
+
+
 @dataclass
 class BaseExperimentConfig:
     """Base configuration class for all experiment types with common settings."""
@@ -4758,8 +4834,26 @@ class PPOConfig(BaseExperimentConfig):
         },
     )
 
+    valid_dataset: RLValidDatasetConfig | None = _eval_field(
+        "Use valid_dataset.path or valid_dataset.sources for one dataset, or valid_dataset.suites for named benchmarks."
+    )
+    log_passrate: bool = _eval_field(
+        "Report pass@k on named validation datasets. A reward of 1 counts as correct.",
+        default=False,
+    )
+
     def __post_init__(self):
         """Validate the eval generation config."""
+        # Python callers can pass a mapping or an existing single dataset config.
+        if isinstance(self.valid_dataset, Mapping):
+            data = OmegaConf.to_container(OmegaConf.create(self.valid_dataset))
+            self.valid_dataset = OmegaConf.to_object(
+                OmegaConf.merge(RLValidDatasetConfig, data)
+            )
+        elif self.valid_dataset is not None and not isinstance(
+            self.valid_dataset, ValidDatasetConfig
+        ):
+            raise ValueError("Expected a dataset configuration under valid_dataset")
         if self.teacher is not None and self.mopd is not None:
             raise ValueError("teacher and mopd cannot be configured at the same time")
         if self.mopd is not None:
@@ -4858,7 +4952,15 @@ class PPOConfig(BaseExperimentConfig):
 
         assert self.mopd is not None
         self._validate_mopd_dataset_sources("train_dataset", self.train_dataset)
-        if self.valid_dataset is not None:
+        if (
+            isinstance(self.valid_dataset, RLValidDatasetConfig)
+            and self.valid_dataset.suites
+        ):
+            for name, suite in self.valid_dataset.suites.items():
+                self._validate_mopd_dataset_sources(
+                    f"valid_dataset.suites.{name}", suite
+                )
+        elif self.valid_dataset is not None:
             self._validate_mopd_dataset_sources("valid_dataset", self.valid_dataset)
         if self.mopd.loss.distillation_coefficient == 0:
             # A pure-RL MOPD plan only scales the actor objective. It must not

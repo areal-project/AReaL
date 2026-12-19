@@ -667,7 +667,7 @@ class OpenAIProxyWorkflow(RolloutWorkflow):
                 discount=self.discount,
                 style=self.export_style,
                 drop_retry_orphans=self.drop_retry_orphans,
-                is_eval=workflow_context.get().is_eval,
+                **context.export_options(),
             )
             self._configure_r3_interactions(interactions)
 
@@ -859,7 +859,7 @@ class OpenAIProxyWorkflow(RolloutWorkflow):
         )
         # Episode-level scoring is an agent opt-in, including a zero return.
         episode_reward: float | None = None
-        export_kwargs = {}
+        export_kwargs = context.export_options()
         if recover_model_failure:
             logger.warning(
                 "Recovering model failure with reward 0: context_overflow=%s, "
@@ -926,7 +926,6 @@ class OpenAIProxyWorkflow(RolloutWorkflow):
             discount=self.discount,
             style=self.export_style,
             drop_retry_orphans=self.drop_retry_orphans,
-            is_eval=workflow_context.get().is_eval,
             **export_kwargs,
         )
         self._configure_r3_interactions(interactions)
