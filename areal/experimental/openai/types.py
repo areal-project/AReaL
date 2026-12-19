@@ -2,7 +2,7 @@
 
 from __future__ import annotations  # noqa
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from enum import Enum
 from typing import Any
 
@@ -12,7 +12,10 @@ from openai.types.responses.response import Response
 from openai.types.responses.response_input_param import ResponseInputParam
 
 from areal.api import ModelResponse
-from areal.engine.r3.preprocess import preprocess_routed_experts_batch
+from areal.engine.r3.preprocess import (
+    preprocess_routed_experts_batch,
+    preprocess_routed_experts_sample,
+)
 from areal.utils.data import RolloutGroup, concat_padded_tensors, get_batch_size
 
 UNSCORED_EPISODE_BRANCH = "unscored_episode_branch"
@@ -48,6 +51,7 @@ class InteractionWithTokenLogpReward:
     r3_num_moe_layers: int | None = None
     r3_topk: int | None = None
     _cache: dict[str, Any] | None = None
+    _route_start: int = field(default=0, init=False, repr=False)
 
     # Multimodal training data prepared from the complete prompt for this turn.
     prompt_token_ids: list[int] | None = None
@@ -159,7 +163,69 @@ class InteractionWithTokenLogpReward:
         parent_len = len(self.parent.messages + self.parent.output_message_list)
         return self.messages[parent_len:]
 
-    def to_tensor_dict(self) -> dict[str, Any]:
+    def set_model_response(self, response: ModelResponse) -> None:
+        """Keep only new routing rows in a concat continuation."""
+        self.model_response = response
+        self._cache = None
+        self._route_start = 0
+        raw = response.routed_experts
+        if raw is None or self.chat_template_type != "concat" or self.parent is None:
+            return
+        parent = self.parent.model_response
+        if parent is None:
+            return
+        # The prior turn's last token is first forwarded by this request.
+        start = parent.input_len + parent.output_len - 1
+        if 0 < start < response.input_len and len(raw) >= start:
+            # Holding a view would keep the entire decoded SGLang buffer live.
+            self.model_response = replace(response, routed_experts=raw[start:].copy())
+            self._route_start = start
+
+    def _concat_routes(self, seq_len: int) -> dict[str, torch.Tensor]:
+        """Write disjoint historical route segments into one leaf-sized tensor."""
+
+        if self.r3_num_moe_layers is None or self.r3_topk is None:
+            raise ValueError("Missing R3 MoE shape for concat export")
+        routes = torch.empty(
+            (1, seq_len, self.r3_num_moe_layers, self.r3_topk), dtype=torch.int32
+        )
+        out = routes.numpy()[0]
+        valid = True
+        end = seq_len
+        turn = self
+        while True:
+            resp = turn.model_response
+            if resp is None:
+                raise ValueError("Missing model response in compact R3 chain")
+            start = turn._route_start
+            if (
+                not start
+                and turn.parent is not None
+                and turn.chat_template_type == "concat"
+            ):
+                # An uncompressed turn (e.g. missing routes) still has history.
+                previous = turn.to_tensor_dict()
+                out[:end] = previous["routed_experts"][0, :end].numpy()
+                valid &= bool(previous["r3_routing_valid"].item())
+                break
+            sample, ok = preprocess_routed_experts_sample(
+                resp.routed_experts,
+                seq_len=resp.input_len + resp.output_len - start,
+                num_moe_layers=self.r3_num_moe_layers,
+                topk=self.r3_topk,
+            )
+            if not 0 <= start <= end <= start + len(sample):
+                raise ValueError("Invalid R3 concat segment boundaries")
+            out[start:end] = sample[: end - start]
+            valid &= ok
+            if start == 0:
+                break
+            if turn.parent is None:
+                raise ValueError("Missing R3 concat parent")
+            turn, end = turn.parent, start
+        return {"routed_experts": routes, "r3_routing_valid": torch.tensor([valid])}
+
+    def to_tensor_dict(self, *, _skip_routes: bool = False) -> dict[str, Any]:
         if self._cache is not None:
             return self._cache
         resp = self.model_response
@@ -190,7 +256,9 @@ class InteractionWithTokenLogpReward:
 
         parent_token_rewards_tensor = None
         if self.chat_template_type == "concat" and self.parent is not None:
-            parent_res = self.parent.to_tensor_dict()
+            parent_res = self.parent.to_tensor_dict(
+                _skip_routes=_skip_routes or bool(self._route_start)
+            )
             parent_logprobs = parent_res["logprobs"].squeeze(0).tolist()
             parent_loss_mask = parent_res["loss_mask"].squeeze(0).tolist()
             parent_versions = parent_res["versions"].squeeze(0).tolist()
@@ -212,7 +280,11 @@ class InteractionWithTokenLogpReward:
             valid_parent_turn_ids = [tid for tid in parent_turn_ids if tid >= 0]
             own_turn_id = max(valid_parent_turn_ids) + 1 if valid_parent_turn_ids else 0
             parent_token_rewards_tensor = parent_res.get("token_rewards")
-            current_r3 = self._r3_tensor_dict(seq_len=len(seq))
+            current_r3 = (
+                None
+                if _skip_routes or self._route_start
+                else self._r3_tensor_dict(seq_len=len(seq))
+            )
             if resp.input_len >= parent_len:
                 logprobs = (
                     parent_logprobs
@@ -259,7 +331,11 @@ class InteractionWithTokenLogpReward:
             logprobs = [0.0] * resp.input_len + resp.output_logprobs
             loss_mask = [0] * resp.input_len + [1] * resp.output_len
             versions = [-1] * resp.input_len + resp.output_versions
-            current_r3 = self._r3_tensor_dict(seq_len=len(seq))
+            current_r3 = (
+                None
+                if _skip_routes or self._route_start
+                else self._r3_tensor_dict(seq_len=len(seq))
+            )
             if current_r3 is not None:
                 routed_experts = current_r3["routed_experts"]
                 r3_routing_valid = current_r3["r3_routing_valid"]
@@ -303,7 +379,10 @@ class InteractionWithTokenLogpReward:
             if self.token_rewards is not None:
                 token_rewards[resp.input_len :] = self.token_rewards.detach()
             result["token_rewards"] = token_rewards.unsqueeze(0)
-        self._cache = result
+        if not _skip_routes:
+            if self._route_start:
+                result.update(self._concat_routes(len(seq)))
+            self._cache = result
         return result
 
     def _r3_tensor_dict(self, *, seq_len: int) -> dict[str, torch.Tensor] | None:

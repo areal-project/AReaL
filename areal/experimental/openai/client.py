@@ -1592,7 +1592,7 @@ class AsyncCompletionsWithReward(BaseAsyncCompletions):
                 # generation was in flight. Finish its response without
                 # looking it up again or restoring an orphan to the cache.
                 interaction.completion = chat_completion
-                interaction.model_response = response
+                interaction.set_model_response(response)
                 interaction.output_message_list = [
                     output_message.model_dump(exclude_none=True)
                 ]
@@ -1621,7 +1621,7 @@ class AsyncCompletionsWithReward(BaseAsyncCompletions):
 
         if interaction is not None:
             interaction.completion = chat_completion
-            interaction.model_response = response
+            interaction.set_model_response(response)
             interaction.output_message_list = [
                 output_message.model_dump(exclude_none=True)
             ]
@@ -2126,7 +2126,7 @@ class AsyncResponsesWithReward(BaseAsyncResponses):
         )
 
         interaction.response = deepcopy(response)
-        interaction.model_response = engine_resp
+        interaction.set_model_response(engine_resp)
         # Cache the same representation used for incoming Responses items so a
         # caller can return response.output and retain the sampled parent prefix.
         interaction.output_message_list = [
