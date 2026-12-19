@@ -943,8 +943,8 @@ def ppo_critic_loss_fn(
         stat = dict(clip_mask=clip_mask, loss=value_loss.detach())
 
     if loss_mask is not None:
-        value_loss = (
-            torch.where(loss_mask, value_loss, 0).sum() / loss_mask.count_nonzero()
+        value_loss = torch.where(loss_mask, value_loss, 0).sum() / (
+            loss_mask.count_nonzero().clamp_min(1)
         )
     else:
         value_loss = value_loss.mean()
