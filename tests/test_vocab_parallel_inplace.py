@@ -193,3 +193,120 @@ def test_reuse_logits_rejects_partial_view():
     partial_view = owner[:, :-1].squeeze(0)
 
     assert reusable_vocab_parallel_logits(partial_view) is None
+
+
+@pytest.mark.gpu
+@pytest.mark.skipif(
+    not CUDA_AVAILABLE or torch.version.cuda is None,
+    reason="NVIDIA CUDA is required for Triton kernels",
+)
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16, torch.float16])
+@pytest.mark.parametrize("chunk_size", [1, 5, 17, 32])
+def test_chunked_cuda_training_preserves_logits_and_entropy_gradients(
+    dtype, chunk_size
+):
+    """One graph node must cover every chunk, including partial vocabulary tiles."""
+    pytest.importorskip("triton")
+    torch.manual_seed(73)
+    original = torch.randn(17, 1537, dtype=dtype, device="cuda")
+    original[0, 0] = 1000
+    original[1, 0] = -1000
+    labels = torch.arange(34, device="cuda")[::2]
+    labels[-1] = original.shape[-1] - 1
+    logits = original.clone().requires_grad_()
+    reference = original.clone().requires_grad_()
+    expected = _reference(reference.float(), labels, 0.7)
+    actual = gather_logprobs_entropy(
+        logits, labels, temperature=0.7, chunk_size=chunk_size
+    )
+    assert "SliceBackward0" not in _autograd_node_names(actual[0])
+    torch.testing.assert_close(actual, expected, rtol=1e-5, atol=2e-5)
+
+    # Exercise each absent output gradient, non-contiguous loss weights and
+    # repeated backwards through a graph shared with other logits consumers.
+    weights = torch.randn(17, 2, device="cuda")
+    weights[::3] = 0
+    for indices in ((0,), (1,), (0, 1)):
+
+        def gradient(outputs, inputs):
+            loss = sum((outputs[i] * weights[:, i]).sum() for i in indices)
+            return torch.autograd.grad(loss, inputs, retain_graph=True)[0]
+
+        torch.testing.assert_close(
+            gradient(actual, logits),
+            gradient(expected, reference),
+            rtol=1e-5 if dtype == torch.float32 else 1e-2,
+            atol=2e-5,
+        )
+    torch.testing.assert_close(logits, original, rtol=0, atol=0)
+
+
+@pytest.mark.gpu
+@pytest.mark.skipif(
+    not CUDA_AVAILABLE or torch.version.cuda is None, reason="NVIDIA CUDA is required"
+)
+def test_strided_cuda_logits_preserve_gradients():
+    """A non-contiguous vocabulary view stays differentiable and read-only."""
+    torch.manual_seed(37)
+    base = torch.randn(11, 130, device="cuda", requires_grad=True)
+    logits = base[:, ::2]
+    reference = logits.detach().clone().requires_grad_()
+    labels = torch.arange(11, device="cuda", dtype=torch.int32)
+    expected = _reference(reference, labels.long(), 1.0)
+    actual = gather_logprobs_entropy(logits, labels, chunk_size=4)
+    torch.testing.assert_close(actual, expected, rtol=1e-5, atol=2e-5)
+    sum(t.sum() for t in actual).backward()
+    sum(t.sum() for t in expected).backward()
+    torch.testing.assert_close(base.grad[:, ::2], reference.grad, rtol=1e-5, atol=2e-5)
+    torch.testing.assert_close(logits, reference, rtol=0, atol=0)
+
+
+@pytest.mark.gpu
+@pytest.mark.skipif(
+    not CUDA_AVAILABLE or torch.version.cuda is None, reason="NVIDIA CUDA is required"
+)
+@pytest.mark.parametrize("reuse_logits", [False, True])
+def test_masked_logits_have_zero_entropy_contribution(reuse_logits):
+    """Masked words have zero mass, even with only one valid word in a row."""
+    pytest.importorskip("triton")
+    torch.manual_seed(92)
+    original = torch.randn(5, 1537, device="cuda")
+    original[0, 8:] = -torch.inf
+    original[1, :-1] = -torch.inf
+    original[2:, 1::2] = -torch.inf
+    labels = torch.tensor([0, 1536, 4, 6, 8], device="cuda")
+    mask = original.isneginf()
+    # A finite sentinel underflows to exactly zero probability in FP32.
+    reference = original.masked_fill(mask, -1e4).requires_grad_()
+    expected = _reference(reference, labels, 0.7)
+    leaf = original.clone().requires_grad_()
+    actual = gather_logprobs_entropy(
+        leaf + 0.0, labels, temperature=0.7, chunk_size=3, reuse_logits=reuse_logits
+    )
+    torch.testing.assert_close(actual, expected, rtol=1e-5, atol=2e-5)
+    for lp, entropy in (actual, expected):
+        loss = lp.sum() if reuse_logits else lp.sum() + entropy.sum()
+        loss.backward()
+    torch.testing.assert_close(leaf.grad, reference.grad, rtol=1e-5, atol=2e-5)
+    torch.testing.assert_close(
+        leaf.grad[mask], torch.zeros_like(leaf.grad[mask]), rtol=0, atol=0
+    )
+
+
+@pytest.mark.gpu
+@pytest.mark.skipif(not CUDA_AVAILABLE, reason="CUDA is required")
+def test_compiled_gather_logprobs_entropy():
+    """An outer compiled loss should retain the graph-friendly PyTorch path."""
+    torch.manual_seed(93)
+    logits = torch.randn(7, 33, device="cuda", requires_grad=True)
+    labels = torch.arange(7, device="cuda")
+    reference = logits.detach().clone().requires_grad_()
+    compiled = torch.compile(
+        gather_logprobs_entropy, backend="aot_eager", fullgraph=True
+    )
+    actual = compiled(logits, labels, temperature=0.7, chunk_size=3)
+    expected = _reference(reference, labels, 0.7)
+    torch.testing.assert_close(actual, expected, rtol=1e-5, atol=2e-5)
+    for lp, entropy in (actual, expected):
+        (lp + entropy).sum().backward()
+    torch.testing.assert_close(logits.grad, reference.grad, rtol=1e-5, atol=2e-5)
