@@ -17,7 +17,7 @@ _BLOCK_SIZE = 1024
 if TRITON_AVAILABLE:
 
     @triton.jit
-    def _exp_sum_inplace_kernel(
+    def _exp_sum_kernel(
         logits,
         row_max,
         partial_sums,
@@ -26,26 +26,33 @@ if TRITON_AVAILABLE:
         n_cols,
         n_tiles,
         inv_temperature,
+        STORE_EXP: tl.constexpr,
         BLOCK_SIZE: tl.constexpr,
     ):
         row = tl.program_id(axis=0)
         tile = tl.program_id(axis=1)
         cols = tile * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
         mask = (row < n_rows) & (cols < n_cols)
-        offsets = row * n_cols + cols
+        offsets = row.to(tl.int64) * n_cols + cols
 
-        values = tl.load(logits + offsets, mask=mask, other=-float("inf"))
+        values = tl.load(logits + offsets, mask=mask, other=-float("inf")).to(
+            tl.float32
+        )
         maximum = tl.load(row_max + row)
         shifted = (values - maximum) * inv_temperature
         exponentials = tl.exp(shifted)
-        tl.store(logits + offsets, exponentials, mask=mask)
+        if STORE_EXP:
+            tl.store(logits + offsets, exponentials, mask=mask)
         tl.store(
             partial_sums + row * n_tiles + tile,
             tl.sum(tl.where(mask, exponentials, 0.0), axis=0),
         )
+        # Masked vocabulary entries have zero mass. Avoid 0 * -inf without
+        # concealing NaNs from rows that have no finite normalizer.
+        safe_shifted = tl.where(shifted == -float("inf"), 0.0, shifted)
         tl.store(
             partial_weighted_sums + row * n_tiles + tile,
-            tl.sum(tl.where(mask, shifted * exponentials, 0.0), axis=0),
+            tl.sum(tl.where(mask, safe_shifted * exponentials, 0.0), axis=0),
         )
 
     @triton.jit
@@ -60,7 +67,7 @@ if TRITON_AVAILABLE:
         tile = tl.program_id(axis=1)
         cols = tile * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
         mask = (row < n_rows) & (cols < n_cols)
-        offsets = row * n_cols + cols
+        offsets = row.to(tl.int64) * n_cols + cols
 
         exponentials = tl.load(logits + offsets, mask=mask, other=0.0)
         denominator = tl.load(sum_exp + row)
@@ -82,7 +89,7 @@ if TRITON_AVAILABLE:
         tile = tl.program_id(axis=1)
         cols = tile * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
         mask = (row < n_rows) & (cols < n_cols)
-        offsets = row * n_cols + cols
+        offsets = row.to(tl.int64) * n_cols + cols
         probabilities = tl.load(softmax + offsets, mask=mask, other=0.0)
         gradient = tl.zeros((BLOCK_SIZE,), dtype=tl.float32)
 
@@ -97,8 +104,11 @@ if TRITON_AVAILABLE:
         tl.store(softmax + offsets, gradient * inv_temperature, mask=mask)
 
     @triton.jit
-    def _logits_backward_inplace_kernel(
+    def _logits_backward_kernel(
         logits,
+        grad_input,
+        mean_shifted,
+        grad_entropy,
         row_max,
         sum_exp,
         local_targets,
@@ -108,18 +118,22 @@ if TRITON_AVAILABLE:
         inv_temperature,
         logit_scale,
         HAS_LOGPROBS_GRAD: tl.constexpr,
+        HAS_ENTROPY_GRAD: tl.constexpr,
         BLOCK_SIZE: tl.constexpr,
     ):
         row = tl.program_id(axis=0)
         tile = tl.program_id(axis=1)
         cols = tile * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
         mask = (row < n_rows) & (cols < n_cols)
-        offsets = row * n_cols + cols
+        offsets = row.to(tl.int64) * n_cols + cols
 
-        values = tl.load(logits + offsets, mask=mask, other=-float("inf"))
+        values = tl.load(logits + offsets, mask=mask, other=-float("inf")).to(
+            tl.float32
+        )
         maximum = tl.load(row_max + row)
         denominator = tl.load(sum_exp + row)
-        probabilities = tl.exp((values - maximum) * inv_temperature) / denominator
+        shifted = (values - maximum) * inv_temperature
+        probabilities = tl.exp(shifted) / denominator
         gradient = tl.zeros((BLOCK_SIZE,), dtype=tl.float32)
 
         if HAS_LOGPROBS_GRAD:
@@ -130,18 +144,34 @@ if TRITON_AVAILABLE:
                 mask & (target >= 0) & (cols == target), logprob_gradient, 0.0
             )
 
+        if HAS_ENTROPY_GRAD:
+            # dH/dx = p * (E[x] - x), with x shifted for numerical stability.
+            mean = tl.load(mean_shifted + row)
+            safe_shifted = tl.where(shifted == -float("inf"), 0.0, shifted)
+            gradient += (
+                probabilities * (mean - safe_shifted) * tl.load(grad_entropy + row)
+            )
+
         tl.store(
-            logits + offsets,
+            grad_input + offsets,
             gradient * inv_temperature * logit_scale,
             mask=mask,
         )
 
 
-def _check_input(tensor: torch.Tensor) -> None:
+def _check_input(tensor: torch.Tensor, *, inplace: bool = True) -> None:
     if not TRITON_AVAILABLE:
         raise RuntimeError("Triton is required for fused vocab-parallel kernels")
-    if not tensor.is_cuda or tensor.dtype is not torch.float32:
-        raise ValueError("Fused vocab-parallel kernels require CUDA FP32 tensors")
+    if not tensor.is_cuda or tensor.dtype not in (
+        torch.float32,
+        torch.bfloat16,
+        torch.float16,
+    ):
+        raise ValueError(
+            "Fused vocab-parallel kernels require CUDA FP32, BF16 or FP16 tensors"
+        )
+    if inplace and tensor.dtype != torch.float32:
+        raise ValueError("In-place vocab-parallel kernels require FP32 tensors")
     if tensor.ndim != 2 or not tensor.is_contiguous():
         raise ValueError("Fused vocab-parallel kernels require contiguous 2D tensors")
 
@@ -154,10 +184,30 @@ def fused_exp_sum_inplace(
     inv_temperature: float,
 ) -> None:
     """Overwrite logits with shifted exponentials and emit deterministic tile sums."""
-    _check_input(logits)
+    fused_exp_sum(
+        logits,
+        row_max,
+        partial_sums,
+        partial_weighted_sums,
+        inv_temperature,
+        inplace=True,
+    )
+
+
+def fused_exp_sum(
+    logits: torch.Tensor,
+    row_max: torch.Tensor,
+    partial_sums: torch.Tensor,
+    partial_weighted_sums: torch.Tensor,
+    inv_temperature: float,
+    *,
+    inplace: bool,
+) -> None:
+    """Emit tile sums, optionally storing shifted exponentials over FP32 logits."""
+    _check_input(logits, inplace=inplace)
     n_rows, n_cols = logits.shape
     n_tiles = triton.cdiv(n_cols, _BLOCK_SIZE)
-    _exp_sum_inplace_kernel[(n_rows, n_tiles)](
+    _exp_sum_kernel[(n_rows, n_tiles)](
         logits,
         row_max,
         partial_sums,
@@ -166,6 +216,7 @@ def fused_exp_sum_inplace(
         n_cols,
         n_tiles,
         inv_temperature,
+        STORE_EXP=inplace,
         BLOCK_SIZE=_BLOCK_SIZE,
         num_warps=8,
         num_stages=1,
@@ -226,12 +277,50 @@ def fused_logits_backward_inplace(
     logit_scale: float = 1.0,
 ) -> None:
     """Overwrite recomputed logits with selected-token logprob gradients."""
-    _check_input(logits)
+    fused_logits_backward(
+        logits,
+        row_max,
+        sum_exp,
+        local_targets,
+        grad_logprobs,
+        inv_temperature,
+        out=logits,
+        logit_scale=logit_scale,
+    )
+
+
+def fused_logits_backward(
+    logits: torch.Tensor,
+    row_max: torch.Tensor,
+    sum_exp: torch.Tensor,
+    local_targets: torch.Tensor,
+    grad_logprobs: torch.Tensor | None,
+    inv_temperature: float,
+    *,
+    out: torch.Tensor,
+    mean_shifted: torch.Tensor | None = None,
+    grad_entropy: torch.Tensor | None = None,
+    logit_scale: float = 1.0,
+) -> None:
+    """Recompute probabilities and write both gradient contributions in one pass."""
+    _check_input(logits, inplace=out is logits)
+    if (
+        out.shape != logits.shape
+        or out.dtype != logits.dtype
+        or out.device != logits.device
+        or not out.is_contiguous()
+    ):
+        raise ValueError("Gradient output must be contiguous and match logits")
+    if grad_entropy is not None and mean_shifted is None:
+        raise ValueError("Entropy gradients require the row means")
     n_rows, n_cols = logits.shape
     n_tiles = triton.cdiv(n_cols, _BLOCK_SIZE)
     dummy = logits
-    _logits_backward_inplace_kernel[(n_rows, n_tiles)](
+    _logits_backward_kernel[(n_rows, n_tiles)](
         logits,
+        out,
+        mean_shifted if mean_shifted is not None else dummy,
+        grad_entropy if grad_entropy is not None else dummy,
         row_max,
         sum_exp,
         local_targets,
@@ -241,6 +330,7 @@ def fused_logits_backward_inplace(
         inv_temperature,
         logit_scale,
         HAS_LOGPROBS_GRAD=grad_logprobs is not None,
+        HAS_ENTROPY_GRAD=grad_entropy is not None,
         BLOCK_SIZE=_BLOCK_SIZE,
         num_warps=8,
         num_stages=1,
