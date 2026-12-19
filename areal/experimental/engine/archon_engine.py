@@ -509,7 +509,8 @@ class ArchonEngine(TrainEngine):
         grad_norm = fsdp2_clip_grad_norm(
             self._get_all_parameters(),
             max_norm=self.optimizer_config.gradient_clipping,
-            fsdp_group=self.data_parallel_group,
+            # FSDP shards parameters across DP and CP, unlike the data loader.
+            fsdp_group=self.parallel_dims.get_group("dp_shard_cp"),
             tp_group=self._tp_group,
             pp_group=self.parallel_dims.get_group("pp")
             if self.parallel_dims.pp_enabled
