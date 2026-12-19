@@ -65,8 +65,9 @@ class FrequencyControl:
         )
 
     def load_state_dict(self, state_dict):
-        self.frequency_seconds = state_dict["frequence_seconds"]
-        self.frequency_steps = state_dict["frequency_steps"]
+        # The frequencies come from the current config. Restoring the values
+        # saved in the checkpoint would silently ignore a frequency changed
+        # for the resumed run, so only the progress counters are loaded.
         self.__start_time = datetime.fromtimestamp(state_dict["start_time"])
         self.__steps = state_dict["steps"]
         self.__last_time = datetime.fromtimestamp(state_dict["last_time"])
