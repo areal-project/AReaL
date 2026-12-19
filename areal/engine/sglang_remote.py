@@ -334,13 +334,13 @@ class SGLangBackend:
         meta_info = response.get("meta_info")
         if meta_info is None:
             raise ValueError("SGLang response missing meta_info for score request")
-        # SGLang returns [logprob, token_id, ...]
-        all_logprobs = [float(x[0]) for x in meta_info.get("input_token_logprobs", [])]
+        # The leading context token may have a null log-probability.
+        all_logprobs = meta_info.get("input_token_logprobs", [])
         if len(all_logprobs) < target_len:
             raise ValueError(
                 f"SGLang returned insufficient input_token_logprobs: {len(all_logprobs)} < {target_len}"
             )
-        return all_logprobs[-target_len:]
+        return [float(x[0]) for x in all_logprobs[-target_len:]]
 
     def build_disk_weight_update_requests(
         self, meta: WeightUpdateMeta

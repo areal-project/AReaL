@@ -853,27 +853,44 @@ class RemoteInfEngine(InferenceEngine):
             return self._version
 
     def compute_logp(self, data: list[dict[str, Any]]) -> list[torch.Tensor]:
+        """Return teacher log-probs at the positions predicting each action token."""
         results: list[torch.Tensor] = []
         timeout = self.config.request_timeout
         version = self.get_version()
         for traj in data:
             input_ids = traj["input_ids"]
             loss_mask = traj["loss_mask"]
-            if input_ids.dim() != 2 or loss_mask.dim() != 2:
-                raise ValueError("input_ids and loss_mask must be 2D tensors")
+            attention_mask = traj.get("attention_mask")
+            if input_ids.ndim != 2 or loss_mask.shape != input_ids.shape:
+                raise ValueError(
+                    "input_ids and loss_mask must have matching [B, L] shapes"
+                )
+            if attention_mask is not None and attention_mask.shape != input_ids.shape:
+                raise ValueError("attention_mask must match input_ids")
             bs = input_ids.shape[0]
             out = torch.zeros_like(loss_mask, dtype=torch.float32)
             for i in range(bs):
-                token_ids = input_ids[i].tolist()
-                target_len = int(loss_mask[i].sum().item())
-                if target_len <= 0:
+                (targets,) = loss_mask[i].nonzero(as_tuple=True)
+                if targets.numel() == 0:
                     continue
-                if "attention_mask" in traj:
-                    attn_mask = traj["attention_mask"][i]
-                    active_idx = torch.nonzero(attn_mask, as_tuple=False).squeeze(-1)
-                    token_ids = input_ids[i, active_idx].tolist()
-                else:
-                    token_ids = input_ids[i].tolist()
+                if targets[0] == 0:
+                    raise ValueError("First token has no prediction position")
+
+                tokens = input_ids[i]
+                positions = targets
+                if attention_mask is not None:
+                    attended = attention_mask[i].bool()
+                    if not (attended[targets] & attended[targets - 1]).all():
+                        raise ValueError(
+                            "Action and prediction positions must be attended"
+                        )
+                    tokens = tokens[attended]
+                    positions = attended.cumsum(0)[targets] - 1
+
+                # Backends return a suffix. Include observations between turns
+                # in the scored span, then gather just the actions from it.
+                token_ids = tokens.tolist()
+                target_len = len(token_ids) - int(positions[0])
                 server_addr = self.choose_server()
                 http_req = self.backend.build_score_request(
                     input_ids=token_ids,
@@ -894,10 +911,9 @@ class RemoteInfEngine(InferenceEngine):
                     raise ValueError(
                         f"Expected {target_len} token logprobs, got {len(token_logps)}"
                     )
-                write_idx = torch.nonzero(loss_mask[i], as_tuple=False).squeeze(-1)
-                out[i, write_idx] = torch.tensor(
-                    token_logps, device=out.device, dtype=out.dtype
-                )
+                scores = torch.tensor(token_logps, device=out.device, dtype=out.dtype)
+                # The actor shifts loss_mask left, but consumes teacher_logp as is.
+                out[i, targets - 1] = scores[positions - positions[0]]
             results.append(out)
         return results
 
