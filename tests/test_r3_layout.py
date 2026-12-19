@@ -203,3 +203,17 @@ def test_prepare_native_replay_slabs_no_local_routers_noops(local_moe_indices):
 
     assert not slabs.skip_replay
     assert slabs.slabs == []
+
+
+def test_ragged_routes_match_dense_replay(monkeypatch):
+    _patch_parallel(monkeypatch)
+    routed = torch.arange(2 * 5 * 3 * 2, dtype=torch.int32).reshape(2, 5, 3, 2)
+    args = (
+        torch.tensor([True, True]),
+        _mb_input(orig_cu=[0, 2, 7], padded_cu=[0, 4, 12]),
+        [0, 2],
+    )
+    dense = prepare_native_replay_slabs(routed, *args)
+    ragged = prepare_native_replay_slabs((routed[0, :2], routed[1]), *args)
+    assert not ragged.skip_replay
+    torch.testing.assert_close(ragged.slabs, dense.slabs, rtol=0, atol=0)

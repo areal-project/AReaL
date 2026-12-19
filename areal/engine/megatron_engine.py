@@ -1616,6 +1616,44 @@ class MegatronEngine(TrainEngine):
         # MCore. Restrict this path to the deployed all-MoE decoder layout.
         return len(resolve_moe_layer_indices(tf_config)) == tf_config.num_layers
 
+    def _supports_r3_ling_vl_replay(self) -> bool:
+        """LingVL packs expanded visual rows inside the model before zigzag CP."""
+        hf = getattr(self, "hf_config", None)
+        tf = getattr(self, "tf_config", None)
+        if not (
+            self.bridge_cls == "mbridge"
+            and getattr(hf, "model_type", None) == "bailing_moe_v3_vl"
+            and getattr(hf, "architectures", None)
+            == ["BailingMoeV3VLForConditionalGeneration"]
+            and self.sequence_packing_mode == SequencePackingMode.MODEL_THD
+            and getattr(tf, "cp_partition_mode", "zigzag") == "zigzag"
+            and getattr(tf, "moe_enable_routing_replay", False)
+            and not getattr(tf, "mtp_num_layers", None)
+        ):
+            return False
+        text = getattr(hf, "text_config", hf)
+        dense = getattr(text, "first_k_dense_replace", 0)
+        # SGLang emits empty slots for leading dense layers only.
+        return resolve_moe_layer_indices(tf) == tuple(range(dense, tf.num_layers))
+
+    def _validate_r3_packing(self) -> None:
+        supported_vision = self.is_vision_model and (
+            self._supports_r3_qwen4_exp_replay() or self._supports_r3_ling_vl_replay()
+        )
+        use_padded_seq = getattr(self, "use_padded_seq", False)
+        if (
+            self.enable_tree_training
+            or (self.is_vision_model and not supported_vision)
+            or use_padded_seq
+        ):
+            raise r3_error(
+                "R3 requires packed text, supported Qwen4Exp WRAPPER_THD or LingVL MODEL_THD",
+                enable_tree_training=self.enable_tree_training,
+                is_vision_model=self.is_vision_model,
+                use_padded_seq=use_padded_seq,
+                packing_mode=getattr(self, "sequence_packing_mode", None),
+            )
+
     def _initialize_r3_router_replay(self) -> None:
         if not self._r3_enabled:
             return
@@ -1628,6 +1666,7 @@ class MegatronEngine(TrainEngine):
                 moe_router_fusion=getattr(self.tf_config, "moe_router_fusion", None),
             )
 
+        self._validate_r3_packing()
         self._r3_moe_config = resolve_r3_moe_config(self.tf_config)
         self._r3_num_moe_experts = self._resolve_r3_num_moe_experts()
         if self._r3_moe_config.num_moe_layers <= 0:
@@ -1737,31 +1776,22 @@ class MegatronEngine(TrainEngine):
             return None
         if not self._r3_enabled:
             raise r3_error("Received R3 routed_experts but router replay is disabled")
-        use_padded_seq = bool(getattr(self, "use_padded_seq", False))
-        supported_vision = self.is_vision_model and self._supports_r3_qwen4_exp_replay()
-        if (
-            self.enable_tree_training
-            or (self.is_vision_model and not supported_vision)
-            or use_padded_seq
-        ):
-            raise r3_error(
-                "R3 requires packed text or the supported Qwen4Exp WRAPPER_THD path",
-                enable_tree_training=self.enable_tree_training,
-                is_vision_model=self.is_vision_model,
-                use_padded_seq=use_padded_seq,
-            )
+        self._validate_r3_packing()
         if routed_experts is None or routing_valid is None:
             raise r3_error("Both routed_experts and r3_routing_valid are required")
 
         routed_experts = localize_r3_tensor(routed_experts)
         routing_valid = localize_r3_tensor(routing_valid)
-        if not torch.is_tensor(routed_experts) or not torch.is_tensor(routing_valid):
+        ragged = isinstance(routed_experts, tuple)
+        if not (ragged or torch.is_tensor(routed_experts)) or not torch.is_tensor(
+            routing_valid
+        ):
             raise r3_error(
                 "R3 side-channel values must be torch tensors after localization",
                 routed_type=type(routed_experts).__name__,
                 valid_type=type(routing_valid).__name__,
             )
-        if routed_experts.ndim != 4:
+        if not ragged and routed_experts.ndim != 4:
             raise r3_error(
                 "routed_experts must have shape [batch, seq_len, num_moe_layers, topk]",
                 shape=tuple(routed_experts.shape),
@@ -1771,10 +1801,10 @@ class MegatronEngine(TrainEngine):
                 "r3_routing_valid must have shape [batch]",
                 shape=tuple(routing_valid.shape),
             )
-        if routed_experts.shape[0] != routing_valid.shape[0]:
+        if len(routed_experts) != routing_valid.shape[0]:
             raise r3_error(
                 "R3 routed_experts and r3_routing_valid batch size mismatch",
-                routed_batch_size=routed_experts.shape[0],
+                routed_batch_size=len(routed_experts),
                 valid_batch_size=routing_valid.shape[0],
             )
         if self._r3_moe_config is None or self._r3_num_moe_experts is None:
@@ -1783,38 +1813,53 @@ class MegatronEngine(TrainEngine):
             self._r3_moe_config.num_moe_layers,
             self._r3_moe_config.topk,
         )
-        if tuple(routed_experts.shape[2:]) != expected_shape_tail:
-            raise r3_error(
-                "R3 routed_experts layer/topk dims do not match Megatron MoE config",
-                routed_shape=tuple(routed_experts.shape),
-                expected_num_moe_layers=self._r3_moe_config.num_moe_layers,
-                expected_topk=self._r3_moe_config.topk,
-            )
-        if routed_experts.numel() > 0:
-            min_expert = int(routed_experts.min().item())
-            max_expert = int(routed_experts.max().item())
-            if min_expert < 0 or max_expert >= self._r3_num_moe_experts:
+        chunks = (
+            (row.unsqueeze(0) for row in routed_experts)
+            if ragged
+            else (routed_experts,)
+        )
+        for chunk in chunks:
+            if tuple(chunk.shape[2:]) != expected_shape_tail:
                 raise r3_error(
-                    "R3 routed_experts contains expert id outside Megatron MoE range",
-                    min_expert=min_expert,
-                    max_expert=max_expert,
-                    num_moe_experts=self._r3_num_moe_experts,
+                    "R3 routed_experts layer/topk dims do not match Megatron MoE config",
+                    routed_shape=tuple(chunk.shape),
+                    expected_num_moe_layers=self._r3_moe_config.num_moe_layers,
+                    expected_topk=self._r3_moe_config.topk,
                 )
+            if chunk.numel() > 0:
+                min_expert = int(chunk.min().item())
+                max_expert = int(chunk.max().item())
+                if min_expert < 0 or max_expert >= self._r3_num_moe_experts:
+                    raise r3_error(
+                        "R3 routed_experts contains expert id outside Megatron MoE range",
+                        min_expert=min_expert,
+                        max_expert=max_expert,
+                        num_moe_experts=self._r3_num_moe_experts,
+                    )
 
         # Keep the full routing batch on CPU, like the token microbatches.
-        routed_experts = routed_experts.detach().to(device="cpu")
+        if ragged:
+            routed_experts = tuple(row.detach().cpu() for row in routed_experts)
+        else:
+            routed_experts = routed_experts.detach().cpu()
         routing_valid = routing_valid.detach().to(device="cpu", dtype=torch.bool)
 
         # The new scheduler can append transport-only rows before reordering.
         # Their routing is invalid and must use live/record fallback.
         dummy_count = getattr(mb_list, "transport_dummy_count", 0)
         if dummy_count:
-            routed_experts = torch.cat(
-                [
-                    routed_experts,
-                    routed_experts.new_zeros((dummy_count, *routed_experts.shape[1:])),
-                ]
-            )
+            if ragged:
+                # Invalid transport rows never enter replay.
+                routed_experts += (routed_experts[0][:0],) * dummy_count
+            else:
+                routed_experts = torch.cat(
+                    [
+                        routed_experts,
+                        routed_experts.new_zeros(
+                            (dummy_count, *routed_experts.shape[1:])
+                        ),
+                    ]
+                )
             routing_valid = torch.cat(
                 [
                     routing_valid,
@@ -1824,16 +1869,19 @@ class MegatronEngine(TrainEngine):
 
         forward_indices = mb_list.forward_indices
         if forward_indices is not None:
-            if len(forward_indices) != routed_experts.shape[0]:
+            if len(forward_indices) != len(routed_experts):
                 raise r3_error(
                     "R3 forward_indices length does not match routed_experts batch",
                     forward_indices_len=len(forward_indices),
-                    routed_batch_size=routed_experts.shape[0],
+                    routed_batch_size=len(routed_experts),
                 )
-            routed_experts = routed_experts[forward_indices]
+            if ragged:
+                routed_experts = tuple(routed_experts[i] for i in forward_indices)
+            else:
+                routed_experts = routed_experts[forward_indices]
             routing_valid = routing_valid[forward_indices]
 
-        routed_mbs: list[torch.Tensor] = []
+        routed_mbs: list[torch.Tensor | tuple[torch.Tensor, ...]] = []
         valid_mbs: list[torch.Tensor] = []
         offset = 0
         for mb in mb_list.mbs:
@@ -1844,11 +1892,11 @@ class MegatronEngine(TrainEngine):
             routed_mbs.append(routed_experts[offset : offset + n_seqs])
             valid_mbs.append(routing_valid[offset : offset + n_seqs])
             offset += n_seqs
-        if offset != routed_experts.shape[0]:
+        if offset != len(routed_experts):
             raise r3_error(
                 "R3 micro-batch split did not consume all routed_experts samples",
                 consumed=offset,
-                routed_batch_size=routed_experts.shape[0],
+                routed_batch_size=len(routed_experts),
             )
         valid_samples = int(routing_valid.sum().item())
         total_samples = int(routing_valid.numel())
