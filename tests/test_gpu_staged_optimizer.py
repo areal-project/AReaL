@@ -892,3 +892,33 @@ def test_mixed_adamw_checkpoint_matches_final_shard_order(fp32_size):
     )
     _align_staged_param_indices(leaf)
     assert leaf.model_param_group_index_map == {low: (0, 1), high: (0, 0)}
+
+
+def test_staged_adamw_preserves_fp32_view_shard(monkeypatch):
+    """MCore slices FP32 parameters without detach and writes grads on that view."""
+    import megatron.core.optimizer as mcore_optimizer
+
+    from areal.engine.megatron_utils import gpu_staged_optimizer as staged_module
+
+    param = torch.nn.Parameter(torch.arange(4, dtype=torch.float32))
+
+    def build(config, model):
+        shard = param.view(-1)[1:3]
+        inner = SimpleNamespace(param_groups=[{"params": [shard]}], state={})
+        return SimpleNamespace(optimizer=inner, shard_fp32_groups=[[shard]])
+
+    monkeypatch.setattr(mcore_optimizer, "get_megatron_optimizer", build)
+    monkeypatch.setattr(staged_module, "bind_gpu_staged_adamw", lambda _: 1)
+    with torch.enable_grad():
+        wrapper = get_megatron_optimizer_with_gpu_staged_adamw(
+            _compatible_mcore_config(), [object()], _tiny_config()
+        )
+        assert torch.is_grad_enabled()
+        param.sum().backward()
+    shard = wrapper.shard_fp32_groups[0][0]
+    assert shard.is_leaf
+    shard.decoupled_grad = param.grad[1:3]
+    owned = wrapper.optimizer.param_groups[0]["params"][0]
+    assert owned is shard
+    assert owned.data_ptr() == param[1:].data_ptr()
+    torch.testing.assert_close(owned.decoupled_grad, torch.ones(2), rtol=0, atol=0)

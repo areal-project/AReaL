@@ -1039,9 +1039,13 @@ def get_megatron_optimizer_with_gpu_staged_adamw(
     optimizer_kwargs = (
         {"config_overrides": config_overrides} if config_overrides is not None else {}
     )
-    optimizer = mcore_optimizer.get_megatron_optimizer(
-        mcore_config, model, **optimizer_kwargs
-    )
+    # MCore slices FP32 parameters with view() without detaching them. Build
+    # leaf views for AdamW while retaining the exact shard objects on which
+    # DistributedOptimizer later sets decoupled_grad.
+    with torch.no_grad():
+        optimizer = mcore_optimizer.get_megatron_optimizer(
+            mcore_config, model, **optimizer_kwargs
+        )
     replaced = _replace_metadata_optimizers_with_staged_adamw(
         optimizer, mcore_config, staged_config
     )
