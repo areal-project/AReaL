@@ -11,6 +11,7 @@ from areal.api import TrainEngine
 from areal.api.cli_args import MOPDLossConfig, PPOActorConfig, RejectionSamplingConfig
 from areal.engine.core import stage_batch_for_engine
 from areal.engine.r3.transport import (
+    R3_ROUTED_EXPERTS_KEY,
     clear_engine_r3_side_channel,
     localize_r3_tensor,
     pop_r3_tensors,
@@ -496,7 +497,32 @@ class PPOActor:
         *,
         max_head_offpolicyness: int | None = None,
     ) -> None:
+        # Keep Megatron replay rows as views. Padding every sequence to the
+        # longest trajectory can require hundreds of GiB per rank.
+        routes = None
+        if getattr(self.engine, "stream_microbatches_from_cpu", False) and any(
+            R3_ROUTED_EXPERTS_KEY in item for item in data
+        ):
+            rows = []
+            stripped = []
+            for item in data:
+                fields = item.copy()
+                routing = fields.pop(R3_ROUTED_EXPERTS_KEY, None)
+                if (
+                    not torch.is_tensor(routing)
+                    or routing.ndim != 4
+                    or routing.shape[:2] != item["attention_mask"].shape
+                ):
+                    raise ValueError(
+                        "R3 routes must match each trajectory's batch and sequence dimensions"
+                    )
+                rows.extend(routing.unbind(0))
+                stripped.append(fields)
+            data = stripped
+            routes = tuple(rows)
         batched, meta = concat_batch(data)
+        if routes is not None:
+            batched[R3_ROUTED_EXPERTS_KEY] = routes
         self._ppo_update(batched, meta, max_head_offpolicyness=max_head_offpolicyness)
         log_arena_stream_training_counts(meta, batched["loss_mask"])
 
@@ -808,7 +834,9 @@ class PPOActor:
             indices = row_indices[:, 0]
             r3_mbs.append(
                 (
-                    routed_experts[indices.to(routed_experts.device)],
+                    tuple(routed_experts[i] for i in indices.tolist())
+                    if isinstance(routed_experts, tuple)
+                    else routed_experts[indices.to(routed_experts.device)],
                     routing_valid[indices.to(routing_valid.device)],
                 )
             )
@@ -866,21 +894,25 @@ class PPOActorController(TrainController):
             )
 
         data = args[0]
-        multi_modal_payloads = [
-            {key: value for key, value in item.items() if is_multi_modal_key(key)}
+        deferred_payloads = [
+            {
+                key: value
+                for key, value in item.items()
+                if is_multi_modal_key(key) or key == R3_ROUTED_EXPERTS_KEY
+            }
             for item in data
         ]
-        if not any(multi_modal_payloads):
+        if not any(deferred_payloads):
             return self._custom_function_call(
                 "compute_advantages", *args, rpc_meta={"broadcast": True}, **kwargs
             )
 
-        # Advantage computation never consumes vision inputs. Keep the original
-        # RTensor references on the controller so the grouped image shards do
+        # Advantage computation needs neither images nor expert indices. Keep the original
+        # RTensor references on the controller so large rollout shards do
         # not make an unnecessary worker round trip before ppo_update.
         rpc_data = [
-            {key: value for key, value in item.items() if not is_multi_modal_key(key)}
-            for item in data
+            {key: value for key, value in item.items() if key not in deferred}
+            for item, deferred in zip(data, deferred_payloads, strict=True)
         ]
         results = self._custom_function_call(
             "compute_advantages",
@@ -889,14 +921,14 @@ class PPOActorController(TrainController):
             rpc_meta={"broadcast": True},
             **kwargs,
         )
-        if not isinstance(results, list) or len(results) != len(multi_modal_payloads):
+        if not isinstance(results, list) or len(results) != len(deferred_payloads):
             raise RuntimeError(
                 "Megatron compute_advantages returned an invalid trajectory batch: "
-                f"expected {len(multi_modal_payloads)} items, got "
+                f"expected {len(deferred_payloads)} items, got "
                 f"{type(results).__name__} of length "
                 f"{len(results) if isinstance(results, list) else 'unknown'}"
             )
-        for result, payload in zip(results, multi_modal_payloads, strict=True):
+        for result, payload in zip(results, deferred_payloads, strict=True):
             if not isinstance(result, dict):
                 raise RuntimeError(
                     "Megatron compute_advantages returned a non-dict trajectory: "
