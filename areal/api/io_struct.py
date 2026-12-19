@@ -167,6 +167,7 @@ class FinetuneSpec:
     total_train_epochs: int
     dataset_size: int
     train_batch_size: int
+    packed_sft_files: tuple[str, ...] = ()
 
     @property
     def total_train_steps(self):

@@ -572,6 +572,7 @@ class MegatronEngine(TrainEngine):
         )
 
     def initialize(self, addr: str | None, ft_spec: FinetuneSpec, *args, **kwargs):
+        self._packed_sft_files = tuple(ft_spec.packed_sft_files)
         try:
             self.seed = get_seed()
         except ValueError:
@@ -2104,6 +2105,19 @@ class MegatronEngine(TrainEngine):
 
         def forward_step(batch_iter, model):
             source_mb: MicroBatchItem = next(batch_iter)
+            if "sft_pack_indices" in source_mb.padded_mb:
+                from areal.dataset.packed_sft import load_pack_vision
+
+                padded = dict(source_mb.padded_mb)
+                rows = padded.pop("sft_pack_indices")
+                padded.update(
+                    load_pack_vision(
+                        self._packed_sft_files,
+                        rows,
+                        pixels=mpu.is_pipeline_first_stage(),
+                    )
+                )
+                source_mb = source_mb._replace(padded_mb=padded)
             # Keep MicroBatchList CPU-only. The returned accelerator dictionaries
             # are owned solely by this forward step and cannot accumulate in the
             # source list as the schedule consumes more microbatches.
@@ -4144,6 +4158,53 @@ class MegatronEngine(TrainEngine):
         *,
         allow_transport_padding: bool = False,
     ) -> MicroBatchList:
+        if "sft_pack_indices" in input_:
+            from areal.dataset.packed_sft import packed_sft_microbatches
+
+            if (
+                self.sequence_packing_mode != SequencePackingMode.MODEL_THD
+                or self.config.pad_to_maximum
+            ):
+                raise ValueError(
+                    "Packed SFT requires model-owned THD without pad_to_maximum"
+                )
+            alignment = math.lcm(
+                16,
+                2
+                * self.parallel_strategy.context_parallel_size
+                * self.parallel_strategy.tensor_parallel_size,
+            )
+            batches, groups = packed_sft_microbatches(
+                input_,
+                self._packed_sft_files,
+                self.config.mb_spec,
+                alignment,
+            )
+            pack_alignment = alignment
+            if (
+                self.enable_fp8
+                and self.fp8_config.recipe == "blockwise"
+                and not self.fp8_config.only_routed_experts_fp8
+            ):
+                pack_alignment = (
+                    16
+                    * self.parallel_strategy.context_parallel_size
+                    * self.parallel_strategy.tensor_parallel_size
+                )
+            if self.config.mb_spec.max_tokens_per_mb % pack_alignment:
+                raise ValueError(
+                    f"Packed SFT token budget must be divisible by {pack_alignment}"
+                )
+            batches = prepare_microbatches_for_sequence_layout(
+                batches,
+                self.sequence_packing_mode,
+                False,
+                alignment,
+                pack_align_to=pack_alignment,
+            )
+            for batch, rows in zip(batches.padded_mbs, groups, strict=True):
+                batch["sft_pack_indices"] = rows
+            return batches
         assert "attention_mask" in input_ and "input_ids" in input_
         # Parallel sizes
         pp_size = self.parallel_strategy.pipeline_parallel_size

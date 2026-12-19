@@ -3,27 +3,27 @@
 """Train Ling on image-grounded completions collected by Geometry3K GRPO."""
 
 import sys
+from pathlib import Path
 
 from transformers import PretrainedConfig
 
-from examples.vlm.ling32_flash.sft_data import load_sft_dataset
-
 from areal import SFTTrainer
 from areal.api.cli_args import SFTConfig, load_expr_config
+from areal.dataset.sft_data import load_sft_split
 
 
 def main(args):
     config, _ = load_expr_config(args, SFTConfig)
     model_config, _ = PretrainedConfig.get_config_dict(config.actor.path)
-    image_token_id = model_config["image_token_id"]
-    train_dataset = load_sft_dataset(
-        config.train_dataset.path, config.train_dataset.split, image_token_id
+    settings = dict(
+        model=config.tokenizer_path,
+        image_token_id=model_config["image_token_id"],
+        cache_dir=Path(config.cluster.fileroot) / "cache" / "sft",
     )
+    train_dataset = load_sft_split(config.train_dataset, **settings)
     valid_dataset = None
     if config.valid_dataset is not None:
-        valid_dataset = load_sft_dataset(
-            config.valid_dataset.path, config.valid_dataset.split, image_token_id
-        )
+        valid_dataset = load_sft_split(config.valid_dataset, **settings)
     with SFTTrainer(config, train_dataset, valid_dataset) as trainer:
         trainer.train()
 

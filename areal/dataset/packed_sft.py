@@ -1,0 +1,298 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Plan fixed-count batches of variable-length sequences on shared Arrow storage."""
+
+import bisect
+import heapq
+import math
+from functools import lru_cache
+from pathlib import Path
+
+import numpy as np
+import pyarrow.compute as pc
+import torch
+from datasets import Dataset, concatenate_datasets, load_from_disk
+
+from areal.utils.data import MicroBatchList
+
+
+def plan_packs(lengths, budget, alignment, batch_size):
+    """Fit whole rows into full global batches, without dropping or repeating rows."""
+    if not lengths or min(budget, alignment, batch_size, min(lengths)) <= 0:
+        raise ValueError("Positive lengths, budget, alignment and batch size required")
+    sizes = [math.ceil(n / alignment) * alignment for n in lengths]
+    if max(sizes) > budget:
+        raise ValueError("An aligned sequence exceeds the microbatch budget")
+    order = sorted(range(len(sizes)), key=sizes.__getitem__, reverse=True)
+    # Start from the capacity lower bound. Distribute the longest rows first
+    # and grow by one global batch if the shortest bin has no room.
+    count = math.ceil(sum(sizes) / (batch_size * budget)) * batch_size
+    while count <= len(sizes):
+        heap = [(0, i) for i in range(count)]
+        packs = [[] for _ in heap]
+        for row in order:
+            used, idx = heap[0]
+            if used + sizes[row] > budget:
+                break
+            packs[idx].append(row)
+            heapq.heapreplace(heap, (used + sizes[row], idx))
+        else:
+            return packs
+        count += batch_size
+    raise ValueError("Cannot produce full batches of nonempty packs")
+
+
+def shared_arrow_files(dataset: Dataset) -> tuple[str, ...]:
+    """Pass workers only the ordered file names, never decoded image tensors."""
+    if not isinstance(dataset, Dataset) or dataset._indices is not None:
+        raise ValueError("Packed SFT requires an unindexed, disk-backed Arrow dataset")
+    files = tuple(
+        str(Path(entry["filename"]).absolute()) for entry in dataset.cache_files
+    )
+    if not files or len(_open_split(files)) != len(dataset):
+        raise ValueError("Packed SFT requires the complete shared Arrow split")
+    return files
+
+
+@lru_cache(maxsize=2)
+def _open_split(path):
+    if isinstance(path, tuple):
+        if not path:
+            raise ValueError("Packed SFT requires shared Arrow files")
+        return concatenate_datasets([Dataset.from_file(f) for f in path])
+    ds = load_from_disk(path)
+    if not isinstance(ds, Dataset):
+        raise ValueError("Expected an Arrow split directory for packed SFT")
+    return ds
+
+
+def _pack_window(window, lengths, sizes, budget):
+    """Consume the window, taking the longest row that still fits."""
+    window.sort(key=lengths.__getitem__)
+    while window:
+        remaining = budget
+        pack = []
+        while pos := bisect.bisect_right(window, remaining, key=sizes.__getitem__):
+            row_id = window.pop(pos - 1)
+            pack.append(row_id)
+            remaining -= sizes[row_id]
+        yield pack
+
+
+def _permuted_index(index, size, seed):
+    """Six-round Feistel permutation with cycle walking for non-power-of-two sizes."""
+    bits = (size - 1).bit_length()
+    low = bits // 2
+    masks = ((1 << (bits - low)) - 1, (1 << low) - 1)
+    u64 = (1 << 64) - 1
+    while True:
+        left, right = index >> low, index & masks[1]
+        for rnd in range(6):
+            h = ((right ^ seed) * 0x9E3779B97F4A7C15) & u64
+            h = ((h ^ (h >> 27)) * 0x94D049BB133111EB) & u64
+            h = ((h ^ rnd) * 0xBF58476D1CE4E5B9) & u64
+            left, right = right, (left ^ h ^ (h >> 31)) & masks[rnd % 2]
+        index = (left << low) | right
+        if index < size:
+            return index
+
+
+def _fixed_packs(lengths, window_size, seed, token_budget, alignment, budget):
+    """Seal the final partial window. Runtime CP padding never changes membership."""
+    if not lengths or min(lengths) < 1 or max(lengths) > token_budget:
+        raise ValueError("Row lengths must fit the fixed pack token budget")
+    order = np.random.RandomState(seed).permutation(len(lengths)).tolist()
+    packs = []
+    for start in range(0, len(order), window_size):
+        window = order[start : start + window_size]
+        for pack in _pack_window(window, lengths, lengths, token_budget):
+            padded = sum(math.ceil(lengths[i] / alignment) * alignment for i in pack)
+            if padded > budget:
+                raise ValueError(
+                    f"Fixed pack requires {padded} aligned tokens, exceeding max_tokens_per_mb={budget}"
+                )
+            packs.append(pack)
+    return packs
+
+
+def windowed_packs(lengths, budget, alignment, window_size, seed):
+    """Continuously shuffle rows per pass and best-fit within each fixed window."""
+    if not lengths or min(budget, alignment, window_size, min(lengths)) <= 0:
+        raise ValueError("Window, budget, alignment and row lengths must be positive")
+    sizes = [math.ceil(n / alignment) * alignment for n in lengths]
+    if max(sizes) > budget:
+        raise ValueError("An aligned sequence exceeds the microbatch budget")
+
+    window = []
+    epoch = 0
+    while True:
+        # Match pandas sample(frac=1, random_state=seed + epoch).
+        order = np.random.RandomState(seed + epoch).permutation(len(lengths))
+        for row in order.tolist():
+            window.append(row)
+            if len(window) < window_size:
+                continue
+            yield from _pack_window(window, lengths, sizes, budget)
+        epoch += 1
+
+
+class PackIndexDataset:
+    """Only row IDs cross the controller boundary, never a step of image tensors."""
+
+    def __init__(
+        self,
+        path,
+        budget,
+        alignment,
+        batch_size,
+        *,
+        window_size=None,
+        batches_per_epoch=None,
+        fixed_pack_token_budget=None,
+        seed=0,
+    ):
+        ds = _open_split(path)
+        lengths = pc.list_value_length(ds.data.column("input_ids")).to_pylist()
+        self.lengths = lengths
+        self._stream = None
+        self._fixed = None
+        if (
+            window_size is None
+            and batches_per_epoch is None
+            and fixed_pack_token_budget is None
+        ):
+            self.packs = plan_packs(lengths, budget, alignment, batch_size)
+            return
+        if (
+            not window_size
+            or window_size < 1
+            or alignment < 1
+            or (batches_per_epoch is not None and batches_per_epoch < 1)
+            or batch_size < 1
+        ):
+            raise ValueError(
+                "Windowed packing requires a window and a positive batch count"
+            )
+        if fixed_pack_token_budget is not None:
+            self._fixed = _fixed_packs(
+                lengths, window_size, seed, fixed_pack_token_budget, alignment, budget
+            )
+            self._seed = seed
+            if batches_per_epoch is None:
+                batches_per_epoch = math.ceil(len(self._fixed) / batch_size)
+        else:
+            self._stream = (lengths, budget, alignment, window_size, seed)
+            if batches_per_epoch is None:
+                # Budget one shuffled pass, including its tail. The live stream
+                # still carries incomplete windows into the next pass.
+                aligned = [math.ceil(n / alignment) * alignment for n in lengths]
+                first_pass = _fixed_packs(aligned, window_size, seed, budget, 1, budget)
+                batches_per_epoch = math.ceil(len(first_pass) / batch_size)
+        self._count = batch_size * batches_per_epoch
+        self._epoch = -1
+        self.set_epoch(0)
+
+    def set_epoch(self, epoch):
+        """Reconstruct the same stream on resume, including incomplete windows."""
+        if self._fixed is not None:
+            if epoch < 0:
+                raise ValueError("Epoch must be nonnegative")
+            start = epoch * self._count
+            self.packs = []
+            for offset in range(start, start + self._count):
+                # A training epoch can end partway through a pass over the packs.
+                cycle, idx = divmod(offset, len(self._fixed))
+                if cycle:
+                    idx = _permuted_index(idx, len(self._fixed), self._seed + cycle)
+                self.packs.append(self._fixed[idx])
+            return
+        if self._stream is None or self._epoch == epoch:
+            return
+        if epoch < 0:
+            raise ValueError("Epoch must be nonnegative")
+        if self._epoch < 0 or epoch < self._epoch:
+            self._iterator = windowed_packs(*self._stream)
+            self._epoch = -1
+        while self._epoch < epoch:
+            self.packs = [next(self._iterator) for _ in range(self._count)]
+            self._epoch += 1
+
+    def __len__(self):
+        return len(self.packs)
+
+    def __getitem__(self, index):
+        return {
+            "sft_row_lengths": torch.tensor(
+                [self.lengths[i] for i in self.packs[index]]
+            ),
+            "sft_pack_indices": torch.tensor(self.packs[index], dtype=torch.long),
+        }
+
+
+def packed_sft_microbatches(data, path, mb_spec, alignment):
+    """Form THD microbatches directly. Shift labels within each trajectory."""
+    ds = _open_split(path)
+    columns = ds.data
+    mbs = []
+    groups = []
+    for indices, valid in zip(
+        data["sft_pack_indices"], data["attention_mask"], strict=True
+    ):
+        rows = indices[valid.bool()].tolist()
+        if not rows or min(rows) < 0 or max(rows) >= len(ds):
+            raise ValueError("Invalid packed SFT row indices")
+        ids = []
+        masks = []
+        for row in rows:
+            tokens = torch.tensor(
+                columns["input_ids"][row].values.to_numpy(), dtype=torch.long
+            )
+            mask = torch.tensor(
+                columns["loss_mask"][row].values.to_numpy(), dtype=torch.bool
+            )
+            if len(tokens) != len(mask) or mask[0] or not mask.any():
+                raise ValueError(f"Invalid causal supervision in row {row}")
+            ids.append(tokens)
+            masks.append(mask)
+        lengths = [len(t) for t in ids]
+        if (
+            sum(math.ceil(n / alignment) * alignment for n in lengths)
+            > mb_spec.max_tokens_per_mb
+        ):
+            raise ValueError("Packed SFT batch exceeds the aligned token budget")
+        original = torch.cat(masks)
+        mbs.append(
+            dict(
+                input_ids=torch.cat(ids),
+                input_token_loss_mask=original,
+                loss_mask=original.roll(-1),
+                cu_seqlens=torch.tensor([0, *lengths]).cumsum(0, dtype=torch.int32),
+                max_seqlen=max(lengths),
+            )
+        )
+        groups.append(rows)
+    return MicroBatchList(
+        data={}, mb_spec=mb_spec, mbs=mbs, group_lens=[len(m["input_ids"]) for m in mbs]
+    ), groups
+
+
+def load_pack_vision(path, rows, *, pixels):
+    """Slice nested Arrow buffers without decoding the entire dataset to Python."""
+    ds = _open_split(path)
+    if "multi_modal_input" not in ds.column_names:
+        return {}
+    grids = []
+    values = []
+    for row in rows:
+        for item in ds.data["multi_modal_input"][row].values:
+            grids.append(torch.tensor(item["image_grid_thw"].as_py(), dtype=torch.long))
+            if pixels:
+                patches = item["pixel_values"].values
+                width = len(patches[0].values)
+                flat = patches.flatten().to_numpy()
+                values.append(torch.from_numpy(flat.copy()).view(len(patches), width))
+    if not grids:
+        return {}
+    result = {"image_grid_thw": torch.cat(grids)}
+    if pixels:
+        result["pixel_values"] = torch.cat(values) if len(values) > 1 else values[0]
+    return result

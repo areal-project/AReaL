@@ -420,6 +420,7 @@ def _prepare_chat_template_call(
     tools=None,
     *,
     parse_tool_call_args=False,
+    error_indices=None,
 ):
     """Prepare messages and keyword arguments for a chat-template call."""
     _require_generation_tracking(tokenizer)
@@ -433,11 +434,33 @@ def _prepare_chat_template_call(
     # system label. Match it to whether this sample actually contains
     # thinking. In trajectory mode this naturally becomes a per-trajectory
     # decision; in pair mode it is a per-pair decision.
-    if "enable_thinking" in template and "preserved_thinking" in template:
-        kwargs["enable_thinking"] = any(_msg_has_thinking(m) for m in messages)
+    if "enable_thinking" in template and any(
+        flag in template for flag in ("preserved_thinking", "preserve_thinking")
+    ):
+        assistants = (m for m in messages if m["role"] == "assistant")
+        kwargs["enable_thinking"] = any(
+            _msg_has_thinking(m)
+            for i, m in enumerate(assistants)
+            if not error_indices or i not in error_indices
+        )
     if parse_tool_call_args:
         messages = _parse_tool_call_arguments(messages)
     return messages, kwargs
+
+
+def _generation_prompt_ids(tokenizer, enable_thinking):
+    """Derive the prefilled tokens, including the assistant header, from the template."""
+    stub = [{"role": "user", "content": ""}]
+    options = {} if enable_thinking is None else {"enable_thinking": enable_thinking}
+    context = tokenizer.apply_chat_template(
+        stub, tokenize=False, add_generation_prompt=False, **options
+    )
+    prompt = tokenizer.apply_chat_template(
+        stub, tokenize=False, add_generation_prompt=True, **options
+    )
+    if not prompt.startswith(context):
+        raise ValueError("Generation prompt does not extend the rendered context")
+    return tokenizer.encode(prompt[len(context) :], add_special_tokens=False)
 
 
 def _tokenize_and_mask(
@@ -448,6 +471,7 @@ def _tokenize_and_mask(
     split_mode="pair",
     error_indices=None,
     parse_tool_call_args=False,
+    mask_generation_prompt=False,
 ):
     """Tokenize once with native generation tracking and build ``loss_mask``.
 
@@ -468,6 +492,7 @@ def _tokenize_and_mask(
         tokenizer,
         tools,
         parse_tool_call_args=parse_tool_call_args,
+        error_indices=error_indices if split_mode == "trajectory" else None,
     )
     try:
         tracked = tokenizer.apply_chat_template(
@@ -515,7 +540,22 @@ def _tokenize_and_mask(
         )
     else:
         selected = segments[-1:] if segments else []
+    prompt = (
+        _generation_prompt_ids(tokenizer, kwargs.get("enable_thinking"))
+        if mask_generation_prompt
+        else []
+    )
     for start, end in selected:
+        # Generation tracking may already exclude part or all of the prompt.
+        # Only match at the structural boundary, never search message payloads.
+        if prompt:
+            for offset in range(min(start, len(prompt)), -1, -1):
+                stop = start - offset + len(prompt)
+                if stop <= end and input_ids[start - offset : stop] == prompt:
+                    start = stop
+                    break
+            else:
+                raise ValueError("Assistant span does not match the generation prompt")
         loss_mask[start:end] = [1] * (end - start)
     return input_ids, loss_mask
 
@@ -552,6 +592,7 @@ def _render_tokenize_mask(
         tokenizer,
         tools,
         parse_tool_call_args=parse_tool_call_args,
+        error_indices=error_indices if split_mode == "trajectory" else None,
     )
     try:
         full_text = tokenizer.apply_chat_template(messages, **kwargs, tokenize=False)

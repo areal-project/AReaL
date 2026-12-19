@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import os
 from typing import TYPE_CHECKING
 
@@ -87,6 +88,47 @@ class SFTTrainer:
 
         self.actor_alloc = ModelAllocation.from_str(config.actor.backend, name="actor")
 
+        options = config.train_dataset.dataset_kwargs or {}
+        packed_files = ()
+        self._packed_dataset = None
+        if options.get("packing") or any(
+            options.get(k) is not None
+            for k in (
+                "pack_window_size",
+                "pack_batches_per_epoch",
+                "fixed_pack_token_budget",
+            )
+        ):
+            from areal.dataset.packed_sft import PackIndexDataset, shared_arrow_files
+
+            parallel = self.actor_alloc.parallel
+            if (
+                self.actor_alloc.backend != "megatron"
+                or not config.actor.mb_spec.max_tokens_per_mb
+            ):
+                raise ValueError("Packed SFT requires Megatron and max_tokens_per_mb")
+            packed_files = shared_arrow_files(train_dataset)
+            window_size = options.get("pack_window_size")
+            if window_size is not None and (
+                config.train_dataset.shuffle or config.train_dataset.num_workers
+            ):
+                raise ValueError(
+                    "Windowed packing requires shuffle=false and num_workers=0"
+                )
+            train_dataset = PackIndexDataset(
+                packed_files,
+                config.actor.mb_spec.max_tokens_per_mb,
+                math.lcm(
+                    2 * parallel.context_parallel_size * parallel.tensor_parallel_size,
+                    16,
+                ),
+                config.train_dataset.batch_size,
+                window_size=window_size,
+                batches_per_epoch=options.get("pack_batches_per_epoch"),
+                fixed_pack_token_budget=options.get("fixed_pack_token_budget"),
+                seed=config.seed,
+            )
+            self._packed_dataset = train_dataset
         self.actor = self._create_actor(config.actor)
 
         if is_single_controller() and isinstance(train_dataset, RDataset):
@@ -117,6 +159,7 @@ class SFTTrainer:
             total_train_epochs=config.total_train_epochs,
             dataset_size=len(self.train_dataloader) * config.train_dataset.batch_size,
             train_batch_size=config.train_dataset.batch_size,
+            packed_sft_files=packed_files,
         )
 
         self.actor.initialize(addr=None, ft_spec=ft_spec, role="actor")
@@ -190,6 +233,8 @@ class SFTTrainer:
                 break
             epoch = global_step // steps_per_epoch
             step = global_step % steps_per_epoch
+            if self._packed_dataset is not None:
+                self._packed_dataset.set_epoch(epoch)
 
             with (
                 stats_tracker.record_timing("load_bcast"),

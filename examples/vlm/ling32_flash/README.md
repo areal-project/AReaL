@@ -153,6 +153,41 @@ and an optional `tools` array. For example, a two-turn trajectory is
 {"messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"images/diagram.png"}},{"type":"text","text":"What is the shape?"}]},{"role":"assistant","content":"A square."},{"role":"user","content":"How many sides?"},{"role":"assistant","content":"Four."}]}
 ```
 
+Set `train_dataset.path` to a single JSONL file, an ordered list of JSONL files, or a
+pretokenized Arrow directory. Relative image paths resolve from each JSONL file. The
+loader preserves file and line order before packing. It caches each source independently
+on shared storage. All training workers must see the same cache paths.
+
+```yaml
+train_dataset:
+  type: sft
+  path:
+    - /shared/data/first.jsonl
+    - /shared/data/second.jsonl
+  max_length: 262144
+  batch_size: 64
+  shuffle: false
+  num_workers: 0
+  dataset_kwargs:
+    cache_dir: /shared/cache/sft
+    preprocessing_workers: 4
+    pack_window_size: 8
+    fixed_pack_token_budget: 262144
+```
+
+JSONL preprocessing defaults to the configured tokenizer. Set `dataset_kwargs.model` to
+override its source, `chat_template` to a Jinja file, and `image_size` to the image
+processor's size mapping when reproducing a particular preprocessing recipe. Use
+`preprocessing_workers: 1` for serial conversion.
+
+Windowed packing counts batch size in packs. With a fixed budget, the default step count
+is the number of packs divided by batch size, rounded up. The next shuffled pass fills
+the final batch. Set `pack_batches_per_epoch` to override the step count. For global
+packing, use only `packing: true` as the packing option. Omit all packing options for
+ordinary sample batches.
+
+To prepare the Arrow directory separately, run the converter before training.
+
 ```bash
 python -m examples.vlm.ling32_flash.prepare_messages_sft \
   --model "$MODEL_PATH" \
@@ -160,13 +195,26 @@ python -m examples.vlm.ling32_flash.prepare_messages_sft \
   --output "$SFT_DATASET_PATH" --max-length 262144
 ```
 
+- Pass a file or directory to `--input`. Directories are scanned recursively for
+  `*.jsonl` files in sorted order. Keep validation files outside the training directory.
 - Supply local paths relative to the JSONL file, absolute paths, `file://` paths or
   base64 image data URLs. Enable HTTP(S) only for trusted inputs with
   `--allow-remote-images`. Text-only rows and multiple context images are supported.
 - Each conversation becomes one training row. All assistant turns, including
   `reasoning_content`, `tool_calls` and turn terminators, are supervised by default. Set
-  `weight: 0` on individual assistant messages to keep them as context. The system,
-  developer, user, tool and image tokens are masked.
+  `weight: 0` or `learnable: false` to keep a turn as context. If both fields are
+  present they must agree. Only supervised turns determine the trajectory's thinking
+  mode. The assistant generation prompt, system, developer, user, tool and image tokens
+  are masked. The template determines which thinking tokens are prefilled.
+- Use `--chat-template FILE` to pin a compatible Jinja template. Tool definitions retain
+  their original structure. JSON strings in function arguments are decoded into objects
+  before rendering.
+- Content blocks accept `value` as an alias for `text` or `image` (including
+  `{"type":"image","value":{"url":"images/a.png"}}`). An ordered `multi_modal_sources`
+  list can supply relocated files with matching names. Use `--path-map FROM TO` for
+  local path prefixes, repeatable in priority order. Set `--pixels MIN MAX` to override
+  the image processor's pixel bounds. The converter expands image placeholders without
+  inserting extra newlines.
 - The maximum length includes expanded image tokens. Overlength conversations are
   skipped intact. Malformed records stop conversion with the file and line.
 - Omit `--validation` for a train-only dataset and set `valid_dataset=null` when
