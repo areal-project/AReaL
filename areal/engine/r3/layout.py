@@ -33,12 +33,12 @@ def slice_local_moe_layers(
 
 
 def _pack_routing_to_padded_order(
-    routed_experts: torch.Tensor,
+    routed_experts: torch.Tensor | tuple[torch.Tensor, ...],
     mb_input: Any,
 ) -> NativeReplaySlabs:
     """Pack ``[B, S, L, K]`` routing into Megatron's padded packed token order."""
 
-    if routed_experts.ndim != 4:
+    if torch.is_tensor(routed_experts) and routed_experts.ndim != 4:
         raise r3_error(
             "routed_experts must have shape [batch, seq_len, num_moe_layers, topk]",
             shape=tuple(routed_experts.shape),
@@ -57,10 +57,10 @@ def _pack_routing_to_padded_order(
     padded_cu_list = padded_cu_seqlens.tolist()
 
     batch_size = len(old_cu_list) - 1
-    if routed_experts.shape[0] != batch_size:
+    if len(routed_experts) != batch_size:
         raise r3_error(
             "R3 micro-batch routed_experts batch size mismatch",
-            routed_batch_size=routed_experts.shape[0],
+            routed_batch_size=len(routed_experts),
             micro_batch_size=batch_size,
         )
     if len(padded_cu_list) < batch_size + 1:
@@ -72,9 +72,9 @@ def _pack_routing_to_padded_order(
 
     total_padded_tokens = padded_cu_list[-1]
     packed = torch.empty(
-        (total_padded_tokens, *routed_experts.shape[2:]),
-        dtype=routed_experts.dtype,
-        device=routed_experts.device,
+        (total_padded_tokens, *routed_experts[0].shape[1:]),
+        dtype=routed_experts[0].dtype,
+        device=routed_experts[0].device,
     )
 
     fill_row: torch.Tensor | None = None
@@ -93,12 +93,12 @@ def _pack_routing_to_padded_order(
                 real_len=real_len,
                 padded_len=padded_len,
             )
-        if real_len > routed_experts.shape[1]:
+        if real_len > routed_experts[sample_idx].shape[0]:
             raise r3_error(
                 "R3 routed_experts sequence dimension is shorter than micro-batch sequence",
                 sample_idx=sample_idx,
                 real_len=real_len,
-                routed_seq_len=routed_experts.shape[1],
+                routed_seq_len=routed_experts[sample_idx].shape[0],
             )
         if real_len == 0:
             return NativeReplaySlabs(
@@ -107,7 +107,7 @@ def _pack_routing_to_padded_order(
                 reason="empty_sequence",
             )
 
-        rows = routed_experts[sample_idx, :real_len]
+        rows = routed_experts[sample_idx][:real_len]
         fill_row = rows[-1]
         packed[padded_start : padded_start + real_len] = rows
         if padded_len > real_len:
@@ -138,7 +138,7 @@ def _scatter_to_sequence_parallel_region(tensor: torch.Tensor) -> torch.Tensor:
 
 
 def prepare_native_replay_slabs(
-    routed_experts: torch.Tensor,
+    routed_experts: torch.Tensor | tuple[torch.Tensor, ...],
     routing_valid: torch.Tensor,
     mb_input: Any,
     local_moe_indices: list[int] | tuple[int, ...],
@@ -154,7 +154,9 @@ def prepare_native_replay_slabs(
 
     if not local_moe_indices:
         return NativeReplaySlabs(slabs=[], skip_replay=False)
-    num_moe_layers = routed_experts.shape[2] if routed_experts.ndim >= 3 else None
+    if not len(routed_experts):
+        raise r3_error("Empty R3 micro-batch")
+    num_moe_layers = routed_experts[0].shape[1] if routed_experts[0].ndim == 3 else None
     invalid_indices = [
         idx
         for idx in local_moe_indices
@@ -171,11 +173,11 @@ def prepare_native_replay_slabs(
             "r3_routing_valid must have shape [batch]",
             shape=tuple(routing_valid.shape),
         )
-    if routing_valid.shape[0] != routed_experts.shape[0]:
+    if routing_valid.shape[0] != len(routed_experts):
         raise r3_error(
             "r3_routing_valid batch size mismatch",
             valid_batch_size=routing_valid.shape[0],
-            routed_batch_size=routed_experts.shape[0],
+            routed_batch_size=len(routed_experts),
         )
     if not bool(torch.all(routing_valid).item()):
         return NativeReplaySlabs(
@@ -186,7 +188,11 @@ def prepare_native_replay_slabs(
 
     # Select PP/VPP layers before allocating the packed tensor. The engine
     # supplies CPU routing and metadata, so CP/SP slicing also stays on CPU.
-    local_routing = routed_experts[:, :, list(local_moe_indices), :]
+    local_routing = (
+        tuple(row[:, list(local_moe_indices), :] for row in routed_experts)
+        if isinstance(routed_experts, tuple)
+        else routed_experts[:, :, list(local_moe_indices), :]
+    )
     packed_result = _pack_routing_to_padded_order(local_routing, mb_input)
     if packed_result.skip_replay:
         return packed_result
@@ -200,7 +206,7 @@ def prepare_native_replay_slabs(
     if sequence_parallel:
         packed_routing = _scatter_to_sequence_parallel_region(packed_routing)
     slabs = slice_local_moe_layers(packed_routing, list(range(len(local_moe_indices))))
-    topk = routed_experts.shape[3]
+    topk = routed_experts[0].shape[2]
     for slab in slabs:
         if slab.ndim != 2 or slab.shape[1] != topk:
             raise r3_error(

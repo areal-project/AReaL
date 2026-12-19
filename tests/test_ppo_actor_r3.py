@@ -199,3 +199,33 @@ def test_split_r3_minibatches_real_splitter_preserves_variable_length_rows():
         torch.testing.assert_close(validity, valid[indices], rtol=0, atol=0)
         assert "_r3_row_indices" not in mb
     assert sorted(seen) == [0, 1, 2, 3]
+
+
+def test_ppo_keeps_ragged_routes_until_microbatch(monkeypatch):
+    engine = _FakeR3Engine()
+    engine.stream_microbatches_from_cpu = True
+    actor = PPOActor(PPOActorConfig(), engine)
+    data = [
+        dict(
+            input_ids=torch.ones(1, n, dtype=torch.long),
+            attention_mask=torch.ones(1, n, dtype=torch.bool),
+            loss_mask=torch.ones(1, n),
+            routed_experts=torch.full((1, n, 3, 2), i, dtype=torch.int32),
+            r3_routing_valid=torch.tensor([i == 0]),
+        )
+        for i, n in enumerate([2, 5])
+    ]
+
+    def capture(batch, meta, **kwargs):
+        routes, valid = actor._split_r3_minibatches(
+            batch["routed_experts"],
+            batch["r3_routing_valid"],
+            [{"_r3_row_indices": torch.tensor([[1], [0]])}],
+        )[0]
+        assert [len(row) for row in routes] == [5, 2]
+        assert valid.tolist() == [False, True]
+        for row, item in zip(routes, reversed(data), strict=True):
+            assert row.data_ptr() == item["routed_experts"].data_ptr()
+
+    monkeypatch.setattr(actor, "_ppo_update", capture)
+    actor.ppo_update(data)
