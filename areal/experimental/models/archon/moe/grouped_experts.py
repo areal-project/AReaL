@@ -181,6 +181,59 @@ def _run_experts_fp8_for_loop(
     return out
 
 
+def _run_experts_fp8_grouped(
+    w1: torch.Tensor,
+    w2: torch.Tensor,
+    w3: torch.Tensor,
+    x: torch.Tensor,
+    num_tokens_per_expert: torch.Tensor,
+    *,
+    weight_cache: dict | None = None,
+    weight_version: int = 0,
+) -> torch.Tensor:
+    """Grouped blockwise FP8 SwiGLU experts (no host sync, no per-expert loop).
+
+    ``num_tokens_per_expert`` must be aligned to 128 and ``x`` padded accordingly,
+    i.e. the same contract as ``_run_experts_grouped_mm`` via
+    ``indices_padding_wrapper``.
+
+    Weight quantization is cached across forward calls keyed by ``weight_version``;
+    the engine bumps the version after each optimizer step to invalidate the cache.
+    """
+    from areal.experimental.models.archon.moe.grouped_fp8 import (
+        grouped_fp8_gemm,
+        quantize_act_per_token_128,
+        quantize_weight_128,
+    )
+
+    offs = torch.cumsum(num_tokens_per_expert, dim=0, dtype=torch.int32)
+    x = x.contiguous()
+    a_fp8, a_scale = quantize_act_per_token_128(x)
+
+    use_cache = (
+        weight_cache is not None
+        and weight_cache.get("version") == weight_version
+        and "w1" in weight_cache
+    )
+    if use_cache:
+        w1q = weight_cache["w1"]
+        w2q = weight_cache["w2"]
+        w3q = weight_cache["w3"]
+    else:
+        w1q = quantize_weight_128(w1)
+        w2q = quantize_weight_128(w2)
+        w3q = quantize_weight_128(w3)
+        if weight_cache is not None:
+            weight_cache.clear()
+            weight_cache.update(version=weight_version, w1=w1q, w2=w2q, w3=w3q)
+
+    h1 = grouped_fp8_gemm(a_fp8, a_scale, w1q[0], w1q[1], offs, out_dtype=x.dtype)
+    h3 = grouped_fp8_gemm(a_fp8, a_scale, w3q[0], w3q[1], offs, out_dtype=x.dtype)
+    h = (F.silu(h1) * h3).contiguous()
+    h_fp8, h_scale = quantize_act_per_token_128(h)
+    return grouped_fp8_gemm(h_fp8, h_scale, w2q[0], w2q[1], offs, out_dtype=x.dtype)
+
+
 def _check_grouped_mm_available() -> bool:
     """Check if torch._grouped_mm is available and functional.
 
