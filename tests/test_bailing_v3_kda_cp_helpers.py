@@ -221,3 +221,21 @@ def test_out_norm_sharded_state_dict_uses_replicated_wrapper(monkeypatch):
         {},
     ) in calls
     assert ("default", "decoder.layers.0.self_attention.out_norm.") not in calls
+
+
+def test_kda_decay_params_survive_recursive_bf16_conversion(monkeypatch):
+    kda = _load_kda_attention_module(monkeypatch)
+    attn = kda.KimiDeltaAttention.__new__(kda.KimiDeltaAttention)
+    nn.Module.__init__(attn)
+    x = torch.tensor([1.00031, -3.141592, 0.1])
+    for name in ("A_log", "dt_bias", "weight"):
+        p = nn.Parameter(x.clone())
+        p.grad = x.clone()
+        p.tensor_model_parallel = True
+        setattr(attn, name, p)
+    nn.Sequential(attn).bfloat16()
+    for p in (attn.A_log, attn.dt_bias):
+        assert p.tensor_model_parallel
+        torch.testing.assert_close(p, x, rtol=0, atol=0)
+        torch.testing.assert_close(p.grad, x, rtol=0, atol=0)
+    assert attn.weight.dtype == torch.bfloat16

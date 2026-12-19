@@ -3188,6 +3188,25 @@ class MegatronEngine(TrainEngine):
             optimizer_kwargs["config_overrides"] = qwen4_exp_optimizer_overrides(
                 mcore_opt_config
             )
+        if (
+            self.optimizer_config.lr_scale_patterns
+            and self.optimizer_config.lr_scale != 1.0
+        ):
+            from megatron.core.optimizer import get_standard_config_overrides
+            from megatron.core.optimizer.optimizer_config import ParamKey
+            from megatron.core.optimizer_param_scheduler import ParamGroupOverride
+
+            # Passing explicit overrides replaces MCore's default weight decay rules.
+            overrides = optimizer_kwargs.get("config_overrides")
+            if overrides is None:
+                overrides = get_standard_config_overrides(mcore_opt_config)
+            scale = self.optimizer_config.lr_scale
+            key = ParamKey(name=tuple(self.optimizer_config.lr_scale_patterns))
+            overrides[key] = ParamGroupOverride(
+                max_lr=mcore_opt_config.lr * scale,
+                min_lr=mcore_opt_config.min_lr * scale,
+            )
+            optimizer_kwargs["config_overrides"] = overrides
         if staged_adamw_config is None:
             self.optimizer = get_megatron_optimizer(
                 mcore_opt_config, self.model, **optimizer_kwargs

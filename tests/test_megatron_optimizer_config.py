@@ -456,6 +456,8 @@ def test_dte_records_optimizer_step_lr_before_scheduler_advances() -> None:
             param_groups[1]["lr"] = 1e-6
 
     engine.optimizer = _Optimizer()
+    engine.optimizer_config = OptimizerConfig()
+    engine.mcore_config = MegatronEngineConfig()
     engine.lr_scheduler = _Scheduler()
     engine._dte_runtime_config = SimpleNamespace(enabled=True)
 
@@ -512,3 +514,131 @@ def test_scheduler_rejects_megatron_only_boundaries_before_optimizer_creation(
 
     with pytest.raises(ValueError, match=match):
         engine._create_optimizer(ft_spec)
+
+
+def test_per_token_sft_cp16_router_and_main_gradient_scaling(monkeypatch):
+    """MCore divides both gradient sums by supervised tokens after backward."""
+    from megatron.core.transformer.moe import router
+
+    cp_size = 16
+    coef = 1e-6
+    engine = _make_test_engine(OptimizerConfig())
+    monkeypatch.setattr(
+        megatron_engine_module.mpu, "get_context_parallel_world_size", lambda: cp_size
+    )
+    monkeypatch.setattr(
+        router,
+        "get_moe_metrics_tracker",
+        lambda: SimpleNamespace(record=lambda *a, **kw: None),
+    )
+    monkeypatch.setattr(router.MoEAuxLossAutoScaler, "main_loss_backward_scale", None)
+    moe = SimpleNamespace(
+        config=SimpleNamespace(
+            moe_z_loss_coeff=coef, num_layers=1, mtp_num_layers=None
+        ),
+        training=True,
+        tp_cp_group=SimpleNamespace(size=lambda: cp_size),
+        calculate_per_token_loss=True,
+        is_mtp_layer=False,
+        layer_number=1,
+        tp_dp_cp_group=None,
+    )
+    counts = (0, 7, 25, 18)
+    inputs = []
+    numerators, denominators, targets = [], [], []
+    for i, tokens in enumerate(counts):
+        scores = torch.randn(cp_size, 4 + i, 8, requires_grad=True)
+        ce = torch.randn(tokens, requires_grad=True)
+        inputs.extend([scores, ce])
+        targets.append(ce.sum() + coef * scores.logsumexp(-1).square().sum())
+        for rank in range(cp_size):
+            monkeypatch.setattr(
+                megatron_engine_module.mpu,
+                "get_context_parallel_rank",
+                lambda r=rank: r,
+            )
+            output = router.TopKRouter.apply_z_loss(moe, scores[rank])
+            count = torch.tensor(tokens)
+            term, local_count = engine._build_per_token_loss_output(
+                ce.sum() / max(1, tokens), count, 1.0, token_count=count
+            )
+            # Trigger MCore's auxiliary backward without adding an LM gradient to the router.
+            numerators.append(term + output.sum() * 0)
+            denominators.append(local_count)
+    divisor = sum(denominators)
+    assert divisor.item() == sum(counts)
+    grads = torch.autograd.grad(sum(numerators), inputs)
+    reference = torch.autograd.grad(sum(targets) / sum(counts), inputs)
+    for actual, expected in zip(grads, reference, strict=True):
+        torch.testing.assert_close(actual / divisor, expected, rtol=2e-6, atol=1e-12)
+
+
+@pytest.mark.parametrize("scale", [-1, float("inf"), float("nan")])
+def test_invalid_lr_scale(scale):
+    """Reject invalid multipliers before the distributed setup."""
+    with pytest.raises(ValueError, match="lr_scale"):
+        OptimizerConfig(lr_scale=scale, lr_scale_patterns=["*visual.*"])
+
+
+def test_lr_scale_requires_patterns():
+    """Never silently apply a multiplier to an empty pattern list."""
+    with pytest.raises(ValueError, match="lr_scale_patterns"):
+        OptimizerConfig(lr_scale=0.1)
+    with pytest.raises(ValueError, match="lr_scale_patterns"):
+        OptimizerConfig(lr_scale_patterns=[" "])
+
+
+def test_staged_adamw_lr_scale_preserves_weight_decay(monkeypatch):
+    """Exercise real Megatron grouping for vision, projector and decoder weights."""
+    from megatron.core.optimizer import _get_param_groups
+
+    engine = _make_test_engine(
+        OptimizerConfig(
+            lr=1.5e-5,
+            min_lr_ratio=0.2,
+            lr_scale=0.1,
+            lr_scale_patterns=["*visual.*", "*linear_proj.0.*", "*linear_proj.2.*"],
+        )
+    )
+    engine.mcore_config.cpu_staged_offload = CPUStagedOffloadConfig(enabled=True)
+    module = torch.nn.Module()
+    module.visual = torch.nn.Linear(2, 2)
+    module.linear_proj = torch.nn.Sequential(
+        torch.nn.Linear(2, 2), torch.nn.GELU(), torch.nn.Linear(2, 2)
+    )
+    module.self_attention = torch.nn.Module()
+    module.self_attention.linear_proj = torch.nn.Linear(2, 2)
+    engine.model = [module]
+    monkeypatch.setattr(torch.distributed, "get_world_size", lambda: 1)
+    monkeypatch.setattr(
+        torch.distributed,
+        "all_gather_object",
+        lambda result, obj: result.__setitem__(0, obj),
+    )
+    groups = {}
+
+    def capture(config, model, staged_config, **kwargs):
+        assert config.optimizer == "adam" and config.use_distributed_optimizer
+        assert not config.use_layer_wise_distributed_optimizer
+        for group in _get_param_groups(model, config, kwargs["config_overrides"]):
+            for param in group["params"]:
+                groups[param] = group
+        return object()
+
+    monkeypatch.setattr(
+        megatron_engine_module, "get_megatron_optimizer_with_gpu_staged_adamw", capture
+    )
+    monkeypatch.setattr(
+        megatron_engine_module, "OptimizerParamScheduler", lambda *a, **kw: object()
+    )
+    monkeypatch.setattr(
+        megatron_engine_module, "MegatronCheckpointManager", lambda **kw: object()
+    )
+    engine._create_optimizer(
+        FinetuneSpec(total_train_epochs=1, dataset_size=70, train_batch_size=1)
+    )
+    for name, param in module.named_parameters():
+        scale = 1.0 if name.startswith("self_attention.") else 0.1
+        assert groups[param]["max_lr"] == pytest.approx(1.5e-5 * scale)
+        assert groups[param]["min_lr"] == pytest.approx(3e-6 * scale)
+        assert groups[param]["wd_mult"] == (0.0 if name.endswith(".bias") else 1.0)

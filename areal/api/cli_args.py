@@ -489,11 +489,27 @@ class OptimizerConfig:
     hysteresis: int = field(
         default=2, metadata={"help": "Hysteresis (scaling factor) for loss scaling"}
     )
+    lr_scale: float = field(
+        default=1.0,
+        metadata={"help": "Megatron learning rate multiplier for matching parameters."},
+    )
+    lr_scale_patterns: list[str] = field(
+        default_factory=list,
+        metadata={
+            "help": "Megatron parameter name globs to scale. Empty uses the default schedule."
+        },
+    )
     gradient_clipping: float = field(
         default=1.0, metadata={"help": "Gradient clipping threshold"}
     )
 
     def __post_init__(self) -> None:
+        if not 0 <= self.lr_scale < math.inf:
+            raise ValueError("lr_scale must be finite and nonnegative")
+        if self.lr_scale != 1.0 and not self.lr_scale_patterns:
+            raise ValueError("lr_scale requires lr_scale_patterns")
+        if any(not pattern.strip() for pattern in self.lr_scale_patterns):
+            raise ValueError("lr_scale_patterns cannot contain blank patterns")
         if (
             self.warmup_steps is not None
             and self.warmup_steps_proportion != self.DEFAULT_WARMUP_STEPS_PROPORTION
