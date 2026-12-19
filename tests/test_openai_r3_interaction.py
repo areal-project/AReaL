@@ -316,3 +316,29 @@ def test_serialization_configures_r3_for_cached_missing_route_leaf():
         rtol=0,
         atol=0,
     )
+
+
+@pytest.mark.parametrize("missing", [None, 0, 2])
+def test_compact_concat_routes_match_full_history(missing):
+    full = compact = None
+    for i in range(5):
+        raw = np.full((3 * i + 2, 6), 1 + i, dtype=np.int32)
+        raw[:, :2] = 0
+        response = _response(
+            input_tokens=list(range(3 * i + 1)),
+            output_tokens=[3 * i + 1, 3 * i + 2],
+            routed=None if i == missing else raw,
+        )
+        kwargs = dict(chat_template_type="concat", r3_num_moe_layers=2, r3_topk=2)
+        full = InteractionWithTokenLogpReward(
+            parent=full, model_response=response, **kwargs
+        )
+        compact = InteractionWithTokenLogpReward(parent=compact, **kwargs)
+        compact.set_model_response(response)
+        if i and i != missing:
+            stored = compact.model_response.routed_experts
+            assert len(stored) == 3
+            assert not np.shares_memory(stored, raw)
+        if i == 1:
+            torch.testing.assert_close(compact.to_tensor_dict(), full.to_tensor_dict())
+    torch.testing.assert_close(compact.to_tensor_dict(), full.to_tensor_dict())

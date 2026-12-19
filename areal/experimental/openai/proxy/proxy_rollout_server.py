@@ -162,6 +162,8 @@ _prefix_matcher = None
 # R3 routed_experts shape for server-side tensor export.
 _r3_num_moe_layers: int | None = None
 _r3_topk: int | None = None
+# Long multi-turn exports must not starve session cleanup on the HTTP loop.
+_r3_export_slots = asyncio.Semaphore(2)
 
 # Server address (set at startup)
 _server_host: str = "0.0.0.0"
@@ -1987,12 +1989,21 @@ async def export_trajectories(
         if tensor_reference_group_id is not None
         else None
     )
-    serialized = serialize_interactions(
-        interactions,
-        tensor_store=tensor_store,
-        r3_num_moe_layers=_r3_num_moe_layers,
-        r3_topk=_r3_topk,
-    )
+    if _r3_num_moe_layers is not None:
+        async with _r3_export_slots:
+            serialized = await asyncio.to_thread(
+                serialize_interactions,
+                interactions,
+                tensor_store=tensor_store,
+                r3_num_moe_layers=_r3_num_moe_layers,
+                r3_topk=_r3_topk,
+            )
+    else:
+        serialized = serialize_interactions(interactions, tensor_store=tensor_store)
+    # Export consumes the session before awaiting. Only retirement invalidates it.
+    with _lock:
+        if session_data.processor_cache_group_id in _retired_groups:
+            raise HTTPException(status_code=410, detail="Rollout attempt has ended")
     return ExportTrajectoriesResponse(
         interactions=serialized,
         tensor_reference_group_id=tensor_reference_group_id,

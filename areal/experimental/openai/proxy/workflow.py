@@ -45,8 +45,8 @@ logger = logging.getLogger("OpenAIProxyWorkflow")
 
 _GROUP_FINALIZE_TIMEOUT_SECONDS = 15
 # Recovery requires a positive retirement acknowledgement. Allow all ten
-# 10s POST attempts and their capped exponential backoff (32.5s in total).
-_ATTEMPT_RETIRE_TIMEOUT_SECONDS = 150
+# 30s POST attempts and their capped exponential backoff (32.5s in total).
+_ATTEMPT_RETIRE_TIMEOUT_SECONDS = 360
 
 HARNESS_OUTCOME_METRIC_CODES = frozenset(
     {
@@ -474,6 +474,11 @@ class OpenAIProxyWorkflow(RolloutWorkflow):
                     await post_json_with_retry(
                         http_session,
                         url=f"{self.proxy_addr}/{RL_END_PROCESSOR_CACHE_GROUP_PATHNAME}",
+                        **(
+                            {"total_timeout": 30}
+                            if context.attempt_id is not None
+                            else {}
+                        ),
                         payload=ProcessorCacheGroupRequest(
                             group_id=group_id,
                             discard_sessions=context.group_execution_id is not None,
