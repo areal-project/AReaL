@@ -33,6 +33,8 @@ from collections.abc import Callable
 from contextlib import contextmanager
 from copy import copy
 from dataclasses import dataclass, field
+from importlib.util import find_spec
+from pathlib import Path
 from typing import Any
 
 from areal.engine.awex.frozen_draft import FrozenDraftState, get_draft_model
@@ -65,8 +67,12 @@ from areal.utils.environ import envs  # noqa: E402
 from areal.utils.logging import getLogger  # noqa: E402
 
 logger = getLogger("AwexSGLangPlugin")
+# Both Ling source builds expose the newer multimodal scheduler API.
+_LING_REVISION = "40ed760b140fdd70c9438becbd7f3d14a3f4519f"
+_LING_SOURCE_VERSION = f"0.0.0.dev0+g{_LING_REVISION[:8]}"
+_LING_VERSIONS = ("0.0.0.dev1+g11249fb58", _LING_SOURCE_VERSION)
 SUPPORTED_SGLANG_VERSIONS = (
-    "0.0.0.dev1+g11249fb58",  # Native Ling-3.2-flash build
+    *_LING_VERSIONS,
     "0.5.9",
     "0.5.10.post1",
     "0.5.18.dev10+g85b539146",
@@ -129,9 +135,23 @@ def _retract_memory_idle(scheduler: Any, owner: Any):
                 del target.is_fully_idle
 
 
+def _sglang_version() -> str:
+    """A source overlay can shadow multiple unrelated wheel metadata entries."""
+    spec = find_spec("sglang")
+    if spec and spec.origin:
+        root = Path(spec.origin).resolve().parent.parent
+        revision = root.parent / "REVISION"
+        if root.name == "python" and revision.is_file():
+            sha = revision.read_text().strip()
+            if sha != _LING_REVISION:
+                raise RuntimeError(f"Unsupported SGLang source revision: {sha}")
+            return _LING_SOURCE_VERSION
+    return pkg_version.get_version("sglang")
+
+
 def assert_supported_sglang_version() -> None:
     """Refuse to patch a SGLang build whose internals were not verified."""
-    installed = pkg_version.get_version("sglang")
+    installed = _sglang_version()
     if installed not in SUPPORTED_SGLANG_VERSIONS:
         raise RuntimeError(
             "AWEX colocate patches SGLang internals and was verified against "
@@ -436,10 +456,11 @@ class AwexSchedulerPlugin:
         scheduler.resume_memory_occupation = _resume
         original_flush = getattr(scheduler, "flush_cache", None)
         if callable(original_flush):
+            version = _sglang_version()
             cache_module = (
                 "sglang.srt.managers.mm_schedule"
-                if pkg_version.get_version("sglang") == "0.0.0.dev1+g11249fb58"
-                or pkg_version.is_version_greater_or_equal("sglang", "0.5.20")
+                if version in _LING_VERSIONS
+                or pkg_version.compare_versions(version, "0.5.20") >= 0
                 else "sglang.srt.managers.mm_utils"
             )
 

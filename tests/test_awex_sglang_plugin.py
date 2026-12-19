@@ -36,6 +36,7 @@ def _mock_sglang_embedding_cache(monkeypatch, version, cache):
         if plugin_module.pkg_version.compare_versions(version, "0.5.20") >= 0
         else "sglang.srt.managers.mm_utils"
     )
+    monkeypatch.setattr(plugin_module, "find_spec", lambda _: None)
     monkeypatch.setattr(plugin_module.pkg_version, "get_version", lambda name: version)
     monkeypatch.setitem(
         sys.modules, cache_module, SimpleNamespace(embedding_cache=cache)
@@ -671,6 +672,7 @@ def test_awex_rejects_megatron_without_ddp_flat_buffers():
 def test_supported_sglang_builds_are_accepted(monkeypatch, installed):
     import areal.engine.awex.plugins.sglang_plugin as plugin
 
+    monkeypatch.setattr(plugin, "find_spec", lambda _: None)
     monkeypatch.setattr(plugin.pkg_version, "get_version", lambda name: installed)
     plugin.assert_supported_sglang_version()
 
@@ -678,6 +680,7 @@ def test_supported_sglang_builds_are_accepted(monkeypatch, installed):
 def test_unverified_sglang_build_is_rejected(monkeypatch):
     import areal.engine.awex.plugins.sglang_plugin as plugin
 
+    monkeypatch.setattr(plugin, "find_spec", lambda _: None)
     monkeypatch.setattr(plugin.pkg_version, "get_version", lambda name: "0.5.19.dev126")
     with pytest.raises(RuntimeError, match="Re-check Scheduler"):
         plugin.assert_supported_sglang_version()
