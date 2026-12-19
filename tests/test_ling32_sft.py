@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import json
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -8,7 +9,8 @@ import torch
 from PIL import Image
 
 from examples.vlm.ling32_flash.prepare_sft import normalize_image_tokens, split_rows
-from examples.vlm.ling32_flash.sft_data import load_sft_dataset
+
+from areal.dataset.sft_data import load_sft_dataset
 
 
 def test_image_normalization_preserves_text_and_image_boundaries():
@@ -180,7 +182,7 @@ def test_sft_converter_excludes_ambiguous_images_and_keeps_provenance(
 
 
 def test_openai_image_order_and_tool_arguments(tmp_path):
-    from examples.vlm.ling32_flash.prepare_messages_sft import normalize_messages
+    from areal.dataset.sft_messages import normalize_messages
 
     record = {
         "messages": [
@@ -222,7 +224,7 @@ def test_openai_image_order_and_tool_arguments(tmp_path):
 
 
 def test_openai_rejects_remote_images_by_default(tmp_path):
-    from examples.vlm.ling32_flash.prepare_messages_sft import normalize_messages
+    from areal.dataset.sft_messages import normalize_messages
 
     image = {"type": "image_url", "image_url": {"url": "https://example.org/x.png"}}
     record = {
@@ -258,15 +260,19 @@ def test_text_only_row_preserves_mixed_batch_image_alignment():
 def test_messages_mask_uses_assistant_indices_and_skips_whole_long_rows(
     tmp_path, monkeypatch
 ):
-    from examples.vlm.ling32_flash import prepare_messages_sft as converter
+    from areal.dataset import sft_messages as converter
 
-    processor = SimpleNamespace(image_token_id=999)
+    tokenizer = SimpleNamespace(image_token_id=999)
     monkeypatch.setattr(
-        converter, "load_hf_processor_and_tokenizer", lambda _: (processor, object())
+        converter.AutoImageProcessor, "from_pretrained", lambda *a, **kw: object()
     )
+    monkeypatch.setattr(converter, "load_hf_tokenizer", lambda _: tokenizer)
     monkeypatch.setattr(converter, "_patch_chat_template_for_training", lambda _: None)
 
-    def tokenize(messages, tokenizer, *, tools, split_mode, error_indices):
+    def tokenize(
+        messages, tokenizer, *, tools, split_mode, error_indices, mask_generation_prompt
+    ):
+        assert mask_generation_prompt
         assert split_mode == "trajectory" and error_indices == {0}
         assert tools == []
         n = len(messages[-1]["content"])
@@ -293,3 +299,127 @@ def test_messages_mask_uses_assistant_indices_and_skips_whole_long_rows(
     path.write_text('\n{"messages":[]}')
     with pytest.raises(ValueError, match="messages.jsonl:2"):
         list(converter.read_rows(path, "model", 2, False))
+
+
+def test_message_media_and_supervision_aliases(tmp_path):
+    from areal.dataset.sft_messages import normalize_messages
+
+    image = tmp_path / "copy.png"
+    image.touch()
+    record = dict(
+        multi_modal_sources=["copy.png"],
+        messages=[
+            dict(role="assistant", content="context", learnable=False),
+            dict(
+                role="tool",
+                content=[
+                    dict(type="image", value=dict(url="original/copy.png")),
+                    dict(type="text", value="tool output"),
+                ],
+            ),
+            dict(role="assistant", content="answer", learnable=True),
+        ],
+    )
+    messages, images = normalize_messages(record, tmp_path, False)
+    assert images == [{"type": "image", "image": str(image)}]
+    assert messages[1]["content"][1] == dict(type="text", text="tool output")
+    assert messages[0]["weight"] == 0 and messages[-1]["weight"] == 1
+    assert "weight" not in record["messages"][0]
+    record["multi_modal_sources"] = ["other.png"]
+    with pytest.raises(ValueError, match="order"):
+        normalize_messages(record, tmp_path, False)
+    record["multi_modal_sources"] = []
+    _, images = normalize_messages(
+        record, tmp_path, False, [(Path("original"), tmp_path)]
+    )
+    assert images[0]["image"] == str(image)
+    record["messages"][0]["weight"] = 1
+    with pytest.raises(ValueError, match="conflicting"):
+        normalize_messages(record, tmp_path, False)
+
+
+@pytest.mark.parametrize("reasoning", ["", "why"])
+def test_prompt_mask_uses_only_learned_turns(reasoning):
+    from areal.dataset.swe_sft.tokenization import _tokenize_and_mask
+
+    class Tokenizer:
+        chat_template = (
+            "enable_thinking preserve_thinking {% generation %}{% endgeneration %}"
+        )
+
+        def encode(self, text, **kwargs):
+            return list(text.encode())
+
+        def apply_chat_template(self, messages, *, tokenize, enable_thinking, **kwargs):
+            assert enable_thinking == bool(reasoning)
+            header = "assistant:"
+            prefix = "<think>" if enable_thinking else "<think></think>"
+            if not tokenize:
+                return "context" + (
+                    header + prefix if kwargs["add_generation_prompt"] else ""
+                )
+            ids = []
+            mask = []
+            for msg in messages:
+                body = (
+                    "<think>"
+                    + msg["reasoning_content"]
+                    + "</think>"
+                    + msg["content"]
+                    + "!"
+                )
+                ids.extend((header + body).encode())
+                mask.extend([0] * len(header) + [1] * len(body))
+            return dict(input_ids=ids, assistant_masks=mask)
+
+    messages = [
+        dict(role="assistant", reasoning_content="ignored", content="past"),
+        dict(role="assistant", reasoning_content=reasoning, content="answer"),
+        dict(role="assistant", reasoning_content="", content="last"),
+    ]
+    ids, mask = _tokenize_and_mask(
+        messages,
+        Tokenizer(),
+        split_mode="trajectory",
+        error_indices={0},
+        mask_generation_prompt=True,
+    )
+    targets = bytes(i for i, m in zip(ids, mask, strict=True) if m).decode()
+    assert targets == (
+        "why</think>answer!</think>last!" if reasoning else "answer!last!"
+    )
+
+
+@pytest.mark.parametrize("valid", [False, True])
+def test_sft_loss_with_denominator_epsilon(monkeypatch, valid):
+    from areal.trainer.sft import lm_engine
+
+    monkeypatch.setattr(lm_engine.stats_tracker, "denominator", lambda **kw: None)
+    monkeypatch.setattr(lm_engine.stats_tracker, "stat", lambda **kw: None)
+    logp = torch.tensor([-3.0, -7.0], requires_grad=True)
+    loss = lm_engine.compute_packed_sft_loss(
+        logp,
+        torch.zeros_like(logp),
+        {"cu_seqlens": torch.tensor([0, 2]), "loss_mask": torch.tensor([valid, False])},
+    )
+    scale = 1.0 / (1.0 + 1e-5) if valid else 0.0
+    assert loss.item() == pytest.approx(3.0 * scale)
+    loss.backward()
+    assert logp.grad.tolist() == pytest.approx([-scale, 0.0])
+
+
+def test_tool_calls_and_assistant_text_blocks(tmp_path):
+    from areal.dataset.sft_messages import normalize_messages
+
+    call = dict(name="search", arguments='{"q":"test"}')
+    msg = dict(
+        role="assistant",
+        content=[dict(type="text", value="a"), dict(type="text", text="b")],
+        tool_calls=[call],
+    )
+    messages, _ = normalize_messages(dict(messages=[msg]), tmp_path, False)
+    assert messages[0]["content"] == "ab"
+    assert messages[0]["tool_calls"][0]["arguments"] == {"q": "test"}
+    call["arguments"] = "bad"
+    with pytest.raises(ValueError, match="Tool arguments"):
+        normalize_messages(dict(messages=[msg]), tmp_path, False)

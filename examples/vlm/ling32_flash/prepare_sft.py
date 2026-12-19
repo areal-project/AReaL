@@ -15,9 +15,8 @@ import torch
 from datasets import Dataset, DatasetDict
 from PIL.Image import Image
 
-from examples.vlm.ling32_flash.sft_data import SFT_FEATURES, save_sft_dataset
-
 from areal.dataset.geometry3k import get_geometry3k_rl_dataset
+from areal.dataset.sft_data import SFT_FEATURES, save_sft_dataset
 from areal.utils import logging
 from areal.utils.hf_utils import load_hf_processor_and_tokenizer
 

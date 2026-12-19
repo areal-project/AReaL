@@ -1,0 +1,149 @@
+# SPDX-License-Identifier: Apache-2.0
+from types import SimpleNamespace
+
+import pytest
+import torch
+from datasets import Dataset
+
+from areal.dataset.packed_sft import (
+    PackIndexDataset,
+    packed_sft_microbatches,
+    plan_packs,
+)
+from areal.utils.data import (
+    align_mb_list_sequences,
+    collate_samples_to_list,
+    concat_batch,
+)
+
+
+def test_full_batches_keep_each_row_once(tmp_path):
+    rows = [[1, 2, 3], [4, 5], [6, 7], [8, 9, 10], [11, 12]]
+    Dataset.from_dict(
+        dict(input_ids=rows, loss_mask=[[0] + [1] * (len(r) - 1) for r in rows])
+    ).save_to_disk(str(tmp_path))
+    ds = PackIndexDataset(str(tmp_path), 16, 4, 2)
+    assert len(ds) == 2
+    batch, _ = concat_batch(collate_samples_to_list([ds[0], ds[1]]))
+    assert batch["sft_row_lengths"][batch["attention_mask"].bool()].sum() == 12
+    batches, groups = packed_sft_microbatches(
+        batch, str(tmp_path), SimpleNamespace(max_tokens_per_mb=16), 4
+    )
+    assert sorted(groups[0] + groups[1]) == list(range(len(rows)))
+    align_mb_list_sequences(batches, seq_align_to=4, pack_align_to=8)
+    for mb in batches.padded_mbs:
+        assert len(mb["input_ids"]) % 8 == 0
+        for a, b in zip(mb["cu_seqlens"][:-1], mb["cu_seqlens"][1:], strict=True):
+            assert not mb["input_token_loss_mask"][a]
+            assert not mb["loss_mask"][b - 1]
+            assert torch.equal(
+                mb["loss_mask"][a:b], mb["input_token_loss_mask"][a:b].roll(-1)
+            )
+
+
+def test_no_silent_truncation():
+    with pytest.raises(ValueError):
+        plan_packs([3, 17], 16, 4, 1)
+    with pytest.raises(ValueError):
+        plan_packs([3], 16, 4, 2)
+
+
+def test_cp_vision_selects_whole_images_and_backpropagates():
+    from areal.models.mcore.ling_vision import local_image_features
+
+    pixels = torch.arange(24, dtype=torch.float32).reshape(-1, 1).requires_grad_()
+    grid = torch.tensor([[1, 2, 4], [1, 2, 4], [1, 2, 4]])
+    mask = torch.tensor([0, 1, 1, 0, 1, 1, 0, 1, 1, 0], dtype=torch.bool)
+
+    def encode(x, g):
+        assert len(g) == 2
+        return x.view(-1, 4).sum(1, keepdim=True)
+
+    where, features = local_image_features(
+        encode, pixels, grid, 2, mask, torch.tensor([0, 2, 7, 9])
+    )
+    assert where.tolist() == [1, 2]
+    assert features.flatten().tolist() == [22, 70]
+    features.sum().backward()
+    assert pixels.grad.view(-1, 4).sum(1).tolist() == [0, 4, 0, 0, 4, 0]
+
+
+def test_windowed_pack_stream_resume(tmp_path):
+    rows = [[1] * n for n in [4, 3, 6, 2, 5]]
+    Dataset.from_dict(dict(input_ids=rows)).save_to_disk(str(tmp_path))
+    ds = PackIndexDataset(
+        str(tmp_path), 8, 2, 2, window_size=4, batches_per_epoch=1, seed=12345
+    )
+    # First permutation [0,4,3,1,2], second [2,1,3,0,4]. Windows span passes.
+    assert ds.packs == [[4, 3], [0, 1]]
+    ds.set_epoch(1)
+    second = ds.packs
+    assert second == [[2, 3], [2]]
+    ds.set_epoch(0)
+    assert ds.packs == [[4, 3], [0, 1]]
+    ds.set_epoch(1)
+    assert ds.packs == second
+    ds.set_epoch(4)
+    fourth = ds.packs
+    ds.set_epoch(0)
+    for i in range(1, 5):
+        ds.set_epoch(i)
+    assert ds.packs == fourth
+
+
+def test_fixed_windows_shuffle_packs_not_rows(tmp_path):
+    Dataset.from_dict(dict(input_ids=[[i] * 5 for i in range(5)])).save_to_disk(
+        str(tmp_path)
+    )
+    ds = PackIndexDataset(
+        str(tmp_path),
+        8,
+        4,
+        3,
+        window_size=4,
+        batches_per_epoch=2,
+        fixed_pack_token_budget=8,
+        seed=12345,
+    )
+    # Initial shuffle is [0,4,3,1,2]. Equal lengths pop from the right.
+    # The partial window is sealed, then the next pass uses [1,2,3,0,4].
+    assert ds.packs == [[1], [3], [4], [0], [2], [3]]
+    ds.set_epoch(1)
+    assert ds.packs[:4] == [[4], [0], [1], [2]]
+    ds.set_epoch(8)
+    resumed = ds.packs
+    ds.set_epoch(0)
+    for epoch in range(1, 9):
+        ds.set_epoch(epoch)
+    assert ds.packs == resumed
+
+
+def test_fixed_pack_padding_budget(tmp_path):
+    Dataset.from_dict(dict(input_ids=[[1] * 5, [2] * 3, [3] * 2])).save_to_disk(
+        str(tmp_path)
+    )
+    opts = dict(window_size=8, batches_per_epoch=1, fixed_pack_token_budget=8)
+    with pytest.raises(ValueError, match="12 aligned tokens"):
+        PackIndexDataset(str(tmp_path), 8, 4, 2, **opts)
+    ds = PackIndexDataset(str(tmp_path), 12, 4, 2, **opts)
+    assert ds.packs == [[0, 1], [2]]
+    with pytest.raises(ValueError, match="fit"):
+        PackIndexDataset(
+            str(tmp_path), 12, 4, 2, **{**opts, "fixed_pack_token_budget": 4}
+        )
+
+
+def test_implicit_epoch_size_matches_explicit_across_wraparound(tmp_path):
+    Dataset.from_dict(dict(input_ids=[[i] * 5 for i in range(5)])).save_to_disk(
+        str(tmp_path)
+    )
+    opts = dict(window_size=4, fixed_pack_token_budget=8, seed=12345)
+    implicit = PackIndexDataset(str(tmp_path), 8, 4, 3, **opts)
+    explicit = PackIndexDataset(str(tmp_path), 8, 4, 3, batches_per_epoch=2, **opts)
+    assert len(implicit) == 6
+    for epoch in (0, 1, 9, 2):
+        implicit.set_epoch(epoch)
+        explicit.set_epoch(epoch)
+        assert implicit.packs == explicit.packs
+    with pytest.raises(ValueError, match="positive"):
+        PackIndexDataset(str(tmp_path), 8, 4, 3, batches_per_epoch=0, **opts)

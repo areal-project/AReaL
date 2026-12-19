@@ -4287,9 +4287,12 @@ class _DatasetConfig:
         default="train",
         metadata={"help": "Dataset split to use, e.g., 'train', 'test'."},
     )
-    path: str | None = field(
+    # OmegaConf does not support a union of a scalar and a list. Validate below.
+    path: Any = field(
         default=None,
-        metadata={"help": "Path to one dataset. Mutually exclusive with sources."},
+        metadata={
+            "help": "Dataset path or ordered list of SFT JSONL paths. Mutually exclusive with sources."
+        },
     )
     type: str | None = field(
         default=None,
@@ -4371,6 +4374,20 @@ class _DatasetConfig:
     )
 
     def __post_init__(self) -> None:
+        if isinstance(self.path, list):
+            if (
+                self.type != "sft"
+                or not self.path
+                or not all(
+                    isinstance(path, str) and path.lower().endswith(".jsonl")
+                    for path in self.path
+                )
+            ):
+                raise ValueError(
+                    "A path list requires type=sft and nonempty JSONL paths"
+                )
+        elif self.path is not None and not isinstance(self.path, str):
+            raise ValueError("Dataset path must be a string or an SFT JSONL list")
         if self.mixture_sampling_policy not in ("proportional", "uniform"):
             raise ValueError(
                 "mixture_sampling_policy must be 'proportional' or 'uniform', "

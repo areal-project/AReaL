@@ -217,6 +217,51 @@ class LingVLGPTModel(GPTModel):
         positions, _ = self.get_rope_index(
             input_ids, types, image_grid_thw, video_grid_thw
         )
+        if (
+            packed_seq_params is not None
+            and video_grid_thw is None
+            and getattr(self.config, "context_parallel_size", 1) > 1
+            and getattr(self.config, "tensor_model_parallel_size", 1) == 1
+        ):
+            from areal.models.mcore.ling_vision import local_image_features
+
+            # Avoid materializing a [rows, max_row_length, hidden] activation
+            # for a 256K pack. mRoPE angles still use global positions.
+            cu = packed_seq_params.cu_seqlens_q
+            valid = (
+                torch.arange(input_ids.size(1), device=input_ids.device)
+                < cu.diff()[:, None]
+            )
+            packed = input_ids[valid]
+            positions = positions.permute(1, 2, 0)[valid].T.unsqueeze(1)
+            local = split_packed_seqs_for_context_parallel(
+                torch.arange(packed.numel(), device=packed.device), cu
+            )
+            ids = packed[local].unsqueeze(0)
+            hidden = None
+            if self.pre_process:
+                hidden = self.embedding(ids, positions[0][:, local])
+                if pixel_values is not None:
+                    where, features = local_image_features(
+                        self._vision_features,
+                        pixel_values,
+                        image_grid_thw,
+                        self._vl_config.vision_config.spatial_merge_size,
+                        image_mask[valid],
+                        local,
+                    )
+                    if features is not None:
+                        hidden = hidden.index_copy(
+                            0, where, features.to(hidden.dtype).unsqueeze(1)
+                        )
+            return super().forward(
+                ids,
+                positions,
+                None,
+                decoder_input=hidden,
+                packed_seq_params=packed_seq_params,
+                **kwargs,
+            )
         decoder_input = None
         if self.pre_process:
             hidden = self.embedding(input_ids, positions[0])

@@ -261,6 +261,30 @@ def get_custom_dataset(
             tokenizer=tokenizer,
             processor=processor,
         )
+    if (
+        dataset_config is not None
+        and dataset_config.type == "sft"
+        and (
+            isinstance(dataset_config.path, list)
+            or (
+                isinstance(dataset_config.path, str)
+                and dataset_config.path.lower().endswith(".jsonl")
+                and not _SWE_PATH_PATTERN.search(dataset_config.path.lower())
+                and not any(
+                    name in dataset_config.path
+                    for name in ("gsm8k", "clevr_count_70k", "geometry3k")
+                )
+            )
+        )
+    ):
+        from areal.dataset.sft_data import load_message_dataset
+
+        return load_message_dataset(
+            dataset_config.path,
+            model=getattr(tokenizer, "name_or_path", ""),
+            options={**(dataset_config.dataset_kwargs or {}), **kwargs},
+            max_length=dataset_config.max_length,
+        )
     if dataset_config is not None and (
         not isinstance(dataset_config.path, str)
         or not dataset_config.path.strip()
