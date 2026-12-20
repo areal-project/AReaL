@@ -5,10 +5,13 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import math
+import os
 import re
 import uuid
 from collections.abc import Mapping
+from pathlib import Path
 from types import ModuleType
 from typing import TYPE_CHECKING, Any
 
@@ -52,12 +55,71 @@ def load_daytona_v2() -> ModuleType:
     return daytona_v2
 
 
+def _hash_file_contents(path: Path, hasher: Any) -> None:
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1 << 20), b""):
+            hasher.update(chunk)
+
+
+def _hash_local_source(path: Path, kind: str) -> str:
+    """Hash a builder local source by path and current contents."""
+    hasher = hashlib.sha256()
+    hasher.update(kind.encode())
+    hasher.update(b"\0")
+    hasher.update(os.fsencode(path))
+    hasher.update(b"\0")
+    if kind == "file" or path.is_file():
+        target = path.resolve()
+        hasher.update(b"F")
+        _hash_file_contents(target, hasher)
+        return hasher.hexdigest()
+
+    root = path.resolve()
+    hasher.update(b"D")
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        dirnames.sort()
+        relative_dir = Path(dirpath).relative_to(root).as_posix()
+        hasher.update(relative_dir.encode())
+        hasher.update(b"\0")
+        for name in sorted(filenames):
+            file_path = Path(dirpath) / name
+            relative = name if relative_dir == "." else f"{relative_dir}/{name}"
+            hasher.update(relative.encode())
+            hasher.update(b"\0")
+            if file_path.is_symlink():
+                hasher.update(b"L")
+                hasher.update(os.fsencode(os.readlink(file_path)))
+            elif file_path.is_file():
+                hasher.update(b"F")
+                _hash_file_contents(file_path, hasher)
+            hasher.update(b"\0")
+    return hasher.hexdigest()
+
+
+def _builder_cache_source(image: ImageBuilder) -> str:
+    """Dockerfile plus local context paths and content hashes.
+
+    v2 renders index-based COPY sources (``.daytona-context/<n>``), so distinct
+    local files or directories can share a Dockerfile. Hash the recorded local
+    sources so those builders do not collide in ``_IMAGE_IDS``.
+    """
+    dockerfile = image.to_dockerfile()
+    sources = getattr(image, "_local_sources", ())
+    if not sources:
+        return dockerfile
+    fingerprints = [
+        f"{source.kind}:{source.path}:{_hash_local_source(Path(source.path), source.kind)}"
+        for source in sources
+    ]
+    return dockerfile + "\n" + "\n".join(fingerprints)
+
+
 def _cache_key(
     image: str | ImageBuilder, region: str | None
 ) -> tuple[str, str, str | None]:
     if isinstance(image, str):
         return ("registry", image, region)
-    return ("build", image.to_dockerfile(), region)
+    return ("build", _builder_cache_source(image), region)
 
 
 async def aresolve_image(

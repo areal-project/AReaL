@@ -14,7 +14,13 @@ from tools.daytona_python_tool import DaytonaPythonTool
 
 
 def _has_daytona_sdk() -> bool:
-    return importlib.util.find_spec("daytona") is not None
+    # daytona 0.x is still importable as ``daytona`` but has no v2 API.
+    if importlib.util.find_spec("daytona") is None:
+        return False
+    try:
+        return importlib.util.find_spec("daytona.v2") is not None
+    except ModuleNotFoundError:
+        return False
 
 
 def _has_daytona_credentials() -> bool:

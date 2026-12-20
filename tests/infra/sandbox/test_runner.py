@@ -18,7 +18,14 @@ from areal.infra.sandbox import DaytonaRunner, DaytonaRunResult
 
 
 def _has_daytona_sdk() -> bool:
-    return importlib.util.find_spec("daytona") is not None
+    # daytona 0.x is still a top-level package (CI images pin 0.169.0) but has
+    # no v2 API. Require daytona.v2 so those environments skip instead of failing.
+    if importlib.util.find_spec("daytona") is None:
+        return False
+    try:
+        return importlib.util.find_spec("daytona.v2") is not None
+    except ModuleNotFoundError:
+        return False
 
 
 def _has_daytona_credentials() -> bool:
@@ -170,6 +177,112 @@ def test_runner_builds_image_builder_and_waits_until_ready(fake_daytona):
     assert fake_daytona.images.gets[0][0] == "img_built1"
     assert fake_daytona.images.gets[0][1]["wait"] == "ready"
     assert fake_daytona.create_calls[0][0] == "img_built1"
+
+
+def test_has_daytona_sdk_requires_v2_api(monkeypatch):
+    real_find_spec = importlib.util.find_spec
+
+    def find_spec_without_v2(name, *args, **kwargs):
+        if name == "daytona.v2":
+            return None
+        return real_find_spec(name, *args, **kwargs)
+
+    monkeypatch.setattr(importlib.util, "find_spec", find_spec_without_v2)
+
+    assert _has_daytona_sdk() is False
+
+
+@requires_daytona_sdk
+def test_runner_rebuilds_image_when_local_dir_contents_differ(fake_daytona, tmp_path):
+    from daytona.v2 import ImageBuilder
+
+    from tests.infra.sandbox.daytona_fakes import interpreter_result
+
+    first_dir = tmp_path / "first"
+    second_dir = tmp_path / "second"
+    first_dir.mkdir()
+    second_dir.mkdir()
+    (first_dir / "app.py").write_text("print(1)\n")
+    (second_dir / "app.py").write_text("print(2)\n")
+    first = ImageBuilder.from_registry("python:3.12").add_local_dir(first_dir, "/app")
+    second = ImageBuilder.from_registry("python:3.12").add_local_dir(second_dir, "/app")
+    assert first.to_dockerfile() == second.to_dockerfile()
+
+    fake_daytona.results.extend([interpreter_result(), interpreter_result()])
+    with DaytonaRunner(image=first) as runner:
+        runner.run("pass")
+    with DaytonaRunner(image=second) as runner:
+        runner.run("pass")
+
+    assert len(fake_daytona.images.builds) == 2
+    assert [call[0] for call in fake_daytona.create_calls] == [
+        "img_built1",
+        "img_built2",
+    ]
+
+
+@requires_daytona_sdk
+def test_runner_rebuilds_image_when_local_file_contents_change(fake_daytona, tmp_path):
+    from daytona.v2 import ImageBuilder
+
+    from tests.infra.sandbox.daytona_fakes import interpreter_result
+
+    source = tmp_path / "data.txt"
+    source.write_text("one\n")
+    builder = ImageBuilder.from_registry("python:3.12").add_local_file(
+        source, "/app/data.txt"
+    )
+
+    fake_daytona.results.extend(
+        [interpreter_result(), interpreter_result(), interpreter_result()]
+    )
+    with DaytonaRunner(image=builder) as runner:
+        runner.run("pass")
+    with DaytonaRunner(image=builder) as runner:
+        runner.run("pass")
+
+    source.write_text("two\n")
+    rebuilt = ImageBuilder.from_registry("python:3.12").add_local_file(
+        source, "/app/data.txt"
+    )
+    with DaytonaRunner(image=rebuilt) as runner:
+        runner.run("pass")
+
+    assert len(fake_daytona.images.builds) == 2
+    assert [call[0] for call in fake_daytona.create_calls] == [
+        "img_built1",
+        "img_built1",
+        "img_built2",
+    ]
+
+
+@requires_daytona_sdk
+def test_runner_rebuilds_image_when_requirements_files_differ(fake_daytona, tmp_path):
+    from daytona.v2 import ImageBuilder
+
+    from tests.infra.sandbox.daytona_fakes import interpreter_result
+
+    first_req = tmp_path / "a" / "requirements.txt"
+    second_req = tmp_path / "b" / "requirements.txt"
+    first_req.parent.mkdir()
+    second_req.parent.mkdir()
+    first_req.write_text("numpy\n")
+    second_req.write_text("pandas\n")
+    first = ImageBuilder.from_registry("python:3.12").pip_install_from_requirements(
+        first_req
+    )
+    second = ImageBuilder.from_registry("python:3.12").pip_install_from_requirements(
+        second_req
+    )
+    assert first.to_dockerfile() == second.to_dockerfile()
+
+    fake_daytona.results.extend([interpreter_result(), interpreter_result()])
+    with DaytonaRunner(image=first) as runner:
+        runner.run("pass")
+    with DaytonaRunner(image=second) as runner:
+        runner.run("pass")
+
+    assert len(fake_daytona.images.builds) == 2
 
 
 @requires_daytona_sdk

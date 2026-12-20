@@ -11,10 +11,17 @@ from tool_manager import ToolManager
 from tools import ToolCallStatus
 
 
+def _has_daytona_v2_sdk() -> bool:
+    if importlib.util.find_spec("daytona") is None:
+        return False
+    try:
+        return importlib.util.find_spec("daytona.v2") is not None
+    except ModuleNotFoundError:
+        return False
+
+
 def _has_daytona_credentials() -> bool:
-    return importlib.util.find_spec("daytona") is not None and bool(
-        os.environ.get("DAYTONA_API_KEY")
-    )
+    return _has_daytona_v2_sdk() and bool(os.environ.get("DAYTONA_API_KEY"))
 
 
 @pytest.mark.integration
