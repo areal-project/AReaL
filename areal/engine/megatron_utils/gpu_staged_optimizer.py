@@ -929,6 +929,34 @@ def bind_gpu_staged_adamw(optimizer: Any) -> int:
     return bound
 
 
+def _align_staged_param_indices(optimizer: Any) -> None:
+    """Map model parameters to their actual shard positions for MCore save/load."""
+    index = getattr(optimizer, "model_param_group_index_map", None)
+    if not index:
+        return
+    # MCore 0.19 indexes parameters in gradient-buffer order, then places FP32
+    # shards first in each optimizer group. Mixed groups can silently swap even
+    # equal-sized Adam states. Match the final shards by identity, not shape.
+    for group_idx, (group, fp32, low, fp32_shards, low_shards) in enumerate(
+        zip(
+            optimizer.optimizer.param_groups,
+            optimizer.model_fp32_groups,
+            optimizer.model_float16_groups,
+            optimizer.shard_fp32_groups,
+            optimizer.shard_float16_groups,
+            strict=True,
+        )
+    ):
+        if not fp32 or not low:
+            continue
+        positions = {id(shard): i for i, shard in enumerate(group["params"])}
+        if len(positions) != len(fp32) + len(low):
+            raise RuntimeError("Unexpected mixed-precision AdamW shard count")
+        for params, shards in ((fp32, fp32_shards), (low, low_shards)):
+            for param, shard in zip(params, shards, strict=True):
+                index[param] = (group_idx, positions[id(shard)])
+
+
 def _replace_metadata_optimizers_with_staged_adamw(
     optimizer: Any,
     mcore_config: Any,
@@ -961,6 +989,7 @@ def _replace_metadata_optimizers_with_staged_adamw(
             exp_avg_sq_dtype=mcore_config.exp_avg_sq_dtype,
         )
         megatron_optimizer.optimizer = staged
+        _align_staged_param_indices(megatron_optimizer)
         replaced += 1
     return replaced
 

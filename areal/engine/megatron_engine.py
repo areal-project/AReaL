@@ -106,6 +106,7 @@ from areal.engine.megatron_utils.megatron import (
     remove_padding,
 )
 from areal.engine.megatron_utils.megatron_lora import get_vllm_lora_target_modules
+from areal.engine.megatron_utils.optimizer_chain import iter_megatron_optimizer_leaves
 from areal.engine.megatron_utils.packed_context_parallel import (
     _VLM_FORWARD_KEYS,
     _is_multi_modal_payload_key,
@@ -3195,6 +3196,13 @@ class MegatronEngine(TrainEngine):
             self.optimizer = get_megatron_optimizer_with_gpu_staged_adamw(
                 mcore_opt_config, self.model, staged_adamw_config, **optimizer_kwargs
             )
+
+            # Check local checkpoint layout before an expensive rollout.
+            for leaf in iter_megatron_optimizer_leaves(self.optimizer):
+                if getattr(leaf, "is_stub_optimizer", False) or leaf.optimizer is None:
+                    continue
+                leaf.sharded_param_state_dp_reshardable({})
+
         if mcore_opt_config.optimizer_cpu_offload:
             from areal.engine.megatron_utils.hybrid_optimizer import (
                 install_hybrid_optimizer_checkpoint_compat,
