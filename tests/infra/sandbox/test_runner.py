@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import importlib.util
 import os
 from types import SimpleNamespace
@@ -341,6 +342,36 @@ def test_runner_deletes_sandbox_that_fails_to_start(fake_daytona):
 
     assert fake_daytona.created[0].deleted
     assert fake_daytona.deleted == []
+
+
+@requires_daytona_sdk
+@pytest.mark.asyncio
+async def test_acreate_sandbox_deletes_sandbox_when_wait_is_cancelled(fake_daytona):
+    fake_daytona.hang_on_wait = True
+    task = asyncio.create_task(
+        sdk_module.acreate_sandbox(
+            fake_daytona,
+            image=None,
+            resources=None,
+            env=None,
+            labels=None,
+            network_block_all=False,
+            lifetime_seconds=60,
+            persistent=False,
+            region=None,
+            create_timeout=5,
+        )
+    )
+
+    while not fake_daytona.created:
+        await asyncio.sleep(0)
+    await fake_daytona.created[0].wait_started.wait()
+    task.cancel()
+
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    assert fake_daytona.created[0].deleted
 
 
 @pytest.mark.integration

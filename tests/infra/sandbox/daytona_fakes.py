@@ -98,6 +98,8 @@ class FakeSandbox:
         self.run_calls: list[tuple[str, dict[str, Any]]] = []
         self.wait_calls: list[dict[str, Any]] = []
         self.wait_error: BaseException | None = None
+        self.wait_started = asyncio.Event()
+        self.hang_on_wait = False
         self.deleted = False
 
     async def run_code(self, code: str, /, **kwargs: Any) -> sdk.InterpreterResult:
@@ -111,6 +113,9 @@ class FakeSandbox:
     async def wait(self, **kwargs: Any) -> FakeSandbox:
         _bind("sandbox", "wait", **kwargs)
         self.wait_calls.append(kwargs)
+        self.wait_started.set()
+        if self.hang_on_wait:
+            await asyncio.Future()
         if self.wait_error is not None:
             raise self.wait_error
         return self
@@ -130,6 +135,7 @@ class FakeV2Client:
         self.sandboxes: dict[str, FakeSandbox] = {}
         self.created: list[FakeSandbox] = []
         self.wait_error: BaseException | None = None
+        self.hang_on_wait = False
 
     async def create(self, image: str | None = None, /, **kwargs: Any) -> FakeSandbox:
         _bind("client", "create", image, **kwargs)
@@ -138,6 +144,7 @@ class FakeV2Client:
             raise self.create_errors.pop(0)
         sandbox = FakeSandbox(f"sbx_fake{len(self.sandboxes) + 1}", self.results)
         sandbox.wait_error = self.wait_error
+        sandbox.hang_on_wait = self.hang_on_wait
         self.sandboxes[sandbox.id] = sandbox
         self.created.append(sandbox)
         return sandbox

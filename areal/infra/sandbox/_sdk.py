@@ -30,6 +30,9 @@ DEFAULT_CONNECTION_POOL_MAXSIZE = 1024
 
 _CREATE_ATTEMPTS = 3
 _CREATE_RETRY_MAX_DELAY_SECONDS = 10.0
+# Cleanup after a cancelled start wait must finish even though the caller is
+# already cancelled; bound it so a stuck delete cannot hang the waiter.
+_CANCELLED_DELETE_TIMEOUT_SECONDS = 10.0
 _ANSI_ESCAPE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
 _IPYTHON_RULE = re.compile(r"-{10,}")
 _IPYTHON_HEADER = re.compile(r"\S+\s+Traceback \(most recent call last\)")
@@ -138,7 +141,8 @@ async def acreate_sandbox(
 
     Transient create failures are retried with one idempotency key, so an
     ambiguous failure (the API committed the sandbox but the response was lost)
-    cannot create a second sandbox. A sandbox that does not start is deleted.
+    cannot create a second sandbox. A sandbox that does not start is deleted,
+    including when the waiter is cancelled before the caller records its id.
     """
     sdk = load_daytona_v2()
     lifecycle_policy = {
@@ -180,6 +184,9 @@ async def acreate_sandbox(
 
     try:
         await sandbox.wait(until="started", timeout=create_timeout)
+    except asyncio.CancelledError:
+        await _adelete_sandbox_after_cancel(sandbox)
+        raise
     except Exception:
         try:
             await sandbox.delete(timeout=create_timeout)
@@ -187,6 +194,39 @@ async def acreate_sandbox(
             logger.warning("Failed to delete Daytona sandbox %s: %s", sandbox.id, exc)
         raise
     return sandbox
+
+
+async def _adelete_sandbox_after_cancel(sandbox: Any) -> None:
+    """Delete ``sandbox`` while the current task is being cancelled.
+
+    ``asyncio.shield`` keeps the delete running if this waiter is cancelled
+    again; the wait is bounded so cleanup cannot hang indefinitely.
+    """
+    timeout = _CANCELLED_DELETE_TIMEOUT_SECONDS
+    delete_task = asyncio.create_task(sandbox.delete(timeout=timeout))
+    try:
+        await asyncio.wait_for(asyncio.shield(delete_task), timeout=timeout)
+    except TimeoutError:
+        delete_task.cancel()
+        logger.warning(
+            "Timed out deleting Daytona sandbox %s after start was cancelled",
+            sandbox.id,
+        )
+    except Exception as exc:
+        logger.warning("Failed to delete Daytona sandbox %s: %s", sandbox.id, exc)
+    except asyncio.CancelledError:
+        try:
+            await asyncio.wait_for(asyncio.shield(delete_task), timeout=timeout)
+        except TimeoutError:
+            if not delete_task.done():
+                delete_task.cancel()
+            logger.warning(
+                "Timed out deleting Daytona sandbox %s after start was cancelled",
+                sandbox.id,
+            )
+        except Exception as exc:
+            logger.warning("Failed to delete Daytona sandbox %s: %s", sandbox.id, exc)
+        raise
 
 
 def strip_ansi(text: str) -> str:
