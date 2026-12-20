@@ -729,6 +729,9 @@ class OpenAIProxyWorkflow(RolloutWorkflow):
                         rewards = episode_outcome.reward
                 else:
                     rewards = raw_result
+                if isinstance(rewards, int) and not isinstance(rewards, bool):
+                    # Integer scores are numeric rewards, as in EpisodeOutcome.
+                    rewards = float(rewards)
                 if self.group_recovery is None and (
                     episode_outcome is None or episode_outcome.status == "ok"
                 ):
