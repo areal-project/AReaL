@@ -6,8 +6,6 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 
-from .inputs import Turn
-
 
 @dataclass
 class EpisodeRecord:
@@ -51,24 +49,13 @@ class EpisodeRecord:
         return self.ttft <= ttft_slo and self.tpot <= tpot_slo
 
 
-@dataclass(frozen=True)
-class EpisodeSnapshot:
-    record: EpisodeRecord
-    turns: tuple[Turn, ...]
-    tool_return: tuple[float, int] | None = None
-
-
 @dataclass
 class TraceLedger:
     gpu_pool: int
     ttft_slo: float
     tpot_slo: float
-    k_serve: float
-    k_train: float
     max_staleness: int = 2
-    start_time: float = 0.0
     episodes: dict[str, EpisodeRecord] = field(default_factory=dict)
-    initial_buffer_ids: set[str] = field(default_factory=set, init=False)
     g_used_gpu_seconds: float = 0.0
     blackout_seconds: float = 0.0
     peak_gpus_used: int = 0
@@ -77,9 +64,6 @@ class TraceLedger:
     _last_time: float = 0.0
     _current_gpus: int = 0
     _has_active_rollout: bool = True
-
-    def __post_init__(self) -> None:
-        self._last_time = self.start_time
 
     def advance_clock(
         self,
@@ -124,19 +108,11 @@ class TraceLedger:
         )
         return call.output_tokens if cv is None or tv - cv <= self.max_staleness else 0
 
-    def summary(
-        self,
-        k_serve: float | None = None,
-        k_train: float | None = None,
-        *,
-        eval_horizon: float | None = None,
-    ) -> dict:
-        del k_serve, k_train
+    def summary(self, *, eval_horizon: float | None = None) -> dict:
         serving_eps = [
             ep
-            for eid, ep in self.episodes.items()
-            if eid not in self.initial_buffer_ids
-            and (eval_horizon is None or ep.offered_at <= eval_horizon)
+            for ep in self.episodes.values()
+            if eval_horizon is None or ep.offered_at <= eval_horizon
         ]
         total = len(serving_eps)
         v_serve = [
@@ -147,7 +123,6 @@ class TraceLedger:
         v_train = sum(ep.stale_dropped for ep in self.episodes.values())
         completed = sum(ep.completed_at is not None for ep in serving_eps)
         trained = sum(ep.trained for ep in serving_eps)
-        train_completed = completed + len(self.initial_buffer_ids)
         total_processed_tokens = sum(
             ep.input_tokens + ep.output_tokens + ep.reprefill_tokens
             for ep in serving_eps
@@ -180,7 +155,7 @@ class TraceLedger:
             for ep in self.episodes.values()
             if ep.trained
         )
-        duration = self._last_time - self.start_time
+        duration = self._last_time
         gpu_hours = self.g_used_gpu_seconds / 3600.0
         fresh_rate_pct = (
             round(100.0 * fresh_trained_output_tokens / total_trained_output_tokens, 3)
@@ -201,7 +176,7 @@ class TraceLedger:
             "training_token_fresh_pct": fresh_rate_pct,
             "serving_slo_pct": round(100.0 * (total - len(v_serve)) / max(1, total), 2),
             "training_retention_pct": round(
-                100.0 * (train_completed - v_train) / max(1, train_completed), 2
+                100.0 * (completed - v_train) / max(1, completed), 2
             ),
             "valid_ppo_updates": self.valid_ppo_updates,
             "v_serve_count": len(v_serve),

@@ -3,9 +3,6 @@
 # cython: language_level=3, boundscheck=False, wraparound=False, cdivision=True
 """Native event loop for the isolated single-replica capacity measurement."""
 
-from collections import OrderedDict
-from heapq import heappop, heappush
-
 from libcpp.vector cimport vector
 from libcpp.algorithm cimport sort
 from libc.math cimport INFINITY, ceil
@@ -15,7 +12,6 @@ from areal.elastic.modeling.cost.rollout import memory_per_rank
 
 cdef struct Row:
     int input_tokens, output_tokens, cached, prefilled, generated, slot
-    int episode, turn
     double offered_at, first, done
     long long finish_round
 
@@ -214,13 +210,6 @@ cdef class CapacityReplica:
                     n += 1
             self.admitted.resize(n)
         return done_count
-
-    cdef void admit_row(self, Row r, long long need):
-        cdef int idx = <int>self.rows.size()
-        self.rows.push_back(r)
-        self.reserved += need
-        self.kv += r.cached
-        self.admitted.push_back(idx)
 
     cdef void launch(self, double now):
         cdef int slot = self.cursor, k, i, space, chunk_row = -1, n
@@ -503,91 +492,6 @@ cdef class CapacityReplica:
                 self.launch(t)
         self.now = until
 
-    def episode_pass_ratio(self, stream, int width, double ttft, double tpot, bint kv_cache):
-        """Run the normal admission and token kernels with a closed loop of sessions."""
-        cdef int first = 2 * width, end = len(stream), issued = width
-        cdef int pending = end - first, calls = 0, good = 0, serial = width
-        cdef int i, n, eid, turn, begin
-        cdef long long reserved, idle_tokens = 0, previous
-        cdef double arrival, t
-        cdef Row r
-        cdef list events = [(0., i, i, 0) for i in range(width)]
-        idle = OrderedDict()
-        while pending:
-            arrival = events[0][0] if events else INFINITY
-            self.skip_decode_rounds(arrival)
-            t = min(arrival, self.tick)
-            if t == INFINITY:
-                return 0.
-            n = 0
-            if self.tick <= t + 1e-12:
-                n = self.finish(t)
-                self.tick = INFINITY
-                for i in range(<int>self.done_rows.size() - n, <int>self.done_rows.size()):
-                    r = self.done_rows[i]
-                    eid, turn = r.episode, r.turn
-                    if first <= eid < end:
-                        calls += 1
-                        if r.first - r.offered_at <= ttft and (
-                            r.output_tokens == 1 or (t - r.first) / (r.output_tokens - 1) <= tpot
-                        ):
-                            good += 1
-                    if kv_cache:
-                        previous = r.input_tokens + r.output_tokens - 1
-                        idle[eid] = previous
-                        idle_tokens += previous
-                    wait = stream[eid % end][turn].tool_seconds
-                    if wait is not None:
-                        heappush(events, (t + wait, serial, eid, turn + 1))
-                    else:
-                        pending -= first <= eid < end
-                        if issued >= 16 * end and pending:
-                            return 0.
-                        heappush(events, (t, serial, issued, 0))
-                        issued += 1
-                    serial += 1
-            while events and events[0][0] <= t + 1e-12:
-                r.offered_at, _, r.episode, r.turn = heappop(events)
-                shape = stream[r.episode % end][r.turn]
-                r.input_tokens, r.output_tokens = shape.input_tokens, shape.output_tokens
-                r.cached = r.prefilled = r.generated = 0
-                r.slot = -1
-                r.first = r.done = -1.
-                self.waiting.push_back(<int>self.rows.size())
-                self.rows.push_back(r)
-            if self.waiting.size() and (n or arrival <= t + 1e-12):
-                begin = <int>self.admitted.size()
-                reserved = self.reserved
-                self.admit()
-                # Match replay's full KV reservation and eviction order on admission.
-                if kv_cache:
-                    for i in range(begin, <int>self.admitted.size()):
-                        n = self.admitted[i]
-                        r = self.rows[n]
-                        previous = idle.pop(r.episode, 0)
-                        idle_tokens -= previous
-                        if previous:
-                            turns = stream[r.episode % end]
-                            hit = min(previous, r.input_tokens - 1, turns[r.turn].prefix_from(turns[r.turn - 1]))
-                            self.rows[n].cached = self.rows[n].prefilled = hit
-                            self.kv += hit
-                        reserved += r.input_tokens + r.output_tokens - 1
-                        while idle_tokens + reserved > self.capacity:
-                            idle_tokens -= idle.popitem(last=False)[1]
-            if self.tick == INFINITY and self.admitted.size():
-                self.launch(t)
-        return <double>good / calls
-
-    def sample(self, episodes, until):
-        """Measure emitted tokens (including unfinished calls) and queued calls."""
-        cdef long long emitted = 0
-        cdef size_t i
-        self.append(episodes)
-        self.run(until)
-        for i in range(self.next_at):
-            emitted += self.rows[i].generated
-        return emitted, self.waiting.size()
-
     def passes_slo(self, episodes, double until, int n, double ttft, double tpot, int required):
         """Score by arrival index without turning each row into a Python record."""
         cdef int k, prev = 0, pending
@@ -638,181 +542,3 @@ cdef class CapacityReplica:
                 ))
         return completed
 
-
-cdef class CapacityGroup:
-    """Native multi-replica homogeneous routing kernel for _routed_within_slo."""
-
-    cdef list replicas
-    cdef vector[Row] arrivals
-    cdef vector[int] waiting
-    cdef vector[Row] completed
-    cdef int next_at, active_global, shared_cap
-    cdef bint is_shared
-    cdef double now
-
-    def __init__(self, cfg, model, int n_replicas, int shared_cap, bint is_shared):
-        self.replicas = [CapacityReplica(cfg, model) for _ in range(n_replicas)]
-        self.next_at = 0
-        self.active_global = 0
-        self.shared_cap = shared_cap
-        self.is_shared = is_shared
-        self.now = 0.0
-
-    cdef void _route_waiting(self, double now):
-        cdef size_t i
-        cdef int k, r_idx, best_idx, n = 0, n_rep = len(self.replicas)
-        cdef long long need, best_res, r_res
-        cdef int best_act, r_act
-        cdef CapacityReplica rep
-        cdef Row r
-        for i in range(self.waiting.size()):
-            k = self.waiting[i]
-            if self.is_shared and self.active_global >= self.shared_cap:
-                self.waiting[n] = k
-                n += 1
-                continue
-            r = self.arrivals[k]
-            need = r.input_tokens + r.output_tokens - 1
-            best_idx = -1
-            best_res = 0
-            best_act = 0
-            for r_idx in range(n_rep):
-                rep = <CapacityReplica>self.replicas[r_idx]
-                r_act = <int>rep.admitted.size()
-                if r_act >= rep.max_seq:
-                    continue
-                r_res = rep.reserved
-                if r_res + need > rep.capacity:
-                    continue
-                if best_idx < 0 or r_res < best_res or (r_res == best_res and r_act < best_act):
-                    best_idx = r_idx
-                    best_res = r_res
-                    best_act = r_act
-            if best_idx >= 0:
-                rep = <CapacityReplica>self.replicas[best_idx]
-                rep.admit_row(r, need)
-                self.active_global += 1
-            else:
-                self.waiting[n] = k
-                n += 1
-        self.waiting.resize(n)
-
-    def check_within_slo(
-        self,
-        offsets,
-        lengths,
-        double rate,
-        int warmup,
-        int total,
-        int allowed_failures,
-        double ttft_slo,
-        double tpot_slo,
-        int cached_tokens=0,
-    ):
-        cdef int issued = 0, i, period, idx, n_off = len(offsets), n_len = len(lengths)
-        cdef int n_rep = len(self.replicas), r_idx, finished, failures
-        cdef int checked_idx = warmup, early_failures = 0
-        cdef double at = 0.0, arrival, min_tick, t, boundary, ttft, tpot_v
-        cdef Row row
-        cdef CapacityReplica rep
-        cdef bint dirty
-        cdef list off_list = list(offsets)
-        cdef list len_list = list(lengths)
-
-        while True:
-            for i in range(issued, issued + warmup):
-                period = i // n_off
-                idx = i - period * n_off
-                at = (period + <double>off_list[idx]) * n_off / rate
-                inp, out = len_list[i % n_len]
-                row.input_tokens = inp
-                row.output_tokens = out
-                row.offered_at = max(self.now, at)
-                row.slot = -1
-                # KV hits occupy memory and contribute context, but need no prefill.
-                row.cached = row.prefilled = min(cached_tokens, row.input_tokens - 1)
-                row.generated = 0
-                row.first = -1.0
-                row.done = -1.0
-                self.arrivals.push_back(row)
-            issued += warmup
-
-            while self.now < at:
-                arrival = (
-                    self.arrivals[self.next_at].offered_at
-                    if self.next_at < <int>self.arrivals.size()
-                    else INFINITY
-                )
-                boundary = min(arrival, at)
-                min_tick = INFINITY
-                for r_idx in range(n_rep):
-                    rep = <CapacityReplica>self.replicas[r_idx]
-                    rep.skip_decode_rounds(boundary)
-                    if rep.tick < min_tick:
-                        min_tick = rep.tick
-                t = min(arrival, min_tick)
-                if t > at:
-                    break
-                self.now = t
-                dirty = False
-                while (
-                    self.next_at < <int>self.arrivals.size()
-                    and self.arrivals[self.next_at].offered_at <= t + 1e-12
-                ):
-                    self.waiting.push_back(self.next_at)
-                    self.next_at += 1
-                    dirty = True
-                for r_idx in range(n_rep):
-                    rep = <CapacityReplica>self.replicas[r_idx]
-                    if rep.tick <= t + 1e-12:
-                        finished = rep.finish(t)
-                        rep.tick = INFINITY
-                        if finished > 0:
-                            self.active_global -= finished
-                            for i in range(<int>rep.done_rows.size()):
-                                self.completed.push_back(rep.done_rows[i])
-                            rep.done_rows.clear()
-                            while (
-                                checked_idx < <int>self.completed.size()
-                                and checked_idx < warmup + total
-                            ):
-                                row = self.completed[checked_idx]
-                                checked_idx += 1
-                                ttft = row.first - row.offered_at
-                                tpot_v = (
-                                    (row.done - row.first) / (row.output_tokens - 1)
-                                    if row.output_tokens > 1
-                                    else 0.0
-                                )
-                                if ttft > ttft_slo + 1e-9 or tpot_v > tpot_slo + 1e-9:
-                                    early_failures += 1
-                                    if early_failures > allowed_failures:
-                                        return False
-                            if checked_idx >= warmup + total:
-                                return True
-                            dirty = True
-                if dirty:
-                    self._route_waiting(t)
-                for r_idx in range(n_rep):
-                    rep = <CapacityReplica>self.replicas[r_idx]
-                    if rep.tick == INFINITY and rep.admitted.size():
-                        rep.launch(t)
-            self.now = at
-
-            if <int>self.completed.size() > warmup:
-                failures = 0
-                idx = min(<int>self.completed.size(), warmup + total)
-                for i in range(warmup, idx):
-                    row = self.completed[i]
-                    ttft = row.first - row.offered_at
-                    tpot_v = (
-                        (row.done - row.first) / (row.output_tokens - 1)
-                        if row.output_tokens > 1
-                        else 0.0
-                    )
-                    if ttft > ttft_slo + 1e-9 or tpot_v > tpot_slo + 1e-9:
-                        failures += 1
-                        if failures > allowed_failures:
-                            return False
-                if idx - warmup >= total:
-                    return True

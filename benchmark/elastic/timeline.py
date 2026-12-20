@@ -84,6 +84,9 @@ class ReplayTimeline:
     def record_switch_end(self, now, index=-1):
         self.switches[index]["end"] = now
 
+    def record_growth_target(self, index, backend):
+        self.switches[index]["target_actor"] = backend
+
     def record_ppo_update(self, now):
         self.ppo_updates.append(now)
         self._emit_progress(now)
@@ -96,10 +99,6 @@ class ReplayTimeline:
         self.searches.append(
             dict(time=started, ready_at=ready_at, layer=layer, target=target)
         )
-
-    def record_search(self, now, plan):
-        target = [plan.target_actor, plan.target_rollout] if plan else None
-        self.searches.append({"time": now, "target": target})
 
     def write(self, directory: Path, spec, ledger: TraceLedger, summary, method, end):
         directory.mkdir(parents=True, exist_ok=True)

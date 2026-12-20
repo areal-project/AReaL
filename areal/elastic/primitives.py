@@ -8,20 +8,16 @@ import asyncio
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal, Protocol, runtime_checkable
+from typing import Any, Literal, Protocol, runtime_checkable
 from uuid import uuid4
 
 from .layout import ExecutionConfig
-
-if TYPE_CHECKING:
-    from .replay.objective import EpisodeSnapshot
 
 ReplicaState = Literal["WARMING", "ACTIVE", "DRAINING", "RELEASING"]
 AwexState = Literal["BOUND", "DETACHED"]
 ActorRunState = Literal[
     "OFFLINE", "STARTING", "IDLE", "TRAINING", "SAVING", "PUBLISHING"
 ]
-YieldMode = Literal["step_boundary", "immediate_mb"]
 
 
 @dataclass(frozen=True)
@@ -69,14 +65,12 @@ class CompletionEvent:
     output_tokens: int
     ttft_seconds: float
     tpot_seconds: float
-    aborts: int = 0
 
 
 @dataclass(frozen=True)
 class TrajectoryArrival:
     ready_at: float
     turn_lengths: tuple[tuple[int, int], ...]
-    duration_s: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -120,7 +114,6 @@ class ClusterState:
     gpus_per_node: int
     batch_size: int
     max_staleness: int
-    buffer_capacity: int | None
     ttft_slo: float
     tpot_slo: float
     stage_timings: dict[str, float]
@@ -138,209 +131,12 @@ class ClusterState:
     ready_buffer: tuple[BufferedTrajectorySummary, ...]
     recent_arrivals: tuple[ArrivalEvent, ...]
     recent_completions: tuple[CompletionEvent, ...]
-    replay_snapshot: BoundarySnapshot | None = field(
-        default=None, repr=False, compare=False
-    )
     recent_trajectories: tuple[TrajectoryArrival, ...] = ()
     rollout_concurrency_mode: str = "shared"
     rollout_per_replica_limit: int | None = None
     rollout_output_tps: float | None = None
     # First prefill chunk time, complete context length, uncached input length.
     recent_prefills: tuple[tuple[float, int, int], ...] = ()
-
-
-@dataclass(frozen=True)
-class SnapshotInflightCall:
-    episode_id: str
-    phase: str
-    offered_at: float
-    orig_input_tokens: int
-    orig_output_tokens: int
-    cur_input_tokens: int
-    cur_output_tokens: int
-    prefilled: int
-    generated: int
-    retained: int
-    first_token_at: float | None
-    aborts: int
-    reprefill_tokens: int
-    assigned_instance_id: int | None
-    cached_tokens: int = 0
-    kv_version: int | None = None
-
-
-@dataclass(frozen=True)
-class SnapshotReplica:
-    instance_id: int
-    tp: int
-    pp: int
-    slots: tuple[int, ...]
-    version: int
-    state: ReplicaState
-    # Oldest first, (episode, turn, resident tokens).
-    idle_prefixes: tuple[tuple[str, int, int], ...] = ()
-
-
-@dataclass(frozen=True)
-class BoundarySnapshot:
-    """Exact state checkpoint s_t0 enabling stateful window replay on E_[t0, t1]."""
-
-    t0: float
-    actor_backend: str
-    actor_state: ActorRunState
-    actor_version: int
-    actor_slots: tuple[int, ...]
-    awex_state: AwexState
-    rollout_target_backend: str
-    replicas: tuple[SnapshotReplica, ...]
-    inflight_calls: tuple[SnapshotInflightCall, ...] = field(default_factory=tuple)
-    ready_buffer: tuple[BufferedTrajectorySummary, ...] = field(default_factory=tuple)
-    multiturn_episodes: tuple[EpisodeSnapshot, ...] = field(default_factory=tuple)
-    rollout_kv_cache: bool = False
-
-    @classmethod
-    def from_cluster_state(
-        cls, state: ClusterState, versions: dict[int, int] | None = None
-    ) -> BoundarySnapshot:
-        """Build a replay boundary from the per-request and per-replica observations."""
-        if state.replay_snapshot is not None:
-            return state.replay_snapshot
-        versions = versions or {}
-        arrivals = {e.episode_id: e.offered_at for e in state.recent_arrivals}
-        replicas = tuple(
-            SnapshotReplica(
-                i.instance_id,
-                i.tp,
-                i.pp,
-                i.slots,
-                versions.get(i.instance_id, state.actor_version),
-                i.state,
-            )
-            for i in state.instances
-            if i.instance_id >= 0
-        )
-        calls = []
-        for req in state.inflight_requests:
-            if req.remaining_output_tokens <= 0:
-                continue
-            total_output = req.generated_tokens + req.remaining_output_tokens
-            resident = req.instance_id is not None and req.generated_tokens > 0
-            observed_at = req.offered_at if req.offered_at is not None else state.now
-            calls.append(
-                SnapshotInflightCall(
-                    episode_id=req.episode_id,
-                    phase="live",
-                    offered_at=arrivals.get(req.episode_id, observed_at),
-                    orig_input_tokens=req.input_tokens,
-                    orig_output_tokens=total_output,
-                    cur_input_tokens=req.input_tokens
-                    if resident
-                    else req.input_tokens + req.generated_tokens,
-                    cur_output_tokens=total_output
-                    if resident
-                    else req.remaining_output_tokens,
-                    prefilled=req.input_tokens if resident else 0,
-                    generated=req.generated_tokens if resident else 0,
-                    retained=0 if resident else req.generated_tokens,
-                    first_token_at=state.now if req.generated_tokens else None,
-                    aborts=0,
-                    reprefill_tokens=0,
-                    assigned_instance_id=req.instance_id,
-                )
-            )
-        return cls(
-            state.now,
-            state.actor_backend,
-            state.actor_state,
-            state.actor_version,
-            state.actor_slots,
-            state.awex_state,
-            state.rollout_target_backend,
-            replicas,
-            tuple(calls),
-            state.ready_buffer,
-        )
-
-    @classmethod
-    def from_dict(cls, s: dict[str, Any]) -> BoundarySnapshot:
-        # Cached prefixes need their matching turn history after a tool wait.
-        multiturn = []
-        if s.get("multiturn_episodes"):
-            from .replay.inputs import Turn
-            from .replay.objective import EpisodeRecord, EpisodeSnapshot
-
-            for ep in s["multiturn_episodes"]:
-                record = EpisodeRecord(**ep["record"])
-                record.calls = [EpisodeRecord(**c) for c in ep["record"]["calls"]]
-                for call in record.calls:
-                    call.version_tokens = {
-                        int(v): n for v, n in call.version_tokens.items()
-                    }
-                wait = ep["tool_return"]
-                multiturn.append(
-                    EpisodeSnapshot(
-                        record,
-                        tuple(Turn(**t) for t in ep["turns"]),
-                        tuple(wait) if wait is not None else None,
-                    )
-                )
-        return cls(
-            t0=float(s["t0"]),
-            actor_backend=str(s["actor_backend"]),
-            actor_state=s["actor_state"],
-            actor_version=int(s["actor_version"]),
-            actor_slots=tuple(int(x) for x in s["actor_slots"]),
-            awex_state=s["awex_state"],
-            rollout_target_backend=str(s["rollout_target_backend"]),
-            replicas=tuple(
-                SnapshotReplica(
-                    int(r["instance_id"]),
-                    int(r["tp"]),
-                    int(r["pp"]),
-                    tuple(int(x) for x in r["slots"]),
-                    int(r["version"]),
-                    r["state"],
-                    tuple((eid, i, n) for eid, i, n in r.get("idle_prefixes", ())),
-                )
-                for r in s.get("replicas", ())
-            ),
-            inflight_calls=tuple(
-                SnapshotInflightCall(
-                    str(c["episode_id"]),
-                    str(c["phase"]),
-                    float(c["offered_at"]),
-                    int(c["orig_input_tokens"]),
-                    int(c["orig_output_tokens"]),
-                    int(c["cur_input_tokens"]),
-                    int(c["cur_output_tokens"]),
-                    int(c["prefilled"]),
-                    int(c["generated"]),
-                    int(c["retained"]),
-                    None
-                    if c.get("first_token_at") is None
-                    else float(c["first_token_at"]),
-                    int(c["aborts"]),
-                    int(c["reprefill_tokens"]),
-                    None
-                    if c.get("assigned_instance_id") is None
-                    else int(c["assigned_instance_id"]),
-                    int(c.get("cached_tokens", 0)),
-                    c.get("kv_version"),
-                )
-                for c in s.get("inflight_calls", ())
-            ),
-            ready_buffer=tuple(
-                BufferedTrajectorySummary(
-                    str(b["episode_id"]),
-                    int(b["version"]),
-                    int(b["input_tokens"]),
-                    int(b["output_tokens"]),
-                )
-                for b in s.get("ready_buffer", ())
-            ),
-            multiturn_episodes=tuple(multiturn),
-            rollout_kv_cache=s.get("rollout_kv_cache", False),
-        )
 
 
 @runtime_checkable
@@ -354,12 +150,12 @@ class ElasticPrimitives(Protocol):
         peer_copy: bool = False,
     ) -> int: ...
     def activate_clones(self, source: int) -> None: ...
-    def release_rollout(self, instance_id: int, tau: float = 0.0) -> None: ...
+    def release_rollout(self, instance_id: int) -> None: ...
     def detach_awex(self) -> None: ...
     def attach_awex(self, exclude: tuple[int, ...] = ()) -> bool: ...
-    def prepare_actor(self, backend: str, *, incremental: bool = False) -> None: ...
+    def prepare_actor(self, backend: str) -> None: ...
     def handoff_actor(self) -> None: ...
-    def release_actor(self, yield_mode: YieldMode = "step_boundary") -> None: ...
+    def release_actor(self) -> None: ...
     def launch_actor(
         self, actor_backend: str, slots: tuple[int, ...] | None = None
     ) -> None: ...
@@ -682,13 +478,13 @@ class LivePrimitives:
             if replica.peer_copy_pending:
                 self.release_rollout(replica.instance_id)
 
-    def release_rollout(self, instance_id: int, tau: float = 0.0) -> None:
+    def release_rollout(self, instance_id: int) -> None:
         def _released() -> None:
             self.replica_slots.pop(instance_id, None)
             self._notify()
 
         self.rollout.drain_and_remove_replica(
-            instance_id=instance_id, tau=tau, on_released=_released
+            instance_id=instance_id, tau=0.0, on_released=_released
         )
 
     def detach_awex(self) -> None:
@@ -742,7 +538,6 @@ class LivePrimitives:
         self,
         backend: str,
         *,
-        incremental: bool = False,
         submit: Callable[[Callable[[], None]], None] | None = None,
     ) -> None:
         from areal.infra.utils.concurrent import run_async_task
@@ -794,7 +589,7 @@ class LivePrimitives:
             self.trainer.config.actor.gpu_devices = list(self.actor_slots)
         self._notify()
 
-    def release_actor(self, yield_mode: YieldMode = "step_boundary") -> None:
+    def release_actor(self) -> None:
         if self.actor_state == "OFFLINE":
             return
         import shutil
