@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import re
+from decimal import Decimal, InvalidOperation
 
 from areal.utils import logging
 
@@ -26,12 +27,15 @@ def clevr_count_70k_reward_fn(
 ) -> float:
     try:
         sol = extract_answer(str(completions), data_name="")  # str number
-        ans = str(answer)
+        ans = str(answer).strip()
 
         if not sol or not ans:
             return 0.0
 
-        is_correct = sol == ans.strip()
+        try:
+            is_correct = Decimal(sol) == Decimal(ans)
+        except InvalidOperation:
+            return 0.0
         if is_correct:
             logger.info(f"completions: {completions}, answer: {answer}")
         return float(is_correct)
