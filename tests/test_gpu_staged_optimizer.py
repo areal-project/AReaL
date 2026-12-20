@@ -17,6 +17,7 @@ from areal.engine.megatron_utils.gpu_staged_optimizer import (
     GPUStagedAdamW,
     GPUStagedAdamWConfig,
     SlotStateMachine,
+    _align_staged_param_indices,
     _resolve_adamw_update_backend,
     bind_gpu_staged_adamw,
     get_megatron_optimizer_with_gpu_staged_adamw,
@@ -873,3 +874,21 @@ def test_builder_preserves_all_stub_pipeline_optimizer(monkeypatch, stub_flags):
     else:
         with pytest.raises(RuntimeError, match="managed distributed optimizer"):
             build()
+
+
+@pytest.mark.parametrize("fp32_size", [2, 4])
+def test_mixed_adamw_checkpoint_matches_final_shard_order(fp32_size):
+    # Buffer order is BF16 first, but the optimizer groups FP32 shards first.
+    low = torch.nn.Parameter(torch.zeros(2, dtype=torch.bfloat16))
+    high = torch.nn.Parameter(torch.zeros(fp32_size))
+    low_shard, high_shard = low.detach(), high.detach()
+    leaf = SimpleNamespace(
+        optimizer=SimpleNamespace(param_groups=[{"params": [high_shard, low_shard]}]),
+        model_param_group_index_map={low: (0, 0), high: (0, 1)},
+        model_fp32_groups=[[high]],
+        model_float16_groups=[[low]],
+        shard_fp32_groups=[[high_shard]],
+        shard_float16_groups=[[low_shard]],
+    )
+    _align_staged_param_indices(leaf)
+    assert leaf.model_param_group_index_map == {low: (0, 1), high: (0, 0)}
