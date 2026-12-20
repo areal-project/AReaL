@@ -4,11 +4,9 @@
 
 from __future__ import annotations
 
-import json
 import math
 from collections import defaultdict
 from concurrent.futures import Future
-from dataclasses import asdict, replace
 from functools import cache
 from itertools import combinations
 from pathlib import Path
@@ -16,7 +14,10 @@ from threading import Condition, Event, Lock, Thread
 from time import monotonic
 from typing import Any
 
-from areal.utils import logging
+try:
+    from areal.utils import logging
+except ImportError:  # pragma: no cover - lightweight CPU replay env
+    import logging  # type: ignore[no-redef]
 from areal.v2.reconfiguration import (
     Device,
     ExecutionLayout,
@@ -27,9 +28,8 @@ from areal.v2.reconfiguration import (
 from .layout import ExecutionConfig
 from .modeling.profiles import Catalog, LoadedProfiles, load_evaluator_settings
 from .observation import LiveObservation
-from .policy import ElasticPolicy
+from .policy import ElasticPolicy, ReplayPolicy, WorkloadTrigger
 from .primitives import (
-    BoundarySnapshot,
     BufferedTrajectorySummary,
     ClusterState,
     InflightRequestSummary,
@@ -37,7 +37,6 @@ from .primitives import (
     LivePrimitives,
     RunningSchedule,
     TransitionPlan,
-    YieldMode,
     allocate_rollout_slots,
     validate_transition_plan,
 )
@@ -201,8 +200,8 @@ class _ControllerPrimitivesProxy:
     def activate_clones(self, source: int) -> None:
         self._ctrl.primitives.activate_clones(source)
 
-    def release_rollout(self, instance_id: int, tau: float = 0.0) -> None:
-        self._ctrl._release_rollout_async(instance_id=instance_id, tau=tau)
+    def release_rollout(self, instance_id: int) -> None:
+        self._ctrl._release_rollout_async(instance_id=instance_id)
 
     def detach_awex(self) -> None:
         with self._ctrl._step_lock:
@@ -212,7 +211,7 @@ class _ControllerPrimitivesProxy:
         self._ctrl._attach_exclude = exclude
         return self._ctrl._try_attach_awex_locked()
 
-    def prepare_actor(self, backend: str, *, incremental: bool = False) -> None:
+    def prepare_actor(self, backend: str) -> None:
         ctrl = self._ctrl
 
         def submit(prepare):
@@ -228,14 +227,14 @@ class _ControllerPrimitivesProxy:
 
             ctrl._start_bg("PrepareActor", worker)
 
-        ctrl.primitives.prepare_actor(backend, incremental=incremental, submit=submit)
+        ctrl.primitives.prepare_actor(backend, submit=submit)
 
     def handoff_actor(self) -> None:
         with self._ctrl._step_lock:
             self._ctrl.primitives.handoff_actor()
 
-    def release_actor(self, yield_mode: YieldMode = "step_boundary") -> None:
-        self._ctrl._request_actor_suspend(yield_mode=yield_mode)
+    def release_actor(self) -> None:
+        self._ctrl._request_actor_suspend()
 
     def launch_actor(
         self, actor_backend: str, slots: tuple[int, ...] | None = None
@@ -259,10 +258,8 @@ class ElasticController:
         self.directory = Path(self.settings.run_dir).resolve()
         self.directory.mkdir(parents=True, exist_ok=True)
         (self.directory / "trainer-run").mkdir(exist_ok=True)
-        self._snapshots_path = self.directory / "boundary-snapshots.jsonl"
 
         self.reader = LiveObservation(self.directory)
-        self.policy = policy if policy is not None else ElasticPolicy()
         self.lock = Lock()
         self._step_lock = Lock()
         self._step_held = False
@@ -283,6 +280,16 @@ class ElasticController:
                 raw_settings, self.profiles = load_evaluator_settings(
                     spath, Catalog(cpath)
                 )
+        poll_s = float(getattr(self.settings, "poll_seconds", 10.0))
+        self.policy = (
+            policy
+            if policy is not None
+            else ElasticPolicy(
+                ReplayPolicy("balanced", "S3", "T2"),
+                single_replica_profiles=self.profiles,
+                trigger_gate=WorkloadTrigger(poll_interval_s=poll_s),
+            )
+        )
 
         slo_cfg = raw_settings.get("slo") or raw_settings.get("objective") or {}
         self.ttft_slo: float = float(slo_cfg.get("ttft_seconds", 1.6))
@@ -325,12 +332,7 @@ class ElasticController:
         self._virtual_spawns: dict[int, tuple[int, int, tuple[int, ...]]] = {}
         self._next_virtual_id: int = -1
         self._bg_threads: list[Thread] = []
-        self._instance_versions: dict[int, int] = {}
         self._next_policy_poll = 0.0
-        self._last_snapshot_at: float = -1e9
-        self._snapshot_interval_s: float = max(
-            15.0, float(getattr(self.settings, "poll_seconds", 10.0)) * 3.0
-        )
 
         self._thread: Thread | None = None
         if start_thread:
@@ -392,7 +394,7 @@ class ElasticController:
             if self.error is not None:
                 raise RuntimeError("ElasticController background error") from self.error
 
-    # -- Live ClusterState & BoundarySnapshot Assembly ----------------------
+    # -- Live ClusterState Assembly -----------------------------------------
 
     def _effective_free_slots(self) -> set[int]:
         free = self.primitives.free_slots()
@@ -406,12 +408,9 @@ class ElasticController:
         actor_ver = int(self.trainer.actor.get_version())
         max_seq, kv_cap = self.trainer.rollout._router_instance_caps()
         instances: list[InstanceRoutingView] = []
-        inst_versions: dict[int, int] = {}
-
         if router_payload and "instances" in router_payload:
             for item in router_payload["instances"]:
                 iid = int(item["instance_id"])
-                inst_versions[iid] = int(item.get("version", actor_ver))
                 instances.append(
                     InstanceRoutingView(
                         iid,
@@ -431,7 +430,6 @@ class ElasticController:
                 getattr(self.trainer.rollout, "_replicas", {}).items()
             ):
                 iid_int = int(iid)
-                inst_versions[iid_int] = int(getattr(rec, "version", actor_ver))
                 instances.append(
                     InstanceRoutingView(
                         iid_int,
@@ -446,7 +444,6 @@ class ElasticController:
                         False,
                     )
                 )
-        self._instance_versions = inst_versions
 
         known_ids = {i.instance_id for i in instances}
         for vid, (tp, pp, slots) in sorted(self._virtual_spawns.items()):
@@ -510,7 +507,6 @@ class ElasticController:
             self.primitives.gpus_per_node,
             rb.batch_size,
             rb.max_staleness,
-            rb.capacity,
             self.ttft_slo,
             self.tpot_slo,
             dict(self.stage_timings),
@@ -533,20 +529,6 @@ class ElasticController:
             ),
             recent_trajectories=self.reader.recent_trajectories(now),
         )
-
-    def export_boundary_snapshot(self, s_t: ClusterState) -> BoundarySnapshot:
-        return BoundarySnapshot.from_cluster_state(s_t, self._instance_versions)
-
-    def _maybe_record_boundary_snapshot(
-        self, s_t: ClusterState
-    ) -> BoundarySnapshot | None:
-        if s_t.now - self._last_snapshot_at < self._snapshot_interval_s:
-            return None
-        self._last_snapshot_at = s_t.now
-        snapshot = self.export_boundary_snapshot(s_t)
-        with self._snapshots_path.open("a", encoding="utf-8") as stream:
-            stream.write(json.dumps(asdict(snapshot), allow_nan=False) + "\n")
-        return snapshot
 
     # -- Asynchronous Primitive Execution Helpers ---------------------------
 
@@ -619,10 +601,10 @@ class ElasticController:
         self._start_bg(f"LaunchRollout-{vid}", _worker)
         return vid
 
-    def _release_rollout_async(self, instance_id: int, tau: float = 0.0) -> None:
+    def _release_rollout_async(self, instance_id: int) -> None:
         def _worker() -> None:
             try:
-                self.primitives.release_rollout(instance_id=instance_id, tau=tau)
+                self.primitives.release_rollout(instance_id=instance_id)
                 with self.lock:
                     if self._running_schedule is not None:
                         self._running_schedule.pending_release_rids.discard(instance_id)
@@ -635,7 +617,7 @@ class ElasticController:
 
         self._start_bg(f"ReleaseRollout-{instance_id}", _worker)
 
-    def _request_actor_suspend(self, yield_mode: YieldMode = "step_boundary") -> None:
+    def _request_actor_suspend(self) -> None:
         with self.lock:
             if self.primitives.actor_state == "OFFLINE":
                 return
@@ -849,7 +831,6 @@ class ElasticController:
         if due:
             self._next_policy_poll = clock + self.settings.poll_seconds
         s_t = self.build_cluster_state(at=at)
-        snapshot = self._maybe_record_boundary_snapshot(s_t)
         if s_t.transition_active or self.profiles is None:
             return None
         if self._search is not None:
@@ -861,25 +842,20 @@ class ElasticController:
         signal = self.policy.trigger(s_t)
         if signal is None:
             return None
-        s_t = replace(
-            s_t, replay_snapshot=snapshot or self.export_boundary_snapshot(s_t)
-        )
-        if isinstance(self.policy, ElasticPolicy):
-            targets = self.policy.targets(s_t, self.profiles, signal)
-            same_shape = next(targets)
-            future = self._search = Future()
+        targets = self.policy.targets(s_t, self.profiles, signal)
+        same_shape = next(targets)
+        future = self._search = Future()
 
-            def search():
-                try:
-                    future.set_result(next(targets))
-                except BaseException as exc:
-                    future.set_exception(exc)
-                finally:
-                    self.wake.set()
+        def search():
+            try:
+                future.set_result(next(targets))
+            except BaseException as exc:
+                future.set_exception(exc)
+            finally:
+                self.wake.set()
 
-            self._start_bg("ElasticLayoutSearch", search)
-            return self._apply_target(s_t, same_shape)
-        return self._try_submit(self.policy.plan(s_t, self.profiles, signal))
+        self._start_bg("ElasticLayoutSearch", search)
+        return self._apply_target(s_t, same_shape)
 
     def _apply_target(self, state, target):
         if target is None:

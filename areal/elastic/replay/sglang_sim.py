@@ -5,7 +5,7 @@
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from itertools import islice
 from typing import ClassVar
 
@@ -19,21 +19,6 @@ class SGLangScheduler:
     """Decode-first/full-reservation SGLang batch scheduler."""
 
     version: ClassVar[str] = "decode_first_full_reservation_v1"
-
-    def choose_replica(self, config: RolloutConfig, request, replicas):
-        need = request.request.input_tokens + request.request.output_tokens - 1
-        candidates = [
-            rid
-            for rid, group in replicas.items()
-            if len(group.rows) < config.max_batch_sequences
-            and group.reserved_tokens + need <= config.kv_capacity_tokens
-        ]
-        if not candidates:
-            return None
-        return min(
-            candidates,
-            key=lambda rid: (replicas[rid].kv_tokens, len(replicas[rid].rows), rid),
-        )
 
     def batch(
         self, config: RolloutConfig, rows
@@ -109,22 +94,6 @@ class SimCall:
     @property
     def kv_tokens(self) -> int:
         return self.cached_tokens + self.prefilled + max(0, self.generated - 1)
-
-    def resume(self) -> int:
-        wasted = self.prefilled + self.generated
-        self.retained += self.generated
-        self.request = replace(
-            self.request,
-            input_tokens=self.request.input_tokens + self.generated,
-            output_tokens=self.request.output_tokens - self.generated,
-        )
-        self.prefilled = 0
-        self.cached_tokens = 0
-        self.kv_version = None
-        self.prefill_started = False
-        self.generated = 0
-        self.slot = None
-        return wasted
 
 
 @dataclass

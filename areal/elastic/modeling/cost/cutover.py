@@ -55,7 +55,7 @@ class CutoverCosts:
     rollout_setup_s: float = 30.278 - (8.044936192 / 2) / 2.996092
     rollout_group_doubling_s: float = 3.0
     # Warm-node Qwen 27B, B300, TP2 PP1/PP2; extrapolated for other shapes.
-    rollout_peer_ready_s: float = 21.0
+    rollout_peer_ready_s: float = 30.0
 
     def __post_init__(self) -> None:
         positive("prefetch_node_GBps", self.prefetch_node_GBps)
