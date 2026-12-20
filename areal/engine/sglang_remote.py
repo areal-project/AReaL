@@ -268,6 +268,17 @@ class SGLangBackend:
 
         # Extract routed_experts information if available
         routed_experts = meta_info.get("routed_experts", None)
+        # Queued R3 requests aborted during pause have no routing rows or
+        # token counts. Resume from the last accepted prefix in RemoteInfEngine.
+        if (
+            stop_reason == "abort"
+            and routed_experts == ""
+            and not response.get("output_ids")
+            and not meta_info.get("output_token_logprobs")
+        ):
+            return HttpGenerationResult(
+                output_tokens=[], output_logprobs=[], stop_reason=stop_reason
+            )
         if routed_experts is not None:
             routed_experts = decode_sglang_routed_experts(
                 routed_experts,
