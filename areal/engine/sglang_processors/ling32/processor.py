@@ -1,13 +1,19 @@
 # SPDX-License-Identifier: Apache-2.0
 """Keep AReaL's sampled tokens intact when SGLang expands Ling image slots."""
 
+import base64
+from io import BytesIO
+
 import torch
+from PIL import Image
 from sglang.srt.multimodal.processors.bailing_mm import (
     BailingMMMultimodalProcessor,
     BailingMoeV3VLForConditionalGeneration,
     BailingMRotaryEmbedding,
+    BaseMultiModalProcessorOutput,
     MultimodalProcessorOutput,
 )
+from transformers.image_utils import load_image
 
 from areal.utils.sglang_image import IMAGE_SPANS_KEY, validate_image_spans
 
@@ -42,6 +48,14 @@ def expand_image_slots(ids, image_id, items, count, explicit=None):
     return out
 
 
+def _decode_inline_image(url: str) -> Image.Image:
+    # Match the actor's HF load_image(PIL) path. process_vision_info first
+    # rounds to a patch grid, which can change the subsequent max-pixel resize.
+    payload = url.split("base64,", 1)[-1]
+    with Image.open(BytesIO(base64.b64decode(payload, validate=True))) as image:
+        return load_image(image)
+
+
 class AReaLLingImageProcessor(BailingMMMultimodalProcessor):
     models = [BailingMoeV3VLForConditionalGeneration]
 
@@ -62,9 +76,21 @@ class AReaLLingImageProcessor(BailingMMMultimodalProcessor):
         # would change BPE boundaries and insert a second newline after images.
         proc = self._processor
         placeholder = proc.vision_start_token + proc.image_token + proc.vision_end_token
-        base = self._processor_fetch_mm_input(
-            placeholder * len(image_data), image_data, None
-        )
+        urls = [self._request_url(item) for item in image_data]
+        if all(
+            isinstance(url, str) and url.startswith("data:image/") and ";base64," in url
+            for url in urls
+        ):
+            base = BaseMultiModalProcessorOutput(
+                images=[_decode_inline_image(url) for url in urls],
+                videos=[],
+                audios=[],
+                input_text=placeholder * len(urls),
+            )
+        else:
+            base = self._processor_fetch_mm_input(
+                placeholder * len(image_data), image_data, None
+            )
         items, _, ret = await self.process_and_combine_mm_data_async(
             base, self.mm_tokens
         )
