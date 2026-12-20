@@ -49,6 +49,7 @@ class SGLangBridgeBackend:
             "top_p": gconfig.top_p,
             "top_k": gconfig.top_k,
             "max_new_tokens": max_new_tokens,
+            "min_new_tokens": min(gconfig.min_new_tokens, max_new_tokens),
             "temperature": 0.0 if gconfig.greedy else gconfig.temperature,
             "stop_token_ids": gconfig.stop_token_ids,
             "ignore_eos": gconfig.ignore_eos,
@@ -166,3 +167,7 @@ class SGLangBridgeBackend:
         http_req.payload.pop("mm_sampling_kwargs", None)
         http_req.payload.update(image_request_kwargs(req, accumulated_tokens))
         http_req.payload["sampling_params"]["max_new_tokens"] = remaining_tokens
+        http_req.payload["sampling_params"]["min_new_tokens"] = min(
+            max(0, req.gconfig.min_new_tokens - len(accumulated_tokens)),
+            remaining_tokens,
+        )
