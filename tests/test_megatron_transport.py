@@ -144,3 +144,48 @@ def test_engine_rejects_padding_before_pipeline_execution(
         engine.forward_backward_batch(
             _microbatches(True), lambda *args: None, forward_only=forward_only
         )
+
+
+@pytest.mark.parametrize(("dp", "vpp"), [(1, None), (1, 1), (1, 2), (2, 1)])
+def test_partial_pipeline_with_full_length_rows(monkeypatch, dp, vpp):
+    import logging
+
+    from areal.engine import megatron_engine as m
+
+    monkeypatch.setattr(m.mpu, "get_data_parallel_group", lambda: None)
+    engine = SimpleNamespace(
+        parallel_strategy=SimpleNamespace(
+            pipeline_parallel_size=4,
+            context_parallel_size=2,
+            tensor_parallel_size=1,
+            data_parallel_size=dp,
+        ),
+        mcore_config=SimpleNamespace(virtual_pipeline_parallel_size=vpp),
+        enable_tree_training=False,
+        bridge_cls="mbridge",
+        is_vision_model=True,
+        logger=logging.getLogger(__name__),
+        enable_fp8=False,
+        config=SimpleNamespace(
+            mb_spec=MicroBatchSpec(n_mbs=8, max_tokens_per_mb=32), pad_to_maximum=False
+        ),
+        sequence_packing_mode=m.SequencePackingMode.MODEL_THD,
+    )
+    data = {
+        "input_ids": torch.ones(9, 32, dtype=torch.long),
+        "attention_mask": torch.ones(9, 32, dtype=torch.bool),
+    }
+
+    def prepare():
+        return m.MegatronEngine._prepare_mb_list(
+            engine, data, allow_transport_padding=True
+        )
+
+    if dp > 1 or vpp == 2:
+        with pytest.raises(RuntimeError, match="Cannot allocate"):
+            prepare()
+        return
+    batches = prepare()
+    assert len(batches) == 9
+    assert batches.transport_dummy_count == 0
+    assert sorted(batches.forward_indices) == list(range(9))

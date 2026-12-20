@@ -4200,17 +4200,27 @@ class MegatronEngine(TrainEngine):
         # context parallel rank, so the total number of tokens per
         # GPU in a forward pass here will be `max_tokens_per_mb / cp_size`.
         requested_n_mbs = max(min_n_mbs, self.config.mb_spec.n_mbs)
+        divisor = pp_size
         if allow_transport_padding:
+            real_groups = (
+                input_["attention_mask"].shape[0] // self.config.mb_spec.granularity
+            )
+            # Non-interleaved 1F1B can drain a partial pipeline. With a single
+            # DP replica all stages see the same batch. Rounding up here can
+            # require more nonempty microbatches than there are real groups.
+            if (
+                real_groups % pp_size
+                and self.parallel_strategy.data_parallel_size == 1
+                and (self.mcore_config.virtual_pipeline_parallel_size or 1) == 1
+            ):
+                divisor = 1
             requested_n_mbs = nonempty_microbatch_target(
-                requested_n_mbs,
-                input_["attention_mask"].shape[0] // self.config.mb_spec.granularity,
-                pp_size,
-                min_n_mbs,
+                requested_n_mbs, real_groups, divisor, min_n_mbs
             )
         mb_spec = MicroBatchSpec.new(
             self.config.mb_spec,
             n_mbs=requested_n_mbs,
-            n_mbs_divisor=pp_size,
+            n_mbs_divisor=divisor,
         )
         # Account for the per-sequence padding required by context/sequence
         # parallelism while allocating micro-batches. Otherwise a group that is
