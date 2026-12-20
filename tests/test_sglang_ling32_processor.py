@@ -41,3 +41,20 @@ def test_ling_package_registers_only_bailing(monkeypatch):
         model.__name__: processor.__name__
         for model, processor in registry.PROCESSOR_MAPPING.items()
     } == {"BailingMoeV3VLForConditionalGeneration": "AReaLLingImageProcessor"}
+
+
+def test_inline_image_preserves_native_size_before_hf_resize():
+    import base64
+    from io import BytesIO
+
+    from PIL import Image
+
+    from areal.engine.sglang_processors.ling32.processor import _decode_inline_image
+
+    # Rounding height to 1632 before HF resize changes the visual token count.
+    buf = BytesIO()
+    Image.new("P", (2880, 1642)).save(buf, format="GIF")
+    url = "data:image/gif;base64," + base64.b64encode(buf.getvalue()).decode()
+    image = _decode_inline_image(url)
+    assert image.size == (2880, 1642)
+    assert image.mode == "RGB"
