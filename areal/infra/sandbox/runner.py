@@ -70,8 +70,8 @@ class DaytonaRunner:
         resources: ``daytona.v2.Resources``; CPU is in cores (1 core = 2 vCPUs),
             memory and disk in GiB.
         env_vars: Environment variables of the sandbox.
-        network_block_all: Block all outbound traffic. The image must then ship
-            ``ipykernel`` because the interpreter cannot install it.
+        network_block_all: Block all outbound traffic. The code interpreter
+            works out of the box on stock images.
         labels: Sandbox labels.
         create_timeout: Seconds to wait for the image and for the sandbox to start.
         default_timeout: Default ``run()`` timeout in seconds.

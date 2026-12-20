@@ -224,12 +224,6 @@ async def acreate_sandbox(
     }
     if network_block_all:
         kwargs["network_policy"] = {"block_all": True}
-        if image is None:
-            logger.warning(
-                "network_block_all with the platform default image: the code "
-                "interpreter installs ipykernel from PyPI on first use and will fail. "
-                "Use an image that ships ipykernel."
-            )
 
     for attempt in range(1, _CREATE_ATTEMPTS + 1):
         try:

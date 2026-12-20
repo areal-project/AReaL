@@ -229,11 +229,10 @@ Notes:
   sandbox, which is deleted when the trajectory ends or, at the latest, after
   `lifetime_seconds` (default 3600).
 - The stock `ToolRegistry` uses Daytona's default sandbox settings (the platform default
-  image, which installs `ipykernel` on the first run). If you want to pin a registered
-  image (`snapshot=`), a registry image or a `daytona.v2.ImageBuilder` (`image=`),
-  update the `daytona_python` factory in `examples/tir/tool_manager.py`. An image that
-  already ships `ipykernel` avoids the install on every new sandbox and is required with
-  `network_block_all=True`.
+  image). The code interpreter works out of the box, including with
+  `network_block_all=True`. If you want to pin a registered image (`snapshot=`), a
+  registry image or a `daytona.v2.ImageBuilder` (`image=`), update the `daytona_python`
+  factory in `examples/tir/tool_manager.py`.
 
 ## Data engineering recipe
 
