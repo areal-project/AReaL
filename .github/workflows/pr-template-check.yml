@@ -212,7 +212,7 @@ jobs:
             const PLACEHOLDER_RE =
               /^(?:n\/?a|none|todo|tbd|nil|null|empty|nothing|no|skip|skipped|-+|\.+)$/i;
             const NO_RESULTS_RE =
-              /^(?:(?:training|eval|evaluation|benchmark|test|tests|results?)\s+)?(?:not\s+(?:run|tested|applicable|available|provided|needed)|no\s+(?:training\s+)?(?:results?|data|metrics|curves?)(?:\s+yet)?|pending|coming\s+soon|will\s+(?:add|update)\s+later)\.?$/i;
+              /^(?:(?:validation|training|eval|evaluation|benchmark|test|tests|results?)\s+)?(?:not\s+(?:run|tested|applicable|available|provided|needed)|no\s+(?:validation\s+|training\s+)?(?:results?|data|metrics|curves?)(?:\s+yet)?|pending|coming\s+soon|will\s+(?:add|update)\s+later)\.?$/i;
 
             function cleanBodyText(text) {
               return stripHtmlComments(text)
@@ -223,7 +223,7 @@ jobs:
                 .trim();
             }
 
-            function hasTrainingEvidence(sectionText) {
+            function hasValidationEvidence(sectionText) {
               const withoutComments = stripHtmlComments(sectionText);
 
               // Images (markdown or HTML) or URLs count as evidence (e.g., training curves, logs).
@@ -329,14 +329,14 @@ jobs:
             }
 
             if (isFeature) {
-              const trainingSection = extractSection(
+              const validationSection = extractSection(
                 body,
-                /^Training Results(?:\s*\([^)]*\))?$/i,
+                /^(?:Validation|Training) Results(?:\s*\([^)]*\))?$/i,
                 2,
               );
-              if (!hasTrainingEvidence(trainingSection)) {
+              if (!hasValidationEvidence(validationSection)) {
                 failures.push(
-                  '- **✨ New feature**: Missing training results under `## Training Results (Required for New Features)`. Please provide training curves/screenshots, evaluation metrics, or logs demonstrating the effect of this feature.',
+                  '- **✨ New feature**: Missing validation results under `## Validation Results (Required for New Features)`. Please provide training curves/metrics/logs (if training behavior is affected) or integration test / benchmark results (for infrastructure, SDK, or tooling changes).',
                 );
               }
             }
@@ -404,7 +404,7 @@ jobs:
               }
 
               core.setFailed(
-                'PR description is missing required classification, Training Results (for New Features), or Bug Manifestation & Discovery (for Bug Fixes).',
+                'PR description is missing required classification, Validation Results (for New Features), or Bug Manifestation & Discovery (for Bug Fixes).',
               );
             } else if (ownedComments.length > 0) {
               await deleteComments(ownedComments);

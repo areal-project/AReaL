@@ -53,9 +53,10 @@ git reset --soft origin/<base>
 - Follow the repository PR template at `.github/PULL_REQUEST_TEMPLATE.md`.
 - Summarize user-facing changes, risk areas, test commands run, and skipped suites with
   reasons.
-- For `feat` PRs, fill in `Training Results (Required for New Features)` with training
-  curves/metrics; for `fix` PRs, fill in both `### Symptoms / Manifestation` and
-  `### How It Was Discovered & Reproduced` under
+- For `feat` PRs, fill in `Validation Results (Required for New Features)` with training
+  curves/metrics (when training behavior is affected) or integration test / benchmark
+  results (for infrastructure, SDK, or tooling changes); for `fix` PRs, fill in both
+  `### Symptoms / Manifestation` and `### How It Was Discovered & Reproduced` under
   `Bug Manifestation & Discovery (Required for Bug Fixes)`. For external
   ready-for-review PRs, missing these sections fails CI and may lead to manual closure
   by maintainers.

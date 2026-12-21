@@ -5,8 +5,10 @@
 > **⚠️ Mandatory PR Requirements (External Ready-for-Review PRs) — PRs missing these
 > details may be closed by maintainers:**
 >
-> - **✨ New feature**: You MUST provide training results (e.g., reward/loss curves,
->   evaluation metrics, logs, or screenshots) demonstrating the effect of this feature.
+> - **✨ New feature**: You MUST provide validation results demonstrating the effect of
+>   this feature — training results (e.g., reward/loss curves, evaluation metrics, logs,
+>   or screenshots) when training behavior is affected, or integration test / benchmark
+>   results for infrastructure, SDK, or tooling changes.
 > - **🐛 Bug fix**: You MUST describe both the bug's symptoms/manifestation and how it
 >   was discovered and reproduced.
 
@@ -28,13 +30,16 @@ Fixes #(issue)
 - [ ] ⚡ Performance improvement
 - [ ] ✅ Test coverage improvement
 
-## Training Results (Required for New Features)
+## Validation Results (Required for New Features)
 
 <!--
 REQUIRED for external ready-for-review PRs if "✨ New feature" is selected or the PR
 title uses a `feat:` prefix; otherwise this PR may be closed by maintainers.
-Include training curves/screenshots, key evaluation metrics, and the experiment config
-or command used to validate the feature. Leave blank or write N/A for non-feature PRs.
+- If the feature affects training behavior: include training curves/screenshots, key
+  evaluation metrics, and the experiment config or command used to validate it.
+- For infrastructure, SDK integration, or developer tooling features: include
+  integration test outputs, end-to-end logs, or benchmark results.
+Leave blank or write N/A for non-feature PRs.
 -->
 
 ## Bug Manifestation & Discovery (Required for Bug Fixes)
@@ -65,8 +70,9 @@ N/A for non-bugfix PRs.
 - [ ] Branch is up to date with `main`
 - [ ] Self-reviewed via `/review-pr` command
 - [ ] This PR was created by a coding agent via `/create-pr`
-- [ ] For New Features: training results are provided; for Bug Fixes: bug manifestation
-  and how it was discovered are explained
+- [ ] For New Features: validation results (training results, integration tests, or
+  benchmarks) are provided; for Bug Fixes: bug manifestation and how it was discovered
+  are explained
 - [ ] This PR is a breaking change
 
 **Breaking Change Details (if applicable):**
