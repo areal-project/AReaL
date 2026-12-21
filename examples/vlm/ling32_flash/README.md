@@ -186,6 +186,13 @@ the final batch. Set `pack_batches_per_epoch` to override the step count. For gl
 packing, use only `packing: true` as the packing option. Omit all packing options for
 ordinary sample batches.
 
+For Ling packed SFT, router z-loss excludes the alignment padding in every row. Prompt,
+image and response tokens all contribute. The default reduction uses the number of real
+tokens in the pack across TP and CP. Full activation recomputation reuses that count.
+Selective MoE-only recomputation can require a scalar reduction to recover it. Per-token
+training keeps Megatron's final loss normalization. Expert-bias updates exclude padding.
+The dispatch map and the expert-load metrics still include executed padding.
+
 For packed image SFT, the first pipeline stage assigns each whole image to one rank in
 the TP × CP group. Each rank reads its own patches from Arrow. A differentiable
 all-to-all sends each projected vector to its token position, including images that

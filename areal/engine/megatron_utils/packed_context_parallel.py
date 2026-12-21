@@ -749,6 +749,11 @@ def packed_context_parallel_forward(
     # this forward. MCore 0.19 derives targets from input_ids and performs the
     # boundary-safe rolls internally.
     extra_forward_kwargs: dict[str, Any] = {}
+    if use_model_packed_seq and "sft_padding_mask" in input_:
+        # The Ling bridge supplies decoder_input, bypassing GPT's SP scatter.
+        # Every PP stage receives its own local mask and the same pack length.
+        packed_seq_params.sft_num_tokens = input_["sft_num_tokens"]
+        extra_forward_kwargs["padding_mask"] = input_["sft_padding_mask"]
     mtp_loss_mask = input_.get("mtp_loss_mask", None)
     mtp_version_mask = input_.get("mtp_version_mask", None)
     if mtp_version_mask is not None and mtp_loss_mask is None:

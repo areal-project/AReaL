@@ -1015,6 +1015,7 @@ class MegatronEngine(TrainEngine):
                     vl_config,
                     freeze_vision_model=bool(freeze_vision),
                     freeze_vision_projection=bool(freeze_projection),
+                    packed_sft=bool(self._packed_sft_files),
                 )
             elif "BailingMoeV3ForCausalLM" in architectures:
                 if self.mcore_config.enable_mtp:
@@ -4242,6 +4243,16 @@ class MegatronEngine(TrainEngine):
             )
             for batch, rows in zip(batches.padded_mbs, groups, strict=True):
                 batch["sft_pack_indices"] = rows
+            if (
+                self.bridge_cls == "mbridge"
+                and self.hf_config.model_type == "bailing_moe_v3_vl"
+            ):
+                from areal.models.mcore.ling_moe import prepare_ling_padding
+
+                for item in batches:
+                    prepare_ling_padding(
+                        item, sequence_parallel=self.tf_config.sequence_parallel
+                    )
             return batches
         assert "attention_mask" in input_ and "input_ids" in input_
         # Parallel sizes

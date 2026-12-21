@@ -106,7 +106,7 @@ def main():
     for cp in (1, 2):
         mpu.initialize_model_parallel(context_parallel_size=cp)
         model_parallel_cuda_manual_seed(42)
-        bridge = LingVLBridge(config)
+        bridge = LingVLBridge(config, packed_sft=True)
         bridge.dtype = torch.bfloat16
         bridge.set_extra_args(
             context_parallel_size=cp,
@@ -141,6 +141,11 @@ def main():
             )
             local_pixels = pixels[plan.patches]
             plan = tensor_container_to(plan, ids.device)
+        # Mask both row tails. Under zigzag CP they land on the same rank.
+        padding = torch.arange(320, device=ids.device)
+        padding = ((padding >= 121) & (padding < 128)) | (padding >= 291)
+        params.sft_num_tokens = 121 + (291 - 128)
+        local_padding = split_packed_seqs_for_context_parallel(padding, cu)
         output = model(
             ids,
             None,
@@ -148,6 +153,7 @@ def main():
             pixel_values=local_pixels,
             image_grid_thw=grid,
             packed_image_plan=plan,
+            padding_mask=local_padding.unsqueeze(0),
             packed_seq_params=params,
         )
         if cp == 1:
@@ -163,6 +169,7 @@ def main():
                 )
         coefficients = torch.linspace(0.5, 1.5, 320, device="cuda")
         coefficients = split_packed_seqs_for_context_parallel(coefficients, cu)
+        coefficients = coefficients.masked_fill(local_padding, 0)
         loss = (output.float().square().mean(-1).squeeze(0) * coefficients).sum() / 320
         loss.backward()
         grads = {}
