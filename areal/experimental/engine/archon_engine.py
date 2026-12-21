@@ -113,7 +113,7 @@ from areal.utils.data import (
     unsqueeze_mb_list,
 )
 from areal.utils.functional import gather_logprobs, gather_logprobs_entropy
-from areal.utils.hf_utils import load_hf_tokenizer
+from areal.utils.hf_utils import hf_module_lock, load_hf_tokenizer
 from areal.utils.lock import DistributedLock
 from areal.utils.moe_metrics import MoEMetrics
 from areal.utils.offload import is_tms_enabled, torch_memory_saver
@@ -165,10 +165,11 @@ class ArchonEngine(TrainEngine):
         self.enable_tree_training = config.enable_tree_training
 
         # Model Configuration (loaded during __init__)
-        self.model_config: PretrainedConfig = AutoConfig.from_pretrained(
-            pretrained_model_name_or_path=self.config.path,
-            trust_remote_code=True,
-        )
+        with hf_module_lock():
+            self.model_config: PretrainedConfig = AutoConfig.from_pretrained(
+                pretrained_model_name_or_path=self.config.path,
+                trust_remote_code=True,
+            )
         self._validate_model_type()
 
         self.spec: ModelSpec = get_model_spec(

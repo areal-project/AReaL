@@ -37,6 +37,7 @@ from areal.models.mcore.vocab_parallel_head import (
     replace_output_layer_with_areal_lm_head,
 )
 from areal.utils import logging
+from areal.utils.hf_utils import hf_module_lock
 
 logger = logging.getLogger("MCoreRegistry")
 
@@ -363,10 +364,11 @@ def make_hf_and_mcore_config(
     elif bridge is not None and bridge_type == "mcore-bridge":
         return bridge.hf_config, bridge.config
     else:
-        hf_config: PretrainedConfig = AutoConfig.from_pretrained(
-            pretrained_model_name_or_path=hf_path,
-            trust_remote_code=True,
-        )
+        with hf_module_lock():
+            hf_config: PretrainedConfig = AutoConfig.from_pretrained(
+                pretrained_model_name_or_path=hf_path,
+                trust_remote_code=True,
+            )
         assert len(hf_config.architectures) == 1
         architecture = hf_config.architectures[0]
         if architecture == "Qwen3ForCausalLM":

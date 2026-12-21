@@ -48,7 +48,7 @@ from areal.utils import name_resolve, names, seeding, stats_tracker
 from areal.utils.dynamic_import import import_from_string
 from areal.utils.environ import envs
 from areal.utils.errors import ModelExecutionTimeoutError
-from areal.utils.hf_utils import load_hf_processor_and_tokenizer
+from areal.utils.hf_utils import hf_module_lock, load_hf_processor_and_tokenizer
 from areal.utils.logging import getLogger
 from areal.utils.network import find_free_ports, gethostip
 from areal.v2.inference_service.router.backend import RoutingError
@@ -524,10 +524,11 @@ async def configure(raw_request: Request):
 
         from areal.engine.r3.config import resolve_r3_moe_config
 
-        hf_config = AutoConfig.from_pretrained(
-            config.actor.path,
-            trust_remote_code=True,
-        )
+        with hf_module_lock():
+            hf_config = AutoConfig.from_pretrained(
+                config.actor.path,
+                trust_remote_code=True,
+            )
         r3_config = resolve_r3_moe_config(hf_config)
         _r3_num_moe_layers = r3_config.num_moe_layers
         _r3_topk = r3_config.topk

@@ -68,7 +68,7 @@ from areal.utils.dataloader import create_dataloader
 from areal.utils.dte import apply_dte_config_envvars
 from areal.utils.environ import is_single_controller
 from areal.utils.evaluator import Evaluator
-from areal.utils.hf_utils import load_hf_processor_and_tokenizer
+from areal.utils.hf_utils import hf_module_lock, load_hf_processor_and_tokenizer
 from areal.utils.perf_tracer import Category
 from areal.utils.recover import RecoverHandler
 from areal.utils.rollout_timeperf import RolloutTraceObserver
@@ -2161,10 +2161,11 @@ class PPOTrainer:
         if self._r3_moe_config is None:
             from transformers import AutoConfig
 
-            hf_config = AutoConfig.from_pretrained(
-                self.config.actor.path,
-                trust_remote_code=True,
-            )
+            with hf_module_lock():
+                hf_config = AutoConfig.from_pretrained(
+                    self.config.actor.path,
+                    trust_remote_code=True,
+                )
             self._r3_moe_config = resolve_r3_moe_config(hf_config)
         return self._r3_moe_config
 
