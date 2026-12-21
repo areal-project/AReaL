@@ -20,6 +20,7 @@ from areal.engine.megatron_utils.packed_context_parallel import (
     split_packed_seqs_for_context_parallel,
 )
 from areal.models.mcore.ling_vl_bridge import LingVLBridge
+from areal.utils.data import tensor_container_to
 
 
 def main():
@@ -129,12 +130,24 @@ def main():
             }
         else:
             model.load_state_dict(state, strict=False)
+        local_pixels, plan = pixels, None
+        if cp > 1 and pixels is not None:
+            planner = model.enable_packed_vision()
+            assert planner is not None
+            plan = planner(
+                grid.cpu(),
+                input_ids=torch.cat((ids[0, :128], ids[1])).cpu(),
+                cu_seqlens=cu.cpu(),
+            )
+            local_pixels = pixels[plan.patches]
+            plan = tensor_container_to(plan, ids.device)
         output = model(
             ids,
             None,
             None,
-            pixel_values=pixels,
+            pixel_values=local_pixels,
             image_grid_thw=grid,
+            packed_image_plan=plan,
             packed_seq_params=params,
         )
         if cp == 1:

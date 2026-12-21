@@ -117,9 +117,9 @@ checkpoint at the configured path can be reused across runs.
 and expert EP8 on the same sixteen GPUs. The two rollout replicas each use TP8. Use this
 configuration with the colocated launcher above.
 
-The Ling bridge computes vision features and multimodal positions from full input rows.
-It then packs each sequence and partitions the decoder embeddings across context ranks
-in zigzag order. Each pipeline stage computes the full packed M-RoPE angles for MLA. KDA
+For packed text and images, the Ling bridge computes multimodal positions from full rows
+and image grids. It applies the zigzag CP split before embedding and keeps the resulting
+SP slices local. Each pipeline stage computes the full packed M-RoPE angles for MLA. KDA
 exchanges sequence and head partitions and uses the packed sequence boundaries for its
 convolution and recurrent state. The verified Megatron Core 0.19.0 runtime handles
 per-sequence offsets in packed RoPE with `apply_rope_fusion=False`. The Ling MLA bridge
@@ -185,6 +185,18 @@ is the number of packs divided by batch size, rounded up. The next shuffled pass
 the final batch. Set `pack_batches_per_epoch` to override the step count. For global
 packing, use only `packing: true` as the packing option. Omit all packing options for
 ordinary sample batches.
+
+For packed image SFT, the first pipeline stage assigns each whole image to one rank in
+the TP × CP group. Each rank reads its own patches from Arrow. A differentiable
+all-to-all sends each projected vector to its token position, including images that
+cross CP or SP boundaries. Repeated image references and activation recomputation still
+run separately. Megatron sums trainable vision and projector gradients across TP once
+per step. Text-only datasets skip this extra reduction.
+
+This path runs automatically with native Megatron DDP, sequence parallelism when TP
+exceeds one, and gradient reduction and parameter gathering overlap disabled. Look for
+`Sharding packed Ling images` in the worker log. Other layouts use replicated vision
+features within TP. Video and unpacked inputs retain the full-row path.
 
 To prepare the Arrow directory separately, run the converter before training.
 

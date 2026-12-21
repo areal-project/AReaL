@@ -664,9 +664,8 @@ def packed_context_parallel_forward(
                     "Attention mask and tree attention are not supported with "
                     "the model-packed THD forward."
                 )
-            # Keep the full BSHD inputs on every CP rank. The bridge first fuses
-            # vision embeddings and computes multimodal RoPE, then partitions
-            # the resulting THD sequence with its model-owned CP layout.
+            # Preserve full rows and grids for multimodal RoPE. The bridge
+            # owns the CP/SP layout and may receive only local image patches.
             input_ids, attention_mask, _, max_seqlen = _reconstruct_padded_2d(
                 input_ids, cu_seqlens, input_.get("max_seqlen")
             )
@@ -719,6 +718,9 @@ def packed_context_parallel_forward(
         for key in _VLM_FORWARD_KEYS:
             if key in input_:
                 vlm_kwargs[key] = input_[key]
+
+        if use_model_packed_seq and "packed_image_plan" in input_:
+            vlm_kwargs["packed_image_plan"] = input_["packed_image_plan"]
 
     if is_vision_model and input_.get("mm_token_type_ids") is not None:
         token_types = input_["mm_token_type_ids"]

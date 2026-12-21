@@ -6,7 +6,7 @@ import copy
 import json
 import math
 import sys
-from functools import cached_property
+from functools import cached_property, partial
 from pathlib import Path
 from types import MethodType
 
@@ -155,6 +155,52 @@ class LingVLGPTModel(GPTModel):
                 self.linear_proj.requires_grad_(False)
             self._freeze_vision_model = freeze_vision_model
 
+    def enable_packed_vision(self):
+        """Configure image sharding once, after DDP wraps the first PP stage."""
+        from areal.models.mcore.ling_vision import plan_packed_images
+
+        tp, cp = self.pg_collection.tp, self.pg_collection.cp
+        group = getattr(self.pg_collection, "tp_cp", None)
+        if (
+            group is None
+            or group.size() == 1
+            or group.size() != tp.size() * cp.size()
+            or (tp.size() > 1 and not self.config.sequence_parallel)
+        ):
+            return None
+        if group.rank() != cp.rank() * tp.size() + tp.rank():
+            raise ValueError("Packed Ling vision requires TP-fastest group ordering")
+        self._trainable_vision = any(
+            param.requires_grad
+            for module in (self.visual, self.linear_proj)
+            for param in module.parameters()
+        )
+        if tp.size() > 1:
+            # DDP covers DP x CP. Let MCore sum disjoint image gradients
+            # across TP once per step in finalize_model_grads, just like SP.
+            for module in (self.visual, self.linear_proj):
+                for param in module.parameters():
+                    if param.requires_grad:
+                        param.sequence_parallel = True
+            self._vision_tp_size = tp.size()
+        return partial(
+            plan_packed_images,
+            image_token_id=self._vl_config.image_token_id,
+            merge_size=self._vl_config.vision_config.spatial_merge_size,
+            rank=group.rank(),
+            tp_size=tp.size(),
+            cp_size=cp.size(),
+        )
+
+    def _replicated_vision_features(self, pixels, grid):
+        features = self._vision_features(pixels, grid)
+        # A non-sharded forward (e.g. video) already gives every TP peer
+        # identical feature gradients. Compensate for the new TP sum.
+        size = getattr(self, "_vision_tp_size", 1)
+        if size > 1 and features.requires_grad:
+            features.register_hook(lambda grad: grad / size)
+        return features
+
     def _project_vision(self, pixels, grid):
         # Keep the projector in the outer grad context. Even a frozen projector
         # must pass gradients back to a trainable encoder.
@@ -208,6 +254,7 @@ class LingVLGPTModel(GPTModel):
         pixel_values_videos=None,
         video_grid_thw=None,
         mm_token_type_ids=None,
+        packed_image_plan=None,
         packed_seq_params=None,
         **kwargs,
     ):
@@ -220,10 +267,13 @@ class LingVLGPTModel(GPTModel):
         if (
             packed_seq_params is not None
             and video_grid_thw is None
-            and getattr(self.config, "context_parallel_size", 1) > 1
-            and getattr(self.config, "tensor_model_parallel_size", 1) == 1
+            and pixel_values_videos is None
         ):
-            from areal.models.mcore.ling_vision import local_image_features
+            from areal.models.mcore.ling_vision import (
+                insert_local_image_features,
+                insert_sharded_image_features,
+                local_image_features,
+            )
 
             # Avoid materializing a [rows, max_row_length, hidden] activation
             # for a 256K pack. mRoPE angles still use global positions.
@@ -240,10 +290,30 @@ class LingVLGPTModel(GPTModel):
             ids = packed[local].unsqueeze(0)
             hidden = None
             if self.pre_process:
+                # Embedding already reduce-scatters the CP-local tokens under SP.
+                # Keep each slice in place, including image-free microbatches.
                 hidden = self.embedding(ids, positions[0][:, local])
-                if pixel_values is not None:
-                    where, features = local_image_features(
+                sp_group = (
+                    self.pg_collection.tp if self.config.sequence_parallel else None
+                )
+                sp_size = sp_group.size() if sp_group is not None else 1
+                if hidden.size(0) * sp_size != local.numel():
+                    raise ValueError(
+                        "Ling packed embedding does not match CP/SP layout"
+                    )
+                if packed_image_plan is not None:
+                    hidden = insert_sharded_image_features(
+                        hidden,
                         self._vision_features,
+                        pixel_values,
+                        image_grid_thw,
+                        packed_image_plan,
+                        self.pg_collection.tp_cp,
+                        trainable=self._trainable_vision,
+                    )
+                elif pixel_values is not None:
+                    where, features = local_image_features(
+                        self._replicated_vision_features,
                         pixel_values,
                         image_grid_thw,
                         self._vl_config.vision_config.spatial_merge_size,
@@ -251,8 +321,11 @@ class LingVLGPTModel(GPTModel):
                         local,
                     )
                     if features is not None:
-                        hidden = hidden.index_copy(
-                            0, where, features.to(hidden.dtype).unsqueeze(1)
+                        hidden = insert_local_image_features(
+                            hidden,
+                            where,
+                            features,
+                            tp_group=sp_group,
                         )
             return super().forward(
                 ids,
@@ -275,7 +348,7 @@ class LingVLGPTModel(GPTModel):
             ):
                 if pixels is None:
                     continue
-                features = self._vision_features(pixels, grid)
+                features = self._replicated_vision_features(pixels, grid)
                 if features.shape[0] != mask.sum().item():
                     raise ValueError(
                         "Ling vision feature count differs from placeholder count"

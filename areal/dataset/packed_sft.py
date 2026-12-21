@@ -275,24 +275,56 @@ def packed_sft_microbatches(data, path, mb_spec, alignment):
     ), groups
 
 
-def load_pack_vision(path, rows, *, pixels):
-    """Slice nested Arrow buffers without decoding the entire dataset to Python."""
+def packed_sft_has_images(path: tuple[str, ...]) -> bool:
+    """Inspect only Arrow list offsets, without reading any pixel buffers."""
+    ds = _open_split(path)
+    if "multi_modal_input" not in ds.column_names:
+        return False
+    counts = pc.list_value_length(ds.data.column("multi_modal_input"))
+    return bool(pc.max(counts).as_py())
+
+
+def load_pack_vision(path, rows, *, pixels, plan_vision=None):
+    """Keep global grids for mRoPE but read only this rank's Arrow patches."""
     ds = _open_split(path)
     if "multi_modal_input" not in ds.column_names:
         return {}
     grids = []
-    values = []
+    buffers = []
     for row in rows:
         for item in ds.data["multi_modal_input"][row].values:
             grids.append(torch.tensor(item["image_grid_thw"].as_py(), dtype=torch.long))
             if pixels:
-                patches = item["pixel_values"].values
-                width = len(patches[0].values)
-                flat = patches.flatten().to_numpy()
-                values.append(torch.from_numpy(flat.copy()).view(len(patches), width))
+                buffers.append(item["pixel_values"].values)
     if not grids:
         return {}
-    result = {"image_grid_thw": torch.cat(grids)}
-    if pixels:
+    grid = torch.cat(grids)
+    result = {"image_grid_thw": grid}
+    if not pixels:
+        return result
+    start, stop = 0, sum(map(len, buffers))
+    if plan_vision is not None:
+        if stop != grid.prod(1).sum():
+            raise ValueError("Packed SFT patch count differs from image grids")
+        plan = plan_vision(grid)
+        result["packed_image_plan"] = plan
+        start, stop = plan.patches.start, plan.patches.stop
+    values = []
+    offset = 0
+    for patches in buffers:
+        lo, hi = max(start - offset, 0), min(stop - offset, len(patches))
+        offset += len(patches)
+        if hi <= lo:
+            continue
+        width = len(patches[lo].values)
+        flat = patches.slice(lo, hi - lo).flatten().to_numpy()
+        values.append(torch.from_numpy(flat.copy()).view(hi - lo, width))
+    if not values:
+        # A rank without images still needs an empty payload for all-to-all.
+        empty = buffers[0].slice(0, 0).flatten().to_numpy()
+        result["pixel_values"] = torch.from_numpy(empty.copy()).view(
+            0, len(buffers[0][0].values)
+        )
+    else:
         result["pixel_values"] = torch.cat(values) if len(values) > 1 else values[0]
     return result
