@@ -12,13 +12,16 @@ from transformers.dynamic_module_utils import (
     get_class_from_dynamic_module,
 )
 
+from areal.utils.hf_utils import hf_module_lock
+
 
 def load_model_class(path, config):
     class_ref = config.auto_map["AutoModelForCausalLM"]
-    # Another rank may create the module after Python cached a missing directory.
-    get_cached_module_file(str(path), class_ref.rsplit(".", 1)[0] + ".py")
-    importlib.invalidate_caches()
-    model_class = get_class_from_dynamic_module(class_ref, str(path))
+    with hf_module_lock():
+        # Another rank may create the module after Python cached a missing directory.
+        get_cached_module_file(str(path), class_ref.rsplit(".", 1)[0] + ".py")
+        importlib.invalidate_caches()
+        model_class = get_class_from_dynamic_module(class_ref, str(path))
 
     # Match AutoModel.from_pretrained: Transformers uses this registration to
     # protect loaded tensors from the remote model's in-place initializer.

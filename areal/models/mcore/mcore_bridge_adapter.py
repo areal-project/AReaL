@@ -115,9 +115,12 @@ class MCoreBridgeAdapter:
 
         from transformers import AutoConfig
 
-        self.hf_config: PretrainedConfig = AutoConfig.from_pretrained(
-            model_path, trust_remote_code=True
-        )
+        from areal.utils.hf_utils import hf_module_lock
+
+        with hf_module_lock():
+            self.hf_config: PretrainedConfig = AutoConfig.from_pretrained(
+                model_path, trust_remote_code=True
+            )
         if self.hf_config.model_type == "qwen4_exp" and not language_model_only:
             from areal.engine.megatron_utils.qwen4_exp_mrope import (
                 require_qwen4_exp_vision_runtime,

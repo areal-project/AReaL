@@ -199,6 +199,7 @@ from areal.utils.data import (
 from areal.utils.functional import gather_logprobs, gather_logprobs_entropy
 from areal.utils.hf_utils import (
     finalize_hf_export,
+    hf_module_lock,
     load_hf_config_snapshot,
     load_hf_processor_and_tokenizer,
     load_hf_tokenizer,
@@ -981,10 +982,12 @@ class MegatronEngine(TrainEngine):
 
                 from areal.models.mcore.ling_vl_bridge import LingVLBridge
 
-                self.bridge = LingVLBridge(
-                    AutoConfig.from_pretrained(
+                with hf_module_lock():
+                    vl_config = AutoConfig.from_pretrained(
                         self.config.path, trust_remote_code=True
-                    ),
+                    )
+                self.bridge = LingVLBridge(
+                    vl_config,
                     freeze_vision_model=bool(freeze_vision),
                     freeze_vision_projection=bool(freeze_projection),
                 )
@@ -1005,9 +1008,10 @@ class MegatronEngine(TrainEngine):
                 # architecture so KDA + gated-MLA weights use the v3 bridge.
                 self.bridge = BailingV3Bridge(hf_config)
             else:
-                self.bridge = mbridge.AutoBridge.from_pretrained(
-                    self.config.path, trust_remote_code=True
-                )
+                with hf_module_lock():
+                    self.bridge = mbridge.AutoBridge.from_pretrained(
+                        self.config.path, trust_remote_code=True
+                    )
             self.bridge.dtype = self.dtype
             if self.mcore_config.disable_parameter_transpose_cache:
                 self.bridge.set_extra_args(disable_parameter_transpose_cache=True)
@@ -1087,11 +1091,12 @@ class MegatronEngine(TrainEngine):
                 raise NotImplementedError(
                     "Tree training is not supported with bridge_type='megatron-bridge'."
                 )
-            self.bridge = MegatronBridgeAutoBridge.from_hf_pretrained(
-                self.config.path,
-                trust_remote_code=True,
-                dtype=self.config.dtype,
-            )
+            with hf_module_lock():
+                self.bridge = MegatronBridgeAutoBridge.from_hf_pretrained(
+                    self.config.path,
+                    trust_remote_code=True,
+                    dtype=self.config.dtype,
+                )
             self.logger.info(
                 "Using megatron-bridge to create models and hf model save/load in MegatronEngine."
             )

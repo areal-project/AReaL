@@ -145,7 +145,11 @@ from areal.utils.data import (
     unsqueeze_mb_list,
 )
 from areal.utils.functional import gather_logprobs, gather_logprobs_entropy
-from areal.utils.hf_utils import load_hf_processor_and_tokenizer, load_hf_tokenizer
+from areal.utils.hf_utils import (
+    hf_module_lock,
+    load_hf_processor_and_tokenizer,
+    load_hf_tokenizer,
+)
 from areal.utils.lr_scheduler import get_num_warmup_steps
 from areal.utils.moe_metrics import MoEMetrics
 from areal.utils.network import find_free_ports, format_host_for_url, gethostip
@@ -274,10 +278,11 @@ class FSDPEngine(TrainEngine):
         self.weight_update_master_addr: str
         self.weight_update_master_port: int
 
-        self.model_config = AutoConfig.from_pretrained(
-            pretrained_model_name_or_path=self.config.path,
-            trust_remote_code=True,
-        )
+        with hf_module_lock():
+            self.model_config = AutoConfig.from_pretrained(
+                pretrained_model_name_or_path=self.config.path,
+                trust_remote_code=True,
+            )
         self.is_vision_model = is_valid_vision_model(self.model_config.model_type)
 
         # FSDP-specific initialization

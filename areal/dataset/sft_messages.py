@@ -16,7 +16,7 @@ from areal.dataset.swe_sft.tokenization import (
     _tokenize_and_mask,
 )
 from areal.utils import logging
-from areal.utils.hf_utils import load_hf_tokenizer
+from areal.utils.hf_utils import hf_module_lock, load_hf_tokenizer
 
 logger = logging.getLogger("SFTMessages")
 
@@ -207,9 +207,10 @@ def read_rows(
     _patch_chat_template_for_training(tokenizer)
     processor = None
     if getattr(tokenizer, "image_token_id", None) is not None:
-        processor = AutoImageProcessor.from_pretrained(
-            model, trust_remote_code=True, use_fast=False
-        )
+        with hf_module_lock():
+            processor = AutoImageProcessor.from_pretrained(
+                model, trust_remote_code=True, use_fast=False
+            )
     files = sorted(path.rglob("*.jsonl")) if path.is_dir() else [path]
     if not files:
         raise ValueError(f"No JSONL files under {path}")
