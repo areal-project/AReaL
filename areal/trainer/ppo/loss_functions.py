@@ -203,7 +203,7 @@ def reference_kl_loss(
     )
     if kl_loss_type in ("low_var_kl", "k3"):
         log_ratio = torch.clamp(safe_ref_logp - safe_logprobs, min=-20.0, max=20.0)
-        raw_token_kl = torch.exp(log_ratio) - log_ratio - 1.0
+        raw_token_kl = torch.expm1(log_ratio) - log_ratio
         if kl_loss_clip is not None:
             clipped_mask = (raw_token_kl.detach() > kl_loss_clip) & mask
             token_kl = torch.clamp(raw_token_kl, max=kl_loss_clip)

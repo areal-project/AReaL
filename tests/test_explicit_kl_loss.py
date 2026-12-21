@@ -176,6 +176,23 @@ def test_explicit_kl_loss_k3_value_and_gradient(kl_loss_type):
     assert torch.all(torch.sign(grad) == torch.sign(student - ref))
 
 
+def test_k3_preserves_small_penalties_near_zero_in_float32():
+    """Compare both signs of a small log-ratio against a float64 oracle."""
+    x = torch.tensor([[-1.0, -1.0]], dtype=torch.float32, requires_grad=True)
+    ref = x.detach() + torch.tensor([[1e-4, -1e-4]])
+    with _capture_loss_stats(DistributedStatsTracker()):
+        values = reference_kl_loss(
+            outputs={"logprobs": x},
+            batch={"ref_logp": ref},
+            mask=torch.ones_like(x, dtype=torch.bool),
+        )
+    r = ref.double() - x.detach().double()
+    expected = torch.exp(r) - r - 1.0
+    torch.testing.assert_close(values.double(), expected, rtol=2e-3, atol=0)
+    (grad,) = torch.autograd.grad(values.sum(), x)
+    torch.testing.assert_close(grad.double(), 1.0 - torch.exp(r), rtol=2e-3, atol=0)
+
+
 @pytest.mark.parametrize("kl_loss_type", ["k2", "mse"])
 def test_explicit_kl_loss_k2_value_and_gradient(kl_loss_type):
     """k2/mse computes 0.5*(logp - ref)^2 with reverse-KL analytical gradient."""
@@ -1182,6 +1199,67 @@ def test_reference_kl_uses_rejection_decision_not_underflowed_weight(
                 assert (f"{prefix}{key}/{suffix}" in stats) == upper_only
 
 
+@pytest.mark.parametrize("decoupled", [False, True])
+@pytest.mark.parametrize("path", ["ppo", "cispo", "joint_mopd"])
+def test_reference_kl_follows_decoupled_filtering_with_reused_logp(path, decoupled):
+    """Only decoupled KL inherits rejection. Version masking always applies."""
+    x = torch.tensor([[-1.0, -1.0]], requires_grad=True)
+    data = _rl_input_data(
+        [[-3.0, -3.0]],
+        [[-2.0, -2.0]],
+        dtype=x.dtype,
+        policy_version_mask=torch.tensor([[True, False]]),
+    )
+    common = dict(
+        kl_loss_type="k2",
+        prox_logp_method="reuse_train_logp",
+        use_decoupled_loss=decoupled,
+        rejection_sampling=RejectionSamplingConfig(action="mask", upper=2.0),
+        use_cispo_loss=path == "cispo",
+        eps_clip_higher=2.0,
+    )
+    mopd = None
+    if path == "joint_mopd":
+        mopd = MOPDLossConfig(rl_coefficient=1.0)
+        data.update(
+            mopd_teacher_logp_sum=x.detach(),
+            mopd_teacher_weight_sum=torch.ones_like(x),
+            mopd_behavior_logprobs=data["logprobs"],
+        )
+    cfg = PPOActorConfig(
+        kl_ctl=0.0,
+        ppo_n_minibatches=1,
+        recompute_logprob=False,
+        losses={"kl": {"implementation": "reference_kl"}},
+        **common,
+    )
+    named = ActorLoss(cfg).prepare(data).for_steps([data])[0]
+    tracker = DistributedStatsTracker()
+    with _capture_loss_stats(tracker):
+        loss = grpo_loss_fn(
+            x,
+            x * 0,
+            data,
+            eps_clip=0.2,
+            c_clip=None,
+            use_kl_loss=True,
+            kl_loss_coef=1.0,
+            mopd_loss_config=mopd,
+            **common,
+        )
+        named_kl = named(x, x * 0, data)["kl"] / named.loss_weight(data)["kl"]
+
+    # exp(-1 - (-3)) exceeds 2. The original denominator counts both tokens.
+    expected = 0.0 if decoupled else 0.25
+    for value in (loss, named_kl):
+        assert value.item() == expected
+        (grad,) = torch.autograd.grad(value, x)
+        torch.testing.assert_close(grad, torch.tensor([[2 * expected, 0.0]]))
+    stats = tracker.export()
+    assert stats["n_kl_tokens"] == stats["kl/n_kl_tokens"] == int(not decoupled)
+    assert stats["weighted_explicit_kl_loss/avg"] == stats["kl/loss/avg"] == expected
+
+
 @pytest.mark.parametrize("path", ["ppo", "cispo", "pure_mopd"])
 def test_explicit_kl_loss_respects_rejection_sampling_mask(path):
     """Rejected tokens are excluded from both explicit KL numerator and logged avg."""
@@ -1197,7 +1275,10 @@ def test_explicit_kl_loss_respects_rejection_sampling_mask(path):
         upper=2.0,
     )
     data = _rl_input_data(STUDENT, REF, dtype=torch.float32, prox_logp=prox_logp)
-    kwargs = {"rejection_sampling": rejection_cfg}
+    kwargs = {
+        "rejection_sampling": rejection_cfg,
+        "use_decoupled_loss": path != "pure_mopd",
+    }
     if path == "cispo":
         kwargs.update(use_cispo_loss=True, eps_clip=1.0, eps_clip_higher=4.0)
     elif path == "pure_mopd":

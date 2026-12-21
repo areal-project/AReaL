@@ -1336,9 +1336,12 @@ def grpo_loss_fn(
         compute_logp_mask=compute_logp_mask,
     )
 
-    # A retained token's importance weight can underflow to zero. It still
-    # contributes to reference KL even when behave_mask excludes it.
-    return finalize_loss(loss, stat.get("rejection_loss_mask", loss_mask))
+    # Match named reference KL. Keep version and M2 masks in both modes.
+    # Use the rejection decision directly since a retained weight can underflow.
+    kl_mask = (
+        stat.get("rejection_loss_mask", loss_mask) if use_decoupled_loss else loss_mask
+    )
+    return finalize_loss(loss, kl_mask)
 
 
 # =============================================================================
