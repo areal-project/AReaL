@@ -11,6 +11,21 @@ import torch.distributed as dist
 from areal.utils.data import TRANSPORT_DUMMY_KEY
 
 
+def reduce_entropy_totals(
+    totals: torch.Tensor,
+    dp_group: dist.ProcessGroup,
+    context_and_model_parallel_group: dist.ProcessGroup,
+) -> None:
+    """Give every replica the same feedback before the next entropy backward."""
+    # CP and TP already see the full sequence and vocabulary. Count each DP
+    # shard once, even if filtering decisions differ across replicas.
+    dist.all_reduce(totals, group=dp_group)
+    # With the engine's tp-cp-ep-dp-pp order the last group member is on
+    # the final pipeline stage. Its gate must govern every CP/TP replica.
+    src = dist.get_process_group_ranks(context_and_model_parallel_group)[-1]
+    dist.broadcast(totals, src=src, group=context_and_model_parallel_group)
+
+
 def compute_global_token_count(
     microbatches: Iterable[Mapping[str, Any]],
     dp_group: dist.ProcessGroup,

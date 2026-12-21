@@ -96,6 +96,7 @@ from areal.engine.megatron_utils.gpu_staged_optimizer import (
 )
 from areal.engine.megatron_utils.loss import (
     compute_global_token_count,
+    reduce_entropy_totals,
     scale_named_loss_for_native,
 )
 from areal.engine.megatron_utils.megatron import (
@@ -4598,15 +4599,11 @@ class MegatronPPOActor(MegatronEngine):
         super().__init__(config)
         self.actor = PPOActor(config, self, entropy_reducer=self._reduce_entropy_totals)
 
-    @staticmethod
-    def _reduce_entropy_totals(totals: torch.Tensor) -> None:
-        # TP and CP already expose the full vocabulary and sequence. Only the
-        # last pipeline stage has computed the loss and accumulated feedback.
-        dist.all_reduce(totals, group=mpu.get_data_parallel_group())
-        dist.broadcast(
+    def _reduce_entropy_totals(self, totals: torch.Tensor) -> None:
+        reduce_entropy_totals(
             totals,
-            src=mpu.get_pipeline_model_parallel_last_rank(),
-            group=mpu.get_pipeline_model_parallel_group(),
+            dp_group=self.data_parallel_group,
+            context_and_model_parallel_group=self.context_and_model_parallel_group,
         )
 
     def initialize(
