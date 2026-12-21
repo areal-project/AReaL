@@ -69,7 +69,8 @@ def test_awex_fp8_ipc_preserves_weight_bits_and_scales():
         queue.close()
 
 
-def test_qwen35_fp8_train_and_infer_byte_scale_mapping():
+@pytest.mark.parametrize("tp,block", [(2, 128), (1, 32)])
+def test_qwen35_fp8_train_and_infer_byte_scale_mapping(tp, block):
     from awex.models.registry import (
         get_infer_weights_converter,
         get_train_weights_converter,
@@ -89,18 +90,18 @@ def test_qwen35_fp8_train_and_infer_byte_scale_mapping():
     )
     train_rank = RankInfo(
         tp_rank=0,
-        tp_size=2,
+        tp_size=tp,
         pp_rank=0,
         pp_size=1,
-        dp_rank=3,
-        dp_size=4,
+        dp_rank=6 // tp,
+        dp_size=8 // tp,
         ep_rank=6,
         ep_size=8,
         ep_tp_rank=0,
         ep_tp_size=1,
         attn_tp_rank=0,
-        attn_tp_size=2,
-        attn_dp_rank=3,
+        attn_tp_size=tp,
+        attn_dp_rank=6 // tp,
         world_size=8,
         global_rank=6,
         local_rank=6,
@@ -148,8 +149,9 @@ def test_qwen35_fp8_train_and_infer_byte_scale_mapping():
         )
         scales = (
             torch.arange(
-                shape[0] * (shape[1] // 128) * (shape[2] // 128), dtype=torch.float32
-            ).view(shape[0], shape[1] // 128, shape[2] // 128)
+                shape[0] * (shape[1] // block) * (shape[2] // block),
+                dtype=torch.float32,
+            ).view(shape[0], shape[1] // block, shape[2] // block)
             + 1
         )
         source = {}
@@ -305,3 +307,30 @@ def test_fp8_expert_rejects_invalid_block_shape(shape, metadata):
     primary = SimpleNamespace(bindings={id(param): object()})
     with pytest.raises(ValueError, match="divisible by 128"):
         train_parameter(primary, param, metadata=metadata)
+
+
+@pytest.mark.parametrize("block", [32, 128])
+def test_fp8_metadata_uses_resident_scale_grid_without_gathering_bytes(block):
+    from areal.engine.awex.adapters.weftmoe_fp8 import train_parameter
+
+    param = torch.empty((512, 256), device="meta")
+    scales = torch.empty((2, 512 // block, 256 // block))
+    primary = SimpleNamespace(
+        bindings={id(param): ("layer", 1, 0, param)},
+        weights={"layer": (None, SimpleNamespace(scales=scales))},
+    )
+    data, grid = train_parameter(primary, param, metadata=True)
+    assert data.is_meta and data.dtype == torch.uint8 and data.shape == param.shape
+    assert (
+        grid.is_meta and grid.shape == scales.shape[-2:] and grid.dtype == scales.dtype
+    )
+
+
+def test_fp8_ipc_preserves_resident_shards_and_legacy_weights():
+    from areal.engine.awex.adapters.weftmoe_fp8 import resident_tensors
+
+    buffers = [torch.empty(1) for _ in range(5)]
+    legacy = SimpleNamespace(data=buffers[0], scales=buffers[1])
+    split = SimpleNamespace(tensors=lambda: tuple(buffers[2:]))
+    primary = SimpleNamespace(weights={"layer": (legacy, split)})
+    assert [id(t) for t in resident_tensors(primary)] == [id(t) for t in buffers]

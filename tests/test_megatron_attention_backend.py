@@ -152,6 +152,7 @@ def test_implicit_flash_cp_uses_compatibility_hook(monkeypatch):
 
 
 def test_fa3_cp_existing_kwargs_and_invalid_backward(monkeypatch):
+    pytest.importorskip("transformer_engine.pytorch")
     from transformer_engine.pytorch.attention.dot_product_attention import backends
 
     from areal.models.mcore.flash_attention_compat import patch_te_flash_attention_3
@@ -174,6 +175,7 @@ def test_fa3_cp_existing_kwargs_and_invalid_backward(monkeypatch):
 
 
 def test_fa3_cp_uninspectable_forward_is_left_alone(monkeypatch):
+    pytest.importorskip("transformer_engine.pytorch")
     from transformer_engine.pytorch.attention.dot_product_attention import backends
 
     from areal.models.mcore.flash_attention_compat import patch_te_flash_attention_3

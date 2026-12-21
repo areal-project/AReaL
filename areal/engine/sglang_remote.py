@@ -597,8 +597,14 @@ class SGLangBackend:
             or envs.AWEX_META_SERVER_ADDR.get()
         )
         awex_colocate = server_args.pop("awex_colocate_mode", False)
-        if weftmoe_enabled() and not (awex_colocate or awex_meta_addr):
-            raise ValueError("WeftMoE rollout requires the v1 colocated AWEX scheduler")
+        if weftmoe_enabled():
+            if not (awex_colocate or awex_meta_addr):
+                raise ValueError(
+                    "WeftMoE rollout requires the v1 colocated AWEX scheduler"
+                )
+            # WeftMoE binds standard w2 views and handles routed experts only.
+            server_args["moe_runner_backend"] = "triton"
+            server_args["disable_shared_experts_fusion"] = True
         theta_native = envs.AREAL_SGLANG_FORK.get().strip().lower() == "theta" and not (
             awex_colocate or awex_meta_addr
         )

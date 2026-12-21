@@ -518,3 +518,50 @@ def test_awex_publish_restores_bf16_only_after_residency(monkeypatch, fp8):
     with pytest.raises(RuntimeError, match="end of test"):
         awex.execute_legacy_colocate_weight_update(1)
     assert events == ["resident"] + ([] if fp8 else ["materialize"]) + ["convert"]
+
+
+@pytest.mark.parametrize("mode", ["off", "legacy", "current", "pending"])
+def test_weftmoe_optimizer_and_terminal_close(monkeypatch, mode):
+    events = []
+    engine = MegatronEngine.__new__(MegatronEngine)
+    engine._dte_runtime_config = SimpleNamespace(enabled=False)
+
+    def step():
+        events.append("write")
+        return True, 0.5, None
+
+    engine.optimizer = SimpleNamespace(param_groups=[{"lr": 0.1}], step=step)
+    engine.model = [object()]
+    engine.own_global_group = False
+    engine.checkpointer = SimpleNamespace(close=lambda: events.append("checkpoint"))
+    monkeypatch.setattr(current_platform, "empty_cache", lambda: None)
+
+    def before_step():
+        events.append("prefetch")
+        if mode == "pending":
+            raise RuntimeError("Outstanding expert gradients")
+
+    if mode != "off":
+        adapter = SimpleNamespace(
+            weights_updated=lambda: events.append("publish"),
+            close=lambda: events.append("close"),
+        )
+        if mode != "legacy":
+            adapter.before_optimizer_step = before_step
+            adapter.close_for_destroy = lambda: events.append("destroy")
+        engine._weftmoe_adapter = adapter
+
+    if mode == "pending":
+        with pytest.raises(RuntimeError, match="Outstanding expert"):
+            engine.optimizer_step()
+        assert events == ["prefetch"]
+        return
+    assert engine.optimizer_step()["update_successful"] == 1.0
+    engine.destroy()
+    expected = {
+        "off": ["write", "checkpoint"],
+        "legacy": ["write", "publish", "checkpoint", "close"],
+        "current": ["prefetch", "write", "publish", "checkpoint", "destroy"],
+    }
+    assert events == expected[mode]
+    assert engine._weftmoe_adapter is None and engine.model is None

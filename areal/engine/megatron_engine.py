@@ -735,13 +735,11 @@ class MegatronEngine(TrainEngine):
                         )
 
         self.model = _MegatronModelList(models)
-        # Model construction leaves temporary allocations in the PyTorch cache.
-        # Native communication allocations (including NCCL cuMem) cannot reclaim
-        # that cache when loading a large checkpoint.
-        current_platform.empty_cache()
         if weftmoe_enabled():
             from weftmoe.megatron import MegatronAdapter
 
+            # Native communication allocations cannot reclaim PyTorch's cache.
+            current_platform.empty_cache()
             self._weftmoe_adapter = MegatronAdapter(
                 self.model, max_tokens=self._weftmoe_token_capacity()
             )
@@ -1175,9 +1173,6 @@ class MegatronEngine(TrainEngine):
         return self._cpu_group
 
     def destroy(self):
-        if self._weftmoe_adapter is not None:
-            self._weftmoe_adapter.close()
-            self._weftmoe_adapter = None
         if hasattr(self, "_moe_metrics"):
             self._moe_metrics.close()
         self._initialized = False
@@ -1186,6 +1181,12 @@ class MegatronEngine(TrainEngine):
         # groups; the background save workers issue collectives during finalize.
         if getattr(self, "checkpointer", None) is not None:
             self.checkpointer.close()
+        if self._weftmoe_adapter is not None:
+            # Terminal teardown can skip reconstructing the BF16 export view.
+            adapter = self._weftmoe_adapter
+            close = getattr(adapter, "close_for_destroy", None) or adapter.close
+            close()
+            self._weftmoe_adapter = None
         if hasattr(self, "optimizer"):
             del self.optimizer
         if hasattr(self, "model"):
@@ -1596,10 +1597,16 @@ class MegatronEngine(TrainEngine):
             # inversion instead of reading the next-step LR later.
             for param_group in self.optimizer.param_groups:
                 param_group["_areal_last_step_lr"] = float(param_group["lr"])
+        adapter = self._weftmoe_adapter
         with trace_scope("megatron_engine.step"):
+            # Staged writers can mutate weights during step. Finish any
+            # outstanding expert prefetch first, when supported by WeftMoE.
+            before_step = getattr(adapter, "before_optimizer_step", None)
+            if before_step is not None:
+                before_step()
             update_successful, grad_norm, _ = self.optimizer.step()
-        if self._weftmoe_adapter is not None:
-            self._weftmoe_adapter.weights_updated()
+        if adapter is not None:
+            adapter.weights_updated()
         # MTP-only pipeline stages without an MTP block have no parameter
         # groups. Their stub optimizer must still step for global grad stats.
         current_lr = (

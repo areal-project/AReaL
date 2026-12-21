@@ -4,9 +4,9 @@ defaults:
 
 experiment_name: weftmoe-qwen35b-dapo-math
 trial_name: ${oc.env:WEFTMOE_TRIAL,bf16}
-total_train_epochs: 1
-total_train_steps: 20
-allocation_mode: "megatron[actor]:(attn:d4p1t2c1|ffn:d1e8)|sglang[rollout]:d1t8p1"
+total_train_epochs: 3
+total_train_steps: null
+allocation_mode: "megatron[actor]:(attn:d8p1t1c1|ffn:d1e8)|sglang[rollout]:d1t8p1"
 
 scheduler:
   type: ray
@@ -32,31 +32,35 @@ rollout:
       env_vars:
         AREAL_USE_WEFTMOE: ${oc.env:AREAL_USE_WEFTMOE,1}
         WEFTMOE_FP8: ${oc.env:WEFTMOE_FP8,0}
+        WEFTMOE_NVFP4: "0"
         WEFTMOE_TENSOR_EXTENSION: ${oc.env:WEFTMOE_TENSOR_EXTENSION,""}
-        WEFTMOE_AUTOTUNE_TABLE: ""
-        WEFTMOE_STATIC_RING_TOKENS: "2048"
-        WEFTMOE_STATIC_RING_CONTRIBUTION_WINDOWS: "2"
-        WEFTMOE_PF_MIN_RING_DEPTH: "2"
-        WEFTMOE_PF_CREDIT_WINDOWS: "2"
-        WEFTMOE_SGLANG_KEEP_DECODE_GRAPHS: "0"
+        WEFTMOE_AUTOTUNE_TABLE: ${oc.env:WEFTMOE_AUTOTUNE_TABLE,""}
+        WEFTMOE_STATIC_RING_TOKENS: ${oc.env:WEFTMOE_STATIC_RING_TOKENS,"2048"}
+        WEFTMOE_STATIC_RING_CONTRIBUTION_WINDOWS: ${oc.env:WEFTMOE_STATIC_RING_CONTRIBUTION_WINDOWS,"2"}
+        WEFTMOE_PF_MIN_RING_DEPTH: ${oc.env:WEFTMOE_PF_MIN_RING_DEPTH,"2"}
+        WEFTMOE_PF_CREDIT_WINDOWS: ${oc.env:WEFTMOE_PF_CREDIT_WINDOWS,"2"}
+        WEFTMOE_SGLANG_KEEP_DECODE_GRAPHS: ${oc.env:WEFTMOE_SGLANG_KEEP_DECODE_GRAPHS,"0"}
         NCCL_NVLS_ENABLE: "0"
         NCCL_CUMEM_ENABLE: ${oc.env:AREAL_USE_WEFTMOE,1}
         PYTORCH_CUDA_ALLOC_CONF: ""
         PYTORCH_ALLOC_CONF: ""
+        SGLANG_INKLING_FA4_USE_PIP: ${oc.env:SGLANG_INKLING_FA4_USE_PIP,1}
         SGLANG_MEMORY_SAVER_CUDA_GRAPH: "1"
 
 gconfig:
   n_samples: 16
-  max_new_tokens: 16384
-  max_tokens: 16383
+  max_new_tokens: 8192
+  max_tokens: 8191
   temperature: 1.0
-  top_p: 1.0
+  top_p: 0.95
+  top_k: 50
 
 actor:
-  path: ${oc.env:WEFTMOE_MODEL_PATH,Qwen/Qwen3.5-35B-A3B-Base}
+  backend: "megatron:(attn:d8p1t1c1|ffn:d1e8)"
+  path: ${oc.env:WEFTMOE_MODEL_PATH,Qwen/Qwen3.5-35B-A3B}
   mb_spec:
     n_mbs: 1
-    max_tokens_per_mb: 16384
+    max_tokens_per_mb: 65536
     n_mbs_divisor: 1
   optimizer:
     type: adam
@@ -93,12 +97,13 @@ actor:
       env_vars:
         AREAL_USE_WEFTMOE: ${oc.env:AREAL_USE_WEFTMOE,1}
         WEFTMOE_FP8: ${oc.env:WEFTMOE_FP8,0}
+        WEFTMOE_NVFP4: "0"
         WEFTMOE_TENSOR_EXTENSION: ${oc.env:WEFTMOE_TENSOR_EXTENSION,""}
-        WEFTMOE_AUTOTUNE_TABLE: ""
-        WEFTMOE_STATIC_RING_TOKENS: "2048"
-        WEFTMOE_STATIC_RING_CONTRIBUTION_WINDOWS: "2"
-        WEFTMOE_PF_MIN_RING_DEPTH: "2"
-        WEFTMOE_PF_CREDIT_WINDOWS: "2"
+        WEFTMOE_AUTOTUNE_TABLE: ${oc.env:WEFTMOE_AUTOTUNE_TABLE,""}
+        WEFTMOE_STATIC_RING_TOKENS: ${oc.env:WEFTMOE_STATIC_RING_TOKENS,"2048"}
+        WEFTMOE_STATIC_RING_CONTRIBUTION_WINDOWS: ${oc.env:WEFTMOE_STATIC_RING_CONTRIBUTION_WINDOWS,"2"}
+        WEFTMOE_PF_MIN_RING_DEPTH: ${oc.env:WEFTMOE_PF_MIN_RING_DEPTH,"2"}
+        WEFTMOE_PF_CREDIT_WINDOWS: ${oc.env:WEFTMOE_PF_CREDIT_WINDOWS,"2"}
         NCCL_NVLS_ENABLE: "0"
         NCCL_CUMEM_ENABLE: ${oc.env:AREAL_USE_WEFTMOE,1}
         CUDA_DEVICE_MAX_CONNECTIONS: "1"
@@ -106,7 +111,11 @@ actor:
 
 sglang:
   # Allow near-limit continuations to be resubmitted as inputs.
-  context_length: 16400
+  context_length: 8208
+  attention_backend: fa4
+  linear_attn_prefill_backend: flashinfer
+  linear_attn_decode_backend: triton
+  mamba_ssm_dtype: float32
   mem_fraction_static: 0.7
   dp_size: 8
   ep_size: 8
