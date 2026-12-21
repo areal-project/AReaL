@@ -431,6 +431,49 @@ def test_named_policy_rejection_preserves_original_support(action):
     assert step.loss_weight(data)["objective"] == 9
 
 
+def test_named_kl_and_mopd_filter_independently_without_item_calls():
+    """Ratios 1, e, e² retain one KL and two MOPD tokens, both normalized by three."""
+    config = PPOActorConfig(
+        kl_ctl=0,
+        kl_loss_type="k2",
+        use_decoupled_loss=True,
+        rejection_sampling=RejectionSamplingConfig(upper=2.0),
+        losses={
+            "kl": LossTermConfig(implementation="reference_kl"),
+            "distill": LossTermConfig(
+                implementation="mopd",
+                kwargs={"rejection_sampling": {"upper": 4.0}},
+            ),
+        },
+    )
+    x = torch.full((1, 3), -2.0, requires_grad=True)
+    data = dict(
+        loss_mask=torch.ones_like(x, dtype=torch.bool),
+        logprobs=x.detach(),
+        prox_logp=torch.tensor([[-2.0, -1.0, 0.0]]),
+        ref_logp=torch.full_like(x, -1.0),
+        mopd_behavior_logprobs=x.detach(),
+        mopd_teacher_logp_sum=torch.full_like(x, -1.0),
+        mopd_teacher_weight_sum=torch.ones_like(x),
+    )
+    step = ActorLoss(config).prepare(data).for_steps([data])[0]
+    with patch.object(
+        torch.Tensor, "item", side_effect=AssertionError("unexpected item()")
+    ):
+        losses = _evaluate(step, data, x)
+
+    torch.testing.assert_close(losses["kl"], x.new_tensor(0.5 / 3), rtol=1e-6, atol=0)
+    torch.testing.assert_close(
+        losses["distill"], x.new_tensor(-2 / 3), rtol=1e-6, atol=0
+    )
+    torch.testing.assert_close(
+        torch.autograd.grad(losses["kl"] + losses["distill"], x)[0],
+        x.new_tensor([[-2 / 3, -1 / 3, 0.0]]),
+        rtol=1e-6,
+        atol=0,
+    )
+
+
 def test_entropy_requires_gradient_and_has_expected_coefficient():
     from areal.trainer.ppo.loss_functions import entropy_loss
 
@@ -815,49 +858,6 @@ def test_turn_mean_handles_empty_sequences_and_unsigned_rollout_ids(width):
     actual = step.bind(data).aggregate(x, mask)
     torch.testing.assert_close(
         actual, x.new_tensor(2.0 if width else 0.0), rtol=0, atol=0
-    )
-
-
-def test_named_kl_and_mopd_filter_independently_without_item_calls():
-    """Ratios 1, e, e² retain one KL and two MOPD tokens, both normalized by three."""
-    config = PPOActorConfig(
-        kl_ctl=0,
-        kl_loss_type="k2",
-        use_decoupled_loss=True,
-        rejection_sampling=RejectionSamplingConfig(upper=2.0),
-        losses={
-            "kl": LossTermConfig(implementation="reference_kl"),
-            "distill": LossTermConfig(
-                implementation="mopd",
-                kwargs={"rejection_sampling": {"upper": 4.0}},
-            ),
-        },
-    )
-    x = torch.full((1, 3), -2.0, requires_grad=True)
-    data = dict(
-        loss_mask=torch.ones_like(x, dtype=torch.bool),
-        logprobs=x.detach(),
-        prox_logp=torch.tensor([[-2.0, -1.0, 0.0]]),
-        ref_logp=torch.full_like(x, -1.0),
-        mopd_behavior_logprobs=x.detach(),
-        mopd_teacher_logp_sum=torch.full_like(x, -1.0),
-        mopd_teacher_weight_sum=torch.ones_like(x),
-    )
-    step = ActorLoss(config).prepare(data).for_steps([data])[0]
-    with patch.object(
-        torch.Tensor, "item", side_effect=AssertionError("unexpected item()")
-    ):
-        losses = _evaluate(step, data, x)
-
-    torch.testing.assert_close(losses["kl"], x.new_tensor(0.5 / 3), rtol=1e-6, atol=0)
-    torch.testing.assert_close(
-        losses["distill"], x.new_tensor(-2 / 3), rtol=1e-6, atol=0
-    )
-    torch.testing.assert_close(
-        torch.autograd.grad(losses["kl"] + losses["distill"], x)[0],
-        x.new_tensor([[-2 / 3, -1 / 3, 0.0]]),
-        rtol=1e-6,
-        atol=0,
     )
 
 
