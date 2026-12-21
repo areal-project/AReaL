@@ -1,0 +1,151 @@
+name: PR Template Comment
+
+on:
+  workflow_run:
+    workflows: ['PR Template Check']
+    types: [completed]
+
+permissions:
+  contents: read
+  actions: read
+  pull-requests: write
+
+concurrency:
+  group: pr-template-comment-${{ github.event.workflow_run.head_repository.full_name }}-${{ github.event.workflow_run.head_branch }}
+  cancel-in-progress: false
+
+jobs:
+  reconcile-pr-comment:
+    runs-on: ubuntu-latest
+    steps:
+      # Always check out the trusted default branch (never fork PR code).
+      - name: Checkout trusted check script from default branch
+        uses: actions/checkout@v6
+        with:
+          sparse-checkout: .github/scripts
+          sparse-checkout-cone-mode: false
+
+      - name: Download PR reference artifact
+        uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          name: pr-template-check-ref
+          path: /tmp/pr-ref
+          run-id: ${{ github.event.workflow_run.id }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Re-validate PR and reconcile warning comment
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const fs = require('node:fs');
+            const path = require('node:path');
+            const {
+              MARKER,
+              evaluatePullRequest,
+              buildWarningComment,
+            } = require(path.resolve('.github/scripts/pr-template-check.js'));
+
+            const { owner, repo } = context.repo;
+            const workflowRun = context.payload.workflow_run;
+
+            // Resolve PR number from workflow_run payload (same-repo PRs) or artifact (fork PRs).
+            let prNumber =
+              workflowRun.pull_requests && workflowRun.pull_requests.length > 0
+                ? workflowRun.pull_requests[0].number
+                : null;
+
+            if (!prNumber) {
+              const refFile = '/tmp/pr-ref/pr-number.json';
+              if (fs.existsSync(refFile)) {
+                try {
+                  const parsed = JSON.parse(fs.readFileSync(refFile, 'utf8'));
+                  if (Number.isInteger(parsed.prNumber) && parsed.prNumber > 0) {
+                    prNumber = parsed.prNumber;
+                  }
+                } catch (err) {
+                  core.warning(`Failed to parse PR reference artifact: ${err.message}`);
+                }
+              }
+            }
+
+            if (!prNumber) {
+              core.info('No PR number found for this workflow_run; skipping.');
+              return;
+            }
+
+            const { data: pr } = await github.rest.pulls.get({
+              owner,
+              repo,
+              pull_number: prNumber,
+            });
+
+            // Security & freshness guard: only act when the PR head SHA matches the triggering
+            // workflow_run head SHA, preventing spoofed PR numbers from fork artifacts and
+            // ignoring superseded runs.
+            if (pr.head.sha !== workflowRun.head_sha) {
+              core.info(
+                `PR #${prNumber} head SHA (${pr.head.sha}) does not match workflow_run head SHA (${workflowRun.head_sha}); skipping.`,
+              );
+              return;
+            }
+
+            const result = evaluatePullRequest(pr);
+            if (result.status === 'closed') {
+              core.info(`PR #${prNumber} is ${result.reason}; skipping comment update.`);
+              return;
+            }
+
+            const comments = await github.paginate(github.rest.issues.listComments, {
+              owner,
+              repo,
+              issue_number: prNumber,
+              per_page: 100,
+            });
+            const ownedComments = comments.filter(
+              (c) =>
+                c.user &&
+                c.user.login === 'github-actions[bot]' &&
+                typeof c.body === 'string' &&
+                c.body.trimStart().startsWith(MARKER),
+            );
+
+            async function deleteComments(list) {
+              for (const comment of list) {
+                await github.rest.issues.deleteComment({
+                  owner,
+                  repo,
+                  comment_id: comment.id,
+                });
+              }
+            }
+
+            if (result.status === 'fail') {
+              const commentBody = buildWarningComment(result.failures);
+              if (ownedComments.length > 0) {
+                await github.rest.issues.updateComment({
+                  owner,
+                  repo,
+                  comment_id: ownedComments[0].id,
+                  body: commentBody,
+                });
+                if (ownedComments.length > 1) {
+                  await deleteComments(ownedComments.slice(1));
+                }
+              } else {
+                await github.rest.issues.createComment({
+                  owner,
+                  repo,
+                  issue_number: prNumber,
+                  body: commentBody,
+                });
+              }
+              core.info(`Updated PR template warning comment on #${prNumber}.`);
+            } else if (ownedComments.length > 0) {
+              await deleteComments(ownedComments);
+              core.info(
+                `Removed ${ownedComments.length} PR template warning comment(s) on #${prNumber} (${result.status}: ${result.reason}).`,
+              );
+            } else {
+              core.info(`No comment action needed for #${prNumber} (${result.status}).`);
+            }
