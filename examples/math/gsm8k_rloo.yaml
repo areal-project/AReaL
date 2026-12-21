@@ -67,8 +67,8 @@ actor:
     warmup_steps_proportion: 0.001
   eps_clip: 0.4
   temperature: ${gconfig.temperature}
-  reward_scaling: 10.0
-  reward_bias: -0.5
+  reward_scaling: 1.0
+  reward_bias: 0.0
   kl_ctl: 0.0
   ppo_n_minibatches: 1
   recompute_logprob: true
@@ -81,9 +81,7 @@ actor:
     mean_leave1out: true
     std_level: null
     group_size: ${gconfig.n_samples}
-  adv_norm:
-    mean_level: batch
-    std_level: batch
+  adv_norm: null
   max_new_tokens: ${gconfig.max_new_tokens}
   scheduling_spec:
     - task_type: worker

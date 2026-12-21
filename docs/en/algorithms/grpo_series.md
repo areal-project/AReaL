@@ -14,6 +14,7 @@ training, including:
 - **Dr.GRPO**: [Paper](https://arxiv.org/abs/2503.20783)
 - **LitePPO**: [Paper](https://arxiv.org/pdf/2508.08221v1)
 - **RLOO**: [Paper](https://arxiv.org/abs/2402.14740)
+- **REINFORCE++-baseline** ([paper](https://arxiv.org/abs/2501.03262))
 - **DAPO**: [Paper](https://arxiv.org/abs/2503.14476)
 - **SAPO**: [Paper](https://arxiv.org/abs/2511.20347)
 - **GSPO** (Qwen3): [Paper](https://arxiv.org/abs/2507.18071),
@@ -39,8 +40,8 @@ configuration YAML file.
 | **ray**   | `python3 examples/math/gsm8k_rl.py --config examples/math/gsm8k_<algo>.yaml scheduler.type=ray`   |
 | **slurm** | `python3 examples/math/gsm8k_rl.py --config examples/math/gsm8k_<algo>.yaml scheduler.type=slurm` |
 
-Replace `<algo>` with: `ppo`, `grpo`, `drgrpo`, `liteppo`, `rloo`, `gspo`,
-`dapo_dynamic_bs`, `sapo`, `icepop`, or `kpop`.
+Replace `<algo>` with `ppo`, `grpo`, `drgrpo`, `liteppo`, `rloo`, `reinforce_baseline`,
+`gspo`, `dapo_dynamic_bs`, `sapo`, `icepop`, or `kpop`.
 
 ### Switching Algorithms via CLI Overrides
 
@@ -51,8 +52,9 @@ You can also switch algorithms by overriding configuration parameters:
 python3 examples/math/gsm8k_rl.py \
   --config examples/math/gsm8k_grpo.yaml \
   scheduler.type=local \
-  actor.adv_norm.mean_level=group \
-  actor.adv_norm.std_level=null
+  actor.reward_norm.std_level=null \
+  actor.reward_scaling=1.0 \
+  actor.reward_bias=0.0
 
 # GSPO from GRPO config
 python3 examples/math/gsm8k_rl.py \
@@ -128,10 +130,9 @@ fixed-stride fallback when that metadata is unavailable. Setting `mean_level` or
 `std_level` to `None` skips mean subtraction or standard deviation scaling,
 respectively.
 
-If the entire field is omitted (e.g., `adv_norm: null` in YAML), no normalization is
-performed.
-
-Example:
+Set `adv_norm: null` to disable advantage normalization. Omitting the field in a child
+YAML file preserves the value inherited through Hydra's `defaults` list. The GRPO
+example normalizes outcome rewards within each prompt group.
 
 ```yaml
 actor:
@@ -142,13 +143,19 @@ actor:
     group_size: ${gconfig.n_samples}
 ```
 
-**AReaL Default Practice**: The default configuration uses `std_level: batch` for
-advantage normalization. This has been the AReaL team's standard practice across diverse
-RL applications, from game AI (StarCraft) to LLM training (RLHF, reasoning, agentic
-settings). While [Dr.GRPO](https://arxiv.org/abs/2503.20783) recommends
-`std_level: null` for potentially improved performance, we retain `std_level: batch` for
-backward compatibility. Users seeking Dr.GRPO-style behavior should set
-`actor.adv_norm.std_level=null`.
+In the GSM8K examples, `actor.reward_norm` operates on response scores. Batch
+normalization in `actor.adv_norm` counts each valid token, so longer responses can shift
+the mean even after scores have been centered within each prompt group.
+
+- **GRPO** divides centered rewards by the group standard deviation. **LitePPO**
+  computes the standard deviation across the batch of centered rewards. Both leave
+  `adv_norm` disabled.
+- **Dr.GRPO** subtracts the group mean. **RLOO** excludes the current response from that
+  mean. Both skip standard deviation scaling, so a reward multiplier would directly
+  scale the advantages. These examples use `reward_scaling: 1.0` and `reward_bias: 0.0`.
+- **REINFORCE++-baseline** intentionally combines group mean subtraction with batch
+  normalization of advantages. **PPO** with a critic also normalizes advantages across
+  the batch and leaves `reward_norm` disabled.
 
 ### Clipping Strategy (`actor.eps_clip*`)
 
@@ -180,21 +187,22 @@ policy updates from large importance ratios.
 
 ## Algorithm Configuration Matrix
 
-The following table shows how to configure each algorithm by setting the appropriate
-parameters:
+The `adv_norm` column lists `mean_level` and `std_level` in that order. A single `null`
+disables advantage normalization.
 
-| Algorithm   | `adv_norm.mean_level` | `adv_norm.std_level` | `adv_norm.mean_leave1out` | `importance_sampling_level` | Special                           |
-| ----------- | --------------------- | -------------------- | ------------------------- | --------------------------- | --------------------------------- |
-| **PPO**     | `batch`               | `batch`              | `false`                   | `token`                     | critic model.                     |
-| **GRPO**    | `batch`               | `batch`              | `false`                   | `token`                     | -                                 |
-| **Dr.GRPO** | `group`               | `null`               | `false`                   | `token`                     | -                                 |
-| **LitePPO** | `group`               | `batch`              | `false`                   | `token`                     | -                                 |
-| **RLOO**    | `group`               | `null`               | `true`                    | `token`                     | -                                 |
-| **GSPO**    | `batch`               | `batch`              | `false`                   | `sequence`                  | -                                 |
-| **DAPO**    | `batch`               | `batch`              | `false`                   | `token`                     | asymmetric clip, dynamic sampling      |
-| **SAPO**    | `batch`               | `batch`              | `false`                   | `token`                     | `use_sapo_loss=true`                   |
-| **IcePop**  | `batch`               | `batch`              | `false`                   | `token`                     | `rejection_sampling.metric=ratio`      |
-| **KPop**    | `batch`               | `batch`              | `false`                   | `token`                     | `rejection_sampling.metric=binary_kl`  |
+| Algorithm                | `reward_norm.mean_level` | `reward_norm.std_level` | `reward_norm.mean_leave1out` | `adv_norm`       | `importance_sampling_level` | Special                               |
+| ------------------------ | ------------------------ | ----------------------- | ---------------------------- | ---------------- | --------------------------- | ------------------------------------- |
+| **PPO**                  | `null`                   | `null`                  | -                            | `batch`, `batch` | `token`                     | critic model.                         |
+| **GRPO**                 | `group`                  | `group`                 | `false`                      | `null`           | `token`                     | -                                     |
+| **Dr.GRPO**              | `group`                  | `null`                  | `false`                      | `null`           | `token`                     | -                                     |
+| **LitePPO**              | `group`                  | `batch`                 | `false`                      | `null`           | `token`                     | -                                     |
+| **RLOO**                 | `group`                  | `null`                  | `true`                       | `null`           | `token`                     | -                                     |
+| **REINFORCE++-baseline** | `group`                  | `null`                  | `false`                      | `batch`, `batch` | `token`                     | `kl_estimator=k2`                     |
+| **GSPO**                 | `group`                  | `group`                 | `false`                      | `null`           | `sequence`                  | -                                     |
+| **DAPO**                 | `group`                  | `group`                 | `false`                      | `null`           | `token`                     | asymmetric clip, dynamic sampling     |
+| **SAPO**                 | `group`                  | `group`                 | `false`                      | `null`           | `token`                     | `use_sapo_loss=true`                  |
+| **IcePop**               | `group`                  | `group`                 | `false`                      | `null`           | `token`                     | `rejection_sampling.metric=ratio`     |
+| **KPop**                 | `group`                  | `group`                 | `false`                      | `null`           | `token`                     | `rejection_sampling.metric=binary_kl` |
 
 **Note**: The "GRPO" row reflects the original DeepSeekMath formulation. AReaL's default
 GRPO config uses these settings but with length normalization already removed (see AReaL
@@ -229,7 +237,7 @@ $$
 
 RLOO estimates the baseline by averaging rewards of **other** sampled responses
 (excluding the current one). This is achieved by setting
-`actor.adv_norm.mean_leave1out=true`.
+`actor.reward_norm.mean_leave1out=true`.
 
 $$ J_{\text{RLOO}}(\theta) = \mathbb{E}_{\substack{q \sim P(Q), \\ {o_i}_{i=1}^G
 \sim \pi_{\theta_{\text{old}}}(O \mid q)}} \left[ \frac{1}{G} \sum_{i=1}^G
