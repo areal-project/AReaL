@@ -1,84 +1,99 @@
 # WeftMoE with AReaL
 
-[WeftMoE](https://github.com/yulangz/WeftMoE) replaces the routed experts in Megatron
-training and SGLang prefill/decode. Routers, shared experts, attention, and the RL
-algorithm remain in their existing engines. The optional integration is enabled with
-`AREAL_USE_WEFTMOE=1` in **both** actor and rollout workers; `WEFTMOE_FP8=1` selects
-blockwise FP8 routed-expert computation.
+This v1 GRPO recipe colocates a Megatron actor and SGLang rollout on one eight-GPU B300
+node. It uses [WeftMoE](https://github.com/yulangz/WeftMoE) for routed experts and AWEX
+for weight updates. The default checkpoint is
+[Qwen/Qwen3.5-35B-A3B](https://huggingface.co/Qwen/Qwen3.5-35B-A3B) with its own
+tokenizer.
 
 ## Requirements
 
-- Hopper/SM90a GPUs and a WeftMoE native extension built for the model's expert
-  dimensions. Follow the upstream
-  [build instructions](https://github.com/yulangz/WeftMoE/blob/main/docs/usage.md). All
-  workers must import the same WeftMoE package and load the matching extension.
-- AReaL CPU-staged AdamW with distributed and precision-aware optimization, plus
-  [WeftMoE staged-AdamW support](https://github.com/yulangz/WeftMoE/pull/7). This path
-  uses complete, locally owned expert matrices: expert DP=1 and expert TP=1. This
-  integration does not require the separate Muon optimizer PR.
-- The tests attached to the integration PR used PyTorch 2.9.1+cu129, SGLang
-  0.5.10.post1, AWEX 0.9.0, and Megatron-Core 0.19.0. WeftMoE's FP8/TMS allocation
-  compatibility requires PyTorch 2.9.x on this path.
-- A configured eight-GPU Ray node, a shared experiment directory, model weights, and a
-  local prompt-deduplicated DAPO-Math-17k dataset. Set machine-specific network and
-  library environment in your worker configuration; no cluster addresses are embedded
-  here.
+- Prepare the AReaL SGLang environment with Ray, Megatron Bridge, Transformer Engine,
+  FlashInfer, the pip `flash-attn-4` package and the OpenAI math workflow dependencies.
+  The reference BF16 run used Python 3.12, PyTorch 2.13.0+cu130, Triton 3.7.1,
+  Megatron-Core 0.19.0, SGLang 0.5.20 and FLA 0.4.2. This branch pins AWEX 0.9.0.
+- Install [WeftMoE #23](https://github.com/yulangz/WeftMoE/pull/23) (revision
+  `53e3e76f0302e3e6f0b79c2108fde6d82acf9fa4`) on all workers. Follow the
+  [B300 build instructions](https://github.com/yulangz/WeftMoE/blob/53e3e76f0302e3e6f0b79c2108fde6d82acf9fa4/docs/blackwell.md).
+  The JIT requires CUDA 13 NVCC, a C++20 host compiler, the matching CUTLASS submodule
+  and writable caches. Leave `WEFTMOE_TENSOR_EXTENSION` unset for JIT. Backends that
+  load a fixed extension validate it on the worker. Only set it to a matching binary
+  visible to all workers.
+- Use a Ray node with the same Python environment and access to the dataset, checkpoint
+  and experiment directory. For a prestarted Ray instance, set the worker environment
+  before startup. The native baseline also requires DeepEP.
 
-## Run
+## Prepare DAPO-Math
 
-From the AReaL repository root, after preparing the environment:
-
-Use the prompt-deduplicated
+From the AReaL root, download the public
 [YouJiacheng/DAPO-Math-17k-dedup](https://huggingface.co/datasets/YouJiacheng/DAPO-Math-17k-dedup)
-train set (17,398 rows). Download it once before starting the job, into a directory
-visible to every worker:
+train split into a clean directory. Keep `DAPO-Math-17k` in the directory name so the
+dataset dispatcher selects the DAPO loader.
 
 ```bash
-export DAPO_MATH_17K_PATH=/path/to/DAPO-Math-17k-dedup
+export DAPO_MATH_17K_PATH="$PWD/datasets/DAPO-Math-17k-dedup"
 hf download YouJiacheng/DAPO-Math-17k-dedup \
   distinct-prompts-with-rewards.parquet --repo-type dataset \
   --revision 6e26a33abdabd3e6aaa1d742326b790758f7dbc5 \
   --local-dir "$DAPO_MATH_17K_PATH/data"
+sha256sum "$DAPO_MATH_17K_PATH/data/distinct-prompts-with-rewards.parquet"
 ```
 
-The `data/` directory is required by the existing DAPO loader. Without an environment
-override, the recipe uses `./datasets/DAPO-Math-17k-dedup`. The original repeated export
-contains about 1.79 million rows; its per-row prompt-length filtering can exceed
-data-registration RPC timeouts. The deduplicated dataset keeps the existing
-prompt/reward schema, and the normal tokenizer length filter remains enabled. Do not
-point the recipe at the repeated export. Deduplication changes the number and sampling
-frequency of examples in an epoch; use the same prepared dataset for all comparison
-runs.
+The expected SHA-256 is
+`c65f47247b9b13cb62321462243c2d1fe8d4ede2d800644a7dda61fea76d4286`. The loader reads
+every Parquet file under `data/`, maps `prompt` to `messages` and uses `label` or
+`reward_model.ground_truth` as the string answer. All 17,398 records pass the
+2,048-token limit with the Qwen3.5 tokenizer and generation prompt. The original
+repeated export changes sampling frequencies and can time out during registration.
+
+## Run
 
 ```bash
-export WEFTMOE_MODEL_PATH=/path/to/Qwen3.5-35B-A3B-Base
-export DAPO_MATH_17K_PATH=/path/to/DAPO-Math-17k-dedup
+# Optional when the checkpoint is already available locally
+export WEFTMOE_MODEL_PATH=/path/to/Qwen3.5-35B-A3B
 export AREAL_FILEROOT=/path/to/experiments
-export WEFTMOE_TENSOR_EXTENSION=/path/to/model-matched/_runtime.so
-export RAY_ADDRESS=auto
 
-bash examples/weftmoe/run.sh bf16
-bash examples/weftmoe/run.sh fp8
-bash examples/weftmoe/run.sh baseline
+# Default BF16 run, equivalent to passing bf16
+bash examples/weftmoe/run.sh
+
+# Separate short runs
+bash examples/weftmoe/run.sh bf16 total_train_steps=2
+bash examples/weftmoe/run.sh fp8 total_train_steps=2
+bash examples/weftmoe/run.sh baseline total_train_steps=2
 ```
 
-The script invokes the existing DAPO-Math training entrypoint. The baseline disables
-WeftMoE in both engines and selects Megatron Flex/DeepEP. The YAML explicitly propagates
-the WeftMoE flags and extension path to both sets of workers. Install WeftMoE and its
-shared libraries in the worker environment as well as the driver. W&B is disabled by
-default; configure it through the normal AReaL logger options.
+The default run shuffles 32 prompts per batch, drops the incomplete batch and draws 16
+completions per prompt. Three epochs give 543 updates each (1,629 total), with no step
+cap, validation set, checkpoint writes or recovery. W&B is disabled by default. The
+shared DAPO entrypoint passes temperature 1.0, top-p 0.95 and top-k 50 to `MathAgent`.
+The OpenAI SDK forwards top-k through `extra_body`. There is no sampling mask,
+speculative decoding or MTP training.
+
+| Component    | Default settings                                                                                                          |
+| ------------ | ------------------------------------------------------------------------------------------------------------------------- |
+| Megatron     | BF16, TP1 × DP8, EP8, ETP1, CP1, PP1, 65,536 tokens per microbatch, full uniform recomputation, native FLA Gated DeltaNet |
+| Optimizer    | Distributed precision-aware CPU-staged AdamW, FP32 gradients and state, constant 1e-6, weight decay 0.1, betas 0.9/0.98   |
+| Rollout      | One TP8 server with DP attention, DP8, EP8, FA4, FlashInfer linear prefill, Triton linear decode and FP32 SSM state       |
+| Token limits | 8,192 new tokens, 8,191 total tokens including the prompt, 8,208 server context                                           |
+
+SGLang 0.5.20 uses the pip FA4 implementation with `SGLANG_INKLING_FA4_USE_PIP=1`.
+FlashInfer decode does not support the reference FP32 SSM configuration. WeftMoE workers
+select the Triton MoE runner to preserve the standard `w2` layout and disable SGLang
+shared-expert fusion. The baseline uses native SGLang MoE and explicitly selects
+Megatron Flex with DeepEP.
+
+On eligible Blackwell training layers, WeftMoE selects shared-expert fusion and direct
+gradient accumulation. It also handles symmetric-memory backend selection for isolated
+single-GPU actor workers. The wrapper forwards explicit `WEFTMOE_SHARED_EXPERT`,
+`WEFTMOE_GRAD_ADD` and `WEFTMOE_SYMM_BACKEND` overrides to the actor. Set either
+optimization to `0` to disable it. Explicit `WEFTMOE_ROOT`, `TORCH_EXTENSIONS_DIR` and
+`CUTLASS_INCLUDE_DIR` values reach both roles.
 
 The launcher generates a random `AREAL_PROXY_ADMIN_API_KEY` when it is unset, empty, or
 still the public `areal-admin-key` default. An explicitly configured custom key is
 preserved. The resolved configuration supplies the same key to the remote proxy and its
 clients; do not pass credentials as command-line overrides. This avoids the proxy's
 rejection of a default admin key on a non-localhost bind address.
-
-The default recipe uses Qwen3.5-35B-A3B-Base, 32 prompts × 16 completions, 16K
-generation, a 16384-token training microbatch limit, and a 20-step cap. Training uses
-TP2 × DP4, EP8, ETP1, full-layer recomputation, and BF16 model parameters with
-CPU-staged AdamW. Rollout uses DP attention with DP8/EP8 on the same eight GPUs. Saver
-and recovery checkpoint writes are disabled.
 
 The recipe sets `actor.megatron.attention_backend=flash` before model construction to
 avoid the cuDNN fused THD/GQA backward issue observed with Qwen3.5 on the tested stack.
@@ -93,28 +108,27 @@ AdamW FP8 publication consumes complete expert matrices from its GPU staging slo
 matrix must fit in `actor.megatron.cpu_staged_offload.bucket_size_mb`; oversized
 matrices fail at binding. Expert-only BF16 parameter buffers are released while FP32
 gradient buffers remain available. Checkpoint operations restore the original buffer
-storage; closing the adapter also restores BF16 writeback and parameter sync. The
-attached screenshots below use Muon, not this AdamW configuration.
+storage. A terminal engine teardown can discard that view after pending saves finish.
+The archived plots below show earlier Muon experiments.
 
-For 8K generation and a 65536-token training microbatch limit:
+For an optional 16K short run, adjust the generation and server budgets together.
 
 ```bash
 bash examples/weftmoe/run.sh bf16 \
-  gconfig.max_tokens=8191 gconfig.max_new_tokens=8192 \
-  sglang.context_length=8208 actor.mb_spec.max_tokens_per_mb=65536 \
-  total_train_steps=null total_train_epochs=3
+  gconfig.max_tokens=16383 gconfig.max_new_tokens=16384 \
+  sglang.context_length=16400 actor.mb_spec.max_tokens_per_mb=16384 \
+  total_train_steps=20
 ```
 
-The server context includes headroom for resuming generation: the SGLang version used
-here limits inputs to at most `context_length - 6`, while a resumed request includes the
-prompt and partial completion. Keep `gconfig.max_tokens` as the prompt-plus-completion
-budget; the extra server context does not increase that budget or the training
-microbatch limit. The 16-token headroom is conservative, not an MTP draft-token
-requirement.
+Resumed requests include the prompt and partial completion. The server context leaves
+room for input-length checks on resubmission. It does not increase the total token
+budget.
 
-For Qwen3.5-122B-A10B, set `WEFTMOE_MODEL_PATH` to that model and use an extension built
-with WeftMoE's `qwen122b` profile. It is a different checkpoint from the 35B Base model.
-Do not reuse the 35B native binary for 122B.
+For
+[Hopper](https://github.com/yulangz/WeftMoE/blob/53e3e76f0302e3e6f0b79c2108fde6d82acf9fa4/docs/usage.md),
+select compatible attention kernels and the appropriate WeftMoE build. Earlier Hopper
+adapter tests used PyTorch 2.9.1+cu129 and SGLang 0.5.10.post1. A 122B run requires the
+matching checkpoint and expert dimensions. Never reuse a fixed 35B extension for 122B.
 
 ## Ray worker file-descriptor limits
 
@@ -160,11 +174,12 @@ The Megatron adapter is installed before training, invalidated after optimizer u
 suspended before memory offload, and closed at engine teardown. Checkpoint operations
 materialize BF16 weights from FP32 masters when needed.
 
-In FP8 mode, the staged optimizer writes W and W-transpose directly from its FP32
-staging slot. AWEX sends W bytes and FP32 block scales using its existing canonical
-parameter mapping; it does not send W-transpose. SGLang rebuilds its receive views after
-memory restoration and commits the new version after the transfer. The AWEX package and
-transport protocol are unchanged.
+In FP8 mode, the staged optimizer publishes expert weights from its FP32 staging slot.
+Both roles must use the same scale grid (32 × 32 on SM103, 128 × 128 on SM90). AWEX
+sends W bytes and FP32 block scales using its existing canonical parameter mapping; it
+does not send W-transpose. SGLang rebuilds its receive views after memory restoration
+and commits the new version after the transfer. The AWEX package and transport protocol
+are unchanged.
 
 BF16 offload also handles expert parameters without DDP flat parameter buffers. An
 optimizer can expose complete CPU FP32 masters through
@@ -172,6 +187,14 @@ optimizer can expose complete CPU FP32 masters through
 `drain()`. Without this optional interface, non-flat allocations retain a
 byte-preserving host copy. Optimizer work completes before storage is released. FP8
 master publication waits for the quantization streams in WeftMoE.
+
+## Verification
+
+The reference BF16 run completed multiple training and rollout weight updates on eight
+B300 GPUs using a precursor of this integration. CPU checks on this branch cover the
+launcher, composed configurations, public dataset, sampling request and AWEX logic. A
+full three-epoch run, GPU kernels, CUDA IPC and distributed checkpoint round trips
+remain unverified on this revision.
 
 ## Attached experiment screenshots
 

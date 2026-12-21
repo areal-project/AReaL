@@ -878,19 +878,18 @@ class AwexMegatronAdapter(AwexTrainingAdapter):
             group_tensors, metadata = group_tensors_by_shape_and_dtype(tensors)
         torch.cuda.synchronize()
 
-        live_storages = set()
-        from areal.engine.awex.adapters.weftmoe_fp8 import train_primary
+        from areal.engine.awex.adapters.weftmoe_fp8 import (
+            resident_tensors,
+            train_primary,
+        )
 
+        live_storages = set()
         primary = train_primary(self._engine)
         if primary is not None:
-            for weights in primary.weights.values():
-                for weight in weights:
-                    live_storages.update(
-                        (
-                            weight.data.untyped_storage().data_ptr(),
-                            weight.scales.untyped_storage().data_ptr(),
-                        )
-                    )
+            live_storages.update(
+                tensor.untyped_storage().data_ptr()
+                for tensor in resident_tensors(primary)
+            )
         model = self._engine.model
         for chunk in model if isinstance(model, (list, tuple)) else [model]:
             for _, param in chunk.named_parameters():
