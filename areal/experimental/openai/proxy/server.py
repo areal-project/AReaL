@@ -66,6 +66,7 @@ class SetRewardRequest(BaseModel):
 
     interaction_id: str | None = None
     reward: float
+    final_task_reward: bool = False
 
 
 class ExportTrajectoriesRequest(BaseModel):
@@ -89,6 +90,10 @@ class ExportTrajectoriesResponse(BaseModel):
 # =============================================================================
 
 
+class SessionExportStarted(RuntimeError):
+    """A session can only be consumed once."""
+
+
 class SessionData:
     """Data associated with a single RL session."""
 
@@ -103,6 +108,9 @@ class SessionData:
         self.processor_cache_group_id = processor_cache_group_id
 
         self._completed = False
+        self._task: InteractionCache | None = None
+        self._export_started = False
+        self._invalid_score = False
         self._completions = InteractionCache()
         self._completed_event = threading.Event()
         self._start_time = time.time()
@@ -131,9 +139,44 @@ class SessionData:
             return time.time() - self._last_access_time > timeout_seconds
 
     def finish(self):
-        self._completed = True
-        self._end_time = time.time()
-        self._completed_event.set()
+        with self._lock:
+            if self._completed:
+                return
+            self._freeze_task()
+            self._completed = True
+            self._end_time = time.time()
+            self._completed_event.set()
+
+    def _freeze_task(self) -> InteractionCache:
+        # Called under the session lock. Even an empty boundary is permanent.
+        if self._task is None:
+            self._task = self.completions.completed_view()
+        return self._task
+
+    def set_reward(self, request: SetRewardRequest) -> None:
+        with self._lock:
+            if self._export_started:
+                raise SessionExportStarted("Session export already started")
+            self._last_access_time = time.time()
+            target = request.interaction_id
+            if request.final_task_reward:
+                task = self._freeze_task()
+                if target is not None or not task:
+                    self._invalid_score = True
+                    raise ValueError("Final reward requires a completed task response")
+                target = task.last_interaction_id
+            elif target is None:
+                if not self.completions:
+                    raise ValueError("No interactions in session")
+                target = self.completions.last_interaction_id
+            if target not in self.completions or (
+                self._task is not None
+                and self._task.get(target) is not self.completions[target]
+            ):
+                if request.final_task_reward:
+                    self._invalid_score = True
+                raise ValueError("Interaction missing or outside the task")
+            self.completions.set_reward(target, request.reward)
 
     @property
     def is_completed(self) -> bool:
@@ -158,10 +201,26 @@ class SessionData:
     def export_interactions(
         self, discount: float, style: str
     ) -> dict[str, InteractionWithTokenLogpReward]:
-        if len(self.completions) == 0:
-            return {}
-        self.completions.apply_reward_discount(turn_discount=discount)
-        return self.completions.export_interactions(style=style)
+        with self._lock:
+            if self._export_started:
+                raise SessionExportStarted("Session export already started")
+            self._export_started = True
+            task = self._freeze_task()
+            if self._invalid_score or not task:
+                return {}
+            current = self.completions.completed_view()
+            if any(current.get(k) is not row for k, row in task.items()):
+                return {}
+            # An independent background completion is harmless. A late continuation
+            # or a scored branch would make the task boundary ambiguous.
+            for key, row in current.items():
+                if key not in task and (
+                    row.reward is not None
+                    or (row.parent is not None and row.parent.interaction_id in task)
+                ):
+                    return {}
+        task.apply_reward_discount(turn_discount=discount)
+        return task.export_interactions(style=style)
 
 
 # =============================================================================
@@ -245,7 +304,15 @@ def serialize_interactions(
         if interaction.has_tensor_data:
             # Copy so popping the vision payload leaves the interaction's own
             # cached tensor dict intact.
+            was_cached = interaction._cache is not None
             tensor_dict = dict(interaction.to_tensor_dict())
+            # A previously materialized tensor may predate final scoring or discounting.
+            if was_cached and interaction.reward is not None:
+                if "rewards" in tensor_dict:
+                    value = tensor_dict["rewards"]
+                    tensor_dict["rewards"] = value.new_full(
+                        value.shape, interaction.reward
+                    )
             multi_modal_input = tensor_dict.pop("multi_modal_input", None)
             entry: dict[str, Any] = {
                 "tensor_dict": tensor_dict,

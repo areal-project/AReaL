@@ -12,10 +12,10 @@ logger = logging.getLogger("OpenAICache")
 
 class InteractionCache(OrderedDict[str, InteractionWithTokenLogpReward]):
     def __init__(self, *args, **kwargs):
+        self._lock = threading.Lock()
         super().__init__(*args, **kwargs)
         self._apply_reward_discount_called = False
         self._total_reward = 0.0
-        self._lock = threading.Lock()
 
     def __deepcopy__(self, memo):
         """Allow deep-copy of the empty cache.
@@ -173,7 +173,24 @@ class InteractionCache(OrderedDict[str, InteractionWithTokenLogpReward]):
                         f"Different keys in parent last message: {diff_a}\n"
                         f"Different keys in child last message: {diff_b}\n"
                     )
-        super().__setitem__(key, value)
+        with self._lock:
+            super().__setitem__(key, value)
+
+    def __delitem__(self, key: str) -> None:
+        with self._lock:
+            super().__delitem__(key)
+
+    def completed_view(self) -> "InteractionCache":
+        """Pin finished responses without copying tensors or rebuilding parent links."""
+        view = InteractionCache()
+        with self._lock:
+            for key, row in self.items():
+                if (
+                    row.interaction_id is not None
+                    and row.output_message_list is not None
+                ):
+                    OrderedDict.__setitem__(view, key, row)
+        return view
 
     def export_interactions(
         self, style: str, reward_discount: float | None = None

@@ -109,6 +109,7 @@ class OpenAIProxyClient:
         if processor_cache_group_id is not None and shared_tensor_resolver is None:
             self._shared_tensor_resolver = SharedTensorResolver()
         self.session_id: str | None = None
+        self._final_reward_failed = False
         self._session_api_key: str | None = None
 
     @property
@@ -140,16 +141,20 @@ class OpenAIProxyClient:
             headers=self._session_auth_headers(),
         )
 
-    async def set_last_reward(self, reward: float):
+    async def set_last_reward(self, reward: float, *, final_task_reward: bool = False):
         """Set reward for the most recent completion/response."""
         if self.session_id is None:
             raise ValueError("Session ID is not set")
-        await set_last_interaction_reward(
+        accepted = await set_last_interaction_reward(
             self._session,
+            final_task_reward=final_task_reward,
             reward=reward,
             url=f"{self.base_url}{RL_SET_REWARD_PATHNAME}",
             headers=self._session_auth_headers(),
         )
+
+        if final_task_reward and not accepted:
+            self._final_reward_failed = True
 
     async def export_interactions(
         self,
@@ -202,6 +207,9 @@ class OpenAIProxyClient:
             resp.raise_for_status()
             data = await resp.json()
 
+        # Drain the finished session but never train on a rejected final score.
+        if self._final_reward_failed:
+            return {}
         serialized_interactions = data["interactions"]
         tensor_group_id = data.get("tensor_reference_group_id")
         if tensor_group_id is not None:
@@ -245,6 +253,7 @@ class OpenAIProxyClient:
             headers=self._admin_auth_headers(),
         )
         self.session_id = data["session_id"]
+        self._final_reward_failed = False
         self._session_api_key = data["api_key"]
         return self
 
@@ -346,8 +355,14 @@ async def _set_reward(
     reward: float,
     url: str = RL_SET_REWARD_PATHNAME,
     headers: dict[str, str] | None = None,
-):
-    payload = SetRewardRequest(interaction_id=interaction_id, reward=reward)
+    *,
+    final_task_reward: bool = False,
+) -> bool:
+    payload = SetRewardRequest(
+        interaction_id=interaction_id,
+        reward=reward,
+        final_task_reward=final_task_reward,
+    )
     try:
         await post_json_with_retry(
             http_session, url=url, payload=payload, headers=headers
@@ -355,8 +370,9 @@ async def _set_reward(
     except aiohttp.ClientResponseError as e:
         if e.status == 400:
             logger.error(f"[error code {e.status}] Error setting reward: {e.message}")
-        else:
-            raise e
+            return False
+        raise
+    return True
 
 
 async def set_interaction_reward(
@@ -380,9 +396,16 @@ async def set_last_interaction_reward(
     reward: float,
     url: str = RL_SET_REWARD_PATHNAME,
     headers: dict[str, str] | None = None,
-):
-    await _set_reward(
-        http_session, interaction_id=None, reward=reward, url=url, headers=headers
+    *,
+    final_task_reward: bool = False,
+) -> bool:
+    return await _set_reward(
+        http_session,
+        final_task_reward=final_task_reward,
+        interaction_id=None,
+        reward=reward,
+        url=url,
+        headers=headers,
     )
 
 
