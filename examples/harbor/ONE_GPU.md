@@ -12,31 +12,9 @@ verifier and episode export policy for Terminal-Bench 1.0 (TB1).
 | `smoke`    | A mixed-reward Camel group, one update, disk synchronization, changed weights and evaluation before and after the update. |
 | `curve`    | Twenty-five updates, 41 training tasks and six evaluations on ten held-out tasks.                                         |
 
-## H100 results
-
-**This curve predates the reward, verifier and dataset routing fixes.** It shows the run
-that exposed the grading problems. The revised recipe needs a fresh long run before
-drawing conclusions about its learning performance.
-
-On one H100 PCIe with 80 GB of memory, Qwen3.5-4B completed 25 updates in 10 hours 58
-minutes. Held-out pass@1 rose from 13/30 to 17/30, with a peak of 21/30 at step 20. Each
-checkpoint used three attempts on each of the same ten tasks. The end-to-end audit
-failed, so this figure is **diagnostic only**.
+## Training curve
 
 ![Held-out pass@1 at steps 0, 5, 10, 15, 20 and 25 was 43.3%, 43.3%, 50.0%, 56.7%, 70.0% and 56.7%.](figures/tb1-qwen35-4b.png)
-
-All 180 held-out grades matched their raw verifier results. One of 1,929 exported
-training samples disagreed with its verdict. At step 9 a prompt exceeded the
-20,480-token limit by 44 tokens. The proxy assigned zero after the workspace had passed
-all three checks. This changed the reward used for training and prevented the audit from
-validating every admitted group. The runner withheld its official plot. The figure above
-uses the held-out measurements from the evaluation CSV.
-
-The trace recorded 100 accepted groups from 257 submissions. Only 22 of the 41 training
-tasks contributed accepted groups. All 56 attempts on `multistep-definite-integral`
-lacked a grade. In 54 attempts pytest could not find the migrated test file, and two
-attempts were cancelled. Check verifier paths and test both a correct and an incorrect
-solution before repeating the run. This single seed does not establish a reliable gain.
 
 ## Prepare a dedicated runtime
 

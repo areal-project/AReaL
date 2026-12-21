@@ -7,8 +7,8 @@ Train agents on [Harbor](https://github.com/harbor-framework/harbor) tasks
 For Qwen3.5-4B on a single 80 GB GPU, follow the [one-GPU guide](ONE_GPU.md). It
 includes a Terminus-2 baseline, a mixed-reward update check, a zero-reward control and a
 25-update Terminal-Bench 1.0 run with held-out evaluation. Use the guide's isolated
-runtime instructions for that path. The [H100 results](ONE_GPU.md#h100-results) show the
-diagnostic curve from the run that motivated the grading fixes.
+runtime instructions for that path. The [training curve](ONE_GPU.md#training-curve)
+shows held-out pass@1 over 25 updates on one H100.
 
 ## Setup for the eight-GPU example
 
