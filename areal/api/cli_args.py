@@ -2142,16 +2142,26 @@ class AdaptiveEntropyConfig:
     )
 
     def __post_init__(self) -> None:
+        import torch
+
+        # The controller compares and clamps FP32 tensors with these scalars.
+        fp32 = torch.finfo(torch.float32)
         for name in ("target", "increment", "maximum", "initial"):
             value = getattr(self, name)
             if (
                 isinstance(value, bool)
                 or not isinstance(value, (int, float))
-                or not math.isfinite(value)
+                or not fp32.min <= value <= fp32.max
+                or (
+                    value != 0
+                    and torch.tensor(value, dtype=torch.float32, device="cpu") == 0
+                )
             ):
                 raise ValueError(
-                    f"actor.adaptive_entropy.{name} must be a finite number"
+                    f"actor.adaptive_entropy.{name} must be finite in FP32 without underflow"
                 )
+            # Tensor operations interpret Python integers as int64 scalars.
+            setattr(self, name, float(value))
         if self.target <= 0:
             raise ValueError("actor.adaptive_entropy.target must be positive")
         if not 0 < self.increment <= self.maximum:

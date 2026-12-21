@@ -28,6 +28,7 @@ class AdaptiveEntropy:
         self.increment = settings.increment
         self.maximum = settings.maximum
         self.initial = settings.initial
+        self.sync_mask: Callable[[torch.Tensor], torch.Tensor] | None = None
         self.totals: torch.Tensor | None = None
         self.load_state_dict({})
 
@@ -70,6 +71,9 @@ class AdaptiveEntropy:
         assert self.totals is not None
         if mask.shape != entropy.shape:
             raise ValueError("Entropy and accepted mask must have the same shape")
+        # Inactive updates already select a single replica's feedback in advance().
+        if self._active and self.sync_mask is not None:
+            mask = self.sync_mask(mask)
         h = entropy if self._active else entropy.detach()
         entropy_sum = torch.where(mask, h.float(), 0.0).sum()
         # Feedback uses accepted tokens. The loss keeps the policy denominator.
@@ -98,7 +102,7 @@ class AdaptiveEntropy:
         low = mean < self.target
         used = self.coefficient
         loss = (
-            -used * total / denominator.clamp_min(1)
+            -used * (total / denominator.clamp_min(1))
             if self._active
             else total.new_zeros(())
         )

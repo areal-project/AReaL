@@ -168,6 +168,45 @@ def test_invalid_adaptive_entropy_config(settings):
         PPOActorConfig(backend="megatron:d1", adaptive_entropy=settings)
 
 
+@pytest.mark.parametrize(
+    ("name", "value"),
+    [
+        ("target", 1e-50),
+        ("target", 1e40),
+        ("increment", 1e-50),
+        ("initial", 1e-50),
+        ("maximum", 1e40),
+    ],
+)
+def test_adaptive_entropy_rejects_fp32_underflow_and_overflow(name, value):
+    with pytest.raises(ValueError, match=rf"adaptive_entropy\.{name}.*FP32"):
+        AdaptiveEntropyConfig(**{"target": 0.3, name: value})
+
+
+def test_adaptive_entropy_accepts_fp32_limits_and_zero_initial():
+    limits = torch.finfo(torch.float32)
+    settings = AdaptiveEntropyConfig(
+        target=0.3, increment=limits.tiny, maximum=limits.max, initial=0.0
+    )
+    ctl = AdaptiveEntropy(settings)
+    mask = torch.tensor([True])
+    ctl.begin(mask.device)
+    ctl.penalty(torch.tensor([0.1], requires_grad=True), mask, TokenMean(mask))
+    assert ctl.advance(True)["entropy_alpha_next"].item() == limits.tiny
+
+
+@pytest.mark.parametrize("maximum", [10**20, torch.finfo(torch.float32).max])
+def test_entropy_large_coefficient_reports_finite_loss(maximum):
+    ctl = AdaptiveEntropy(
+        AdaptiveEntropyConfig(target=0.3, initial=maximum, maximum=maximum)
+    )
+    mask = torch.ones(4, dtype=torch.bool)
+    ctl.begin(mask.device)
+    loss = ctl.penalty(torch.full((4,), 0.5, requires_grad=True), mask, TokenMean(mask))
+    assert torch.isfinite(loss)
+    torch.testing.assert_close(ctl.advance(True)["entropy_loss"], loss, rtol=0, atol=0)
+
+
 @pytest.mark.parametrize("initial", [0.0, 0.005])
 def test_entropy_preserves_policy_denominator_and_masks(initial):
     ctl = AdaptiveEntropy(AdaptiveEntropyConfig(target=0.3, initial=initial))
@@ -348,6 +387,9 @@ def test_entropy_rejects_incompatible_update_paths(option, value):
 @pytest.mark.parametrize("invalid", [float("nan"), float("inf")])
 def test_zero_bonus_preserves_policy_loss_and_gradient(invalid):
     controller = AdaptiveEntropy(AdaptiveEntropyConfig(target=0.3))
+    controller.sync_mask = Mock(
+        side_effect=AssertionError("Inactive bonus must not broadcast")
+    )
     logp = torch.tensor([[-1.0]], requires_grad=True)
     h = torch.tensor([[invalid]], requires_grad=True)
     controller.begin(h.device)

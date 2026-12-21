@@ -96,6 +96,7 @@ from areal.engine.megatron_utils.gpu_staged_optimizer import (
 )
 from areal.engine.megatron_utils.loss import (
     compute_global_token_count,
+    make_entropy_mask_sync,
     reduce_entropy_totals,
     scale_named_loss_for_native,
 )
@@ -4615,7 +4616,13 @@ class MegatronPPOActor(MegatronEngine):
     ) -> None:
         super().initialize(addr, ft_spec, *args, **kwargs)
         controller = self.actor._entropy_controller
-        if controller is not None and self.checkpointer is not None:
+        if controller is None:
+            return
+        # Only TP/CP peers on the loss stage participate, never other stages.
+        controller.sync_mask = make_entropy_mask_sync(
+            self.actor.config, mpu.get_tensor_and_context_parallel_group()
+        )
+        if self.checkpointer is not None:
             self.checkpointer.optimizer_step_states["adaptive_entropy"] = controller
 
     def configure_mopd_loss(self, config) -> None:
