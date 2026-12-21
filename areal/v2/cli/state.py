@@ -25,12 +25,12 @@ Three layers live here:
 from __future__ import annotations
 
 import json
-import os
 from abc import ABC, abstractmethod
 from collections.abc import Iterable
 from pathlib import Path
 from typing import Protocol, runtime_checkable
 
+from areal.utils.environ import envs
 from areal.utils.fs import atomic_write_json as atomic_write_json
 
 DEFAULT_SERVICE = "default"
@@ -49,7 +49,7 @@ def areal_home() -> Path:
     explicit setup step.
     """
 
-    env = os.environ.get("AREAL_HOME")
+    env = envs.AREAL_HOME.get()
     root = Path(env).expanduser() if env else Path.home() / ".areal"
     root.mkdir(parents=True, exist_ok=True)
     return root

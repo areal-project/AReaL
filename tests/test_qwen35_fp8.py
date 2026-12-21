@@ -296,7 +296,8 @@ def test_awex_scale_views_and_sharding_are_write_through(monkeypatch):
 
 
 @pytest.mark.skipif(
-    not torch.cuda.is_available(), reason="FP8 Triton quantization requires CUDA"
+    not torch.cuda.is_available() or torch.cuda.get_device_capability() < (8, 9),
+    reason="FP8 Triton quantization requires CUDA with SM89+ (fp8e4nv)",
 )
 def test_fp8_update_refreshes_weight_and_scale_without_nan(policy):
     name = "model.layers.0.linear_attn.out_proj.weight"

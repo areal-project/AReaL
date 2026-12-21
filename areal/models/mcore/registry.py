@@ -469,6 +469,14 @@ def make_mcore_model(
         return models
 
     if bridge is not None and bridge_type == "megatron-bridge":
+        if (
+            mcore_config.moe_enable_deepep
+            and mcore_config.moe_token_dispatcher_type != "flex"
+        ):
+            raise ValueError(
+                "megatron.moe_enable_deepep=True is not supported for "
+                "bridge_type='megatron-bridge' without moe_token_dispatcher_type='flex'."
+            )
         provider = bridge.to_megatron_provider(load_weights=False)
         # Native VLM providers apply these policies in provide(), before DDP
         # allocates gradient buffers and the optimizer selects parameters.
@@ -574,14 +582,29 @@ def make_mcore_model(
                     "head requires fused_weight_gradient_mlp_cuda."
                 )
 
-        # Honor dispatcher selection just as the mbridge path does.
+        # Preserve the bridge's all-to-all default except for explicit DeepEP.
         provider.variable_seq_lengths = True
-        provider.moe_token_dispatcher_type = mcore_config.moe_token_dispatcher_type
+        provider.moe_token_dispatcher_type = (
+            "flex" if mcore_config.moe_enable_deepep else "alltoall"
+        )
         provider.moe_enable_deepep = mcore_config.moe_enable_deepep
         provider.batch_p2p_comm = False
         provider.overlap_p2p_comm = (
             vpp_size > 1 and provider.pipeline_model_parallel_size > 1
         )
+        moe_optional_overrides = (
+            "moe_shared_expert_overlap",
+            "moe_router_bias_update_rate",
+            "moe_router_dtype",
+            "moe_z_loss_coeff",
+        )
+        for name in ("moe_permute_fusion", "moe_router_fusion"):
+            if hasattr(provider, name):
+                setattr(provider, name, getattr(mcore_config, name))
+        for name in moe_optional_overrides:
+            value = getattr(mcore_config, name)
+            if value is not None and hasattr(provider, name):
+                setattr(provider, name, value)
         if mcore_config.enable_router_replay:
             if bool(getattr(provider, "moe_router_fusion", False)):
                 raise ValueError(
@@ -592,11 +615,19 @@ def make_mcore_model(
             provider.moe_enable_routing_replay = True
 
         # Aligning tf config settings with provider for consistency.
+        tf_config.sequence_parallel = provider.sequence_parallel
         tf_config.variable_seq_lengths = provider.variable_seq_lengths
         tf_config.moe_token_dispatcher_type = provider.moe_token_dispatcher_type
         tf_config.moe_enable_deepep = provider.moe_enable_deepep
         tf_config.batch_p2p_comm = provider.batch_p2p_comm
         tf_config.overlap_p2p_comm = provider.overlap_p2p_comm
+        for name in (
+            "moe_permute_fusion",
+            "moe_router_fusion",
+            *moe_optional_overrides,
+        ):
+            if hasattr(provider, name):
+                setattr(tf_config, name, getattr(provider, name))
         if mcore_config.enable_router_replay:
             tf_config.moe_enable_routing_replay = True
 

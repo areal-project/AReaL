@@ -5,18 +5,21 @@ from __future__ import annotations
 import asyncio
 import json
 import threading
+from contextlib import asynccontextmanager
 from copy import deepcopy
 from types import SimpleNamespace
-from unittest.mock import MagicMock
+from unittest.mock import AsyncMock, MagicMock
 
 import aiohttp
 import pytest
 import torch
+import uvloop
 
 from areal.api import ModelResponse
 from areal.experimental.openai.cache import InteractionCache
 from areal.experimental.openai.client import ContextLengthExceededError
 from areal.experimental.openai.proxy import proxy_rollout_server as srv
+from areal.experimental.openai.proxy import workflow as proxy_workflow
 from areal.experimental.openai.proxy.server import (
     SessionData,
     derive_session_gateway_api_key,
@@ -27,9 +30,12 @@ from areal.experimental.openai.proxy.tensor_reference import GroupTensorStoreReg
 from areal.experimental.openai.tool_call_parser import InvalidToolCallError
 from areal.experimental.openai.types import InteractionWithTokenLogpReward
 from areal.infra.processor_cache import ProcessorCacheRegistry
+from areal.infra.remote_inf_engine import GroupedRolloutWorkflow
 from areal.infra.rpc.serialization import deserialize_value
+from areal.infra.workflow_context import WorkflowContext
 from areal.reward.prm import BaseScorer, PRMConfig, PRMRunner
 from areal.utils import stats_tracker
+from areal.utils.session_request_ids import SessionRequestIds
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -748,6 +754,8 @@ async def test_session_generation_defaults_respect_explicit_limits(
 def _reset_server_globals(monkeypatch):
     """Reset all module-level globals before each test."""
     monkeypatch.setattr(srv, "_session_cache", {})
+    monkeypatch.setattr(srv, "_pending_backend_closes", {})
+    monkeypatch.setattr(srv, "_retired_groups", {})
     monkeypatch.setattr(srv, "_api_key_to_session", {})
     monkeypatch.setattr(srv, "_session_to_api_key", {})
     monkeypatch.setattr(srv, "_session_invalid_tool_errors", {})
@@ -774,6 +782,62 @@ def _client():
 
 def _admin_headers():
     return {"Authorization": f"Bearer {_ADMIN_KEY}"}
+
+
+@pytest.mark.asyncio
+async def test_auxiliary_call_records_parent_server_timing_with_isolated_cache(
+    monkeypatch,
+):
+    trace = srv.ProxySessionTrace()
+    monkeypatch.setattr(srv, "_capacity", 1)
+    monkeypatch.setattr(srv, "_session_trace", trace)
+    monkeypatch.setattr(srv, "_openai_client", object())
+    async with _client() as client:
+        started = await client.post(
+            "/rl/start_session",
+            headers=_admin_headers(),
+            json={
+                "task_id": "task",
+                "metadata": {"auxiliary_system_prompts": ["Title"]},
+            },
+        )
+    started.raise_for_status()
+    session = srv._session_cache[started.json()["session_id"]]
+    session_uuid = session.sglang_request_ids.session_uuid
+
+    async def create_fn(messages, areal_cache, **kwargs):
+        ids = SessionRequestIds.current()
+        assert ids is session.sglang_request_ids
+        assert ids.session_uuid == session_uuid
+        assert areal_cache is not session.completions
+        index = ids.next_call_index()
+        rid = ids.request_rid(index, 1)
+        ids.record_server_timing(
+            rid, 2.0, 10.0, call_index=index, attempt=1, backend="worker"
+        )
+        return rid
+
+    rid = await srv._call_client_create(
+        create_fn,
+        {"messages": [{"role": "system", "content": "Title"}]},
+        session.session_id,
+    )
+    events = trace.events_after(0)["events"]
+    assert all(
+        e["session_uuid"] == session_uuid and e["session_id"] == session.session_id
+        for e in events
+    )
+    (timing,) = [e for e in events if e["kind"] == "server_generate"]
+    assert (
+        timing["source_id"],
+        timing["started_at"],
+        timing["ended_at"],
+    ) == (rid, 8.0, 10.0)
+    assert (timing["call_index"], timing["attempt"], timing["backend"]) == (
+        1,
+        1,
+        "worker",
+    )
 
 
 @pytest.mark.asyncio
@@ -830,6 +894,361 @@ async def test_export_restores_session_and_interaction_metadata(
     legacy_payload = response.json()["interactions"]
     legacy_payload["turn"].pop("metadata", None)
     assert deserialize_interactions(legacy_payload)["turn"].metadata == {}
+
+
+@pytest.mark.asyncio
+async def test_finalized_group_discards_unexported_sessions_only(monkeypatch):
+    """Completed exports survive while a pruned member's cache and keys are released."""
+    monkeypatch.setattr(srv, "_capacity", 5)
+    async with _client() as client:
+
+        async def start(task_id, group):
+            return await client.post(
+                "/rl/start_session",
+                headers=_admin_headers(),
+                json={
+                    "task_id": task_id,
+                    "processor_cache_group_id": group,
+                    "processor_cache_group_size": 2,
+                },
+            )
+
+        async def end(started):
+            response = await client.post(
+                "/rl/end_session",
+                headers={"Authorization": "Bearer " + started["api_key"]},
+            )
+            assert response.status_code == 200
+
+        group = "train:10:original"
+        completed = (await start("10:0", group)).json()
+        abandoned = (await start("10:1", group)).json()
+        survivor = (await start("10:1", "train:10:retry")).json()
+        for row in (completed, abandoned, survivor):
+            session = srv._session_cache[row["session_id"]]
+            item = InteractionWithTokenLogpReward(
+                messages=[{"role": "user", "content": "question"}],
+                output_message_list=[{"role": "assistant", "content": "answer"}],
+                reward=1.0,
+            )
+            item.interaction_id = "turn"
+            session.completions["turn"] = item
+            await end(row)
+
+        async def export(row):
+            response = await client.post(
+                "/export_trajectories",
+                headers=_admin_headers(),
+                json={"session_id": row["session_id"]},
+            )
+            assert response.status_code == 200
+            return deserialize_interactions(response.json()["interactions"])[
+                "turn"
+            ].reward
+
+        assert await export(completed) == 1.0
+        sid = abandoned["session_id"]
+        srv._session_invalid_tool_errors[sid] = "invalid"
+        for _ in range(2):
+            response = await client.post(
+                "/rl/end_processor_cache_group",
+                headers=_admin_headers(),
+                json={"group_id": group, "discard_sessions": True},
+            )
+            assert response.status_code == 200
+            assert sid not in srv._session_cache
+            assert sid not in srv._session_to_api_key
+            assert abandoned["api_key"] not in srv._api_key_to_session
+            assert sid not in srv._session_invalid_tool_errors
+            assert not srv._pending_backend_closes
+
+        late = await start("10:late", group)
+        assert late.status_code == 200
+        late_id = late.json()["session_id"]
+        assert srv._session_to_api_key[late_id] == late.json()["api_key"]
+        # Expire only the late member, then trigger the regular start-time sweep.
+        late_session = srv._session_cache[late_id]
+        router = SimpleNamespace(
+            route_client=MagicMock(), close_backend_session=AsyncMock()
+        )
+        monkeypatch.setattr(srv, "_engine", router)
+        monkeypatch.setattr(late_session, "_last_access_time", 0.0)
+        monkeypatch.setattr(srv, "_last_cleanup_time", 0.0)
+        assert (await start("11:0", "next-group")).status_code == 200
+        assert late_id not in srv._session_cache
+        assert late_id not in srv._session_to_api_key
+        assert late.json()["api_key"] not in srv._api_key_to_session
+        router.close_backend_session.assert_awaited_once_with(
+            late_session.backend_session_id
+        )
+        assert not srv._pending_backend_closes
+        assert srv._api_key_to_session[survivor["api_key"]] == survivor["session_id"]
+        assert await export(survivor) == 1.0
+
+
+@pytest.mark.asyncio
+async def test_group_cleanup_retries_backend_close_without_retaining_trajectory(
+    monkeypatch,
+):
+    """A transient router failure retains only the close operation, not the session."""
+    monkeypatch.setattr(srv, "_capacity", 2)
+    engine = SimpleNamespace(
+        route_client=MagicMock(),
+        close_backend_session=AsyncMock(
+            side_effect=[RuntimeError("busy"), RuntimeError("still busy"), None]
+        ),
+    )
+    monkeypatch.setattr(srv, "_engine", engine)
+    group = "interrupted-start"
+    async with _client() as client:
+        response = await client.post(
+            "/rl/start_session",
+            headers=_admin_headers(),
+            json={
+                "task_id": "prompt:0",
+                "processor_cache_group_id": group,
+                "processor_cache_group_size": 2,
+            },
+        )
+        started = response.json()
+        sid = started["session_id"]
+        session = srv._session_cache[sid]
+        for expected_status in (503, 200, 200):
+            response = await client.post(
+                "/rl/end_processor_cache_group",
+                headers=_admin_headers(),
+                json={
+                    "group_id": group,
+                    "discard_sessions": True,
+                },
+            )
+            assert response.status_code == expected_status
+            assert session.is_completed
+            assert sid not in srv._session_cache
+            assert started["api_key"] not in srv._api_key_to_session
+            if expected_status == 503:
+                # The next regular sweep retries the close even before session TTL.
+                monkeypatch.setattr(srv, "_last_cleanup_time", 0)
+                other = await client.post(
+                    "/rl/start_session",
+                    headers=_admin_headers(),
+                    json={"task_id": "other"},
+                )
+                assert other.status_code == 200
+                assert engine.close_backend_session.await_count == 2
+                assert srv._pending_backend_closes == {
+                    session.backend_session_id: group
+                }
+            else:
+                assert not srv._pending_backend_closes
+    assert [call.args for call in engine.close_backend_session.await_args_list] == [
+        (session.backend_session_id,)
+    ] * 3
+
+
+@pytest.mark.asyncio
+async def test_export_in_progress_cannot_recreate_finalized_group(monkeypatch):
+    """A late scoring reply cannot revive discarded tensor or session state."""
+    group = "interrupted-export"
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def score(interactions, *args, **kwargs):
+        entered.set()
+        await release.wait()
+        return interactions
+
+    monkeypatch.setattr(srv, "_prm_runner", object())
+    monkeypatch.setattr(srv, "_score_prm_branches", score)
+    session = SessionData("old", processor_cache_group_id=group)
+    session.completions["turn"] = _prm_interaction("turn", [1], [2], [])
+    session.finish()
+    srv._session_cache["old"] = session
+    async with _client() as client:
+        export = asyncio.create_task(
+            client.post(
+                "/export_trajectories",
+                headers=_admin_headers(),
+                json={
+                    "session_id": "old",
+                    "supports_shared_tensor_references": True,
+                },
+            )
+        )
+        try:
+            await asyncio.wait_for(entered.wait(), 2)
+            finalized = await client.post(
+                "/rl/end_processor_cache_group",
+                headers=_admin_headers(),
+                json={
+                    "group_id": group,
+                    "discard_sessions": True,
+                },
+            )
+            assert finalized.status_code == 200
+        finally:
+            release.set()
+            response = await asyncio.wait_for(export, 2)
+    assert response.status_code == 410
+    with pytest.raises(KeyError):
+        srv._group_tensor_store_registry.fetch(group, [])
+
+
+@pytest.mark.asyncio
+async def test_grouped_rollout_retires_the_attempt_used_by_its_members(monkeypatch):
+    proxy = proxy_workflow.OpenAIProxyWorkflow(
+        mode="inline", agent=SimpleNamespace(run=AsyncMock())
+    )
+    groups = []
+
+    async def member(engine, data):
+        groups.append(
+            proxy._processor_cache_group_id(proxy_workflow.workflow_context.get())
+        )
+        return None
+
+    monkeypatch.setattr(proxy, "arun_episode", member)
+    monkeypatch.setattr(
+        proxy_workflow.workflow_context, "get_aiohttp_session", AsyncMock()
+    )
+    send = AsyncMock()
+    monkeypatch.setattr(proxy_workflow, "post_json_with_retry", send)
+    proxy_workflow.workflow_context.set(WorkflowContext(task_id=7, attempt_id="retry"))
+    await GroupedRolloutWorkflow(proxy, 2, MagicMock()).arun_episode(None, {})
+
+    assert groups == ["attempt:train:7:retry"] * 2
+    send.assert_awaited_once()
+    retirement = send.await_args.kwargs["payload"]
+    assert retirement.group_id == groups[0]
+    assert retirement.retire_sessions
+
+
+@pytest.mark.asyncio
+async def test_cancelling_finalizer_drains_one_group_cleanup(monkeypatch):
+    """Repeated parent cancellation must still deliver the owned group's finalizer."""
+    group_id = "draining"
+    context = WorkflowContext(task_id=7, group_size=2, group_execution_id=group_id)
+    proxy = proxy_workflow.OpenAIProxyWorkflow(
+        mode="inline", agent=AsyncMock(run=AsyncMock()), admin_api_key=_ADMIN_KEY
+    )
+    srv._session_cache["leftover"] = SessionData(
+        "leftover", processor_cache_group_id=group_id
+    )
+    started, release = asyncio.Event(), asyncio.Event()
+    async with _client() as client:
+
+        async def post(session, *, url, payload, headers):
+            started.set()
+            await release.wait()
+            response = await client.post(
+                url, json=payload.model_dump(), headers=headers
+            )
+            response.raise_for_status()
+
+        send = AsyncMock(side_effect=post)
+        monkeypatch.setattr(proxy_workflow, "post_json_with_retry", send)
+        monkeypatch.setattr(
+            proxy_workflow.workflow_context,
+            "get_aiohttp_session",
+            AsyncMock(return_value=client),
+        )
+        task = asyncio.create_task(proxy._afinalize_processor_cache_group(context))
+        try:
+            await asyncio.wait_for(started.wait(), 2)
+            task.cancel()
+            await asyncio.sleep(0)
+            task.cancel()
+        finally:
+            release.set()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(task, 2)
+    send.assert_awaited_once()
+    assert "leftover" not in srv._session_cache
+
+
+@pytest.mark.asyncio
+async def test_group_finalizer_bounds_retry_time_and_discards_local_tensors(
+    monkeypatch,
+):
+    """A stalled proxy must release the caller and its local tensor cache."""
+    proxy = proxy_workflow.OpenAIProxyWorkflow(
+        mode="inline", agent=SimpleNamespace(run=AsyncMock())
+    )
+    context = WorkflowContext(group_size=2, group_execution_id="stalled")
+    cancelled = asyncio.Event()
+    release = asyncio.Event()
+
+    async def stalled_post(*args, **kwargs):
+        try:
+            await release.wait()
+        except asyncio.CancelledError:
+            cancelled.set()
+            raise
+
+    monkeypatch.setattr(proxy_workflow, "_GROUP_FINALIZE_TIMEOUT_SECONDS", 0.02)
+    monkeypatch.setattr(
+        proxy_workflow.workflow_context, "get_aiohttp_session", AsyncMock()
+    )
+    monkeypatch.setattr(proxy_workflow, "post_json_with_retry", stalled_post)
+    discard = MagicMock()
+    monkeypatch.setattr(proxy._shared_tensor_resolver, "discard", discard)
+
+    finalizer = asyncio.create_task(proxy._afinalize_processor_cache_group(context))
+    try:
+        done, _ = await asyncio.wait({finalizer}, timeout=1)
+        assert finalizer in done
+        with pytest.raises(TimeoutError):
+            await finalizer
+        assert cancelled.is_set()
+        discard.assert_called_once_with("stalled")
+    finally:
+        release.set()
+        await asyncio.gather(finalizer, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cancel", [False, True], ids=["active", "cancelled"])
+async def test_group_finalizer_failure_respects_parent_cancellation(
+    monkeypatch, cancel
+):
+    """A cleanup error must not release completed trajectories from a cancelled group."""
+    started, release = asyncio.Event(), asyncio.Event()
+    rpc_error = RuntimeError("proxy unavailable")
+    proxy = proxy_workflow.OpenAIProxyWorkflow(
+        mode="inline", agent=SimpleNamespace(run=AsyncMock())
+    )
+
+    async def finalize(*args, **kwargs):
+        started.set()
+        await release.wait()
+        raise rpc_error
+
+    async def finished_member(engine, data):
+        index = proxy_workflow.workflow_context.get().sample_idx
+        return {str(index): InteractionWithTokenLogpReward(reward=float(index))}
+
+    monkeypatch.setattr(proxy, "arun_episode", finished_member)
+    monkeypatch.setattr(proxy_workflow, "post_json_with_retry", finalize)
+    monkeypatch.setattr(
+        proxy_workflow.workflow_context, "get_aiohttp_session", AsyncMock()
+    )
+    group = GroupedRolloutWorkflow(proxy, 2, MagicMock(), min_usable_group_size=2)
+    task = asyncio.create_task(group.arun_episode(None, {}))
+    try:
+        await asyncio.wait_for(started.wait(), 2)
+        if cancel:
+            task.cancel()
+            await asyncio.sleep(0)
+        release.set()
+        if cancel:
+            with pytest.raises(asyncio.CancelledError) as caught:
+                await asyncio.wait_for(task, 2)
+            assert caught.value.__cause__ is rpc_error
+        else:
+            assert set(await asyncio.wait_for(task, 2)) == {"0", "1"}
+    finally:
+        release.set()
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
 
 
 class _Request:
@@ -937,13 +1356,67 @@ async def test_health_with_worker_identity_returns_exact_role_and_index(monkeypa
     async with _client() as client:
         response = await client.get("/health")
 
+    loop_type = type(asyncio.get_running_loop())
     assert response.status_code == 200
     assert response.json() == {
         "status": "ok",
         "initialized": False,
         "role": "proxy-rollout",
         "worker_index": 7,
+        "event_loop": f"{loop_type.__module__}.{loop_type.__qualname__}",
     }
+
+
+def test_proxy_main_uses_selector_loop_with_uvloop_policy(monkeypatch):
+    monkeypatch.setattr(
+        "sys.argv",
+        [
+            "proxy_rollout_server",
+            "--experiment-name",
+            "test",
+            "--trial-name",
+            "test",
+            "--role",
+            "proxy-rollout",
+            "--worker-index",
+            "0",
+            "--host",
+            "127.0.0.1",
+            "--port",
+            "12345",
+        ],
+    )
+    for name in (
+        "_experiment_name",
+        "_trial_name",
+        "_name_resolve_type",
+        "_nfs_record_root",
+        "_etcd3_addr",
+        "_server_host",
+        "_server_port",
+        "_worker_role",
+        "_worker_index",
+    ):
+        monkeypatch.setattr(srv, name, getattr(srv, name))
+    monkeypatch.setattr(srv, "_allocated_ports", set())
+    monkeypatch.setattr(srv.name_resolve, "reconfigure", MagicMock())
+    monkeypatch.setattr(srv.name_resolve, "add", MagicMock())
+    monkeypatch.setattr(srv, "cleanup_engine", MagicMock())
+
+    async def serve():
+        assert isinstance(asyncio.get_running_loop(), asyncio.SelectorEventLoop)
+
+    server = SimpleNamespace(serve=AsyncMock(side_effect=serve), started=True)
+    monkeypatch.setattr(srv.uvicorn, "Server", MagicMock(return_value=server))
+    previous_policy = asyncio.get_event_loop_policy()
+    try:
+        uvloop.install()
+        srv.main()
+    finally:
+        asyncio.set_event_loop_policy(previous_policy)
+
+    server.serve.assert_awaited_once()
+    srv.cleanup_engine.assert_called_once()
 
 
 def test_explicit_proxy_worker_index_wins_over_stale_slurm_env(monkeypatch):
@@ -1276,6 +1749,8 @@ class TestEndSessionInteractionCount:
             ("local_context", True),
             ("backend_context", True),
             ("backend_multimodal_context", True),
+            ("backend_prompt_limit", True),
+            ("backend_prompt_limit_500", False),
             ("backend_multimodal_500", False),
             ("backend_multimodal_other_400", False),
             ("backend_other_400", False),
@@ -1297,6 +1772,11 @@ class TestEndSessionInteractionCount:
                 "After expanding len(req.origin_input_ids_unpadded)=131070 "
                 "=> 131070 >= 131066."
             )
+        elif failure in ("backend_prompt_limit", "backend_prompt_limit_500"):
+            message = (
+                "Input length (262138 tokens) exceeds the maximum allowed length "
+                "(262138 tokens). Use a shorter input or enable --allow-auto-truncate."
+            )
         elif failure == "backend_multimodal_other_400":
             message = "Multimodal image decoding failed"
 
@@ -1314,9 +1794,7 @@ class TestEndSessionInteractionCount:
                     real_url="http://backend.invalid/generate"
                 ),
                 history=(),
-                status=(
-                    500 if failure in ("backend_500", "backend_multimodal_500") else 400
-                ),
+                status=(500 if failure.endswith("_500") else 400),
                 message="Bad Request. Response body: "
                 + json.dumps({"error": {"message": backend_message}}),
             )
@@ -1616,6 +2094,453 @@ def _prm_interaction(
     return interaction
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "failure,target",
+    [
+        ("context_overflow", "retained"),
+        ("invalid_tool_json", "retained"),
+        ("context_overflow", "late_incomplete"),
+        ("context_overflow", "incomplete"),
+        ("context_overflow", "retry"),
+        ("context_overflow", "linked"),
+        ("context_overflow", "scored"),
+        ("context_overflow", "retry_write"),
+        ("context_overflow", "ambiguous"),
+        ("context_overflow", "old_server"),
+    ],
+)
+async def test_recovered_task_reward_stays_on_original_response(
+    monkeypatch, failure, target
+):
+    """A late request must not take the zero intended for the scored response."""
+    monkeypatch.setattr(srv, "_capacity", 1)
+    monkeypatch.setattr(srv, "_prm_runner", None)
+
+    class Agent:
+        async def run(self, data, **kwargs):
+            session = next(iter(srv._session_cache.values()))
+            session.completions["solve"] = _prm_interaction(
+                "solve", [1], [2], [{"role": "user", "content": "task"}]
+            )
+            return 1.0
+
+        def get_failure_reward_for_export(self, data, *, export_style):
+            return 0.0
+
+    class Transport:
+        @asynccontextmanager
+        async def post(self, url, *, json, headers, **kwargs):
+            if url.endswith("/rl/end_session"):
+                session = next(iter(srv._session_cache.values()))
+                solve = session.completions["solve"]
+                assert solve.reward == 1.0
+                solve.to_tensor_dict()
+                if target == "incomplete":
+                    solve.output_message_list = None
+                messages = (
+                    solve.messages
+                    if target == "retry"
+                    else [{"role": "user", "content": "background"}]
+                )
+                late = _prm_interaction("late", [3], [4], messages)
+                late.reward = None
+                if target == "late_incomplete":
+                    late.output_message_list = None
+                session.completions["late"] = late
+                if target == "linked":
+                    late.parent = solve
+                if target == "scored":
+                    session.completions.set_reward("late", 0.25)
+                if target == "retry_write":
+                    # Repeat the initial scalar write after a lost acknowledgement.
+                    session.completions.set_last_reward(1.0, final_task_reward=True)
+                    assert late.reward is None
+                if target == "ambiguous":
+                    session.completions["solve"] = _prm_interaction(
+                        "solve", [5], [6], []
+                    )
+                if failure == "context_overflow":
+                    session.mark_context_overflow("overflow")
+                else:
+                    srv._session_invalid_tool_errors[session.session_id] = "invalid"
+            if target == "old_server":
+                json.pop("reset_task_reward", None)
+            response = await client.post(url, json=json, headers=headers)
+            body = response.json()
+            if target == "old_server":
+                body.pop("task_reward_reset", None)
+            yield SimpleNamespace(
+                raise_for_status=response.raise_for_status,
+                json=AsyncMock(return_value=body),
+            )
+
+    workflow = proxy_workflow.OpenAIProxyWorkflow(
+        mode="inline",
+        agent=Agent(),
+        proxy_addr="http://testserver",
+        admin_api_key=_ADMIN_KEY,
+        export_style="concat",
+        drop_retry_orphans=True,
+    )
+    monkeypatch.setattr(workflow, "_grant_capacity", AsyncMock())
+    context = proxy_workflow.workflow_context
+    monkeypatch.setattr(
+        context, "get_aiohttp_session", AsyncMock(return_value=Transport())
+    )
+    context.set(WorkflowContext(task_id=1))
+    try:
+        async with _client() as client:
+            rows = await workflow.arun_episode(None, {})
+    finally:
+        context.set(WorkflowContext())
+        stats_tracker.export_all(reset=True)
+
+    assert not srv._session_cache
+    if target not in ("retained", "late_incomplete", "retry", "retry_write"):
+        assert rows is None
+        return
+    assert list(rows) == ["solve"]
+    for row in rows.values():
+        assert row.reward == row.rollout_reward == 0.0
+        torch.testing.assert_close(
+            row.to_tensor_dict()["rewards"], torch.zeros(1), rtol=0, atol=0
+        )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "deferred,has_task,policy",
+    [
+        (False, False, "final_response"),
+        (False, False, "artifact_reward"),
+        (False, False, "all_leaves"),
+        (True, False, "final_response"),
+        (True, True, "final_response"),
+    ],
+)
+async def test_late_request_cannot_receive_final_score(
+    monkeypatch, deferred, has_task, policy
+):
+    monkeypatch.setattr(srv, "_capacity", 1)
+    monkeypatch.setattr(srv, "_prm_runner", None)
+    writes = []
+
+    class Agent:
+        async def run(self, data, **kwargs):
+            if has_task:
+                session = next(iter(srv._session_cache.values()))
+                session.completions["solve"] = _prm_interaction("solve", [1], [2], [])
+            return 1.0
+
+        def get_episode_reward_for_export(self, data, reward, **kwargs):
+            return reward
+
+        def get_response_validation_policy_for_export(self, *args, **kwargs):
+            return policy
+
+    class Transport:
+        @asynccontextmanager
+        async def post(self, url, *, json, headers, **kwargs):
+            if url.endswith("/export_trajectories") and not has_task:
+                assert json.get("discard") is True and "episode_reward" not in json
+            response = await client.post(url, json=json, headers=headers)
+            if url.endswith("/rl/set_reward"):
+                writes.append(response.status_code)
+            if url.endswith("/rl/end_session" if deferred else "/rl/set_reward"):
+                session = next(iter(srv._session_cache.values()))
+                late = _prm_interaction(
+                    "late", [3], [4], [{"role": "user", "content": "title"}]
+                )
+                late.reward = None
+                session.completions["late"] = late
+
+            def check_status():
+                if response.status_code == 400:
+                    raise aiohttp.ClientResponseError(
+                        None, (), status=400, message="No interactions"
+                    )
+                response.raise_for_status()
+
+            yield SimpleNamespace(
+                raise_for_status=check_status,
+                json=AsyncMock(return_value=response.json()),
+            )
+
+    workflow = proxy_workflow.OpenAIProxyWorkflow(
+        mode="inline",
+        agent=Agent(),
+        proxy_addr="http://testserver",
+        admin_api_key=_ADMIN_KEY,
+        export_style="concat",
+    )
+    if deferred:
+        workflow.group_recovery = MagicMock()
+    monkeypatch.setattr(workflow, "_grant_capacity", AsyncMock())
+    context = proxy_workflow.workflow_context
+    monkeypatch.setattr(
+        context, "get_aiohttp_session", AsyncMock(return_value=Transport())
+    )
+    context.set(WorkflowContext(task_id=1))
+    try:
+        async with _client() as client:
+            rows = await workflow.arun_episode(None, {})
+    finally:
+        context.set(WorkflowContext())
+        stats_tracker.export_all(reset=True)
+
+    assert writes == [200 if has_task else 400]
+    assert not srv._session_cache and not srv._api_key_to_session
+    if has_task:
+        assert list(rows) == ["solve"]
+        assert rows["solve"].reward == rows["solve"].rollout_reward == 1.0
+    else:
+        assert rows is None
+
+
+@pytest.mark.parametrize("scoring", ["by_id", "final", "deferred"])
+@pytest.mark.parametrize("outcome", ["removed", "completed"])
+def test_background_placeholder_preserves_scored_task(scoring, outcome):
+    """A request pending at the task boundary can fail or finish before export."""
+    session = SessionData("task")
+    cache = session.completions
+    pending = InteractionWithTokenLogpReward(
+        messages=[{"role": "user", "content": "background"}],
+        chat_template_type="concat",
+    )
+    cache["pending"] = pending
+    cache["solve"] = _prm_interaction(
+        "solve", [1], [2], [{"role": "user", "content": "solve"}]
+    )
+    if scoring == "by_id":
+        session.set_reward("solve", 0.75)
+    elif scoring == "final":
+        session.set_reward(None, 0.75, final_task_reward=True)
+    session.finish()
+    if outcome == "removed":
+        del cache["pending"]
+    else:
+        pending.interaction_id = "pending"
+        pending.output_message_list = [{"role": "assistant", "content": "title"}]
+    if scoring == "deferred":
+        session.set_reward(None, 0.75, final_task_reward=True)
+
+    online = scoring == "by_id"
+    rows = session.export_interactions(
+        discount=0.5,
+        style="individual" if online else "concat",
+        episode_reward=None if online else 0.75,
+    )
+    assert list(rows) == ["solve"]
+    assert rows["solve"].reward == 0.75
+    assert rows["solve"].rollout_reward == (None if online else 0.75)
+    assert pending.reward is None and pending.rollout_reward is None
+
+
+def test_late_completion_keeps_explicit_branch_reward():
+    session = SessionData("task")
+    cache = session.completions
+    pending = InteractionWithTokenLogpReward(
+        messages=[{"role": "user", "content": "other"}], chat_template_type="concat"
+    )
+    cache["other"] = pending
+    cache["solve"] = _prm_interaction(
+        "solve", [1], [2], [{"role": "user", "content": "solve"}]
+    )
+    session.finish()
+    pending.interaction_id = "other"
+    pending.output_message_list = [{"role": "assistant", "content": "answer"}]
+    session.set_reward("other", 0.0)
+    session.set_reward(None, 0.75, final_task_reward=True)
+
+    rows = session.export_interactions(
+        discount=1.0, style="concat", episode_reward=0.75
+    )
+
+    assert [row.reward for row in rows.values()] == [0.0, 0.75]
+
+
+def test_frozen_placeholder_cannot_displace_task_during_retry_pruning():
+    session = SessionData("task")
+    cache = session.completions
+    messages = [{"role": "user", "content": "solve"}]
+    cache["solve"] = _prm_interaction("solve", [1], [2], messages)
+    session.set_reward("solve", 0.75)
+    pending = InteractionWithTokenLogpReward(messages=messages)
+    cache["retry"] = pending
+    session.finish()
+    pending.interaction_id = "retry"
+    pending.output_message_list = [{"role": "assistant", "content": "late"}]
+
+    rows = session.export_interactions(
+        discount=1.0, style="individual", drop_retry_orphans=True
+    )
+
+    assert list(rows) == ["solve"]
+    assert rows["solve"].reward == 0.75
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "complete",
+        "scored",
+        "linked",
+        "parent",
+        "late_score",
+        "late_completion",
+        "replaced",
+        "target",
+    ],
+)
+def test_missing_task_member_requires_an_independent_unscored_placeholder(case):
+    session = SessionData("task")
+    cache = session.completions
+    solve = _prm_interaction("solve", [1], [2], [{"role": "user", "content": "solve"}])
+    cache["solve"] = solve
+    pending = InteractionWithTokenLogpReward(
+        messages=[{"role": "user", "content": "background"}]
+    )
+    cache["pending"] = pending
+    if case == "complete":
+        pending.output_message_list = []
+    elif case == "scored":
+        session.set_reward("pending", 0.0)
+    elif case == "linked":
+        pending.parent = solve
+    elif case == "parent":
+        solve.parent = pending
+    elif case == "target":
+        session.set_reward(None, 0.75, final_task_reward=True)
+    session.finish()
+    if case == "late_score":
+        pending.rollout_reward = 0.0
+    elif case == "late_completion":
+        pending.output_message_list = []
+    elif case == "complete":
+        pending.output_message_list = None
+    if case == "replaced":
+        cache["pending"] = InteractionWithTokenLogpReward(messages=pending.messages)
+    else:
+        del cache["pending"]
+    assert session.export_interactions(discount=1.0, style="individual") == {}
+
+
+@pytest.mark.parametrize("terminal", ["valid", "invalid", "filtered", "explicit"])
+def test_individual_task_reference_uses_validated_response_before_discount(terminal):
+    session = SessionData("task")
+    cache = session.completions
+    cache["other"] = _prm_interaction(
+        "other", [1], [2], [{"role": "user", "content": "other"}]
+    )
+    cache.set_last_reward(0.5)
+    cache["solve"] = _prm_interaction(
+        "solve", [1], [2], [{"role": "user", "content": "solve"}]
+    )
+    cache.set_last_reward(1.0, final_task_reward=True)
+    if terminal == "invalid":
+        cache["solve"].metadata["response_parse"] = {"tool_call_parse_failed": True}
+    elif terminal == "filtered":
+        cache["solve"].output_message_list = None
+    elif terminal == "explicit":
+        cache["other"].rollout_reward = 0.75
+    cache.move_to_end("other")
+
+    rows = session.export_interactions(discount=0.5, style="individual")
+
+    if terminal == "filtered":
+        assert not rows
+        return
+    assert list(rows) == ["solve", "other"]
+    expected = 0.0 if terminal == "invalid" else 1.0
+    assert rows["solve"].reward == expected + 0.25
+    if terminal == "explicit":
+        assert rows["other"].rollout_reward == 0.75
+        assert rows["solve"].rollout_reward is None
+    else:
+        assert rows["solve"].rollout_reward == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["success", "fallback", "cancel"])
+async def test_prm_export_rejects_late_reward_writes_and_duplicate_export(
+    monkeypatch, mode
+):
+    session = SessionData("task")
+    for name in ("first", "terminal"):
+        row = _prm_interaction(name, [1], [2], [{"role": "user", "content": name}])
+        row.reward = None
+        session.completions[name] = row
+    session.stream_completion_aliases["stream"] = "terminal"
+    srv._session_cache["task"] = session
+    srv._api_key_to_session["key"] = "task"
+    srv._session_to_api_key["task"] = "key"
+    headers = {"Authorization": "Bearer key"}
+    started, release = asyncio.Event(), asyncio.Event()
+
+    async def score(branch, **kwargs):
+        if branch.last_interaction_id == "first":
+            started.set()
+            await asyncio.wait_for(release.wait(), timeout=5)
+            if mode == "fallback":
+                raise RuntimeError("scorer failed")
+        return []
+
+    runner = SimpleNamespace(
+        run=score, config=SimpleNamespace(error_policy="keep_original")
+    )
+    monkeypatch.setattr(srv, "_prm_runner", runner)
+    request = dict(
+        session_id="task", style="concat", episode_reward=0.0, reset_task_reward=True
+    )
+    async with _client() as client:
+        # Group recovery can legitimately assign a reward after end_session.
+        session.finish()
+        initial = await client.post(
+            "/rl/set_reward",
+            headers=headers,
+            json={"reward": 1.0, "final_task_reward": True},
+        )
+        assert initial.status_code == 200
+        export = asyncio.create_task(
+            client.post("/export_trajectories", headers=_admin_headers(), json=request)
+        )
+        try:
+            await asyncio.wait_for(started.wait(), timeout=5)
+            assert session.completions["terminal"].reward == 0.0
+            for target in (None, "terminal", "stream"):
+                response = await client.post(
+                    "/rl/set_reward",
+                    headers=headers,
+                    json={"interaction_id": target, "reward": 1.0},
+                )
+                assert response.status_code == 409
+            duplicate = await client.post(
+                "/export_trajectories", headers=_admin_headers(), json=request
+            )
+            assert duplicate.status_code == 409
+        finally:
+            if mode == "cancel":
+                export.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await export
+            else:
+                release.set()
+                result = await asyncio.wait_for(export, timeout=5)
+            stats_tracker.export_all(reset=True)
+
+    assert not srv._session_cache
+    assert not srv._api_key_to_session
+    assert not srv._session_to_api_key
+    if mode == "cancel":
+        return
+    assert result.status_code == 200
+    assert result.json()["task_reward_reset"]
+    rows = deserialize_interactions(result.json()["interactions"])
+    assert list(rows) == ["first", "terminal"]
+    assert all(row.reward == row.rollout_reward == 0.0 for row in rows.values())
+
+
 def test_concat_session_export_keeps_sibling_outcomes_independent():
     """The real session export path must not discount across sibling leaves."""
     root = _prm_interaction("root", [1], [2], [{"role": "user", "content": "task"}])
@@ -1775,6 +2700,166 @@ class TestExportTrajectories:
     and admin-key authentication.  This eliminates routing ambiguity when
     an API key has been reused across sessions.
     """
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("first", ["A", None])
+    @pytest.mark.parametrize("second", ["B", None])
+    async def test_online_turn_rewards_do_not_end_task(self, first, second):
+        session = SessionData("task")
+        srv._session_cache["task"] = session
+        srv._api_key_to_session["key"] = "task"
+        srv._session_to_api_key["task"] = "key"
+        headers = {"Authorization": "Bearer key"}
+        async with _client() as client:
+            for name, target, reward in [("A", first, 0.25), ("B", second, 1.0)]:
+                session.completions[name] = _prm_interaction(name, [1], [2], [])
+                response = await client.post(
+                    "/rl/set_reward",
+                    headers=headers,
+                    json={"interaction_id": target, "reward": reward},
+                )
+                assert response.status_code == 200
+            ended = await client.post("/rl/end_session", headers=headers, json={})
+            assert ended.status_code == 200
+            response = await client.post(
+                "/export_trajectories",
+                headers=_admin_headers(),
+                json={"session_id": "task", "style": "individual", "discount": 0.5},
+            )
+        assert response.status_code == 200
+        rows = deserialize_interactions(response.json()["interactions"])
+        assert list(rows) == ["A", "B"]
+        assert [row.reward for row in rows.values()] == [0.75, 1.0]
+        assert all(row.rollout_reward is None for row in rows.values())
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("score", [1.0, -0.5])
+    async def test_nonzero_episode_reset_can_be_corrected(self, score):
+        session = SessionData("task")
+        srv._session_cache["task"] = session
+        row = _prm_interaction("turn", [1], [2], [])
+        session.completions["turn"] = row
+        session.set_reward(None, 1.0, final_task_reward=True)
+        session.finish()
+        request = dict(session_id="task", style="concat", reset_task_reward=True)
+        async with _client() as client:
+            bad = await client.post(
+                "/export_trajectories",
+                headers=_admin_headers(),
+                json={**request, "episode_reward": score},
+            )
+            assert bad.status_code == 400
+            assert row.reward == 1.0 and row.rollout_reward is None
+            retry = await client.post(
+                "/export_trajectories",
+                headers=_admin_headers(),
+                json={**request, "episode_reward": 0.0},
+            )
+        assert retry.status_code == 200 and retry.json()["task_reward_reset"]
+        exported = deserialize_interactions(retry.json()["interactions"])["turn"]
+        assert exported.reward == exported.rollout_reward == 0.0
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("episode_reward", [None, 0.0])
+    @pytest.mark.parametrize("conflict", ["other", "turn"])
+    async def test_task_reset_rejects_existing_nonzero_reference(
+        self, episode_reward, conflict
+    ):
+        session = SessionData("task")
+        srv._session_cache["task"] = session
+        for key in ("other", "turn"):
+            session.completions[key] = _prm_interaction(key, [1], [2], [])
+        session.completions[conflict].rollout_reward = 1.0
+        session.set_reward(None, 1.0, final_task_reward=True)
+        session.finish()
+        result = await srv.export_trajectories(
+            srv.ExportTrajectoriesRequest(
+                session_id="task",
+                style="concat",
+                reset_task_reward=True,
+                episode_reward=episode_reward,
+            )
+        )
+        assert not result.task_reward_reset and not result.interactions
+        assert session.completions["turn"].reward == 1.0
+        assert not srv._session_cache
+
+    @pytest.mark.asyncio
+    async def test_per_turn_reward_cannot_acknowledge_task_reset(self):
+        session = SessionData("task")
+        srv._session_cache["task"] = session
+        session.completions["turn"] = _prm_interaction("turn", [1], [2], [])
+        session.set_reward(None, 1.0)
+        session.finish()
+        async with _client() as client:
+            response = await client.post(
+                "/export_trajectories",
+                headers=_admin_headers(),
+                json={"session_id": "task", "reset_task_reward": True},
+            )
+        assert response.status_code == 200
+        assert not response.json()["task_reward_reset"]
+        assert not response.json()["interactions"]
+        assert session.completions["turn"].reward == 1.0
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("style,status", [("unknown", 422), ("concat", 400)])
+    async def test_invalid_export_can_retry_without_losing_orphans(self, style, status):
+        session = SessionData("task")
+        srv._session_cache["task"] = session
+        for key in ("A", "B"):
+            row = _prm_interaction(key, [1], [2], [{"role": "user", "content": "same"}])
+            row.chat_template_type = "hf"
+            session.completions[key] = row
+        session.set_reward("A", 0.25)
+        session.set_reward("B", 1.0)
+        session.finish()
+        async with _client() as client:
+            response = await client.post(
+                "/export_trajectories",
+                headers=_admin_headers(),
+                json={"session_id": "task", "style": style, "drop_retry_orphans": True},
+            )
+            assert response.status_code == status
+            assert list(session.completions) == ["A", "B"]
+            assert not session.completions.reward_discount_applied
+            retry = await client.post(
+                "/export_trajectories",
+                headers=_admin_headers(),
+                json={"session_id": "task", "style": "individual", "discount": 0.5},
+            )
+        assert retry.status_code == 200
+        rows = deserialize_interactions(retry.json()["interactions"])
+        assert [row.reward for row in rows.values()] == [0.75, 1.0]
+        assert not srv._session_cache
+
+    @pytest.mark.asyncio
+    async def test_failure_after_discount_retires_session(self, monkeypatch):
+        session = SessionData("task")
+        srv._session_cache["task"] = session
+        srv._api_key_to_session["key"] = "task"
+        srv._session_to_api_key["task"] = "key"
+        session.completions["A"] = _prm_interaction("A", [1], [2], [])
+        session.finish()
+        discount = InteractionCache.apply_reward_discount
+
+        def fail_after_discount(cache, **kwargs):
+            discount(cache, **kwargs)
+            raise ValueError("failed after discount")
+
+        monkeypatch.setattr(
+            InteractionCache, "apply_reward_discount", fail_after_discount
+        )
+        async with _client() as client:
+            with pytest.raises(ValueError, match="failed after discount"):
+                await client.post(
+                    "/export_trajectories",
+                    headers=_admin_headers(),
+                    json={"session_id": "task"},
+                )
+        assert not srv._session_cache
+        assert not srv._api_key_to_session
+        assert not srv._session_to_api_key
 
     @pytest.mark.asyncio
     async def test_export_with_session_id_and_admin_auth(self, monkeypatch):

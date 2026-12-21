@@ -115,6 +115,82 @@ def test_invalid_final_response_zeroes_full_chain_and_task_metrics(
     assert leaf.metadata["reward_before_response_validation"] == reward
 
 
+def test_invalid_response_preserves_cached_reward_rows():
+    """Invalidation zeros every physical row and preserves tensor metadata."""
+    leaf = _interaction("invalid", error="invalid_tool_call")
+    cache = InteractionCache()
+    cache["invalid"] = leaf
+    cache.set_last_reward(0.75)
+    leaf.original_reward = 0.75
+    input_ids = torch.tensor([[1, 2, 3], [1, 4, 5]])
+    leaf._cache = {
+        "input_ids": input_ids,
+        "rewards": torch.full((2,), 0.75, dtype=torch.float64),
+        "original_rewards": torch.full((2,), 0.75, dtype=torch.float32),
+    }
+
+    exported = finalize_interactions(cache, style="concat")
+
+    assert leaf.reward == leaf.original_reward == cache.total_reward == 0.0
+    assert leaf.metadata["reward_validation_error"] == "invalid_tool_call"
+    tensors = exported["invalid"].to_tensor_dict()
+    assert tensors["input_ids"] is input_ids
+    for key, dtype in (("rewards", torch.float64), ("original_rewards", torch.float32)):
+        torch.testing.assert_close(
+            tensors[key], torch.zeros(2, dtype=dtype), rtol=0, atol=0
+        )
+
+
+@pytest.mark.parametrize("dtype", [torch.int64, torch.bool])
+def test_fractional_rewards_promote_non_floating_cache_rows(dtype):
+    """Integer and boolean caches must represent fractional task rewards."""
+    leaf = _interaction("leaf")
+    leaf._cache = {
+        "rewards": torch.zeros(2, dtype=dtype),
+        "original_rewards": torch.zeros(2, dtype=dtype),
+    }
+    cache = InteractionCache.from_dict({"leaf": leaf})
+
+    cache.set_reward("leaf", 0.75)
+
+    for key in ("rewards", "original_rewards"):
+        torch.testing.assert_close(
+            leaf.to_tensor_dict()[key],
+            torch.full((2,), 0.75, dtype=torch.float32),
+            rtol=0,
+            atol=0,
+        )
+
+
+@pytest.mark.parametrize(
+    "template_dtype,expected_dtype",
+    [(torch.float64, torch.float64), (torch.int64, torch.float32)],
+)
+def test_reward_discount_preserves_cached_rows_and_task_scores(
+    template_dtype, expected_dtype
+):
+    """Discounted returns broadcast across rows without changing task scores."""
+    start, end = _interaction("start"), _interaction("end")
+    start.reward, end.reward = 0.25, 1.0
+    scores = torch.tensor([0.25, 0.5], dtype=torch.float64)
+    start._cache = {
+        "rewards": torch.zeros(2, dtype=template_dtype),
+        "original_rewards": scores,
+    }
+    cache = InteractionCache.from_dict({"start": start, "end": end})
+
+    exported = finalize_interactions(cache, style="individual", reward_discount=0.5)
+
+    tensors = exported["start"].to_tensor_dict()
+    torch.testing.assert_close(
+        tensors["rewards"], torch.full((2,), 0.75, dtype=expected_dtype), rtol=0, atol=0
+    )
+    assert tensors["original_rewards"] is scores
+    torch.testing.assert_close(
+        scores, torch.tensor([0.25, 0.5], dtype=torch.float64), rtol=0, atol=0
+    )
+
+
 @pytest.mark.parametrize("continued", [False, True])
 def test_unused_invalid_retry_does_not_zero_successful_trajectory(continued):
     """Remove failed siblings before checking the retained final response."""

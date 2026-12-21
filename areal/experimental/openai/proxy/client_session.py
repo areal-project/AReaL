@@ -63,6 +63,9 @@ class OpenAIProxyClient:
         Unique identifier for this task
     admin_api_key : str
         Admin API key for management operations
+    sampling_seed_identity : str | None
+        Logical task and sample identity used for deterministic request seeds.
+        Defaults to the task ID when omitted.
     processor_cache_group_id : str | None
         Shared processor-cache identity for grouped rollout sessions.
     processor_cache_group_size : int
@@ -100,6 +103,7 @@ class OpenAIProxyClient:
         processor_cache_group_size: int = 1,
         shared_tensor_resolver: SharedTensorResolver | None = None,
         metadata: dict[str, Any] | None = None,
+        sampling_seed_identity: str | None = None,
     ):
         self._session = session
         self.base_url = ensure_end_with_slash(base_url)
@@ -109,10 +113,12 @@ class OpenAIProxyClient:
         self._processor_cache_group_size = processor_cache_group_size
         self._shared_tensor_resolver = shared_tensor_resolver
         self._metadata = metadata
+        self._sampling_seed_identity = sampling_seed_identity
         if processor_cache_group_id is not None and shared_tensor_resolver is None:
             self._shared_tensor_resolver = SharedTensorResolver()
         self.session_id: str | None = None
         self._session_api_key: str | None = None
+        self._final_task_reward_failed = False
         self.interaction_count = 0
         self.context_overflow = False
         self.context_overflow_message = ""
@@ -151,16 +157,22 @@ class OpenAIProxyClient:
             headers=self._session_auth_headers(),
         )
 
-    async def set_last_reward(self, reward: float):
-        """Set reward for the most recent completion/response."""
+    async def set_last_reward(
+        self, reward: float, *, final_task_reward: bool = False
+    ) -> bool:
+        """Return whether the write succeeded. A rejected final score invalidates this sample."""
         if self.session_id is None:
             raise ValueError("Session ID is not set")
-        await set_last_interaction_reward(
+        accepted = await set_last_interaction_reward(
             self._session,
             reward=reward,
+            final_task_reward=final_task_reward,
             url=f"{self.base_url}{RL_SET_REWARD_PATHNAME}",
             headers=self._session_auth_headers(),
         )
+        if final_task_reward and not accepted:
+            self._final_task_reward_failed = True
+        return accepted
 
     async def export_interactions(
         self,
@@ -170,6 +182,7 @@ class OpenAIProxyClient:
         is_eval: bool = False,
         episode_reward: float | None = None,
         response_validation_policy: ResponseValidationPolicy = "final_response",
+        reset_task_reward: bool = False,
     ) -> dict[str, InteractionWithTokenLogpReward]:
         """Export interactions for this session via HTTP.
 
@@ -188,7 +201,7 @@ class OpenAIProxyClient:
         discount : float
             Discount factor for reward propagation
         style : str
-            Export style ("individual" or "merged")
+            Export style ("individual" or "concat")
         drop_retry_orphans : bool
             If True, instruct the server to drop completions that look like
             orphaned outputs from agent-side retries before reward discounting
@@ -199,15 +212,20 @@ class OpenAIProxyClient:
             Route process-reward metrics to the eval-rollout scope.
         episode_reward : float, optional
             Assign an episode return to disjoint concat segments before tensor
-            serialization. Applied only when the proxy has no PRM runner.
-        response_validation_policy : {"final_response", "artifact_reward"}
-            Explicitly allow an empty final response for externally scored
-            artifacts. Requires a concat episode reward and no PRM runner.
+            serialization and optional PRM scoring.
+        response_validation_policy : {"final_response", "artifact_reward", "all_leaves"}
+            "all_leaves" validates every retained branch of a concat episode.
+            "artifact_reward" accepts an empty final response for externally
+            scored artifacts and requires an episode reward and no PRM runner.
+        reset_task_reward : bool
+            Zero the previously scored task response during model failure recovery.
+            The episode reward must be zero or omitted.
 
         Returns
         -------
         dict[str, InteractionWithTokenLogpReward]
-            Dictionary mapping interaction IDs to their data
+            Dictionary mapping interaction IDs to their data. An unsuccessful
+            final reward write discards the session and returns an empty mapping.
 
         Raises
         ------
@@ -230,14 +248,26 @@ class OpenAIProxyClient:
         }
         if episode_reward is not None:
             payload["episode_reward"] = episode_reward
+        if reset_task_reward:
+            payload["reset_task_reward"] = True
         if response_validation_policy != "final_response":
             payload["response_validation_policy"] = response_validation_policy
+        if self._final_task_reward_failed:
+            # Retire the session without sending a score that could be applied
+            # to a later, unrelated response via legacy episode inference.
+            payload = {"session_id": self.session_id, "discard": True}
         headers = self._admin_auth_headers()
         async with self._session.post(url, json=payload, headers=headers) as resp:
             resp.raise_for_status()
             data = await resp.json()
 
+        if self._final_task_reward_failed:
+            return {}  # Also reject rows from a server that ignored discard.
         serialized_interactions = data["interactions"]
+        if reset_task_reward and not data.get("task_reward_reset", False):
+            # Older servers can ignore unknown request fields and return the
+            # provisional positive score. Reject that export before training.
+            return {}
         tensor_group_id = data.get("tensor_reference_group_id")
         if tensor_group_id is not None:
             if self._shared_tensor_resolver is None:
@@ -274,6 +304,7 @@ class OpenAIProxyClient:
             url=f"{self.base_url}{RL_START_SESSION_PATHNAME}",
             payload=StartSessionRequest(
                 task_id=self.task_id,
+                sampling_seed_identity=self._sampling_seed_identity,
                 processor_cache_group_id=self._processor_cache_group_id,
                 processor_cache_group_size=self._processor_cache_group_size,
                 metadata=self._metadata,
@@ -282,6 +313,7 @@ class OpenAIProxyClient:
         )
         self.session_id = data["session_id"]
         self._session_api_key = data["api_key"]
+        self._final_task_reward_failed = False
         return self
 
     async def __aexit__(
@@ -396,17 +428,24 @@ async def _set_reward(
     reward: float,
     url: str = RL_SET_REWARD_PATHNAME,
     headers: dict[str, str] | None = None,
-):
-    payload = SetRewardRequest(interaction_id=interaction_id, reward=reward)
+    *,
+    final_task_reward: bool = False,
+) -> bool:
+    payload = SetRewardRequest(
+        interaction_id=interaction_id,
+        reward=reward,
+        final_task_reward=final_task_reward,
+    )
     try:
         await post_json_with_retry(
             http_session, url=url, payload=payload, headers=headers
         )
     except aiohttp.ClientResponseError as e:
-        if e.status == 400:
-            logger.error(f"[error code {e.status}] Error setting reward: {e.message}")
-        else:
-            raise e
+        if e.status != 400:
+            raise
+        logger.error(f"[error code {e.status}] Error setting reward: {e.message}")
+        return False
+    return True
 
 
 async def set_interaction_reward(
@@ -430,9 +469,16 @@ async def set_last_interaction_reward(
     reward: float,
     url: str = RL_SET_REWARD_PATHNAME,
     headers: dict[str, str] | None = None,
-):
-    await _set_reward(
-        http_session, interaction_id=None, reward=reward, url=url, headers=headers
+    *,
+    final_task_reward: bool = False,
+) -> bool:
+    return await _set_reward(
+        http_session,
+        interaction_id=None,
+        reward=reward,
+        url=url,
+        headers=headers,
+        final_task_reward=final_task_reward,
     )
 
 

@@ -29,6 +29,8 @@ from areal.v2.data_engineering import (
     run_data_job,
 )
 
+pytestmark = pytest.mark.slow
+
 
 def record(directory, phase, task_id):
     if directory is None:

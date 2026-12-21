@@ -32,6 +32,7 @@ VALID_DATASETS = [
     "torl_data",
     "dapo-math-17k",
     "swe_sft",
+    "harbor",
 ]
 
 logger = logging.getLogger("Dataset")
@@ -61,6 +62,14 @@ def _is_swe_sft_artifact(path: str) -> bool:
         and metadata.get("format") == _SWE_SFT_ARTIFACT_FORMAT
         and metadata.get("version") == _SWE_SFT_ARTIFACT_VERSION
     )
+
+
+def _is_harbor_dataset_dir(path: str) -> bool:
+    if not os.path.isdir(path):
+        return False
+    from .harbor import HarborDatasetLoader
+
+    return HarborDatasetLoader.is_dataset_dir(path)
 
 
 def _get_custom_dataset(
@@ -198,6 +207,14 @@ def _get_custom_dataset(
             cache_rank=data_worker_rank,
             cache_world_size=data_worker_world_size,
             cache_attempt_id=data_worker_cache_attempt_id,
+            **kwargs,
+        )
+    elif type == "rl" and _is_harbor_dataset_dir(path):
+        from .harbor import get_harbor_rl_dataset
+
+        return get_harbor_rl_dataset(
+            path=path,
+            split=split,
             **kwargs,
         )
     else:

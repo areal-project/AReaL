@@ -80,7 +80,8 @@ All configurations are defined in `areal/api/cli_args.py` under `PPOActorConfig`
 ### Policy-gradient Loss Aggregation (`actor.loss_aggregation`)
 
 `token_mean` averages valid tokens, `seq_mean` averages per-response token means,
-`prompt_mean` averages per-prompt token means, and `constant` divides the token-loss
+`prompt_mean` averages per-prompt token means, `turn_mean` averages per-turn token
+means using rollout `turn_ids`, and `constant` divides the token-loss
 sum by the active response count times `actor.loss_aggregation_divisor`.
 
 `prompt_mean` uses the same response-level optimizer schedule as the other
@@ -155,12 +156,18 @@ backward compatibility. Users seeking Dr.GRPO-style behavior should set
 | ----------------- | ------------- | ------- | ---------------------------------------------------------------------------------- |
 | `eps_clip`        | float         | `0.2`   | Lower clipping bound: ratio clipped to `[1-eps_clip, ...]`                         |
 | `eps_clip_higher` | float \| None | `None`  | Upper clipping bound: when set, ratio clipped to `[1-eps_clip, 1+eps_clip_higher]` |
+| `c_clip`          | float \| None | `None`  | Dual-clip lower bound ($> 1.0$) for negative advantages; `None` disables it        |
 
 When `eps_clip_higher` is `None`, symmetric clipping is used: $\text{clip}(r,
 1-\epsilon, 1+\epsilon)$.
 
 When `eps_clip_higher` is set (DAPO-style), asymmetric clipping is used:
 $\text{clip}(r, 1-\epsilon_{\text{low}}, 1+\epsilon_{\text{high}})$.
+
+When `c_clip` ($c > 1.0$) is set, [Dual-Clip PPO (Ye et al., AAAI
+2020)](https://arxiv.org/abs/1912.09729) is enabled to apply an additional lower bound
+on the surrogate objective when advantages are negative, preventing excessively large
+policy updates from large importance ratios.
 
 ### Importance Sampling Level (`actor.importance_sampling_level`)
 
@@ -425,8 +432,10 @@ $$
 
 where $\gamma$ is `actor.discount` and $\lambda$ is the resolved per-trajectory value
 configured by `actor.gae_lambda`. The reward $r_t$ contains the outcome reward increment
-and the token-level KL penalty. EOS-terminated trajectories use zero terminal bootstrap,
-while truncated trajectories without EOS bootstrap from the final value estimate.
+and the token-level KL penalty. EOS-terminated trajectories—and truncated trajectories
+whose outcome reward is kept (`actor.mask_no_eos_with_zero=False`, the default)—use zero
+terminal bootstrap; truncated trajectories bootstrap from the final value estimate only
+when `actor.mask_no_eos_with_zero=True` masks out their terminal reward.
 
 #### Turn-level GAE
 

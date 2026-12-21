@@ -500,7 +500,8 @@ def ppo_actor_loss_fn(
         eps_clip: PPO clipping factor for policy ratio.
         loss_mask: Mask for valid tokens (1 = valid).
         eps_clip_higher: Upper clipping factor (decoupled clipping). None = use eps_clip.
-        c_clip: Dual clipping factor, must be > 1.0. None disables dual clipping.
+        c_clip: Dual-Clip PPO factor (Ye et al., AAAI 2020, https://arxiv.org/abs/1912.09729),
+            must be > 1.0. None disables dual clipping.
         rejection_sampling: Rejection sampling configuration. None disables filtering.
         importance_sampling_level: Level at which to compute importance sampling ratios.
             - 'token': Per-token ratios (standard PPO)
