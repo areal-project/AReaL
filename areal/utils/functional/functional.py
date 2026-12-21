@@ -774,13 +774,22 @@ def cispo_loss_fn(
         behave_imp_weight = rs_result.behave_imp_weight
         filtered_fraction = rs_result.filtered_fraction
 
-    advantages = advantages.detach()
-
     # Stop-gradient on the clipped IS weight; gradient flows through logprobs only.
+    active_mask = loss_mask.bool()
+    safe_logprobs = torch.where(active_mask, logprobs, 0.0)
+    safe_advantages = torch.where(active_mask, advantages.detach(), 0.0)
+
     log_ratio = (logprobs - proximal_logprobs).detach()
     ratio = torch.exp(log_ratio)
     ratio_clipped = torch.clamp(ratio, 1.0 - eps_clip, 1.0 + eps_clip_higher).detach()
-    pg_loss = -ratio_clipped * advantages * logprobs
+    # Zero inactive weights and factors before multiplying so masked non-finite
+    # inputs cannot produce NaN/inf in stat["loss"] or logprobs.grad.
+    safe_ratio_clipped = torch.where(active_mask, ratio_clipped, 0.0)
+    pg_loss = torch.where(
+        active_mask,
+        -safe_ratio_clipped * safe_advantages * safe_logprobs,
+        0.0,
+    )
 
     if rejection_sampling is not None:
         # behave_imp_weight is detached at source -> still a valid policy gradient.
