@@ -186,6 +186,12 @@ the final batch. Set `pack_batches_per_epoch` to override the step count. For gl
 packing, use only `packing: true` as the packing option. Omit all packing options for
 ordinary sample batches.
 
+With full-model blockwise FP8 and TP greater than one, Ling packed SFT prefers 128 rows
+per sequence-parallel rank for the FP8 all-gather. Each pack keeps the required 16-row
+alignment if the extra padding would exceed 2% of its aligned size or the microbatch
+token budget. Only the final masked tail can grow. Pack membership and supervised
+targets stay fixed.
+
 For Ling packed SFT, router z-loss excludes the alignment padding in every row. Prompt,
 image and response tokens all contribute. The default reduction uses the number of real
 tokens in the pack across TP and CP. Full activation recomputation reuses that count.

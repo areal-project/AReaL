@@ -1209,6 +1209,9 @@ def pad_packed_tensor_dict(
     pad_value: float = 0.0,
     seq_align_to: int | None = None,
     pack_align_to: int | None = None,
+    *,
+    preferred_pack_align_to: int | None = None,
+    max_tokens_per_mb: int | None = None,
 ) -> tuple[dict[str, Any], int, torch.Tensor, int | None]:
     """Pad a packed dict of tensors to a specified length.
     This function assumes that the input data contains "cu_seqlens" and "max_seqlen" key,
@@ -1249,7 +1252,25 @@ def pad_packed_tensor_dict(
                 )
             # MODEL_THD reconstructs each segment as a sample. Extend the final
             # sample with masked tokens instead of creating a synthetic row.
-            input_lens_padded[-1] += (-input_lens_padded.sum()) % pack_align_to
+            total = input_lens_padded.sum()
+            tail = (-total) % pack_align_to
+            if preferred_pack_align_to is not None:
+                if (
+                    preferred_pack_align_to <= 0
+                    or preferred_pack_align_to % pack_align_to
+                ):
+                    raise ValueError(
+                        "preferred_pack_align_to must be a positive multiple of pack_align_to"
+                    )
+                preferred = (-total) % preferred_pack_align_to
+                # Keep the extra FP8 padding within 2% of the mandatory
+                # aligned length. Larger tails waste expert dispatch on
+                # short packs, even when masked out of the router loss.
+                use_preferred = (preferred - tail) * 100 <= (total + tail) * 2
+                if max_tokens_per_mb is not None:
+                    use_preferred &= total + preferred <= max_tokens_per_mb
+                tail = torch.where(use_preferred, preferred, tail)
+            input_lens_padded[-1] += tail
         cu_seqlens_padded = torch.zeros(
             batch_size + 1, dtype=torch.int32, device=cu_seqlens.device
         )
@@ -1397,8 +1418,12 @@ def align_mb_list_sequences(
     pad_value: float = 0.0,
     seq_align_to: int = 1,
     pack_align_to: int | None = None,
+    preferred_pack_align_to: int | None = None,
 ) -> MicroBatchList:
     """Align real sequences without adding a synthetic padding sequence.
+
+    When a preferred multiple is given, use it only for packs that still fit
+    the microbatch budget and grow by at most 2% after required alignment.
 
     This projection is for model inputs that are reconstructed as BSHD. A
     trailing batch-level padding segment in ``cu_seqlens`` would become an
@@ -1414,6 +1439,12 @@ def align_mb_list_sequences(
             pad_value=pad_value,
             seq_align_to=seq_align_to,
             pack_align_to=pack_align_to,
+            preferred_pack_align_to=preferred_pack_align_to,
+            max_tokens_per_mb=(
+                mb_list.mb_spec.max_tokens_per_mb
+                if preferred_pack_align_to is not None
+                else None
+            ),
         )
         assert align_to_length is not None
         padded_mb = {
