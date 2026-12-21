@@ -24,6 +24,7 @@ from areal.engine.megatron_utils.packed_context_parallel import (
 )
 from areal.models.mcore.bailing_v3_bridge import BailingV3Bridge
 from areal.models.mcore.bailing_v3_mla import BailingV3MLASelfAttention
+from areal.models.mcore.ling_moe import configure_ling_moe
 from areal.models.mcore.ling_vl_rope import ling_mrope_angles
 from areal.models.transformers.ling3_2 import load_model_class
 
@@ -400,7 +401,9 @@ class LingVLBridge(BailingV3Bridge):
         *,
         freeze_vision_model: bool = False,
         freeze_vision_projection: bool = False,
+        packed_sft: bool = False,
     ):
+        self.packed_sft = packed_sft
         self.vl_config = config
         self.freeze_vision_model = freeze_vision_model
         self.freeze_vision_projection = freeze_vision_projection
@@ -450,6 +453,8 @@ class LingVLBridge(BailingV3Bridge):
         def provide(pre_process, post_process, vp_stage=None):
             spec = self._get_transformer_layer_spec(vp_stage)
             for layer in spec.layer_specs:
+                if self.packed_sft:
+                    configure_ling_moe(layer)
                 attention = layer.submodules.self_attention
                 if hasattr(attention.submodules, "beta_proj"):
                     attention.submodules.beta_proj = LingGateLinear

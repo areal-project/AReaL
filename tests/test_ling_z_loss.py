@@ -1,0 +1,279 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Compare packed Ling router gradients to one unpadded token stream."""
+
+from types import SimpleNamespace
+
+import pytest
+import torch
+from torch.utils.checkpoint import checkpoint
+
+pytest.importorskip("megatron.core")
+from megatron.core import recompute
+from megatron.core.models.gpt.moe_module_specs import get_moe_module_spec
+from megatron.core.packed_seq_params import PackedSeqParams
+from megatron.core.transformer.moe import moe_logging
+from megatron.core.transformer.moe.moe_utils import MoEAuxLossAutoScaler
+from megatron.core.transformer.moe.router import TopKRouter
+from megatron.core.transformer.spec_utils import ModuleSpec
+from megatron.core.transformer.transformer_config import TransformerConfig
+from megatron.core.transformer.transformer_layer import TransformerLayer
+
+from areal.engine.megatron_utils import packed_context_parallel as packing
+from areal.models.mcore import ling_moe
+from areal.utils.data import MicroBatchList, align_mb_list_sequences
+
+
+@pytest.fixture(autouse=True)
+def isolate_aux_state(monkeypatch):
+    monkeypatch.setattr(MoEAuxLossAutoScaler, "main_loss_backward_scale", None)
+    monkeypatch.setattr(moe_logging, "_MOE_METRICS_TRACKER", None)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: torch.device("cpu"))
+
+
+def _router(shards, per_token=False):
+    config = TransformerConfig(
+        num_layers=1,
+        hidden_size=8,
+        num_attention_heads=2,
+        num_moe_experts=8,
+        moe_router_score_function="sigmoid",
+        moe_router_enable_expert_bias=True,
+        moe_z_loss_coeff=2e-3,
+        moe_router_load_balancing_type="none",
+        moe_router_topk=2,
+        add_bias_linear=False,
+        moe_router_dtype="fp32",
+        use_cpu_initialization=True,
+        calculate_per_token_loss=per_token,
+    )
+    group = SimpleNamespace(size=lambda: shards, rank=lambda: 0)
+    groups = SimpleNamespace(tp=group, cp=group, tp_cp=group, tp_dp_cp=group)
+    router = ling_moe.LingTopKRouter(config=config, pg_collection=groups)
+    router.set_layer_number(1)
+    return router
+
+
+def _pack(lengths, alignment, block):
+    # Token id 0 and masked prompt positions are real tokens.
+    ids = torch.arange(sum(lengths)) % 13
+    mb = dict(
+        input_ids=ids,
+        loss_mask=ids > 5,
+        cu_seqlens=torch.tensor([0, *lengths]).cumsum(0, dtype=torch.int32),
+        max_seqlen=max(lengths),
+    )
+    batches = MicroBatchList(data={}, mb_spec=None, mbs=[mb], group_lens=[ids.numel()])
+    align_mb_list_sequences(batches, seq_align_to=alignment, pack_align_to=block)
+    return next(iter(batches))
+
+
+def _run_layer(monkeypatch, router, params, mask, scores):
+    # Exercise the production layer scope and MCore routing, omitting attention
+    # and expert GEMMs. Fail if the ordinary path adds a per-layer collective.
+    def mlp(self, hidden, inference_context, padding_mask, packed_seq_params):
+        return router.routing(hidden, padding_mask.transpose(0, 1))
+
+    monkeypatch.setattr(TransformerLayer, "_forward_mlp", mlp)
+    layer = ling_moe.LingMoETransformerLayer.__new__(ling_moe.LingMoETransformerLayer)
+    return layer._forward_mlp(scores, padding_mask=mask, packed_seq_params=params)
+
+
+@pytest.mark.parametrize(
+    ("tp", "cp", "lengths", "block"),
+    [
+        (1, 1, [5, 9], 32),
+        (8, 1, [2276], 1024),
+        (2, 4, [53, 97, 41], 256),
+        (1, 4, [33, 19], 128),
+    ],
+)
+@pytest.mark.parametrize("per_token", [False, True])
+def test_sharded_router_matches_unpadded_reference(
+    monkeypatch, tp, cp, lengths, block, per_token
+):
+    monkeypatch.setattr(
+        torch.distributed, "all_reduce", lambda *a, **kw: pytest.fail("unexpected sync")
+    )
+    monkeypatch.setattr(ling_moe.mpu, "get_context_parallel_world_size", lambda: cp)
+    monkeypatch.setattr(
+        ling_moe.mpu, "get_tensor_model_parallel_world_size", lambda: tp
+    )
+    monkeypatch.setattr(packing.mpu, "is_pipeline_last_stage", lambda **kw: False)
+    router = _router(tp * cp, per_token)
+    item = _pack(lengths, 16, block)
+    batch = item.padded_mb
+    # A separate index stream with -1 for padding provides the reference.
+    indices = torch.full_like(batch["input_ids"], -1)
+    for i, n in enumerate(lengths):
+        start = batch["cu_seqlens"][i]
+        indices[start : start + n] = torch.arange(n) + sum(lengths[:i])
+    refs = torch.randn(sum(lengths), 8, requires_grad=True)
+    expected_loss = refs.logsumexp(-1).square().sum() * router.config.moe_z_loss_coeff
+    if not per_token:
+        expected_loss = expected_loss / len(refs)
+    expected_grad = torch.autograd.grad(expected_loss, refs)[0]
+    valid_counts = []
+    for c in range(cp):
+        monkeypatch.setattr(ling_moe.mpu, "get_context_parallel_rank", lambda c=c: c)
+        chunks = [
+            row.chunk(2 * cp)
+            for row in indices.split(batch["cu_seqlens"].diff().tolist())
+        ]
+        local = torch.cat([part for row in chunks for part in (row[c], row[-1 - c])])
+        for t, idx in enumerate(local.chunk(tp)):
+            monkeypatch.setattr(
+                ling_moe.mpu, "get_tensor_model_parallel_rank", lambda t=t: t
+            )
+            ling_moe.prepare_ling_padding(item, sequence_parallel=tp > 1)
+
+            def capture(**kw):
+                return kw["packed_seq_params"], kw["padding_mask"]
+
+            params, mask = packing.packed_context_parallel_forward(
+                capture,
+                batch,
+                is_vision_model=True,
+                use_model_packed_seq=True,
+            )
+            assert params.sft_num_tokens == sum(lengths)
+            torch.testing.assert_close(mask[0], idx < 0)
+            valid = idx >= 0
+            valid_counts.append(int(valid.sum()))
+            scores = refs.detach()[idx].clone()
+            scores[~valid] = 10.0
+            scores = scores.unsqueeze(1).requires_grad_()
+            probs, routes = _run_layer(monkeypatch, router, params, mask, scores)
+            # Ignore the main loss to isolate the auxiliary gradient.
+            (probs.sum() * 0).backward()
+            torch.testing.assert_close(
+                scores.grad[valid, 0], expected_grad[idx[valid]], rtol=2e-5, atol=1e-10
+            )
+            assert not scores.grad[~valid].any()
+            assert (routes.sum(1) == 2).all()
+    assert sum(valid_counts) == sum(lengths)
+    if tp == 8:
+        assert valid_counts == [384] * 5 + [356, 0, 0]
+    assert router.local_tokens_per_expert.sum() == 2 * len(refs)
+    metrics = moe_logging.get_moe_metrics_tracker().metrics
+    torch.testing.assert_close(
+        metrics["z_loss"].values[0] / (tp * cp), refs.logsumexp(-1).square().mean()
+    )
+
+
+def test_router_spec_and_unmasked_path():
+    spec = ModuleSpec(
+        module=TransformerLayer,
+        submodules=SimpleNamespace(
+            mlp=get_moe_module_spec(use_te=False, num_experts=8, moe_grouped_gemm=False)
+        ),
+    )
+    ling_moe.configure_ling_moe(spec)
+    assert spec.module is ling_moe.LingMoETransformerLayer
+    assert spec.submodules.mlp.keywords["submodules"].router is ling_moe.LingTopKRouter
+    dense = ModuleSpec(
+        module=TransformerLayer, submodules=SimpleNamespace(mlp=object())
+    )
+    ling_moe.configure_ling_moe(dense)
+    assert dense.module is TransformerLayer
+    item = _pack([16, 32], 16, 16)
+    ling_moe.prepare_ling_padding(item, sequence_parallel=False)
+    assert "sft_padding_mask" not in item.padded_mb
+    router = _router(2)
+    scores = torch.randn(5, 8, requires_grad=True)
+    output = router.apply_z_loss(scores)
+    reference = TopKRouter.apply_z_loss(router, scores)
+    for y in (output, reference):
+        torch.testing.assert_close(y, scores)
+    torch.testing.assert_close(
+        torch.autograd.grad(output.sum(), scores),
+        torch.autograd.grad(reference.sum(), scores),
+    )
+
+
+def test_full_recompute_keeps_each_pack_denominator(monkeypatch):
+    router = _router(2)
+    monkeypatch.setattr(
+        torch.distributed, "all_reduce", lambda *a, **kw: pytest.fail("unexpected sync")
+    )
+    layer = ling_moe.LingMoETransformerLayer.__new__(ling_moe.LingMoETransformerLayer)
+    torch.nn.Module.__init__(layer)
+    layer.layer_number = 1
+    layer.config = router.config
+    monkeypatch.setattr(
+        layer, "_forward_attention", lambda **kw: (kw["hidden_states"], None)
+    )
+
+    def mlp(self, hidden, inference_context, padding_mask, packed_seq_params):
+        return router.apply_z_loss(hidden, padding_mask.flatten())
+
+    monkeypatch.setattr(TransformerLayer, "_forward_mlp", mlp)
+    monkeypatch.setattr(
+        recompute.tensor_parallel,
+        "checkpoint",
+        lambda fn, distribute, *args: checkpoint(fn, *args, use_reentrant=True),
+    )
+    block = SimpleNamespace(
+        layers=[layer],
+        num_layers_per_pipeline_rank=1,
+        config=SimpleNamespace(
+            fp8=None,
+            fp4=None,
+            recompute_method="uniform",
+            recompute_num_layers=1,
+            distribute_saved_activations=False,
+        ),
+    )
+    pending = []
+    for n in (13, 10):
+        x = torch.randn(8, 8, requires_grad=True)
+        mask = torch.arange(8) >= n - 8
+        params = PackedSeqParams()
+        params.sft_num_tokens = n
+        out = recompute.checkpointed_forward(
+            block,
+            x,
+            None,
+            None,
+            None,
+            None,
+            None,
+            params,
+            False,
+            padding_mask=mask.unsqueeze(0),
+        )
+        pending.append((x, mask, n, out))
+    for x, mask, n, out in reversed(pending):
+        (out.sum() * 0).backward()
+        target = (
+            x[~mask].logsumexp(-1).square().sum() * router.config.moe_z_loss_coeff / n
+        )
+        torch.testing.assert_close(x.grad, torch.autograd.grad(target, x)[0])
+        assert ling_moe._PACK_TOKENS.get() is None
+
+
+def test_selective_moe_replay_and_disabled_loss(monkeypatch):
+    router = _router(2)
+    x = torch.randn(6, 8, requires_grad=True)
+    mask = torch.arange(6) >= 2
+    calls = []
+
+    def reduce(count, group):
+        assert group is router.tp_cp_group
+        calls.append(True)
+        count.add_(6)
+
+    monkeypatch.setattr(torch.distributed, "all_reduce", reduce)
+    z = router.apply_z_loss(x, mask)
+    (z.sum() * 0).backward()
+    assert len(calls) == 1
+    expected = x[:2].logsumexp(-1).square().sum() * router.config.moe_z_loss_coeff / 8
+    torch.testing.assert_close(x.grad, torch.autograd.grad(expected, x)[0])
+    with torch.no_grad():
+        assert router.apply_z_loss(x, mask) is x
+    router.eval()
+    assert router.apply_z_loss(x, mask) is x
+    router.train()
+    for coeff in (0.0, None):
+        router.config.moe_z_loss_coeff = coeff
+        assert router.apply_z_loss(x, mask) is x
+    assert len(calls) == 1
