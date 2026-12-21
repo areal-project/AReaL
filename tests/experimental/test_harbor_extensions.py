@@ -145,7 +145,10 @@ def task(tmp_path):
 
 @requires_sdk
 @pytest.mark.asyncio
-async def test_real_trial_construction_and_camel_exchange(tmp_path, task, monkeypatch):
+@pytest.mark.parametrize("budget,expected_calls", [(19000, 2), (110, 1)])
+async def test_real_trial_construction_and_camel_exchange(
+    tmp_path, task, monkeypatch, budget, expected_calls
+):
     """Real Trial.create and Camel loop with mock inference, sandbox and verdict."""
     from harbor.models.agent.context import AgentContext
     from harbor.trial.trial import Trial
@@ -196,7 +199,13 @@ async def test_real_trial_construction_and_camel_exchange(tmp_path, task, monkey
                 else:
                     assert "/workspace" in payload["messages"][-1]["content"]
                     message = {"content": "Done"}
-                return httpx.Response(200, json={"choices": [{"message": message}]})
+                return httpx.Response(
+                    200,
+                    json={
+                        "choices": [{"message": message}],
+                        "usage": {"prompt_tokens": 90, "completion_tokens": 10},
+                    },
+                )
 
             env = SimpleNamespace(
                 exec=AsyncMock(
@@ -210,7 +219,10 @@ async def test_real_trial_construction_and_camel_exchange(tmp_path, task, monkey
             ) as client:
                 agent._injected_http_client = client
                 await agent.run("Operate a shell", env, AgentContext())
-            assert len(calls) == 2
+            # The previous turn used 100 tokens. The shell output alone
+            # exceeds the remaining 10 in the tight-budget case.
+            assert len(calls) == expected_calls
+            env.exec.assert_awaited_once()
             seen[trial.config.trial_name] = key
             return _result(
                 {"all_passed": int(key.endswith("1")), "pass_ratio": 0.5},
@@ -227,6 +239,7 @@ async def test_real_trial_construction_and_camel_exchange(tmp_path, task, monkey
             "temperature": 0.7,
             "top_p": 0.9,
             "max_tokens_per_turn": 21,
+            "max_total_tokens": budget,
             "prompt_style": "clean",
         },
     )
@@ -339,9 +352,24 @@ async def test_verifier_discards_stale_outputs_and_keeps_zero(tmp_path, monkeypa
 
 @requires_sdk
 @pytest.mark.asyncio
-@pytest.mark.parametrize("grade", [1, 0, None])
+@pytest.mark.parametrize(
+    "grade,condition,expected",
+    [
+        (1, "normal", 1),
+        (0, "normal", 0),
+        (None, "normal", None),
+        (1, "overflow", 1),
+        (0, "overflow", 0),
+        (None, "overflow", None),
+        (1, "group_recovery", 1),
+        (1, "invalid_tool", 0),
+        (1, "timeout", 0),
+        (1, "system_error", None),
+        (1, "no_opt_in", 0),
+    ],
+)
 async def test_verifier_grade_reaches_exported_tokens_and_task_id(
-    grade, monkeypatch, task, tmp_path
+    grade, condition, expected, monkeypatch, task, tmp_path
 ):
     """Exercise real inline dispatch, episode hooks and reward finalization."""
     from harbor.trial.trial import Trial
@@ -378,7 +406,10 @@ async def test_verifier_grade_reaches_exported_tokens_and_task_id(
     class LocalProxyClient:
         session_id = "000001:0-check"
         session_api_key = "local-fixture"
-        context_overflow = system_error = False
+        context_overflow = condition != "normal"
+        invalid_tool_json = condition == "invalid_tool"
+        model_execution_timeout = condition == "timeout"
+        system_error = condition == "system_error"
         interaction_count = 1
 
         async def __aenter__(self):
@@ -396,16 +427,21 @@ async def test_verifier_grade_reaches_exported_tokens_and_task_id(
             *,
             style,
             discount,
-            episode_reward,
-            response_validation_policy,
+            episode_reward=None,
+            response_validation_policy="final_response",
+            reset_task_reward=False,
             **kwargs,
         ):
-            assert response_validation_policy == "artifact_reward"
+            assert reset_task_reward == (expected != grade)
+            assert response_validation_policy == (
+                "final_response" if reset_task_reward else "artifact_reward"
+            )
             return finalize_interactions(
                 cache,
                 style=style,
                 reward_discount=discount,
                 episode_reward=episode_reward,
+                reset_task_reward=reset_task_reward,
                 response_validator=response_validator_for_policy(
                     response_validation_policy
                 ),
@@ -425,6 +461,14 @@ async def test_verifier_grade_reaches_exported_tokens_and_task_id(
         proxy_addr="http://127.0.0.1:8080",
     )
     monkeypatch.setattr(workflow, "_grant_capacity", AsyncMock())
+    if condition == "group_recovery":
+        workflow.group_recovery = AsyncMock()
+    if condition == "no_opt_in":
+        monkeypatch.setattr(workflow.agent, "preserve_reward_on_context_overflow", None)
+    persist = AsyncMock()
+    monkeypatch.setattr(
+        workflow.agent, "persist_episode_result", persist, raising=False
+    )
     workflow_context.set(
         workflow_context.WorkflowContext(task_id=1, sample_idx=0, group_size=2)
     )
@@ -434,13 +478,13 @@ async def test_verifier_grade_reaches_exported_tokens_and_task_id(
         workflow_context.set(workflow_context.WorkflowContext())
         stats_tracker.export_all(reset=True)
     trial.run.assert_awaited_once()
-    if grade is None:
+    persist.assert_awaited_once_with(task, expected)
+    if expected is None:
         assert exported is None
-        assert leaf.reward is None
         return
     assert exported["answer"].metadata["harbor_task_id"] == task["task_id"]
     assert exported["answer"].metadata["harbor_rewards"]["all_passed"] == grade
     assert exported["answer"].metadata["session_id"] == LocalProxyClient.session_id
     tensors = concat_tensor_interactions(exported)
-    assert tensors["rollout_group"].rewards == (grade,)
+    assert tensors["rollout_group"].rewards == (expected,)
     assert tensors["loss_mask"].sum().item() == 1

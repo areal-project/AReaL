@@ -14,6 +14,10 @@ verifier and episode export policy for Terminal-Bench 1.0 (TB1).
 
 ## H100 results
 
+**This curve predates the reward, verifier and dataset routing fixes.** It shows the run
+that exposed the grading problems. The revised recipe needs a fresh long run before
+drawing conclusions about its learning performance.
+
 On one H100 PCIe with 80 GB of memory, Qwen3.5-4B completed 25 updates in 10 hours 58
 minutes. Held-out pass@1 rose from 13/30 to 17/30, with a peak of 21/30 at step 20. Each
 checkpoint used three attempts on each of the same ten tasks. The end-to-end audit
@@ -121,15 +125,21 @@ The [preparation script](scripts/prepare_tb1.sh) retrieves exactly the
 [41 training IDs](configs/train_noncore41_tasks.txt) and
 [ten evaluation IDs](configs/eval_core10_tasks.txt) from a pinned
 [Terminal-Bench revision](https://github.com/laude-institute/terminal-bench/tree/d28711d0da2675d0bb1d56de45ae5df6082438a3/original-tasks).
-It migrates them with Harbor, checks IDs, paths and normalized instructions for overlap,
-and records per-task file hashes in `data/inventory.json`. The run checks the inventory
-before and after training. This reproduces the task names and protocol. Content parity
-with the historical migrated dataset is unverified.
+It migrates them with Harbor 0.27.0 and
+[repairs the pinned integral verifier](scripts/patch_tb1_verifier.py) before freezing
+the split. This task uses `/tests/test_outputs.py` inside Harbor. A passing pytest run
+earns 1, a test failure earns 0 and a missing test file leaves the attempt ungraded. The
+repair changes one task digest. Preparation checks IDs, paths and normalized
+instructions for overlap and records file hashes in `data/inventory.json`. The run
+checks this inventory before and after training.
 
-To use your original migrated tasks instead, place them under `data/split/train` and
-`data/split/eval` and create the inventory with the following command.
+To reuse the same pinned migration, copy its tasks into a new directory under
+`data/split/train` and `data/split/eval`. Repair the copy and create a new inventory.
+Keep the original inventory alongside its run. The helper refuses to rewrite
+unrecognized scripts.
 
 ```bash
+python -m examples.harbor.scripts.patch_tb1_verifier "$ROOT/data/split/train"
 python -m examples.harbor.tasks --train "$ROOT/data/split/train" \
     --eval "$ROOT/data/split/eval" --output "$ROOT/data/inventory.json"
 ```
@@ -167,9 +177,13 @@ flowchart TD
     E -->|"held-out data"| A["Audit checkpoint, task, repeat and score"]
 ```
 
-The verifier uses the binary workspace verdict. Per-test pass ratio is diagnostic. A
-verified artifact can receive credit when the last assistant response is empty.
-Malformed tools still count as errors. Missing grades never qualify as measured zeros.
+The verifier uses the binary workspace verdict. Per-test pass ratio is diagnostic. Camel
+estimates the next prompt's size by counting new tool output conservatively in UTF-8
+bytes. The proxy checks the exact token limit. For concatenated TB1 episodes, a verified
+workspace retains its grade if a later request exceeds the context window and no other
+failure occurred. The overflow is still recorded. A verified artifact can also receive
+credit when the last assistant response is empty. Malformed tools still count as errors.
+Missing grades never qualify as measured zeros.
 
 The [audit](scripts/compare_tbench_alignment.py) requires 100 admitted groups and all
 180 evaluation attempts. At updates 0, 5, 10, 15, 20 and 25, each task must have three

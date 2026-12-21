@@ -20,6 +20,8 @@ from typing import Any
 
 from datasets import Dataset
 
+from examples.harbor.scripts import patch_tb1_verifier
+
 from areal.dataset.harbor import HarborDatasetLoader
 
 _CONFIGS = Path(__file__).with_name("configs")
@@ -187,13 +189,14 @@ def _identities(row: dict[str, Any], strict: bool) -> set[tuple[str, str]]:
                 f"{root} requires a Dockerfile, Compose file or Docker image"
             )
         test_script = root / "tests/test.sh"
-        if (
-            steps
-            or config.get("verifier", {}).get("disable")
-            or not test_script.is_file()
-            or not test_script.read_bytes().strip()
-        ):
+        script = test_script.read_bytes() if test_script.is_file() else b""
+        if steps or config.get("verifier", {}).get("disable") or not script.strip():
             raise ValueError(f"{root} requires a single-step task with tests/test.sh")
+        if patch_tb1_verifier.needs_patch(script):
+            raise ValueError(
+                f"{test_script} contains the broken TB1 verifier. "
+                "Rebuild the split with prepare_tb1.sh and use its new inventory."
+            )
 
     paths = [root / "steps" / step["name"] / "instruction.md" for step in steps] or [
         root / "instruction.md"

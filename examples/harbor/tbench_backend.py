@@ -251,6 +251,23 @@ class TerminalBenchBackend(HarborBackend):
             f"(last group had {usable}/{group_size} usable slots)"
         )
 
+    def preserve_reward_on_context_overflow(
+        self, outcome: EpisodeOutcome, *, export_style: str
+    ) -> bool:
+        """Keep a verified TB1 workspace grade for an overflow alone."""
+        grade = outcome.metadata.get("harbor_rewards", {}).get("all_passed")
+        exceptions = outcome.metadata.get("harbor_exception_types", ())
+        context_errors = {"ContextWindowExceededError", "ContextLengthExceededError"}
+        return (
+            export_style == "concat"
+            and outcome.status == "ok"
+            and (outcome.reason is None or outcome.reason in context_errors)
+            and all(kind in context_errors for kind in exceptions)
+            and type(grade) in (float, int)
+            and grade in (0, 1)
+            and grade == outcome.reward
+        )
+
     def get_episode_reward_for_export(
         self, data: dict[str, Any], reward: float, *, export_style: str
     ) -> float | None:

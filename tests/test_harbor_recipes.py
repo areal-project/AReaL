@@ -14,8 +14,59 @@ from examples.harbor.collection import filter_mixed_reward_group, watch_collecti
 from examples.harbor.scripts import run_experiment as runner
 from examples.harbor.tbench_backend import TerminalBenchBackend
 
-from areal.api.cli_args import load_expr_config
+from areal.api.cli_args import (
+    DatasetSourceConfig,
+    TrainDatasetConfig,
+    ValidDatasetConfig,
+    load_expr_config,
+)
+from areal.dataset import RoutedDataset
 from areal.infra.workflow_executor import WorkflowContractError
+
+
+def test_harbor_sources_keep_upstream_mixture_sampling(tmp_path):
+    """A source-only configuration routes real Harbor rows with the chosen policy."""
+    first, second = tmp_path / "first", tmp_path / "second"
+    runner._fixture(first, "a", "First task", "true")
+    runner._fixture(first, "b", "Second task", "true")
+    runner._fixture(second, "c", "Third task", "true")
+    config = train.HarborTrainConfig(
+        train_dataset=TrainDatasetConfig(
+            sources=[
+                DatasetSourceConfig(path=str(root), type="rl")
+                for root in (first, second)
+            ],
+            scheduling_spec=None,
+            mixture_sampling_policy="uniform",
+        )
+    )
+
+    dataset, valid = train.prepare_datasets(config)
+
+    assert isinstance(dataset, RoutedDataset)
+    assert valid is None
+    assert [row["task_id"] for row in dataset] == ["a", "c", "b", "c"]
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        {"manifest": "tasks.jsonl"},
+        {"require_tb1_split": True},
+        {"valid_dataset": ValidDatasetConfig(path="held-out", type="rl")},
+    ],
+)
+def test_harbor_sources_reject_path_only_options(options):
+    """Never bypass manifest selection or split validation for a routed dataset."""
+    config = train.HarborTrainConfig(
+        train_dataset=TrainDatasetConfig(
+            sources=[DatasetSourceConfig(path="tasks", type="rl")]
+        ),
+        **options,
+    )
+
+    with pytest.raises(ValueError, match=r"train_dataset\.sources cannot be combined"):
+        train.prepare_datasets(config)
 
 
 @pytest.mark.parametrize("mode", ["baseline", "smoke", "control"])

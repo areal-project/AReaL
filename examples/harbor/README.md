@@ -7,8 +7,8 @@ Train agents on [Harbor](https://github.com/harbor-framework/harbor) tasks
 For Qwen3.5-4B on a single 80 GB GPU, follow the [one-GPU guide](ONE_GPU.md). It
 includes a Terminus-2 baseline, a mixed-reward update check, a zero-reward control and a
 25-update Terminal-Bench 1.0 run with held-out evaluation. Use the guide's isolated
-runtime instructions for that path. The [H100 results](ONE_GPU.md#h100-results) include
-the held-out curve and the training audit failure.
+runtime instructions for that path. The [H100 results](ONE_GPU.md#h100-results) show the
+diagnostic curve from the run that motivated the grading fixes.
 
 ## Setup for the eight-GPU example
 
@@ -49,3 +49,7 @@ areal train submit examples/harbor/train.py \
 
 To train other Harbor harnesses, override `agent_name` (e.g. `agent_name=codex` or
 `agent_name=claude-code`).
+
+For ordinary training with multiple sources, use `train_dataset.sources` without a
+top-level dataset path or type. This uses AReaL's standard dataset routing. Manifests,
+held-out evaluation and the fixed TB1 split require explicit paths.

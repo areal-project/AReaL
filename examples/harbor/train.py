@@ -128,10 +128,12 @@ class HarborTrainConfig(PPOConfig):
 
 
 def prepare_datasets(config: HarborTrainConfig):
-    """Keep the upstream local/remote loader for plain training directories."""
+    """Use the upstream loader for plain training directories and routed sources."""
     source = config.train_dataset.path
-    if not source:
-        raise ValueError("Set train_dataset.path or HARBOR_TASKS_DIR")
+    if not source and not config.train_dataset.sources:
+        raise ValueError(
+            "Set train_dataset.path, HARBOR_TASKS_DIR or train_dataset.sources"
+        )
     if config.filter_mixed_rewards and config.gconfig.n_samples < 2:
         raise ValueError(
             "Mixed-reward filtering requires at least two samples per task"
@@ -146,7 +148,7 @@ def prepare_datasets(config: HarborTrainConfig):
         config.require_tb1_split
         or config.manifest
         or config.valid_dataset is not None
-        or ("@" in source and not Path(source).exists())
+        or (source is not None and "@" in source and not Path(source).exists())
     )
     if not extended:
         train = get_custom_dataset(
@@ -155,6 +157,12 @@ def prepare_datasets(config: HarborTrainConfig):
         if isinstance(train, Dataset):
             config.validate_dataset_size(len(train))
         return train, None
+
+    if config.train_dataset.sources:
+        raise ValueError(
+            "train_dataset.sources cannot be combined with manifest, valid_dataset "
+            "or require_tb1_split. Set train_dataset.path for these options."
+        )
 
     from examples.harbor.tasks import load_tasks, validate_splits
 

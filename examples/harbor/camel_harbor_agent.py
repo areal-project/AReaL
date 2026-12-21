@@ -746,11 +746,21 @@ class CamelHarborAgent(BaseAgent):
                     recorded_msg["tool_calls"] = tool_calls
                 messages.append(recorded_msg)
 
+                # The server's usage ends at this assistant response. Account
+                # for the new observations before requesting another turn.
+                # UTF-8 bytes conservatively bound Qwen's byte-level BPE text
+                # tokens. The proxy applies the exact limit after templating.
+                remaining = (
+                    self.options.max_total_tokens
+                    - turn_prompt_tokens
+                    - turn_completion_tokens
+                )
                 if not tool_calls:
                     parse_err = detect_tool_call_parse_error(content)
                     if (
                         parse_err is not None
                         and parse_errors < self.options.max_parse_errors
+                        and len(parse_err.encode("utf-8")) < remaining
                     ):
                         parse_errors += 1
                         messages.append({"role": "user", "content": parse_err})
@@ -804,6 +814,7 @@ class CamelHarborAgent(BaseAgent):
                                 f"{type(exc).__name__}: {exc}"
                             ) from exc
 
+                    remaining -= len(tool_output.encode("utf-8"))
                     messages.append(
                         {
                             "role": "tool",
@@ -813,10 +824,7 @@ class CamelHarborAgent(BaseAgent):
                         }
                     )
 
-                if (
-                    turn_prompt_tokens + turn_completion_tokens
-                    >= self.options.max_total_tokens
-                ):
+                if remaining <= 0:
                     break
         finally:
             if owns_client:

@@ -27,6 +27,7 @@ git -C "$source_dir" checkout --quiet --detach "$revision"
 
 cd "$repo"
 harbor tasks migrate -i "$source_dir/original-tasks" -o "$dest/pool"
+python -m examples.harbor.scripts.patch_tb1_verifier "$dest/pool"
 # The migrator can finish with a partial dataset. Check all mapped IDs and contents.
 python -m examples.harbor.tasks --pool "$dest/pool" --split-dir "$dest/split" \
     --output "$dest/inventory.json"
