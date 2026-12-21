@@ -574,6 +574,7 @@ class MegatronEngine(TrainEngine):
 
     def initialize(self, addr: str | None, ft_spec: FinetuneSpec, *args, **kwargs):
         self._packed_sft_files = tuple(ft_spec.packed_sft_files)
+        self._plan_vision = None
         try:
             self.seed = get_seed()
         except ValueError:
@@ -815,6 +816,30 @@ class MegatronEngine(TrainEngine):
 
         primary_model = self.model[0]
         model_config = get_model_config(primary_model)
+        # Only native, non-overlapped DDP guarantees a zero main_grad for
+        # unused vision replicas and no per-image parameter collectives.
+        if (
+            self._packed_sft_files
+            and self.bridge_cls == "mbridge"
+            and self.hf_config.model_type == "bailing_moe_v3_vl"
+            and isinstance(primary_model, DDP)
+            and not self.mcore_config.ddp.overlap_grad_reduce
+            and not self.mcore_config.ddp.overlap_param_gather
+            and not self.mcore_config.overlap_param_gather_with_optimizer_step
+            and mpu.is_pipeline_first_stage()
+        ):
+            from areal.dataset.packed_sft import packed_sft_has_images
+
+            # A text-only run should never pay for TP vision gradient sync.
+            if packed_sft_has_images(self._packed_sft_files):
+                model = unwrap_to_gpt_model(primary_model)
+                self._plan_vision = model.enable_packed_vision()
+                if self._plan_vision is not None:
+                    self.logger.info(
+                        "Sharding packed Ling images across TP=%d and CP=%d",
+                        model_config.tensor_model_parallel_size,
+                        model_config.context_parallel_size,
+                    )
 
         # NOTE: It is recommended to set this option to True for RL training on MoE models for stability.
         if self.mcore_config.use_deterministic_algorithms:
@@ -2115,11 +2140,19 @@ class MegatronEngine(TrainEngine):
 
                 padded = dict(source_mb.padded_mb)
                 rows = padded.pop("sft_pack_indices")
+                plan_vision = None
+                if self._plan_vision is not None:
+                    plan_vision = functools.partial(
+                        self._plan_vision,
+                        input_ids=padded["input_ids"],
+                        cu_seqlens=padded["cu_seqlens"],
+                    )
                 padded.update(
                     load_pack_vision(
                         self._packed_sft_files,
                         rows,
                         pixels=mpu.is_pipeline_first_stage(),
+                        plan_vision=plan_vision,
                     )
                 )
                 source_mb = source_mb._replace(padded_mb=padded)
