@@ -162,6 +162,7 @@ examples/swe/rl/qwen38_27b/site.env
 env/
 venv/
 ENV/
+!/areal/experimental/env/
 env.bak/
 venv.bak/
 

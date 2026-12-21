@@ -1,8 +1,5 @@
-import importlib.util
 import json
-import logging
 import os
-import sys
 import threading
 import time
 import types
@@ -11,51 +8,7 @@ from pathlib import Path
 import pytest
 from datasets import Dataset
 
-
-def _load_swe_sft_module():
-    saved_modules = {
-        name: module
-        for name, module in sys.modules.items()
-        if name == "areal" or name.startswith("areal.")
-    }
-    for name in list(sys.modules):
-        if name == "areal" or name.startswith("areal."):
-            del sys.modules[name]
-
-    areal_module = types.ModuleType("areal")
-    dataset_module = types.ModuleType("areal.dataset")
-    dataset_module.__path__ = []
-    swe_package = types.ModuleType("areal.dataset.swe_sft")
-    swe_package.__path__ = []
-    utils_module = types.ModuleType("areal.utils")
-    utils_module.logging = logging
-    areal_module.dataset = dataset_module
-    areal_module.utils = utils_module
-    sys.modules["areal"] = areal_module
-    sys.modules["areal.dataset"] = dataset_module
-    sys.modules["areal.dataset.swe_sft"] = swe_package
-    sys.modules["areal.utils"] = utils_module
-
-    package_path = Path(__file__).parents[1] / "areal" / "dataset" / "swe_sft"
-    try:
-        for name in ("messages", "tokenization", "pipeline"):
-            full_name = f"areal.dataset.swe_sft.{name}"
-            spec = importlib.util.spec_from_file_location(
-                full_name, package_path / f"{name}.py"
-            )
-            assert spec is not None and spec.loader is not None
-            module = importlib.util.module_from_spec(spec)
-            sys.modules[full_name] = module
-            spec.loader.exec_module(module)
-    finally:
-        for name in list(sys.modules):
-            if name == "areal" or name.startswith("areal."):
-                del sys.modules[name]
-        sys.modules.update(saved_modules)
-    return module
-
-
-swe_sft = _load_swe_sft_module()
+from areal.dataset.swe_sft import pipeline as swe_sft
 
 
 @pytest.fixture(autouse=True)
@@ -853,3 +806,21 @@ def test_get_swe_sft_dataset_worker_rejects_mismatched_cache(tmp_path, monkeypat
             )
     finally:
         writer.join()
+
+
+def test_masked_thinking_invalidates_version_three_cache(tmp_path, monkeypatch):
+    with monkeypatch.context() as old:
+        old.setattr(swe_sft, "_CACHE_SCHEMA_VERSION", 3)
+        old_entry = _write_cache(tmp_path, [[1, 2]])
+    monkeypatch.setenv("RANK", "0")
+    monkeypatch.setenv("WORLD_SIZE", "2")
+    monkeypatch.setattr(
+        swe_sft,
+        "_process_swe_sft",
+        lambda *args, **kw: Dataset.from_dict({"input_ids": [[1]], "loss_mask": [[1]]}),
+    )
+    rows = swe_sft.get_swe_sft_dataset(
+        "unused.jsonl", tokenizer=object(), cache_dir=str(tmp_path), max_length=2
+    )
+    assert _entry_for(tmp_path) != old_entry
+    assert list(rows[0]["input_ids"]) == [1]

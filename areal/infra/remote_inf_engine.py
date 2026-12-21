@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import os
 import random
 import shutil
 import subprocess
@@ -11,6 +10,7 @@ import time
 import uuid
 from collections.abc import Callable
 from concurrent.futures import Future
+from dataclasses import replace
 from datetime import datetime
 from logging import Logger
 from threading import Lock
@@ -38,10 +38,13 @@ from areal.api.cli_args import InferenceEngineConfig
 from areal.api.io_struct import (
     HttpGenerationResult,
     HttpRequest,
+    SGLangServerTiming,
     WeightUpdateRequests,
 )
 from areal.infra import workflow_context
+from areal.infra.group_recovery import group_recovery_for
 from areal.infra.platforms import current_platform
+from areal.infra.rollout_group import run_rollout_group
 from areal.infra.utils.concurrent import get_executor
 from areal.infra.utils.http import (
     _read_http_error_body,
@@ -53,6 +56,7 @@ from areal.infra.utils.proc import kill_process_tree
 from areal.utils import logging, name_resolve, names, stats_tracker
 from areal.utils.data import RolloutGroup, concat_padded_tensors, get_batch_size
 from areal.utils.dynamic_import import bind_filter_kwargs, import_from_string
+from areal.utils.environ import envs
 from areal.utils.errors import ModelExecutionTimeoutError
 from areal.utils.network import (
     find_free_ports,
@@ -61,7 +65,9 @@ from areal.utils.network import (
     split_hostport,
 )
 from areal.utils.perf_tracer import trace_perf
+from areal.utils.session_request_ids import SessionRequestIds
 from areal.v2.inference_service.router.client import (
+    GenerationConnectionError,
     GenerationRejectedError,
     RouteClient,
     backend_session,
@@ -118,7 +124,20 @@ class GroupedRolloutWorkflow(RolloutWorkflow):
     async def arun_episode(
         self, engine: InferenceEngine, data: dict[str, Any]
     ) -> dict[str, Any] | None:
+        recovery = group_recovery_for(self.workflow)
+        if recovery is None:
+            return await self._run_group_attempt(engine, data, None, None)
+        return await recovery.run_group(
+            data,
+            lambda attempt: self._run_group_attempt(engine, data, attempt, recovery),
+        )
+
+    async def _run_group_attempt(self, engine, data, attempt_id, recovery):
         from areal.experimental.openai import InteractionWithTokenLogpReward
+        from areal.experimental.openai.types import (
+            UNSCORED_EPISODE_BRANCH,
+            resolve_interaction_rollout_reward,
+        )
         from areal.infra import workflow_context
         from areal.infra.processor_cache import ProcessorCallCache
         from areal.infra.workflow_context import WorkflowContext
@@ -130,69 +149,112 @@ class GroupedRolloutWorkflow(RolloutWorkflow):
             task_id=parent.task_id,
             group_size=self.group_size,
             processor_cache=shared_processor_cache,
+            attempt_id=attempt_id if attempt_id is not None else parent.attempt_id,
+            group_execution_id=uuid.uuid4().hex,
         )
 
         completed_results: list[Any] = [None] * self.group_size
         group_error: Exception | None = None
 
-        async def run_sample(sample_idx: int) -> tuple[int, Any]:
-            workflow_context.set(
-                WorkflowContext(
-                    is_eval=group_context.is_eval,
-                    task_id=group_context.task_id,
-                    sample_idx=sample_idx,
-                    group_size=group_context.group_size,
-                    processor_cache=shared_processor_cache,
-                )
-            )
-            async with backend_session(engine):
-                result = await self.workflow.arun_episode(engine, data)
-            completed_results[sample_idx] = result
-            return sample_idx, result
+        contract_error: WorkflowContractError | None = None
+        unscored_slots: set[int] = set()
+        check_unscored = self.reward_normalization and self.group_size > 1
+        pruned: set[int] = set()
 
-        group_tasks = [
-            asyncio.create_task(run_sample(sample_idx))
-            for sample_idx in range(self.group_size)
-        ]
-        try:
-            indexed_results = await asyncio.gather(*group_tasks)
-        except BaseException as exc:
-            # gather does not cancel siblings when a child fails or is cancelled.
-            for task in group_tasks:
-                if not task.done():
-                    task.cancel()
-            if not isinstance(exc, Exception):
+        async def run_sample(sample_idx: int) -> bool:
+            nonlocal contract_error
+            workflow_context.set(replace(group_context, sample_idx=sample_idx))
+            try:
+                async with backend_session(engine):
+                    episode = self.workflow.arun_episode(engine, data)
+                    if recovery is None:
+                        result = await episode
+                    else:
+                        result = await recovery.run_slot(data, episode)
+            except WorkflowContractError as exc:
+                # The group runner also drains siblings cancelled during pruning.
+                contract_error = exc
                 raise
+            completed_results[sample_idx] = result
+            if (
+                result
+                and isinstance(result, dict)
+                and all(
+                    isinstance(v, InteractionWithTokenLogpReward)
+                    for v in result.values()
+                )
+                and any(
+                    v.reward is None
+                    and (
+                        check_unscored
+                        or (v.metadata or {}).get(UNSCORED_EPISODE_BRANCH)
+                    )
+                    for v in result.values()
+                )
+            ):
+                unscored_slots.add(sample_idx)
+                reason = "reward_normalization" if check_unscored else "episode_reward"
+                self.logger.warning(
+                    f"{reason}: rejecting rollout sample_idx={sample_idx} "
+                    "with unscored interactions"
+                )
+                return False
+            return bool(result)
+
+        minimum = (
+            self.group_size
+            if self.drop_incomplete_group
+            else self.min_usable_group_size
+        )
+        # A zero pruning threshold waits for every member. The training
+        # eligibility checks below still use the configured minimum.
+        if not getattr(self.workflow, "supports_group_pruning", True):
+            minimum = 0
+        cancelled = False
+        try:
+            pruned = await run_rollout_group(
+                run_sample,
+                self.group_size,
+                minimum,
+            )
+        except asyncio.CancelledError:
+            cancelled = True
+            raise
+        except Exception as exc:
             group_error = exc
         finally:
-            try:
-                # Drain cancellation handlers before releasing shared resources.
-                await asyncio.gather(*group_tasks, return_exceptions=True)
-            finally:
-                finalizer = getattr(
-                    self.workflow, "_afinalize_processor_cache_group", None
-                )
-                if finalizer is not None:
-                    try:
-                        await finalizer(group_context)
-                    except Exception as exc:
-                        self.logger.warning(
-                            "Failed to finalize rollout group resources (%s: %s).",
-                            type(exc).__name__,
-                            exc,
-                        )
-        if group_error is None:
-            indexed_results.sort(key=lambda item: item[0])
-            sample_indices = [sample_idx for sample_idx, _ in indexed_results]
-            if sample_indices != list(range(self.group_size)):
-                raise RuntimeError(
-                    "Grouped rollout returned invalid sample indices: "
-                    f"expected {list(range(self.group_size))}, got {sample_indices}"
-                )
-        results = [result if result else None for result in completed_results]
-        valid_results = [r for r in results if r is not None]
+            finalizer = getattr(self.workflow, "_afinalize_processor_cache_group", None)
+            if finalizer is not None:
+                try:
+                    await finalizer(group_context)
+                except Exception as exc:
+                    if recovery is not None and not cancelled:
+                        raise WorkflowContractError(
+                            "Failed to retire rollout attempt resources"
+                        ) from exc
+                    self.logger.warning(
+                        "Failed to finalize rollout group resources (%s: %s).",
+                        type(exc).__name__,
+                        exc,
+                    )
+        if attempt_id is not None:
+            if contract_error is not None:
+                raise contract_error
+            if group_error is not None:
+                raise group_error
+        results = [
+            result if result and index not in pruned else None
+            for index, result in enumerate(completed_results)
+        ]
+        # Keep observed terminal rewards for episode metrics, even if another
+        # unscored interaction makes the logical sample unusable for training.
+        valid_results = [
+            result
+            for index, result in enumerate(results)
+            if result is not None and index not in unscored_slots
+        ]
         usable_slot_count = len(valid_results)
-        failed_slot_count = self.group_size - usable_slot_count
+        failed_slot_count = self.group_size - len(pruned) - usable_slot_count
         is_incomplete = failed_slot_count > 0
         if is_incomplete:
             self.logger.warning(
@@ -203,7 +265,7 @@ class GroupedRolloutWorkflow(RolloutWorkflow):
         # a conditional mean over incomplete groups only.
         stats_tracker.get(workflow_context.stat_scope()).scalar(
             incomplete_trajectories=failed_slot_count,
-            incomplete_group=float(is_incomplete),
+            incomplete_group=float(is_incomplete or bool(pruned)),
         )
 
         interaction_group = not valid_results or all(
@@ -213,32 +275,28 @@ class GroupedRolloutWorkflow(RolloutWorkflow):
             )
             for result in valid_results
         )
-        if interaction_group:
+        if interaction_group and not pruned:
             record_group_metrics = getattr(self.workflow, "record_group_metrics", None)
             if callable(record_group_metrics):
                 rewards = [
-                    result[next(reversed(result))].reward if result else None
+                    resolve_interaction_rollout_reward(
+                        list(result.values()), fallback_to_last=True
+                    )
+                    if result
+                    else None
                     for result in results
                 ]
                 record_group_metrics(data, rewards, self.group_size)
         if group_error is not None:
             raise group_error
 
-        if interaction_group and self.reward_normalization and self.group_size > 1:
-            # An unscored branch invalidates its logical rollout, not scored
-            # siblings. Keep episode metrics above independent of training
-            # eligibility, and apply the usual group-size checks below.
-            for sample_idx, result in enumerate(results):
-                if result and any(v.reward is None for v in result.values()):
-                    unscored = sum(v.reward is None for v in result.values())
-                    self.logger.warning(
-                        "reward_normalization: rejecting rollout "
-                        f"sample_idx={sample_idx} with {unscored}/{len(result)} "
-                        "unscored interactions"
-                    )
-                    results[sample_idx] = None
-            valid_results = [r for r in results if r is not None]
-            usable_slot_count = len(valid_results)
+        if pruned:
+            # Fixed-size group yields and pass@k require observing every member.
+            self.logger.warning(
+                f"Dropping rollout group below its required minimum: "
+                f"{usable_slot_count} usable, {len(pruned)} unfinished members cancelled"
+            )
+            return None
 
         if not valid_results:
             self._record_group_stats(usable_slot_count, trainable=False)
@@ -703,7 +761,7 @@ class RemoteInfEngine(InferenceEngine):
                     "Failed to get server addresses from name_resolve, "
                     "falling back to environment variable."
                 )
-                addrs_str = os.getenv("AREAL_LLM_SERVER_ADDRS")
+                addrs_str = envs.AREAL_LLM_SERVER_ADDRS.get()
                 if addrs_str:
                     # When addr is not provided, fallback to reading addrs from env var
                     self.addresses = addrs_str.split(",")
@@ -1003,8 +1061,7 @@ class RemoteInfEngine(InferenceEngine):
                 )
             resolved = self._wrap_openai_agent(workflow, proxy_addr=proxy_addr)
 
-        # Wrap with GroupedRolloutWorkflow if group_size > 1
-        if group_size > 1:
+        if group_size > 1 or group_recovery_for(resolved) is not None:
             resolved = GroupedRolloutWorkflow(
                 resolved,
                 group_size,
@@ -1132,9 +1189,8 @@ class RemoteInfEngine(InferenceEngine):
         ModelResponse
             The generated response from the model
         """
-        # Create a shallow copy of the input request
-        # we are going to modify it in-place
-        req = req.copy()
+        limits = self.config.generation_limits
+        req = req.copy_for_generation(limits)
 
         # Populate return_routed_experts from config to metadata
         if self.config.return_routed_experts:
@@ -1148,10 +1204,8 @@ class RemoteInfEngine(InferenceEngine):
                 "Please call generate multiple times with n_samples = 1."
             )
 
-        # Validate max_new_tokens
-        max_new_tokens = min(
-            gconfig.max_tokens - len(req.input_ids), gconfig.max_new_tokens
-        )
+        # Resolve once so resumed requests only spend the remaining budget.
+        max_new_tokens = req.effective_max_new_tokens()
         if max_new_tokens <= 0:
             raise RuntimeError(
                 f"max_new_tokens ({max_new_tokens}) is non-positive! "
@@ -1187,6 +1241,74 @@ class RemoteInfEngine(InferenceEngine):
 
         # Get the shared session from workflow context
         session = await workflow_context.get_aiohttp_session()
+        request_ids = SessionRequestIds.current()
+        request_id_field = getattr(self.backend, "request_id_field", None)
+
+        call_index: int | None = None
+        if request_ids is not None:
+            call_index = request_ids.next_call_index()
+        else:
+            session_uuid = req.metadata.get("_areal_sglang_session_uuid")
+            supplied_call_index = req.metadata.get("_areal_sglang_call_index")
+            if (
+                isinstance(session_uuid, str)
+                and session_uuid
+                and type(supplied_call_index) is int
+                and supplied_call_index > 0
+            ):
+                request_ids = SessionRequestIds(session_uuid)
+                call_index = supplied_call_index
+        send_index = 0
+        issued_rids: dict[str, tuple[int, int, str]] = {}
+        server_timings: list[SGLangServerTiming] = []
+
+        def with_request_id(
+            payload: dict[str, Any], backend_addr: str
+        ) -> dict[str, Any]:
+            nonlocal send_index
+            if request_ids is None or request_id_field is None or call_index is None:
+                return payload
+            send_index += 1
+            rid = request_ids.request_rid(call_index, send_index)
+            issued_rids[rid] = (call_index, send_index, backend_addr)
+            logger.debug(
+                "SGLang dispatch rid=%s session_uuid=%s call_index=%d attempt=%d backend=%s",
+                rid,
+                request_ids.session_uuid,
+                call_index,
+                send_index,
+                backend_addr,
+            )
+            return {**payload, request_id_field: rid}
+
+        def record_server_timing(result: dict[str, Any]) -> None:
+            if request_ids is None or request_id_field is None:
+                return
+            meta_info = result.get("meta_info")
+            if not isinstance(meta_info, dict):
+                return
+            response_rid = meta_info.get("id")
+            server_latency = meta_info.get("e2e_latency")
+            if (
+                isinstance(response_rid, str)
+                and response_rid in issued_rids
+                and isinstance(server_latency, (int, float))
+                and 0 <= server_latency < float("inf")
+            ):
+                finished_at = time.time()
+                correlation = issued_rids[response_rid]
+                server_timings.append(
+                    (response_rid, float(server_latency), finished_at, *correlation)
+                )
+                index, attempt, backend = correlation
+                request_ids.record_server_timing(
+                    response_rid,
+                    float(server_latency),
+                    finished_at,
+                    call_index=index,
+                    attempt=attempt,
+                    backend=backend,
+                )
 
         # Deal with rollout interruption
         stop_reason = None
@@ -1209,13 +1331,6 @@ class RemoteInfEngine(InferenceEngine):
             # version is current once the response arrives.
             request_version = self.get_version()
 
-            # Build request using backend
-            http_req = self.backend.build_generation_request(
-                req,
-                with_lora=self.config.use_lora,
-                version=request_version,
-            )
-
             # Loop until the generation is complete
             if getattr(self, "route_client", None) is not None:
 
@@ -1228,14 +1343,34 @@ class RemoteInfEngine(InferenceEngine):
                     base = lease.backend_addr.rstrip("/")
                     if not base.startswith(("http://", "https://")):
                         base = "http://" + base
-                    async with session.request(
-                        routed_request.method,
-                        f"{base}/{routed_request.endpoint.lstrip('/')}",
-                        json=routed_request.payload,
-                        timeout=aiohttp.ClientTimeout(
-                            total=self.config.request_timeout
-                        ),
-                    ) as response:
+                    try:
+                        response = await session.request(
+                            routed_request.method,
+                            f"{base}/{routed_request.endpoint.lstrip('/')}",
+                            json=with_request_id(
+                                routed_request.payload, lease.backend_addr
+                            ),
+                            timeout=aiohttp.ClientTimeout(
+                                total=self.config.request_timeout
+                            ),
+                            allow_redirects=False,
+                        )
+                    except aiohttp.ClientConnectorError as exc:
+                        # With redirects disabled, a connector failure occurs
+                        # before the generation request reaches the backend.
+                        logger.warning(
+                            "Routed generation connection failed before send "
+                            "backend=%s weight_version=%d error_type=%s",
+                            lease.backend_id,
+                            lease.weight_version,
+                            type(exc).__name__,
+                        )
+                        raise GenerationConnectionError(
+                            "Could not connect to the backend before sending generation"
+                        ) from exc
+                    async with response:
+                        if 300 <= response.status < 400:
+                            raise RuntimeError("Unexpected routed generation redirect")
                         if response.status >= 400:
                             error_body = await _read_http_error_body(response)
                             classify_error = getattr(
@@ -1269,6 +1404,11 @@ class RemoteInfEngine(InferenceEngine):
                                 raise
                         response.raise_for_status()
                         result = await response.json()
+                    if not isinstance(result, dict):
+                        raise ValueError(
+                            f"Expected JSON dict response, got {type(result).__name__}"
+                        )
+                    record_server_timing(result)
                     try:
                         parsed = self.backend.parse_generation_response(result)
                     except ModelExecutionTimeoutError as exc:
@@ -1295,6 +1435,11 @@ class RemoteInfEngine(InferenceEngine):
                 if isinstance(gen_result, ModelExecutionTimeoutError):
                     raise gen_result
             else:
+                http_req = self.backend.build_generation_request(
+                    req,
+                    with_lora=self.config.use_lora,
+                    version=request_version,
+                )
                 try:
                     result = await arequest_with_retry(
                         session=session,
@@ -1308,11 +1453,17 @@ class RemoteInfEngine(InferenceEngine):
                             self.backend, "generation_error", None
                         ),
                         on_retry_error=generation_errors.append,
+                        payload_factory=(
+                            (lambda: with_request_id(http_req.payload, server_addr))
+                            if request_ids is not None and request_id_field is not None
+                            else None
+                        ),
                     )
                     if not isinstance(result, dict):
                         raise ValueError(
                             f"Expected JSON dict response, got {type(result).__name__}"
                         )
+                    record_server_timing(result)
                     gen_result = self.backend.parse_generation_response(result)
                 except ModelExecutionTimeoutError as exc:
                     if generation_errors:
@@ -1395,11 +1546,15 @@ class RemoteInfEngine(InferenceEngine):
                 len(req.input_ids),
             )
 
-        # Final abort handling
+            # Accepted tokens become part of the expanded prompt on resubmission.
+            if (
+                stop_reason == "abort"
+                and limits.prompt_error(len(req.input_ids)) is not None
+            ):
+                break
+
         if stop_reason == "abort":
-            # If stop_reason is "abort", the only reason we exit the loop is
-            # len(accumulated_output_tokens) >= gconfig.max_new_tokens
-            # so the actual reason is length
+            # Either the output budget or the next prompt's limit was reached.
             stop_reason = "length"
 
         latency = time.perf_counter() - start_time
@@ -1437,6 +1592,8 @@ class RemoteInfEngine(InferenceEngine):
             tokenizer=req.tokenizer,
             processor=req.processor,
             routed_experts=final_routed_experts,
+            sglang_server_timings=server_timings,
+            sglang_worker_finished_at=time.time() if server_timings else None,
         )
         return response
 
@@ -1935,6 +2092,7 @@ class RemoteInfEngine(InferenceEngine):
         """Launch a local inference server."""
         server_args["host"] = gethostip()
         server_args["port"] = find_free_ports(1)[0]
+        server_config = self.config.with_server_context(server_args)
         process = self.backend.launch_server(server_args)
         address = format_hostport(server_args["host"], server_args["port"])
         server_info = LocalInfServerInfo(
@@ -1944,6 +2102,7 @@ class RemoteInfEngine(InferenceEngine):
         )
         try:
             self._wait_for_server(address, process=process)
+            self.config = server_config
             self.local_server_processes.append(server_info)
             return server_info
         except (TimeoutError, RuntimeError) as e:

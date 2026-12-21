@@ -1,0 +1,38 @@
+# SPDX-License-Identifier: Apache-2.0
+
+"""Pure-CPU CLI and Python SDK for AReaL remote training runs."""
+
+from areal_cli.client import ArealClient
+from areal_cli.config import (
+    DEFAULT_RAY_ADDRESS,
+    ENV_RAY_ADDRESS,
+    ENV_REMOTE_USER,
+    SubmitSpec,
+    resolve_ray_address,
+)
+from areal_cli.ray_client import (
+    ArealCLIError,
+    RayAPIError,
+    RayConnectionError,
+    RunInfo,
+    RunNotFoundError,
+    SubmitResult,
+)
+
+__version__ = "0.1.0"
+
+__all__ = [
+    "ArealCLIError",
+    "ArealClient",
+    "DEFAULT_RAY_ADDRESS",
+    "ENV_RAY_ADDRESS",
+    "ENV_REMOTE_USER",
+    "RayAPIError",
+    "RayConnectionError",
+    "RunInfo",
+    "RunNotFoundError",
+    "SubmitResult",
+    "SubmitSpec",
+    "__version__",
+    "resolve_ray_address",
+]

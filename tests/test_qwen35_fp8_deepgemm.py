@@ -191,6 +191,53 @@ def test_deepgemm_frozen_mtp_scales_are_not_staged_or_converted(monkeypatch):
     torch.testing.assert_close(model.mtp.weight_scale_inv, original, rtol=0, atol=0)
 
 
+def test_receiver_ignores_sglang_static_kv_cache_scales():
+    """SGLang >= 0.5.20 static scalar KV scales are omitted from receive and export."""
+    model = _runtime(False)
+    self_attn = torch.nn.Module()
+    attn = torch.nn.Module()
+    attn.register_parameter(
+        "k_scale",
+        torch.nn.Parameter(torch.ones(1, dtype=torch.float32), requires_grad=False),
+    )
+    attn.register_parameter(
+        "v_scale",
+        torch.nn.Parameter(torch.tensor(1.0, dtype=torch.float32), requires_grad=False),
+    )
+    attn.register_parameter(
+        "q_scale",
+        torch.nn.Parameter(torch.ones(1, dtype=torch.float32), requires_grad=False),
+    )
+    # Non-scalar or non-matching parameters must remain visible.
+    attn.register_parameter(
+        "vector_k_scale",
+        torch.nn.Parameter(torch.ones(2, dtype=torch.float32), requires_grad=False),
+    )
+    self_attn.add_module("attn", attn)
+    model.add_module("self_attn", self_attn)
+
+    non_scalar = torch.nn.Module()
+    non_scalar_attn = torch.nn.Module()
+    non_scalar_attn.register_parameter(
+        "k_scale",
+        torch.nn.Parameter(torch.ones(2, dtype=torch.float32), requires_grad=False),
+    )
+    non_scalar.add_module("attn", non_scalar_attn)
+    model.add_module("non_scalar", non_scalar)
+
+    receiver = Qwen35FP8Receiver(model, {"weight"})
+    expected = {
+        "weight",
+        "weight_scale_inv",
+        "self_attn.attn.vector_k_scale",
+        "non_scalar.attn.k_scale",
+    }
+
+    assert set(dict(receiver.named_parameters(metadata_only=True))) == expected
+    assert set(dict(receiver.named_parameters(metadata_only=False))) == expected
+    assert set(dict(receiver.export_parameters())) == expected
+
+
 def test_deepgemm_adapter_metadata_and_export_use_matching_scale_views(
     monkeypatch, tmp_path
 ):

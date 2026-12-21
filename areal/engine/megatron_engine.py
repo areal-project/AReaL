@@ -10,6 +10,7 @@ import math
 import os
 import re
 import struct
+import warnings
 from collections.abc import Callable, Iterator
 from concurrent.futures import Future
 from contextlib import contextmanager, nullcontext
@@ -25,7 +26,10 @@ from megatron.core.distributed import DistributedDataParallel as DDP
 from megatron.core.distributed import finalize_model_grads
 from megatron.core.optimizer import OptimizerConfig as MCoreOptimizerConfig
 from megatron.core.optimizer import get_megatron_optimizer
-from megatron.core.optimizer_param_scheduler import OptimizerParamScheduler
+from megatron.core.optimizer_param_scheduler import (
+    OptimizerParamScheduler,
+    get_canonical_lr_for_logging,
+)
 from megatron.core.pipeline_parallel import get_forward_backward_func
 from megatron.core.transformer import TransformerConfig
 from megatron.core.transformer.transformer_block import get_num_layers_to_build
@@ -94,6 +98,7 @@ from areal.engine.megatron_utils.gpu_staged_optimizer import (
     GPUStagedAdamWConfig,
     get_megatron_optimizer_with_gpu_staged_adamw,
 )
+from areal.engine.megatron_utils.layout import packed_token_budget
 from areal.engine.megatron_utils.loss import (
     compute_global_token_count,
     scale_named_loss_for_native,
@@ -120,6 +125,7 @@ from areal.engine.megatron_utils.pipeline_parallel import (
 )
 from areal.engine.megatron_utils.transport import (
     nonempty_microbatch_target,
+    validate_interleaved_schedule,
     validate_transport_padding,
 )
 from areal.engine.r3.asserts import r3_error
@@ -143,6 +149,7 @@ from areal.engine.r3.orchestration import (
 from areal.engine.r3.transport import localize_r3_tensor
 from areal.infra.dist_rollout import DistRolloutCoordinator
 from areal.infra.platforms import current_platform, is_npu_available
+from areal.models import ling32
 from areal.models.mcore.bailing_v3_bridge import BailingV3Bridge
 from areal.models.mcore.hf_load import load_weights_from_hf_with_mbridge_fast
 from areal.models.mcore.hf_save import (
@@ -188,8 +195,10 @@ from areal.utils.data import (
     batched_call,
     broadcast_tensor,
     concat_batch,
+    gather_microbatch_counts,
     has_multi_modal_tensors,
     pack_tensor_dict,
+    prepacked_microbatches,
     split_batch,
     split_padded_tensor_dict_into_mb_list,
     tensor_container_to,
@@ -199,6 +208,7 @@ from areal.utils.environ import weftmoe_enabled, weftmoe_fp8_enabled
 from areal.utils.functional import gather_logprobs, gather_logprobs_entropy
 from areal.utils.hf_utils import (
     finalize_hf_export,
+    hf_module_lock,
     load_hf_config_snapshot,
     load_hf_processor_and_tokenizer,
     load_hf_tokenizer,
@@ -220,6 +230,7 @@ if TYPE_CHECKING:
     from areal.api.cli_args import (
         DPOEngineConfig,
         MOPDTeacherEngineConfig,
+        OptimizerConfig,
         PPOActorConfig,
         PPOCriticConfig,
     )
@@ -235,6 +246,52 @@ if TYPE_CHECKING:
 # rewriting) collapse to the same canonical form.
 _LAYER_IDX_RE = re.compile(r"\.layers\.\d+\.")
 _EXPERT_NUM_RE = re.compile(r"\.(weight|bias)\d+$")
+
+
+def _lr_scale_overrides(
+    config: MCoreOptimizerConfig,
+    optimizer_config: OptimizerConfig,
+    model: list[nn.Module],
+    cpu_group: dist.ProcessGroup,
+    overrides: dict | None = None,
+) -> dict:
+    """Compose LR scaling with MCore defaults or model-specific overrides."""
+    from megatron.core.optimizer import get_standard_config_overrides
+    from megatron.core.optimizer.optimizer_config import ParamKey
+    from megatron.core.optimizer_param_scheduler import ParamGroupOverride
+
+    scale = optimizer_config.lr_scale
+    patterns = tuple(optimizer_config.lr_scale_patterns)
+    keys = [ParamKey(name=pattern) for pattern in patterns]
+    # One collective for all patterns. A PP stage can own none of them.
+    counts = [0] * len(keys)
+    for chunk in model:
+        for name, param in chunk.named_parameters():
+            if param.requires_grad:
+                for i, key in enumerate(keys):
+                    counts[i] += key.matches(param, name)
+    if dist.is_initialized():
+        totals = torch.tensor(counts, dtype=torch.int64, device="cpu")
+        dist.all_reduce(totals, group=cpu_group)
+        counts = totals.tolist()
+    missing = [p for p, n in zip(patterns, counts, strict=True) if not n]
+    if missing:
+        message = (
+            f"lr_scale_patterns {missing} matched no trainable parameters across ranks. "
+            "Check wrapper prefixes, local indices and frozen modules."
+        )
+        if len(missing) == len(patterns):
+            raise ValueError(message)
+        if not dist.is_initialized() or dist.get_rank(cpu_group) == 0:
+            warnings.warn(message, stacklevel=2)
+    if overrides is None:
+        overrides = get_standard_config_overrides(config)
+    return {
+        **overrides,
+        ParamKey(name=patterns): ParamGroupOverride(
+            max_lr=config.lr * scale, min_lr=config.min_lr * scale
+        ),
+    }
 
 
 def _normalize_glu_param_name(name: str) -> str:
@@ -588,9 +645,12 @@ class MegatronEngine(TrainEngine):
         if is_tms_enabled():
             torch_memory_saver.hook_mode = "preload"
 
-        current_platform.set_device(int(os.environ["LOCAL_RANK"]))
-        current_platform.set_numa_affinity(int(os.environ["LOCAL_RANK"]))
-        self.device = torch.device(int(os.environ["LOCAL_RANK"]))
+        device_index = current_platform.local_device_index(
+            int(os.environ["LOCAL_RANK"])
+        )
+        current_platform.set_device(device_index)
+        current_platform.set_numa_affinity(device_index)
+        self.device = torch.device(device_index)
         self.rank = int(os.environ["RANK"])
         self.world_size = int(os.environ["WORLD_SIZE"])
         self.is_pp_head = (
@@ -632,7 +692,9 @@ class MegatronEngine(TrainEngine):
             if self.mcore_config.use_deterministic_algorithms:
                 set_deterministic_algorithms(self.tf_config, prebuild=True)
 
-            self.is_vision_model = is_valid_vision_model(self.hf_config.model_type)
+            self.is_vision_model = is_valid_vision_model(
+                self.hf_config.model_type, bridge_type=self.bridge_cls
+            )
             self.sequence_packing_mode = resolve_sequence_packing_mode(
                 self.hf_config.model_type, self.bridge_cls
             )
@@ -952,7 +1014,22 @@ class MegatronEngine(TrainEngine):
                 self.config.path, trust_remote_code=True
             )
             architectures = getattr(hf_config, "architectures", None) or []
-            if "BailingMoeV3ForCausalLM" in architectures:
+            is_ling_vl = ling32.ARCH in architectures
+            freeze_vision = getattr(self.mcore_config, "freeze_vision_model", None)
+            freeze_projection = getattr(
+                self.mcore_config, "freeze_vision_projection", None
+            )
+            if not is_ling_vl and (
+                freeze_vision is not None or freeze_projection is not None
+            ):
+                raise ValueError("Vision freezing with mbridge requires Ling VL")
+            if is_ling_vl:
+                from areal.models.mcore.ling_vl_bridge import LingVLBridge
+
+                self.bridge = LingVLBridge.from_config(
+                    self.config.path, self.mcore_config
+                )
+            elif "BailingMoeV3ForCausalLM" in architectures:
                 if self.mcore_config.enable_mtp:
                     raise ValueError(
                         "BailingMoeV3 mbridge does not support enable_mtp; "
@@ -969,10 +1046,13 @@ class MegatronEngine(TrainEngine):
                 # architecture so KDA + gated-MLA weights use the v3 bridge.
                 self.bridge = BailingV3Bridge(hf_config)
             else:
-                self.bridge = mbridge.AutoBridge.from_pretrained(
-                    self.config.path, trust_remote_code=True
-                )
+                with hf_module_lock():
+                    self.bridge = mbridge.AutoBridge.from_pretrained(
+                        self.config.path, trust_remote_code=True
+                    )
             self.bridge.dtype = self.dtype
+            if self.mcore_config.disable_parameter_transpose_cache:
+                self.bridge.set_extra_args(disable_parameter_transpose_cache=True)
             if self.config.gradient_checkpointing:
                 self.bridge.set_extra_args(
                     recompute_granularity=self.mcore_config.recompute_granularity,
@@ -1049,11 +1129,12 @@ class MegatronEngine(TrainEngine):
                 raise NotImplementedError(
                     "Tree training is not supported with bridge_type='megatron-bridge'."
                 )
-            self.bridge = MegatronBridgeAutoBridge.from_hf_pretrained(
-                self.config.path,
-                trust_remote_code=True,
-                dtype=self.config.dtype,
-            )
+            with hf_module_lock():
+                self.bridge = MegatronBridgeAutoBridge.from_hf_pretrained(
+                    self.config.path,
+                    trust_remote_code=True,
+                    dtype=self.config.dtype,
+                )
             self.logger.info(
                 "Using megatron-bridge to create models and hf model save/load in MegatronEngine."
             )
@@ -1220,6 +1301,16 @@ class MegatronEngine(TrainEngine):
         return self
 
     def connect_engine(self, engine: InferenceEngine, meta: WeightUpdateMeta):
+        # The registry converter supports Bailing text weights, not Ling VL.
+        # Reject before allocating a group or pausing the rollout engine.
+        if (
+            meta.type == "xccl"
+            and self.bridge_cls == "mbridge"
+            and getattr(self.hf_config, "model_type", None) == ling32.MODEL_TYPE
+        ):
+            raise NotImplementedError(
+                "Ling VL mbridge does not support xccl weight updates"
+            )
         if self.bridge_cls == "mcore-bridge":
             if meta.type == "awex":
                 if self.hf_config.architectures != ["Qwen4ExpForConditionalGeneration"]:
@@ -1599,11 +1690,10 @@ class MegatronEngine(TrainEngine):
             self._weftmoe_adapter.weights_updated()
         # MTP-only pipeline stages without an MTP block have no parameter
         # groups. Their stub optimizer must still step for global grad stats.
-        current_lr = (
-            self.optimizer.param_groups[0]["lr"]
-            if self.optimizer.param_groups
-            else self.lr_scheduler.get_lr({})
-        )
+        groups = self.optimizer.param_groups
+        current_lr = get_canonical_lr_for_logging(groups)
+        if current_lr is None:
+            current_lr = groups[0]["lr"] if groups else self.lr_scheduler.get_lr({})
 
         return dict(
             update_successful=float(update_successful),
@@ -2087,6 +2177,16 @@ class MegatronEngine(TrainEngine):
             cpu_group=self.cpu_group,
         )
 
+        if (
+            mb_list.prepacked
+            and (self.tf_config.virtual_pipeline_model_parallel_size or 1) > 1
+        ):
+            validate_interleaved_schedule(
+                len(mb_list),
+                self.tf_config.pipeline_model_parallel_size,
+                self.tf_config.microbatch_group_size_per_vp_stage,
+            )
+
         r3_context: dict[str, Any] | None = None
         r3_mb_counters: dict[int, int] = {}
         r3_completed = False
@@ -2242,6 +2342,7 @@ class MegatronEngine(TrainEngine):
                 is_vision_model=self.is_vision_model,
                 use_padded_seq=self.use_padded_seq,
                 use_model_packed_seq=self.use_model_packed_seq,
+                original_cu_seqlens=mb_input.old_cu_seqlens,
                 fp32_output=_float16_wrapper_fp32_output(
                     self.mcore_config.enable_chunked_logits,
                     self.dtype,
@@ -2998,6 +3099,20 @@ class MegatronEngine(TrainEngine):
                 f"quantization_config={self.quantization_config}"
             )
 
+        # The mbridge HF loader and exporter copy blockwise TE storage directly.
+        if (
+            train_fp8
+            and self.bridge_cls == "mbridge"
+            and self.fp8_config.param
+            and self.fp8_config.direct_convert
+            and self.fp8_config.recipe != "blockwise"
+        ):
+            raise ValueError(
+                "Direct FP8 parameter conversion with mbridge requires "
+                "recipe=blockwise. Set fp8_config.direct_convert=false "
+                f"for recipe={self.fp8_config.recipe}."
+            )
+
     def get_device_stats(self) -> DeviceRuntimeInfo:
         return DeviceRuntimeInfo.get_current()
 
@@ -3076,6 +3191,9 @@ class MegatronEngine(TrainEngine):
         staged_settings = self.mcore_config.cpu_staged_offload
         staged = staged_settings.enabled
         optimizer_type = self.optimizer_config.type
+        if staged and self.enable_fp8 and self.fp8_config.param:
+            # Reject on every PP stage, including BF16-only and frozen stages.
+            raise ValueError("CPU-staged AdamW does not support FP8 parameter storage")
         if staged and optimizer_type != "adam":
             raise ValueError(
                 "CPU-staged offload supports optimizer.type='adam', "
@@ -3142,7 +3260,12 @@ class MegatronEngine(TrainEngine):
             use_distributed_optimizer=use_distributed_optimizer,
             params_dtype=self.dtype,
             clip_grad=self.optimizer_config.gradient_clipping,
-            fp8_recipe=(self.fp8_config.recipe if self.enable_fp8 else None),
+            # MCore uses this optimizer field to select FP8 parameter storage
+            # and allocate GPU master shards. Compute-only FP8 leaves staged
+            # AdamW owning the FP32 master and receiving BF16 shard gradients.
+            fp8_recipe=self.fp8_config.recipe
+            if self.enable_fp8 and not staged
+            else None,
             overlap_param_gather_with_optimizer_step=(
                 self.mcore_config.overlap_param_gather_with_optimizer_step
             ),
@@ -3156,19 +3279,11 @@ class MegatronEngine(TrainEngine):
                 if staged_adamw_config is not None
                 else getattr(torch, self.mcore_config.main_params_dtype)
             ),
-            exp_avg_dtype=(
-                torch.float32
-                if staged_adamw_config is not None
-                else getattr(torch, self.mcore_config.exp_avg_dtype)
-            ),
-            exp_avg_sq_dtype=(
-                torch.float32
-                if staged_adamw_config is not None
-                else getattr(torch, self.mcore_config.exp_avg_sq_dtype)
-            ),
+            exp_avg_dtype=getattr(torch, self.mcore_config.exp_avg_dtype),
+            exp_avg_sq_dtype=getattr(torch, self.mcore_config.exp_avg_sq_dtype),
         )
 
-        optimizer_kwargs = {}
+        overrides = None
         if (
             self.bridge_cls == "mcore-bridge"
             and self.hf_config.model_type == "qwen4_exp"
@@ -3177,9 +3292,18 @@ class MegatronEngine(TrainEngine):
                 qwen4_exp_optimizer_overrides,
             )
 
-            optimizer_kwargs["config_overrides"] = qwen4_exp_optimizer_overrides(
-                mcore_opt_config
+            overrides = qwen4_exp_optimizer_overrides(mcore_opt_config)
+        if self.optimizer_config.lr_scale != 1.0:
+            overrides = _lr_scale_overrides(
+                mcore_opt_config,
+                self.optimizer_config,
+                self.model,
+                self.cpu_group,
+                overrides,
             )
+        optimizer_kwargs = (
+            {"config_overrides": overrides} if overrides is not None else {}
+        )
         if staged_adamw_config is None:
             self.optimizer = get_megatron_optimizer(
                 mcore_opt_config, self.model, **optimizer_kwargs
@@ -3190,6 +3314,7 @@ class MegatronEngine(TrainEngine):
             )
             if self._weftmoe_adapter is not None:
                 self._weftmoe_adapter.bind_fp32_masters(self.optimizer)
+
         if mcore_opt_config.optimizer_cpu_offload:
             from areal.engine.megatron_utils.hybrid_optimizer import (
                 install_hybrid_optimizer_checkpoint_compat,
@@ -3863,6 +3988,35 @@ class MegatronEngine(TrainEngine):
         assert self.model is not None, "Model is not initialized."
         os.makedirs(path, exist_ok=True)
 
+        def run_on_rank_zero(callback, *, broadcast_result=False):
+            """Report any rank-zero I/O error before peers enter the next collective."""
+            result = None
+            status = [None, None]
+            if dist.get_rank() == 0:
+                try:
+                    result = callback()
+                    if broadcast_result:
+                        status[1] = result
+                except Exception as exc:
+                    status[0] = f"{type(exc).__name__}: {exc}"
+            dist.broadcast_object_list(status, src=0, group=self.cpu_group)
+            if status[0] is not None:
+                raise RuntimeError(f"HF export failed: {status[0]}")
+            return status[1] if broadcast_result else result
+
+        finalize_metadata = None
+        restore_draft = None
+        if self.bridge_cls == "mbridge":
+            prepare = getattr(self.bridge, "prepare_hf_export", None)
+            if prepare is not None:
+                # DCP resume may need to resolve a Hub ID. All shard writers
+                # need the same source for the mixed-precision weight index.
+                base_model_path, self.bridge.hf_source_path = run_on_rank_zero(
+                    lambda: prepare(path, base_model_path), broadcast_result=True
+                )
+                if not self.config.is_critic:
+                    restore_draft = self.bridge.restore_draft
+
         if self.bridge_cls == "megatron-bridge":
             if self.config.is_critic:
                 raise ValueError(
@@ -3914,11 +4068,10 @@ class MegatronEngine(TrainEngine):
             dist.barrier(group=self.cpu_group)
             return
         else:
-            if self.mcore_config.use_mbridge_save:
-                source_config = (
-                    load_hf_config_snapshot(base_model_path)
-                    if dist.get_rank() == 0
-                    else None
+            if self.mcore_config.use_mbridge_save and not self.config.is_critic:
+                # Snapshot before native save can overwrite an in-place config.
+                source_config = run_on_rank_zero(
+                    lambda: load_hf_config_snapshot(base_model_path)
                 )
                 # when loading model using AreaL's fast hf load, the safetensor_io is never set
                 if (
@@ -3929,7 +4082,8 @@ class MegatronEngine(TrainEngine):
                         self.config.path
                     )
                 self.bridge.save_weights(models=self.model, weights_path=path)
-                if dist.get_rank() == 0:
+
+                def finalize_metadata():
                     finalize_hf_export(
                         self.bridge.hf_config,
                         path,
@@ -3937,7 +4091,13 @@ class MegatronEngine(TrainEngine):
                         source_config=source_config,
                     )
             else:
-                save_weights_to_hf_with_mbridge_fast(
+                if self.mcore_config.use_mbridge_save and dist.get_rank() == 0:
+                    self.logger.warning(
+                        "Native mbridge save cannot exclude the critic ValueHead. "
+                        "Using AReaL's fast HF exporter for the critic instead, "
+                        "which may increase peak GPU memory."
+                    )
+                finalize_metadata = save_weights_to_hf_with_mbridge_fast(
                     bridge=self.bridge,
                     models=self.model,
                     weights_path=path,
@@ -3945,30 +4105,38 @@ class MegatronEngine(TrainEngine):
                     max_shard_size_byte=int(3e9),
                     max_workers=None,
                     fp8_direct_convert=self.fp8_direct_convert,
+                    is_critic=self.config.is_critic,
                 )
 
             if self.config.is_critic:
                 save_critic_value_head(self.model, path)
 
-        if dist.get_rank() == 0:
+        # PP and expert groups alone do not cover all shard writers.
+        dist.barrier(group=self.cpu_group)
+
+        def finalize():
+            if finalize_metadata is not None:
+                finalize_metadata()
             if tokenizer is not None:
                 tokenizer.save_pretrained(path)
             if processor is not None:
                 processor.save_pretrained(path)
-            if self._mtp_head_dropped and not self.config.use_lora:
+            if restore_draft is not None and not self.config.use_lora:
+                restore_draft(path, self._mtp_head_dropped)
+            elif self._mtp_head_dropped and not self.config.use_lora:
                 from areal.utils.mtp_checkpoint import restore_frozen_mtp_weights
 
-                restored = False
-                if self.bridge_cls == "megatron-bridge":
-                    # The bridge resolves Hub IDs to the actual local weights.
-                    # base_model_path controls exported assets, not provenance.
-                    restored = restore_frozen_mtp_weights(
+                restored = (
+                    self.bridge_cls == "megatron-bridge"
+                    and restore_frozen_mtp_weights(
                         str(self.bridge.hf_pretrained.state.source.path), path
                     )
+                )
                 if not restored:
                     self._scrub_mtp_from_saved_config(path)
                     self._rebuild_index_from_saved_shards(path)
 
+        run_on_rank_zero(finalize)
         current_platform.synchronize()
         dist.barrier(group=self.cpu_group)
 
@@ -4109,6 +4277,15 @@ class MegatronEngine(TrainEngine):
         pp_size = self.parallel_strategy.pipeline_parallel_size
         cp_size = self.parallel_strategy.context_parallel_size
         tp_size = self.parallel_strategy.tensor_parallel_size
+        prepacked = "segment_lengths" in input_
+        if prepacked and (
+            self.sequence_packing_mode != SequencePackingMode.MODEL_THD
+            or self.config.pad_to_maximum
+            or self.enable_tree_training
+        ):
+            raise ValueError(
+                "Prepacked input requires model-owned THD without tree or fixed padding"
+            )
         if self.enable_tree_training:
             assert cp_size == 1, (
                 "Context parallelism is not supported in tree training."
@@ -4156,7 +4333,7 @@ class MegatronEngine(TrainEngine):
                 raise ValueError(
                     "Qwen4Exp vision inputs require mrope in the Megatron model config."
                 )
-        elif not self.is_vision_model:
+        elif not self.is_vision_model and not prepacked:
             input_ = amend_position_ids(input_)
         # Split the input into micro-batches
         # NOTE: Here we use 2*pp_size in forward to align logprob precision
@@ -4194,21 +4371,39 @@ class MegatronEngine(TrainEngine):
         # Account for the per-sequence padding required by context/sequence
         # parallelism while allocating micro-batches. Otherwise a group that is
         # within max_tokens_per_mb before alignment can exceed it in the forward.
-        align_to_multiple_of = tp_size * cp_size * 2 if cp_size > 1 else tp_size
-        align_to_multiple_of = (
-            math.lcm(align_to_multiple_of, DEFAULT_VECTORIZED_ALIGNMENT_BYTES)
-            if self.enable_fp8
-            else align_to_multiple_of
-        )
-        mb_list = split_padded_tensor_dict_into_mb_list(
-            input_,
-            mb_spec,
-            group=mpu.get_data_parallel_group(),
-            seq_align_to=align_to_multiple_of,
+        budget, align_to_multiple_of, pack_align_to = packed_token_budget(
+            mb_spec.max_tokens_per_mb,
+            tp_size,
+            cp_size,
+            fp8=self.fp8_config if self.enable_fp8 else None,
+            prepacked=prepacked,
             padded=self.sequence_packing_mode == SequencePackingMode.PADDED,
-            allow_transport_padding=allow_transport_padding,
         )
-        mb_list.mbs = [pack_tensor_dict(mb) for mb in mb_list.mbs]
+        if budget != mb_spec.max_tokens_per_mb:
+            if self.config.pad_to_maximum:
+                raise ValueError(
+                    f"pad_to_maximum requires max_tokens_per_mb to be a multiple of {pack_align_to}"
+                )
+            mb_spec = MicroBatchSpec.new(mb_spec, max_tokens_per_mb=budget)
+        if prepacked:
+            if dist.is_initialized() and mpu.get_data_parallel_world_size() > 1:
+                gather_microbatch_counts(None, mpu.get_data_parallel_group())
+            mb_list = prepacked_microbatches(
+                input_,
+                mb_spec,
+                align_to_multiple_of,
+                pack_align_to,
+            )
+        else:
+            mb_list = split_padded_tensor_dict_into_mb_list(
+                input_,
+                mb_spec,
+                group=mpu.get_data_parallel_group(),
+                seq_align_to=align_to_multiple_of,
+                padded=self.sequence_packing_mode == SequencePackingMode.PADDED,
+                allow_transport_padding=allow_transport_padding,
+            )
+            mb_list.mbs = [pack_tensor_dict(mb) for mb in mb_list.mbs]
         # Project each micro-batch to the model's sequence layout. Wrapper-owned
         # THD can use a trailing padding segment to reduce memory fragmentation;
         # The default BSHD/model-owned THD path cannot, because reconstruction
@@ -4220,6 +4415,7 @@ class MegatronEngine(TrainEngine):
             sequence_packing_mode=self.sequence_packing_mode,
             pad_to_maximum=self.config.pad_to_maximum,
             seq_align_to=align_to_multiple_of,
+            pack_align_to=pack_align_to,
         )
         self.logger.info(
             f"#microbatch: {len(mb_list.group_lens)}, microbatch #tokens: {mb_list.group_lens}, "

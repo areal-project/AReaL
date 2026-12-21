@@ -110,6 +110,7 @@ def _teacher(scheduler: _LocalRPCScheduler, engine_type: str = "rollout") -> Any
 def _trainer(teacher: Any, engine_type: str = "rollout") -> PPOTrainer:
     trainer = PPOTrainer.__new__(PPOTrainer)
     trainer.config = SimpleNamespace(
+        scheduler=SimpleNamespace(type="local"),
         total_train_epochs=1,
         total_train_steps=None,
         rollout=SimpleNamespace(agent=None, _version="v1", mask_stale_tokens=False),

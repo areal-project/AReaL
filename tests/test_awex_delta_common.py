@@ -10,7 +10,6 @@ from __future__ import annotations
 
 import importlib.util
 import logging as stdlib_logging
-import os
 import sys
 import types
 from pathlib import Path
@@ -22,34 +21,14 @@ torch = pytest.importorskip("torch")
 
 _ROOT = Path(__file__).resolve().parent.parent
 _DC_PATH = _ROOT / "areal/engine/awex/dte/delta_config.py"
+_ENVIRON_PATH = _ROOT / "areal/utils/environ.py"
 
 
 def _make_environ_stub():
-    environ_mod = types.ModuleType("areal.utils.environ")
-
-    def get_env_var(name, default=None, *, fallback_names=(), allow_empty=False):
-        for candidate in (name, *fallback_names):
-            value = os.environ.get(candidate)
-            if value is not None and (allow_empty or value.strip() != ""):
-                return value
-        return default
-
-    def get_bool_env_var(
-        name,
-        default="false",
-        *,
-        fallback_names=(),
-        truthy_values=("true", "1"),
-        falsy_values=("false", "0"),
-        strip_value=False,
-    ):
-        del falsy_values
-        value = get_env_var(name, default, fallback_names=fallback_names)
-        value = value.strip() if strip_value else value
-        return value.lower() in truthy_values
-
-    environ_mod.get_env_var = get_env_var
-    environ_mod.get_bool_env_var = get_bool_env_var
+    spec = importlib.util.spec_from_file_location("areal.utils.environ", _ENVIRON_PATH)
+    environ_mod = importlib.util.module_from_spec(spec)
+    assert spec.loader is not None
+    spec.loader.exec_module(environ_mod)
     return environ_mod
 
 
@@ -57,11 +36,23 @@ def _load_delta_config():
     spec = importlib.util.spec_from_file_location("awex_delta_config", _DC_PATH)
     mod = importlib.util.module_from_spec(spec)
     assert spec.loader is not None
-    module_names = ("areal", "areal.utils", "areal.utils.environ")
+    module_names = (
+        "areal",
+        "areal.utils",
+        "areal.utils.logging",
+        "areal.utils.environ",
+    )
     saved_modules = {name: sys.modules.get(name) for name in module_names}
+    logging_mod = types.ModuleType("areal.utils.logging")
+    logging_mod.getLogger = stdlib_logging.getLogger
+    utils_mod = types.ModuleType("areal.utils")
+    environ_mod = _make_environ_stub()
+    utils_mod.logging = logging_mod
+    utils_mod.environ = environ_mod
     sys.modules["areal"] = types.ModuleType("areal")
-    sys.modules["areal.utils"] = types.ModuleType("areal.utils")
-    sys.modules["areal.utils.environ"] = _make_environ_stub()
+    sys.modules["areal.utils"] = utils_mod
+    sys.modules["areal.utils.logging"] = logging_mod
+    sys.modules["areal.utils.environ"] = environ_mod
     sys.modules[spec.name] = mod
     try:
         spec.loader.exec_module(mod)
@@ -318,10 +309,13 @@ def _stub_areal_packages(monkeypatch):
 
     logging_mod = types.ModuleType("areal.utils.logging")
     logging_mod.getLogger = stdlib_logging.getLogger
+    environ_mod = _make_environ_stub()
     utils_mod = types.ModuleType("areal.utils")
     utils_mod.logging = logging_mod
+    utils_mod.environ = environ_mod
     monkeypatch.setitem(sys.modules, "areal.utils", utils_mod)
     monkeypatch.setitem(sys.modules, "areal.utils.logging", logging_mod)
+    monkeypatch.setitem(sys.modules, "areal.utils.environ", environ_mod)
 
     infra_mod = types.ModuleType("areal.infra")
     platforms_mod = types.ModuleType("areal.infra.platforms")
@@ -334,10 +328,14 @@ def _load_delta_detect(monkeypatch):
     """Load delta_detect.py without the full AReaL runtime."""
     fake = types.ModuleType("areal.utils.logging")
     fake.getLogger = stdlib_logging.getLogger
+    environ_mod = _make_environ_stub()
+    utils_mod = types.ModuleType("areal.utils")
+    utils_mod.logging = fake
+    utils_mod.environ = environ_mod
     monkeypatch.setitem(sys.modules, "areal", types.ModuleType("areal"))
-    monkeypatch.setitem(sys.modules, "areal.utils", types.ModuleType("areal.utils"))
+    monkeypatch.setitem(sys.modules, "areal.utils", utils_mod)
     monkeypatch.setitem(sys.modules, "areal.utils.logging", fake)
-    monkeypatch.setitem(sys.modules, "areal.utils.environ", _make_environ_stub())
+    monkeypatch.setitem(sys.modules, "areal.utils.environ", environ_mod)
     for package in (
         "areal.engine",
         "areal.engine.awex",

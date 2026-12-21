@@ -342,7 +342,17 @@ class TestDrain:
         ctrl.initialize()
 
         pre_get_count = get_count
-        ctrl.scale_down(1)
+        clock = [0.0]
+
+        def fake_monotonic():
+            clock[0] += 10.0
+            return clock[0]
+
+        with patch(f"{CTRL}.time") as mock_time:
+            mock_time.monotonic = fake_monotonic
+            mock_time.sleep = MagicMock()
+            ctrl.scale_down(1)
+
         drain_gets = get_count - pre_get_count
         assert drain_gets > 0
 

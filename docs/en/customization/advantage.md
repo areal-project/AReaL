@@ -70,6 +70,11 @@ Use `implementation: my_package.my_module.scale_outcome` and `kwargs: {factor: 0
 The module must be available on every actor worker. Functions must preserve tensor row
 order, grouping, and device. Do not modify the input mapping or its tensors in place.
 
+In v1 proxy workflows, an agent can provide extra outcome inputs with
+`augment_exported_interactions(interactions)`. It runs after response validation and
+before grouping. Add row-aligned tensors to each interaction's tensor dictionary and
+provide the same tensor keys for every interaction in the batch.
+
 When reward normalization uses explicit logical rollout references, custom shaping must
 also return `OutcomeResult.normalization_rewards`: one shaped reference per logical
 rollout, before bias, scaling, and clipping. Read the raw references and row mapping
@@ -83,10 +88,11 @@ should use framework metadata rather than constructing partial metadata themselv
 Temporal functions accept `TemporalInputs` from `areal.trainer.ppo.advantage_algorithms`
 and return `TemporalResult(advantages, returns, total_rewards)`. Inputs use next-token
 prediction alignment. Outcome, KL, and folded process rewards are separate channels. The
-explicit `bootstrap_values` come from each trajectory's actual final valid token.
-Callable lambda functions can be resolved with `compute_gae_lambda` in
-`areal.trainer.ppo.gae`, passing the estimator's timestep unit. `total_rewards` is the
-token-aligned monitoring channel.
+explicit `bootstrap_values` come from each trajectory's actual final valid token, and
+`seq_no_eos_mask` enables endpoint bootstrapping only for truncated trajectories whose
+terminal reward was masked by `mask_no_eos_with_zero=True`. Callable lambda functions
+can be resolved with `compute_gae_lambda` in `areal.trainer.ppo.gae`, passing the
+estimator's timestep unit. `total_rewards` is the token-aligned monitoring channel.
 
 Process functions accept `ProcessAdvantageInputs` and return a tensor of advantages.
 They receive normalized advantages, aligned direct token rewards (possibly `None`), and

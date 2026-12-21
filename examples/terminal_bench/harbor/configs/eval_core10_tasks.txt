@@ -1,0 +1,10 @@
+blind-maze-explorer-5x5
+csv-to-parquet
+git-workflow-hack
+grid-pattern-transform
+hello-world
+heterogeneous-dates
+jupyter-notebook-server
+modernize-fortran-build
+processing-pipeline
+prove-plus-comm

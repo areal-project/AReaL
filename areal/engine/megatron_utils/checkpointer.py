@@ -602,7 +602,15 @@ class MegatronCheckpointManager:
                 f"Optimizer state dict not found in {state_dict.keys()}. Please check the checkpoint file {local_path}."
             )
             optimizer_state_dict = state_dict["optimizer"]
-            self.optimizer.load_state_dict(optimizer_state_dict)
+            try:
+                self.optimizer.load_state_dict(optimizer_state_dict)
+            except KeyError as exc:
+                if exc.args and isinstance(exc.args[0], tuple):
+                    exc.add_note(
+                        "Check that optimizer parameter groups, lr_scale and lr_scale_patterns "
+                        "match the checkpoint. Load weights only to change the grouping."
+                    )
+                raise
             from areal.engine.megatron_utils.hybrid_optimizer import (
                 sync_loaded_hybrid_optimizer_state,
             )

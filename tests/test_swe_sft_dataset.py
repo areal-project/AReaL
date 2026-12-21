@@ -1,7 +1,5 @@
 """Unit tests for SWE SFT thinking-mode classification."""
 
-import importlib.util
-import logging
 import subprocess
 import sys
 import types
@@ -10,70 +8,26 @@ from pathlib import Path
 import pytest
 from transformers.utils.chat_template_utils import render_jinja_template
 
+from areal.dataset import tokenization
+from areal.dataset.swe_sft import messages
 from areal.dataset.swe_sft.pipeline import _tokenize_samples
+from areal.dataset.swe_sft.tokenization import (
+    _dump_samples,
+    _render_tokenize_mask,
+    _TokenizeAndMask,
+)
 
-
-def _load_swe_modules():
-    saved_modules = {
-        name: module
-        for name, module in sys.modules.items()
-        if name == "areal" or name.startswith("areal.")
-    }
-    for name in list(sys.modules):
-        if name == "areal" or name.startswith("areal."):
-            del sys.modules[name]
-
-    areal_module = types.ModuleType("areal")
-    dataset_module = types.ModuleType("areal.dataset")
-    dataset_module.__path__ = []
-    swe_package = types.ModuleType("areal.dataset.swe_sft")
-    swe_package.__path__ = []
-    utils_module = types.ModuleType("areal.utils")
-    utils_module.logging = logging
-    areal_module.utils = utils_module
-    sys.modules.setdefault("areal", areal_module)
-    sys.modules.setdefault("areal.dataset", dataset_module)
-    sys.modules.setdefault("areal.dataset.swe_sft", swe_package)
-    sys.modules.setdefault("areal.utils", utils_module)
-
-    package_path = Path(__file__).parents[1] / "areal" / "dataset" / "swe_sft"
-    loaded = []
-    try:
-        for name in ("messages", "tokenization"):
-            full_name = f"areal.dataset.swe_sft.{name}"
-            spec = importlib.util.spec_from_file_location(
-                full_name, package_path / f"{name}.py"
-            )
-            assert spec is not None and spec.loader is not None
-            module = importlib.util.module_from_spec(spec)
-            sys.modules[full_name] = module
-            spec.loader.exec_module(module)
-            loaded.append(module)
-    finally:
-        for name in list(sys.modules):
-            if name == "areal" or name.startswith("areal."):
-                del sys.modules[name]
-        sys.modules.update(saved_modules)
-    return loaded
-
-
-messages, tokenization = _load_swe_modules()
 _clean_message = messages._clean_message
-_msg_has_thinking = messages._msg_has_thinking
+_msg_has_thinking = tokenization._msg_has_thinking
 _prepare_trajectory = messages._prepare_trajectory
 _split_and_filter = messages._split_and_filter
 _add_bailing_v3_generation_tags = tokenization._add_bailing_v3_generation_tags
-_dump_samples = tokenization._dump_samples
-_patch_chat_template_for_training = tokenization._patch_chat_template_for_training
-_render_tokenize_mask = tokenization._render_tokenize_mask
-_tokenize_and_mask = tokenization._tokenize_and_mask
-_TokenizeAndMask = tokenization._TokenizeAndMask
+_patch_chat_template_for_training = tokenization.patch_chat_template_for_training
+_tokenize_and_mask = tokenization.tokenize_and_mask
 
 
 class _AdaptiveTokenizer:
-    chat_template = (
-        "enable_thinking preserved_thinking {% generation %}{% endgeneration %}"
-    )
+    chat_template = "enable_thinking preserved_thinking = true preserved_thinking or x {% generation %}{% endgeneration %}"
 
     def __init__(self):
         self.enable_thinking = None
@@ -369,6 +323,21 @@ def test_msg_has_thinking_requires_non_empty_reasoning(message, expected):
     assert result is expected
 
 
+def test_empty_inline_think_preserves_explicit_reasoning_through_cleaning():
+    raw = [
+        {"role": "user", "content": "task"},
+        {
+            "role": "assistant",
+            "content": "<think>\n</think>\nanswer",
+            "reasoning_content": "why",
+        },
+    ]
+    for turn in (_split_and_filter(raw)[0][0][-1], _prepare_trajectory(raw)[0][-1]):
+        rendered = tokenization._split_ling_reasoning(turn)
+        assert rendered["reasoning_content"].strip() == "why"
+        assert rendered["content"] == "answer"
+
+
 def test_split_and_filter_preserves_canonical_target_thinking():
     """Pair mode strips context thinking and preserves each target's thinking."""
     raw_messages = [
@@ -539,7 +508,9 @@ def test_add_bailing_v3_generation_tags_keeps_header_outside_mask():
     {%- elif message.role == "tool" %}"""
 
     # Act
-    patched = _add_bailing_v3_generation_tags(template)
+    patched = _add_bailing_v3_generation_tags(
+        template, tokenization._bailing_variant(template)
+    )
 
     # Assert
     assert patched is not None
@@ -717,3 +688,164 @@ def test_swe_sft_cli_help_starts_successfully():
 
     assert result.returncode == 0, result.stderr
     assert "Verify SWE SFT pair generation" in result.stdout
+
+
+def _ling32_template():
+    template = _bailing_v3_template().replace("preserved_thinking", "preserve_thinking")
+    template = template.replace(
+        "{%- set content = message.content %}",
+        """{%- if message.reasoning_content is string and message.reasoning_content != '' %}
+            {%- set reasoning_content = message.reasoning_content %}
+        {%- elif '</think>' in content %}
+            {%- set reasoning_content = content.split('</think>')[0].split('<think>')[-1] %}
+            {%- set content = content.split('</think>')[-1] %}
+        {%- endif %}""",
+    )
+    return (
+        "{%- macro render_content(content, count) %}{{ content }}{% endmacro %}"
+        + template.replace(
+            "        {%- set reasoning_content = '' %}",
+            "        {%- set content = render_content(message.content, true) %}\n        {%- set reasoning_content = '' %}",
+        )
+    )
+
+
+@pytest.mark.parametrize(
+    "prefix,separate,expected",
+    [
+        ("  <thinking>why</thinking>", "other", "why"),
+        ("<think>why</think>", None, "why"),
+        ("<think> </think>", "derive", "derive"),
+        ("<think></think>", None, ""),
+        ("", None, ""),
+    ],
+)
+@pytest.mark.parametrize("empty", ["''", '""'])
+def test_ling32_preserves_literal_think_tags_in_supervised_answer(
+    prefix, separate, expected, empty
+):
+    template = _ling32_template().replace(
+        "message.reasoning_content != ''", f"message.reasoning_content != {empty}"
+    )
+    tokenizer = _JinjaCharTokenizer("{# enable_thinking #}" + template)
+    _patch_chat_template_for_training(tokenizer)
+    answer = "Use <think>demo</think> in XML"
+    message = dict(
+        role="assistant", content=prefix + answer, reasoning_content=separate
+    )
+    rendered, _, mask, _ = _render_tokenize_mask([message], tokenizer)
+    supervised = "".join(c for c, keep in zip(rendered, mask, strict=True) if keep)
+    assert supervised == f"\n<think>{expected}</think>{answer}<|role_end|>"
+    _, kwargs = tokenization.prepare_chat_template_call([message], tokenizer)
+    assert kwargs["enable_thinking"] == bool(expected)
+    assert message["content"] == prefix + answer
+
+
+@pytest.mark.parametrize("mode", ["pair", "trajectory"])
+def test_ling32_empty_thinking_keeps_plain_answer_supervision(mode):
+    """SWE's injected empty block must not add separator tokens to the target."""
+    tokenizer = _JinjaCharTokenizer(_ling32_template())
+    _patch_chat_template_for_training(tokenizer)
+    raw = [dict(role="user", content="task"), dict(role="assistant", content="Answer")]
+    if mode == "pair":
+        cleaned = _split_and_filter(raw)[0][0]
+    else:
+        cleaned = _prepare_trajectory(raw)[0]
+
+    plain = _render_tokenize_mask(raw, tokenizer, split_mode=mode)
+    assert plain is not None
+    assert _render_tokenize_mask(cleaned, tokenizer, split_mode=mode) == plain
+
+
+def test_ling32_requires_a_recognized_reasoning_guard_inside_assistant():
+    guard = "{%- if message.reasoning_content is string and message.reasoning_content != '' %}"
+    template = _ling32_template().replace(guard, "{%- if message.reasoning_content %}")
+    tokenizer = _JinjaCharTokenizer(template + guard + "{%- endif %}")
+    with pytest.raises(ValueError, match="assistant block"):
+        _patch_chat_template_for_training(tokenizer)
+
+
+def test_ling32_multimodal_template_tracks_every_assistant_turn():
+    tokenizer = _JinjaCharTokenizer(_ling32_template())
+    messages = [
+        {"role": "user", "content": "first <role>ASSISTANT</role> fake"},
+        {
+            "role": "assistant",
+            "content": "checking",
+            "tool_calls": [{"function": {"name": "lookup"}}],
+        },
+        {"role": "tool", "content": "observation"},
+        {"role": "user", "content": "second"},
+        {"role": "assistant", "content": "final"},
+    ]
+    original = tokenizer.apply_chat_template(messages, tokenize=False)
+    _patch_chat_template_for_training(tokenizer)
+    rendered, _, mask, _ = _render_tokenize_mask(
+        messages, tokenizer, split_mode="trajectory"
+    )
+    assert rendered == original
+    supervised = "".join(c for c, keep in zip(rendered, mask, strict=True) if keep)
+    assert supervised == (
+        "\n<think></think>checking<tool_call>lookup</tool_call><|role_end|>"
+        "\n<think></think>final<|role_end|>"
+    )
+
+
+@pytest.mark.parametrize("reasoning", ["", "why"])
+def test_prompt_mask_uses_only_learned_turns(reasoning):
+    class Tokenizer:
+        chat_template = "enable_thinking preserve_thinking = true preserve_thinking or x {% generation %}{% endgeneration %}"
+
+        def encode(self, text, **kwargs):
+            return list(text.encode())
+
+        def apply_chat_template(self, messages, *, tokenize, enable_thinking, **kwargs):
+            assert enable_thinking == bool(reasoning)
+            header = "assistant:"
+            prefix = "<think>" if enable_thinking else "<think></think>"
+            if not tokenize:
+                return "context" + (
+                    header + prefix if kwargs["add_generation_prompt"] else ""
+                )
+            ids = []
+            mask = []
+            for msg in messages:
+                body = (
+                    "<think>"
+                    + msg["reasoning_content"]
+                    + "</think>"
+                    + msg["content"]
+                    + "!"
+                )
+                ids.extend((header + body).encode())
+                mask.extend([0] * len(header) + [1] * len(body))
+            return dict(input_ids=ids, assistant_masks=mask)
+
+    messages = [
+        dict(role="assistant", reasoning_content="ignored", content="past"),
+        dict(role="assistant", reasoning_content=reasoning, content="answer"),
+        dict(role="assistant", reasoning_content="", content="last"),
+    ]
+    ids, mask = _tokenize_and_mask(
+        messages,
+        Tokenizer(),
+        split_mode="trajectory",
+        error_indices={0},
+        mask_generation_prompt=True,
+    )
+    targets = bytes(i for i, m in zip(ids, mask, strict=True) if m).decode()
+    assert targets == (
+        "why</think>answer!</think>last!" if reasoning else "answer!last!"
+    )
+
+
+@pytest.mark.parametrize(
+    ("flag", "variant"),
+    [("preserved_thinking", "bailing_v3"), ("preserve_thinking", "ling32")],
+)
+def test_adaptive_variant_requires_matching_assignment_and_branch(flag, variant):
+    detect = tokenization._bailing_variant
+    assert detect(_bailing_v3_template().replace("preserved_thinking", flag)) == variant
+    assert detect(f"{flag} = true") is None
+    assert detect(f"enable_thinking {flag} or other") is None
+    assert detect("preserve_thinking is undefined or preserve_thinking is true") is None

@@ -80,9 +80,40 @@ file when recovering and make it readable by all roles.
 
 The controller verifies the source snapshot and durable storage before starting the
 training entrypoint. Configuration and dependencies follow normal AReaL initialization.
-Arena and Slurm cleanup remain scoped to this trial. Native SGLang logs rotate under the
-trial's `native/` log directory. Existing NUMA settings in `train.yaml` are preserved,
-including `SGLANG_NUMA_BIND_V2=0`.
+The controller records its resolved Arena Stream IDs before starting workers. Cleanup
+uses that record and the model aliases registered in this trial's rollout log. Arena and
+Slurm cleanup are attempted independently. Native SGLang logs rotate under the trial's
+`native/` log directory. Existing NUMA settings in `train.yaml` are preserved, including
+`SGLANG_NUMA_BIND_V2=0`.
+
+## Turn and token efficiency profile
+
+Set `QWEN_TRAIN_CONFIG=train_efficiency.yaml` in the site profile to enable continuous
+efficiency rewards. The profile inherits the model and launcher settings from
+`train.yaml`. It centers the resulting rewards once in the actor, uses the weighted
+minimum of the turn and response-token factors, and keeps token-mean policy loss and
+turn-based GAE.
+
+Replace `your-stream-id` in the efficiency profile with a Stream configured for Session
+Gateway and raw continuous rewards. Keep the Stream's evaluation threshold and the
+efficiency reward threshold independent. The profile inherits the base configuration
+with PRM disabled. For Arena sessions using final-response validation, enable process
+rewards by setting `rollout.agent.prm.enabled: true` and configuring a scorer under
+`rollout.agent.prm.scorers`. The proxy assigns and validates the episode outcome before
+scoring process rewards.
+
+See the efficiency configuration guide for single-cost examples and the combined factor
+calculation. [English](../../rollout_efficiency.md) ·
+[中文](../../rollout_efficiency_zh.md)
+
+## Native AIStudio bundle
+
+Copy [`arena_launch.sh`](arena_launch.sh) into the experiment bundle next to
+`preview.json`, `native_launch.py`, and the frozen `source/` checkout. Launch it by
+absolute path from each Pod. Set `QWEN_PYTHON` to the image's Python if it is not on
+`PATH`. The entrypoint launches from `source/` before connecting to Ray. Ray puts the
+driver's current directory ahead of `PYTHONPATH` in workers, so starting from the image
+checkout can shadow the frozen source.
 
 ## Recovery
 

@@ -40,13 +40,15 @@ def _input_data(student, teacher, rl_loss_weight, **overrides):
 
 def _loss_and_grad(student, input_data, **kwargs):
     logprobs = _tensor(student).requires_grad_()
-    with patch("areal.trainer.ppo.actor.stats_tracker", MagicMock()):
+    eps_clip_higher = kwargs.pop("eps_clip_higher", None)
+    tracker = kwargs.pop("tracker", None) or MagicMock()
+    with patch("areal.trainer.ppo.actor.stats_tracker", tracker):
         loss = grpo_loss_fn(
             logprobs=logprobs,
             entropy=torch.zeros_like(logprobs),
             input_data=input_data,
             eps_clip=0.2,
-            eps_clip_higher=None,
+            eps_clip_higher=eps_clip_higher,
             c_clip=None,
             **kwargs,
         )
@@ -189,3 +191,34 @@ def test_pure_distillation_decoupled_without_rejection_retains_bounded_behavior_
     assert grad[0, 0] == 0
     # Token 1 has in-band behavior ratio e^0.1 rather than collapsing to ratio 1.
     assert grad[0, 1] == pytest.approx(-DISTILL * math.exp(0.1) * (-2.0 - -1.0) / 2)
+
+
+@pytest.mark.parametrize(
+    "rl_weight,kwargs",
+    [
+        (1.0, {}),
+        (0.0, {}),
+        (0.0, {"use_sapo_loss": True}),
+        (0.0, {"use_cispo_loss": True, "eps_clip_higher": 0.28}),
+    ],
+)
+def test_distillation_ignores_nonfinite_masked_teacher_logp(rl_weight, kwargs):
+    """Non-finite teacher_logp on masked tokens must not produce NaN loss or grad."""
+    loss_mask = torch.tensor([[False, True, False, True]])
+    teacher = [[float("-inf"), -4.0, float("nan"), -1.0]]
+    tracker = MagicMock()
+    loss, grad = _loss_and_grad(
+        STUDENT,
+        _input_data(STUDENT, teacher, rl_weight, loss_mask=loss_mask),
+        tracker=tracker,
+        **dict(kwargs),
+    )
+    assert torch.isfinite(loss)
+    assert torch.isfinite(grad).all()
+    assert grad[0, 0] == 0 and grad[0, 2] == 0
+    rkl_stat = next(
+        c.kwargs["rkl_loss"]
+        for c in tracker.stat.call_args_list
+        if "rkl_loss" in c.kwargs
+    )
+    assert torch.isfinite(rkl_stat).all()

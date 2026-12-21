@@ -354,6 +354,18 @@ than silently classifying invalid comparisons as zero. Masked padding does not
 contribute to this fraction or contaminate the tails. `kl_k3_overflow_fraction` reports
 finite-input gaps whose `expm1` exceeds float64.
 
+With IcePop masking, compare the following token means under `ppo_actor/update/`. Both
+columns use the same forward pass. The first includes tokens eligible for rejection
+after any policy-version and M2 filtering. The second counts only retained tokens.
+
+| Log probabilities compared                    | Before IcePop                   | After IcePop                           |
+| --------------------------------------------- | ------------------------------- | -------------------------------------- |
+| Current actor and old policy                  | `logp_abs_diff/avg`             | `logp_abs_diff_masked/avg`             |
+| Proximal and behavior policies used by IcePop | `prox_behave_logp_abs_diff/avg` | `prox_behave_logp_abs_diff_masked/avg` |
+
+If every eligible token is rejected, the post-filter metrics have no sample for that
+step.
+
 `ppo_actor/advantage_{positive,negative,zero}_fraction` uses the shaped input advantages
 and batch loss mask **before M2/rejection filtering**. It measures token occupancy, not
 task success or gradient signs. GSPO can further aggregate advantages by sequence inside

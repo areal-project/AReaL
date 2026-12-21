@@ -8,6 +8,7 @@ from functools import partial
 from typing import Any
 
 import torch
+import torch.distributed as dist
 
 from areal.api.cli_args import AdvantageFunctionConfig, PPOActorConfig
 from areal.trainer.ppo.advantage_algorithms import (
@@ -22,6 +23,7 @@ from areal.trainer.ppo.advantage_algorithms import (
 )
 from areal.trainer.ppo.lambda_fn import resolve_gae_lambda_fn
 from areal.trainer.ppo.stats import log_train_inference_stats
+from areal.trainer.ppo.turn_utils import align_turn_ids
 from areal.utils.data import (
     KLEstimator,
     Normalization,
@@ -41,6 +43,7 @@ class AdvantageInputs:
     meta: TrajBatchMeta | None = None
     process_implementation: str = "additive"
     process_kwargs: Mapping[str, Any] = field(default_factory=dict)
+    reduce_group: dist.ProcessGroup | None = None
 
 
 @dataclass(frozen=True)
@@ -311,17 +314,21 @@ class AdvantagePipeline:
         unpenalized_rewards = None
         # Reward Penalty on length
         if self.config.overlong_reward_penalty:
+            task_rewards = data["rewards"]
             if (
                 self.reward_norm
                 and meta is not None
                 and meta.rollout_groups is not None
             ):
-                unpenalized_rewards = data["rewards"].clone()
+                unpenalized_rewards = task_rewards
             overlong_tokens = self.config.overlong_tokens
             overlong_penalty_factor = self.config.overlong_penalty_factor
 
             assert overlong_tokens is not None
             assert overlong_penalty_factor is not None
+            # The penalty updates its input in place. Keep the raw scores
+            # available to reward normalization and actor diagnostics.
+            data["rewards"] = task_rewards.clone()
             data = reward_overlong_penalty(
                 data,
                 overlong_tokens=overlong_tokens,
@@ -366,12 +373,17 @@ class AdvantagePipeline:
                     reward_bias=self.reward_bias,
                     reward_scaling=self.reward_scaling,
                     reward_clip=self.reward_clip,
+                    reduce_group=inputs.reduce_group,
                     unpenalized_rewards=unpenalized_rewards,
                     normalization_rewards=outcome.normalization_rewards,
                     require_shaped_references=self.outcome.func is not identity_outcome,
                 )
             else:
-                reward_score = self.reward_norm(reward_score, group_sizes=group_sizes)
+                reward_score = self.reward_norm(
+                    reward_score,
+                    reduce_group=inputs.reduce_group,
+                    group_sizes=group_sizes,
+                )
 
         token_loss_mask = data["loss_mask"].bool()
         # Preserve token provenance before converting to next-token loss alignment.
@@ -380,28 +392,29 @@ class AdvantagePipeline:
         data["input_token_loss_mask"] = token_loss_mask
         loss_mask = token_loss_mask.float()
         loss_mask = torch.roll(loss_mask, shifts=-1, dims=-1)
+        active_mask = loss_mask.bool()
 
         if "mopd_teacher_logp_sum" in data:
             # MOPD's correction is always relative to the immutable rollout
             # behavior policy, even when standard PPO recomputes its proximal
             # policy and overwrites ``logprobs`` below.
-            data["mopd_behavior_logprobs"] = (
-                torch.roll(data["logprobs"], shifts=-1, dims=-1) * loss_mask
+            data["mopd_behavior_logprobs"] = torch.where(
+                active_mask, torch.roll(data["logprobs"], shifts=-1, dims=-1), 0.0
             ).detach()
 
         # Align structural turn IDs to the same next-token prediction
         # convention used by loss_mask and log probabilities.
         turn_ids = data.get("turn_ids")
         if turn_ids is not None:
-            turn_ids = torch.roll(turn_ids, shifts=-1, dims=-1)
-            turn_ids[:, -1] = -1
+            turn_ids = align_turn_ids(turn_ids)
         # Apply the mask to log probabilities.
         if data.get("prox_logp") is not None:
             log_train_inference_stats(
                 data["prox_logp"],
                 torch.roll(data["logprobs"], shifts=-1, dims=-1),
-                loss_mask.bool(),
+                active_mask,
             )
+            data["prox_logp"] = torch.where(active_mask, data["prox_logp"], 0.0)
         if not self.config.use_decoupled_loss and self.config.recompute_logprob:
             # Overwrite logprobs produced by the inference engine
             prox_logp_value = data["prox_logp"]
@@ -412,34 +425,47 @@ class AdvantagePipeline:
                 )
             old_logp = data["logprobs"] = prox_logp_value
         else:
-            old_logp = torch.roll(data["logprobs"], shifts=-1, dims=-1)
+            old_logp = torch.where(
+                active_mask, torch.roll(data["logprobs"], shifts=-1, dims=-1), 0.0
+            )
             if not self.config.use_decoupled_loss:
                 # prox logp not available, use inferenced logp
                 data["prox_logp"] = old_logp
-        ref_logp = data.get("ref_logp")
-        if ref_logp is None:
-            ref_logp = torch.zeros_like(old_logp)
-        ref_logp *= loss_mask
-        old_logp *= loss_mask
 
         # Compute KL-regularized rewards.
         attn_mask = data["attention_mask"]
         seqlens = attn_mask.sum(-1).long()
         seq_truncated_mask = _get_truncated_mask(data, seqlens)
         data["is_truncated"] = seq_truncated_mask
-        rewards = -self.kl_ctl * self.kl_estimator(old_logp, ref_logp)
+        ref_logp = data.get("ref_logp")
+        if self.kl_ctl == 0:
+            # Preserve reference scores for the actor. Padding may contain
+            # non-finite sentinels, but active scores must still pass validation.
+            if ref_logp is not None:
+                data["ref_logp"] = torch.where(
+                    active_mask | torch.isfinite(ref_logp), ref_logp, 0.0
+                )
+            rewards = torch.zeros_like(old_logp, dtype=torch.float32)
+        else:
+            if ref_logp is None:
+                ref_logp = torch.zeros_like(old_logp)
+            else:
+                ref_logp = data["ref_logp"] = torch.where(active_mask, ref_logp, 0.0)
+            rewards = -self.kl_ctl * self.kl_estimator(old_logp, ref_logp)
         kl_rewards = rewards.clone()
         # KL rewards at the next token after eos is zero.
         rewards[batch_indices, seqlens - 1] = 0
         gae_kl_rewards = rewards.clone()
-        indices = torch.clip(seqlens - 2, min=0)
-        gae_outcome_rewards = torch.zeros_like(rewards)
+        # A rollout may end with observations after its last generated token.
+        positions = torch.arange(token_loss_mask.size(1), device=token_loss_mask.device)
+        last_token = torch.where(token_loss_mask, positions, 0).amax(dim=-1)
+        has_action = last_token > 0
         if self.mask_no_eos_with_zero:
-            gae_outcome_rewards[batch_indices, indices] = torch.where(
-                seq_truncated_mask, 0, reward_score
-            )
-        else:
-            gae_outcome_rewards[batch_indices, indices] = reward_score
+            has_action = has_action & ~seq_truncated_mask
+        gae_outcome_rewards = torch.zeros_like(rewards)
+        gae_outcome_rewards[batch_indices, (last_token - 1).clamp_min(0)] = torch.where(
+            has_action, reward_score, 0
+        )
 
         process_rewards = None
         token_advantages = None
@@ -493,6 +519,9 @@ class AdvantagePipeline:
         else:
             values = data["values"]
         bootstrap_values = values[batch_indices, seqlens - 1]
+        # A truncated trajectory whose graded reward is kept is already terminal;
+        # bootstrap from its final value only when truncation masked out the reward.
+        seq_bootstrap_mask = seq_truncated_mask & bool(self.mask_no_eos_with_zero)
         temporal_inputs = TemporalInputs(
             rewards=gae_outcome_rewards,
             kl_rewards=gae_kl_rewards,
@@ -500,7 +529,7 @@ class AdvantagePipeline:
             values=values,
             loss_mask=loss_mask,
             turn_ids=turn_ids,
-            seq_no_eos_mask=seq_truncated_mask,
+            seq_no_eos_mask=seq_bootstrap_mask,
             bootstrap_values=bootstrap_values,
             discount=self.discount,
             gae_lambda=self.gae_lambda_fn
@@ -523,6 +552,7 @@ class AdvantagePipeline:
             advantages = self.adv_norm(
                 advantages,
                 loss_mask,
+                reduce_group=inputs.reduce_group,
                 group_sizes=group_sizes,
                 group_member_counts=meta.logical_group_sizes
                 if meta is not None

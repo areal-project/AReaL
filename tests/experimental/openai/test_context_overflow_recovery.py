@@ -12,6 +12,7 @@ from examples.swe.arena_agent import ArenaStreamAgentWorkflow, _ArenaTaskWaitTim
 from examples.swe.arena_client import ArenaTaskFailedError, ArenaTaskResult
 from tests.test_swe_arena_abbreviated_receipt import _error as _runner_failure_error
 from tests.test_swe_arena_multi_stream import (
+    _core_execution_timeout_error,
     _core_review_failure_error,
     _core_tool_budget_failure_error,
 )
@@ -113,7 +114,8 @@ class _FakeProxyClient:
     async def __aexit__(self, exc_type, exc_val, exc_tb):
         return None
 
-    async def set_last_reward(self, reward: float):
+    async def set_last_reward(self, reward: float, *, final_task_reward: bool):
+        assert final_task_reward
         self.last_reward = reward
         self.interaction.reward = reward
 
@@ -123,16 +125,20 @@ class _FakeProxyClient:
     async def export_interactions(self, **kwargs):
         if self.interaction_count == 0:
             return {}
+        if kwargs.get("reset_task_reward"):
+            self.interaction.reward = 0.0
         return {"completion-1": self.interaction}
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "failure", ["invalid_tool_json", "context_limit", "tool_argument_budget"]
+    "failure",
+    ["invalid_tool_json", "context_limit", "tool_argument_budget", "agent_deadline"],
 )
 @pytest.mark.parametrize("proxy_system_error", [False, True])
+@pytest.mark.parametrize("export_style", ["individual", "concat"])
 async def test_tw_review_failure_recovers_zero_with_system_error_veto(
-    monkeypatch, failure, proxy_system_error
+    monkeypatch, failure, proxy_system_error, export_style
 ):
     """The actual Arena classifier exports model failures and rejects proxy faults."""
     monkeypatch.setenv("ARENA_OPENAPI_BASE", "https://arena.example")
@@ -154,8 +160,14 @@ async def test_tw_review_failure_recovers_zero_with_system_error_veto(
         econfig={"arena_streams": [{"name": "test", "stream_id": "stream"}]}
     )
     agent.persist_episode_result = AsyncMock()
-    error = _core_review_failure_error(failure, completed_turns=2)
-    workflow = OpenAIProxyWorkflow(mode="inline", agent=agent, export_style="concat")
+    error = (
+        _core_execution_timeout_error(completed_turns=2)
+        if failure == "agent_deadline"
+        else _core_review_failure_error(failure, completed_turns=2)
+    )
+    workflow = OpenAIProxyWorkflow(
+        mode="inline", agent=agent, export_style=export_style
+    )
     monkeypatch.setattr(workflow, "_run_agent", AsyncMock(side_effect=error))
     monkeypatch.setattr(workflow, "_grant_capacity", AsyncMock())
     workflow_context.set(WorkflowContext(task_id=22, sample_idx=3, group_size=12))
@@ -168,7 +180,13 @@ async def test_tw_review_failure_recovers_zero_with_system_error_veto(
         else:
             result = await workflow.arun_episode(None, {})
             assert result["completion-1"].reward == client.last_reward == 0.0
-            assert client.export_interactions.await_args.kwargs["episode_reward"] == 0.0
+            if export_style == "concat":
+                assert (
+                    client.export_interactions.await_args.kwargs["episode_reward"]
+                    == 0.0
+                )
+            else:
+                assert result["completion-1"].rollout_reward == 0.0
             agent.persist_episode_result.assert_awaited_once_with({}, 0.0)
     finally:
         workflow_context.set(WorkflowContext())
@@ -753,7 +771,8 @@ async def test_context_overflow_overrides_successful_agent_reward_with_zero(
         workflow_context.set(WorkflowContext())
 
     assert result == {"completion-1": fake_client.interaction}
-    assert fake_client.last_reward == 0.0
+    # Only the provisional reward selects the newest interaction.
+    assert fake_client.last_reward == 1.0
     assert fake_client.interaction.reward == 0.0
 
 

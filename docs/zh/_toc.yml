@@ -33,6 +33,7 @@ parts:
     - file: customization/dataset
     - file: customization/data_engineering
     - file: customization/agent
+    - file: customization/actor_losses
     - file: customization/advantage
   - caption: 算法
     chapters:
@@ -47,6 +48,7 @@ parts:
     chapters:
     - file: reference/checkpointing
     - file: reference/metrics_tracking
+    - file: reference/environment_variables
     - file: reference/moe_visualization
     - file: reference/alloc_mode
     - file: reference/lora

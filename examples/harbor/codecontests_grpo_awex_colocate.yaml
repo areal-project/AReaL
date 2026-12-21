@@ -1,0 +1,180 @@
+# Harbor GRPO recipe (single-node 8-GPU Qwen3-8B, Megatron + SGLang AWEX colocation).
+# Export HARBOR_TASKS_DIR and AREAL_PROXY_ADMIN_KEY before running.
+
+experiment_name: harbor-codecontests-grpo
+trial_name: qwen3_8b_awex_colocate
+seed: 42
+enable_offload: true
+total_train_epochs: 10
+total_train_steps: 30
+tokenizer_path: ${actor.path}
+
+workflow: areal.experimental.env.harbor.HarborBackend
+agent_name: terminus-2
+harbor_model: openai/default
+environment_type: docker
+trials_dir: ${cluster.fileroot}/harbor_trials
+override_timeout_sec: 600
+override_cpus: 1
+override_memory_mb: 2048
+delete_environment: true
+max_turns: 32
+agent_kwargs:
+  record_terminal_session: false
+
+cluster:
+  n_nodes: 1
+  n_gpus_per_node: 8
+  fileroot: ${oc.env:AREAL_FILEROOT,/tmp/areal/harbor}
+  name_resolve:
+    type: nfs
+    nfs_record_root: ${cluster.fileroot}/name_resolve
+
+scheduler:
+  type: local
+
+rollout:
+  backend: sglang:d8p1t1
+  experiment_name: ${experiment_name}
+  trial_name: ${trial_name}
+  fileroot: ${cluster.fileroot}
+  tokenizer_path: ${tokenizer_path}
+  max_concurrent_rollouts: 16
+  consumer_batch_size: ${train_dataset.batch_size}
+  max_head_offpolicyness: 0
+  scheduling_strategy:
+    type: colocation
+    target: actor
+    fork: true
+  # The forked rollout inherits the actor's environment; SGLang's memory saver
+  # refuses expandable segments.
+  scheduling_spec:
+    - env_vars:
+        PYTORCH_CUDA_ALLOC_CONF: expandable_segments:False
+  dump_to_file: true
+  agent:
+    agent_cls_path: ${workflow}
+    mode: inline
+    tool_call_parser: qwen
+    reasoning_parser: qwen3
+    export_style: individual
+    turn_discount: 1.0
+    chat_template_type: hf
+    engine_max_tokens: ${gconfig.max_tokens}
+    admin_api_key: ${oc.env:AREAL_PROXY_ADMIN_KEY}
+
+gconfig:
+  n_samples: 8
+  min_new_tokens: 1
+  max_new_tokens: 4096
+  max_tokens: 32768
+  greedy: false
+  temperature: 1.0
+  top_p: 1.0
+
+actor:
+  backend: megatron:d2p1t4
+  experiment_name: ${experiment_name}
+  trial_name: ${trial_name}
+  path: Qwen/Qwen3-8B
+  init_from_scratch: false
+  disable_dropout: true
+  gradient_checkpointing: true
+  dtype: bfloat16
+  mb_spec:
+    max_tokens_per_mb: 32768
+    packing_algorithm: ffd
+  optimizer:
+    type: adam
+    lr: 5.0e-6
+    weight_decay: 0.01
+    beta1: 0.9
+    beta2: 0.999
+    eps: 1.0e-8
+    lr_scheduler_type: constant
+    gradient_clipping: 1.0
+    warmup_steps_proportion: 0.0
+  reward_norm:
+    mean_level: group
+    std_level: group
+    group_size: ${gconfig.n_samples}
+  adv_norm:
+    mean_level: batch
+    std_level: batch
+  eps_clip: 0.2
+  temperature: ${gconfig.temperature}
+  reward_scaling: 1.0
+  reward_bias: 0.0
+  kl_ctl: 0.0
+  ppo_n_minibatches: 2
+  recompute_logprob: true
+  use_decoupled_loss: true
+  rejection_sampling:
+    level: token
+    action: mask
+    metric: ratio
+    upper: 5.0
+  weight_update_mode: awex
+  max_new_tokens: ${gconfig.max_new_tokens}
+  scheduling_spec:
+    - task_type: worker
+      port_count: 4
+      gpu: 1
+      cmd: python3 -m areal.infra.rpc.rpc_server
+      env_vars:
+        HARBOR_TASKS_DIR: ${oc.env:HARBOR_TASKS_DIR}
+        NCCL_DEBUG: WARN
+        PYTORCH_CUDA_ALLOC_CONF: expandable_segments:True
+        TMS_INIT_ENABLE: "0"
+        TMS_INIT_ENABLE_CPU_BACKUP: "0"
+
+sglang:
+  model_path: ${actor.path}
+  random_seed: ${seed}
+  skip_tokenizer_init: false
+  context_length: 32768
+  mem_fraction_static: 0.6
+  enable_memory_saver: true
+  dtype: ${actor.dtype}
+  log_level: warning
+  log_level_http: warning
+
+train_dataset:
+  batch_size: 16
+  shuffle: true
+  pin_memory: false
+  num_workers: 0
+  path: ${oc.env:HARBOR_TASKS_DIR}
+  type: rl
+  scheduling_spec: null
+  dataset_kwargs:
+    limit: 256
+
+saver:
+  experiment_name: ${experiment_name}
+  trial_name: ${trial_name}
+  fileroot: ${cluster.fileroot}
+
+recover:
+  experiment_name: ${experiment_name}
+  trial_name: ${trial_name}
+  fileroot: ${cluster.fileroot}
+  mode: disabled
+
+evaluator:
+  experiment_name: ${experiment_name}
+  trial_name: ${trial_name}
+  fileroot: ${cluster.fileroot}
+
+stats_logger:
+  experiment_name: ${experiment_name}
+  trial_name: ${trial_name}
+  fileroot: ${cluster.fileroot}
+  wandb:
+    mode: disabled
+
+perf_tracer:
+  experiment_name: ${experiment_name}
+  trial_name: ${trial_name}
+  fileroot: ${cluster.fileroot}
+  enabled: false

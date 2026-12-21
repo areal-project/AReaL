@@ -4,7 +4,11 @@ import json
 import subprocess
 import sys
 
+import pytest
+
 from areal.v2.data_engineering import load_snapshot
+
+pytestmark = pytest.mark.slow
 
 
 def test_module_entrypoint_runs_real_tir_recipe_and_exports_training_data(tmp_path):

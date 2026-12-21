@@ -335,6 +335,16 @@ logprob 所描述的分布。
 NaN，不将无效比较误报成零。 掩码之外的 padding 不参与此比例，也不会污染尾部指标。 `kl_k3_overflow_fraction` 记录有限输入差值经
 float64 `expm1` 后仍溢出的比例。
 
+开启 IcePop 掩码后，可以在 `ppo_actor/update/` 下对照同一次 forward 的两组 token 均值。 过滤前统计进入 IcePop 的
+token，已应用启用的策略版本掩码和 M2 掩码。过滤后只统计 IcePop 保留的 token。
+
+| 比较的 logp                                      | IcePop 过滤前                   | IcePop 过滤后                          |
+| ------------------------------------------------ | ------------------------------- | -------------------------------------- |
+| 当前 actor 与 old policy                         | `logp_abs_diff/avg`             | `logp_abs_diff_masked/avg`             |
+| IcePop 使用的 proximal policy 与 behavior policy | `prox_behave_logp_abs_diff/avg` | `prox_behave_logp_abs_diff_masked/avg` |
+
+如果该步所有有效 token 都被过滤，过滤后的指标在该步没有数据点。
+
 `ppo_actor/advantage_{positive,negative,zero}_fraction` 基于塑形后的输入 advantage 和 batch loss
 mask，统计位置在 **M2/rejection 过滤之前**。它表示 token 占比，不表示任务成功率或梯度符号。 GSPO 还可能在 loss 内对 advantage
 做序列聚合。

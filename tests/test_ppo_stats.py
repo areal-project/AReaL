@@ -3,7 +3,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 import torch
 
-from areal.api.cli_args import MOPDLossConfig, PPOActorConfig
+from areal.api.cli_args import MOPDLossConfig, PPOActorConfig, RejectionSamplingConfig
 from areal.trainer.ppo.actor import PPOActor, _infer_prompt_lens, grpo_loss_fn
 from areal.trainer.ppo.critic import ppo_loss_fn
 from areal.trainer.ppo.loss_reduction import (
@@ -54,6 +54,41 @@ def test_infer_token_denominator_falls_back_when_metadata_is_missing():
     assert n_tokens.shape == torch.Size([4])
     assert n_tokens.dtype == torch.bool
     assert torch.all(n_tokens)
+
+
+@pytest.mark.parametrize("upper", [2.0, 1.05])
+def test_actor_icepop_logs_logp_diff_on_retained_tokens(upper):
+    """Use different proximal and current logps to check both metric pairs."""
+    tracker = DistributedStatsTracker()
+    old = torch.full((1, 4), -4.0)
+    current = old + torch.tensor([[0.5, -1.0, 2.0, 3.0]])
+    inputs = {
+        "logprobs": old,
+        "prox_logp": old + torch.tensor([[0.25, 0.125, 1.0, 0.0]]),
+        "advantages": torch.ones_like(old),
+        "loss_mask": torch.tensor([[True, True, True, False]]),
+    }
+    with patch("areal.trainer.ppo.actor.stats_tracker", tracker):
+        grpo_loss_fn(
+            logprobs=current,
+            entropy=torch.zeros_like(old),
+            input_data=inputs,
+            eps_clip=0.2,
+            eps_clip_higher=None,
+            c_clip=None,
+            use_decoupled_loss=True,
+            rejection_sampling=RejectionSamplingConfig(upper=upper),
+        )
+
+    metrics = tracker.export()
+    assert metrics["logp_abs_diff/avg"] == pytest.approx(3.5 / 3)
+    assert metrics["prox_behave_logp_abs_diff/avg"] == pytest.approx(1.375 / 3)
+    if upper == 2.0:
+        assert metrics["logp_abs_diff_masked/avg"] == pytest.approx(0.75)
+        assert metrics["prox_behave_logp_abs_diff_masked/avg"] == pytest.approx(0.1875)
+    else:
+        assert "logp_abs_diff_masked/avg" not in metrics
+        assert "prox_behave_logp_abs_diff_masked/avg" not in metrics
 
 
 def test_grpo_loss_fn_uses_full_cu_seqlens_for_n_tokens():
@@ -233,7 +268,7 @@ def test_actor_objective_metric_matches_weighted_loss_across_microbatches(
             with (
                 patch("areal.trainer.ppo.actor.stats_tracker", tracker),
                 patch(
-                    "areal.trainer.ppo.actor._apply_m2po_masking",
+                    "areal.trainer.ppo.policy_loss._apply_m2po_masking",
                     return_value=retained[rows] if filtered else local_mask,
                 ),
             ):
@@ -313,7 +348,7 @@ def test_prompt_objective_metric_averages_optimizer_steps_equally(filtered):
         with (
             patch("areal.trainer.ppo.actor.stats_tracker", tracker),
             patch(
-                "areal.trainer.ppo.actor._apply_m2po_masking",
+                "areal.trainer.ppo.policy_loss._apply_m2po_masking",
                 return_value=retained[i : i + 1] if filtered else batch["loss_mask"],
             ),
         ):
