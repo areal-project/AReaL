@@ -25,7 +25,9 @@ def _gather_logprobs_entropy(
     logits: torch.Tensor, labels: torch.Tensor, temperature: float = 1.0
 ):
     log_probs = torch.nn.functional.log_softmax(logits.float() / temperature, dim=-1)
-    entropy = -torch.sum(log_probs.exp() * log_probs, dim=-1)
+    # Mask -inf log-probs (e.g., padded vocab entries) so 0 * (-inf) cannot yield NaN.
+    safe_log_probs = log_probs.masked_fill(torch.isneginf(log_probs), 0.0)
+    entropy = -torch.sum(log_probs.exp() * safe_log_probs, dim=-1)
     log_probs_labels = log_probs.gather(dim=-1, index=labels.unsqueeze(-1)).squeeze(-1)
     return log_probs_labels, entropy
 
@@ -293,19 +295,24 @@ class _VocabParallelLogProbsEntropy(torch.autograd.Function):
         predicted_logits[labels_mask] = 0.0
         dist.all_reduce(predicted_logits, op=dist.ReduceOp.SUM, group=tp_group)
 
-        # Step 5: For entropy - compute sum(softmax * logits).
-        # vecdot performs the multiply-reduce without materializing another
-        # [*, vocab/tp] tensor, which matters when profiling near memory limits.
-        sum_softmax_times_logits = torch.linalg.vecdot(
-            softmax, vocab_parallel_logits, dim=-1
+        # Step 5: For entropy - compute sum(softmax * (logits - max)).
+        # Reuse normalized_logits (no longer needed after Step 4) and use vecdot
+        # to avoid materializing another [*, vocab/tp] tensor near memory limits.
+        # Mask -inf entries (e.g., padded vocab entries) so 0 * (-inf) cannot yield NaN.
+        normalized_logits.masked_fill_(torch.isneginf(normalized_logits), 0.0)
+        sum_softmax_times_normalized = torch.linalg.vecdot(
+            softmax, normalized_logits, dim=-1
         ).unsqueeze(-1)
-        dist.all_reduce(sum_softmax_times_logits, op=dist.ReduceOp.SUM, group=tp_group)
+        dist.all_reduce(
+            sum_softmax_times_normalized, op=dist.ReduceOp.SUM, group=tp_group
+        )
+        sum_softmax_times_logits = sum_softmax_times_normalized + logits_max
 
         # Step 6: Compute final results
         log_sum_exp = sum_exp_logits.log()
         logprobs = predicted_logits - log_sum_exp.squeeze(-1)
-        # entropy = log(Z) - E[x] = (max + log(sum_exp)) - sum_softmax_times_logits
-        entropy = (logits_max + log_sum_exp - sum_softmax_times_logits).squeeze(-1)
+        # entropy = log(Z) - E[x] = log(sum_exp) - E[x - max]
+        entropy = (log_sum_exp - sum_softmax_times_normalized).squeeze(-1)
 
         # Compute log(Z) for backward (small tensor: [*, 1])
         # log(Z) = max + log(sum_exp)
