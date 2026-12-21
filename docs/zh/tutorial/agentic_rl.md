@@ -312,6 +312,11 @@ workflow = CamelRLVRWorkflow(
   `reward_mode` 设为 `dense`，并将 `rollout.agent.export_style` 设为
   `individual`，使每次模型回复都能获得各自的折扣回报。
 
+- **[Harbor](https://github.com/areal-project/AReaL/tree/main/examples/harbor)**
+  在沙箱中执行任务，由验证器根据工作区的最终状态评分。[单卡指南](https://github.com/areal-project/AReaL/blob/main/examples/harbor/ONE_GPU.md)
+  介绍如何检查 Qwen3.5-4B 的参数更新，以及如何使用独立的评估任务跟踪 Terminal-Bench 训练效果。八卡示例使用 CodeContests 和
+  AWEX。
+
 ## 底层原理
 
 有关 AReaL 智能体训练基础设施的详细解释，包括代理服务器架构、会话生命周期、token

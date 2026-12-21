@@ -1,0 +1,250 @@
+experiment_name: harbor-tbench1-grpo-qwen35-4b
+trial_name: trial0
+trials_dir: ${cluster.fileroot}/${experiment_name}/${trial_name}/harbor_trials
+
+seed: 1
+dynamic_bs: false
+enable_offload: false
+total_train_epochs: 20
+total_train_steps: 25
+tokenizer_path: ${actor.path}
+
+# Use the native Harbor backend with the Terminal-Bench agent and verifier.
+workflow: examples.harbor.tbench_backend.TerminalBenchBackend
+agent_name: camel-harbor-agent
+reward_key: all_passed
+require_tb1_split: true
+filter_mixed_rewards: true
+max_consecutive_rejections: 64
+max_consecutive_unusable_groups: 32
+max_collection_stall_seconds: 1800.0
+trial_timeout_sec: 600.0
+# Respect the task's CPU, memory and agent timeout in task.toml.
+override_timeout_sec: null
+override_cpus: null
+override_memory_mb: null
+agent_kwargs:
+  prompt_style: clean
+  max_total_tokens: 19000
+  max_iteration: 30
+  max_parse_errors: 3
+  command_timeout_sec: 60.0
+  request_timeout_sec: 300.0
+  non_think_mode: true
+  machine: x86_64
+verifier_kwargs:
+  parser_name: pytest
+  encourage_completion_reward: false
+
+cluster:
+  n_nodes: 1
+  n_gpus_per_node: 1
+  fileroot: ${oc.env:AREAL_FILEROOT,/tmp/areal/experiments}
+  name_resolve:
+    type: nfs
+    nfs_record_root: ${cluster.fileroot}/name_resolve
+
+scheduler:
+  type: local
+
+gconfig:
+  # 4 accepted groups x 8 requested samples = 32 slots per update (matches TVCache batch scale
+  # and boosts mixed-outcome hit rate under dynamic filtering on 1x H100).
+  n_samples: 8
+  min_new_tokens: 0
+  max_new_tokens: 4096
+  max_tokens: 20480
+  greedy: false
+  temperature: 1.0
+  top_p: 1.0
+
+eval_gconfig:
+  # Fixed held-out evaluation with 3 repeats per task to measure pass@1 +/- SE
+  # at update 0 and periodically throughout training (mirrors TMin eval protocol).
+  n_samples: 3
+  min_new_tokens: 0
+  max_new_tokens: 4096
+  max_tokens: 20480
+  greedy: false
+  temperature: 1.0
+  top_p: 1.0
+
+rollout:
+  # Static GPU 0 sharing via default separation + enable_offload=false.
+  backend: "sglang:d1p1t1"
+  experiment_name: ${experiment_name}
+  trial_name: ${trial_name}
+  fileroot: ${cluster.fileroot}
+  tokenizer_path: ${tokenizer_path}
+  max_concurrent_rollouts: 8
+  queue_size: null
+  consumer_batch_size: ${train_dataset.batch_size}
+  max_head_offpolicyness: 0
+  enable_rollout_tracing: true
+  scheduling_spec:
+    - task_type: worker
+      port_count: 2
+      gpu: 1
+      cpu: 4
+      mem: 32
+      cmd: python3 -m areal.infra.rpc.rpc_server
+  dump_to_file: true
+  request_timeout: 3600.0
+  agent:
+    agent_cls_path: ${workflow}
+    admin_api_key: ${oc.env:AREAL_PROXY_ADMIN_KEY}
+    mode: inline
+    tool_call_parser: qwen3_coder
+    reasoning_parser: qwen3
+    chat_template_type: concat
+    chat_template_kwargs:
+      enable_thinking: false
+    engine_max_tokens: ${gconfig.max_tokens}
+    export_style: concat
+    turn_discount: 1.0
+    drop_retry_orphans: true
+    session_timeout_seconds: 3600
+
+actor:
+  # Literature-aligned Dr. GRPO + DAPO Clip-Higher settings for Qwen/Qwen3.5-4B:
+  # - lr=1.0e-6, weight_decay=0.01 (Zhu et al. & TMin Table 4)
+  # - Explicit warmup_steps=5 (avoids total_train_epochs * steps_per_epoch warmup inflation)
+  # - DAPO Clip-Higher (0.2 / 0.28) + token rejection sampling [0.5, 5.0]
+  # - Dr. GRPO group mean-only centering (std_level=null, adv_norm=null)
+  # - PyTorch FSDP2 CPU param offload + per-layer FP32 Adam streaming fits
+  #   cleanly alongside SGLang on 1x 80 GB GPU with enable_offload=false.
+  backend: "fsdp:d1p1t1"
+  experiment_name: ${experiment_name}
+  trial_name: ${trial_name}
+  path: ${oc.env:HARBOR_MODEL_PATH,Qwen/Qwen3.5-4B}
+  init_from_scratch: false
+  disable_dropout: true
+  gradient_checkpointing: true
+  dtype: bfloat16
+  optimizer_dtype: float32
+  fsdp:
+    offload_params: true
+    per_layer_optim_step: true
+    optim_step_prefetch_layers: 1
+    memory_efficient_load: true
+  mb_spec:
+    max_tokens_per_mb: 20480
+  optimizer:
+    type: adam
+    lr: 1.0e-6
+    weight_decay: 0.01
+    beta1: 0.9
+    beta2: 0.95
+    eps: 1e-8
+    lr_scheduler_type: constant
+    gradient_clipping: 1.0
+    warmup_steps: 5
+  eps_clip: 0.2
+  eps_clip_higher: 0.28
+  temperature: ${gconfig.temperature}
+  reward_scaling: 1.0
+  reward_bias: 0.0
+  kl_ctl: 0.0
+  ppo_n_minibatches: 1
+  recompute_logprob: true
+  use_decoupled_loss: true
+  rejection_sampling:
+    level: token
+    action: mask
+    metric: ratio
+    upper: 5.0
+    lower: 0.5
+  reward_norm:
+    mean_level: group
+    std_level: null
+    group_size: ${gconfig.n_samples}
+    eps: 1.0e-5
+  adv_norm:
+    mean_level: null
+    std_level: null
+  weight_update_mode: disk
+  max_new_tokens: ${gconfig.max_new_tokens}
+  scheduling_spec:
+    - task_type: worker
+      port_count: 2
+      gpu: 1
+      cpu: 4
+      mem: 128
+      env_vars:
+        PYTORCH_CUDA_ALLOC_CONF: expandable_segments:True
+      cmd: python3 -m areal.infra.rpc.rpc_server
+
+sglang:
+  model_path: ${actor.path}
+  random_seed: ${seed}
+  skip_tokenizer_init: true
+  dtype: ${actor.dtype}
+  attention_backend: null
+  max_running_requests: null
+  context_length: 24576
+  mem_fraction_static: 0.25
+  enable_memory_saver: false
+  disable_radix_cache: false
+
+train_dataset:
+  batch_size: 4
+  shuffle: true
+  pin_memory: true
+  num_workers: 0
+  path: ${oc.env:HARBOR_TASKS_DIR}
+  scheduling_spec: null
+  type: rl
+  max_length: 1024
+
+valid_dataset:
+  batch_size: 10
+  shuffle: false
+  pin_memory: true
+  num_workers: 0
+  path: ${oc.env:HARBOR_EVAL_TASKS_DIR}
+  scheduling_spec: null
+  drop_last: false
+  type: rl
+
+saver:
+  experiment_name: ${experiment_name}
+  trial_name: ${trial_name}
+  fileroot: ${cluster.fileroot}
+  freq_epochs: null
+  freq_steps: 5
+  freq_secs: null
+
+recover:
+  mode: disabled
+  experiment_name: ${experiment_name}
+  trial_name: ${trial_name}
+  fileroot: ${cluster.fileroot}
+  freq_epochs: 1
+  freq_steps: null
+  freq_secs: 3600
+
+evaluator:
+  experiment_name: ${experiment_name}
+  trial_name: ${trial_name}
+  fileroot: ${cluster.fileroot}
+  eval_before_train: true
+  freq_epochs: null
+  freq_steps: 5
+  freq_secs: null
+
+stats_logger:
+  experiment_name: ${experiment_name}
+  trial_name: ${trial_name}
+  fileroot: ${cluster.fileroot}
+  wandb:
+    mode: disabled
+
+perf_tracer:
+  enabled: true
+  experiment_name: ${experiment_name}
+  trial_name: ${trial_name}
+  fileroot: ${cluster.fileroot}
+  save_interval: 1
+  session_tracer:
+    enabled: true
+    flush_threshold: 1

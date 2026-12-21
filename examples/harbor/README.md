@@ -4,7 +4,13 @@ Train agents on [Harbor](https://github.com/harbor-framework/harbor) tasks
 (CodeContests, Terminal-Bench 2.0, SWE-bench Verified, etc.) through AReaL's unified
 `EnvBackend` protocol (`areal.experimental.env.harbor:HarborBackend`).
 
-## Setup
+For Qwen3.5-4B on a single 80 GB GPU, follow the [one-GPU guide](ONE_GPU.md). It
+includes a Terminus-2 baseline, a mixed-reward update check, a zero-reward control and a
+25-update Terminal-Bench 1.0 run with held-out evaluation. Use the guide's isolated
+runtime instructions for that path. The [H100 results](ONE_GPU.md#h100-results) include
+the held-out curve and the training audit failure.
+
+## Setup for the eight-GPU example
 
 Install `harbor` into your AReaL training environment:
 

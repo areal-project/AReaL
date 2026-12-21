@@ -349,6 +349,12 @@ frameworks and SDKs:
   `reward_mode` to `dense` and `rollout.agent.export_style` to `individual` so each
   completion receives its own discounted return.
 
+- **[Harbor](https://github.com/areal-project/AReaL/tree/main/examples/harbor)** runs
+  agents in sandboxed tasks graded by a workspace verifier. The
+  [one-GPU guide](https://github.com/areal-project/AReaL/blob/main/examples/harbor/ONE_GPU.md)
+  covers a Qwen3.5-4B update check and a Terminal-Bench training run with separate
+  evaluation tasks. The eight-GPU recipe uses CodeContests and AWEX.
+
 ## Online Mode
 
 For scenarios where the agent code runs _outside_ of AReaL (e.g., external agent
