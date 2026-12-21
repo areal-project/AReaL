@@ -15,7 +15,7 @@ from areal.trainer.ppo.policy_loss import (
 )
 from areal.utils import stats_tracker
 from areal.utils.constants import PROX_LOGP_METHOD_RECOMPUTE, ProxLogpMethod
-from areal.utils.functional.functional import apply_rejection_sampling
+from areal.utils.functional.functional import compute_rejection_mask
 from areal.utils.stats_tracker import ReduceType
 
 
@@ -155,13 +155,13 @@ def _rejection_mask(
         versions=batch.get("versions"),
         current_version=batch.get("current_version"),
     )
-    return apply_rejection_sampling(
+    return compute_rejection_mask(
         proximal_logprobs=prox,
         old_logprobs=old_logp,
         loss_mask=mask,
         cu_seqlens=batch.get("cu_seqlens"),
         config=rejection_sampling,
-    ).loss_mask
+    )
 
 
 def reference_kl_loss(
