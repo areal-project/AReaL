@@ -688,7 +688,9 @@ class AwexSGLangAdapter(AwexInferenceAdapter):
             from areal.engine.awex.ling32 import validate_rollout_precision
 
             validate_rollout_precision(
-                local_raw["params_meta"], self._scheduler.server_args.model_path
+                local_raw["params_meta"],
+                self._scheduler.server_args.model_path,
+                fp8_end=getattr(self._get_model(), "ling_fp8_end", None),
             )
         instance_world = self._legacy_instance_world_size or 1
         if instance_world > 1:
@@ -1257,6 +1259,10 @@ class AwexSGLangAdapter(AwexInferenceAdapter):
         if self._qwen4_frozen_contract is not None:
             infer_conf["qwen4_exp_frozen_contract"] = (
                 self._qwen4_frozen_contract.to_dict()
+            )
+        if self._get_model_arch_name() == ling32.ARCH:
+            infer_conf["ling_fp8_end"] = getattr(
+                self._get_model(), "ling_fp8_end", None
             )
         self._legacy_infer_conf = infer_conf
         if transfer_rank == 0:

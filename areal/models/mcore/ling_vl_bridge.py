@@ -354,12 +354,14 @@ class LingVLBridge(BailingV3Bridge):
             if name.endswith(".weight_scale_inv")
         }
 
-    def quantize_hf_weights(self, names, tensors):
+    def quantize_hf_weights(self, names, tensors, *, fp8_names=None):
         from areal.engine.megatron_utils.fp8.kernels import blockwise_cast_to_fp8_triton
 
+        if fp8_names is None:
+            fp8_names = self._fp8_weight_names
         result = []
         for name, tensor in zip(names, tensors, strict=True):
-            if name in self._fp8_weight_names:
+            if name in fp8_names:
                 weight, scale = blockwise_cast_to_fp8_triton(
                     tensor.contiguous(),
                     self.vl_config.quantization_config["weight_block_size"],

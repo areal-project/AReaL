@@ -6,6 +6,8 @@ import re
 
 import torch
 
+from areal.engine.ling32_precision import fp8_expert
+
 ARCH = "BailingMoeV3VLForConditionalGeneration"
 
 
@@ -172,6 +174,12 @@ def register(*, engine=None, infer_tp: int = 1):
                 self.train_tp = rank_info.tp_size
                 self.expert_tp = rank_info.ep_tp_size
                 self.bridge = bridge
+                self.fp8_names = None
+                end = infer_conf.get("ling_fp8_end")
+                if end is not None:
+                    self.fp8_names = {
+                        n for n in bridge._fp8_weight_names if fp8_expert(n, end)
+                    }
                 self.maps = maps
                 self.tp = infer_conf["infer_atten_tp_size"]
 
@@ -180,6 +188,7 @@ def register(*, engine=None, infer_tp: int = 1):
 
 
 class ActorConverter:
+    fp8_names = None
     tp = 1
     train_tp = 1
     expert_tp = 1
@@ -210,9 +219,18 @@ class ActorConverter:
                 tensors = _gather_components(
                     tensors, size, routed=routed, axis=_tensor_axis(key)
                 )
-            if key in self.bridge._fp8_weight_names:
+            if key in (
+                self.bridge._fp8_weight_names
+                if self.fp8_names is None
+                else self.fp8_names
+            ):
                 return self._pack_expert(names, tensors, published)
-        names, tensors = self.bridge.quantize_hf_weights(names, tensors)
+        if self.fp8_names is None:
+            names, tensors = self.bridge.quantize_hf_weights(names, tensors)
+        else:
+            names, tensors = self.bridge.quantize_hf_weights(
+                names, tensors, fp8_names=self.fp8_names
+            )
         result = []
         for key, tensor in zip(names, tensors, strict=True):
             if key.endswith(
@@ -290,6 +308,14 @@ class RolloutConverter:
             prefix, raw = name.split(".experts.")
             proj = "gate_up_proj" if raw.startswith("w13") else "down_proj"
             suffix = "weight_scale_inv" if raw.endswith("_scale_inv") else "weight"
+            if raw == "w13_weight" and parameter.dtype == torch.bfloat16:
+                return [
+                    (f"{prefix}.experts.{i}.{part}_proj.weight", value)
+                    for i, row in enumerate(parameter.unbind())
+                    for part, value in zip(
+                        ("gate", "up"), row.chunk(2, dim=0), strict=True
+                    )
+                ]
             return [
                 (
                     f"{prefix}.experts.{i}.{proj}.{suffix}"
@@ -379,7 +405,7 @@ def packed_fp8_receiver(model):
     return Qwen35FP8Receiver(model, names) if names else None
 
 
-def validate_rollout_precision(parameters, model_path):
+def validate_rollout_precision(parameters, model_path, *, fp8_end=None):
     """Check actual TP-local storage against a routed-only FP8 checkpoint."""
     import json
     from pathlib import Path
@@ -387,12 +413,16 @@ def validate_rollout_precision(parameters, model_path):
     index = Path(model_path) / "model.safetensors.index.json"
     weights = json.loads(index.read_text())["weight_map"]
     scales = [name for name in weights if name.endswith(".weight_scale_inv")]
-    if not scales or any(".experts." not in name for name in scales):
+    if fp8_end is None and (
+        not scales or any(".experts." not in name for name in scales)
+    ):
         return
     for param in parameters:
         name = param["name"]
         should_be_fp8 = ".experts." in name and name.endswith(".weight")
         dtype = str(param["dtype"]).removeprefix("torch.")
+        if fp8_end is not None:
+            should_be_fp8 = should_be_fp8 and fp8_expert(name, fp8_end)
         if (should_be_fp8 and dtype != "float8_e4m3fn") or (
             not should_be_fp8 and dtype.startswith("float8")
         ):
