@@ -2,6 +2,7 @@
 
 import json
 
+import pytest
 from transformers import AutoConfig, PretrainedConfig
 
 from areal.utils.hf_utils import finalize_hf_export, save_hf_config
@@ -82,3 +83,45 @@ def test_finalize_hf_export_snapshots_same_directory_config(tmp_path):
         saved_config = json.load(f)
     assert saved_config["model_type"] == "runtime_only"
     assert saved_config["torch_dtype"] == "bfloat16"
+
+
+@pytest.mark.parametrize(
+    "model_type,source_indexes,has_deepstack,expected",
+    [
+        ("bailing_moe_v3_vl", None, False, []),
+        ("bailing_moe_v3_vl", [8, 16, 24], False, []),
+        ("bailing_moe_v3_vl", [8, 16, 24], True, [8, 16, 24]),
+        ("bailing_moe_v3_vl", None, None, []),
+        ("bailing_moe_v3_vl", [8, 16, 24], None, [8, 16, 24]),
+        ("qwen3_vl", None, False, [8, 16, 24]),
+    ],
+)
+def test_export_deepstack_indexes(
+    tmp_path, model_type, source_indexes, has_deepstack, expected
+):
+    # Ling's remote config inherits Qwen's default even when the source omits it.
+    config = RuntimeModelTypeConfig(
+        vision_config={"deepstack_visual_indexes": [8, 16, 24], "hidden_size": 128}
+    )
+    config.model_type = model_type
+    source_vision = {"hidden_size": 128}
+    if source_indexes is not None:
+        source_vision["deepstack_visual_indexes"] = source_indexes
+    if has_deepstack is not None:
+        weights = {"model.visual.merger.norm.weight": "vision.safetensors"}
+        if has_deepstack:
+            for i in range(3):
+                for param in ("weight", "bias"):
+                    weights[f"model.visual.deepstack_merger_list.{i}.norm.{param}"] = (
+                        "vision.safetensors"
+                    )
+        (tmp_path / "model.safetensors.index.json").write_text(
+            json.dumps({"weight_map": weights})
+        )
+
+    finalize_hf_export(config, tmp_path, source_config={"vision_config": source_vision})
+
+    saved = json.loads((tmp_path / "config.json").read_text())
+    assert saved["vision_config"]["deepstack_visual_indexes"] == expected
+    assert saved["vision_config"]["hidden_size"] == 128
+    assert config.vision_config["deepstack_visual_indexes"] == [8, 16, 24]

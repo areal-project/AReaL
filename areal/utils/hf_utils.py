@@ -74,6 +74,24 @@ def copy_hf_model_assets(
             )
 
 
+def _bailing_has_deepstack(
+    directory: Path, source_config: Mapping[str, Any]
+) -> bool | None:
+    """Prefer exported tensors over defaults inherited from Qwen's vision config."""
+    index = directory / "model.safetensors.index.json"
+    if index.is_file():
+        with index.open() as f:
+            weights = json.load(f)["weight_map"]
+        if any(name.startswith(("model.visual.", "visual.")) for name in weights):
+            return any(".deepstack_merger_list." in name for name in weights)
+
+    # Config-only exports may have neither an index nor a local source snapshot.
+    vision = source_config.get("vision_config")
+    if isinstance(vision, Mapping):
+        return bool(vision.get("deepstack_visual_indexes"))
+    return None
+
+
 def save_hf_config(
     config: transformers.PretrainedConfig,
     save_directory: str | os.PathLike[str],
@@ -121,6 +139,17 @@ def save_hf_config(
     if "torch_dtype" not in saved_config and "torch_dtype" in source_config:
         saved_config["torch_dtype"] = source_config["torch_dtype"]
         patched_fields.append(f"torch_dtype={source_config['torch_dtype']}")
+
+    vision = saved_config.get("vision_config")
+    if (
+        expected_model_type == "bailing_moe_v3_vl"
+        and isinstance(vision, dict)
+        and vision.get("deepstack_visual_indexes") != []
+        and _bailing_has_deepstack(saved_config_path.parent, source_config) is False
+    ):
+        # Omitting this field would re-enable [8, 16, 24] on reload.
+        vision["deepstack_visual_indexes"] = []
+        patched_fields.append("vision_config.deepstack_visual_indexes=[]")
 
     if patched_fields:
         with tempfile.NamedTemporaryFile(
