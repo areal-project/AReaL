@@ -26,6 +26,7 @@ def prepare_microbatches_for_sequence_layout(
     pad_to_maximum: bool,
     seq_align_to: int,
     pack_align_to: int | None = None,
+    preferred_pack_align_to: int | None = None,
 ) -> MicroBatchList:
     """Apply padding that remains inert in the model's input layout.
 
@@ -46,6 +47,7 @@ def prepare_microbatches_for_sequence_layout(
         pad_value=0.0,
         seq_align_to=seq_align_to,
         pack_align_to=pack_align_to,
+        preferred_pack_align_to=preferred_pack_align_to,
     )
 
 

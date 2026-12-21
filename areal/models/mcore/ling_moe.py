@@ -75,7 +75,7 @@ class LingTopKRouter(TopKRouter):
         coeff = self.config.moe_z_loss_coeff
         if not coeff or not self.training or not torch.is_grad_enabled():
             return logits
-        if padding_mask is None or self.is_mtp_layer:
+        if padding_mask is None:
             return super().apply_z_loss(logits, padding_mask)
 
         count = _PACK_TOKENS.get()
@@ -92,11 +92,26 @@ class LingTopKRouter(TopKRouter):
         values = logits.logsumexp(dim=-1).square()
         numerator = values.masked_fill(padding_mask, 0).sum(dtype=torch.float32)
         contribution = numerator / count
+        metric_value = contribution * self.tp_cp_group.size()
+        if (
+            self.is_mtp_layer
+            and self.config.mtp_use_repeated_layer
+            and self.config.mtp_num_layers is not None
+        ):
+            metric_value = metric_value / self.config.mtp_num_layers
+        num_layers = self.config.num_layers
+        if self.config.mtp_num_layers is not None:
+            num_layers += self.config.mtp_num_layers
+        layer_number = (
+            self.layer_number + self.config.num_layers
+            if self.is_mtp_layer
+            else self.layer_number
+        )
         get_moe_metrics_tracker().record(
             "z_loss",
-            contribution.detach() * self.tp_cp_group.size(),
-            self.layer_number,
-            self.config.num_layers + (self.config.mtp_num_layers or 0),
+            metric_value.detach(),
+            layer_number,
+            num_layers,
             avg_group=self.tp_dp_cp_group,
         )
         # In per-token mode finalize_model_grads divides the accumulated

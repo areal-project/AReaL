@@ -4219,17 +4219,24 @@ class MegatronEngine(TrainEngine):
                 self.config.mb_spec,
                 alignment,
             )
+            ling_sft = (
+                self.bridge_cls == "mbridge"
+                and self.hf_config.model_type == "bailing_moe_v3_vl"
+            )
             pack_alignment = alignment
+            preferred_pack_alignment = None
             if (
                 self.enable_fp8
                 and self.fp8_config.recipe == "blockwise"
                 and not self.fp8_config.only_routed_experts_fp8
             ):
-                pack_alignment = (
-                    16
-                    * self.parallel_strategy.context_parallel_size
-                    * self.parallel_strategy.tensor_parallel_size
-                )
+                tp = self.parallel_strategy.tensor_parallel_size
+                shards = tp * self.parallel_strategy.context_parallel_size
+                pack_alignment = 16 * shards
+                if ling_sft and tp > 1 and self.tf_config.sequence_parallel:
+                    # TE blockwise FP8 all-gather needs 128 rows per SP rank.
+                    # Decide per pack so a partial final block never drops a row.
+                    preferred_pack_alignment = 128 * shards
             if self.config.mb_spec.max_tokens_per_mb % pack_alignment:
                 raise ValueError(
                     f"Packed SFT token budget must be divisible by {pack_alignment}"
@@ -4240,13 +4247,11 @@ class MegatronEngine(TrainEngine):
                 False,
                 alignment,
                 pack_align_to=pack_alignment,
+                preferred_pack_align_to=preferred_pack_alignment,
             )
             for batch, rows in zip(batches.padded_mbs, groups, strict=True):
                 batch["sft_pack_indices"] = rows
-            if (
-                self.bridge_cls == "mbridge"
-                and self.hf_config.model_type == "bailing_moe_v3_vl"
-            ):
+            if ling_sft:
                 from areal.models.mcore.ling_moe import prepare_ling_padding
 
                 for item in batches:

@@ -147,3 +147,40 @@ def test_implicit_epoch_size_matches_explicit_across_wraparound(tmp_path):
         assert implicit.packs == explicit.packs
     with pytest.raises(ValueError, match="positive"):
         PackIndexDataset(str(tmp_path), 8, 4, 3, batches_per_epoch=0, **opts)
+
+
+def test_preferred_fp8_alignment_respects_short_packs_and_budget(tmp_path):
+    # TP8 CP1. The extra tail fits on the first pack. The second crosses
+    # the budget after row alignment, and the third would grow by 33%.
+    lengths = [5001, 5095, 131065, 131079, 2276, 1024]
+    rows = [[i + 1] * n for i, n in enumerate(lengths)]
+    Dataset.from_dict(
+        dict(input_ids=rows, loss_mask=[[0] + [1] * (n - 1) for n in lengths])
+    ).save_to_disk(str(tmp_path))
+    batch = dict(
+        sft_pack_indices=torch.tensor([[0, 1], [2, 3], [4, 0], [5, 0]]),
+        attention_mask=torch.tensor([[1, 1], [1, 1], [1, 0], [1, 0]]),
+    )
+    batches, groups = packed_sft_microbatches(
+        batch, str(tmp_path), SimpleNamespace(max_tokens_per_mb=262400), 16
+    )
+    align_mb_list_sequences(
+        batches, seq_align_to=16, pack_align_to=128, preferred_pack_align_to=1024
+    )
+    assert batches.padded_to_lengths == [10240, 262272, 2304, 1024]
+    assert groups == [[0, 1], [2, 3], [4], [5]]
+    for item in batches:
+        cu = item.padded_mb["cu_seqlens"]
+        assert cu.numel() == item.old_cu_seqlens.numel()
+        assert (cu.diff() % 16 == 0).all()
+        for key in ("input_ids", "loss_mask", "input_token_loss_mask"):
+            for a, b, x, y in zip(
+                cu[:-1],
+                cu[1:],
+                item.old_cu_seqlens[:-1],
+                item.old_cu_seqlens[1:],
+                strict=True,
+            ):
+                actual = item.padded_mb[key][a:b]
+                assert torch.equal(actual[: y - x], item.orig_mb[key][x:y])
+                assert not actual[y - x :].any()
