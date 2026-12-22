@@ -10,8 +10,11 @@ tokenizer.
 
 - Prepare the AReaL SGLang environment with Ray, Megatron Bridge, Transformer Engine,
   FlashInfer, the pip `flash-attn-4` package and the OpenAI math workflow dependencies.
-  The reference BF16 run used Python 3.12, PyTorch 2.13.0+cu130, Triton 3.7.1,
-  Megatron-Core 0.19.0, SGLang 0.5.20 and FLA 0.4.2. This branch pins AWEX 0.9.0.
+  FlashInfer's sampling JIT needs the cuRAND headers. If `curand.h` is missing, add a
+  directory containing just the cuRAND headers to `CPATH` before starting Ray. Mixing
+  CUDA runtime headers from different toolkits can break compilation. The reference BF16
+  run used Python 3.12, PyTorch 2.13.0+cu130, Triton 3.7.1, Megatron-Core 0.19.0, SGLang
+  0.5.20 and FLA 0.4.2. This branch pins AWEX 0.9.0.
 - Install [WeftMoE #23](https://github.com/yulangz/WeftMoE/pull/23) (revision
   `88e7f067fdebf8e0cc2abbd9f8035afb2a996e40`) on all workers. Follow the
   [B300 build instructions](https://github.com/yulangz/WeftMoE/blob/88e7f067fdebf8e0cc2abbd9f8035afb2a996e40/docs/blackwell.md).
@@ -148,8 +151,22 @@ are unchanged.
 
 ## Verification
 
-The reference BF16 run completed multiple training and rollout weight updates on eight
-B300 GPUs using a precursor of this integration. CPU checks on this branch cover the
-launcher, composed configurations, public dataset, sampling request and AWEX logic. A
-full three-epoch run, training quality, GPU kernels, CUDA IPC and distributed checkpoint
-round trips remain unverified on this revision.
+A two-layer Megatron test at AReaL
+[51bcc0dd4](https://github.com/areal-project/AReaL/commit/51bcc0dd4eb768ae60d82fe596af22d21713fd0f)
+ran two CPU-staged AdamW updates each for BF16 and FP8 on eight SM103 GPUs. In each
+mode, all 16 rank-level CUDA IPC reads passed payload and matrix checks. After each
+offload and restore, the actor reproduced its pre-offload forward output exactly. This
+test used the v1 AWEX writer with a local metadata stand-in and identity name mapping.
+The test reader emitted a CUDA IPC warning at shutdown. Explicitly releasing its views
+before exit removed the warning in a separate IPC check.
+
+The two-layer test did not launch SGLang. A separate BF16 launch with the full 35B model
+and `total_train_steps=2` reached SGLang proxy initialization. It was stopped before the
+first confirmed training update. The full FP8 run did not start. Both modes still need
+end-to-end verification of SGLang suspend, weight transfer, resume and generation with
+updated weights.
+
+CPU checks cover the launcher, configuration, dataset, sampling request and AWEX logic.
+An earlier BF16 integration completed multiple updates on eight B300 GPUs. Full
+three-epoch training, reward quality and distributed checkpoint round trips remain
+unverified.
