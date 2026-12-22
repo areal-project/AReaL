@@ -58,133 +58,43 @@ preflight_python "$QWEN_RECIPE_DIR/source_snapshot.py" verify \
   --snapshot "$QWEN_SUBMITTED_SNAPSHOT" --revision "$QWEN_SOURCE_REVISION"
 export SWE_RL_ADMIN_API_KEY
 SWE_RL_ADMIN_API_KEY=$(python3 -c 'import secrets; print(secrets.token_urlsafe(32))')
+cleanup_controller_job_id=$SLURM_JOB_ID
+if [[ ${QWEN_CLEANUP_ONLY:-0} == 1 ]]; then
+  cleanup_controller_job_id=${QWEN_CLEANUP_CONTROLLER_JOB_ID:?Missing controller job ID}
+fi
+if [[ ! $cleanup_controller_job_id =~ ^[0-9]+$ ]]; then
+  echo "Invalid controller job ID for Arena cleanup" >&2
+  exit 1
+fi
+export QWEN_CLEANUP_STREAMS_MANIFEST="$EXPERIMENT_ROOT/arena-streams-${cleanup_controller_job_id}.json"
+
 cancel_arena_children() {
   local log_path="$QWEN_ARENA_OUTPUT/logs/$QWEN_RUN_USER/$QWEN_EXPERIMENT_NAME/$QWEN_ARENA_TRIAL/rollout.log"
   [[ -n ${QWEN_BATCH_REPLAY_PATH:-} ]] && return 0
   [[ -s $log_path ]] || return 0
-  ARENA_CANCEL_ROLLOUT_LOG="$log_path" python3 - <<'PY'
-import concurrent.futures
-import json
-import os
-import re
-import urllib.error
-import urllib.parse
-import urllib.request
-from pathlib import Path
-
-log_path = Path(os.environ["ARENA_CANCEL_ROLLOUT_LOG"])
-config_path = Path(os.environ["QWEN_CONFIG"])
-model_names = set()
-model_pattern = re.compile(rb"model_name=(stream-areal-[a-z0-9-]+)")
-with log_path.open("rb") as log_file:
-    for line in log_file:
-        model_names.update(model_pattern.findall(line))
-stream_ids = re.findall(r"^    stream_id: ([^\s'\"]+)", config_path.read_text(), re.MULTILINE)
-if not model_names:
-    print("Arena child cleanup: no registered Arena models in this trial", flush=True)
-    raise SystemExit(0)
-if not stream_ids:
-    raise RuntimeError("Cannot identify this trial's Arena Streams")
-
-base = os.environ["ARENA_OPENAPI_BASE"].rstrip("/")
-headers = {"Authorization": "Bearer " + os.environ["ARENA_OPENAPI_TOKEN"]}
-stream_ids = sorted(set(stream_ids))
-
-
-def request(method, url):
-    req = urllib.request.Request(url, headers=headers, method=method)
-    with urllib.request.urlopen(req, timeout=15) as response:
-        return response.status, response.read()
-
-
-def active_job_ids():
-    def list_status(target):
-        stream_name, status = target
-        stream_id = urllib.parse.quote(stream_name, safe="")
-        found = set()
-        offset = 0
-        while True:
-            query = urllib.parse.urlencode(
-                {"status": status, "all_experiments": "true", "limit": 1000, "offset": offset}
-            )
-            url = f"{base}/openapi/v1/streams/{stream_id}/tasks?{query}"
-            payload = json.loads(request("GET", url)[1])
-            items = payload.get("items", [])
-            for item in items:
-                job = item.get("job") or {}
-                name = (job.get("model") or {}).get("model_name", "")
-                if name.encode() in model_names:
-                    found.add(job["job_id"])
-            offset += len(items)
-            if not items or offset >= payload.get("total", 0):
-                break
-        return found
-
-    # scancel sends SIGKILL after KillWait (30 seconds on this cluster).
-    # Query independent states together so the TERM trap can finish in time.
-    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
-        parts = pool.map(
-            list_status, ((stream, status) for stream in stream_ids
-                          for status in ("PENDING", "RUNNING", "AGGREGATING", "STOPPING"))
-        )
-        return set().union(*parts)
-
-
-def cancel(job_id):
-    url = f"{base}/openapi/v1/jobs/{urllib.parse.quote(job_id, safe='')}/cancel"
-    try:
-        code, _ = request("POST", url)
-        return {"job_id": job_id, "status": code}
-    except urllib.error.HTTPError as exc:
-        return {"job_id": job_id, "status": exc.code}
-    except Exception as exc:
-        return {"job_id": job_id, "error": type(exc).__name__}
-
-
-job_ids = active_job_ids()
-dry_run = os.environ.get("ARENA_CANCEL_DRY_RUN") == "1"
-audit = Path(os.environ["EXPERIMENT_ROOT"]) / f"arena-cancel-{os.environ['SLURM_JOB_ID']}.json"
-if dry_run:
-    results = [{"job_id": job_id, "dry_run": True} for job_id in sorted(job_ids)]
-    remaining = job_ids
-else:
-    # Preserve the exact target set even if Slurm ends the cleanup mid-flight.
-    audit.write_text(json.dumps({"phase": "selected", "job_ids": sorted(job_ids)}) + "\n")
-    with concurrent.futures.ThreadPoolExecutor(max_workers=32) as pool:
-        results = list(pool.map(cancel, sorted(job_ids)))
-    # A second full Stream scan can outlive the Slurm TERM grace period.
-    # Verify remaining jobs after scancel from outside the batch job.
-    remaining = None
-audit.write_text(
-    json.dumps(
-        {
-            "selected": len(job_ids),
-            "remaining": len(remaining) if remaining is not None else None,
-            "results": results,
-        },
-        indent=2,
-    ) + "\n"
-)
-print(
-    f"Arena child cleanup: selected={len(job_ids)} "
-    f"remaining={len(remaining) if remaining is not None else 'unverified'} audit={audit}",
-    flush=True,
-)
-PY
+  ARENA_CANCEL_ROLLOUT_LOG="$log_path" python3 "$QWEN_RECIPE_DIR/cleanup_arena.py"
 }
 cancel_slurm_children() {
   local prefix="${QWEN_EXPERIMENT_NAME}_${QWEN_ARENA_TRIAL}"
-  local child_id
+  local child_ids child_id status=0
+  child_ids=$(squeue -h -u "$(id -un)" -n "${prefix}:actor,${prefix}:rollout" -o '%i') || return $?
   while read -r child_id; do
     if [[ $child_id =~ ^[0-9]+$ ]]; then
-      scancel "$child_id"
+      scancel "$child_id" || status=$?
     fi
-  done < <(squeue -h -n "${prefix}:actor,${prefix}:rollout" -o '%i')
+  done <<< "$child_ids"
+  return "$status"
 }
 
 if [[ ${QWEN_CLEANUP_ONLY:-0} == 1 ]]; then
-  cancel_arena_children
-  cancel_slurm_children
+  arena_status=0
+  slurm_status=0
+  cancel_arena_children || arena_status=$?
+  cancel_slurm_children || slurm_status=$?
+  if (( arena_status || slurm_status )); then
+    echo "Cleanup failed (Arena status: $arena_status, Slurm status: $slurm_status)" >&2
+    exit 1
+  fi
   exit 0
 fi
 
@@ -218,7 +128,7 @@ cleanup_job_id=$(sbatch --parsable \
   --time=00:20:00 --partition="$QWEN_PARTITION" \
   --output="$QWEN_OUTPUT_ROOT/logs/${prefix}-cleanup-%j.out" \
   --error="$QWEN_OUTPUT_ROOT/logs/${prefix}-cleanup-%j.err" \
-  --export=ALL,QWEN_CLEANUP_ONLY=1 \
+  --export=ALL,QWEN_CLEANUP_ONLY=1,QWEN_CLEANUP_CONTROLLER_JOB_ID="$SLURM_JOB_ID" \
   "$QWEN_RECIPE_DIR/train.sbatch")
 echo "Registered afterany Arena cleanup job $cleanup_job_id" >&2
 
@@ -239,6 +149,7 @@ srun --mpi=none --ntasks=1 --cpus-per-task=4 --mem=64G \
   singularity exec --no-eval --pid --writable-tmpfs \
   --bind "$QWEN_CONTROLLER_MOUNTS" \
   --env "PYTHONPATH=$QWEN_CONTROLLER_PYTHONPATH" \
+  --env "QWEN_CLEANUP_STREAMS_MANIFEST=$QWEN_CLEANUP_STREAMS_MANIFEST" \
   "$QWEN_ACTOR_IMAGE" bash -c '
     set -euo pipefail
     source "$QWEN_RUNTIME_SCRIPT"

@@ -44,6 +44,10 @@ class WorkerFailedError(SchedulerError):
         super().__init__(message)
 
 
+class LauncherFailedError(SchedulerError):
+    """The launcher actor owning these workers has died."""
+
+
 class WorkerNotFoundError(SchedulerError):
     """Raised when attempting to access a worker that doesn't exist."""
 

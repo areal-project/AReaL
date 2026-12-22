@@ -128,6 +128,7 @@ class TestArchonDispatcherBackendRouting:
         assert state.groups == []
         assert state.group is None  # non-head does not create the group
 
+    @pytest.mark.sglang
     def test_sglang_pp_mismatch_still_raises(self, monkeypatch):
         """SGLang PP>1 must still enforce the 1:1 training/inference mapping."""
         import areal.experimental.engine.archon_weight_sync as aws

@@ -230,17 +230,18 @@ def test_parse_arena_stream_config_rejects_metric_unsafe_name():
         parse_arena_stream_config({"name": "bad/name", "stream_id": "stream-a"})
 
 
-def test_load_arena_stream_configs_rejects_duplicate_stream_ids():
-    """A copied Stream id must not silently receive multiple mixture weights."""
-    with pytest.raises(ValueError, match="ids must be unique"):
-        load_arena_stream_configs(
-            {
-                "arena_streams": [
-                    {"name": "a", "stream_id": "stream-a"},
-                    {"name": "b", "stream_id": "stream-a"},
-                ]
-            }
-        )
+def test_load_arena_stream_configs_allows_duplicate_ids_for_logical_harnesses():
+    """One real Stream can have separate logical Harness metric namespaces."""
+    streams = load_arena_stream_configs(
+        {
+            "arena_streams": [
+                {"name": "a", "stream_id": "stream-a"},
+                {"name": "b", "stream_id": "stream-a"},
+            ]
+        }
+    )
+    assert [stream.name for stream in streams] == ["a", "b"]
+    assert [stream.stream_id for stream in streams] == ["stream-a", "stream-a"]
 
 
 def test_build_weighted_arena_rows_uses_attempted_group_weights():
@@ -576,11 +577,13 @@ def test_preflight_health_ignores_tasks_without_exact_provenance():
     assert (terminal, failures) == (1, 1)
 
 
+@pytest.mark.parametrize("shared_stream", [False, True])
 @pytest.mark.parametrize("with_observation", [False, True])
 def test_workflow_routes_harness_transform_and_raw_metrics(
-    monkeypatch, tmp_path, with_observation
+    monkeypatch, tmp_path, with_observation, shared_stream
 ):
     """A row should select all rollout and reward settings from its Stream."""
+    second_stream_id = "stream-a" if shared_stream else "stream-b"
     stats_tracker.export_all(reset=True)
     monkeypatch.setenv("ARENA_OPENAPI_TOKEN", "arena-token")
     monkeypatch.setenv("ARENA_LLM_API_KEY", "llm-key")
@@ -604,7 +607,7 @@ def test_workflow_routes_harness_transform_and_raw_metrics(
                 },
                 {
                     "name": "b",
-                    "stream_id": "stream-b",
+                    "stream_id": second_stream_id,
                     "harness": "codex@2",
                     "task_envs": {"MODE": "b"},
                     "expected_reward_ref": {"key": "reward-b", "version": "2"},
@@ -672,7 +675,7 @@ def test_workflow_routes_harness_transform_and_raw_metrics(
     monkeypatch.setattr(workflow.client, "delete_llm_proxy_async", delete)
     data = {
         "arena_stream_name": "b",
-        "stream_id": "stream-b",
+        "stream_id": second_stream_id,
         "data_id": "data-b",
         "reward_ref_key": "reward-b",
         "reward_ref_version": "2",
@@ -694,7 +697,7 @@ def test_workflow_routes_harness_transform_and_raw_metrics(
     reward = asyncio.run(run_workflow())
 
     assert reward == pytest.approx(0.75)
-    assert launched["stream_id"] == "stream-b"
+    assert launched["stream_id"] == second_stream_id
     assert launched["harness"] == "codex@2"
     assert launched["task_envs"] == {"MODE": "b"}
     stats = stats_tracker.export_all(reset=True)
@@ -928,6 +931,156 @@ def test_gameagent_failure_uses_model_attribution(code, encoding, interaction_co
     assert disposition == expected
 
 
+def _core_execution_timeout_error(
+    *, completed_turns: int = 0, exit_code: int = -15
+) -> ArenaTaskFailedError:
+    """Production runner deadline with its final native turn still in progress."""
+    outcome = {
+        "code": "AGENT_RUN_TIMEOUT",
+        "class": "agent",
+        "source": "runner_deadline",
+        "details": {"reason": "process_deadline"},
+    }
+    summary = "GAMEAGENT_OUTCOME_CODE=AGENT_RUN_TIMEOUT GAMEAGENT_OUTCOME_CLASS=agent"
+    error = ArenaTaskFailedError(
+        task_id="task-deadline",
+        status="HARNESS_FAILED",
+        result=ArenaTaskResult(
+            task_id="task-deadline",
+            status="HARNESS_FAILED",
+            score=0.0,
+            raw={
+                "error": "harness: running setup hook (timeout=15m0s)",
+                "harness": {
+                    "phase": "agent",
+                    "result_status": "ERROR",
+                    "exit_code": 1,
+                    "summary": summary,
+                },
+                "outcome": deepcopy(outcome),
+            },
+        ),
+    )
+    error.harness_result = {
+        "implementation": "rust-core-runtime",
+        "status": "ERROR",
+        "exit_code": exit_code,
+        "summary": summary,
+        "turn_statuses": ["completed"] * completed_turns + ["inProgress"],
+        "error": [None] * (completed_turns + 1),
+        "continuations": completed_turns,
+        "delivery": None,
+        "raw": {"outcome": deepcopy(outcome)},
+    }
+    return error
+
+
+@pytest.mark.parametrize("interaction_count", [0, 2])
+@pytest.mark.parametrize("completed_turns", [0, 2])
+@pytest.mark.parametrize("exit_code", [-9, -15])
+@pytest.mark.parametrize("delivery", [None, {"status": "incomplete"}])
+def test_core_execution_deadline_with_native_receipt_keeps_generated_prefix(
+    interaction_count, completed_turns, exit_code, delivery
+):
+    """An agent budget deadline earns zero only when a generated prefix exists."""
+    error = _core_execution_timeout_error(
+        completed_turns=completed_turns, exit_code=exit_code
+    )
+    error.harness_result["delivery"] = delivery
+
+    assert ArenaStreamAgentWorkflow.classify_proxy_failure(
+        error, context_overflow=False, interaction_count=interaction_count
+    ) == ("model_failure_zero" if interaction_count else "unknown_failure_reject")
+
+
+@pytest.mark.parametrize(
+    "root,path,value",
+    [
+        ("raw", ("outcome", "class"), "infrastructure"),
+        ("raw", ("outcome", "source"), "provider_stream"),
+        ("raw", ("outcome", "details"), {"reason": "request_timeout"}),
+        ("raw", ("outcome_code",), "LLM_RESPONSE_TIMEOUT"),
+        ("raw", ("harness", "phase"), "setup"),
+        ("raw", ("harness", "exit_code"), True),
+        ("raw", ("failure",), {"code": "COLLECT_FAILED"}),
+        ("raw", ("trajectoryHealth",), "unhealthy"),
+        ("receipt", ("implementation",), "other-runtime"),
+        ("receipt", ("exit_code",), 1),
+        ("receipt", ("status",), "OK"),
+        ("receipt", ("summary",), "provider timeout"),
+        ("receipt", ("observed_runner_timeout",), True),
+        ("receipt", ("observed_external_interruption",), True),
+        ("receipt", ("collection",), {"status": "ERROR"}),
+        ("receipt", ("delivery",), {"error": "export failed"}),
+        ("receipt", ("delivery",), {"status": "ERROR"}),
+        ("receipt", ("failure",), {"code": "SYSTEM_FAILURE"}),
+        ("receipt", ("error",), [{"message": "HTTP 504"}]),
+        ("receipt", ("turn_statuses",), ["failed"]),
+        ("receipt", ("raw", "outcome", "source"), "provider_http"),
+        ("receipt", ("raw", "outcome_code"), "SYSTEM_FAILURE"),
+        ("receipt", ("raw", "failure"), {"code": "SYSTEM_FAILURE"}),
+    ],
+)
+def test_core_execution_deadline_conflicting_evidence_rejects(root, path, value):
+    """An earlier overflow cannot turn service or conflicting errors into zero."""
+    error = _core_execution_timeout_error()
+    target = error.result.raw if root == "raw" else error.harness_result
+    for key in path[:-1]:
+        target = target[key]
+    target[path[-1]] = value
+
+    assert (
+        ArenaStreamAgentWorkflow.classify_proxy_failure(
+            error, context_overflow=True, interaction_count=2
+        )
+        == "unknown_failure_reject"
+    )
+
+
+@pytest.mark.parametrize(
+    "fault", ["missing_receipt", "missing_score", "nonzero_score", "result_status"]
+)
+def test_core_execution_deadline_incomplete_result_rejects(fault):
+    """A timeout code alone does not supply the required terminal evidence."""
+    error = _core_execution_timeout_error()
+    if fault == "missing_receipt":
+        error.harness_result = None
+    elif fault == "result_status":
+        error.result = replace(error.result, status="TIMEOUT")
+    else:
+        error.result = replace(
+            error.result, score=None if fault == "missing_score" else 1.0
+        )
+
+    assert (
+        ArenaStreamAgentWorkflow.classify_proxy_failure(
+            error, context_overflow=False, interaction_count=2
+        )
+        == "unknown_failure_reject"
+    )
+
+
+def test_arena_outer_agent_timeout_without_runner_receipt_stays_unscored():
+    """The outer agent phase also covers setup and platform status polling."""
+    error = ArenaTaskFailedError(
+        task_id="task-outer-timeout",
+        status="TIMEOUT",
+        result=ArenaTaskResult(
+            task_id="task-outer-timeout",
+            status="TIMEOUT",
+            score=0.0,
+            raw={"error": "task timed out during agent"},
+        ),
+    )
+
+    assert (
+        ArenaStreamAgentWorkflow.classify_proxy_failure(
+            error, context_overflow=True, interaction_count=2
+        )
+        == "unknown_failure_reject"
+    )
+
+
 def _core_model_failure_error(
     code: str, reason: str, message: str
 ) -> ArenaTaskFailedError:
@@ -1004,6 +1157,122 @@ def test_core_model_failure_with_matching_native_receipt_keeps_zero(
     assert (
         ArenaStreamAgentWorkflow.classify_proxy_failure(
             error, context_overflow=False, interaction_count=0
+        )
+        == "unknown_failure_reject"
+    )
+
+
+@pytest.mark.parametrize(
+    "code,reason,message",
+    [
+        (
+            "LLM_RESPONSE_FAILED",
+            "empty_completion",
+            "model stopped without visible output or tool calls",
+        ),
+        (
+            "LLM_OUTPUT_TOKEN_LIMIT_EXCEEDED",
+            "provider_length_stop",
+            "model stopped with reason: length",
+        ),
+    ],
+)
+def test_core_single_turn_observation_policy_preserves_model_zero(
+    code, reason, message
+):
+    """Policy metadata from an observational runner is not a delivery result."""
+    error = _core_model_failure_error(code, reason, message)
+    error.harness_result["continuations"] = 0
+    error.harness_result["delivery"] = {
+        "policy": "observation_only",
+        "independent_blender_reopen": False,
+    }
+
+    assert (
+        ArenaStreamAgentWorkflow.classify_proxy_failure(
+            error, context_overflow=False, interaction_count=2
+        )
+        == "model_failure_zero"
+    )
+    assert (
+        ArenaStreamAgentWorkflow.classify_proxy_failure(
+            error, context_overflow=False, interaction_count=0
+        )
+        == "unknown_failure_reject"
+    )
+    if reason == "empty_completion":
+        assert (
+            ArenaStreamAgentWorkflow._harness_failure_reason(error)
+            == "empty_completion"
+        )
+
+
+@pytest.mark.parametrize(
+    "delivery",
+    [
+        {"policy": "observation_only", "independent_blender_reopen": True},
+        {"policy": "observation_only", "independent_blender_reopen": "false"},
+        {"policy": "observation_only", "independent_blender_reopen": 0},
+        {"policy": "observation_only"},
+        {"policy": "required", "independent_blender_reopen": False},
+        {
+            "policy": "observation_only",
+            "independent_blender_reopen": False,
+            "status": "incomplete",
+        },
+        {
+            "policy": "observation_only",
+            "independent_blender_reopen": False,
+            "status": "ERROR",
+        },
+    ],
+)
+def test_core_single_turn_policy_rejects_execution_results_and_unknown_shapes(
+    delivery,
+):
+    """A policy label cannot hide delivery work or loosely typed metadata."""
+    error = _core_model_failure_error(
+        "LLM_RESPONSE_FAILED",
+        "empty_completion",
+        "model stopped without visible output or tool calls",
+    )
+    error.harness_result["delivery"] = delivery
+
+    assert (
+        ArenaStreamAgentWorkflow.classify_proxy_failure(
+            error, context_overflow=False, interaction_count=2
+        )
+        == "unknown_failure_reject"
+    )
+
+
+@pytest.mark.parametrize(
+    "failure_field,value",
+    [
+        ("failure", {"code": "collection_failed"}),
+        ("observed_runner_timeout", True),
+        ("observed_external_interruption", True),
+        ("collection", {"status": "ERROR"}),
+    ],
+)
+def test_core_observation_policy_does_not_hide_runner_or_collection_failure(
+    failure_field, value
+):
+    """Even a matching model error is unscored when its runner is unhealthy."""
+    error = _core_model_failure_error(
+        "LLM_RESPONSE_FAILED",
+        "empty_completion",
+        "model stopped without visible output or tool calls",
+    )
+    error.harness_result["delivery"] = {
+        "policy": "observation_only",
+        "independent_blender_reopen": False,
+    }
+    error.harness_result[failure_field] = value
+
+    assert (
+        ArenaStreamAgentWorkflow.classify_proxy_failure(
+            error, context_overflow=False, interaction_count=2
         )
         == "unknown_failure_reject"
     )
@@ -1644,6 +1913,7 @@ def test_core_single_turn_legacy_receipt_keeps_existing_compatibility():
         "whitebox_deadline",
         "tool_budget",
         "tool_argument_budget",
+        "agent_deadline",
     ],
 )
 def test_context_budget_failure_fetches_native_receipt_before_classification(
@@ -1686,6 +1956,8 @@ def test_context_budget_failure_fetches_native_receipt_before_classification(
             error = _provider_context_failure_error()
         elif failure == "tool_argument_budget":
             error = _core_tool_argument_budget_failure_error()
+        elif failure == "agent_deadline":
+            error = _core_execution_timeout_error()
         receipt = error.harness_result
         error.harness_result = None
         fetch_method = "get_harness_result_async"

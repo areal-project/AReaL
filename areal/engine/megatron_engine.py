@@ -583,9 +583,12 @@ class MegatronEngine(TrainEngine):
         if is_tms_enabled():
             torch_memory_saver.hook_mode = "preload"
 
-        current_platform.set_device(int(os.environ["LOCAL_RANK"]))
-        current_platform.set_numa_affinity(int(os.environ["LOCAL_RANK"]))
-        self.device = torch.device(int(os.environ["LOCAL_RANK"]))
+        device_index = current_platform.local_device_index(
+            int(os.environ["LOCAL_RANK"])
+        )
+        current_platform.set_device(device_index)
+        current_platform.set_numa_affinity(device_index)
+        self.device = torch.device(device_index)
         self.rank = int(os.environ["RANK"])
         self.world_size = int(os.environ["WORLD_SIZE"])
         self.is_pp_head = (
@@ -2855,29 +2858,7 @@ class MegatronEngine(TrainEngine):
         if not self.enable_fp8:
             return
         fp8_config = self.fp8_config
-        special_mappings = {"mode": "fp8"}
-        # Fields that use the same name in both configs (no prefix needed)
-        same_fields = {
-            "tp_only_amax_red",
-            "first_last_layers_bf16",
-            "num_layers_at_start_in_bf16",
-            "num_layers_at_end_in_bf16",
-        }
-        # All other fields get the `fp8_` prefix
-        for field in dataclasses.fields(fp8_config):
-            fp8_field = field.name
-            if fp8_field in special_mappings:
-                tf_field = special_mappings[fp8_field]
-            elif fp8_field in same_fields:
-                tf_field = fp8_field
-            else:
-                tf_field = f"fp8_{fp8_field}"
-            if hasattr(self.tf_config, tf_field):
-                setattr(self.tf_config, tf_field, getattr(fp8_config, fp8_field))
-            else:
-                self.logger.warning(
-                    f"Unknown FP8 field in TransformerConfig: {fp8_field}"
-                )
+        fp8_config.apply_to(self.tf_config)
         self.logger.info(
             f"FP8 training enabled: mode={fp8_config.mode}, "
             f"recipe={fp8_config.recipe}, "
@@ -2886,12 +2867,29 @@ class MegatronEngine(TrainEngine):
         # fp8_param_gather is passed from make_mcore_model()
 
     def _validate_fp8_consistency(self):
-        """Validate that FP8 configuration is consistent.
-
-        If either training uses FP8, quantization_config must exist
-        and quant_method must be "fp8" (weights must be FP8).
-        """
+        """Validate source storage separately from FP8 compute precision."""
         train_fp8 = self.enable_fp8
+        if (
+            train_fp8
+            and self.bridge_cls == "megatron-bridge"
+            and self.hf_config.model_type in ("qwen3_5", "qwen3_5_text")
+        ):
+            if (
+                self.dtype != torch.bfloat16
+                or self.fp8_config.param
+                or self.mcore_config.ddp.fp8_param_gather
+            ):
+                raise ValueError(
+                    "Qwen3.5 FP8 with Megatron-Bridge requires BF16 parameter "
+                    "storage: set dtype=bfloat16, fp8_config.param=false and "
+                    "ddp.fp8_param_gather=false."
+                )
+            if self.quantization_config:
+                raise ValueError(
+                    "Load a BF16 Qwen3.5 checkpoint for FP8 training; configure the "
+                    "FP8 rollout checkpoint separately in sglang.model_path."
+                )
+            return
         weights_fp8 = (
             self.quantization_config is not None
             and self.quantization_config.get("quant_method", None) == "fp8"
@@ -3821,7 +3819,7 @@ class MegatronEngine(TrainEngine):
             dist.barrier(group=self.cpu_group)
             return
         else:
-            if self.mcore_config.use_mbridge_save:
+            if self.mcore_config.use_mbridge_save and not self.config.is_critic:
                 source_config = (
                     load_hf_config_snapshot(base_model_path)
                     if dist.get_rank() == 0
@@ -3844,6 +3842,12 @@ class MegatronEngine(TrainEngine):
                         source_config=source_config,
                     )
             else:
+                if self.mcore_config.use_mbridge_save and dist.get_rank() == 0:
+                    self.logger.warning(
+                        "Native mbridge save cannot exclude the critic ValueHead. "
+                        "Using AReaL's fast HF exporter for the critic instead, "
+                        "which may increase peak GPU memory."
+                    )
                 save_weights_to_hf_with_mbridge_fast(
                     bridge=self.bridge,
                     models=self.model,
@@ -3852,6 +3856,7 @@ class MegatronEngine(TrainEngine):
                     max_shard_size_byte=int(3e9),
                     max_workers=None,
                     fp8_direct_convert=self.fp8_direct_convert,
+                    is_critic=self.config.is_critic,
                 )
 
             if self.config.is_critic:
@@ -4234,7 +4239,7 @@ class MegatronEngine(TrainEngine):
                         "Score centering requires ordinary packed Megatron logits."
                     )
                 from areal.utils.score_centering import (
-                    resolve_score_centering_tis_cap,
+                    resolve_score_centering_rejection,
                     score_centering_logprobs,
                 )
 
@@ -4261,7 +4266,7 @@ class MegatronEngine(TrainEngine):
                     ids,
                     q,
                     chunk_size=self.config.logprobs_chunk_size,
-                    tis_cap=resolve_score_centering_tis_cap(
+                    **resolve_score_centering_rejection(
                         getattr(self.config, "rejection_sampling", None)
                     ),
                     tp_group=mpu.get_tensor_model_parallel_group()

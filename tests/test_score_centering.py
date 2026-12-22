@@ -7,6 +7,7 @@ import torch
 
 from areal.api.cli_args import (
     GenerationHyperparameters,
+    LossTermConfig,
     MicroBatchSpec,
     PPOActorConfig,
     RejectionSamplingConfig,
@@ -56,7 +57,7 @@ def test_selected_backward_matches_dense_rounding_with_peaked_logits(device, dty
     torch.testing.assert_close(logits.grad, oracle.grad, rtol=0, atol=0)
 
 
-def reference(logits, labels, ids, q, tis_cap=None):
+def reference(logits, labels, ids, q, tis_cap=None, icepop_bounds=None):
     lp = logits.log_softmax(-1)
     phead = lp.gather(-1, ids)
     with torch.no_grad():
@@ -75,6 +76,15 @@ def reference(logits, labels, ids, q, tis_cap=None):
                 torch.minimum(p, tis_cap * sampler)
                 - (rho * tis_cap).clamp_max(1)[:, None] * p
             )
+        if icepop_bounds is not None:
+            lower, upper = icepop_bounds
+            sampler = q.exp()
+            rho = (1 - sampler.sum(-1)).clamp_min(0) / (1 - p.sum(-1)).clamp_min(1e-6)
+            ratio = p / sampler
+            keep = (ratio >= lower) & (ratio <= upper)
+            tail_ratio = 1 / rho
+            alpha = (tail_ratio >= lower) & (tail_ratio <= upper)
+            coefficient = p * (keep.to(p.dtype) - alpha[:, None].to(p.dtype))
     return lp.gather(-1, labels[:, None]).squeeze(-1), (phead * coefficient).sum(-1)
 
 
@@ -131,6 +141,20 @@ def test_zero_sampler_tail_matches_paper_without_artificial_mass():
     correction = score_centering_correction(head, q)
     correction.sum().backward()
     torch.testing.assert_close(head.grad, q.exp(), rtol=0, atol=0)
+
+
+def test_zero_probability_head_matches_dropping_it():
+    """A head with zero trainer and sampler probability contributes nothing."""
+    logits = [0.0, -1.0, -torch.inf, -2.0]
+    x = torch.tensor(logits, dtype=torch.float64, requires_grad=True)
+    q = torch.tensor([0.5, 0.2, 0.0], dtype=torch.float64)
+    c = score_centering_correction(x.log_softmax(-1)[:3], q.log())
+    c.backward()
+    x2 = torch.tensor(logits, dtype=torch.float64, requires_grad=True)
+    c2 = score_centering_correction(x2.log_softmax(-1)[:2], q[:2].log())
+    c2.backward()
+    torch.testing.assert_close(c, c2, rtol=0, atol=0)
+    torch.testing.assert_close(x.grad, x2.grad, rtol=0, atol=0)
 
 
 def test_on_policy_full_support_has_zero_score_gradient():
@@ -384,9 +408,14 @@ async def test_interrupted_generation_accumulates_heads_and_versions(monkeypatch
 
 
 @pytest.mark.parametrize("width", [1, 12])
-@pytest.mark.parametrize("tis_cap", [None, 2.0])
+@pytest.mark.parametrize(
+    "tis_cap,icepop_bounds", [(None, None), (2.0, None), (None, (0.5, 5.0))]
+)
 @pytest.mark.usefixtures("isolated_actor_stats_tracker")
-def test_actor_alignment_and_fsdp_loss_match_dense_with_padding(width, tis_cap):
+@pytest.mark.parametrize("named", [False, True])
+def test_actor_alignment_and_fsdp_loss_match_dense_with_padding(
+    width, named, tis_cap, icepop_bounds
+):
     """Exercise real actor alignment and FSDP loss hooks without mocking DTensor."""
     from functools import partial
 
@@ -394,15 +423,23 @@ def test_actor_alignment_and_fsdp_loss_match_dense_with_padding(width, tis_cap):
     from areal.trainer.ppo.actor import PPOActor, grpo_loss_fn
     from areal.utils.data import pad_mb_list, unsqueeze_mb_list
 
+    rejection = (
+        RejectionSamplingConfig(
+            action="mask", lower=icepop_bounds[0], upper=icepop_bounds[1]
+        )
+        if icepop_bounds is not None
+        else RejectionSamplingConfig(action="clamp", upper=tis_cap)
+        if tis_cap is not None
+        else None
+    )
     config = PPOActorConfig(
         backend="fsdp:d1",
         use_score_centering=True,
-        rejection_sampling=RejectionSamplingConfig(action="clamp", upper=tis_cap)
-        if tis_cap is not None
-        else None,
+        rejection_sampling=rejection,
         recompute_logprob=False,
         kl_ctl=0,
         mb_spec=MicroBatchSpec(n_mbs=2),
+        losses={"policy": LossTermConfig(implementation="policy")} if named else {},
     )
     actor = PPOActor(config, SimpleNamespace())
     raw = []
@@ -432,7 +469,24 @@ def test_actor_alignment_and_fsdp_loss_match_dense_with_padding(width, tis_cap):
             atol=0,
             rtol=0,
         )
-    batch, _ = concat_batch(aligned)
+    batch, meta = concat_batch(aligned)
+    if named:
+        prepared = actor.actor_loss.prepare(batch, meta.traj_group_sizes)
+        (loss_step,) = prepared.for_steps([batch])
+        loss_fn, loss_weight_fn = loss_step, loss_step.loss_weight
+    else:
+        loss_fn = partial(
+            grpo_loss_fn,
+            eps_clip=0.2,
+            eps_clip_higher=None,
+            c_clip=None,
+            use_score_centering=True,
+            rejection_sampling=rejection,
+        )
+
+        def loss_weight_fn(data):
+            return data["loss_mask"].count_nonzero()
+
     mbs = split_padded_tensor_dict_into_mb_list(batch, config.mb_spec)
     mbs.mbs = [pack_tensor_dict(mb) for mb in mbs.mbs]
     mbs = unsqueeze_mb_list(pad_mb_list(mbs))
@@ -454,6 +508,7 @@ def test_actor_alignment_and_fsdp_loss_match_dense_with_padding(width, tis_cap):
             ctx.mb_input["sampler_head_ids"],
             ctx.mb_input["sampler_head_logprobs"],
             tis_cap=tis_cap,
+            icepop_bounds=icepop_bounds,
         )
         mask = ctx.mb_input["loss_mask"].bool()
         weight = (
@@ -461,6 +516,11 @@ def test_actor_alignment_and_fsdp_loss_match_dense_with_padding(width, tis_cap):
             if tis_cap is None
             else (lp.detach() - ctx.mb_input["logprobs"]).exp().clamp_max(tis_cap)
         )
+        if icepop_bounds is not None:
+            ratio = (lp.detach() - ctx.mb_input["logprobs"]).exp()
+            weight = torch.where(
+                (ratio >= icepop_bounds[0]) & (ratio <= icepop_bounds[1]), ratio, 0.0
+            )
         expected = (
             torch.where(mask, ctx.mb_input["advantages"] * (c - weight * lp), 0).sum()
             / mask.sum()
@@ -468,20 +528,9 @@ def test_actor_alignment_and_fsdp_loss_match_dense_with_padding(width, tis_cap):
         loss = engine._compute_logprobs_and_loss(
             logits,
             ctx,
-            partial(
-                grpo_loss_fn,
-                eps_clip=0.2,
-                eps_clip_higher=None,
-                c_clip=None,
-                use_score_centering=True,
-                rejection_sampling=RejectionSamplingConfig(
-                    action="clamp", upper=tis_cap
-                )
-                if tis_cap is not None
-                else None,
-            ),
-            lambda data: data["loss_mask"].count_nonzero(),
-            mask.sum(),
+            loss_fn,
+            loss_weight_fn,
+            loss_weight_fn(ctx.mb_input),
         )
         loss.backward()
         expected.backward()

@@ -35,6 +35,7 @@ from copy import copy
 from dataclasses import dataclass, field
 from typing import Any
 
+from areal.engine.awex.frozen_draft import FrozenDraftState, get_draft_model
 from areal.engine.awex.memory_saver import patch_tms_hook_mode
 from areal.engine.awex.metadata import serialize_metadata_gc
 from areal.engine.awex.parallel import resolve_scheduler_parallel_attr
@@ -59,7 +60,7 @@ def assert_alloc_conf_supports_memory_saver(conf: str) -> None:
 assert_alloc_conf_supports_memory_saver(os.environ.get("PYTORCH_CUDA_ALLOC_CONF", ""))
 
 from areal.utils import pkg_version  # noqa: E402
-from areal.utils.environ import get_float_env_var  # noqa: E402
+from areal.utils.environ import envs  # noqa: E402
 from areal.utils.logging import getLogger  # noqa: E402
 
 logger = getLogger("AwexSGLangPlugin")
@@ -68,6 +69,7 @@ SUPPORTED_SGLANG_VERSIONS = (
     "0.5.10.post1",
     "0.5.18.dev10+g85b539146",
     "0.5.19.dev125+g119b5ffe4",
+    "0.5.20",
 )
 
 
@@ -133,10 +135,8 @@ def assert_supported_sglang_version() -> None:
 def _load_sglang_plugins_if_available() -> bool:
     """Load SGLang runtime plugins when supported by the installed version.
 
-    ``sglang.srt.plugins`` was added after the 0.5.10 runtime currently pinned
-    by AReaL.  AWEX does not depend on that registry because it injects its
-    scheduler entry point directly through ``launch_server``.  Treat the
-    registry as optional so the same entry module works with both APIs.
+    AWEX injects its scheduler entry point directly through ``launch_server``.
+    Treat the registry as optional so the same entry module works with both APIs.
     """
     try:
         plugins = importlib.import_module("sglang.srt.plugins")
@@ -177,11 +177,11 @@ def _resolve_transfer_rank(
     multi-GPU server, every TP/PP scheduler inherits the same environment.
     Subtract the server's logical base GPU before adding the dense transfer base.
     """
-    explicit_rank = os.environ.get("AWEX_TRANSFER_RANK")
+    explicit_rank = envs.AWEX_TRANSFER_RANK.get()
     if explicit_rank is not None:
-        transfer_rank = int(explicit_rank)
+        transfer_rank = explicit_rank
     else:
-        explicit_base = os.environ.get("AWEX_TRANSFER_RANK_BASE")
+        explicit_base = os.environ.get(envs.AWEX_TRANSFER_RANK_BASE.name)
         env_rank = os.environ.get("RANK")
         env_world_size = os.environ.get("WORLD_SIZE")
         if (
@@ -247,9 +247,7 @@ class AwexSchedulerPlugin:
         # Unknown/legacy senders retain conservative visual-cache invalidation.
         self._visual_embeddings_frozen = False
         self._visual_embeddings_initialized = False
-        self._paused_poll_interval_s = max(
-            0.0, get_float_env_var("AWEX_PAUSED_POLL_INTERVAL_S", 0.01)
-        )
+        self._paused_poll_interval_s = max(0.0, envs.AWEX_PAUSED_POLL_INTERVAL_S.get())
 
     @staticmethod
     def _int_attr(scheduler: Any, name: str, default: int) -> int:
@@ -321,7 +319,7 @@ class AwexSchedulerPlugin:
             f"[AWEX] AwexSchedulerPlugin bound {len(methods)} methods to scheduler",
         )
 
-        meta_server_addr = os.environ.get("AWEX_META_SERVER_ADDR")
+        meta_server_addr = envs.AWEX_META_SERVER_ADDR.get()
         if meta_server_addr:
             model = getattr(
                 getattr(
@@ -352,6 +350,11 @@ class AwexSchedulerPlugin:
         original_resume = getattr(owner, "resume_memory_occupation", None)
         if original_release is None or original_resume is None:
             return
+        frozen_draft = None
+
+        def _includes_weights(request: Any) -> bool:
+            tags = getattr(request, "tags", None)
+            return not tags or "weights" in tags
 
         def _filtered_request(request: Any, *, release: bool) -> Any | None:
             tags = getattr(request, "tags", None)
@@ -377,6 +380,7 @@ class AwexSchedulerPlugin:
             return filtered
 
         def _release(request: Any, *args: Any, **kwargs: Any) -> Any:
+            nonlocal frozen_draft
             filtered = _filtered_request(request, release=True)
             if filtered is None:
                 from sglang.srt.managers.io_struct import (
@@ -385,6 +389,17 @@ class AwexSchedulerPlugin:
 
                 return ReleaseMemoryOccupationReqOutput()
             with _retract_memory_idle(scheduler, owner):
+                if _includes_weights(filtered) and frozen_draft is None:
+                    draft_model = get_draft_model(scheduler)
+                    if draft_model is not None:
+                        frozen_draft = FrozenDraftState(
+                            scheduler.tp_worker.model_runner.model, draft_model
+                        )
+                        logger.info(
+                            "[AWEX] preserved frozen draft: tensors=%d bytes=%d",
+                            frozen_draft.tensor_count,
+                            frozen_draft.nbytes,
+                        )
                 return original_release(filtered, *args, **kwargs)
 
         def _resume(request: Any, *args: Any, **kwargs: Any) -> Any:
@@ -395,12 +410,21 @@ class AwexSchedulerPlugin:
                 )
 
                 return ResumeMemoryOccupationReqOutput()
-            return original_resume(filtered, *args, **kwargs)
+            result = original_resume(filtered, *args, **kwargs)
+            if _includes_weights(filtered) and frozen_draft is not None:
+                frozen_draft.restore()
+                logger.info("[AWEX] restored frozen draft weights and buffers")
+            return result
 
         scheduler.release_memory_occupation = _release
         scheduler.resume_memory_occupation = _resume
         original_flush = getattr(scheduler, "flush_cache", None)
         if callable(original_flush):
+            cache_module = (
+                "sglang.srt.managers.mm_schedule"
+                if pkg_version.is_version_greater_or_equal("sglang", "0.5.20")
+                else "sglang.srt.managers.mm_utils"
+            )
 
             def _flush(*args, **kwargs):
                 with _retract_memory_idle(scheduler, owner):
@@ -413,11 +437,11 @@ class AwexSchedulerPlugin:
                         # Image hashes have no visual weight version. Establish
                         # the actor checkpoint once, then reuse features only
                         # when every visual parameter is known to be frozen.
-                        mm_utils = importlib.import_module(
-                            "sglang.srt.managers.mm_utils"
-                        )
-                        if mm_utils.embedding_cache is not None:
-                            mm_utils.embedding_cache.clear()
+                        embedding_cache = importlib.import_module(
+                            cache_module
+                        ).embedding_cache
+                        if embedding_cache is not None:
+                            embedding_cache.clear()
                         self._visual_embeddings_initialized = (
                             self._visual_embeddings_frozen
                         )
@@ -426,6 +450,9 @@ class AwexSchedulerPlugin:
             scheduler.flush_cache = _flush
             if owner is not scheduler and hasattr(owner, "flush_cache"):
                 owner.flush_cache = _flush
+            flush_wrapper = getattr(scheduler, "flush_wrapper", None)
+            if getattr(flush_wrapper, "_flush_cache", None) == original_flush:
+                flush_wrapper._flush_cache = _flush
         # Dispatchers cache bound methods before plugin binding.
         mapping = getattr(
             getattr(scheduler, "_request_dispatcher", None), "_mapping", {}
@@ -649,7 +676,7 @@ class AwexSchedulerPlugin:
             )
 
         def _maybe_restore_decode_metrics(stage, batch, result):
-            if os.environ.get("AREAL_AWEX_FORCE_SGLANG_METRICS", "1") != "1":
+            if envs.AREAL_AWEX_FORCE_SGLANG_METRICS.get() != "1":
                 return
             if stage != "after_process_batch_result" or batch is None:
                 return
@@ -894,11 +921,11 @@ class AwexSchedulerPlugin:
         _ver_key = _writer_version_key(_get_ip(), physical_gpu_id)
         writer_version_poll_timeout_s = max(
             0.1,
-            get_float_env_var("AWEX_WRITER_VERSION_POLL_TIMEOUT_S", 5.0),
+            envs.AWEX_WRITER_VERSION_POLL_TIMEOUT_S.get(),
         )
         writer_version_log_interval_s = max(
             writer_version_poll_timeout_s,
-            get_float_env_var("AWEX_WRITER_VERSION_LOG_INTERVAL_S", 60.0),
+            envs.AWEX_WRITER_VERSION_LOG_INTERVAL_S.get(),
         )
         last_writer_wait_log_s = 0.0
         version = None
@@ -927,7 +954,7 @@ class AwexSchedulerPlugin:
         retries = 0
         # Slow online environments can spend tens of minutes between updates.
         # Keep the reader alive across transient wait timeouts.
-        max_retries = int(os.environ.get("AWEX_READER_MAX_RETRIES", "1000"))
+        max_retries = envs.AWEX_READER_MAX_RETRIES.get()
 
         while True:
             try:
@@ -1127,7 +1154,7 @@ def register_awex_plugin() -> None:
             "(pid=%s, CUDA_VISIBLE_DEVICES=%s, AWEX_META_SERVER_ADDR=%s)",
             os.getpid(),
             os.environ.get("CUDA_VISIBLE_DEVICES", ""),
-            os.environ.get("AWEX_META_SERVER_ADDR", ""),
+            envs.AWEX_META_SERVER_ADDR.get(""),
         )
         try:
             _orig_init(self, *args, **kwargs)
@@ -1212,7 +1239,7 @@ def awex_run_scheduler_process(*args, **kwargs):
     """
     import os
 
-    meta_addr = os.environ.get("AWEX_META_SERVER_ADDR")
+    meta_addr = envs.AWEX_META_SERVER_ADDR.get()
     logger.info(
         "[AWEX] awex_run_scheduler_process starting "
         "(pid=%s, meta_server=%s, CUDA_VISIBLE_DEVICES=%s)",
@@ -1244,7 +1271,7 @@ if __name__ == "__main__":
         "(pid=%s, CUDA_VISIBLE_DEVICES=%s, AWEX_META_SERVER_ADDR=%s)",
         os.getpid(),
         os.environ.get("CUDA_VISIBLE_DEVICES", ""),
-        os.environ.get("AWEX_META_SERVER_ADDR", ""),
+        envs.AWEX_META_SERVER_ADDR.get(""),
     )
 
     from sglang.srt.entrypoints.http_server import launch_server
@@ -1254,10 +1281,10 @@ if __name__ == "__main__":
     _load_sglang_plugins_if_available()
     server_args = prepare_server_args(sys.argv[1:])
     from areal.v2.inference_service.sglang.launch_server import (
-        normalize_rocm_attention_backend,
+        normalize_attention_backend,
     )
 
-    normalize_rocm_attention_backend(server_args)
+    normalize_attention_backend(server_args)
     # In AWEX colocated mode the scheduler may not be able to serve requests
     # until the first weight sync (actor holds GPUs / writer version not yet
     # published). SGLang's warmup request would then hang for 600s

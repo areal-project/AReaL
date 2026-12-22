@@ -9,6 +9,7 @@ from areal.trainer.ppo.actor import (
     _policy_version_loss_mask,
     grpo_loss_fn,
 )
+from areal.trainer.ppo.loss_functions import mopd_loss, reference_kl_loss
 from areal.trainer.ppo.loss_reduction import prepare_policy_gradient_batch
 from areal.utils.data import pack_tensor_dict
 from areal.utils.stats_tracker import DistributedStatsTracker
@@ -68,6 +69,7 @@ def test_expired_tokens_have_zero_gradient_without_dropping_trajectory(
             eps_clip=0.2,
             eps_clip_higher=None,
             c_clip=None,
+            use_decoupled_loss=True,
             prox_logp_method="reuse_train_logp",
             loss_step=step,
         )
@@ -272,3 +274,32 @@ def test_pure_distillation_rejects_using_target_version():
     torch.testing.assert_close(
         logprobs.grad, torch.zeros_like(logprobs), rtol=0, atol=0
     )
+
+
+@pytest.mark.parametrize("loss_fn", [mopd_loss, reference_kl_loss])
+def test_named_loss_rejection_uses_target_versions(loss_fn):
+    """At version 4 the target ratios are exp(0.1) and 1, so only the first is rejected."""
+    logprobs = torch.full((1, 3), -1.8, requires_grad=True)
+    behavior = torch.full_like(logprobs, -2.0)
+    batch = {
+        "current_version": 4,
+        "versions": torch.tensor([[-1, 2, 3]]),
+        "prediction_versions": torch.tensor([[2, 3, -1]]),
+        "logprobs": behavior,
+        "ref_logp": torch.full_like(logprobs, -1.0),
+        "mopd_behavior_logprobs": behavior,
+        "mopd_teacher_logp_sum": torch.full_like(logprobs, -1.0),
+        "mopd_teacher_weight_sum": torch.ones_like(logprobs),
+    }
+    with patch("areal.trainer.ppo.loss_functions.stats_tracker"):
+        loss = loss_fn(
+            outputs={"logprobs": logprobs},
+            batch=batch,
+            mask=torch.tensor([[True, True, False]]),
+            rejection_sampling=RejectionSamplingConfig(upper=1.05),
+            prox_logp_method="loglinear",
+        )
+    loss.sum().backward()
+    expected = torch.tensor([[False, True, False]])
+    torch.testing.assert_close(loss != 0, expected, rtol=0, atol=0)
+    torch.testing.assert_close(logprobs.grad != 0, expected, rtol=0, atol=0)

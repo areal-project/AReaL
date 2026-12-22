@@ -48,6 +48,7 @@ from areal.engine.awex.utils import (
 )
 from areal.engine.megatron_utils.weight_residency import MegatronWeightResidency
 from areal.utils import logging
+from areal.utils.environ import envs
 
 if TYPE_CHECKING:
     from areal.engine.megatron_engine import MegatronEngine
@@ -118,7 +119,7 @@ class AwexMegatronAdapter(AwexTrainingAdapter):
 
     def eager_publish_train_info(self, meta_server_addr: str | None) -> None:
         """Publish train world metadata before the colocated reader starts."""
-        addr = meta_server_addr or os.environ.get("AWEX_META_SERVER_ADDR", "")
+        addr = meta_server_addr or envs.AWEX_META_SERVER_ADDR.get("")
         if not addr:
             return
         from areal.engine.awex.metadata import build_awex_train_info
@@ -202,6 +203,18 @@ class AwexMegatronAdapter(AwexTrainingAdapter):
 
             infer_conf["hf_config"] = SimpleNamespace(**infer_conf["hf_config"])
 
+        from areal.engine.awex.qwen3_5_fp8 import Qwen35FP8Policy
+
+        fp8_policy = None
+        if self._engine.hf_config.architectures[0] in Qwen35FP8Policy.architectures:
+            fp8_policy = Qwen35FP8Policy.from_config(infer_conf.get("hf_config", {}))
+            if fp8_policy is not None:
+                if self._dte_config.enabled:
+                    raise ValueError(
+                        "Qwen3.5 FP8 AWEX requires full weight transfer; disable DTE delta transfer"
+                    )
+                Qwen35FP8Policy.register_awex()
+
         if self._engine.hf_config.architectures == ["Qwen4ExpForConditionalGeneration"]:
             from awex.models.qwen4_exp import register_qwen4_exp_awex
 
@@ -237,6 +250,8 @@ class AwexMegatronAdapter(AwexTrainingAdapter):
             _EngineShim(self._engine), self._engine.hf_config, infer_conf
         )
         self._parameters_meta = resolver.get_parameters_meta()
+        if fp8_policy is not None:
+            fp8_policy.validate_metadata(self._parameters_meta)
         self._rank_info = get_rank_info_extractor("mcore")()
         self._weight_converter = get_train_weights_converter(
             "mcore",
@@ -261,11 +276,11 @@ class AwexMegatronAdapter(AwexTrainingAdapter):
         from awex.meta.meta_server import MetaServerClient, start_meta_server
 
         if not meta_server_addr:
-            meta_server_addr = os.environ.get("AWEX_META_SERVER_ADDR", "")
+            meta_server_addr = envs.AWEX_META_SERVER_ADDR.get("")
         if not meta_server_addr:
             host, port = start_meta_server()
             meta_server_addr = f"{host}:{port}"
-            os.environ["AWEX_META_SERVER_ADDR"] = meta_server_addr
+            os.environ[envs.AWEX_META_SERVER_ADDR.name] = meta_server_addr
             logger.info("Started MetaServer at %s", meta_server_addr)
 
         host, port = meta_server_addr.rsplit(":", 1)

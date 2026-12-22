@@ -92,7 +92,8 @@ def test_tis_sc_constant_reward_has_zero_expected_gradient(cap, full_head):
 
 @pytest.mark.parametrize("cap", [0.5, 2.0])
 @pytest.mark.parametrize(
-    "case", ["zero_tail", "zero_head", "tiny_train_tail", "matched"]
+    "case",
+    ["zero_tail", "zero_head", "zero_train_head", "tiny_train_tail", "matched"],
 )
 def test_tis_sc_probability_edge_cases(case, cap):
     p = torch.tensor([0.4, 0.35, 0.2, 0.05], dtype=torch.float64)
@@ -101,6 +102,8 @@ def test_tis_sc_probability_edge_cases(case, cap):
         q = torch.tensor([0.75, 0.25], dtype=torch.float64)
     elif case == "zero_head":
         q[0] = 0
+    elif case == "zero_train_head":
+        p = torch.tensor([0.0, 0.6, 0.3, 0.1], dtype=torch.float64)
     elif case == "tiny_train_tail":
         p = torch.tensor([0.6, 0.4 - 1e-8, 5e-9, 5e-9], dtype=torch.float64)
     elif case == "matched":
@@ -135,7 +138,7 @@ def test_tis_sc_rejects_invalid_upper(cap):
 @pytest.mark.parametrize(
     "options",
     [
-        dict(action="mask"),
+        dict(action="mask", level="sequence"),
         dict(action="clamp", level="sequence"),
         dict(action="clamp", lower=0.5),
         dict(action="mask", metric="kl_k2"),

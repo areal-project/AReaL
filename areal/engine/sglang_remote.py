@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 
+import json
 import os
 import subprocess
 import sys
@@ -35,9 +36,16 @@ from areal.infra.platforms import current_platform
 from areal.infra.utils.launcher import TRITON_CACHE_PATH
 from areal.infra.workflow_executor import WorkflowTaskResult
 from areal.utils import perf_tracer, stats_tracker
+from areal.utils.environ import envs
+from areal.utils.errors import ModelExecutionTimeoutError
+from areal.utils.generation_context import is_sglang_context_rejection
 from areal.utils.logging import getLogger
 from areal.utils.network import find_free_ports, format_host_for_url
-from areal.utils.sglang_image import image_request_kwargs
+from areal.utils.sglang_image import (
+    MM_PLACEHOLDER_MISMATCH,
+    image_request_kwargs,
+    is_image_count_rejection,
+)
 
 logger = getLogger("SGLangRemote")
 
@@ -77,15 +85,17 @@ def _resolve_colocated_base_gpu_id(
     device_control_env_var = current_platform.device_control_env_var
     isolated_devices = _has_isolated_device_namespace(env, gpus_per_server)
 
-    explicit_base_gpu_id = env.get("AREAL_SGLANG_BASE_GPU_ID")
+    explicit_base_gpu_id = envs.AREAL_SGLANG_BASE_GPU_ID.get(environ=env)
     if explicit_base_gpu_id is not None:
-        resolved = _nonnegative_int(explicit_base_gpu_id, "AREAL_SGLANG_BASE_GPU_ID")
+        resolved = _nonnegative_int(
+            explicit_base_gpu_id, envs.AREAL_SGLANG_BASE_GPU_ID.name
+        )
         if isolated_devices and resolved != 0:
             raise ValueError(
                 "AREAL_SGLANG_BASE_GPU_ID must be 0 when the worker has an "
                 f"isolated {device_control_env_var} namespace"
             )
-        return resolved, "AREAL_SGLANG_BASE_GPU_ID"
+        return resolved, envs.AREAL_SGLANG_BASE_GPU_ID.name
 
     if isolated_devices:
         return 0, device_control_env_var
@@ -104,8 +114,54 @@ def _resolve_colocated_base_gpu_id(
 class SGLangBackend:
     """SGLang-specific backend implementation for remote inference."""
 
+    request_id_field = "rid"
+
     def __init__(self) -> None:
         self._readiness_endpoint = "/health"
+
+    @staticmethod
+    def generation_error(status: int, error_body: str) -> Exception | None:
+        """Recognize SGLang's running deadline, never generic HTTP 503 errors."""
+        if status != 503:
+            return None
+        try:
+            error = json.loads(error_body)
+        except (TypeError, ValueError):
+            return None
+        if (
+            isinstance(error, dict)
+            and error.get("object") == "error"
+            and error.get("message") == "Request running timeout reached."
+            and error.get("type") == "503"
+            and type(error.get("code")) is int
+            and error["code"] == 503
+        ):
+            return ModelExecutionTimeoutError()
+        return None
+
+    @staticmethod
+    def is_generation_rejection(status: int, error_body: str) -> bool:
+        """Recognize input rejections before SGLang schedules generation.
+
+        Other 400s can originate after scheduling and remain uncertain. A
+        truncated or malformed error body cannot establish terminal rejection.
+        """
+        if status != 400:
+            return False
+        try:
+            payload = json.loads(error_body)
+        except (ValueError, TypeError):
+            return False
+        error = payload.get("error") if isinstance(payload, dict) else None
+        message = error.get("message") if isinstance(error, dict) else None
+        return isinstance(message, str) and (
+            message == MM_PLACEHOLDER_MISMATCH
+            # SGLang 0.5.20 raises this ValueError in submit_data_loading_tasks
+            # during tokenization, before sending the request to the scheduler.
+            or message == "No data iterator found for token: <|video_pad|>"
+            or is_image_count_rejection(message)
+            or is_sglang_context_rejection(message)
+        )
 
     @staticmethod
     def build_server_env(env: Mapping[str, str]) -> dict[str, str]:
@@ -203,6 +259,12 @@ class SGLangBackend:
         finish_reason = meta_info["finish_reason"]
         stop_reason = finish_reason["type"]
         stop_message = finish_reason.get("message", "")
+        if (
+            stop_reason == "abort"
+            and finish_reason.get("status_code") == 503
+            and stop_message == "Request running timeout reached."
+        ):
+            raise ModelExecutionTimeoutError()
 
         # Extract routed_experts information if available
         routed_experts = meta_info.get("routed_experts", None)
@@ -383,9 +445,7 @@ class SGLangBackend:
         assert meta.gen_allocation is not None
         gen_parallel = meta.gen_allocation.parallel
         group_name = meta.nccl_group_name
-        theta_native = (
-            os.environ.get("AREAL_SGLANG_FORK", "").strip().lower() == "theta"
-        )
+        theta_native = envs.AREAL_SGLANG_FORK.get().strip().lower() == "theta"
         if theta_native and gen_parallel.pp_size != 1:
             # Theta's native update group identifies workers by TP rank only;
             # it has no pp_rank request field or per-PP-stage dispatch.
@@ -532,13 +592,14 @@ class SGLangBackend:
                 "input IDs together with image data may be processed again by the "
                 "server. Set skip_tokenizer_init=True for VLM rollout recipes."
             )
-        awex_meta_addr = server_args.pop(
-            "awex_meta_server_addr", None
-        ) or os.environ.get("AWEX_META_SERVER_ADDR")
+        awex_meta_addr = (
+            server_args.pop("awex_meta_server_addr", None)
+            or envs.AWEX_META_SERVER_ADDR.get()
+        )
         awex_colocate = server_args.pop("awex_colocate_mode", False)
-        theta_native = os.environ.get(
-            "AREAL_SGLANG_FORK", ""
-        ).strip().lower() == "theta" and not (awex_colocate or awex_meta_addr)
+        theta_native = envs.AREAL_SGLANG_FORK.get().strip().lower() == "theta" and not (
+            awex_colocate or awex_meta_addr
+        )
         if theta_native:
             if server_args.get("pp_size", 1) != 1:
                 raise ValueError(
@@ -593,11 +654,18 @@ class SGLangBackend:
                 fallback_base_gpu_id,
                 awex_transfer_rank_base,
             )
+        else:
+            # On XPU every worker sees the whole node, so offset base_gpu_id to
+            # this worker's first device. Identity on other platforms.
+            base_gpu_id = int(server_args.get("base_gpu_id", 0))
+            local_base_gpu_id = current_platform.local_device_index(base_gpu_id)
+            if local_base_gpu_id != base_gpu_id:
+                server_args["base_gpu_id"] = local_base_gpu_id
         cmd = SGLangConfig.build_cmd_from_args(server_args)
         _env = self.build_server_env(os.environ)
         _env.setdefault("PYTHONFAULTHANDLER", "1")
         if awex_transfer_rank_base is not None:
-            _env["AWEX_TRANSFER_RANK_BASE"] = str(awex_transfer_rank_base)
+            _env[envs.AWEX_TRANSFER_RANK_BASE.name] = str(awex_transfer_rank_base)
 
         awex_graph_memory_saver = bool(
             (awex_colocate or awex_meta_addr)
@@ -608,16 +676,9 @@ class SGLangBackend:
             # from --enable-memory-saver. This must be set before graph capture.
             _env.setdefault("SGLANG_MEMORY_SAVER_CUDA_GRAPH", "1")
 
-        drop_ld_preload_default = "1" if (awex_colocate or awex_meta_addr) else "0"
-        if _env.get(
-            "AREAL_SGLANG_DROP_LD_PRELOAD", drop_ld_preload_default
-        ).strip().lower() in {
-            "1",
-            "true",
-            "yes",
-            "y",
-            "on",
-        }:
+        if envs.AREAL_SGLANG_DROP_LD_PRELOAD.get(
+            default=bool(awex_colocate or awex_meta_addr), environ=_env
+        ):
             dropped = _env.pop("LD_PRELOAD", "")
             dropped_tms = {
                 key: _env.pop(key)
@@ -643,7 +704,7 @@ class SGLangBackend:
                 for c in cmd
             ]
             if awex_meta_addr:
-                _env["AWEX_META_SERVER_ADDR"] = awex_meta_addr
+                _env[envs.AWEX_META_SERVER_ADDR.name] = awex_meta_addr
             logger.info("AWEX mode: using awex_sglang_plugin entry, cmd=%s", cmd[:4])
         elif theta_native:
             # The pinned Theta fork exposes the native distributed-update API.
@@ -679,8 +740,22 @@ class RemoteSGLangEngine(InferenceEngine):
         Configuration for the inference engine
     """
 
-    def __init__(self, config: InferenceEngineConfig):
+    def __init__(
+        self,
+        config: InferenceEngineConfig,
+        *,
+        mm_process_config: str | dict[str, Any] | None = None,
+    ):
         self.config = config
+        # SGLangConfig.build_args serializes the mapping for its CLI.
+        if isinstance(mm_process_config, str):
+            mm_process_config = json.loads(mm_process_config)
+        image = (mm_process_config or {}).get("image") or {}
+        self.image_pixel_bounds = {
+            key: image[key]
+            for key in ("min_pixels", "max_pixels")
+            if image.get(key) is not None
+        }
         # Pure composition - create internal engine with SGLang backend
         self._engine = RemoteInfEngine(config, SGLangBackend())
 

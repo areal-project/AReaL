@@ -62,6 +62,10 @@ def scale_outcome(inputs: OutcomeRewardInputs, *, factor: float) -> OutcomeResul
 `kwargs: {factor: 0.5}`。该模块需要在所有 actor worker 上可导入。函数必须保持行顺序、分组和设备，不应原地修改输入 mapping 或
 tensor。
 
+在 v1 proxy workflow 中，agent 可以通过 `augment_exported_interactions(interactions)` 提供额外的
+outcome 输入。 该 hook 在响应校验之后、分组之前运行。将与行对齐的 tensor 添加到每个 interaction 的 tensor 字典中，并为 batch
+内所有 interaction 提供相同的 tensor 键。
+
 奖励归一化使用显式 logical rollout 参考奖励时，自定义 shaping 还必须返回
 `OutcomeResult.normalization_rewards`：每个 logical rollout 一个变换后的参考值，尚未经过 bias、scaling 和
 clipping。原始参考值与行映射在 `meta.rollout_groups` 中。没有显式参考值时，同一 logical rollout
@@ -71,7 +75,8 @@ tensor row 数，`meta.logical_group_sizes` 统计 logical rollout 数。Shaped 
 
 时序函数接收 `areal.trainer.ppo.advantage_algorithms.TemporalInputs`，返回
 `TemporalResult(advantages, returns, total_rewards)`。输入已按 next-token prediction
-对齐，outcome、KL 和折叠后的 process rewards 分开传递。显式 `bootstrap_values` 来自每条轨迹实际最后一个有效 token。自定义
+对齐，outcome、KL 和折叠后的 process rewards 分开传递。显式 `bootstrap_values` 来自每条轨迹实际最后一个有效
+token。`seq_no_eos_mask` 仅对由 `mask_no_eos_with_zero=True` 屏蔽了终局奖励的截断轨迹启用末尾自举。自定义
 estimator 可调用 `areal.trainer.ppo.gae.compute_gae_lambda`，传入自身的时间单位以解析 callable
 lambda。`total_rewards` 是按 token 对齐的监控奖励。
 

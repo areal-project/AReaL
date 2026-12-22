@@ -14,10 +14,10 @@ import json
 import sys
 import threading
 from types import SimpleNamespace
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, create_autospec
 
 import pytest
-from openai import AsyncOpenAI
+from openai import APIError, APIStatusError, AsyncOpenAI
 from openai.types.chat import ChatCompletion, ChatCompletionChunk, ChatCompletionMessage
 from openai.types.chat.chat_completion import Choice
 from openai.types.chat.chat_completion_chunk import Choice as ChunkChoice
@@ -29,6 +29,7 @@ from areal.api import ModelResponse
 from areal.experimental.openai.client import ArealOpenAI, AsyncCompletionsWithReward
 from areal.experimental.openai.proxy import proxy_rollout_server as srv
 from areal.experimental.openai.types import InteractionWithTokenLogpReward
+from areal.v2.inference_service.router.client import GenerationConnectionError
 
 # ---------------------------------------------------------------------------
 # Helpers (same pattern as test_proxy_rollout_server.py)
@@ -545,6 +546,51 @@ async def test_sdk_template_options_reach_internal_client(monkeypatch, enable_th
     assert captured == [{"chat_template_kwargs": options}]
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+async def test_generation_connection_failure_is_not_retried(monkeypatch, stream):
+    calls = 0
+
+    async def create(**kwargs):
+        nonlocal calls
+        calls += 1
+        raise GenerationConnectionError("Backend connection failed before send")
+
+    mock_client = MagicMock()
+    mock_client.chat.completions.create = create
+    monkeypatch.setattr(srv, "_openai_client", mock_client)
+    monkeypatch.setattr(srv, "_capacity", 1)
+
+    async with _client() as client:
+        start = await client.post(
+            "/rl/start_session", headers=_admin_headers(), json={"task_id": "connect"}
+        )
+        sdk = AsyncOpenAI(
+            base_url="http://testserver/v1",
+            api_key=start.json()["api_key"],
+            http_client=client,
+            max_retries=2,
+        )
+        request = {"model": "default", "messages": [{"role": "user", "content": "hi"}]}
+        if stream:
+            response = await sdk.chat.completions.create(**request, stream=True)
+            with pytest.raises(APIError) as error:
+                async with response:
+                    async for _ in response:
+                        pass
+        else:
+            with pytest.raises(APIStatusError) as error:
+                await sdk.chat.completions.create(**request)
+            assert error.value.status_code == 424
+            assert error.value.response.headers["x-should-retry"] == "false"
+
+    assert error.value.code == GenerationConnectionError.code
+    assert calls == 1
+    session = srv._session_cache[start.json()["session_id"]]
+    assert session.system_error
+    assert not session.completions
+
+
 class TestChatCompletionsEndpoint:
     """Verify both supported chat-completions paths."""
 
@@ -665,6 +711,68 @@ class TestChatCompletionsEndpoint:
         release_generation.set()
         remaining = [chunk async for chunk in iterator]
         assert remaining[-1] == "data: [DONE]\n\n"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("disconnect", [False, True])
+    async def test_paused_stream_defers_generation_until_resume(
+        self, monkeypatch, _mock_openai_client, disconnect
+    ):
+        engine = MagicMock()
+        engine.config.agent.chat_template_kwargs = {}
+        monkeypatch.setattr(srv, "_engine", engine)
+        monkeypatch.setattr(srv, "_resume_streams", None)
+        monkeypatch.setattr(srv, "_STREAM_HEARTBEAT_INTERVAL_SECONDS", 0.01)
+        monkeypatch.setattr(srv, "_capacity", 1)
+        create = create_autospec(_fake_create, side_effect=_fake_create)
+        monkeypatch.setattr(srv._openai_client.chat.completions, "create", create)
+
+        async with _client() as client:
+            session = await client.post(
+                "/rl/start_session",
+                headers=_admin_headers(),
+                json={"task_id": "paused"},
+            )
+            session.raise_for_status()
+            # The colocated trainer pauses before PPO and again before weight sync.
+            for _ in range(2):
+                (
+                    await client.post("/call", json={"method": "pause"})
+                ).raise_for_status()
+            response = await srv.chat_completions(
+                {
+                    "messages": [{"role": "user", "content": "hi"}],
+                    "model": "test",
+                    "stream": True,
+                },
+                session_id=session.json()["session_id"],
+            )
+            assert response.status_code == 200
+            iterator = response.body_iterator
+            prelude = json.loads((await anext(iterator)).removeprefix("data: "))
+            assert prelude["choices"][0]["delta"] == {
+                "role": "assistant",
+                "content": "",
+            }
+            for _ in range(2):
+                assert await asyncio.wait_for(anext(iterator), 1) == ": ping\n\n"
+                create.assert_not_awaited()
+            if disconnect:
+                await iterator.aclose()
+            (await client.post("/call", json={"method": "resume"})).raise_for_status()
+            if disconnect:
+                create.assert_not_awaited()
+            else:
+                events = [event async for event in iterator]
+                assert events[-1] == "data: [DONE]\n\n"
+                chunks = [
+                    json.loads(e.removeprefix("data: "))
+                    for e in events[:-1]
+                    if e.startswith("data: ")
+                ]
+                assert [c["choices"][0]["delta"]["content"] for c in chunks] == [
+                    "hello"
+                ]
+                create.assert_awaited_once()
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("path", ["/chat/completions", "/v1/chat/completions"])
