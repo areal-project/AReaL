@@ -70,7 +70,12 @@ except ImportError:  # pragma: no cover
 
 # fla / causal-conv1d kernels (optional import; required at runtime for KDA).
 try:
-    from fla.modules.l2norm import l2_norm as l2norm
+    try:
+        from fla.modules.norm.l2norm import l2_norm as l2norm
+    except ModuleNotFoundError as exc:
+        if exc.name not in ("fla.modules.norm", "fla.modules.norm.l2norm"):
+            raise
+        from fla.modules.l2norm import l2_norm as l2norm
     from fla.ops.kda import chunk_kda, fused_recurrent_kda
 
     HAVE_FLA = True
@@ -930,6 +935,17 @@ class KimiDeltaAttention(MegatronModule):
             )
         beta = beta.float().sigmoid()
 
+        # Only TE's grad-enabled single-layer replay may retain FLA intermediates.
+        # Never keep them in the original no-grad pipeline forward.
+        replay_phase = getattr(self, "ling_replay_phase", None)
+        replay_args = {}
+        if (
+            replay_phase is not None
+            and self.training
+            and torch.is_grad_enabled()
+            and replay_phase()
+        ):
+            replay_args["disable_recompute"] = True
         core_attn_out, _ = chunk_kda(
             q=query,
             k=key,
@@ -945,6 +961,7 @@ class KimiDeltaAttention(MegatronModule):
             safe_gate=self.safe_gate,
             lower_bound=self.lower_bound,
             cu_seqlens=cu_seqlens_q,
+            **replay_args,
         )
 
         # Output gate `gate` (no_kda_lora -> Identity, already produced by in_proj).

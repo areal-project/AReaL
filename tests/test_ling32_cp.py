@@ -15,9 +15,10 @@ def test_ling_uses_model_owned_packing():
     )
 
 
+@pytest.mark.parametrize("flat", [True, False])
 @pytest.mark.parametrize("pre_process", [True, False])
 def test_ling_cp_preserves_sample_positions_and_embedding_gradients(
-    monkeypatch, pre_process
+    monkeypatch, pre_process, flat
 ):
     pytest.importorskip("megatron.core")
     from megatron.core.models.gpt.gpt_model import GPTModel
@@ -55,6 +56,15 @@ def test_ling_cp_preserves_sample_positions_and_embedding_gradients(
     expected_positions = torch.cat(
         (positions[:, 0, :8], positions[:, 1]), dim=1
     ).unsqueeze(1)
+    if flat:
+        model._vl_config.vision_config = SimpleNamespace(spatial_merge_size=2)
+        ids = expected_ids
+        params.ling_flat_rope = True
+        expected_positions = (
+            torch.cat((torch.arange(8), torch.arange(12)))
+            .view(1, 1, -1)
+            .expand(3, 1, -1)
+        )
     monkeypatch.setattr(packing.mpu, "get_context_parallel_world_size", lambda: 2)
     for rank, indices in enumerate(
         ([0, 1, 6, 7, 8, 9, 10, 17, 18, 19], [2, 3, 4, 5, 11, 12, 13, 14, 15, 16])
