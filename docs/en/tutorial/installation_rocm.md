@@ -154,11 +154,14 @@ We recommend the image. To install AReaL into your own ROCm environment instead:
     nearest even instead. They only affect kernels compiled after they are set, so
     delete any existing builds under `~/.aiter/build/` and run again.
 
-- If you install SGLang yourself and plan to set `SGLANG_USE_AITER=1`, run the command
-  below once after installing it and before training. It patches SGLang 0.5.20, the
-  version AReaL currently pairs with, so MoE weights keep the layout aiter expects after
-  online weight updates, including updates from disk; it refuses to run on any other
-  SGLang version. Without aiter the patch is not needed:
+- If you install the environment yourself, set `SGLANG_USE_AITER=1` or
+  `VLLM_ROCM_USE_AITER=1` for your inference backend.
+
+- If you install SGLang yourself and set `SGLANG_USE_AITER=1`, run the command below
+  once after installing it and before training. It patches SGLang 0.5.20, the version
+  AReaL currently pairs with, so MoE weights keep the layout aiter expects after online
+  weight updates, including updates from disk; it refuses to run on any other SGLang
+  version. Without aiter the patch is not needed:
 
   ```bash
   python -m areal.engine.sglang_aiter_moe_layout
@@ -196,10 +199,12 @@ Qwen3-30B-A3B with SGLang on 8 × MI308X, **rollout is about 3× faster with ait
 train-vs-rollout consistency is not affected.
 
 Images built from `Dockerfile.rocm` already include the MoE layout patch and the
-rounding variables. Before training, export `SGLANG_USE_AITER=1` or
-`VLLM_ROCM_USE_AITER=1` for your inference backend. With vLLM, also add
-`+rollout.setup_timeout=1200`, because compiling the aiter kernels on the first start
-can exceed the default 300 s setup timeout.
+rounding variables, and set both `SGLANG_USE_AITER=1` and `VLLM_ROCM_USE_AITER=1`. On
+the first start, add `+rollout.setup_timeout=1200` with either backend: compiling the
+aiter kernels and loading the model can exceed the default 300 s setup timeout. With an
+empty aiter kernel cache, Qwen3-30B-A3B on 8 × MI308X took about 7 minutes to start with
+SGLang and about 14 minutes with vLLM. Later starts reuse the compiled kernels under
+`~/.aiter/`.
 
 If you install the environment yourself instead of using the image, check the following
 before training:
@@ -219,8 +224,8 @@ are not needed. If the image environment already sets
 
 | Variable                          | Purpose                                                                                                                                                                                                 |
 | --------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `SGLANG_USE_AITER=1`              | Recommended, off by default. Uses aiter kernels for SGLang's MoE, LayerNorm and other operators. See [Accelerate Rollout with aiter](#accelerate-rollout-with-aiter).                                   |
-| `VLLM_ROCM_USE_AITER=1`           | Recommended, off by default. Uses aiter kernels in vLLM. See [Accelerate Rollout with aiter](#accelerate-rollout-with-aiter).                                                                           |
+| `SGLANG_USE_AITER=1`              | Set by `Dockerfile.rocm`; set it yourself otherwise. Uses aiter kernels for SGLang's MoE, LayerNorm and other operators. See [Accelerate Rollout with aiter](#accelerate-rollout-with-aiter).           |
+| `VLLM_ROCM_USE_AITER=1`           | Set by `Dockerfile.rocm`; set it yourself otherwise. Uses aiter kernels in vLLM. See [Accelerate Rollout with aiter](#accelerate-rollout-with-aiter).                                                   |
 | `AREAL_ALLOW_DEFAULT_ADMIN_KEY=1` | Required when a service starts on a non-loopback address without a custom `admin_api_key`; otherwise AReaL refuses to start. Use it only on a trusted network.                                          |
 | `VLLM_SERVER_DEV_MODE=1`          | Optional, needed only for vLLM colocation; export it before training. vLLM 0.33.0 serves the `/sleep` and `/wake_up` endpoints colocation needs only in dev mode. Separated deployments do not need it. |
 

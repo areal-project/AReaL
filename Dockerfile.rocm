@@ -107,6 +107,10 @@ ENV NVTE_FLASH_ATTN=1 NVTE_FUSED_ATTN=1
 # RMSNorm returns inf).
 ENV OPUS_FP32_to_BF16_DEFAULT=0 \
     CK_TILE_FLOAT_TO_BFLOAT16_DEFAULT=0
+# Both inference backends run with aiter on ROCm: the MoE layout patch and the rounding variables
+# above are for it, and it is the validated configuration. Each backend reads only its own variable.
+ENV SGLANG_USE_AITER=1 \
+    VLLM_ROCM_USE_AITER=1
 
 ##############################################################
 # Install AReaL from local source (last for fast iteration)

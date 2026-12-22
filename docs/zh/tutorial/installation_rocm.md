@@ -135,7 +135,9 @@ pip install --no-deps --no-build-isolation -e .
     logprob 差异约增大一倍；设为 `0` 改为就近舍入。这两个变量只影响设置之后 才编译的 kernel，如果 `~/.aiter/build/`
     下已有编译结果，请删除后重新运行。
 
-- 如果自己安装 SGLang 并打算开启 `SGLANG_USE_AITER=1`，请在安装之后、开始训练之前执行一次下面的命令。它会给 AReaL 当前对应的 SGLang
+- 如果自己安装环境，请按推理后端设置 `SGLANG_USE_AITER=1` 或 `VLLM_ROCM_USE_AITER=1`。
+
+- 如果自己安装 SGLang 并开启了 `SGLANG_USE_AITER=1`，请在安装之后、开始训练之前执行一次下面的命令。它会给 AReaL 当前对应的 SGLang
   0.5.20 版本打补丁，使在线权重更新（包括从磁盘更新）后 MoE 权重仍保持 aiter 要求的布局；遇到其他 SGLang 版本时会拒绝执行。不开启 aiter
   时不需要这个补丁：
 
@@ -167,9 +169,10 @@ pip install --no-deps --no-build-isolation -e .
 [aiter](https://github.com/ROCm/aiter) 是 AMD 的高性能算子库。推荐在 rollout 中开启，以达到更优的性能。例如，在 8 ×
 MI308X 上用 SGLang 训练 Qwen3-30B-A3B 时，**开启 aiter 后 rollout 约快 3 倍**，并且不影响训推一致性。
 
-使用 `Dockerfile.rocm` 构建的镜像已包含 MoE 布局补丁和舍入变量，启动训练前只需按推理后端 export `SGLANG_USE_AITER=1` 或
-`VLLM_ROCM_USE_AITER=1`。使用 vLLM 时需同时加上 `+rollout.setup_timeout=1200`，以免首次编译 aiter kernel
-超过默认 300 秒的启动超时。
+使用 `Dockerfile.rocm` 构建的镜像已包含 MoE 布局补丁和舍入变量，并默认设置了 `SGLANG_USE_AITER=1` 和
+`VLLM_ROCM_USE_AITER=1`。无论使用哪个后端，首次启动时都请加上 `+rollout.setup_timeout=1200`：编译 aiter kernel
+和加载模型可能超过默认 300 秒的启动超时。在 aiter kernel 缓存为空时，8 × MI308X 上 Qwen3-30B-A3B 用 SGLang 启动约需 7
+分钟，用 vLLM 约需 14 分钟。之后的启动会复用 `~/.aiter/` 下已编译的 kernel。
 
 如果没有使用镜像，自己安装环境时，训练前请确认：
 
@@ -183,12 +186,12 @@ MI308X 上用 SGLang 训练 Qwen3-30B-A3B 时，**开启 aiter 后 rollout 约�
 
 ## 环境变量
 
-| 变量                              | 作用                                                                                                                                                         |
-| --------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `SGLANG_USE_AITER=1`              | 推荐开启，默认关闭。让 SGLang 的 MoE、LayerNorm 等算子使用 aiter kernel。见[使用 aiter 加速 rollout](#%E4%BD%BF%E7%94%A8-aiter-%E5%8A%A0%E9%80%9F-rollout)。 |
-| `VLLM_ROCM_USE_AITER=1`           | 推荐开启，默认关闭。让 vLLM 使用 aiter kernel。见[使用 aiter 加速 rollout](#%E4%BD%BF%E7%94%A8-aiter-%E5%8A%A0%E9%80%9F-rollout)。                           |
-| `AREAL_ALLOW_DEFAULT_ADMIN_KEY=1` | 在非回环地址上启动服务、且没有设置自定义 `admin_api_key` 时必须设置，否则 AReaL 会拒绝启动。只应在可信网络中使用。                                           |
-| `VLLM_SERVER_DEV_MODE=1`          | 可选，只有 vLLM 共卡模式需要，请在启动训练前 export。vLLM 0.33.0 只在开发模式下提供共卡模式所需的 `/sleep` 和 `/wake_up` 接口。分离部署不需要设置。          |
+| 变量                              | 作用                                                                                                                                                                                       |
+| --------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `SGLANG_USE_AITER=1`              | `Dockerfile.rocm` 已默认设置；自己安装时需要设置。让 SGLang 的 MoE、LayerNorm 等算子使用 aiter kernel。见[使用 aiter 加速 rollout](#%E4%BD%BF%E7%94%A8-aiter-%E5%8A%A0%E9%80%9F-rollout)。 |
+| `VLLM_ROCM_USE_AITER=1`           | `Dockerfile.rocm` 已默认设置；自己安装时需要设置。让 vLLM 使用 aiter kernel。见[使用 aiter 加速 rollout](#%E4%BD%BF%E7%94%A8-aiter-%E5%8A%A0%E9%80%9F-rollout)。                           |
+| `AREAL_ALLOW_DEFAULT_ADMIN_KEY=1` | 在非回环地址上启动服务、且没有设置自定义 `admin_api_key` 时必须设置，否则 AReaL 会拒绝启动。只应在可信网络中使用。                                                                         |
+| `VLLM_SERVER_DEV_MODE=1`          | 可选，只有 vLLM 共卡模式需要，请在启动训练前 export。vLLM 0.33.0 只在开发模式下提供共卡模式所需的 `/sleep` 和 `/wake_up` 接口。分离部署不需要设置。                                        |
 
 **注意**：
 
