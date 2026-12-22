@@ -1,20 +1,24 @@
 # SPDX-License-Identifier: Apache-2.0
 
-"""Full-vocab streaming-LSE Total Variation (TV) distillation and two-step chained MTP BPTT.
+"""Top-K approximate Total Variation (TV) distillation with exact full-vocabulary
+(streaming-LSE) normalization and two-step chained MTP BPTT.
 
-Implements memory-efficient TV distillation for Megatron-Core Multi-Token Prediction
-(MTP) draft heads:
+Implements memory-efficient top-K approximate TV distillation for Megatron-Core
+Multi-Token Prediction (MTP) draft heads:
 
 1. Teacher source isolation: captures compressed-domain (``loss_mask > 0``)
    post-norm trunk hidden states (detached) without materializing ``[S, V]``
    teacher logits across the full sequence.
 2. Chunked streaming FP32 LSE + TP-aware top-K extraction: processes row chunks
-   (default 512) and vocab column tiles (default 16384) so full-vocab probability
-   denominators never materialize ``[S, V]`` probability or gradient tables.
-3. Exact analytical TV gradients (hard step or sigmoid-smoothed with ``tau > 0``)
-   computed via two-pass column streaming, local-shard scatter masks, and
-   detached LM-head weights (zero gradient to ``output_layer.weight`` / shared
-   embeddings).
+   (default 512) and vocab column tiles (default 16384) to compute exact
+   full-vocabulary normalization denominators without materializing ``[S, V]``
+   probability or gradient tables, then evaluates teacher-student overlap over
+   the teacher's top-K tokens (an upper bound on full-vocabulary TV with
+   truncation error ``<= min(P_tail, Q_tail)``).
+3. Exact analytical gradients of the top-K approximate TV objective (hard step
+   or sigmoid-smoothed with ``tau > 0``) computed via two-pass column streaming,
+   local-shard scatter masks, and detached LM-head weights (zero gradient to
+   ``output_layer.weight`` / shared embeddings).
 4. Two-step chained MTP replay (``mtp_tv_two_step_chain=True``):
    - Pass 1 consumes MCore's internally rolled tokens ``ids[i+1]`` and
      ``trunk_hidden.detach()``.
@@ -25,9 +29,10 @@ Implements memory-efficient TV distillation for Megatron-Core Multi-Token Predic
    - Compressed-domain alignment enforces both segment boundaries and hole-free
      contiguity (``pos_pad[s:s+n] - pos_pad[:n] == s``) so mid-sequence
      ``mask == 0`` holes never misalign teacher targets.
-   - Straight-through surrogate stays outside ``torch.no_grad()`` and sums
-     chunk-normalized gradients directly without double-dividing by global token
-     counts.
+   - Straight-through surrogate stays outside ``torch.no_grad()`` and normalizes
+     every chunk's analytical gradient by the same global valid-token count
+     ``N1 = alignment.m1.sum()`` used by the forward loss ``real_scalar``, so
+     chunking is mathematically invariant to ``proj_chunk_size``.
 """
 
 from __future__ import annotations
@@ -540,15 +545,21 @@ def compute_chunk_tv_grad_h(
     temperature: float = 1.0,
     tp_group: dist.ProcessGroup | None = None,
     diagnostics: bool = False,
+    denom_override: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, dict[str, float]]:
-    """Two-pass streaming analytical gradient ``dL_TV / dh``.
+    """Two-pass streaming analytical gradient ``dL_TV^(K) / dh``.
 
-    Forward objective:
+    Forward objective (top-K approximate TV with exact full-vocab normalization):
         ``L_TV^(K) = 1 - sum_{k in K} min(p_k, q_k)``
     Analytical logit gradient (zero row-sum via softmax Jacobian):
         ``dL / dz_j = q_j * (S_K - I_j)``, where ``I_j = 1[j in K, q_j <= p_j]``
         (or ``sigmoid((p_j - q_j) / tau)`` when ``tau > 0``) and
         ``S_K = sum_{k in K} q_k * I_k``.
+
+    When ``denom_override`` is provided (e.g. the microbatch-global valid token
+    count ``N1``), gradients are divided by ``denom_override`` rather than the
+    local chunk valid count so summing across chunks matches the exact gradient
+    of the global-mean forward loss regardless of ``proj_chunk_size``.
 
     Returns ``(loss_row [C] detached fp32, dh [C, H] in student_hidden.dtype, diag)``.
     """
@@ -625,8 +636,11 @@ def compute_chunk_tv_grad_h(
 
     # Pass 2: analytical dL/dz -> dL/dh (LM-head weight detached, zero wgrad).
     row_mask_f = row_mask.float()
-    nv_chunk = row_mask_f.sum().clamp_min(1.0)
-    row_factor = (row_mask_f / nv_chunk) * inv_temp
+    if denom_override is not None:
+        denom = denom_override.to(device=device, dtype=torch.float32).clamp_min(1.0)
+    else:
+        denom = row_mask_f.sum().clamp_min(1.0)
+    row_factor = (row_mask_f / denom) * inv_temp
 
     dh_fp32 = torch.zeros((rows, hidden_dim), dtype=torch.float32, device=device)
     grad_row_sum = (
@@ -686,9 +700,10 @@ def _compute_tv_surrogate_loss(
     Invariants:
     - Surrogate terms ``prow1`` / ``prow2`` are constructed outside ``no_grad``
       so ``comb`` carries ``grad_fn`` back to ``h1_c`` and ``h2_c``.
-    - Each chunk's analytical gradient ``dh`` is normalized by its chunk valid
-      count ``nv_chunk``; ``comb`` is summed directly across chunks without
-      dividing again by global ``N1`` (avoiding double-normalization collapse).
+    - Every chunk's analytical gradient ``dh`` is normalized by the same global
+      valid-token count ``n1_global = alignment.m1.sum()`` used by ``real_scalar``,
+      so summing ``comb`` across chunks is invariant to ``proj_chunk_size`` and
+      exact for ragged final chunks.
     - Forward value equals ``real_scalar * weight`` via ``real_scalar + (comb - comb.detach())``.
     """
     n = int(alignment.pos.numel())
@@ -736,6 +751,7 @@ def _compute_tv_surrogate_loss(
     p2_count = torch.zeros((), dtype=torch.float32, device=device)
     diag_agg: dict[str, float] = {}
 
+    n1_global = alignment.m1.float().sum().clamp_min(1.0)
     num_chunks = (n + chunk_size - 1) // chunk_size
     for chunk_idx in range(num_chunks):
         s0 = chunk_idx * chunk_size
@@ -757,6 +773,7 @@ def _compute_tv_surrogate_loss(
             temperature=cfg.temperature,
             tp_group=tp_group,
             diagnostics=cfg.diagnostics,
+            denom_override=n1_global,
         )
         p1_loss_sum.add_((loss_row1 * m1_chunk).sum())
         p1_count.add_(m1_chunk.sum())
@@ -781,6 +798,7 @@ def _compute_tv_surrogate_loss(
                 temperature=cfg.temperature,
                 tp_group=tp_group,
                 diagnostics=cfg.diagnostics,
+                denom_override=n1_global,
             )
             p2_loss_sum.add_((loss_row2 * m2_chunk).sum())
             p2_count.add_(m2_chunk.sum())

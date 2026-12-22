@@ -545,6 +545,166 @@ def test_grouped_grad_clip_inline_step_and_decoupled_mtp_lr():
     assert abs(m_norm - 21.6) < 1e-3
 
 
+def test_multi_chunk_tv_surrogate_matches_single_chunk_and_autograd():
+    """Chunking with ragged final chunks must match single-chunk & exact autograd grads."""
+    torch.manual_seed(123)
+    n, hidden, vocab, topk = 11, 10, 97, 16  # 11 tokens -> chunks [4, 4, 3]
+    trunk = torch.randn(n, hidden, dtype=torch.float32)
+    w = torch.randn(vocab, hidden, dtype=torch.float32)
+    mask = torch.ones(n, dtype=torch.long)
+    seg = torch.zeros(n, dtype=torch.long)
+    align = build_pos1_pos2_alignment(mask, seg)
+
+    for two_step in (False, True):
+        h1_multi = torch.randn(n, hidden, dtype=torch.float32, requires_grad=True)
+        h2_multi = (
+            torch.randn(n, hidden, dtype=torch.float32, requires_grad=True)
+            if two_step
+            else None
+        )
+        h1_single = h1_multi.detach().clone().requires_grad_(True)
+        h2_single = (
+            h2_multi.detach().clone().requires_grad_(True)
+            if h2_multi is not None
+            else None
+        )
+
+        cfg_multi = MtpTVConfig(
+            enabled=True,
+            two_step_chain=two_step,
+            proj_chunk_size=4,
+            col_chunk_size=32,
+            topk=topk,
+            weight=0.25,
+        )
+        cfg_single = MtpTVConfig(
+            enabled=True,
+            two_step_chain=two_step,
+            proj_chunk_size=64,
+            col_chunk_size=32,
+            topk=topk,
+            weight=0.25,
+        )
+
+        loss_multi, _ = _compute_tv_surrogate_loss(
+            trunk, h1_multi, h2_multi, align, w, None, cfg=cfg_multi
+        )
+        loss_multi.backward()
+
+        loss_single, _ = _compute_tv_surrogate_loss(
+            trunk, h1_single, h2_single, align, w, None, cfg=cfg_single
+        )
+        loss_single.backward()
+
+        torch.testing.assert_close(loss_multi, loss_single, rtol=1e-5, atol=1e-5)
+        torch.testing.assert_close(h1_multi.grad, h1_single.grad, rtol=1e-5, atol=1e-5)
+        if two_step:
+            assert h2_multi is not None and h2_single is not None
+            torch.testing.assert_close(
+                h2_multi.grad, h2_single.grad, rtol=1e-5, atol=1e-5
+            )
+        else:
+            # Verify multi-chunk analytical gradient matches exact dense autograd
+            # of the global-mean forward loss real_scalar * weight.
+            h1_ref = h1_multi.detach().clone().requires_grad_(True)
+            p_t, idx_t, _ = compute_chunk_teacher_distribution(
+                trunk.index_select(0, align.target1_idx),
+                w,
+                topk=topk,
+                col_chunk_size=32,
+            )
+            q_full = torch.softmax(h1_ref @ w.t(), dim=-1)
+            q_k = torch.gather(q_full, -1, idx_t)
+            tv_row = 1.0 - torch.minimum(p_t, q_k).sum(dim=-1)
+            ref_loss = (tv_row * align.m1).sum() / align.m1.sum() * 0.25
+            ref_loss.backward()
+            torch.testing.assert_close(loss_multi, ref_loss, rtol=1e-5, atol=1e-5)
+            torch.testing.assert_close(h1_multi.grad, h1_ref.grad, rtol=1e-4, atol=1e-4)
+
+
+def test_grouped_clip_filters_shared_and_tp_duplicate_from_norm_but_still_clips_all():
+    """Shared & TP-duplicate params must be excluded from norm but still clipped."""
+
+    class FakeModel(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.decoder_unique = nn.Parameter(torch.ones(4, 4))
+            self.decoder_dup = nn.Parameter(torch.ones(4, 4))
+            self.mtp_unique = nn.Parameter(torch.ones(4, 4))
+            self.mtp_shared = nn.Parameter(torch.ones(4, 4))
+            self.decoder_dup.is_tp_duplicate = True
+            self.mtp_shared.shared = True
+
+    model = FakeModel()
+    pol_u = torch.ones(16, dtype=torch.float32)
+    pol_d = torch.ones(16, dtype=torch.float32)
+    mtp_u = torch.ones(16, dtype=torch.float32)
+    mtp_s = torch.ones(16, dtype=torch.float32)
+    pol_u.grad = torch.full_like(pol_u, 0.8 / 4.0)  # norm = 0.8
+    pol_d.grad = torch.full_like(pol_d, 6.0 / 4.0)  # norm = 6.0 (excluded from norm)
+    mtp_u.grad = torch.full_like(mtp_u, 10.0 / 4.0)  # norm = 10.0
+    mtp_s.grad = torch.full_like(mtp_s, 20.0 / 4.0)  # norm = 20.0 (excluded from norm)
+
+    # Path A: reuse Megatron-Core sub_opt.get_main_grads_for_grad_norm() directly.
+    class FakeSubOptWithMegatronFilter:
+        def __init__(self):
+            self.config = SimpleNamespace(clip_grad=1.0)
+            self.model_float16_groups = [
+                [model.decoder_unique, model.decoder_dup],
+                [model.mtp_unique, model.mtp_shared],
+            ]
+            self.shard_fp32_from_float16_groups = [[pol_u, pol_d], [mtp_u, mtp_s]]
+            self.param_groups = [
+                {"params": [pol_u, pol_d], "lr": 5e-7},
+                {"params": [mtp_u, mtp_s], "lr": 5e-6},
+            ]
+
+        def get_main_grads_for_grad_norm(self):
+            # Megatron filters out TP-duplicate and shared params from norm list.
+            return [pol_u.grad, mtp_u.grad]
+
+        def prepare_grads(self):
+            return False
+
+        def step_with_ready_grads(self):
+            return True
+
+        def step(self):
+            raise AssertionError("Original step() should be wrapped by grouped clip.")
+
+    sub = FakeSubOptWithMegatronFilter()
+    assert install_mtp_optimizer_patches(sub, [model], grad_clip_mode="grouped") is True
+    ok, returned_norm, _ = sub.step()
+    assert ok is True
+    # Norm reflects ONLY non-duplicate / non-shared params (0.8 and 10.0, not sqrt(0.8^2+6^2) or sqrt(10^2+20^2)).
+    assert abs(returned_norm - 0.8) < 1e-4
+    assert abs(sub._areal_mtp_opt_stats["policy_grad_norm"] - 0.8) < 1e-4
+    assert abs(sub._areal_mtp_opt_stats["mtp_grad_norm"] - 10.0) < 1e-3
+    # Policy norm (0.8) <= max_norm (1.0) -> neither policy grad is scaled.
+    assert abs(pol_u.grad.norm().item() - 0.8) < 1e-4
+    assert abs(pol_d.grad.norm().item() - 6.0) < 1e-4
+    # MTP norm (10.0) > max_norm (1.0) -> BOTH mtp_u AND mtp_s are scaled by 1.0 / 10.0.
+    assert abs(mtp_u.grad.norm().item() - 1.0) < 1e-3
+    assert abs(mtp_s.grad.norm().item() - 2.0) < 1e-3
+
+    # Path B: metadata fallback when get_main_grads_for_grad_norm is absent.
+    pol_u.grad = torch.full_like(pol_u, 0.8 / 4.0)
+    pol_d.grad = torch.full_like(pol_d, 6.0 / 4.0)
+    mtp_u.grad = torch.full_like(mtp_u, 10.0 / 4.0)
+    mtp_s.grad = torch.full_like(mtp_s, 20.0 / 4.0)
+    p_norm, m_norm = clip_grads_grouped(
+        [pol_u, pol_d],
+        [mtp_u, mtp_s],
+        max_norm=1.0,
+        policy_model_params=[model.decoder_unique, model.decoder_dup],
+        mtp_model_params=[model.mtp_unique, model.mtp_shared],
+    )
+    assert abs(p_norm - 0.8) < 1e-4
+    assert abs(m_norm - 10.0) < 1e-3
+    assert abs(mtp_u.grad.norm().item() - 1.0) < 1e-3
+    assert abs(mtp_s.grad.norm().item() - 2.0) < 1e-3
+
+
 def test_vllm_per_pos_prometheus_parser_and_mal_consistency():
     sample_metrics = """
 # HELP vllm:spec_decode_num_accepted_tokens_per_pos_total Accepted tokens per draft pos
