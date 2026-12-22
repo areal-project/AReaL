@@ -33,7 +33,9 @@ from areal.experimental.openai.anthropic import (
     translate_anthropic_response,
     translate_anthropic_stream,
 )
+from areal.experimental.openai.cache import ExportValidationError
 from areal.experimental.openai.client import ArealOpenAI, ContextLengthExceededError
+from areal.experimental.openai.finalization import validate_episode_reward
 from areal.experimental.openai.tool_call_parser import InvalidToolCallError
 from areal.experimental.openai.types import InteractionWithTokenLogpReward
 from areal.infra.processor_cache import ProcessorCacheRegistry
@@ -74,6 +76,7 @@ from .server import (
     FetchSharedTensorsResponse,
     ProcessorCacheGroupRequest,
     SessionData,
+    SessionExportStarted,
     SetRewardRequest,
     StartSessionRequest,
     StartSessionResponse,
@@ -828,9 +831,11 @@ async def end_session(session_id: str = Depends(_require_session_key)):
                 status_code=410, detail="Session already ended or expired"
             )
         session = _session_cache[session_id]
-        interaction_count = len(session.completions)
         invalid_tool_json_message = _session_invalid_tool_errors.get(session_id, "")
 
+    # Backends may yield while closing. Capture the task before that await,
+    # without waking export waiters until backend cleanup has finished.
+    interaction_count = session.completions.freeze_task_interactions()
     if getattr(_engine, "route_client", None) is not None:
         await _engine.close_backend_session(session.backend_session_id)
     # finish() outside lock to avoid holding lock during potential I/O
@@ -930,9 +935,6 @@ def set_reward(
     request: SetRewardRequest, session_id: str = Depends(_require_session_key)
 ):
     """Set reward for an interaction in a session."""
-    interaction_id = request.interaction_id
-    reward = request.reward
-
     with _lock:
         if session_id not in _session_cache:
             raise HTTPException(
@@ -940,32 +942,16 @@ def set_reward(
             )
         session_data = _session_cache[session_id]
 
-    session_data.update_last_access()
-
-    completions = session_data.completions
-    if interaction_id is None:
-        # Take the last interaction id
-        if len(completions) == 0:
-            logger.error(f"No interactions in session {session_id}")
-            raise HTTPException(status_code=400, detail="No interactions in session")
-        interaction_id = completions.last_interaction_id
-        completions.set_last_reward(reward)
-        return {"message": "success"}
-    elif interaction_id not in completions:
-        requested_interaction_id = interaction_id
-        interaction_id = session_data.stream_completion_aliases.get(
-            interaction_id, interaction_id
+    try:
+        session_data.set_reward(
+            request.interaction_id,
+            request.reward,
+            final_task_reward=request.final_task_reward,
         )
-        if interaction_id not in completions:
-            logger.error(
-                f"Interaction {requested_interaction_id} not found in session "
-                f"{session_id}"
-            )
-            raise HTTPException(
-                status_code=400,
-                detail=f"Interaction {requested_interaction_id} not found",
-            )
-    session_data.completions.set_reward(interaction_id, reward)
+    except SessionExportStarted as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     return {"message": "success"}
 
 
@@ -1850,6 +1836,18 @@ async def _score_prm_branches(
     return scored_interactions
 
 
+def _finish_export(session: SessionData) -> bool:
+    """Release only the session claimed by this export, even on cancellation."""
+    session_id = session.session_id
+    with _lock:
+        if _session_cache.get(session_id) is not session:
+            return False
+        _session_cache.pop(session_id)
+        _session_invalid_tool_errors.pop(session_id, None)
+        _remove_api_keys_for_session(session_id)
+        return session.processor_cache_group_id not in _retired_groups
+
+
 @app.post(
     f"/{EXPORT_TRAJECTORIES_PATHNAME}",
     dependencies=[Depends(_require_admin_key)],
@@ -1872,6 +1870,15 @@ async def export_trajectories(
             )
         session_data = _session_cache[session_id]
 
+    try:
+        validate_episode_reward(
+            request.style,
+            request.episode_reward,
+            reset_task_reward=request.reset_task_reward,
+        )
+    except ExportValidationError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
     # Wait for session to complete (non-blocking, outside lock)
     await session_data.wait_for_finish()
     with _lock:
@@ -1881,75 +1888,63 @@ async def export_trajectories(
         ):
             raise HTTPException(status_code=410, detail="Session already discarded")
 
-    if request.episode_reward is not None and request.style != "concat":
+    if request.response_validation_policy == "artifact_reward" and (
+        request.episode_reward is None or _prm_runner is not None
+    ):
         raise HTTPException(
-            status_code=400, detail="Episode reward assignment requires concat export"
+            status_code=400,
+            detail="Artifact reward policy requires an episode reward and no PRM",
         )
-
-    # Apply the task return before final-response validation.
-    export_kwargs = {}
-    if request.response_validation_policy != "final_response":
-        if request.episode_reward is None or _prm_runner is not None:
-            raise HTTPException(
-                status_code=400,
-                detail="Artifact reward policy requires an episode reward and no PRM",
-            )
-        export_kwargs["response_validation_policy"] = request.response_validation_policy
-    if request.episode_reward is not None and _prm_runner is None:
-        export_kwargs["episode_reward"] = request.episode_reward
-    elif request.episode_reward is not None:
-        logger.warning(
-            "Session %s requested episode reward assignment with PRM enabled; "
-            "preserving process-reward semantics.",
-            session_id,
+    try:
+        interactions = session_data.export_interactions(
+            discount=request.discount,
+            style=request.style,
+            drop_retry_orphans=request.drop_retry_orphans,
+            episode_reward=request.episode_reward,
+            response_validation_policy=request.response_validation_policy,
+            reset_task_reward=request.reset_task_reward,
+            discard=request.discard,
         )
-    interactions = session_data.export_interactions(
-        discount=request.discount,
-        style=request.style,
-        drop_retry_orphans=request.drop_retry_orphans,
-        **export_kwargs,
-    )
+    except SessionExportStarted as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except ExportValidationError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception:
+        # Finalization may already have changed rewards or applied discounts.
+        _finish_export(session_data)
+        raise
 
-    if _prm_runner is not None and interactions:
-        try:
-            interactions = await _score_prm_branches(
-                interactions,
-                _prm_runner,
-                session_id=session_id,
-                is_eval=request.is_eval,
-            )
-        except Exception:
-            if _prm_runner.config.error_policy == "keep_original":
+    try:
+        if _prm_runner is not None and interactions:
+            keep_original = False
+            try:
+                interactions = await _score_prm_branches(
+                    interactions,
+                    _prm_runner,
+                    session_id=session_id,
+                    is_eval=request.is_eval,
+                )
+            except Exception:
+                keep_original = _prm_runner.config.error_policy == "keep_original"
                 logger.exception(
-                    "PRM runner failed for session %s; keeping pre-scoring rewards",
+                    "PRM runner failed for session %s; %s",
                     session_id,
+                    "keeping pre-scoring rewards"
+                    if keep_original
+                    else "rejecting trajectory",
                 )
-                stats_tracker.get(
-                    "eval-rollout" if request.is_eval else "rollout"
-                ).scalar(prm_fallback=1.0)
-            else:
-                logger.exception(
-                    "PRM runner failed for session %s; rejecting trajectory", session_id
-                )
-                interactions = {}
-                stats_tracker.get(
-                    "eval-rollout" if request.is_eval else "rollout"
-                ).scalar(prm_fallback=0.0)
-        else:
+                if not keep_original:
+                    interactions = {}
             stats_tracker.get("eval-rollout" if request.is_eval else "rollout").scalar(
-                prm_fallback=0.0
+                prm_fallback=float(keep_original)
             )
+    finally:
+        # Never reopen an export after finalization, even if scoring is cancelled.
+        active = _finish_export(session_data)
 
     # A PRM await can overlap attempt retirement. Fence before publishing tensor refs.
-    with _lock:
-        if (
-            _session_cache.get(session_id) is not session_data
-            or session_data.processor_cache_group_id in _retired_groups
-        ):
-            raise HTTPException(status_code=410, detail="Rollout attempt has ended")
-        _session_cache.pop(session_id, None)
-        _session_invalid_tool_errors.pop(session_id, None)
-        _remove_api_keys_for_session(session_id)
+    if not active:
+        raise HTTPException(status_code=410, detail="Rollout attempt has ended")
 
     # Grouped inline/subproc sessions export only multimodal tensor references.
     # The workflow fetches each unique tensor once through the group endpoint.
@@ -1972,6 +1967,7 @@ async def export_trajectories(
     return ExportTrajectoriesResponse(
         interactions=serialized,
         tensor_reference_group_id=tensor_reference_group_id,
+        task_reward_reset=request.reset_task_reward and bool(interactions),
     )
 
 
