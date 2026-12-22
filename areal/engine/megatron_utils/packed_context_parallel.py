@@ -751,6 +751,11 @@ def packed_context_parallel_forward(
     # this forward. MCore 0.19 derives targets from input_ids and performs the
     # boundary-safe rolls internally.
     extra_forward_kwargs: dict[str, Any] = {}
+    if use_model_packed_seq and "sft_head" in input_:
+        from areal.models.mcore.ling_sft_head import project_supervised_rows
+
+        extra_forward_kwargs["output_processor"] = project_supervised_rows
+        extra_forward_kwargs["output_processor_context"] = input_["sft_head"]
     if use_model_packed_seq and "sft_padding_mask" in input_:
         # The Ling bridge supplies decoder_input, bypassing GPT's SP scatter.
         # Every PP stage receives its own local mask and the same pack length.

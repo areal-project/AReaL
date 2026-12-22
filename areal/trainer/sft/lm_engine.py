@@ -140,6 +140,17 @@ def compute_packed_sft_loss(
         denominator="n_valid_tokens",
     )
 
+    if "_sft_head" in input_:
+        # Prompt rows weren't projected. Keep the all-token dashboard distinct.
+        stats_tracker.stat(
+            supervised_vocab_min_logits=vocab_min_logits,
+            supervised_vocab_max_logits=vocab_max_logits,
+            supervised_vocab_mean_logits=vocab_mean_logits,
+            supervised_vocab_norm_logits=vocab_norm_logits,
+            denominator="n_valid_tokens",
+        )
+        return loss
+
     if vocab_min_logits is not None and vocab_max_logits is not None:
         stats_tracker.stat(
             vocab_min_logits=vocab_min_logits,

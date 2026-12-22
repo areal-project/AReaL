@@ -26,7 +26,8 @@ def _pack():
     return batches
 
 
-def test_ling_sft_scalar_unpad_preserves_loss_and_vocab_stats(monkeypatch):
+@pytest.mark.parametrize("supervised", [False, True])
+def test_ling_sft_scalar_unpad_preserves_loss_and_vocab_stats(monkeypatch, supervised):
     pytest.importorskip("mbridge")
     from areal.dataset import packed_sft
     from areal.engine import megatron_engine as mod
@@ -46,6 +47,7 @@ def test_ling_sft_scalar_unpad_preserves_loss_and_vocab_stats(monkeypatch):
     engine._r3_pending_routed_experts = engine._r3_pending_valid = None
     engine._packed_sft_files = ()
     engine._plan_vision = None
+    engine._supervised_lm_head = supervised
     engine.tf_config = SimpleNamespace(num_moe_experts=8)
     engine.mcore_config = SimpleNamespace(
         enable_mtp_training=False,
@@ -74,13 +76,29 @@ def test_ling_sft_scalar_unpad_preserves_loss_and_vocab_stats(monkeypatch):
     monkeypatch.setattr(mod.mpu, "is_pipeline_last_stage", lambda **kw: True)
     monkeypatch.setattr(mod.mpu, "is_pipeline_first_stage", lambda **kw: False)
     monkeypatch.setattr(packed_sft, "load_pack_vision", lambda *a, **kw: {})
-    monkeypatch.setattr(mod, "packed_context_parallel_forward", lambda *a, **kw: logits)
+    monkeypatch.setattr(mod.mpu, "get_tensor_model_parallel_rank", lambda: 0)
+    monkeypatch.setattr(mod.mpu, "get_tensor_and_context_parallel_rank", lambda: 0)
+
+    def model(**kw):
+        if not supervised:
+            assert "output_processor" not in kw
+            return logits.unsqueeze(0)
+        return kw["output_processor"](
+            hidden_states=logits.unsqueeze(1),
+            output_layer=lambda hidden, **kw: (hidden, None),
+            output_weight=None,
+            runtime_gather_output=None,
+            scale_logits=lambda x: x,
+            context=kw["output_processor_context"],
+        )
+
+    engine.model = [model]
 
     def schedule(**kwargs):
         output, callback = kwargs["forward_step_func"](
             kwargs["data_iterator"], kwargs["model"]
         )
-        assert output is logits
+        assert output.shape == (int(mask.sum()) if supervised else len(logits), 8)
         loss, _ = callback(output)
         loss.backward()
 
@@ -93,13 +111,17 @@ def test_ling_sft_scalar_unpad_preserves_loss_and_vocab_stats(monkeypatch):
 
     def loss_fn(logp, entropy, batch, **stats):
         assert logp.shape == mask.shape and not any(k.startswith("_cp_") for k in batch)
-        torch.testing.assert_close(entropy, -(lp.exp() * lp).sum(-1))
+        assert ("_sft_head" in batch) == supervised
+        keep = mask if supervised else torch.ones_like(mask)
+        torch.testing.assert_close(entropy[keep], -(lp.exp() * lp).sum(-1)[keep])
         for name, tensor in zip(
             ("min", "max", "mean", "norm"),
             (real.amin(-1), real.amax(-1), real.mean(-1), real.norm(dim=-1)),
             strict=True,
         ):
-            torch.testing.assert_close(stats[f"vocab_{name}_logits"], tensor)
+            torch.testing.assert_close(
+                stats[f"vocab_{name}_logits"][keep], tensor[keep]
+            )
         loss = -logp[mask].mean()
         torch.testing.assert_close(loss, expected)
         return loss
@@ -112,3 +134,192 @@ def test_ling_sft_scalar_unpad_preserves_loss_and_vocab_stats(monkeypatch):
     )
     assert padded["sft_pack_indices"] == [0, 1, 2]
     torch.testing.assert_close(logits.grad, reference.grad, rtol=1e-5, atol=1e-7)
+
+
+def test_supervised_stats_exclude_unprojected_positions(monkeypatch):
+    from areal.trainer.sft import lm_engine
+    from areal.utils.stats_tracker import DistributedStatsTracker
+
+    tracker = DistributedStatsTracker()
+    monkeypatch.setattr(lm_engine, "stats_tracker", tracker)
+    batch = dict(next(iter(_pack())).orig_mb, _sft_head=object())
+    v = batch["loss_mask"].float() * 7
+    lm_engine.compute_packed_sft_loss(-v, v, batch, v, v, v, v)
+    metrics = tracker.export()
+    assert "vocab_min_logits/min" not in metrics
+    assert metrics["supervised_vocab_min_logits/min"] == 7
+    assert metrics["supervised_vocab_mean_logits/avg"] == 7
+    assert metrics["n_tokens"] == 12 and metrics["n_valid_tokens"] == 5
+
+
+@pytest.mark.parametrize(("tp", "cp"), [(8, 1), (4, 2), (2, 4), (1, 8), (3, 2)])
+def test_head_plan_routes_labels_across_padding_and_cp(tp, cp):
+    from areal.models.mcore.ling_sft_head import plan_supervised_rows
+    from areal.utils.data import tensor_container_to
+
+    batches = _pack()
+    align_mb_list_sequences(batches, seq_align_to=2 * tp * cp)
+    item = next(iter(batches))
+    batch = item.padded_mb
+    ids = batch["input_ids"]
+    idx = torch.arange(ids.numel())
+    chunks = [
+        row.chunk(2 * cp) for row in idx.split(batch["cu_seqlens"].diff().tolist())
+    ]
+    layout = torch.cat(
+        [part for c in range(cp) for row in chunks for part in (row[c], row[-1 - c])]
+    )
+    plans = [
+        tensor_container_to(plan_supervised_rows(item, tp=tp, cp=cp, rank=r), "cpu")
+        for r in range(tp * cp)
+    ]
+    parts = [
+        indices[plan.local_indices].split(plan.send)
+        for indices, plan in zip(layout.chunk(tp * cp), plans, strict=True)
+    ]
+    selected = []
+    for r, plan in enumerate(plans):
+        assert plan.receive == [q.send[r] for q in plans]
+        selected.extend([q[r] for q in parts])
+    selected = torch.cat(selected)
+    assert torch.equal(selected.sort().values, batch["loss_mask"].nonzero().flatten())
+    labels = torch.cat([plan.labels for plan in plans[::tp]])[: len(selected)]
+    assert torch.equal(labels, ids[selected + 1])
+    assert torch.equal(labels, item.orig_mb["input_ids"][plans[0].original_indices + 1])
+
+
+def _check_distributed_head(rank, size, url):
+    from datetime import timedelta
+    from unittest.mock import patch
+
+    import torch.distributed as dist
+    from torch.distributed._functional_collectives import all_gather_tensor_autograd
+
+    from areal.models.mcore import ling_sft_head as head
+    from areal.utils.functional.vocab_parallel import _vocab_parallel_logprobs_entropy
+
+    torch.set_num_threads(1)
+    dist.init_process_group(
+        "gloo",
+        rank=rank,
+        world_size=size,
+        init_method=url,
+        timeout=timedelta(seconds=45),
+    )
+    try:
+        for tp in (2**i for i in range(size.bit_length())):
+            cp = size // tp
+            for c in range(cp):
+                group = dist.new_group(list(range(c * tp, (c + 1) * tp)))
+                if c == rank // tp:
+                    tp_group = group
+            for t in range(tp):
+                group = dist.new_group(list(range(t, size, tp)))
+                if t == rank % tp:
+                    cp_group = group
+            with patch.multiple(
+                head.mpu,
+                get_tensor_model_parallel_group=lambda: tp_group,
+                get_context_parallel_group=lambda: cp_group,
+                get_tensor_and_context_parallel_group=lambda: dist.group.WORLD,
+                get_tensor_model_parallel_world_size=lambda: tp,
+                get_context_parallel_world_size=lambda: cp,
+            ):
+                for single in (False, True):
+                    batches = _pack()
+                    if single:
+                        batches.mbs[0]["loss_mask"].zero_()
+                        batches.mbs[0]["loss_mask"][10] = True
+                    align_mb_list_sequences(batches, seq_align_to=2 * size)
+                    item = next(iter(batches))
+                    plan = head.plan_supervised_rows(item, tp=tp, cp=cp, rank=rank)
+                    cu = item.padded_mb["cu_seqlens"]
+                    orig = item.orig_mb
+                    pos = torch.arange(int(cu[-1]))
+                    chunks = [
+                        row.chunk(2 * cp) for row in pos.split(cu.diff().tolist())
+                    ]
+                    local = torch.cat(
+                        [
+                            part
+                            for row in chunks
+                            for part in (row[rank // tp], row[-1 - rank // tp])
+                        ]
+                    ).chunk(tp)[rank % tp]
+                    real = torch.cat(
+                        [
+                            row[:n]
+                            for row, n in zip(
+                                pos.split(cu.diff().tolist()),
+                                orig["cu_seqlens"].diff(),
+                                strict=True,
+                            )
+                        ]
+                    )
+                    gen = torch.Generator().manual_seed(543)
+                    x = torch.randn(len(pos), 1, 4, generator=gen, requires_grad=True)
+                    w = torch.randn(16, 4, generator=gen, requires_grad=True)
+                    xx = x.detach()[local].requires_grad_()
+                    ww = w.detach().chunk(tp)[rank % tp].contiguous().requires_grad_()
+
+                    def project(h, weight, runtime_gather_output):
+                        h = all_gather_tensor_autograd(h, 0, tp_group) if tp > 1 else h
+                        return torch.nn.functional.linear(h, weight), None
+
+                    logits = head.project_supervised_rows(
+                        hidden_states=xx,
+                        output_layer=project,
+                        output_weight=ww,
+                        scale_logits=lambda x: x,
+                        runtime_gather_output=None,
+                        context=plan,
+                    )[0]
+                    lp, ent = _vocab_parallel_logprobs_entropy(
+                        logits, plan.labels, tp_group
+                    )
+                    v = logits.detach()
+                    out = head.restore_supervised_rows(
+                        plan, lp, ent, v.amin(1), v.amax(1), v.mean(1), v.norm(dim=-1)
+                    )
+                    ref = torch.nn.functional.linear(x[real, 0], w)
+                    ref_lp = ref.log_softmax(-1)
+                    targets = orig["input_ids"].roll(-1)
+                    m = orig["loss_mask"]
+                    expected = [
+                        ref_lp.gather(1, targets[:, None])[:, 0],
+                        -(ref_lp.exp() * ref_lp).sum(-1),
+                        ref.amin(1),
+                        ref.amax(1),
+                        ref.mean(1),
+                        ref.norm(dim=-1),
+                    ]
+                    for got, want in zip(out, expected, strict=True):
+                        torch.testing.assert_close(
+                            got[m], want[m], atol=2e-6, rtol=1e-5
+                        )
+                        assert not got[~m].any()
+                    # Match AReaL's replicated-loss scaling and MCore CP sum.
+                    (-out[0][m].mean() / cp).backward()
+                    (-expected[0][m].mean()).backward()
+                    dist.all_reduce(ww.grad, group=cp_group)
+                    torch.testing.assert_close(
+                        ww.grad, w.grad.chunk(tp)[rank % tp], rtol=1e-5, atol=2e-6
+                    )
+                    torch.testing.assert_close(
+                        xx.grad, x.grad[local], rtol=1e-5, atol=2e-6
+                    )
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.slow
+def test_supervised_rows_with_empty_senders_and_receivers(tmp_path):
+    if not torch.distributed.is_gloo_available():
+        pytest.skip("Requires Gloo")
+    torch.multiprocessing.start_processes(
+        _check_distributed_head,
+        args=(4, (tmp_path / "rows").as_uri()),
+        nprocs=4,
+        join=True,
+        start_method="fork",
+    )

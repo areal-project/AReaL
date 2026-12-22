@@ -129,6 +129,13 @@ class SFTTrainer:
                 seed=config.seed,
             )
             self._packed_dataset = train_dataset
+        supervised_lm_head = options.get("supervised_lm_head", False)
+        if not isinstance(supervised_lm_head, bool) or (
+            supervised_lm_head and not packed_files
+        ):
+            raise ValueError(
+                "supervised_lm_head must be a boolean and requires packed SFT"
+            )
         self.actor = self._create_actor(config.actor)
 
         if is_single_controller() and isinstance(train_dataset, RDataset):
@@ -160,6 +167,7 @@ class SFTTrainer:
             dataset_size=len(self.train_dataloader) * config.train_dataset.batch_size,
             train_batch_size=config.train_dataset.batch_size,
             packed_sft_files=packed_files,
+            supervised_lm_head=supervised_lm_head,
         )
 
         self.actor.initialize(addr=None, ft_spec=ft_spec, role="actor")
