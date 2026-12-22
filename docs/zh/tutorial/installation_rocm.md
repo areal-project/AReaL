@@ -20,23 +20,23 @@
 
 ### 软件要求
 
-`Dockerfile.rocm` 基于 `rocm/primus:v26.5` 构建，并保留基础镜像中 ROCm 版的 PyTorch。
+`Dockerfile.rocm` 基于 `rocm/primus:v26.11` 构建，并保留基础镜像中 ROCm 版的 PyTorch。
 
 | 组件               | 版本                                                         |
 | ------------------ | ------------------------------------------------------------ |
 | 操作系统           | Ubuntu 24.04 或满足以下要求的任何系统                        |
-| AMD GPU 驱动       | amdgpu 6.16.13                                               |
-| Docker             | 29.1.3                                                       |
-| 基础镜像           | `rocm/primus:v26.5`                                          |
-| ROCm               | 7.15                                                         |
-| PyTorch            | 2.12.0                                                       |
-| Transformer Engine | 2.15（[ROCm 版](https://github.com/ROCm/TransformerEngine)） |
-| SGLang             | 0.5.10.post1，从源码构建（`sglang` 版本）                    |
-| vLLM               | 0.19.1，从源码构建（`vllm` 版本）                            |
+| AMD GPU 驱动       | amdgpu 6.19.14                                               |
+| Docker             | 28.3.2                                                       |
+| 基础镜像           | `rocm/primus:v26.11`                                         |
+| ROCm               | 10.3（PyTorch 按 `rocm10.3.0rc0` 构建，HIP 7.18）            |
+| PyTorch            | 2.15.0                                                       |
+| Transformer Engine | 2.21（[ROCm 版](https://github.com/ROCm/TransformerEngine)） |
+| SGLang             | 0.5.20，从源码构建（`sglang` 版本）                          |
+| vLLM               | 0.33.0，从源码构建（`vllm` 版本）                            |
 | Megatron-Core      | core_v0.19.0                                                 |
-| Transformers       | 5.3.0                                                        |
+| Transformers       | 5.12.1                                                       |
 | Ray                | 2.59.0                                                       |
-| aiter              | 0.1.14.post1（基础镜像自带）                                 |
+| aiter              | 0.1.31.post1（基础镜像自带）                                 |
 
 **注意**：本教程不涵盖 AMD GPU 驱动和共享存储的安装。驱动安装请参考
 [ROCm 安装指南](https://rocm.docs.amd.com/projects/install-on-linux/en/latest/)。
@@ -130,12 +130,13 @@ pip install --no-deps --no-build-isolation -e .
   - 使用 Megatron 时设置 `NVTE_FLASH_ATTN=1` 和 `NVTE_FUSED_ATTN=1`。其中任何一个为 `0` 时，Megatron 的
     `attention_backend=auto` 会在启动时断言失败。
   - 开启 aiter 时设置 `OPUS_FP32_to_BF16_DEFAULT=0` 和
-    `CK_TILE_FLOAT_TO_BFLOAT16_DEFAULT=0`。aiter 0.1.14 在 gfx942 上默认把 fp32 截断为 bf16，会使训推
+    `CK_TILE_FLOAT_TO_BFLOAT16_DEFAULT=0`。基础镜像设置了
+    `CK_TILE_FLOAT_TO_BFLOAT16_DEFAULT=2`，会让 aiter kernel 把 fp32 截断为 bf16，在 gfx942 上使训推
     logprob 差异约增大一倍；设为 `0` 改为就近舍入。这两个变量只影响设置之后 才编译的 kernel，如果 `~/.aiter/build/`
     下已有编译结果，请删除后重新运行。
 
 - 如果自己安装 SGLang 并打算开启 `SGLANG_USE_AITER=1`，请在安装之后、开始训练之前执行一次下面的命令。它会给 AReaL 当前对应的 SGLang
-  0.5.10.post1 版本打补丁，使在线权重更新后 MoE 权重仍保持 aiter 要求的布局；遇到其他 SGLang 版本时会拒绝执行。不开启 aiter
+  0.5.20 版本打补丁，使在线权重更新（包括从磁盘更新）后 MoE 权重仍保持 aiter 要求的布局；遇到其他 SGLang 版本时会拒绝执行。不开启 aiter
   时不需要这个补丁：
 
   ```bash
@@ -187,7 +188,7 @@ MI308X 上用 SGLang 训练 Qwen3-30B-A3B 时，**开启 aiter 后 rollout 约�
 | `SGLANG_USE_AITER=1`              | 推荐开启，默认关闭。让 SGLang 的 MoE、LayerNorm 等算子使用 aiter kernel。见[使用 aiter 加速 rollout](#%E4%BD%BF%E7%94%A8-aiter-%E5%8A%A0%E9%80%9F-rollout)。 |
 | `VLLM_ROCM_USE_AITER=1`           | 推荐开启，默认关闭。让 vLLM 使用 aiter kernel。见[使用 aiter 加速 rollout](#%E4%BD%BF%E7%94%A8-aiter-%E5%8A%A0%E9%80%9F-rollout)。                           |
 | `AREAL_ALLOW_DEFAULT_ADMIN_KEY=1` | 在非回环地址上启动服务、且没有设置自定义 `admin_api_key` 时必须设置，否则 AReaL 会拒绝启动。只应在可信网络中使用。                                           |
-| `VLLM_SERVER_DEV_MODE=1`          | 可选，只有 vLLM 共卡模式需要，请在启动训练前 export。vLLM 0.19.1 只在开发模式下提供共卡模式所需的 `/sleep` 和 `/wake_up` 接口。分离部署不需要设置。          |
+| `VLLM_SERVER_DEV_MODE=1`          | 可选，只有 vLLM 共卡模式需要，请在启动训练前 export。vLLM 0.33.0 只在开发模式下提供共卡模式所需的 `/sleep` 和 `/wake_up` 接口。分离部署不需要设置。          |
 
 **注意**：
 
