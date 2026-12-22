@@ -10,6 +10,7 @@ from contextlib import ExitStack
 from copy import deepcopy
 from typing import TYPE_CHECKING, Any, cast
 
+import torch
 import torch.distributed as dist
 from torchdata.stateful_dataloader import StatefulDataLoader
 
@@ -1603,6 +1604,19 @@ class PPOTrainer:
             # These environs are set by the launcher in the SPMD mode.
             return
         if self.rollout_alloc.backend != "sglang":
+            return
+
+        if torch.version.hip is not None:
+            # RCCL fails the separated weight broadcast with hipErrorInvalidValue in
+            # ncclP2pImportShareableBuffer when actor and rollout see different device
+            # sets (actor 1 GPU, rollout TP4) and NCCL_CUMEM_ENABLE=0. Graph and local
+            # buffer registration stay off so HIP graph capture remains valid.
+            for spec in self.config.actor.scheduling_spec:
+                spec.env_vars.setdefault("NCCL_CUMEM_ENABLE", "1")
+            for spec in getattr(self.config.rollout, "scheduling_spec", ()) or ():
+                spec.env_vars.setdefault("NCCL_CUMEM_ENABLE", "1")
+                spec.env_vars.setdefault("NCCL_GRAPH_REGISTER", "0")
+                spec.env_vars.setdefault("NCCL_LOCAL_REGISTER", "0")
             return
 
         # Disable some environ for NCCL weight update.
