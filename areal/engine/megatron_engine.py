@@ -4056,6 +4056,7 @@ class MegatronEngine(TrainEngine):
     ) -> None:
         assert self.model is not None, "Model is not initialized."
         os.makedirs(path, exist_ok=True)
+        restored_mtp = False
 
         if self.bridge_cls == "megatron-bridge":
             if self.config.is_critic:
@@ -4137,7 +4138,7 @@ class MegatronEngine(TrainEngine):
                         "Using AReaL's fast HF exporter for the critic instead, "
                         "which may increase peak GPU memory."
                     )
-                save_weights_to_hf_with_mbridge_fast(
+                restored_mtp = save_weights_to_hf_with_mbridge_fast(
                     bridge=self.bridge,
                     models=self.model,
                     weights_path=path,
@@ -4157,16 +4158,17 @@ class MegatronEngine(TrainEngine):
             if processor is not None:
                 processor.save_pretrained(path)
             if self._mtp_head_dropped and not self.config.use_lora:
-                from areal.utils.mtp_checkpoint import restore_frozen_mtp_weights
-
-                restored = False
                 if self.bridge_cls == "megatron-bridge":
+                    from areal.utils.mtp_checkpoint import restore_frozen_mtp_weights
+
                     # The bridge resolves Hub IDs to the actual local weights.
                     # base_model_path controls exported assets, not provenance.
-                    restored = restore_frozen_mtp_weights(
+                    restored_mtp = restore_frozen_mtp_weights(
                         str(self.bridge.hf_pretrained.state.source.path), path
                     )
-                if not restored:
+                # The Ling fast exporter may already have copied the frozen
+                # draft layer and finalized its HF config and index.
+                if not restored_mtp:
                     self._scrub_mtp_from_saved_config(path)
                     self._rebuild_index_from_saved_shards(path)
 

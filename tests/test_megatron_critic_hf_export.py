@@ -198,3 +198,59 @@ def test_critic_hf_export_wrapped_vpp_chunks(single_rank, monkeypatch, tmp_path)
     torch.testing.assert_close(shard, expected, rtol=0, atol=0)
     head = torch.load(tmp_path / "value_head.pt", weights_only=True)
     torch.testing.assert_close(head, last.output_layer.state_dict(), rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("has_draft", [True, False])
+def test_ling_fast_export_preserves_only_restored_mtp(
+    single_rank, monkeypatch, tmp_path, has_draft
+):
+    """An unbuilt Ling head may still be restored from the frozen HF source."""
+    from safetensors.torch import save_file
+
+    from areal.models.mcore import hf_save
+    from areal.models.mcore.bailing_v3_bridge import BailingV3Bridge
+
+    source, output = tmp_path / "source", tmp_path / "output"
+    source.mkdir()
+    text = dict(num_hidden_layers=2, num_nextn_predict_layers=1)
+    config = dict(model_type="bailing_moe_v3_vl", text_config=text)
+    (source / "config.json").write_text(json.dumps(config))
+    draft = "model.layers.2.eh_proj.weight"
+    original = {"lm_head.weight": torch.zeros(8, 4)}
+    if has_draft:
+        original[draft] = torch.arange(4).float()
+    save_file(original, source / "model.safetensors")
+
+    engine = _make_engine(monkeypatch, critic=False, tied=False, native=False)
+    engine.config.use_lora = False
+    engine.bridge = BailingV3Bridge.__new__(BailingV3Bridge)
+    engine.bridge.hf_config = SimpleNamespace(**text)
+    engine.bridge.mpu = SimpleNamespace(ep_size=1)
+    engine.bridge.make_vocab_size_divisible_by = None
+    engine.bridge.config = SimpleNamespace(fp8=None)
+    engine.bridge.vl_config = engine.hf_config = SimpleNamespace(
+        model_type=config["model_type"],
+        name_or_path=str(source),
+        text_config=engine.bridge.hf_config,
+    )
+
+    def export_config(cfg, path, **kwargs):
+        assert cfg is engine.hf_config
+        (output / "config.json").write_text(json.dumps(config))
+
+    monkeypatch.setattr(hf_save, "finalize_hf_export", export_config)
+    assert engine._mtp_head_dropped
+    engine._save_model_to_hf(str(output))
+    exported = json.loads((output / "config.json").read_text())
+    index = json.loads((output / "model.safetensors.index.json").read_text())
+    names = index["weight_map"]
+    assert (draft in names) == has_draft
+    assert exported["text_config"]["num_nextn_predict_layers"] == int(has_draft)
+    if has_draft:
+        torch.testing.assert_close(
+            load_file(output / names[draft])[draft], original[draft]
+        )
+    torch.testing.assert_close(
+        load_file(output / names["lm_head.weight"])["lm_head.weight"],
+        engine.model[0].output_layer.weight,
+    )

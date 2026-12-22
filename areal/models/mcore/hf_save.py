@@ -391,7 +391,8 @@ def save_weights_to_hf_with_mbridge_fast(
     max_workers: int | None = None,
     fp8_direct_convert: bool = False,
     is_critic: bool = False,
-):
+) -> bool:
+    """Save HF shards and report on rank zero whether frozen MTP was restored."""
     # 1. Prepare some global metadata required for saving the model.
     models = [unwrap_model(model) for model in models]
     pp_size = mpu.get_pipeline_model_parallel_world_size()
@@ -807,7 +808,8 @@ def save_weights_to_hf_with_mbridge_fast(
         if is_ling:
             from areal.utils.mtp_checkpoint import restore_frozen_mtp_weights
 
-            restore_frozen_mtp_weights(config.name_or_path, weights_path)
+            return restore_frozen_mtp_weights(config.name_or_path, weights_path)
+    return False
 
 
 def save_critic_value_head(models, weights_path):
