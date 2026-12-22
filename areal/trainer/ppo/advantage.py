@@ -431,18 +431,27 @@ class AdvantagePipeline:
             if not self.config.use_decoupled_loss:
                 # prox logp not available, use inferenced logp
                 data["prox_logp"] = old_logp
-        ref_logp = data.get("ref_logp")
-        if ref_logp is None:
-            ref_logp = torch.zeros_like(old_logp)
-        else:
-            ref_logp = data["ref_logp"] = torch.where(active_mask, ref_logp, 0.0)
 
         # Compute KL-regularized rewards.
         attn_mask = data["attention_mask"]
         seqlens = attn_mask.sum(-1).long()
         seq_truncated_mask = _get_truncated_mask(data, seqlens)
         data["is_truncated"] = seq_truncated_mask
-        rewards = -self.kl_ctl * self.kl_estimator(old_logp, ref_logp)
+        ref_logp = data.get("ref_logp")
+        if self.kl_ctl == 0:
+            # Preserve reference scores for the actor. Padding may contain
+            # non-finite sentinels, but active scores must still pass validation.
+            if ref_logp is not None:
+                data["ref_logp"] = torch.where(
+                    active_mask | torch.isfinite(ref_logp), ref_logp, 0.0
+                )
+            rewards = torch.zeros_like(old_logp, dtype=torch.float32)
+        else:
+            if ref_logp is None:
+                ref_logp = torch.zeros_like(old_logp)
+            else:
+                ref_logp = data["ref_logp"] = torch.where(active_mask, ref_logp, 0.0)
+            rewards = -self.kl_ctl * self.kl_estimator(old_logp, ref_logp)
         kl_rewards = rewards.clone()
         # KL rewards at the next token after eos is zero.
         rewards[batch_indices, seqlens - 1] = 0
