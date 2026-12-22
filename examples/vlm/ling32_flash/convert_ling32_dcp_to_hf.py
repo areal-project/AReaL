@@ -9,6 +9,7 @@ from __future__ import annotations
 import argparse
 import concurrent.futures
 import gc
+import io
 import json
 import math
 import multiprocessing as mp
@@ -152,6 +153,44 @@ def _identity_spec(layer_idx: int, suffix: str, shape: tuple[int, ...]) -> Tenso
     return TensorSpec(f"model.layers.{layer_idx}.{suffix}", shape)
 
 
+def load_expert_order(reader, config):
+    """Read just the optional MCore ShardedObject, without loading optimizer state."""
+    key = "ling_expert_placement/shard_0_1"
+    keys = reader.cached_metadata.state_dict_metadata
+    if key not in keys:
+        if any(k.startswith("ling_expert_placement") for k in keys):
+            raise ValueError("Unknown Ling expert placement format")
+        return None
+    state = {key: io.BytesIO()}
+    torch.distributed.checkpoint.load(state, storage_reader=reader, no_dist=True)
+    value = state[key]
+    if isinstance(value, io.BytesIO):
+        value.seek(0)
+        value = torch.load(value, weights_only=True)
+    (placement,) = value
+    order = placement["physical_to_logical"]
+    identity = list(range(config["num_experts"]))
+    first = config.get("first_k_dense_replace", 0)
+    if (
+        placement["version"] != 1
+        or placement["first_moe"] != first
+        or len(order) != config["num_hidden_layers"]
+        or any(sorted(row) != identity for row in order)
+        or any(list(row) != identity for row in order[:first])
+    ):
+        raise ValueError("Invalid Ling expert placement in checkpoint")
+    return order
+
+
+def _expert_ids(config, layer_idx, count):
+    order = config.get("physical_to_logical")
+    if order is None or layer_idx >= config["num_hidden_layers"]:
+        return range(count)
+    if len(order[layer_idx]) != count:
+        raise ValueError(f"Unexpected expert count at layer {layer_idx}")
+    return order[layer_idx]
+
+
 def _map_layer_key(
     layer_idx: int,
     suffix: str,
@@ -226,8 +265,10 @@ def _map_layer_key(
         num_experts, fused_intermediate, hidden = shape
         half = fused_intermediate // 2
         specs = []
-        for expert_idx in range(num_experts):
-            expert_prefix = prefix + f"mlp.experts.{expert_idx}."
+        for expert_idx, logical in enumerate(
+            _expert_ids(config, layer_idx, num_experts)
+        ):
+            expert_prefix = prefix + f"mlp.experts.{logical}."
             specs.extend(
                 (
                     TensorSpec(
@@ -253,11 +294,13 @@ def _map_layer_key(
         num_experts, hidden, intermediate = shape
         return [
             TensorSpec(
-                prefix + f"mlp.experts.{expert_idx}.down_proj.weight",
+                prefix + f"mlp.experts.{logical}.down_proj.weight",
                 (hidden, intermediate),
                 (expert_idx, slice(None), slice(None)),
             )
-            for expert_idx in range(num_experts)
+            for expert_idx, logical in enumerate(
+                _expert_ids(config, layer_idx, num_experts)
+            )
         ]
 
     raise ValueError(f"Unsupported MLP DCP key for layer {layer_idx}: {suffix}")
@@ -955,6 +998,7 @@ def main() -> None:
     config, reference = configure(
         hf, reader.cached_metadata, reference, args.skip_mtp, args.fp8, args.mtp_from_hf
     )
+    config["physical_to_logical"] = load_expert_order(reader, config)
     include_mtp = bool(config["num_nextn_predict_layers"])
     if not include_mtp:
         print(

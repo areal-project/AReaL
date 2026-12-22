@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 import os
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 import torch.distributed as dist
@@ -136,6 +137,13 @@ class SFTTrainer:
             raise ValueError(
                 "supervised_lm_head must be a boolean and requires packed SFT"
             )
+        placement = options.get("expert_placement")
+        if placement is not None and (
+            not packed_files or not isinstance(placement, str) or not placement.strip()
+        ):
+            raise ValueError("expert_placement requires a CSV path and packed SFT")
+        # Send one immutable snapshot to all workers, including remote PP stages.
+        placement_csv = Path(placement).read_text() if placement is not None else None
         self.actor = self._create_actor(config.actor)
 
         if is_single_controller() and isinstance(train_dataset, RDataset):
@@ -168,6 +176,7 @@ class SFTTrainer:
             train_batch_size=config.train_dataset.batch_size,
             packed_sft_files=packed_files,
             supervised_lm_head=supervised_lm_head,
+            expert_placement_csv=placement_csv,
         )
 
         self.actor.initialize(addr=None, ft_spec=ft_spec, role="actor")

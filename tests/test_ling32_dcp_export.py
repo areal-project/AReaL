@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 
+import io
 import json
 import sys
 
@@ -12,12 +13,17 @@ from examples.vlm.ling32_flash import convert_ling32_dcp_to_hf as export
 
 
 @pytest.mark.parametrize("fp8", [False, True])
-def test_export_dcp_with_hf_mtp(tmp_path, monkeypatch, fp8):
+@pytest.mark.parametrize("placed", [False, True])
+def test_export_dcp_with_hf_mtp(tmp_path, monkeypatch, fp8, placed):
     hf, dcp, out = (tmp_path / name for name in ("hf", "dcp", "export"))
     hf.mkdir()
     config = {
         "architectures": ["BailingMoeV3VLForConditionalGeneration"],
-        "text_config": {"num_hidden_layers": 1, "num_nextn_predict_layers": 1},
+        "text_config": {
+            "num_hidden_layers": 1,
+            "num_nextn_predict_layers": 1,
+            "num_experts": 2,
+        },
         "quantization_config": {
             "quant_method": "fp8",
             "fmt": "e4m3",
@@ -31,16 +37,27 @@ def test_export_dcp_with_hf_mtp(tmp_path, monkeypatch, fp8):
     fused = torch.arange(48, dtype=torch.bfloat16).view(2, 6, 4)
     vision = torch.ones(3, 4, dtype=torch.bfloat16)
     bias = torch.zeros(4)
-    save(
-        {
-            "decoder.layers.0.mlp.experts.experts.linear_fc1.weight": fused,
-            "visual.blocks.0.attn.qkv.weight": vision,
-            "linear_proj.0.bias": bias,
-        },
-        checkpoint_id=dcp,
-    )
+    down = torch.arange(24, dtype=torch.bfloat16).view(2, 4, 3)
+    tensors = {
+        "decoder.layers.0.mlp.experts.experts.linear_fc1.weight": fused.flip(0)
+        if placed
+        else fused,
+        "decoder.layers.0.mlp.experts.linear_fc2.weight": down.flip(0)
+        if placed
+        else down,
+        "visual.blocks.0.attn.qkv.weight": vision,
+        "linear_proj.0.bias": bias,
+    }
+    if placed:
+        payload = io.BytesIO()
+        torch.save(
+            [dict(version=1, first_moe=0, physical_to_logical=((1, 0),))], payload
+        )
+        tensors["ling_expert_placement/shard_0_1"] = payload
+    save(tensors, checkpoint_id=dcp)
     base = {"model.visual.blocks.0.attn.qkv.weight": vision, "linear_proj.0.bias": bias}
     for i in range(2):
+        base[f"model.layers.0.mlp.experts.{i}.down_proj.weight"] = down[i].clone()
         for j, proj in enumerate(("gate", "up")):
             base[f"model.layers.0.mlp.experts.{i}.{proj}_proj.weight"] = fused[
                 i, j * 3 : j * 3 + 3

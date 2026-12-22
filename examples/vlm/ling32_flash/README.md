@@ -220,6 +220,59 @@ MTP, score centering, tree training and `lm_head_loss_chunk_size` disabled. It i
 independent of the fused logprob kernel. A batch with very dense supervision can cost
 more to redistribute than it saves in projection work.
 
+### Packed SFT tuning
+
+The following settings are independent. Keep the other fields of the existing packed
+recipe, including its checkpoint, data and packing budget. For a controlled comparison,
+change one setting at a time. Compare steady-state tokens/s, step time, peak memory and
+loss on identical packs. FP8 and distributed reduction order can change rounding.
+
+```yaml
+actor:
+  logprobs_chunk_size: 4096
+  megatron:
+    moe_permute_fusion: true
+train_dataset:
+  dataset_kwargs:
+    supervised_lm_head: true
+    # expert_placement: /shared/placement.csv
+```
+
+Larger logprob chunks reduce the number of vocabulary collectives per pack and can
+increase workspace memory. MoE permutation fusion needs the Transformer Engine
+permutation and chunk-sort kernels supported by the installed Megatron Core. Verify
+these settings on the training GPU before combining them with expert placement.
+
+### Optional static expert placement
+
+For stable expert load skew, fit a fixed placement from an earlier run using the same
+model and data distribution. Supply a single run's local W&B
+`files/media/table/moe_balance` directory. Steps are one-based, inclusive, and require a
+table for every step. Reserve later steps to check generalization.
+
+```bash
+python examples/vlm/ling32_flash/fit_expert_placement.py \
+  "$TABLES" "$PLACEMENT_CSV" --first-step 11 --last-step 48 --ep 8 --swaps 8
+```
+
+The fitter averages normalized routing counts and swaps up to eight pairs per layer in
+this example. It writes only changed slots, with zero-based layer, logical expert,
+original EP rank and local slot, then destination EP rank and local slot. Set
+`train_dataset.dataset_kwargs.expert_placement` to the resulting shared CSV path.
+Omitting it keeps native dispatch. The trainer reads the file once at initialization.
+
+This path requires grouped experts in packed Ling mbridge SFT without MTP or tree
+training. Grouped Top-K, router bias, z-loss, W&B tables and HF keys retain logical
+expert IDs. Only dispatch and local expert ownership change. Extra indexing can outweigh
+the benefit of reduced imbalance. The per-expert W&B metric still measures individual
+experts, so aggregate counts by the proposed EP slots to assess rank balance.
+
+DCP stores physical expert and optimizer shards together with the placement. Resume with
+the same layout and TP, CP, PP, EP and expert TP sizes. The loader checks these before
+restoring tensors. Use the accompanying `convert_ling32_dcp_to_hf.py` for offline
+export. Older tools that ignore the placement can silently mislabel experts. To start a
+new run with a different layout, use logical HF weights and a fresh optimizer.
+
 ### Packed vision
 
 For packed image SFT, the first pipeline stage assigns each whole image to one rank in

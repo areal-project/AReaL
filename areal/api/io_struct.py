@@ -169,6 +169,7 @@ class FinetuneSpec:
     train_batch_size: int
     packed_sft_files: tuple[str, ...] = ()
     supervised_lm_head: bool = False
+    expert_placement_csv: str | None = None
 
     @property
     def total_train_steps(self):

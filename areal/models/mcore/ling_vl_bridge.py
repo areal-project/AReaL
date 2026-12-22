@@ -24,7 +24,8 @@ from areal.engine.megatron_utils.packed_context_parallel import (
 )
 from areal.models.mcore.bailing_v3_bridge import BailingV3Bridge
 from areal.models.mcore.bailing_v3_mla import BailingV3MLASelfAttention
-from areal.models.mcore.ling_moe import configure_ling_moe
+from areal.models.mcore.ling_moe import PlacedLingMoELayer, configure_ling_moe
+from areal.models.mcore.ling_placement import ExpertPlacement
 from areal.models.mcore.ling_vl_rope import ling_mrope_angles
 from areal.models.transformers.ling3_2 import load_model_class
 
@@ -404,6 +405,7 @@ class LingVLBridge(BailingV3Bridge):
         packed_sft: bool = False,
     ):
         self.packed_sft = packed_sft
+        self.expert_placement: ExpertPlacement | None = None
         self.vl_config = config
         self.freeze_vision_model = freeze_vision_model
         self.freeze_vision_projection = freeze_vision_projection
@@ -419,6 +421,8 @@ class LingVLBridge(BailingV3Bridge):
             return ["model." + name]
         if name.startswith("linear_proj."):
             return [name]
+        if self.expert_placement is not None:
+            name = self.expert_placement.logical_name(name)
         return super()._weight_name_mapping_mcore_to_hf(name)
 
     @cached_property
@@ -454,7 +458,7 @@ class LingVLBridge(BailingV3Bridge):
             spec = self._get_transformer_layer_spec(vp_stage)
             for layer in spec.layer_specs:
                 if self.packed_sft:
-                    configure_ling_moe(layer)
+                    configure_ling_moe(layer, placed=self.expert_placement is not None)
                 attention = layer.submodules.self_attention
                 if hasattr(attention.submodules, "beta_proj"):
                     attention.submodules.beta_proj = LingGateLinear
@@ -479,6 +483,21 @@ class LingVLBridge(BailingV3Bridge):
                 share_embeddings_and_output_weights=False,
                 **args,
             )
+            placement = self.expert_placement
+            if placement is not None:
+                for layer in model.decoder.layers:
+                    index = layer.layer_number - 1
+                    if index < placement.first_moe:
+                        continue
+                    if not isinstance(layer.mlp, PlacedLingMoELayer):
+                        raise ValueError(
+                            f"Missing Ling expert placement at layer {index}"
+                        )
+                    layer.mlp.register_buffer(
+                        "physical_to_logical",
+                        torch.tensor(placement.order[index], dtype=torch.long),
+                        persistent=False,
+                    )
             for callback in post_model_creation_callbacks:
                 callback(
                     model,
