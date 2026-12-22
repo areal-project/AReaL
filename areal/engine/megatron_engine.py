@@ -2871,6 +2871,23 @@ class MegatronEngine(TrainEngine):
         train_fp8 = self.enable_fp8
         if (
             train_fp8
+            and self.fp8_config is not None
+            and self.fp8_config.recipe == "mxfp8"
+        ):
+            if os.environ.get("NVTE_FP8_BLOCK_SCALING_FP32_SCALES") == "1":
+                raise ValueError(
+                    "FP8 recipe 'mxfp8' requires power-of-two UE8M0 scales; "
+                    "unset NVTE_FP8_BLOCK_SCALING_FP32_SCALES (or set it to 0)."
+                )
+            if torch.cuda.is_available():
+                major, minor = torch.cuda.get_device_capability()
+                if major < 10:
+                    raise ValueError(
+                        "FP8 recipe 'mxfp8' requires NVIDIA Blackwell GPUs (SM100+), "
+                        f"got SM{major}{minor}."
+                    )
+        if (
+            train_fp8
             and self.bridge_cls == "megatron-bridge"
             and self.hf_config.model_type in ("qwen3_5", "qwen3_5_text")
         ):
@@ -4010,6 +4027,18 @@ class MegatronEngine(TrainEngine):
                 fp8_direct_convert=self.fp8_direct_convert,
             )
 
+    def _sequence_alignment_divisor(self, tp_size: int, cp_size: int) -> int:
+        align = tp_size * cp_size * 2 if cp_size > 1 else tp_size
+        if not self.enable_fp8:
+            return align
+        if self.fp8_config is not None and self.fp8_config.recipe == "mxfp8":
+            sp = bool(
+                getattr(getattr(self, "tf_config", None), "sequence_parallel", False)
+            )
+            mxfp8_align = 32 * tp_size if sp else 32
+            return math.lcm(align, mxfp8_align)
+        return math.lcm(align, DEFAULT_VECTORIZED_ALIGNMENT_BYTES)
+
     def _prepare_mb_list(
         self,
         input_: dict[str, Any],
@@ -4106,12 +4135,7 @@ class MegatronEngine(TrainEngine):
         # Account for the per-sequence padding required by context/sequence
         # parallelism while allocating micro-batches. Otherwise a group that is
         # within max_tokens_per_mb before alignment can exceed it in the forward.
-        align_to_multiple_of = tp_size * cp_size * 2 if cp_size > 1 else tp_size
-        align_to_multiple_of = (
-            math.lcm(align_to_multiple_of, DEFAULT_VECTORIZED_ALIGNMENT_BYTES)
-            if self.enable_fp8
-            else align_to_multiple_of
-        )
+        align_to_multiple_of = self._sequence_alignment_divisor(tp_size, cp_size)
         mb_list = split_padded_tensor_dict_into_mb_list(
             input_,
             mb_spec,

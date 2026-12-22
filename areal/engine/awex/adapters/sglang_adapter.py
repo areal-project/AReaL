@@ -754,7 +754,7 @@ class AwexSGLangAdapter(AwexInferenceAdapter):
             fp8_policy = self._configure_qwen35_fp8()
             self._legacy_infer_params_meta = self._build_legacy_instance_params_meta()
             if fp8_policy is not None:
-                fp8_policy.validate_metadata(self._legacy_infer_params_meta)
+                fp8_policy.validate_policy_metadata(self._legacy_infer_params_meta)
         return self._legacy_infer_params_meta
 
     def _configure_qwen35_fp8(self):
@@ -773,10 +773,14 @@ class AwexSGLangAdapter(AwexInferenceAdapter):
             converter = self._get_weight_converter(self._build_rank_info())
             weight_names: set[str] = set()
             for name, parameter in self._get_model().named_parameters():
-                if name.endswith("_scale_inv"):
+                if name.endswith("_scale_inv") or Qwen35FP8Receiver.is_derived_scale(
+                    name
+                ):
                     continue
                 for canonical, tensor in converter.convert_param(name, parameter.data):
-                    if canonical.endswith("_scale_inv"):
+                    if canonical.endswith(
+                        "_scale_inv"
+                    ) or Qwen35FP8Receiver.is_derived_scale(canonical):
                         continue
                     expected_fp8 = policy.quantizes(canonical)
                     if expected_fp8 != (tensor.dtype == torch.float8_e4m3fn):

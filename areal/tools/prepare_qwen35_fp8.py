@@ -1,7 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Create a separate Qwen3.5 FP8 rollout checkpoint on a CUDA host.
+"""Create a separate Qwen3.5/3.8 FP8 or MXFP8 rollout checkpoint on a CUDA host.
 
-Usage: python -m areal.tools.prepare_qwen35_fp8 BF16_CHECKPOINT FP8_CHECKPOINT
+Usage:
+    python -m areal.tools.prepare_qwen35_fp8 BF16_CHECKPOINT FP8_CHECKPOINT
+    python -m areal.tools.prepare_qwen35_fp8 BF16_CHECKPOINT MXFP8_CHECKPOINT --format mxfp8
+
 The source checkpoint is retained for Megatron training and optimizer recovery.
 """
 
@@ -25,10 +28,23 @@ logger = logging.getLogger("Qwen35FP8Checkpoint")
 class Qwen35FP8Checkpoint:
     """Convert one source shard at a time, quantizing one projection at a time."""
 
-    def __init__(self, source: Path, destination: Path):
+    def __init__(
+        self,
+        source: Path,
+        destination: Path,
+        *,
+        quant_method: str = "fp8",
+        extra_ignore: list[str] | None = None,
+    ):
         self.source = source
         self.destination = destination
-        self.policy = Qwen35FP8Policy(Qwen35FP8Policy.checkpoint_config())
+        self.quant_method = quant_method
+        self.extra_ignore = list(extra_ignore or [])
+        self.policy = Qwen35FP8Policy(
+            Qwen35FP8Policy.checkpoint_config(
+                self.extra_ignore, quant_method=quant_method
+            )
+        )
 
     def convert(self) -> None:
         config = json.loads((self.source / "config.json").read_text())
@@ -88,13 +104,16 @@ class Qwen35FP8Checkpoint:
         (self.destination / "model.safetensors.index.json").write_text(
             json.dumps(index, indent=2) + "\n"
         )
-        config["quantization_config"] = self.policy.checkpoint_config(ignored)
+        config["quantization_config"] = self.policy.checkpoint_config(
+            ignored + self.extra_ignore, quant_method=self.quant_method
+        )
         # Publish config last: an interrupted conversion is not a loadable model.
         (self.destination / "config.json").write_text(
             json.dumps(config, indent=2) + "\n"
         )
         logger.info(
-            "FP8 rollout checkpoint written to %s (%d tensors)",
+            "%s rollout checkpoint written to %s (%d tensors)",
+            self.quant_method.upper(),
             self.destination,
             len(weight_map),
         )
@@ -104,5 +123,22 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("source", type=Path)
     parser.add_argument("destination", type=Path)
+    parser.add_argument(
+        "--format",
+        choices=("fp8", "mxfp8"),
+        default="fp8",
+        help="Rollout quantization format: 'fp8' (128x128 FP32) or 'mxfp8' (1x32 UE8M0).",
+    )
+    parser.add_argument(
+        "--extra-ignore",
+        nargs="*",
+        default=None,
+        help="Additional module names/substrings to keep in BF16.",
+    )
     args = parser.parse_args()
-    Qwen35FP8Checkpoint(args.source, args.destination).convert()
+    Qwen35FP8Checkpoint(
+        args.source,
+        args.destination,
+        quant_method=args.format,
+        extra_ignore=args.extra_ignore,
+    ).convert()
