@@ -203,8 +203,10 @@ The dispatch map and the expert-load metrics still include executed padding.
 
 The default Ling training path removes alignment tails after computing per-token losses
 and diagnostics. This keeps full-vocabulary tensors out of the per-row backward copies.
-KDA also shares the convolution sequence indices across layers and activation
-recomputation within each microbatch.
+One CPU index maps all six token scalars back to their original rows. With CP, the
+training path gathers log probabilities and the five diagnostics in two collectives. KDA
+shares the convolution sequence indices across layers and activation recomputation
+within each microbatch.
 
 For sparse supervision, set `train_dataset.dataset_kwargs.supervised_lm_head: true`
 alongside the existing packing options. The final PP stage selects shifted prediction

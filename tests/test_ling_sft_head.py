@@ -103,6 +103,9 @@ def test_ling_sft_scalar_unpad_preserves_loss_and_vocab_stats(monkeypatch, super
         loss.backward()
 
     monkeypatch.setattr(mod, "get_forward_backward_func", lambda: schedule)
+    monkeypatch.setattr(
+        mod, "unpad_logits", lambda *args, **kwargs: pytest.fail("per-row unpad")
+    )
     reference = logits.detach().clone().requires_grad_()
     real = reference[positions]
     lp = real.log_softmax(-1)
@@ -112,6 +115,9 @@ def test_ling_sft_scalar_unpad_preserves_loss_and_vocab_stats(monkeypatch, super
     def loss_fn(logp, entropy, batch, **stats):
         assert logp.shape == mask.shape and not any(k.startswith("_cp_") for k in batch)
         assert ("_sft_head" in batch) == supervised
+        if not supervised:
+            expected_lp = lp.gather(1, inputs["input_ids"].roll(-1)[:, None]).squeeze(1)
+            torch.testing.assert_close(logp, expected_lp)
         keep = mask if supervised else torch.ones_like(mask)
         torch.testing.assert_close(entropy[keep], -(lp.exp() * lp).sum(-1)[keep])
         for name, tensor in zip(
@@ -256,6 +262,27 @@ def _check_distributed_head(rank, size, url):
                             )
                         ]
                     )
+                    dense = head.plan_dense_rows(item, cp=cp, rank=rank // tp)
+                    cp_rows = torch.cat(
+                        [
+                            part
+                            for row in chunks
+                            for part in (row[rank // tp], row[-1 - rank // tp])
+                        ]
+                    )
+                    vals = cp_rows.float().requires_grad_()
+                    result = head.restore_dense_rows(
+                        dense, vals, dense.labels.float(), vals.square()
+                    )
+                    torch.testing.assert_close(result[0], real.float())
+                    torch.testing.assert_close(
+                        result[1], orig["input_ids"].roll(-1).float()
+                    )
+                    torch.testing.assert_close(result[2], real.float().square())
+                    (result[0].sum() / cp).backward()
+                    torch.testing.assert_close(
+                        vals.grad, torch.isin(cp_rows, real).float()
+                    )
                     gen = torch.Generator().manual_seed(543)
                     x = torch.randn(len(pos), 1, 4, generator=gen, requires_grad=True)
                     w = torch.randn(16, 4, generator=gen, requires_grad=True)
@@ -323,3 +350,16 @@ def test_supervised_rows_with_empty_senders_and_receivers(tmp_path):
         join=True,
         start_method="fork",
     )
+
+
+def test_aligned_dense_rows_need_no_unpadding():
+    from areal.models.mcore.ling_sft_head import plan_dense_rows, restore_dense_rows
+
+    batches = _pack()
+    align_mb_list_sequences(batches, seq_align_to=1)
+    item = next(iter(batches))
+    plan = plan_dense_rows(item, cp=1, rank=0)
+    assert plan.indices is None
+    assert torch.equal(plan.labels, item.orig_mb["input_ids"].roll(-1))
+    x = torch.randn(12)
+    assert restore_dense_rows(plan, x, x)[0] is x

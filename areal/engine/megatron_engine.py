@@ -2369,7 +2369,7 @@ class MegatronEngine(TrainEngine):
             output = packed_context_parallel_forward(
                 model,
                 mb_input.padded_mb,
-                gather_cp_output=not cp_local,
+                gather_cp_output=not cp_local and "sft_head" not in mb_input.padded_mb,
                 is_vision_model=self.is_vision_model,
                 use_padded_seq=self.use_padded_seq,
                 use_model_packed_seq=self.use_model_packed_seq,
@@ -2501,19 +2501,30 @@ class MegatronEngine(TrainEngine):
                         cp_inputs["_cp_old_cu_seqlens"] = mb_input.old_cu_seqlens
                         return output, functools.partial(_process_output, cp_inputs)
                     return output, functools.partial(_process_output, mb_input.orig_mb)
-                # On CP1, stripping each row's tail from [T, V/TP] before
-                # loss builds a full vocabulary gradient for every slice.
-                # Use the CP scalar path even on one rank (no collective).
-                scalar_unpad = (
+                # Do not slice [T, V/TP] per row. Plan one reconstruction of
+                # the token scalars on CPU while the device finishes the head.
+                if (
                     packed_sft
                     and not forward_only
-                    and cp_size == 1
+                    and (cp_size == 1 or cp_local)
                     and not self.config.is_critic
                     and self.bridge_cls == "mbridge"
                     and self.hf_config.model_type == "bailing_moe_v3_vl"
                     and not getattr(self.config, "use_score_centering", False)
-                )
-                if (cp_local or scalar_unpad) and cu_seqlens is not None:
+                ):
+                    from areal.models.mcore.ling_sft_head import plan_dense_rows
+
+                    plan = plan_dense_rows(
+                        source_mb, cp=cp_size, rank=mpu.get_context_parallel_rank()
+                    )
+                    cp_inputs = dict(
+                        mb_input.orig_mb,
+                        _cp_dense_rows=tensor_container_to(
+                            plan, self.device, non_blocking=True
+                        ),
+                    )
+                    return output, functools.partial(_process_output, cp_inputs)
+                if cp_local and cu_seqlens is not None:
                     padded_cu_seqlens = mb_input.padded_mb["cu_seqlens"]
                     rolled_ids = torch.roll(
                         mb_input.padded_mb["input_ids"], shifts=-1, dims=-1
@@ -4717,9 +4728,12 @@ class MegatronEngine(TrainEngine):
                     ) = output
                 else:
                     head = inputs.get("_sft_head")
+                    dense_rows = inputs.get("_cp_dense_rows")
                     cp_local_labels = inputs.get("_cp_local_labels")
                     if head is not None:
                         labels = head.labels
+                    elif dense_rows is not None:
+                        labels = dense_rows.labels
                     elif cp_local_labels is not None:
                         labels = cp_local_labels
                     else:
@@ -4745,11 +4759,27 @@ class MegatronEngine(TrainEngine):
                             self.mcore_config.entropy_requires_grad,
                         ),
                     )
-                    if head is not None:
+                    if head is not None or dense_rows is not None:
                         from areal.models.mcore.ling_sft_head import (
+                            restore_dense_rows,
                             restore_supervised_rows,
                         )
 
+                        scalars = (
+                            logprobs,
+                            entropy,
+                            vocab_min_logits,
+                            vocab_max_logits,
+                            vocab_mean_logits,
+                            vocab_norm_logits,
+                        )
+                        if head is not None:
+                            restored = restore_supervised_rows(head, *scalars)
+                        else:
+                            restored = restore_dense_rows(dense_rows, *scalars)
+                            inputs = {
+                                k: v for k, v in inputs.items() if k != "_cp_dense_rows"
+                            }
                         (
                             logprobs,
                             entropy,
@@ -4757,15 +4787,7 @@ class MegatronEngine(TrainEngine):
                             vocab_max_logits,
                             vocab_mean_logits,
                             vocab_norm_logits,
-                        ) = restore_supervised_rows(
-                            head,
-                            logprobs,
-                            entropy,
-                            vocab_min_logits,
-                            vocab_max_logits,
-                            vocab_mean_logits,
-                            vocab_norm_logits,
-                        )
+                        ) = restored
             if cp_padded_cu_seqlens is not None:
                 logprobs = reassemble_cp_packed_logprobs(logprobs, cp_padded_cu_seqlens)
                 entropy = reassemble_cp_packed_logprobs(entropy, cp_padded_cu_seqlens)

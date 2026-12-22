@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Project only next-token supervision positions in packed Ling SFT."""
+"""Plan dense and supervision-only output projections in packed Ling SFT."""
 
 from collections.abc import Callable
 from typing import NamedTuple
@@ -13,6 +13,55 @@ from areal.engine.megatron_utils.packed_context_parallel import (
     _build_cp_reassemble_indices,
 )
 from areal.utils.data import MicroBatchItem
+
+
+class DenseRows(NamedTuple):
+    labels: torch.Tensor
+    indices: torch.Tensor | None
+
+
+def plan_dense_rows(item: MicroBatchItem, *, cp: int, rank: int) -> DenseRows:
+    """Plan one gather from CP-major padded scalars to original token order."""
+    cu = item.padded_mb["cu_seqlens"]
+    original = item.orig_mb["cu_seqlens"]
+    ids = item.orig_mb["input_ids"]
+    total = item.padded_mb["input_ids"].numel()
+    if (
+        cu.device.type != "cpu"
+        or total % cp
+        or (cp > 1 and (cu.diff() % (2 * cp)).any())
+    ):
+        raise ValueError("Expected aligned CPU packed Ling inputs")
+    labels = ids.roll(-1)
+    if cp == 1 and total == ids.numel():
+        return DenseRows(labels, None)
+    # The source contains the unpadded rows. Reuse the same map for labels
+    # and scalar outputs, including the masked last position of every row.
+    lengths = original.diff()
+    indices = torch.arange(ids.numel(), device=cu.device) + torch.repeat_interleave(
+        cu[:-1] - original[:-1], lengths, output_size=ids.numel()
+    )
+    if cp > 1:
+        indices = _build_cp_reassemble_indices(cu, cp)[indices]
+    padded = ids.new_zeros(total).index_copy_(0, indices, labels)
+    return DenseRows(padded.chunk(cp)[rank], indices)
+
+
+def restore_dense_rows(
+    plan: DenseRows, logp: torch.Tensor, *diagnostics: torch.Tensor
+) -> tuple[torch.Tensor, ...]:
+    """Share one index across loss and diagnostics. Only logp needs gradients."""
+    if plan.indices is None:
+        return (logp, *diagnostics)
+    stats = torch.stack([value.detach() for value in diagnostics], dim=1)
+    if mpu.get_context_parallel_world_size() > 1:
+        group = mpu.get_context_parallel_group()
+        logp = all_gather_tensor_autograd(logp, 0, group)
+        stats = all_gather_tensor_autograd(stats, 0, group)
+    return (
+        logp.index_select(0, plan.indices),
+        *stats.index_select(0, plan.indices).unbind(1),
+    )
 
 
 class SupervisedRows(NamedTuple):
@@ -58,7 +107,7 @@ def plan_supervised_rows(
     rows = (n + size - 1) // size
     # A source owns a contiguous interval of the selected rows. Intersect it
     # with every destination interval so each rank gets at most ceil(n/size).
-    edge = torch.arange(size + 1)
+    edge = torch.arange(size + 1, device=cu.device)
     src = torch.searchsorted(where, edge * shard)
     dst = (edge * rows).clamp_max(n)
     start, stop = src[rank : rank + 2].tolist()
