@@ -8,7 +8,7 @@
 #
 # Unlike Dockerfile, both variants keep the base image's ROCm torch: PyPI torch wheels are
 # CUDA-only, so every package below is installed --no-deps or compiled against that torch.
-# Validated on 8 x MI308X (gfx942), torch 2.15.0+rocm10.3.0rc0.
+# Validated on 8 x MI308X (gfx942) and 8 x MI350X (gfx950), torch 2.15.0+rocm10.3.0rc0.
 
 FROM rocm/primus:v26.11
 
