@@ -240,10 +240,56 @@ def test_packed_layout_flag_is_opt_in(fast):
     )
 
 
-def test_stage_policy_rejects_combined_replay(monkeypatch):
+def test_keep_last_layer_with_kda_replay(monkeypatch):
+    """Exercise the MCore block schedule with CPU reentrant checkpoints."""
+    recompute = pytest.importorskip("megatron.core.recompute")
+    from torch.utils.checkpoint import checkpoint
+
     monkeypatch.setenv("AREAL_LING_KDA_REPLAY", "1")
-    with pytest.raises(ValueError, match="separately"):
-        tuning.configure_stage_recompute(None, 0, 1, "1")
+    config = SimpleNamespace(
+        recompute_granularity="full",
+        recompute_method="uniform",
+        recompute_num_layers=1,
+        fp8="e4m3",
+        fp4=None,
+        distribute_saved_activations=False,
+    )
+    events = []
+
+    def make_layer(i):
+        def layer(hidden_states, **kwargs):
+            events.append((i, torch.is_grad_enabled()))
+            return hidden_states * 2
+
+        return layer
+
+    def checkpoint_on_cpu(forward, distribute, tracker, group, *args):
+        return checkpoint(forward, *args, use_reentrant=True)
+
+    monkeypatch.setattr(recompute, "te_checkpoint", checkpoint_on_cpu)
+    decoder = SimpleNamespace(
+        config=config,
+        layers=[make_layer(i) for i in range(3)],
+        num_layers_per_pipeline_rank=3,
+        pg_collection=SimpleNamespace(tp=None),
+    )
+    tuning.configure_stage_recompute(decoder, 3, 4, "0,0,0,1")
+    assert config.recompute_method == "uniform" and config.recompute_num_layers == 1
+    x = torch.ones(1, requires_grad=True)
+    out = recompute.checkpointed_forward(
+        decoder,
+        x,
+        attention_mask=None,
+        context=None,
+        context_mask=None,
+        rotary_pos_emb=None,
+        attention_bias=None,
+        packed_seq_params=None,
+        use_inner_quantization_context=False,
+    )
+    out.sum().backward()
+    assert events == [(0, False), (1, False), (2, True), (1, True), (0, True)]
+    torch.testing.assert_close(x.grad, torch.full_like(x, 8), rtol=0, atol=0)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires FLA on CUDA")

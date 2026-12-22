@@ -272,8 +272,8 @@ AREAL_LING_PACKED_ROPE: "1"
   reconstruction of the rectangular token batch. Video embedding retains the rectangular
   layout.
 
-Test the following changes separately against the same data order. They can affect peak
-memory or steady-state speed.
+Use the following options independently or together. Monitor peak memory and
+steady-state speed with the same data order.
 
 - `AREAL_LING_KDA_PRUNE: "1"` limits two autotuners to six configurations each on SM103
   with FLA 0.4.2. The reduced search only applies to the measured varlen BF16 layout (8
@@ -286,8 +286,9 @@ memory or steady-state speed.
 - `AREAL_LING_KEEP_LAYERS: "0,0,0,1"` leaves the last layer of the last PP stage out of
   activation checkpointing. Use one nonnegative count per stage. Each affected stage
   switches from full/uniform/1 to full/block with its own local layer count minus the
-  requested number. Leave at least one checkpointed layer. This option is mutually
-  exclusive with KDA replay.
+  requested number. Leave at least one checkpointed layer. With KDA replay enabled, the
+  checkpointed layers still replay individually. Retained layers run only their regular
+  forward and never take the TE replay path.
 
 ### Optional static expert placement
 

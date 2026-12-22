@@ -140,10 +140,10 @@ def configure_stage_recompute(
         raise ValueError(
             "AREAL_LING_KEEP_LAYERS needs one nonnegative count per PP stage"
         )
-    if os.environ.get("AREAL_LING_KDA_REPLAY") == "1":
-        raise ValueError("Compare block checkpointing and KDA replay separately")
     if not counts[rank]:
         return
+    # Only the decoder owns the block schedule. Individual layers retain their
+    # single-layer config and only reuse KDA state inside an actual TE replay.
     config = copy.copy(decoder.config)
     n = len(decoder.layers)
     if (
