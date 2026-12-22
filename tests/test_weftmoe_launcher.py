@@ -128,7 +128,13 @@ def test_weftmoe_recipe_and_worker_overrides(launcher, monkeypatch, variant):
         "WEFTMOE_GRAD_ADD": "0",
         "WEFTMOE_SYMM_BACKEND": "NCCL",
     }
-    for key, value in flags.items():
+    tuning = {
+        "WEFTMOE_STATIC_RING_TOKENS": "4096",
+        "WEFTMOE_STATIC_RING_CONTRIBUTION_WINDOWS": "3",
+        "WEFTMOE_PF_MIN_RING_DEPTH": "4",
+        "WEFTMOE_PF_CREDIT_WINDOWS": "5",
+    }
+    for key, value in (flags | tuning).items():
         if variant == "bf16":
             monkeypatch.setenv(key, value)
         else:
@@ -183,6 +189,10 @@ def test_weftmoe_recipe_and_worker_overrides(launcher, monkeypatch, variant):
             assert env["WEFTMOE_ROOT"] == "custom cache"
         else:
             assert env["WEFTMOE_TENSOR_EXTENSION"] == ""
+        if variant == "bf16":
+            assert tuning.items() <= env.items()
+        else:
+            assert tuning.keys().isdisjoint(env)
         if role is cfg.actor and variant == "bf16":
             assert flags.items() <= env.items()
         else:

@@ -587,6 +587,12 @@ def make_mcore_model(
         provider.moe_token_dispatcher_type = (
             "flex" if mcore_config.moe_enable_deepep else "alltoall"
         )
+        if mcore_config.moe_token_dispatcher_type != provider.moe_token_dispatcher_type:
+            logger.warning(
+                "Ignoring moe_token_dispatcher_type=%s for Megatron Bridge without "
+                "DeepEP, using 'alltoall'.",
+                mcore_config.moe_token_dispatcher_type,
+            )
         provider.moe_enable_deepep = mcore_config.moe_enable_deepep
         provider.batch_p2p_comm = False
         provider.overlap_p2p_comm = (

@@ -31,7 +31,9 @@ else
       args+=("++actor.scheduling_spec.0.env_vars.$name=\${oc.env:$name}")
     fi
   done
-  for name in WEFTMOE_ROOT TORCH_EXTENSIONS_DIR CUTLASS_INCLUDE_DIR; do
+  for name in WEFTMOE_ROOT TORCH_EXTENSIONS_DIR CUTLASS_INCLUDE_DIR \
+              WEFTMOE_STATIC_RING_TOKENS WEFTMOE_STATIC_RING_CONTRIBUTION_WINDOWS \
+              WEFTMOE_PF_MIN_RING_DEPTH WEFTMOE_PF_CREDIT_WINDOWS; do
     if [[ -n "${!name:-}" ]]; then
       args+=("++actor.scheduling_spec.0.env_vars.$name=\${oc.env:$name}"
              "++rollout.scheduling_spec.0.env_vars.$name=\${oc.env:$name}")

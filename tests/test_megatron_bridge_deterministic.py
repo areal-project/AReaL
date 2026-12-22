@@ -360,6 +360,7 @@ def test_megatron_bridge_enables_native_mtp_gradient_isolation():
     [
         ("alltoall", False, "alltoall"),
         ("flex", True, "flex"),
+        ("flex", False, "alltoall"),
         ("allgather", False, "alltoall"),
     ],
 )
@@ -369,10 +370,19 @@ def test_megatron_bridge_honors_expert_dispatcher(dispatcher, deepep, expected):
         moe_token_dispatcher_type=dispatcher,
         moe_enable_deepep=deepep,
     )
+    pytest.importorskip("mbridge")
+    pytest.importorskip("megatron.core")
     provider = _make_provider(attention_backend=object())
-    _run_until_provider_finalize(
-        provider, deterministic=False, dispatcher=dispatcher, deepep=deepep
-    )
+    with mock.patch("areal.models.mcore.registry.logger.warning") as warning:
+        _run_until_provider_finalize(
+            provider, deterministic=False, dispatcher=dispatcher, deepep=deepep
+        )
+    if dispatcher != expected:
+        warning.assert_called_once()
+        assert dispatcher in warning.call_args.args
+        assert expected in warning.call_args.args[0]
+    else:
+        warning.assert_not_called()
     assert provider.moe_token_dispatcher_type == expected
     assert provider.moe_enable_deepep is deepep
 
