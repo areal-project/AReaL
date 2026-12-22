@@ -456,14 +456,16 @@ class AdvantagePipeline:
         # KL rewards at the next token after eos is zero.
         rewards[batch_indices, seqlens - 1] = 0
         gae_kl_rewards = rewards.clone()
-        indices = torch.clip(seqlens - 2, min=0)
-        gae_outcome_rewards = torch.zeros_like(rewards)
+        # A rollout may end with observations after its last generated token.
+        positions = torch.arange(token_loss_mask.size(1), device=token_loss_mask.device)
+        last_token = torch.where(token_loss_mask, positions, 0).amax(dim=-1)
+        has_action = last_token > 0
         if self.mask_no_eos_with_zero:
-            gae_outcome_rewards[batch_indices, indices] = torch.where(
-                seq_truncated_mask, 0, reward_score
-            )
-        else:
-            gae_outcome_rewards[batch_indices, indices] = reward_score
+            has_action = has_action & ~seq_truncated_mask
+        gae_outcome_rewards = torch.zeros_like(rewards)
+        gae_outcome_rewards[batch_indices, (last_token - 1).clamp_min(0)] = torch.where(
+            has_action, reward_score, 0
+        )
 
         process_rewards = None
         token_advantages = None

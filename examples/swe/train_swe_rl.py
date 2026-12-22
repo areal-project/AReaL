@@ -25,6 +25,7 @@ from examples.swe.arena_reward_mapping import (
     load_harness_mapping,
     prepare_reward_mapping,
 )
+from examples.swe.efficiency import efficiency_agent_kwargs
 from examples.swe.utils import ArenaRewardRefConfig, ArenaStreamConfig, SWEPPOConfig
 
 from areal.api.cli_args import load_expr_config
@@ -345,6 +346,9 @@ def main(args):
 
     config, _ = load_expr_config(args, SWEPPOConfig)
     econfig = config.econfig
+    efficiency_kwargs = efficiency_agent_kwargs(
+        config.actor, include_episode_reward=econfig.dataset_source == "jsonl"
+    )
 
     # When using Ray scheduler, ensure SWEAgent deps are on all nodes
     if config.scheduler.type == "ray" and econfig.dataset_source == "jsonl":
@@ -404,6 +408,7 @@ def main(args):
             max_completion_tokens=config.gconfig.max_new_tokens,
         ),
         timeout=econfig.timeout,
+        **efficiency_kwargs,
     )
     if econfig.dataset_source == "arena":
         workflow_kwargs["experiment_name"] = (

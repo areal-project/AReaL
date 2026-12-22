@@ -10,10 +10,9 @@ ARG SGLANG_BASE_IMAGE=lmsysorg/sglang:v0.5.20-cu130-runtime
 # ============================================================
 # BUILDER STAGE: compile C++ extensions and install all deps
 # ============================================================
-FROM lmsysorg/sglang:v0.5.10.post1-runtime AS vllm-builder
-
-# Inference backend selector: sglang (default) or vllm
-ARG VARIANT=sglang
+# vLLM 0.33 and its torch +cu130 build need CUDA 13 to run and to compile the
+# C++ extensions below, so the vLLM stages use the cu130 base image.
+FROM lmsysorg/sglang:v0.5.10.post1-cu130-runtime AS vllm-builder
 
 WORKDIR /
 
@@ -31,7 +30,11 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*
 
 # Install pip and uv
-RUN pip install -U pip uv
+# --force-reinstall: the cu130 base ships the uv package without its CLI binary, and a
+# no-op "already satisfied" upgrade would leave `uv` missing.
+RUN pip install -U pip \
+    && pip install -U --force-reinstall uv \
+    && uv --version
 
 # Enable bytecode compilation
 ENV UV_COMPILE_BYTECODE=1
@@ -54,15 +57,13 @@ ENV VIRTUAL_ENV=/opt/.venv
 ENV CUDA_HOME=/usr/local/cuda
 
 ##############################################################
-# Install base torch (version is variant-specific)
+# Install base torch (pinned by vLLM 0.33)
 ##############################################################
 
 # Create venv and install torch with CUDA support
-# Version is variant-specific: sglang pins 2.9.1, vllm pins 2.10.0
 RUN uv venv $VIRTUAL_ENV \
-    && if [ "$VARIANT" = "vllm" ]; then TORCH_VER="2.10.0"; else TORCH_VER="2.9.1"; fi \
-    && uv pip install --index-url https://download.pytorch.org/whl/cu129 \
-    "torch==${TORCH_VER}+cu129" "torchaudio" "torchvision"
+    && uv pip install --index-url https://download.pytorch.org/whl/cu130 \
+    "torch==2.14.0+cu130" "torchaudio" "torchvision"
 
 RUN uv pip install "setuptools>=77.0.3,<80" pybind11 nvidia-mathdx wheel
 
@@ -73,13 +74,21 @@ RUN uv pip install "setuptools>=77.0.3,<80" pybind11 nvidia-mathdx wheel
 # pyproject.toml/uv.lock changes (C++ packages stay cached).
 ##############################################################
 
-# Install torch memory saver
-RUN TMS_CUDA_MAJOR=12 uv pip install --no-build-isolation --no-cache-dir --force-reinstall \
+# Install torch memory saver (CUDA major must match the torch build)
+RUN TMS_CUDA_MAJOR=13 uv pip install --no-build-isolation --no-cache-dir --force-reinstall \
     git+https://github.com/fzyzcjy/torch_memory_saver.git
 
+# torch >= 2.14 refuses to compile its headers below C++20, but grouped_gemm,
+# DeepGEMM and causal-conv1d hard-code -std=c++17 in setup.py, which overrides
+# torch's default. Those three steps bump the flag to -std=c++20. DeepGEMM's
+# setup.py refuses a dirty git tree, so its edit is marked --assume-unchanged.
+
 # Install grouped_gemm (for MoE models)
-RUN uv pip install --no-build-isolation --no-cache-dir \
-    git+https://github.com/fanshiqing/grouped_gemm@v1.1.4
+RUN git clone --depth 1 -b v1.1.4 --recurse-submodules --shallow-submodules \
+       https://github.com/fanshiqing/grouped_gemm /grouped_gemm \
+    && cd /grouped_gemm && sed -i 's/-std=c++17/-std=c++20/g' setup.py \
+    && uv pip install --no-build-isolation --no-cache-dir . \
+    && rm -rf /grouped_gemm
 
 # Install apex (NVIDIA apex for mixed precision training)
 RUN NVCC_APPEND_FLAGS="--threads 4" APEX_PARALLEL_BUILD=8 APEX_CPP_EXT=1 APEX_CUDA_EXT=1 \
@@ -87,8 +96,18 @@ RUN NVCC_APPEND_FLAGS="--threads 4" APEX_PARALLEL_BUILD=8 APEX_CPP_EXT=1 APEX_CU
     git+https://github.com/NVIDIA/apex.git
 
 # Install transformer engine (for FP8 training)
+# Pinned to the release in the current dev images. The moving `stable` branch (2.21)
+# needs nvidia-cudnn-frontend>=1.29 at build time and an NCCL newer than the base
+# images ship for its NCCL EP extension.
 RUN uv pip -v install --no-build-isolation --no-cache-dir \
-    git+https://github.com/NVIDIA/TransformerEngine.git@stable
+    git+https://github.com/NVIDIA/TransformerEngine.git@v2.14.1
+
+# CUDA 13 moved the CCCL headers (cuda/std/*, thrust, cub) to include/cccl. nvcc adds
+# that path itself, but host-compiled .cpp sources that include CUTLASS (FlashMLA,
+# DeepGEMM, DeepEP) need it on the g++ include path. Prepend to any inherited
+# value; ${VAR:+:...} avoids a trailing colon when it is unset, which g++ would
+# read as the current directory.
+ENV CPLUS_INCLUDE_PATH=/usr/local/cuda/include/cccl${CPLUS_INCLUDE_PATH:+:${CPLUS_INCLUDE_PATH}}
 
 # FlashMLA (Multi-head Latent Attention for DeepSeek-V3)
 RUN git clone https://github.com/deepseek-ai/FlashMLA.git /flash-mla \
@@ -101,6 +120,8 @@ RUN git clone https://github.com/deepseek-ai/FlashMLA.git /flash-mla \
 RUN git clone https://github.com/deepseek-ai/DeepGEMM /DeepGEMM \
     && cd /DeepGEMM && git checkout d30fc36 \
     && git submodule update --init --recursive \
+    && sed -i 's/-std=c++17/-std=c++20/g' setup.py \
+    && git update-index --assume-unchanged setup.py \
     && uv pip install -v . --no-build-isolation --no-cache-dir \
     && rm -rf /DeepGEMM
 
@@ -114,17 +135,18 @@ RUN git clone https://github.com/deepseek-ai/DeepEP /DeepEP \
 
 # conv1d, required by Qwen-3.5
 RUN git clone https://github.com/Dao-AILab/causal-conv1d -b v1.6.0 /causal-conv1d \
-    && cd /causal-conv1d \
+    && cd /causal-conv1d && sed -i 's/-std=c++17/-std=c++20/g' setup.py \
     && uv pip install -v . --no-build-isolation --no-cache-dir \
     && rm -rf /causal-conv1d
 
 # flash-attn 2: download pre-built wheel, strip local version, repack & install
 RUN set -ex \
     && FA_VER="2.8.3" \
-    && FA_RELEASE="v0.7.16" \
-    && if [ "$VARIANT" = "vllm" ]; then TORCH_TAG="torch2.10"; else TORCH_TAG="torch2.9"; fi \
+    && FA_RELEASE="v0.10.0" \
+    && CU_TAG="cu130" \
+    && TORCH_TAG="torch2.14" \
     && PY_TAG=$(python3 -c "import sys; print(f'cp{sys.version_info.major}{sys.version_info.minor}')") \
-    && LOCAL="+cu128${TORCH_TAG}" \
+    && LOCAL="+${CU_TAG}${TORCH_TAG}" \
     && WHL="flash_attn-${FA_VER}${LOCAL}-${PY_TAG}-${PY_TAG}-linux_x86_64.whl" \
     && URL="https://github.com/mjun0812/flash-attention-prebuild-wheels/releases/download/${FA_RELEASE}/${WHL}" \
     && WORK="/tmp/flash-attn-repack" \
@@ -142,10 +164,11 @@ RUN set -ex \
 # flash-attn-3: install pre-built wheel (C extension only) + Python interface from source
 RUN set -ex \
     && FA3_VER="3.0.0" \
-    && FA3_RELEASE="v0.8.2" \
     && FA3_SRC_TAG="v2.8.3" \
-    && if [ "$VARIANT" = "vllm" ]; then TORCH_TAG="torch2.10"; else TORCH_TAG="torch2.9"; fi \
-    && LOCAL="+cu128${TORCH_TAG}gite2743ab" \
+    && FA3_RELEASE="v0.10.0" \
+    && CU_TAG="cu130" \
+    && TORCH_TAG="torch2.14" \
+    && LOCAL="+${CU_TAG}${TORCH_TAG}gite2743ab" \
     && WHL="flash_attn_3-${FA3_VER}${LOCAL}-cp39-abi3-linux_x86_64.whl" \
     && URL="https://github.com/mjun0812/flash-attention-prebuild-wheels/releases/download/${FA3_RELEASE}/${WHL}" \
     && curl -fSL --retry 3 -o "/tmp/${WHL}" "$URL" \
@@ -166,17 +189,10 @@ RUN set -ex \
 ##############################################################
 
 RUN --mount=type=cache,target=/root/.cache/uv \
-    --mount=type=bind,source=pyproject.toml,target=/tmp/sglang/pyproject.toml \
     --mount=type=bind,source=pyproject.vllm.toml,target=/tmp/vllm/pyproject.toml \
-    --mount=type=bind,source=uv.lock,target=/tmp/sglang/uv.lock \
     --mount=type=bind,source=uv.vllm.lock,target=/tmp/vllm/uv.lock \
-    case "$VARIANT" in \
-      sglang) PROJECT_DIR=/tmp/sglang ;; \
-      vllm) PROJECT_DIR=/tmp/vllm ;; \
-      *) echo "Invalid VARIANT=$VARIANT (expected: sglang|vllm)" >&2; exit 1 ;; \
-    esac \
-    && uv sync --active --inexact --no-install-project --no-build-isolation \
-       --extra cuda --extra sandbox --group dev --project "$PROJECT_DIR"
+    uv sync --active --inexact --no-install-project --no-build-isolation \
+       --extra cuda --extra sandbox --group dev --project /tmp/vllm
 
 # Misc fixes (apply in builder so the venv is clean when copied)
 RUN uv pip uninstall pynvml
@@ -187,9 +203,7 @@ RUN uv pip install --no-cache-dir -U setuptools nvidia-ml-py
 # RUNTIME STAGE: lean final image (no build tools, no source
 # checkouts, no intermediate compilation artifacts)
 # ============================================================
-FROM lmsysorg/sglang:v0.5.10.post1-runtime AS vllm-final
-
-ARG VARIANT=sglang
+FROM lmsysorg/sglang:v0.5.10.post1-cu130-runtime AS vllm-final
 
 WORKDIR /
 
@@ -225,7 +239,9 @@ RUN apt-get --purge remove -y --allow-change-held-packages libcudnn9* \
     && rm -rf /var/lib/apt/lists/*
 
 # Install pip and uv (needed for editable install and nanobot-ai)
-RUN pip install --no-cache-dir -U pip uv
+RUN pip install --no-cache-dir -U pip \
+    && pip install --no-cache-dir -U --force-reinstall uv \
+    && uv --version
 
 WORKDIR /AReaL
 

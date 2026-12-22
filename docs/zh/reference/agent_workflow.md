@@ -43,9 +43,20 @@
 Processor 完成缩放。设为 `true` 时，恢复旧版额外 PIL resize，并将符合条件的最大像素预算缩小 16
 倍。旧版模式下，`SGLANG_RESIZE_RESAMPLE` 用于选择 PIL 插值方式。两种模式都保留原始图片传输字节，缓存会按压缩策略区分。
 
-默认值由 `true` 改为 `false`。设置 `SGLANG_VLM_QWEN_LIMIT_PIXEL=true` 可保留之前的训练输入行为。
-请根据推理服务的图像预处理选择匹配策略；在 proxy 中设置此变量不会重新配置推理服务。请在启动 proxy/rollout worker 前设置这些环境变量，无需修改
-YAML。
+使用 SGLang 0.5.20 和 RolloutController 管理的 OpenAI 代理时，可通过 `sglang.mm_process_config.image`
+设置每张图片的像素范围。启用对齐后，显式配置的像素范围优先于旧版压缩开关。代理直接把像素范围传给 HF，跳过预先的 PIL 缩放。 `null`
+视为未设置。只设置一端时，另一端沿用模型默认值。 以下配置将每张图片的像素上限设为 1,048,576。
+
+```yaml
+sglang:
+  mm_process_config:
+    image:
+      min_pixels: 65536
+      max_pixels: 1048576
+```
+
+未显式设置像素上下界时，旧版压缩开关的行为保持不变。服务端还需启用下文的 AReaL 处理器， 让视觉 token
+计数使用同一组像素限制。预估数量与实际处理结果不一致时，SGLang 可能对之前采样的文本重新分词。
 
 SGLang 服务端的 AReaL Qwen3-VL/Qwen3.5 处理器是独立的显式选项。如需经过验证的 CPU/PIL 服务端路径，或采样文本中可能包含字面视觉
 token、需要保留真实图片的位置，请在 SGLang 服务端环境中设置
@@ -64,6 +75,12 @@ python -c 'import os; from areal.engine.sglang_model_patches import apply_model_
 ```
 
 将处理后的 SGLang 包打入只读镜像；启动时会校验两个文件，不会再次写入。同时需确保 SGLang 的 tokenizer worker 能导入 AReaL 处理器包。
+
+### Proxy 图片特征缓存
+
+启用 SGLang 对齐后，如果 rollout group 共享处理器缓存且使用受支持的 Qwen3-VL torchvision 后端，无论是否压缩，Proxy
+都会自动跨轮次复用 CPU 上的 `pixel_values` 和 `image_grid_thw`。每个 Proxy 进程中每组的 128 MiB 上限只涵盖逐图 LRU
+保留的张量。完整 prompt 缓存和临时张量另外占用内存。
 
 ## 与 RolloutWorkflow 的关系
 

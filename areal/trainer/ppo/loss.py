@@ -95,7 +95,10 @@ def _bind_loss_function(
                 raise ValueError(
                     f"Loss {name} must match actor.{name}; it controls batch preparation"
                 )
-        if (
+        if not config.use_decoupled_loss:
+            # Both policy and MOPD rejection use the actor's prepared logprobs.
+            del options["prox_logp_method"]
+        elif (
             ProxLogpMethod(options["prox_logp_method"])
             == ProxLogpMethod.REUSE_TRAIN_LOGP
             and config.ppo_n_minibatches != 1

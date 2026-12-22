@@ -7,6 +7,7 @@ import os
 import re
 import warnings
 from collections.abc import Mapping
+from copy import copy
 from dataclasses import MISSING as dataclass_missing
 from dataclasses import asdict, dataclass, field, fields
 from enum import Enum
@@ -31,6 +32,8 @@ from areal.utils.constants import (
     PROX_LOGP_METHOD_RECOMPUTE,
     PROX_LOGP_METHODS_ALL,
 )
+from areal.utils.generation_context import GenerationLimits as _GenerationLimits
+from areal.utils.generation_context import resolve_generation_limits
 from areal.utils.seqpack import PACKING_ALGORITHMS
 
 if TYPE_CHECKING:
@@ -2573,8 +2576,10 @@ class PPOActorConfig(TrainEngineConfig):
 
         from areal.utils.constants import ProxLogpMethod
 
+        method = ProxLogpMethod(self.prox_logp_method)
         if (
-            ProxLogpMethod(self.prox_logp_method) == ProxLogpMethod.REUSE_TRAIN_LOGP
+            self.use_decoupled_loss
+            and method == ProxLogpMethod.REUSE_TRAIN_LOGP
             and self.ppo_n_minibatches > 1
         ):
             logger.warning(
@@ -3794,6 +3799,28 @@ class InferenceEngineConfig:
         default=None,
         metadata={"help": "API key for the external OpenAI-compatible provider."},
     )
+
+    # Derived on the controller and carried to workers by dataclass RPC.
+    generation_limits: _GenerationLimits = field(
+        default_factory=_GenerationLimits, init=False, repr=False, compare=False
+    )
+
+    @property
+    def effective_context_length(self) -> int | None:
+        return self.generation_limits.context_length
+
+    def with_server_context(
+        self, server_args: Mapping[str, Any] | None
+    ) -> "InferenceEngineConfig":
+        """Resolve the server window without changing a shared rollout config."""
+        from areal.api.alloc_mode import ModelAllocation
+
+        config = copy(self)
+        backend = None
+        if server_args and self.backend != MISSING:
+            backend = ModelAllocation.from_str(self.backend).backend
+        config.generation_limits = resolve_generation_limits(backend, server_args)
+        return config
 
     def __post_init__(self):
         """Validate scheduling_spec length."""

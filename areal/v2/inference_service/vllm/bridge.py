@@ -34,11 +34,7 @@ class VLLMBridgeBackend:
         """Build a ``/v1/completions`` or ``/v1/chat/completions`` request."""
         gconfig = req.gconfig
 
-        # Compute effective max_new_tokens (cap by remaining context window)
-        max_new_tokens = min(
-            gconfig.max_tokens - len(req.input_ids),
-            gconfig.max_new_tokens,
-        )
+        max_new_tokens = req.effective_max_new_tokens()
 
         payload: dict[str, Any] = {
             "top_p": gconfig.top_p,

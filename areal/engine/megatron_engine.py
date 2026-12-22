@@ -583,9 +583,12 @@ class MegatronEngine(TrainEngine):
         if is_tms_enabled():
             torch_memory_saver.hook_mode = "preload"
 
-        current_platform.set_device(int(os.environ["LOCAL_RANK"]))
-        current_platform.set_numa_affinity(int(os.environ["LOCAL_RANK"]))
-        self.device = torch.device(int(os.environ["LOCAL_RANK"]))
+        device_index = current_platform.local_device_index(
+            int(os.environ["LOCAL_RANK"])
+        )
+        current_platform.set_device(device_index)
+        current_platform.set_numa_affinity(device_index)
+        self.device = torch.device(device_index)
         self.rank = int(os.environ["RANK"])
         self.world_size = int(os.environ["WORLD_SIZE"])
         self.is_pp_head = (
@@ -3816,7 +3819,7 @@ class MegatronEngine(TrainEngine):
             dist.barrier(group=self.cpu_group)
             return
         else:
-            if self.mcore_config.use_mbridge_save:
+            if self.mcore_config.use_mbridge_save and not self.config.is_critic:
                 source_config = (
                     load_hf_config_snapshot(base_model_path)
                     if dist.get_rank() == 0
@@ -3839,6 +3842,12 @@ class MegatronEngine(TrainEngine):
                         source_config=source_config,
                     )
             else:
+                if self.mcore_config.use_mbridge_save and dist.get_rank() == 0:
+                    self.logger.warning(
+                        "Native mbridge save cannot exclude the critic ValueHead. "
+                        "Using AReaL's fast HF exporter for the critic instead, "
+                        "which may increase peak GPU memory."
+                    )
                 save_weights_to_hf_with_mbridge_fast(
                     bridge=self.bridge,
                     models=self.model,
@@ -3847,6 +3856,7 @@ class MegatronEngine(TrainEngine):
                     max_shard_size_byte=int(3e9),
                     max_workers=None,
                     fp8_direct_convert=self.fp8_direct_convert,
+                    is_critic=self.config.is_critic,
                 )
 
             if self.config.is_critic:
