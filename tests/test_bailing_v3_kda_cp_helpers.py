@@ -239,3 +239,18 @@ def test_kda_decay_params_survive_recursive_bf16_conversion(monkeypatch):
         torch.testing.assert_close(p, x, rtol=0, atol=0)
         torch.testing.assert_close(p.grad, x, rtol=0, atol=0)
     assert attn.weight.dtype == torch.bfloat16
+
+
+def test_packed_conv_indices_follow_microbatch_and_replay(monkeypatch):
+    kda = _load_kda_attention_module(monkeypatch)
+    cu = torch.tensor([0, 4, 12], dtype=torch.int32)
+    first = types.SimpleNamespace(cu_seqlens_q=cu, seq_idx=None)
+    other = types.SimpleNamespace(cu_seqlens_q=torch.tensor([0, 8, 12]))
+    idx = kda._packed_conv_indices(first, 12)
+    assert idx.dtype == torch.int32
+    assert idx.tolist() == [[0] * 4 + [1] * 8]
+    assert kda._packed_conv_indices(other, 12).tolist() == [[0] * 8 + [1] * 4]
+    assert kda._packed_conv_indices(first, 12) is idx
+    # Prefilled MCore metadata must survive even when sequence ids differ.
+    other.seq_idx = idx
+    assert kda._packed_conv_indices(other, 12) is idx
