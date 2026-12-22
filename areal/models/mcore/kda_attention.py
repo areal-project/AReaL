@@ -68,12 +68,6 @@ try:
 except ImportError:  # pragma: no cover
     all_to_all_single_autograd = None
 
-# Optional ant-megatron extension: packed-seq params that carry an explicit seq_idx.
-try:
-    from megatron.core.packed_seq_params import PackedSeqParamsWithSeqidx
-except ImportError:  # pragma: no cover - not present in upstream megatron-core
-    PackedSeqParamsWithSeqidx = None
-
 # fla / causal-conv1d kernels (optional import; required at runtime for KDA).
 try:
     from fla.modules.l2norm import l2_norm as l2norm
@@ -95,6 +89,26 @@ try:
     from causal_conv1d import causal_conv1d_fn
 except ImportError:  # pragma: no cover
     causal_conv1d_fn = None
+
+
+def _packed_conv_indices(params: PackedSeqParams, tokens: int) -> Tensor:
+    """Reuse the global THD row ids across KDA layers and checkpoint replay.
+
+    CP exchanges sequence shards for head shards before convolution. The
+    convolution sees the original row order, including each alignment tail.
+    """
+    seq_idx = getattr(params, "seq_idx", None)
+    cu = params.cu_seqlens_q
+    if seq_idx is None:
+        # Supplying the known output length avoids reading a GPU sum on CPU.
+        rows = torch.arange(cu.numel() - 1, device=cu.device, dtype=torch.int32)
+        seq_idx = torch.repeat_interleave(
+            rows, cu.diff(), output_size=tokens
+        ).unsqueeze(0)
+        params.seq_idx = seq_idx
+    elif seq_idx.shape != (1, tokens) or seq_idx.device != cu.device:
+        raise ValueError("Packed KDA seq_idx must match the full convolution input")
+    return seq_idx
 
 
 def _get_tp_world_size() -> int:
@@ -809,24 +823,7 @@ class KimiDeltaAttention(MegatronModule):
                 qkv = self._unpad_packed_qkv(qkv_conv, cu_seqlens_q).reshape(b, s, d)
             else:
                 assert self.activation in ["silu", "swish"]
-                if (
-                    PackedSeqParamsWithSeqidx is not None
-                    and isinstance(packed_seq_params, PackedSeqParamsWithSeqidx)
-                    and packed_seq_params.seq_idx is not None
-                ):
-                    seq_idx = packed_seq_params.seq_idx
-                else:
-                    seqlens = cu_seqlens_q[1:] - cu_seqlens_q[:-1]
-                    seq_idx = (
-                        torch.repeat_interleave(
-                            torch.arange(
-                                len(seqlens), device=qkv.device, dtype=torch.int32
-                            ),
-                            seqlens,
-                        )
-                        .unsqueeze(0)
-                        .contiguous()
-                    )
+                seq_idx = _packed_conv_indices(packed_seq_params, b * s)
                 qkv_input = qkv.reshape(1, -1, d).contiguous().transpose(1, 2)
                 qkv_conv = causal_conv1d_fn(
                     x=qkv_input,

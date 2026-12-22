@@ -2136,7 +2136,8 @@ class MegatronEngine(TrainEngine):
 
         def forward_step(batch_iter, model):
             source_mb: MicroBatchItem = next(batch_iter)
-            if "sft_pack_indices" in source_mb.padded_mb:
+            packed_sft = "sft_pack_indices" in source_mb.padded_mb
+            if packed_sft:
                 from areal.dataset.packed_sft import load_pack_vision
 
                 padded = dict(source_mb.padded_mb)
@@ -2429,7 +2430,19 @@ class MegatronEngine(TrainEngine):
                         cp_inputs["_cp_old_cu_seqlens"] = mb_input.old_cu_seqlens
                         return output, functools.partial(_process_output, cp_inputs)
                     return output, functools.partial(_process_output, mb_input.orig_mb)
-                if cp_local and cu_seqlens is not None:
+                # On CP1, stripping each row's tail from [T, V/TP] before
+                # loss builds a full vocabulary gradient for every slice.
+                # Use the CP scalar path even on one rank (no collective).
+                scalar_unpad = (
+                    packed_sft
+                    and not forward_only
+                    and cp_size == 1
+                    and not self.config.is_critic
+                    and self.bridge_cls == "mbridge"
+                    and self.hf_config.model_type == "bailing_moe_v3_vl"
+                    and not getattr(self.config, "use_score_centering", False)
+                )
+                if (cp_local or scalar_unpad) and cu_seqlens is not None:
                     padded_cu_seqlens = mb_input.padded_mb["cu_seqlens"]
                     rolled_ids = torch.roll(
                         mb_input.padded_mb["input_ids"], shifts=-1, dims=-1
