@@ -5,13 +5,13 @@
 import copy
 import json
 import math
+import os
 import sys
 from functools import cached_property, partial
 from pathlib import Path
 from types import MethodType
 
 import torch
-import transformer_engine.pytorch as te
 from megatron.core import tensor_parallel
 from megatron.core.extensions.transformer_engine import TEColumnParallelLinear
 from megatron.core.models.gpt import GPTModel
@@ -26,7 +26,7 @@ from areal.models.mcore.bailing_v3_bridge import BailingV3Bridge
 from areal.models.mcore.bailing_v3_mla import BailingV3MLASelfAttention
 from areal.models.mcore.ling_moe import PlacedLingMoELayer, configure_ling_moe
 from areal.models.mcore.ling_placement import ExpertPlacement
-from areal.models.mcore.ling_vl_rope import ling_mrope_angles
+from areal.models.mcore.ling_vl_rope import ling_mrope_angles, packed_ling_positions
 from areal.models.transformers.ling3_2 import load_model_class
 
 
@@ -46,6 +46,8 @@ class LingGateLinear(TEColumnParallelLinear):
     """The published model excludes KDA beta and MLA gate projections from FP8."""
 
     def forward(self, *args, **kwargs):
+        import transformer_engine.pytorch as te
+
         with te.autocast(enabled=False):
             return super().forward(*args, **kwargs)
 
@@ -262,10 +264,30 @@ class LingVLGPTModel(GPTModel):
     ):
         image_mask = input_ids == self._vl_config.image_token_id
         video_mask = input_ids == self._vl_config.video_token_id
-        types = image_mask.int() + 2 * video_mask.int()
-        positions, _ = self.get_rope_index(
-            input_ids, types, image_grid_thw, video_grid_thw
-        )
+        if getattr(packed_seq_params, "ling_flat_rope", False):
+            # Videos still use the rectangular embedding path. Offsets for
+            # these rows include the right padding, stripped after embedding.
+            cu = packed_seq_params.cu_seqlens_q
+            if input_ids.ndim == 2:
+                cu = torch.arange(
+                    input_ids.size(0) + 1, device=input_ids.device
+                ) * input_ids.size(1)
+            positions = packed_ling_positions(
+                input_ids.flatten(),
+                cu,
+                image_id=self._vl_config.image_token_id,
+                video_id=self._vl_config.video_token_id,
+                merge=self._vl_config.vision_config.spatial_merge_size,
+                images=image_grid_thw,
+                videos=video_grid_thw,
+            )
+            if input_ids.ndim == 2:
+                positions = positions.view(3, *input_ids.shape)
+        else:
+            types = image_mask.int() + 2 * video_mask.int()
+            positions, _ = self.get_rope_index(
+                input_ids, types, image_grid_thw, video_grid_thw
+            )
         if (
             packed_seq_params is not None
             and video_grid_thw is None
@@ -280,12 +302,16 @@ class LingVLGPTModel(GPTModel):
             # Avoid materializing a [rows, max_row_length, hidden] activation
             # for a 256K pack. mRoPE angles still use global positions.
             cu = packed_seq_params.cu_seqlens_q
-            valid = (
-                torch.arange(input_ids.size(1), device=input_ids.device)
-                < cu.diff()[:, None]
-            )
-            packed = input_ids[valid]
-            positions = positions.permute(1, 2, 0)[valid].T.unsqueeze(1)
+            if input_ids.ndim == 1:
+                packed = input_ids
+            else:
+                valid = (
+                    torch.arange(input_ids.size(1), device=input_ids.device)
+                    < cu.diff()[:, None]
+                )
+                packed = input_ids[valid]
+                image_mask = image_mask[valid]
+                positions = positions.permute(1, 2, 0)[valid].T.unsqueeze(1)
             local = split_packed_seqs_for_context_parallel(
                 torch.arange(packed.numel(), device=packed.device), cu
             )
@@ -319,7 +345,7 @@ class LingVLGPTModel(GPTModel):
                         pixel_values,
                         image_grid_thw,
                         self._vl_config.vision_config.spatial_merge_size,
-                        image_mask[valid],
+                        image_mask,
                         local,
                     )
                     if features is not None:
@@ -483,6 +509,12 @@ class LingVLBridge(BailingV3Bridge):
                 share_embeddings_and_output_weights=False,
                 **args,
             )
+            keep = os.environ.get("AREAL_LING_KEEP_LAYERS")
+            if self.packed_sft and keep:
+                from areal.models.mcore.ling_kda_tuning import configure_stage_recompute
+
+                pp = model.pg_collection.pp
+                configure_stage_recompute(model.decoder, pp.rank(), pp.size(), keep)
             placement = self.expert_placement
             if placement is not None:
                 for layer in model.decoder.layers:

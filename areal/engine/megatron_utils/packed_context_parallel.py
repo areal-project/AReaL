@@ -666,12 +666,26 @@ def packed_context_parallel_forward(
                     "Attention mask and tree attention are not supported with "
                     "the model-packed THD forward."
                 )
-            # Preserve full rows and grids for multimodal RoPE. The bridge
-            # owns the CP/SP layout and may receive only local image patches.
-            input_ids, attention_mask, _, max_seqlen = _reconstruct_padded_2d(
-                input_ids, cu_seqlens, input_.get("max_seqlen")
+            # Packed Ling builds mRoPE directly from THD offsets. Other bridges
+            # and video embedding still need complete rectangular rows.
+            flat = input_.get("ling_flat_rope", False) and all(
+                input_.get(key) is None
+                for key in (
+                    "video_grid_thw",
+                    "pixel_values_videos",
+                    "mm_token_type_ids",
+                )
             )
+            if flat and input_.get("max_seqlen") is not None:
+                input_ids = input_ids.long()
+                max_seqlen = input_["max_seqlen"]
+            else:
+                input_ids, attention_mask, _, max_seqlen = _reconstruct_padded_2d(
+                    input_ids, cu_seqlens, input_.get("max_seqlen")
+                )
             packed_seq_params = _build_thd_packed_seq_params(cu_seqlens, max_seqlen)
+            if input_.get("ling_flat_rope", False):
+                packed_seq_params.ling_flat_rope = True
             position_ids = None
         elif use_wrapper_packed_seq or not needs_padded_form:
             if attention_mask is not None or tree_triton_data is not None:

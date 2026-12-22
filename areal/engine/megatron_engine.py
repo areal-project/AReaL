@@ -861,6 +861,14 @@ class MegatronEngine(TrainEngine):
 
         primary_model = self.model[0]
         model_config = get_model_config(primary_model)
+        self._ling_kda_pending = bool(
+            self._packed_sft_files
+            and self.bridge_cls == "mbridge"
+            and self.hf_config.model_type == "bailing_moe_v3_vl"
+        )
+        self._ling_flat_rope = (
+            self._ling_kda_pending and os.environ.get("AREAL_LING_PACKED_ROPE") == "1"
+        )
         # Only native, non-overlapped DDP guarantees a zero main_grad for
         # unused vision replicas and no per-image parameter collectives.
         if (
@@ -2187,6 +2195,8 @@ class MegatronEngine(TrainEngine):
 
                 padded = dict(source_mb.padded_mb)
                 rows = padded.pop("sft_pack_indices")
+                if getattr(self, "_ling_flat_rope", False):
+                    padded["ling_flat_rope"] = True
                 plan_vision = None
                 if self._plan_vision is not None:
                     plan_vision = functools.partial(
@@ -2671,6 +2681,13 @@ class MegatronEngine(TrainEngine):
                     per_token_loss=per_token_loss,
                     total_token_count=total_token_count,
                 )
+
+            # Each pipeline stage enters here before waiting for its first activation.
+            if getattr(self, "_ling_kda_pending", False):
+                from areal.models.mcore.ling_kda_tuning import prepare_ling_kda
+
+                prepare_ling_kda(self.model, self.device, self.dtype)
+                self._ling_kda_pending = False
 
             activation_context = nullcontext()
             if self._weight_residency is not None:

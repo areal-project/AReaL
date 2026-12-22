@@ -109,7 +109,12 @@ def main() -> None:
     parser.add_argument("--first-step", type=int, required=True)
     parser.add_argument("--last-step", type=int, required=True)
     parser.add_argument("--ep", type=int, required=True)
-    parser.add_argument("--swaps", type=int, default=8)
+    parser.add_argument(
+        "--swaps",
+        type=int,
+        default=16,
+        help="Maximum pair swaps per layer (default: 16)",
+    )
     args = parser.parse_args()
     start, loads = read_loads(args.tables, args.first_step, args.last_step)
     write_csv(args.output, start, fit(loads, args.ep, args.swaps), args.ep)

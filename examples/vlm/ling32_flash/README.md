@@ -245,6 +245,50 @@ increase workspace memory. MoE permutation fusion needs the Transformer Engine
 permutation and chunk-sort kernels supported by the installed Megatron Core. Verify
 these settings on the training GPU before combining them with expert placement.
 
+### Packed Ling cold start and recomputation
+
+These are opt-in worker settings for the packed Ling mbridge SFT path. Merge the
+following keys into the existing `actor.scheduling_spec[0].env_vars`. Keep the other
+worker settings. No persistent or cross-job kernel cache is required.
+
+```yaml
+AREAL_LING_L2NORM_REUSE: "1"
+AREAL_LING_KDA_WARMUP_TOKENS: "32768"
+AREAL_LING_PACKED_ROPE: "1"
+```
+
+- L2Norm reuse applies the idea from
+  [FLA #1795](https://github.com/fla-org/flash-linear-attention/pull/1795) to the actor
+  process. It maps the unused row-count key on the 0.4.2 tiled kernels to one bucket.
+  Launch dimensions and masks still use the true length. The adapter verifies the old
+  kernel bodies and leaves the newer dimension-only keys intact.
+- Each pipeline stage runs an independent synthetic packed KDA forward and backward
+  before entering the first training schedule. The warmup derives head counts from TP
+  and CP, uses a private generator and runs without the model's parameter or optimizer
+  buffers. Choose a multiple of 64 at least 128. Omit or use zero to disable. Include
+  this work when comparing time through the first ten steps.
+- Packed RoPE computes global three-axis positions from aligned row boundaries and
+  visual grids before CP and sequence parallel slicing. Text and images can bypass
+  reconstruction of the rectangular token batch. Video embedding retains the rectangular
+  layout.
+
+Test the following changes separately against the same data order. They can affect peak
+memory or steady-state speed.
+
+- `AREAL_LING_KDA_PRUNE: "1"` limits two autotuners to six configurations each on SM103
+  with FLA 0.4.2. The reduced search only applies to the measured varlen BF16 layout (8
+  local heads, K=V=128, BT=64). Other shapes use the original tuner. The WY search
+  avoids the configurations flagged in
+  [FLA #1109](https://github.com/fla-org/flash-linear-attention/pull/1109).
+- `AREAL_LING_KDA_REPLAY: "1"` lets FLA reuse intermediates during TE's FP8 activation
+  replay under full, uniform, single-layer checkpointing. The initial forward still
+  drops them. Verify forward values, gradients and peak memory on long sequences.
+- `AREAL_LING_KEEP_LAYERS: "0,0,0,1"` leaves the last layer of the last PP stage out of
+  activation checkpointing. Use one nonnegative count per stage. Each affected stage
+  switches from full/uniform/1 to full/block with its own local layer count minus the
+  requested number. Leave at least one checkpointed layer. This option is mutually
+  exclusive with KDA replay.
+
 ### Optional static expert placement
 
 For stable expert load skew, fit a fixed placement from an earlier run using the same
@@ -254,10 +298,10 @@ table for every step. Reserve later steps to check generalization.
 
 ```bash
 python examples/vlm/ling32_flash/fit_expert_placement.py \
-  "$TABLES" "$PLACEMENT_CSV" --first-step 11 --last-step 48 --ep 8 --swaps 8
+  "$TABLES" "$PLACEMENT_CSV" --first-step 11 --last-step 48 --ep 8 --swaps 16
 ```
 
-The fitter averages normalized routing counts and swaps up to eight pairs per layer in
+The fitter averages normalized routing counts and swaps up to sixteen pairs per layer in
 this example. It writes only changed slots, with zero-based layer, logical expert,
 original EP rank and local slot, then destination EP rank and local slot. Set
 `train_dataset.dataset_kwargs.expert_placement` to the resulting shared CSV path.
