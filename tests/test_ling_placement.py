@@ -1,0 +1,115 @@
+# SPDX-License-Identifier: Apache-2.0
+
+import io
+
+import pytest
+import torch
+from torch.distributed.checkpoint import save
+
+from areal.models.mcore.ling_placement import (
+    ExpertPlacement,
+    check_checkpoint_placement,
+)
+
+_HEADER = (
+    "layer_0_based,logical_expert_id,current_ep_rank,current_local_slot,"
+    "proposed_ep_rank,proposed_local_slot\n"
+)
+# A three-cycle catches mistakes that a self-inverse swap would hide.
+_MOVES = "1,1,0,1,1,0\n1,2,1,0,1,1\n1,3,1,1,0,1\n"
+
+
+def _placement(moves=_MOVES):
+    return ExpertPlacement.from_csv(
+        _HEADER + moves, layers=3, first_moe=1, experts=4, ep=2
+    )
+
+
+@pytest.mark.parametrize(
+    "moves",
+    [
+        "",
+        _MOVES + _MOVES,
+        _MOVES.replace("1,1,0,1,1,0", "0,1,0,1,1,0"),
+        _MOVES.replace("1,1,0,1,1,0", "3,1,0,1,1,0"),
+        _MOVES.replace("1,1,0,1,1,0", "1,1,1,1,1,0"),
+        _MOVES.replace("1,1,0,1,1,0", "1,1,0,1,1,1"),
+        _MOVES.replace("1,1,0,1,1,0", "1,1,0,1,2,0"),
+        _MOVES.replace("1,1,0,1,1,0", "1,1,0,1,0,2"),
+        "1,1,0,1,1,0\n",
+        "1,1,0,1,1,\n",
+    ],
+)
+def test_invalid_placement(moves):
+    with pytest.raises(ValueError):
+        _placement(moves)
+
+
+def test_global_names():
+    placement = _placement()
+    assert placement.order[1] == (0, 3, 1, 2)
+    for layer in range(1, 3):
+        prefix = f"decoder.layers.{layer}.mlp."
+        for suffix in (
+            "router.weight",
+            "router.expert_bias",
+            "shared_experts.linear_fc2.weight",
+        ):
+            assert placement.logical_name(prefix + suffix) == prefix + suffix
+        for fc in (1, 2):
+            key = prefix + f"experts.linear_fc{fc}.weight"
+            names = [placement.logical_name(key + str(i)) for i in range(4)]
+            assert names == [key + str(i) for i in placement.order[layer]]
+    with pytest.raises(ValueError):
+        placement.logical_name("decoder.layers.1.mlp.experts.linear_fc1.weight")
+
+
+def test_checkpoint_placement(tmp_path):
+    meta = _placement().checkpoint(tp=2, cp=1, pp=1, etp=1)
+    payload = io.BytesIO()
+    torch.save([meta], payload)
+    placed, plain = tmp_path / "placed", tmp_path / "plain"
+    save({"ling_expert_placement/shard_0_1": payload}, checkpoint_id=placed)
+    save({"weight": torch.ones(1)}, checkpoint_id=plain)
+    check_checkpoint_placement(str(plain), None)
+    check_checkpoint_placement(str(placed), meta)
+    for path, expected in (
+        (plain, meta),
+        (placed, None),
+        (placed, dict(meta, topology=(1, 2, 1, 2, 1))),
+        (placed, dict(meta, physical_to_logical=(tuple(range(4)),) * 3)),
+    ):
+        with pytest.raises(ValueError, match="differs"):
+            check_checkpoint_placement(str(path), expected)
+
+
+def test_fit_local_tables(tmp_path):
+    import json
+
+    import numpy as np
+
+    from examples.vlm.ling32_flash.fit_expert_placement import (
+        fit,
+        read_loads,
+        write_csv,
+    )
+
+    for i in range(2):
+        rows = [[1, j, count * (i + 1)] for j, count in enumerate([13, 11, 3, 1])]
+        (tmp_path / f"expert_loads_{i}_test.table.json").write_text(
+            json.dumps(dict(columns=["layer", "expert", "tokens"], data=rows[::-1]))
+        )
+    first, loads = read_loads(tmp_path, 1, 2)
+    order = fit(loads, 2, 3)
+    path = tmp_path / "placement.csv"
+    write_csv(path, first, order, 2)
+    placement = ExpertPlacement.from_csv(
+        path.read_text(), layers=2, first_moe=1, experts=4, ep=2
+    )
+    assert first == 1
+    np.testing.assert_array_equal(placement.order[1], order[0])
+    np.testing.assert_allclose(loads[0, order[0]].reshape(2, 2).sum(1), [2, 2])
+    with pytest.raises(ValueError, match="exactly one"):
+        read_loads(tmp_path, 1, 3)
+    with pytest.raises(ValueError, match="No beneficial"):
+        write_csv(path, first, fit(np.ones((1, 4)), 2, 3), 2)

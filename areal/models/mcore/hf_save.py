@@ -796,16 +796,15 @@ def save_weights_to_hf_with_mbridge_fast(
         with open(os.path.join(weights_path, "model.safetensors.index.json"), "w") as f:
             json.dump(bin_index, f, indent=4)
         config = getattr(bridge, "vl_config", bridge.hf_config)
+        is_ling = getattr(config, "model_type", None) == "bailing_moe_v3_vl"
         finalize_hf_export(
             config,
             weights_path,
             source_model_path=(
-                base_model_path or config.name_or_path
-                if config.model_type == "bailing_moe_v3_vl"
-                else base_model_path
+                base_model_path or config.name_or_path if is_ling else base_model_path
             ),
         )
-        if config.model_type == "bailing_moe_v3_vl":
+        if is_ling:
             from areal.utils.mtp_checkpoint import restore_frozen_mtp_weights
 
             restore_frozen_mtp_weights(config.name_or_path, weights_path)

@@ -129,9 +129,24 @@ class LingTopKRouter(TopKRouter):
         super()._apply_expert_bias(routing_map, padding_mask)
 
 
-def configure_ling_moe(spec: ModuleSpec) -> None:
+class PlacedLingMoELayer(MoELayer):
+    """Keep group selection, auxiliary objectives and metrics in logical order."""
+
+    def route(
+        self, hidden_states: torch.Tensor, padding_mask: torch.Tensor | None = None
+    ):
+        probs, routing_map = super().route(hidden_states, padding_mask)
+        order = self.physical_to_logical
+        if probs is not None:
+            probs = probs.index_select(1, order)
+        return probs, routing_map.index_select(1, order)
+
+
+def configure_ling_moe(spec: ModuleSpec, *, placed: bool = False) -> None:
     """Keep the native MCore MLP and replace only Ling's MoE layer and router."""
     mlp = spec.submodules.mlp
     if isinstance(mlp, partial) and mlp.func is MoELayer:
         spec.module = LingMoETransformerLayer
         mlp.keywords["submodules"].router = LingTopKRouter
+        if placed:
+            spec.submodules.mlp = partial(PlacedLingMoELayer, *mlp.args, **mlp.keywords)

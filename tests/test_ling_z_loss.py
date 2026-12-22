@@ -277,3 +277,49 @@ def test_selective_moe_replay_and_disabled_loss(monkeypatch):
         router.config.moe_z_loss_coeff = coeff
         assert router.apply_z_loss(x, mask) is x
     assert len(calls) == 1
+
+
+def test_placed_router_preserves_logical_metrics_and_gradients():
+    spec = ModuleSpec(
+        module=TransformerLayer,
+        submodules=SimpleNamespace(
+            mlp=get_moe_module_spec(use_te=False, num_experts=8)
+        ),
+    )
+    for _ in range(2):
+        ling_moe.configure_ling_moe(spec, placed=True)
+    cls = spec.submodules.mlp.func
+    assert cls is ling_moe.PlacedLingMoELayer
+    layer = cls.__new__(cls)
+    torch.nn.Module.__init__(layer)
+    layer.router = _router(1)
+    layer.config = layer.router.config
+    layer.router.config.moe_router_num_groups = 4
+    layer.router.config.moe_router_group_topk = 2
+    order = torch.tensor([0, 6, 4, 3, 2, 1, 5, 7])
+    layer.register_buffer("physical_to_logical", order, persistent=False)
+    assert "physical_to_logical" not in layer.state_dict()
+    x = torch.randn(25, 1, 8, requires_grad=True)
+    w = torch.randn(8, 8, requires_grad=True)
+    mask = torch.arange(25).view(25, 1) >= 22
+    observed = []
+    layer.router.register_forward_hook(
+        lambda _router, _args, result: observed.append(result[1].clone())
+    )
+    reference, routes = layer.router(x, mask)
+    counts = layer.router.local_tokens_per_expert.clone()
+    placed, physical = layer.route(x, mask)
+    torch.testing.assert_close(placed, reference[:, order])
+    torch.testing.assert_close(physical, routes[:, order])
+    torch.testing.assert_close(observed[-1], routes)
+    torch.testing.assert_close(layer.router.local_tokens_per_expert, 2 * counts)
+    a = reference @ w
+    b = placed @ w[order]
+    torch.testing.assert_close(a, b)
+    args = (x, w, layer.router.weight)
+    for expected, actual in zip(
+        torch.autograd.grad(a.square().sum(), args),
+        torch.autograd.grad(b.square().sum(), args),
+        strict=True,
+    ):
+        torch.testing.assert_close(actual, expected)

@@ -303,6 +303,8 @@ class MegatronCheckpointManager:
         use_dist_checkpointing: bool = True,
         async_save: bool = False,
         checkpoint_writer: str = "mcore",
+        check_ling_placement: bool = False,
+        expert_placement: dict | None = None,
     ):
         self.model = model
         self.optimizer = optimizer
@@ -317,6 +319,8 @@ class MegatronCheckpointManager:
         self.use_dist_checkpointing = use_dist_checkpointing
         self.async_save = async_save
         self.checkpoint_writer = checkpoint_writer
+        self.check_ling_placement = check_ling_placement or expert_placement is not None
+        self.expert_placement = expert_placement
         self.load_failed = False
         # AsyncCallsQueue manages outstanding background save processes.
         # Created only when async_save is enabled; sync path keeps zero overhead.
@@ -472,6 +476,15 @@ class MegatronCheckpointManager:
             rng_state = self.get_rng_state()
             state_dict["rng_state"] = rng_state
 
+        if not is_loading and self.expert_placement is not None:
+            state_dict["ling_expert_placement"] = ShardedObject(
+                "ling_expert_placement",
+                self.expert_placement,
+                (1,),
+                (0,),
+                replica_id=self.rank,
+            )
+
         return state_dict
 
     def load_rng_states(self, rng_states, data_parallel_random_init=False):
@@ -570,6 +583,11 @@ class MegatronCheckpointManager:
                 f"Checkpoint path {local_path} does not exist."
             )
         dist_checkpoint_path = local_path
+
+        if self.check_ling_placement:
+            from areal.models.mcore.ling_placement import check_checkpoint_placement
+
+            check_checkpoint_placement(local_path, self.expert_placement)
 
         # Get State Dict for loading
         sharded_state_dict = self.generate_state_dict(

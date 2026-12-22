@@ -643,7 +643,7 @@ class MegatronEngine(TrainEngine):
             self.use_model_packed_seq = (
                 self.sequence_packing_mode == SequencePackingMode.MODEL_THD
             )
-            if self._supervised_lm_head:
+            if ft_spec.expert_placement_csv is not None or self._supervised_lm_head:
                 if (
                     not self._packed_sft_files
                     or self.bridge_cls != "mbridge"
@@ -651,9 +651,31 @@ class MegatronEngine(TrainEngine):
                     or not self.use_model_packed_seq
                     or self.config.is_critic
                     or self.enable_tree_training
-                    or getattr(self.config, "use_score_centering", False)
                     or self.mcore_config.enable_mtp
                     or self.mcore_config.enable_mtp_training
+                ):
+                    raise ValueError(
+                        "expert_placement and supervised_lm_head require packed Ling "
+                        "mbridge SFT without MTP or tree training"
+                    )
+            if ft_spec.expert_placement_csv is not None:
+                if not self.tf_config.moe_grouped_gemm:
+                    raise ValueError("expert_placement requires grouped experts")
+                from areal.models.mcore.ling_placement import ExpertPlacement
+
+                self.bridge.expert_placement = ExpertPlacement.from_csv(
+                    ft_spec.expert_placement_csv,
+                    layers=self.tf_config.num_layers,
+                    first_moe=getattr(
+                        self.bridge.hf_config, "first_k_dense_replace", 0
+                    ),
+                    experts=self.tf_config.num_moe_experts,
+                    ep=self.parallel_strategy.expert_parallel_size,
+                )
+                self.logger.info("Using static expert placement for packed Ling SFT")
+            if self._supervised_lm_head:
+                if (
+                    getattr(self.config, "use_score_centering", False)
                     or self.mcore_config.lm_head_loss_chunk_size
                     or (
                         self.parallel_strategy.tensor_parallel_size > 1
@@ -3372,6 +3394,10 @@ class MegatronEngine(TrainEngine):
         self.lr_scheduler = lr_scheduler
 
         if not self.config.use_lora:
+            is_ling = self.hf_config.model_type == "bailing_moe_v3_vl"
+            placement = (
+                getattr(self.bridge, "expert_placement", None) if is_ling else None
+            )
             self.checkpointer = MegatronCheckpointManager(
                 model=self.model,
                 optimizer=self.optimizer,
@@ -3380,6 +3406,15 @@ class MegatronEngine(TrainEngine):
                 use_checkpoint_opt_param_scheduler=self.mcore_config.use_checkpoint_opt_param_scheduler,
                 async_save=self.mcore_config.async_save,
                 checkpoint_writer=self.mcore_config.checkpoint_writer,
+                check_ling_placement=is_ling,
+                expert_placement=placement.checkpoint(
+                    tp=self.parallel_strategy.tensor_parallel_size,
+                    cp=self.parallel_strategy.context_parallel_size,
+                    pp=self.parallel_strategy.pipeline_parallel_size,
+                    etp=self.parallel_strategy.expert_tensor_parallel_size,
+                )
+                if placement is not None
+                else None,
             )
 
     def _check_rollout_engine_connected(self) -> None:
