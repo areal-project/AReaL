@@ -9,8 +9,8 @@ total_train_epochs: 20
 total_train_steps: 25
 tokenizer_path: ${actor.path}
 
-# Use the native Harbor backend with the Terminal-Bench agent and verifier.
-workflow: examples.harbor.tbench_backend.TerminalBenchBackend
+# Extend HarborBackend with the CAMEL agent and the TB1 workspace verifier.
+workflow: examples.terminal_bench.harbor.tbench_backend.TerminalBenchBackend
 agent_name: camel-harbor-agent
 reward_key: all_passed
 require_tb1_split: true
@@ -48,8 +48,7 @@ scheduler:
   type: local
 
 gconfig:
-  # 4 accepted groups x 8 requested samples = 32 slots per update (matches TVCache batch scale
-  # and boosts mixed-outcome hit rate under dynamic filtering on 1x H100).
+  # Each update uses four accepted groups of eight attempts.
   n_samples: 8
   min_new_tokens: 0
   max_new_tokens: 4096
@@ -59,8 +58,7 @@ gconfig:
   top_p: 1.0
 
 eval_gconfig:
-  # Fixed held-out evaluation with 3 repeats per task to measure pass@1 +/- SE
-  # at update 0 and periodically throughout training (mirrors TMin eval protocol).
+  # Evaluate three attempts per held-out task before training and every five steps.
   n_samples: 3
   min_new_tokens: 0
   max_new_tokens: 4096

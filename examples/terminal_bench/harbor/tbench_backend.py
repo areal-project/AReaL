@@ -13,8 +13,10 @@ from typing import Any, Literal
 from areal.api.env_api import EpisodeOutcome, ProxyEndpoint
 from areal.experimental.env.harbor import HarborBackend
 
-_CAMEL_AGENT = "examples.harbor.camel_harbor_agent:CamelHarborAgent"
-_TB1_VERIFIER = "examples.harbor.tb1_pass_ratio_verifier:TB1PassRatioVerifier"
+_CAMEL_AGENT = "examples.terminal_bench.harbor.camel_harbor_agent:CamelHarborAgent"
+_TB1_VERIFIER = (
+    "examples.terminal_bench.harbor.tb1_pass_ratio_verifier:TB1PassRatioVerifier"
+)
 
 
 class TerminalBenchBackend(HarborBackend):
@@ -123,7 +125,7 @@ class TerminalBenchBackend(HarborBackend):
     async def run_episode(
         self, task: dict[str, Any], proxy: ProxyEndpoint
     ) -> EpisodeOutcome:
-        from examples.harbor.camel_harbor_agent import (
+        from examples.terminal_bench.harbor.camel_harbor_agent import (
             register_ephemeral_credential,
             release_ephemeral_credential,
         )

@@ -4,13 +4,10 @@ Train agents on [Harbor](https://github.com/harbor-framework/harbor) tasks
 (CodeContests, Terminal-Bench 2.0, SWE-bench Verified, etc.) through AReaL's unified
 `EnvBackend` protocol (`areal.experimental.env.harbor:HarborBackend`).
 
-For Qwen3.5-4B on a single 80 GB GPU, follow the [one-GPU guide](ONE_GPU.md). It
-includes a Terminus-2 baseline, a mixed-reward update check, a zero-reward control and a
-25-update Terminal-Bench 1.0 run with held-out evaluation. Use the guide's isolated
-runtime instructions for that path. The [training curve](ONE_GPU.md#training-curve)
-shows held-out pass@1 over 25 updates on one H100.
+For a host-side CAMEL agent on Terminal-Bench 1.0, see the separate
+[Harbor recipe](../terminal_bench/harbor/README.md).
 
-## Setup for the eight-GPU example
+## Setup
 
 Install `harbor` into your AReaL training environment:
 
@@ -31,6 +28,18 @@ export AREAL_PROXY_ADMIN_KEY="$(python3 -c 'import secrets; print(secrets.token_
 
 ## GRPO training
 
+For a single 80 GB GPU, use the [Qwen3.5-4B recipe](configs/harbor_1gpu.yaml) with
+Harbor's built-in Terminus-2 agent. It runs two updates by default.
+
+```bash
+python -m examples.harbor.train --config examples/harbor/configs/harbor_1gpu.yaml
+```
+
+For tasks with multiple verifier metrics, select one with `+reward_key=correctness` or
+supply a weighted sum such as
+`+reward_weights.correctness=0.7 +reward_weights.performance=0.3`. Weights take
+precedence over the key. Each selected metric must be present and finite.
+
 Run the single-node 8-GPU Qwen3-8B colocated AWEX recipe:
 
 ```bash
@@ -49,7 +58,3 @@ areal train submit examples/harbor/train.py \
 
 To train other Harbor harnesses, override `agent_name` (e.g. `agent_name=codex` or
 `agent_name=claude-code`).
-
-For ordinary training with multiple sources, use `train_dataset.sources` without a
-top-level dataset path or type. This uses AReaL's standard dataset routing. Manifests,
-held-out evaluation and the fixed TB1 split require explicit paths.

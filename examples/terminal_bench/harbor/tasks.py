@@ -20,7 +20,7 @@ from typing import Any
 
 from datasets import Dataset
 
-from examples.harbor.scripts import patch_tb1_verifier
+from examples.terminal_bench.harbor.scripts import patch_tb1_verifier
 
 from areal.dataset.harbor import HarborDatasetLoader
 

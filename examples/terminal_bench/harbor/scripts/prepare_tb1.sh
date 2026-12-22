@@ -8,8 +8,8 @@ if [[ $# -ne 1 || -z ${1:-} ]]; then
     exit 2
 fi
 
-repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../../.." && pwd -P)
-configs="$repo/examples/harbor/configs"
+repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../../../.." && pwd -P)
+configs="$repo/examples/terminal_bench/harbor/configs"
 revision=d28711d0da2675d0bb1d56de45ae5df6082438a3
 command -v harbor >/dev/null || { echo "Activate the Harbor training environment first." >&2; exit 1; }
 
@@ -27,9 +27,9 @@ git -C "$source_dir" checkout --quiet --detach "$revision"
 
 cd "$repo"
 harbor tasks migrate -i "$source_dir/original-tasks" -o "$dest/pool"
-python -m examples.harbor.scripts.patch_tb1_verifier "$dest/pool"
+python -m examples.terminal_bench.harbor.scripts.patch_tb1_verifier "$dest/pool"
 # The migrator can finish with a partial dataset. Check all mapped IDs and contents.
-python -m examples.harbor.tasks --pool "$dest/pool" --split-dir "$dest/split" \
+python -m examples.terminal_bench.harbor.tasks --pool "$dest/pool" --split-dir "$dest/split" \
     --output "$dest/inventory.json"
 echo "Training tasks: $dest/split/train"
 echo "Evaluation tasks: $dest/split/eval"

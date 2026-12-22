@@ -350,10 +350,9 @@ frameworks and SDKs:
   completion receives its own discounted return.
 
 - **[Harbor](https://github.com/areal-project/AReaL/tree/main/examples/harbor)** runs
-  agents in sandboxed tasks graded by a workspace verifier. The
-  [one-GPU guide](https://github.com/areal-project/AReaL/blob/main/examples/harbor/ONE_GPU.md)
-  covers a Qwen3.5-4B update check and a Terminal-Bench training run with separate
-  evaluation tasks. The eight-GPU recipe uses CodeContests and AWEX.
+  built-in agents such as Terminus-2 on sandboxed tasks. The separate
+  [Terminal-Bench 1.0 recipe](https://github.com/areal-project/AReaL/tree/main/examples/terminal_bench/harbor)
+  trains a CAMEL agent with Qwen3.5-4B on one GPU and evaluates it on held-out tasks.
 
 ## Online Mode
 

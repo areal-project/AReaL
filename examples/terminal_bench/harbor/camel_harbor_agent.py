@@ -45,9 +45,7 @@ def _load_get_developer_agent_prompt():
     ``examples/terminal_bench/agent/__init__.py`` (which imports ``camel_ai`` and
     ``terminal_bench``). Keeps the prompt byte-identical with zero extra deps.
     """
-    prompts_path = (
-        Path(__file__).resolve().parents[1] / "terminal_bench" / "agent" / "prompts.py"
-    )
+    prompts_path = Path(__file__).resolve().parents[1] / "agent" / "prompts.py"
     spec = importlib.util.spec_from_file_location(
         "_areal_tb_prompts_isolated", prompts_path
     )
