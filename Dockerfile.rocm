@@ -98,8 +98,18 @@ RUN if [ "$VARIANT" = "vllm" ]; then \
 # One libLLVM: loading torch_memory_saver or transformer_engine otherwise aborts with
 # "spirv-expand-step registered more than once".
 ENV LD_LIBRARY_PATH=${SITE_PACKAGES}/_rocm_sdk_core/lib:${SITE_PACKAGES}/_rocm_sdk_core/lib/llvm/lib:${SITE_PACKAGES}/_rocm_sdk_core/lib/host-math/lib:${SITE_PACKAGES}/_rocm_sdk_core/lib/rocm_sysdeps/lib:${SITE_PACKAGES}/_rocm_sdk_libraries/lib:/opt/openmpi/lib
-# The base sets NVTE_FLASH_ATTN=0; megatron-core's attention_backend=auto requires both on.
+# The base sets NVTE_FLASH_ATTN=0 and NVTE_FUSED_ATTN=1. megatron-core asserts that these agree
+# with attention_backend and then sets them itself, so they must be absent, not empty: TE reads
+# them as int(os.getenv(name, "1")). The entrypoint unsets them for every process started by
+# `docker run`, which leaves auto, fused and flash all usable. `docker exec` bypasses the
+# entrypoint and falls back to 1/1 here, which only attention_backend=auto accepts.
 ENV NVTE_FLASH_ATTN=1 NVTE_FUSED_ATTN=1
+RUN printf '%s\n' \
+      '#!/bin/bash' \
+      'unset NVTE_FLASH_ATTN NVTE_FUSED_ATTN NVTE_UNFUSED_ATTN' \
+      'exec "$@"' \
+      > /usr/local/bin/areal-entrypoint.sh \
+    && chmod +x /usr/local/bin/areal-entrypoint.sh
 # The base sets CK_TILE_FLOAT_TO_BFLOAT16_DEFAULT=2, which truncates fp32 to bf16 in aiter's RMSNorm
 # and CK attention kernels. On gfx942 this doubles the train-vs-rollout logprob difference with
 # aiter on; 0 rounds to nearest even instead. gfx950 converts in hardware, so both archs use the
@@ -133,5 +143,5 @@ RUN cd / && python -c "import importlib.util, torch, areal, torch_memory_saver, 
     print('OK', torch.__version__, ${VARIANT}.__version__)"
 
 WORKDIR /AReaL
-ENTRYPOINT []
+ENTRYPOINT ["/usr/local/bin/areal-entrypoint.sh"]
 CMD ["/bin/bash"]

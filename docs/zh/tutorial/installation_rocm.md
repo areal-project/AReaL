@@ -127,8 +127,10 @@ pip install --no-deps --no-build-isolation -e .
   - 按 Dockerfile 的顺序设置 `LD_LIBRARY_PATH`，让 ROCm SDK 的库排在最前面。如果加载了两份 LLVM，
     `torch_memory_saver` 和 Transformer Engine 会报
     `Option spirv-expand-step registered more than once` 并退出。
-  - 使用 Megatron 时设置 `NVTE_FLASH_ATTN=1` 和 `NVTE_FUSED_ATTN=1`。其中任何一个为 `0` 时，Megatron 的
-    `attention_backend=auto` 会在启动时断言失败。
+  - 使用 Megatron 时取消设置 `NVTE_FLASH_ATTN`、`NVTE_FUSED_ATTN` 和 `NVTE_UNFUSED_ATTN`。Megatron
+    会检查它们是否与 `attention_backend` 一致并自行设置，因此基础镜像的 `NVTE_FLASH_ATTN=0` 会让默认的
+    `attention_backend=auto` 在启动时断言失败。镜像的入口脚本会取消这三个变量；通过 `docker exec` 打开的 shell 仍保留
+    `1`/`1` 的兜底值，此时只有 `attention_backend=auto` 可用。
   - 开启 aiter 时设置 `OPUS_FP32_to_BF16_DEFAULT=0` 和
     `CK_TILE_FLOAT_TO_BFLOAT16_DEFAULT=0`。基础镜像设置了
     `CK_TILE_FLOAT_TO_BFLOAT16_DEFAULT=2`，会让 aiter kernel 把 fp32 截断为 bf16，在 gfx942 上使训推
@@ -171,8 +173,7 @@ MI308X 上用 SGLang 训练 Qwen3-30B-A3B 时，**开启 aiter 后 rollout 约�
 
 使用 `Dockerfile.rocm` 构建的镜像已包含 MoE 布局补丁和舍入变量，并默认设置了 `SGLANG_USE_AITER=1` 和
 `VLLM_ROCM_USE_AITER=1`。无论使用哪个后端，首次启动时都请加上 `+rollout.setup_timeout=1200`：编译 aiter kernel
-和加载模型可能超过默认 300 秒的启动超时。在 aiter kernel 缓存为空时，8 × MI308X 上 Qwen3-30B-A3B 用 SGLang 启动约需 7
-分钟，用 vLLM 约需 14 分钟。之后的启动会复用 `~/.aiter/` 下已编译的 kernel。
+和加载模型可能超过默认 300 秒的启动超时。
 
 如果没有使用镜像，自己安装环境时，训练前请确认：
 

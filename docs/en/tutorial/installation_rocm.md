@@ -145,8 +145,11 @@ We recommend the image. To install AReaL into your own ROCm environment instead:
   - Set `LD_LIBRARY_PATH` in the Dockerfile's order so the ROCm SDK libraries come
     first. If two copies of LLVM are loaded, `torch_memory_saver` and Transformer Engine
     exit with `Option spirv-expand-step registered more than once`.
-  - With Megatron, set `NVTE_FLASH_ATTN=1` and `NVTE_FUSED_ATTN=1`. If either is `0`,
-    Megatron's `attention_backend=auto` fails an assertion at startup.
+  - With Megatron, unset `NVTE_FLASH_ATTN`, `NVTE_FUSED_ATTN` and `NVTE_UNFUSED_ATTN`.
+    Megatron asserts that they agree with `attention_backend` and sets them itself, so
+    the base image's `NVTE_FLASH_ATTN=0` makes the default `attention_backend=auto` fail
+    at startup. The image's entrypoint unsets them; a shell opened with `docker exec`
+    keeps the `1`/`1` fallback, which only `attention_backend=auto` accepts.
   - With aiter, set `OPUS_FP32_to_BF16_DEFAULT=0` and
     `CK_TILE_FLOAT_TO_BFLOAT16_DEFAULT=0`. The base image sets
     `CK_TILE_FLOAT_TO_BFLOAT16_DEFAULT=2`, which truncates fp32 to bf16 in aiter kernels
@@ -201,10 +204,7 @@ train-vs-rollout consistency is not affected.
 Images built from `Dockerfile.rocm` already include the MoE layout patch and the
 rounding variables, and set both `SGLANG_USE_AITER=1` and `VLLM_ROCM_USE_AITER=1`. On
 the first start, add `+rollout.setup_timeout=1200` with either backend: compiling the
-aiter kernels and loading the model can exceed the default 300 s setup timeout. With an
-empty aiter kernel cache, Qwen3-30B-A3B on 8 × MI308X took about 7 minutes to start with
-SGLang and about 14 minutes with vLLM. Later starts reuse the compiled kernels under
-`~/.aiter/`.
+aiter kernels and loading the model can exceed the default 300 s setup timeout.
 
 If you install the environment yourself instead of using the image, check the following
 before training:
