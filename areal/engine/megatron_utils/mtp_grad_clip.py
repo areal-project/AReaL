@@ -23,7 +23,6 @@ Provides two orthogonal optimizer extensions when ``enable_mtp_training=True``:
 
 from __future__ import annotations
 
-import copy
 import inspect
 import math
 from functools import wraps
@@ -212,11 +211,13 @@ def build_mtp_optimizer_kwargs(
         except ImportError:
             from megatron.core.optimizer import ParamKey  # type: ignore[attr-defined]
 
-        mtp_opt_cfg = copy.deepcopy(mcore_opt_config)
-        mtp_opt_cfg.lr = float(mtp_lr)
-        if hasattr(mtp_opt_cfg, "min_lr"):
-            mtp_opt_cfg.min_lr = float(mtp_lr)
-        return {"config_overrides": {ParamKey(attr="_areal_is_mtp_param"): mtp_opt_cfg}}
+        mtp_override: dict[str, Any] = {
+            "max_lr": float(mtp_lr),
+            "min_lr": float(mtp_lr),
+        }
+        return {
+            "config_overrides": {ParamKey(attr="_areal_is_mtp_param"): mtp_override}
+        }
 
     raise RuntimeError(
         "[MTP-OPT] get_megatron_optimizer supports neither 'scale_lr_cond' nor "

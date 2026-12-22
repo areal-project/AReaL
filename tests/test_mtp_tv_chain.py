@@ -437,6 +437,51 @@ def test_grouped_grad_clip_inline_step_and_decoupled_mtp_lr():
     assert kw["scale_lr_cond"]("mtp.fc.weight", model.mtp.fc.weight) is True
     assert kw["scale_lr_cond"]("decoder.weight", model.decoder.weight) is False
 
+    # 1b. Verify config_overrides path emits a dict (not OptimizerConfig dataclass)
+    # so Megatron-Core's check_config_overrides_consistency (`field in override`) passes.
+    def fake_get_opt_overrides(config, model_chunks, config_overrides=None):
+        return None
+
+    fake_param_key_mod = types.ModuleType("megatron.core.optimizer.optimizer_config")
+
+    class _FakeParamKey:
+        def __init__(self, attr: str):
+            self.attr = attr
+
+    fake_param_key_mod.ParamKey = _FakeParamKey
+    prev_mcore = {
+        k: sys.modules.get(k)
+        for k in (
+            "megatron",
+            "megatron.core",
+            "megatron.core.optimizer",
+            "megatron.core.optimizer.optimizer_config",
+        )
+    }
+    sys.modules["megatron"] = types.ModuleType("megatron")
+    sys.modules["megatron.core"] = types.ModuleType("megatron.core")
+    sys.modules["megatron.core.optimizer"] = types.ModuleType("megatron.core.optimizer")
+    sys.modules["megatron.core.optimizer.optimizer_config"] = fake_param_key_mod
+    try:
+        kw_ov = build_mtp_optimizer_kwargs(
+            fake_get_opt_overrides, SimpleNamespace(lr=5e-7), [model], mtp_lr=5.0e-6
+        )
+        assert "config_overrides" in kw_ov
+        ((param_key, override_val),) = kw_ov["config_overrides"].items()
+        assert isinstance(param_key, _FakeParamKey)
+        assert param_key.attr == "_areal_is_mtp_param"
+        assert isinstance(override_val, dict)
+        assert "max_lr" in override_val and override_val["max_lr"] == 5.0e-6
+        assert "min_lr" in override_val and override_val["min_lr"] == 5.0e-6
+        assert getattr(model.mtp.fc.weight, "_areal_is_mtp_param", False) is True
+        assert getattr(model.decoder.weight, "_areal_is_mtp_param", False) is False
+    finally:
+        for k, prev in prev_mcore.items():
+            if prev is None:
+                sys.modules.pop(k, None)
+            else:
+                sys.modules[k] = prev
+
     # 2. Fail closed if MTP and policy params share a param_group.
     mixed_opt = SimpleNamespace(
         param_groups=[
