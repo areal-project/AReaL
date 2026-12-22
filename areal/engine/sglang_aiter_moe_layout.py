@@ -90,9 +90,17 @@ UNQUANT_EXPECTED_SHA256 = (
     "9f071f09eba9522e8d2b3e26fa0f12c0a6564da22b8062d5c8a12df9db4202bb"
 )
 UNQUANT_PATCHED_SHA256 = (
-    "ab01de3be1c0ca91e81a3b20fdf8137be1af9453899c4b157e90a0b0ebf8bb99"
+    "472902fd25e9bd8dff0fc660954a125d92b4317d8a8391c72a7b64f0c655fc70"
 )
 UNQUANT_REPLACEMENTS = [
+    (
+        "            and not layer._skip_aiter_moe_shuffle\n        )\n",
+        "            and not layer._skip_aiter_moe_shuffle\n"
+        "            # update_weights_from_disk re-runs this after the weight loader has\n"
+        "            # already written into the shuffled layout; never shuffle twice.\n"
+        '            and not getattr(layer, "_aiter_moe_weights_shuffled", False)\n'
+        "        )\n",
+    ),
     (
         '                layer, "w2_weight", shuffle_weight(layer.w2_weight.data, (16, 16))\n'
         "            )\n"
