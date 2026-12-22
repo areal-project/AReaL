@@ -13,15 +13,16 @@ tokenizer.
   The reference BF16 run used Python 3.12, PyTorch 2.13.0+cu130, Triton 3.7.1,
   Megatron-Core 0.19.0, SGLang 0.5.20 and FLA 0.4.2. This branch pins AWEX 0.9.0.
 - Install [WeftMoE #23](https://github.com/yulangz/WeftMoE/pull/23) (revision
-  `53e3e76f0302e3e6f0b79c2108fde6d82acf9fa4`) on all workers. Follow the
-  [B300 build instructions](https://github.com/yulangz/WeftMoE/blob/53e3e76f0302e3e6f0b79c2108fde6d82acf9fa4/docs/blackwell.md).
+  `88e7f067fdebf8e0cc2abbd9f8035afb2a996e40`) on all workers. Follow the
+  [B300 build instructions](https://github.com/yulangz/WeftMoE/blob/88e7f067fdebf8e0cc2abbd9f8035afb2a996e40/docs/blackwell.md).
   The JIT requires CUDA 13 NVCC, a C++20 host compiler, the matching CUTLASS submodule
   and writable caches. Leave `WEFTMOE_TENSOR_EXTENSION` unset for JIT. Backends that
   load a fixed extension validate it on the worker. Only set it to a matching binary
   visible to all workers.
 - Use a Ray node with the same Python environment and access to the dataset, checkpoint
   and experiment directory. For a prestarted Ray instance, set the worker environment
-  before startup. The native baseline also requires DeepEP.
+  before startup. Check the workers' open-file limits for 512 concurrent completions.
+  The native baseline also requires DeepEP.
 
 ## Prepare DAPO-Math
 
@@ -109,7 +110,6 @@ matrix must fit in `actor.megatron.cpu_staged_offload.bucket_size_mb`; oversized
 matrices fail at binding. Expert-only BF16 parameter buffers are released while FP32
 gradient buffers remain available. Checkpoint operations restore the original buffer
 storage. A terminal engine teardown can discard that view after pending saves finish.
-The archived plots below show earlier Muon experiments.
 
 For an optional 16K short run, adjust the generation and server budgets together.
 
@@ -125,45 +125,10 @@ room for input-length checks on resubmission. It does not increase the total tok
 budget.
 
 For
-[Hopper](https://github.com/yulangz/WeftMoE/blob/53e3e76f0302e3e6f0b79c2108fde6d82acf9fa4/docs/usage.md),
+[Hopper](https://github.com/yulangz/WeftMoE/blob/88e7f067fdebf8e0cc2abbd9f8035afb2a996e40/docs/usage.md),
 select compatible attention kernels and the appropriate WeftMoE build. Earlier Hopper
 adapter tests used PyTorch 2.9.1+cu129 and SGLang 0.5.10.post1. A 122B run requires the
 matching checkpoint and expert dimensions. Never reuse a fixed 35B extension for 122B.
-
-## Ray worker file-descriptor limits
-
-The 32 × 16 rollout batch creates 512 completions and can exceed low process
-file-descriptor limits (`Too many open files`). Check the actual AReaL RPC,
-rollout/proxy, and relevant Ray worker processes on every node:
-
-```bash
-worker_pid=<actual-worker-pid>
-prlimit --pid "$worker_pid" --nofile
-cat "/proc/$worker_pid/limits"
-```
-
-Checking `ulimit -n` only in the submission shell is insufficient: an already-running
-Ray service and its children retain their own limits. Set adequate soft and hard limits
-in the service/container or shell that starts Ray on each node, and verify the new
-workers after a planned restart. Raising the hard limit may require administrator
-privileges. The tested workaround used 1048576 for both limits; this is not a measured
-minimum requirement.
-
-For the AReaL workers, the example can also be launched with an explicit limit:
-
-```bash
-bash examples/weftmoe/run.sh bf16 \
-  'actor.scheduling_spec.0.cmd="prlimit --nofile=1048576:1048576 -- python3 -m areal.infra.rpc.rpc_server"' \
-  'rollout.scheduling_spec.0.cmd="prlimit --nofile=1048576:1048576 -- python3 -m areal.infra.rpc.rpc_server"'
-```
-
-This requires `prlimit` and sufficient permissions on the worker hosts. The inner
-`python3` must resolve to the intended AReaL environment on each worker; replace it with
-that environment's absolute interpreter path if needed. Wrapping the command in
-`prlimit` bypasses the scheduler's usual leading-Python interpreter replacement. The
-limit applies to new RPC servers and their children, not existing Ray processes. Recheck
-the actual worker limits after startup; increasing only the driver limit does not fix an
-existing worker's limit.
 
 ## Integration boundaries
 
@@ -181,59 +146,10 @@ does not send W-transpose. SGLang rebuilds its receive views after memory restor
 and commits the new version after the transfer. The AWEX package and transport protocol
 are unchanged.
 
-BF16 offload also handles expert parameters without DDP flat parameter buffers. An
-optimizer can expose complete CPU FP32 masters through
-`get_full_parameter_master(param)` to restore unaliased expert allocations after
-`drain()`. Without this optional interface, non-flat allocations retain a
-byte-preserving host copy. Optimizer work completes before storage is released. FP8
-master publication waits for the quantization streams in WeftMoE.
-
 ## Verification
 
 The reference BF16 run completed multiple training and rollout weight updates on eight
 B300 GPUs using a precursor of this integration. CPU checks on this branch cover the
 launcher, composed configurations, public dataset, sampling request and AWEX logic. A
-full three-epoch run, GPU kernels, CUDA IPC and distributed checkpoint round trips
-remain unverified on this revision.
-
-## Attached experiment screenshots
-
-The screenshots below were supplied from the recorded portions of the existing RL runs.
-They are not new runs of the rebased PR branch. They show token counters, task reward,
-update log-probability differences, and rollout/training/weight-update timers; the 16K
-screenshots also show estimated training FLOPs/s.
-
-All three comparisons use DAPO-Math-17k (train split), GRPO, 32 prompts × 16
-completions, temperature 1.0, top-p 1.0, and Muon CPU offload with learning rate 1e-6.
-Each run uses one node with 8× NVIDIA L20X (SM90, approximately 140 GiB/card). Training
-topology is TP2 × DP4, EP8, ETP1, CP1, PP1, with full-layer recomputation. There is no
-speculative decoding or MTP training. `baseline` uses native Megatron Flex/DeepEP and
-native SGLang MoE; the other two curves use WeftMoE BF16 or FP8.
-
-| Screenshot | Model                        | Generation total-token cap | Training microbatch token limit | Configured duration                 | Rollout attention / experts                                                     |
-| ---------- | ---------------------------- | -------------------------- | ------------------------------- | ----------------------------------- | ------------------------------------------------------------------------------- |
-| 35B, 8K    | Qwen3.5-35B-A3B-Base         | 8191                       | 65536                           | 3 epochs; stopped before completion | All three: DP8/EP8, DP attention on                                             |
-| 35B, 16K   | Qwen3.5-35B-A3B-Base         | 16383                      | 16384                           | 20 steps                            | Baseline: TP8/EP8, DP attention off; WeftMoE BF16/FP8: DP8/EP8, DP attention on |
-| 122B, 16K  | Qwen3.5-122B-A10B (non-Base) | 16383                      | 16384                           | 20 steps                            | All three: DP8/EP8, DP attention on                                             |
-
-### Qwen3.5-35B-A3B-Base, 8K
-
-Green: baseline; purple: WeftMoE BF16; pink: WeftMoE FP8. The three curves show 111,
-124, and 67 completed steps, respectively; the configured three epochs did not finish.
-SGLang context length was 8192 in these runs.
-
-![Qwen3.5-35B-A3B-Base, DAPO-Math-17k, 8K](assets/qwen35b-8k.png)
-
-### Qwen3.5-35B-A3B-Base, 16K
-
-Pink: baseline; orange: WeftMoE BF16; green: WeftMoE FP8. SGLang context length was
-16384\. Baseline uses TP attention; the two WeftMoE runs use DP attention.
-
-![Qwen3.5-35B-A3B-Base, DAPO-Math-17k, 16K](assets/qwen35b-16k.png)
-
-### Qwen3.5-122B-A10B, 16K
-
-Blue: baseline; light yellow/orange: WeftMoE BF16; light blue: WeftMoE FP8. SGLang
-context length was 16384, with DP attention enabled for all three runs.
-
-![Qwen3.5-122B-A10B, DAPO-Math-17k, 16K](assets/qwen122b-16k.png)
+full three-epoch run, training quality, GPU kernels, CUDA IPC and distributed checkpoint
+round trips remain unverified on this revision.
