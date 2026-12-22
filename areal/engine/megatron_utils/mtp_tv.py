@@ -749,7 +749,24 @@ def _compute_tv_surrogate_loss(
     p2_loss_sum = torch.zeros((), dtype=torch.float32, device=device)
     p1_count = torch.zeros((), dtype=torch.float32, device=device)
     p2_count = torch.zeros((), dtype=torch.float32, device=device)
-    diag_agg: dict[str, float] = {}
+    diag_weighted_sum: dict[str, float] = {}
+    diag_weight_total: dict[str, float] = {}
+    diag_max: dict[str, float] = {}
+
+    def _merge_chunk_diag(prefix: str, d_chunk: dict[str, float], chunk_valid: float):
+        if not d_chunk or chunk_valid <= 0.0:
+            return
+        for k_diag, v_diag in d_chunk.items():
+            full_k = f"{prefix}_{k_diag}"
+            if "max_abs_grad_row_sum" in k_diag:
+                diag_max[full_k] = max(diag_max.get(full_k, 0.0), float(v_diag))
+            else:
+                diag_weighted_sum[full_k] = (
+                    diag_weighted_sum.get(full_k, 0.0) + float(v_diag) * chunk_valid
+                )
+                diag_weight_total[full_k] = (
+                    diag_weight_total.get(full_k, 0.0) + chunk_valid
+                )
 
     n1_global = alignment.m1.float().sum().clamp_min(1.0)
     num_chunks = (n + chunk_size - 1) // chunk_size
@@ -775,10 +792,11 @@ def _compute_tv_surrogate_loss(
             diagnostics=cfg.diagnostics,
             denom_override=n1_global,
         )
+        m1_valid_f = m1_chunk.sum()
         p1_loss_sum.add_((loss_row1 * m1_chunk).sum())
-        p1_count.add_(m1_chunk.sum())
-        for k_diag, v_diag in d1.items():
-            diag_agg[f"pos1_{k_diag}"] = v_diag
+        p1_count.add_(m1_valid_f)
+        if d1:
+            _merge_chunk_diag("pos1", d1, float(m1_valid_f.item()))
 
         if use_pos2:
             assert h2_c is not None
@@ -800,10 +818,11 @@ def _compute_tv_surrogate_loss(
                 diagnostics=cfg.diagnostics,
                 denom_override=n1_global,
             )
+            m2_valid_f = m2_chunk.sum()
             p2_loss_sum.add_((loss_row2 * m2_chunk).sum())
-            p2_count.add_(m2_chunk.sum())
-            for k_diag, v_diag in d2.items():
-                diag_agg[f"pos2_{k_diag}"] = v_diag
+            p2_count.add_(m2_valid_f)
+            if d2:
+                _merge_chunk_diag("pos2", d2, float(m2_valid_f.item()))
 
             # Per-token detached acceptance estimates from expected accepted length
             # MAL = 1 + a1 + a1 * a2 => w1 = 0.5*(1 + a2*m2), w2 = 0.5*a1*m2.
@@ -828,6 +847,12 @@ def _compute_tv_surrogate_loss(
 
     comb = torch.stack(prows).sum()
     total_loss = (real_scalar + (comb - comb.detach())) * cfg.weight
+
+    diag_agg: dict[str, float] = {
+        k: diag_weighted_sum[k] / max(diag_weight_total[k], 1.0)
+        for k in diag_weighted_sum
+    }
+    diag_agg.update(diag_max)
 
     diag = {
         "mtp_pos1_loss": float((p1_loss_sum / n1_denom).item()),
@@ -926,6 +951,44 @@ def _align_hidden_and_mask(
     raise ValueError(
         f"Cannot align MTP hidden shape {tuple(hidden.shape)} with mask shape {tuple(mask.shape)}."
     )
+
+
+def _accumulate_mtp_tv_diag(batch: dict[str, Any], agg_diag: dict[str, float]) -> None:
+    """Aggregate MTP TV diagnostics across microbatches (token-weighted mean / max / sum)."""
+    out = batch.setdefault("mtp_tv_diag", {})
+    accum = batch.setdefault("_mtp_tv_diag_accum", {"sum": {}, "wsum": {}, "wtot": {}})
+    accum_sum: dict[str, float] = accum["sum"]
+    accum_wsum: dict[str, float] = accum["wsum"]
+    accum_wtot: dict[str, float] = accum["wtot"]
+
+    for key, val in agg_diag.items():
+        v = float(val)
+        prefix = ""
+        base = key
+        if key.startswith("d") and "_" in key:
+            head, tail = key.split("_", 1)
+            if head[1:].isdigit():
+                prefix = f"{head}_"
+                base = tail
+
+        if base in ("mtp_valid_tokens_p1", "mtp_valid_tokens_p2"):
+            accum_sum[key] = accum_sum.get(key, 0.0) + v
+            out[key] = accum_sum[key]
+        elif "max_abs_grad_row_sum" in base:
+            out[key] = max(out.get(key, 0.0), v)
+        else:
+            weight_key = (
+                f"{prefix}mtp_valid_tokens_p2"
+                if "pos2" in base
+                else f"{prefix}mtp_valid_tokens_p1"
+            )
+            w = max(float(agg_diag.get(weight_key, 0.0)), 0.0)
+            if w > 0.0:
+                accum_wsum[key] = accum_wsum.get(key, 0.0) + v * w
+                accum_wtot[key] = accum_wtot.get(key, 0.0) + w
+                out[key] = accum_wsum[key] / accum_wtot[key]
+            elif key not in out:
+                out[key] = v
 
 
 def compute_mtp_tv_loss(
@@ -1063,7 +1126,7 @@ def compute_mtp_tv_loss(
             )
         )
         batch.setdefault("mtp_tv_diag", {})
-        batch["mtp_tv_diag"].update(agg_diag)
+        _accumulate_mtp_tv_diag(batch, agg_diag)
 
     if _MTP_CHUNKED_BWD_ACTIVE.get():
         # Stash MTP root for chunked LM-head dual-root backward.

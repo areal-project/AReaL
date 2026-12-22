@@ -621,6 +621,7 @@ def test_multi_chunk_tv_surrogate_matches_single_chunk_and_autograd():
             col_chunk_size=32,
             topk=topk,
             weight=0.25,
+            diagnostics=True,
         )
         cfg_single = MtpTVConfig(
             enabled=True,
@@ -629,20 +630,25 @@ def test_multi_chunk_tv_surrogate_matches_single_chunk_and_autograd():
             col_chunk_size=32,
             topk=topk,
             weight=0.25,
+            diagnostics=True,
         )
 
-        loss_multi, _ = _compute_tv_surrogate_loss(
+        loss_multi, diag_multi = _compute_tv_surrogate_loss(
             trunk, h1_multi, h2_multi, align, w, None, cfg=cfg_multi
         )
         loss_multi.backward()
 
-        loss_single, _ = _compute_tv_surrogate_loss(
+        loss_single, diag_single = _compute_tv_surrogate_loss(
             trunk, h1_single, h2_single, align, w, None, cfg=cfg_single
         )
         loss_single.backward()
 
         torch.testing.assert_close(loss_multi, loss_single, rtol=1e-5, atol=1e-5)
         torch.testing.assert_close(h1_multi.grad, h1_single.grad, rtol=1e-5, atol=1e-5)
+        assert abs(diag_multi["pos1_tv_ub"] - diag_single["pos1_tv_ub"]) < 1e-5
+        assert (
+            abs(diag_multi["pos1_trunc_bound"] - diag_single["pos1_trunc_bound"]) < 1e-5
+        )
         if two_step:
             assert h2_multi is not None and h2_single is not None
             torch.testing.assert_close(
@@ -675,10 +681,11 @@ def test_grouped_clip_filters_shared_and_tp_duplicate_from_norm_but_still_clips_
             super().__init__()
             self.decoder_unique = nn.Parameter(torch.ones(4, 4))
             self.decoder_dup = nn.Parameter(torch.ones(4, 4))
-            self.mtp_unique = nn.Parameter(torch.ones(4, 4))
-            self.mtp_shared = nn.Parameter(torch.ones(4, 4))
+            self.mtp = nn.Module()
+            self.mtp.unique = nn.Parameter(torch.ones(4, 4))
+            self.mtp.shared_p = nn.Parameter(torch.ones(4, 4))
             self.decoder_dup.is_tp_duplicate = True
-            self.mtp_shared.shared = True
+            self.mtp.shared_p.shared = True
 
     model = FakeModel()
     pol_u = torch.ones(16, dtype=torch.float32)
@@ -696,7 +703,7 @@ def test_grouped_clip_filters_shared_and_tp_duplicate_from_norm_but_still_clips_
             self.config = SimpleNamespace(clip_grad=1.0)
             self.model_float16_groups = [
                 [model.decoder_unique, model.decoder_dup],
-                [model.mtp_unique, model.mtp_shared],
+                [model.mtp.unique, model.mtp.shared_p],
             ]
             self.shard_fp32_from_float16_groups = [[pol_u, pol_d], [mtp_u, mtp_s]]
             self.param_groups = [
@@ -742,12 +749,46 @@ def test_grouped_clip_filters_shared_and_tp_duplicate_from_norm_but_still_clips_
         [mtp_u, mtp_s],
         max_norm=1.0,
         policy_model_params=[model.decoder_unique, model.decoder_dup],
-        mtp_model_params=[model.mtp_unique, model.mtp_shared],
+        mtp_model_params=[model.mtp.unique, model.mtp.shared_p],
     )
     assert abs(p_norm - 0.8) < 1e-4
     assert abs(m_norm - 10.0) < 1e-3
     assert abs(mtp_u.grad.norm().item() - 1.0) < 1e-3
     assert abs(mtp_s.grad.norm().item() - 2.0) < 1e-3
+
+    # Verify cross-microbatch diagnostic aggregation (weighted mean + max + token sums).
+    mb_batch: dict = {}
+    mtp_tv._accumulate_mtp_tv_diag(
+        mb_batch,
+        {
+            "mtp_pos1_loss": 0.20,
+            "mtp_pos2_loss": 0.40,
+            "mtp_valid_tokens_p1": 100.0,
+            "mtp_valid_tokens_p2": 80.0,
+            "mtp_real_loss": 0.25,
+            "pos1_trunc_bound": 0.001,
+            "pos1_max_abs_grad_row_sum": 1e-5,
+        },
+    )
+    mtp_tv._accumulate_mtp_tv_diag(
+        mb_batch,
+        {
+            "mtp_pos1_loss": 0.10,
+            "mtp_pos2_loss": 0.20,
+            "mtp_valid_tokens_p1": 300.0,
+            "mtp_valid_tokens_p2": 240.0,
+            "mtp_real_loss": 0.15,
+            "pos1_trunc_bound": 0.003,
+            "pos1_max_abs_grad_row_sum": 2e-6,
+        },
+    )
+    d_out = mb_batch["mtp_tv_diag"]
+    assert abs(d_out["mtp_valid_tokens_p1"] - 400.0) < 1e-6
+    assert abs(d_out["mtp_valid_tokens_p2"] - 320.0) < 1e-6
+    assert abs(d_out["mtp_pos1_loss"] - 0.125) < 1e-6  # (0.2*100 + 0.1*300)/400
+    assert abs(d_out["mtp_pos2_loss"] - 0.25) < 1e-6  # (0.4*80 + 0.2*240)/320
+    assert abs(d_out["pos1_trunc_bound"] - 0.0025) < 1e-6
+    assert abs(d_out["pos1_max_abs_grad_row_sum"] - 1e-5) < 1e-9
 
 
 def test_vllm_per_pos_prometheus_parser_and_mal_consistency():

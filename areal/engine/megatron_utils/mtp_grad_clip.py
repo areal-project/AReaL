@@ -357,11 +357,15 @@ def _is_param_included_in_grad_norm(
         return True
 
     try:
+        from megatron.core import parallel_state as mpu
         from megatron.core.tensor_parallel import (
             param_is_not_tensor_parallel_duplicate,
         )
 
-        if not param_is_not_tensor_parallel_duplicate(model_param):
+        if mpu.model_parallel_is_initialized():
+            if not param_is_not_tensor_parallel_duplicate(model_param):
+                return False
+        elif getattr(model_param, "is_tp_duplicate", False):
             return False
     except ImportError:
         if getattr(model_param, "is_tp_duplicate", False):
