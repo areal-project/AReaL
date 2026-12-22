@@ -199,6 +199,29 @@ Selective MoE-only recomputation can require a scalar reduction to recover it. P
 training keeps Megatron's final loss normalization. Expert-bias updates exclude padding.
 The dispatch map and the expert-load metrics still include executed padding.
 
+### Packed SFT output projection
+
+The default Ling training path removes alignment tails after computing per-token losses
+and diagnostics. This keeps full-vocabulary tensors out of the per-row backward copies.
+KDA also shares the convolution sequence indices across layers and activation
+recomputation within each microbatch.
+
+For sparse supervision, set `train_dataset.dataset_kwargs.supervised_lm_head: true`
+alongside the existing packing options. The final PP stage selects shifted prediction
+rows, balances them across TP and CP, and applies the native output layer. All real
+tokens still pass through attention, vision fusion and MoE. The loss uses the original
+token counts. Only the selected positions contribute to
+`sft/supervised_vocab_{min,max,mean,norm}_logits`, reduced over the TP vocabulary
+shards. Leave this option disabled for the existing all-token `sft/vocab_*` diagnostics.
+Evaluation uses the full output projection.
+
+This option requires Ling mbridge packed SFT and sequence parallelism for TP > 1. Keep
+MTP, score centering, tree training and `lm_head_loss_chunk_size` disabled. It is
+independent of the fused logprob kernel. A batch with very dense supervision can cost
+more to redistribute than it saves in projection work.
+
+### Packed vision
+
 For packed image SFT, the first pipeline stage assigns each whole image to one rank in
 the TP × CP group. Each rank reads its own patches from Arrow. A differentiable
 all-to-all sends each projected vector to its token position, including images that
