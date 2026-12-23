@@ -1608,7 +1608,7 @@ class MegatronEngine(TrainEngine):
             # inversion instead of reading the next-step LR later.
             for param_group in self.optimizer.param_groups:
                 param_group["_areal_last_step_lr"] = float(param_group["lr"])
-        adapter = self._weftmoe_adapter
+        adapter = getattr(self, "_weftmoe_adapter", None)
         with trace_scope("megatron_engine.step"):
             # Staged writers can mutate weights during step. Finish any
             # outstanding expert prefetch first, when supported by WeftMoE.
