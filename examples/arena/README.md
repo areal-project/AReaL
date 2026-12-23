@@ -6,9 +6,13 @@ integration does not require AReaL-SWEAgent, PRM, or RewardSystem.
 
 ## Environment backend
 
-The v1 training entry points use `examples.arena.arena_agent.ArenaBackend`. Importing
-`examples.arena` registers the lazy `arena` entry in AReaL's environment registry. The
-standard episode interface accepts a dataset row and a proxy endpoint.
+Both v1 and v2 train with `ArenaBackend.run()`. The existing inline proxy passes the
+session credentials and worker runtime needed for `session_gateway`. Training keeps the
+proxy's failure classification and worker-scoped registration cleanup.
+
+Importing `examples.arena` also registers `ArenaBackend` as a standalone environment.
+For a standalone call, use `direct` with a reachable proxy or `gateway` with per-episode
+registration. Both use the standard `ProxyEndpoint`.
 
 ```python
 from dataclasses import asdict
@@ -30,16 +34,11 @@ async def run_one(
 
 Use resolved Stream rows from `get_arena_mixture_dataset` and the corresponding resolved
 `arena_streams` settings. The training entry point does this before dispatching work.
-The inline proxy supplies the session credentials, HTTP client and worker lifetime
-needed by `session_gateway`. For manual calls, use `direct` with a reachable proxy or
-`gateway` with per-episode registration.
-
 Successful episodes return the transformed reward. Model failures can contribute a zero
 only with usable interactions and no proxy system error. Ambiguous receipts stay
 unscored unless the completed proxy session confirms a model failure. Infrastructure
 failures are excluded from training. Rollout dumps keep `arena_task_id`, `arena_status`
-and any `harness_outcome_code` under `metadata`. The v2 agent runner still calls `run`
-and uses the compatibility adapter. The provided recipes target v1.
+and any `harness_outcome_code` under `metadata`. The provided recipes target v1.
 
 Run the offline checks from the repository root with
 `python -m pytest examples/arena/tests tests/test_env_api.py`.

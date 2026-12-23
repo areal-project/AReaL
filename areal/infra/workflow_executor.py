@@ -1195,8 +1195,9 @@ class WorkflowExecutor:
                     if sample_metadata is not None and sample_metadata[i]:
                         metadata = sample_metadata[i]
                         record["metadata"] = metadata
-                        if "session_id" in metadata:
-                            record["session_id"] = metadata["session_id"]
+                        for key in ("session_id", "harness_outcome_code"):
+                            if key in metadata:
+                                record[key] = metadata[key]
 
                     original_rewards = traj.get("original_rewards")
                     if original_rewards is not None:

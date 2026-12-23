@@ -46,11 +46,7 @@ def test_arena_entrypoint_enables_compensation_only_for_supported_training(
     selected = trainer.return_value.__enter__.return_value.train.call_args.kwargs[
         "workflow"
     ]
-    assert selected == (
-        "examples.arena.arena_agent.ArenaBackend"
-        if version == "v1"
-        else "examples.arena.arena_agent.ArenaStreamAgentWorkflow"
-    )
+    assert selected == "examples.arena.arena_agent.ArenaBackend"
     datasets = trainer.call_args.kwargs
     assert isinstance(datasets["train_dataset"], ArenaStreamDataset) == enabled
     assert datasets["valid_dataset"] is rows
@@ -118,7 +114,7 @@ def test_arena_qwen_recipe_uses_stream_feedback_with_filter_disabled(
 
         def train(self, **kwargs):
             assert kwargs["dynamic_filter_fn"] is None
-            assert kwargs["workflow"].endswith(".ArenaBackend") == (version == "v1")
+            assert kwargs["workflow"] == "examples.arena.arena_agent.ArenaBackend"
             if enabled:
                 loader = create_dataloader(self.dataset, 0, 1, config.train_dataset)
                 assert isinstance(loader, ArenaStreamDataLoader)

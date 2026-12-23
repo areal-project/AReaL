@@ -18,6 +18,8 @@ _CAPTURE: ContextVar[Metrics | None] = ContextVar("rollout_metrics", default=Non
 _DENOMINATORS = {
     "reward": "reward_sample_count",
     "accepted": "group_attempt_count",
+    "task_attempt/success": "task_attempt_count",
+    "harness_success": "task_result_count",
 }
 _COUNTERS = {"accepted", "rejected", "filter_rejected"}
 
@@ -26,17 +28,6 @@ def _is_quality_metric(key: str) -> bool:
     return key.startswith(("rollout/", "debug/task/")) and not key.startswith(
         ("rollout/prm_", "rollout/spec_accept_")
     )
-
-
-def capture_counter(key: str, value: float = 1.0) -> None:
-    """Sum a workflow-defined count over consumed tasks, including rejections.
-
-    Carry the reduction with the metric so the controller need not import the
-    workflow or register its metric names. Outside a capture there is no batch.
-    """
-    metrics = _CAPTURE.get()
-    if metrics is not None and _is_quality_metric(key):
-        metrics.setdefault(f"{key}__sum", []).append(value)
 
 
 def capture_scalar(key: str, value: float) -> bool:
@@ -86,13 +77,11 @@ class ConsumedMetrics:
             metrics, self._metrics = self._metrics, {}
         result = {}
         for key, values in metrics.items():
-            if key.endswith("__sum"):
-                result[key.removesuffix("__sum")] = sum(values)
-            elif values:
+            if values:
                 result[key] = sum(values) / len(values)
                 result[f"{key}__count"] = len(values)
         # StatsLogger hides internal __count companions. Publish denominators
-        # explicitly so dashboards can distinguish episodes and groups.
+        # explicitly so dashboards can distinguish episodes, groups and task attempts.
         for key, values in metrics.items():
             for metric in _DENOMINATORS.keys() | _COUNTERS:
                 suffix = f"/{metric}"

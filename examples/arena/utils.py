@@ -205,12 +205,7 @@ class ArenaPPOConfig(PPOConfig):
         },
     )
 
-    @property
-    def workflow(self) -> str:
-        """The v2 inference service still invokes the scalar agent API."""
-        if self.rollout._version == "v2":
-            return "examples.arena.arena_agent.ArenaStreamAgentWorkflow"
-        return "examples.arena.arena_agent.ArenaBackend"
+    workflow = "examples.arena.arena_agent.ArenaBackend"
 
     def __post_init__(self):
         super().__post_init__()

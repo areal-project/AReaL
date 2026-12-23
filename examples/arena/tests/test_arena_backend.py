@@ -32,7 +32,6 @@ def backend(monkeypatch):
     assert isinstance(instance, EnvBackend)
     assert isinstance(instance, ArenaBackend)
     assert instance.name == "arena"
-    assert not hasattr(instance, "run")
     yield instance
     stats_tracker.export_all(reset=True)
 
@@ -43,6 +42,7 @@ async def test_inline_backend_supplies_gateway_credentials_and_exports_metadata(
 ):
     proxy = _FakeProxyClient()
     _patch_proxy_workflow(monkeypatch, proxy)
+    backend.llm_route_mode = "session_gateway"
     engine = object()
     task = {"stream_id": "s", "data_id": "task"}
 
@@ -60,6 +60,8 @@ async def test_inline_backend_supplies_gateway_credentials_and_exports_metadata(
         return 0.75
 
     monkeypatch.setattr(backend, "_run_task", run)
+    episode = AsyncMock(wraps=backend.run_episode)
+    monkeypatch.setattr(backend, "run_episode", episode)
     metadata = Mock(wraps=backend.get_episode_metadata)
     monkeypatch.setattr(backend, "get_episode_metadata", metadata)
     workflow = OpenAIProxyWorkflow(
@@ -71,6 +73,7 @@ async def test_inline_backend_supplies_gateway_credentials_and_exports_metadata(
     )
     monkeypatch.setattr(workflow, "_grant_capacity", AsyncMock())
     result = await workflow.arun_episode(engine, task)
+    episode.assert_not_awaited()
     metadata.assert_called_once_with()
     interaction = result["completion-1"]
     assert interaction.reward == 0.75

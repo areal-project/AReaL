@@ -87,7 +87,7 @@ async def test_arena_completion_feedback_covers_terminal_paths(outcome):
             workflow=None,
             workflow_kwargs={},
             should_accept_fn=None,
-            feedback_loader=loader,
+            on_complete=loader.complete_rollout,
         )
     )
     controller.staleness_manager.on_rollout_enqueued()
@@ -314,7 +314,7 @@ async def test_recovery_preserves_reserved_prompt_across_deadline(tmp_path, outc
             workflow=None,
             workflow_kwargs={CALLBACK_CLOCK: str(tmp_path / "state")},
             should_accept_fn=None,
-            feedback_loader=loader,
+            on_complete=loader.complete_rollout,
         )
     )
     controller.staleness_manager.on_rollout_enqueued()

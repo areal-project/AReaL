@@ -9,7 +9,7 @@ import json
 import os
 import threading
 from concurrent.futures import ProcessPoolExecutor
-from typing import TYPE_CHECKING, Any, Literal, Protocol, runtime_checkable
+from typing import TYPE_CHECKING, Any, Literal
 
 import aiohttp
 import torch
@@ -120,20 +120,6 @@ def _wrap_run(agent: Any, data: dict[str, Any], extra_envs: dict[str, str]):
         )
         return asyncio.run(agent.run_episode(data, proxy))
     return asyncio.run(agent.run(data))
-
-
-@runtime_checkable
-class ProxyFailureResolver(Protocol):
-    """Optional failure outcome that requires evidence available only at session end."""
-
-    def resolve_proxy_status(
-        self,
-        *,
-        context_overflow: bool,
-        invalid_tool_json: bool,
-        model_execution_timeout: bool,
-        interaction_count: int,
-    ) -> EpisodeOutcome: ...
 
 
 class OpenAIProxyWorkflow(RolloutWorkflow):
@@ -250,9 +236,6 @@ class OpenAIProxyWorkflow(RolloutWorkflow):
                     protocol=getattr(self.agent, "protocol", "openai"),
                     http_client=http_client,
                     export_style=self.export_style,
-                    gateway_api_key=gateway_api_key,
-                    session_token=session_token,
-                    worker_runtime=worker_runtime,
                 )
                 return await self.agent.run_episode(data, proxy)
             extra_kwargs = {
@@ -594,15 +577,17 @@ class OpenAIProxyWorkflow(RolloutWorkflow):
                 include=not is_harness_error,
             )
             if is_harness_error:
+                outcome_code = harness_outcome_code or "OTHER"
                 OpenAIProxyWorkflow._record_turn_distribution(
-                    tracker, "num_turns_harness_err", num_turns
+                    tracker,
+                    "num_turns_harness_err",
+                    num_turns,
                 )
-                if harness_outcome_code:
-                    OpenAIProxyWorkflow._record_turn_distribution(
-                        tracker,
-                        f"num_turns_harness_err/{harness_outcome_code}",
-                        num_turns,
-                    )
+                OpenAIProxyWorkflow._record_turn_distribution(
+                    tracker,
+                    f"num_turns_harness_err/{outcome_code}",
+                    num_turns,
+                )
 
     @staticmethod
     async def _assign_rewards(proxy_client, rewards):
@@ -686,6 +671,7 @@ class OpenAIProxyWorkflow(RolloutWorkflow):
                     list(interactions.values()), fallback_to_last=True
                 ),
                 is_harness_error=bool(episode_metadata.get("harness_failed")),
+                harness_outcome_code=episode_metadata.get("harness_outcome_code"),
             )
             return interactions
 
@@ -734,18 +720,6 @@ class OpenAIProxyWorkflow(RolloutWorkflow):
         model_execution_timeout = bool(
             getattr(proxy_client, "model_execution_timeout", False)
         )
-        if (
-            episode_outcome is not None
-            and episode_outcome.status != "ok"
-            and not proxy_client.system_error
-            and isinstance(episode_outcome, ProxyFailureResolver)
-        ):
-            episode_outcome = episode_outcome.resolve_proxy_status(
-                context_overflow=proxy_client.context_overflow,
-                invalid_tool_json=invalid_tool_json,
-                model_execution_timeout=model_execution_timeout,
-                interaction_count=proxy_client.interaction_count,
-            )
         env_error = (
             episode_outcome is not None and episode_outcome.status == "env_error"
         )
@@ -959,10 +933,12 @@ class OpenAIProxyWorkflow(RolloutWorkflow):
             return None
 
         self._set_individual_rollout_reward(interactions)
-        if episode_outcome is None:
-            episode_metadata = await self._get_agent_episode_metadata()
-        else:
-            episode_metadata = dict(episode_outcome.metadata)
+        episode_metadata = await self._get_agent_episode_metadata()
+        # Use only the agent's bounded metric code, never a free-form failure reason.
+        harness_outcome_code = episode_metadata.get("harness_outcome_code")
+        if episode_outcome is not None:
+            for key, value in episode_outcome.metadata.items():
+                episode_metadata.setdefault(key, value)
             episode_metadata.setdefault(
                 "harness_failed", episode_outcome.status != "ok"
             )
@@ -981,13 +957,7 @@ class OpenAIProxyWorkflow(RolloutWorkflow):
             interactions,
             score=score,
             is_harness_error=bool(episode_metadata.get("harness_failed")),
-            # Only use a bounded code explicitly supplied by the backend.
-            # The free-form failure reason is for audit metadata only.
-            harness_outcome_code=(
-                episode_outcome.metadata.get("harness_outcome_code")
-                if episode_outcome is not None
-                else None
-            ),
+            harness_outcome_code=harness_outcome_code,
         )
         self._record_episode_outcome_metrics(episode_outcome)
         self.record_episode_metrics(data, score)

@@ -58,7 +58,6 @@ from areal.infra.utils.exp_metadata import get_metadata_dir
 from areal.infra.utils.inference_targets import write_inference_targets
 from areal.utils import logging, perf_tracer
 from areal.utils.data import cycle_dataloader
-from areal.utils.dataloader import RolloutDataLoader
 from areal.utils.dynamic_import import bind_filter_kwargs, import_from_string
 from areal.utils.network import find_free_ports, format_hostport, gethostip
 from areal.utils.perf_tracer import trace_perf
@@ -178,7 +177,7 @@ class _RemoteRolloutTaskInput:
     reward_normalization_use_std: bool = True
     drop_incomplete_group: bool = False
     should_accept_kwargs: dict[str, Any] | None = None
-    feedback_loader: RolloutDataLoader | None = None
+    on_complete: Callable[[int, bool | None], None] | None = None
 
 
 class RolloutController:
@@ -1447,7 +1446,8 @@ class RolloutController:
                 logger.error("Workflow execution failed: %s", exc, exc_info=True)
                 return None
 
-        if pending_task.feedback_loader is None:
+        on_complete = pending_task.on_complete
+        if on_complete is None:
             return _submit_then_wait
 
         async def _submit_with_feedback() -> WorkflowTaskResult | None:
@@ -1465,9 +1465,7 @@ class RolloutController:
                 # Cancellation releases a reservation without declaring an
                 # unfinished base task rejected. Feedback precedes consumption
                 # so a partial batch can immediately replenish its source.
-                pending_task.feedback_loader.complete_rollout(
-                    pending_task.task_id, accepted
-                )
+                on_complete(pending_task.task_id, accepted)
 
         return _submit_with_feedback
 
@@ -1578,7 +1576,7 @@ class RolloutController:
     @trace_perf("rollout_controller.prepare_batch", category="scheduler")
     def prepare_batch(
         self,
-        dataloader: StatefulDataLoader | RolloutDataLoader,
+        dataloader: StatefulDataLoader,
         workflow: WorkflowLike,
         workflow_kwargs: dict[str, Any] | None = None,
         should_accept_fn: str | None = None,
@@ -1606,9 +1604,13 @@ class RolloutController:
         should_accept_fn = self._resolve_should_accept_fn(
             should_accept_fn, should_accept_kwargs
         )
-        feedback_loader = (
-            dataloader if isinstance(dataloader, RolloutDataLoader) else None
-        )
+        # A draw reserves a row only when the loader also handles completion.
+        next_rollout = on_complete = None
+        if callable(getattr(type(dataloader), "next_rollout", None)) and callable(
+            getattr(type(dataloader), "complete_rollout", None)
+        ):
+            next_rollout = dataloader.next_rollout
+            on_complete = dataloader.complete_rollout
 
         def task_input_generator():
             base_items = (
@@ -1617,8 +1619,8 @@ class RolloutController:
             while True:
                 task_id = self._task_id_generator.next()
                 item = (
-                    feedback_loader.next_rollout(task_id)
-                    if feedback_loader is not None
+                    next_rollout(task_id)
+                    if next_rollout is not None
                     else next(base_items)
                 )
                 try:
@@ -1638,11 +1640,11 @@ class RolloutController:
                         reward_normalization=reward_normalization,
                         reward_normalization_use_std=reward_normalization_use_std,
                         drop_incomplete_group=drop_incomplete_group,
-                        feedback_loader=feedback_loader,
+                        on_complete=on_complete,
                     )
                 except BaseException:
-                    if feedback_loader is not None:
-                        feedback_loader.complete_rollout(task_id, None)
+                    if on_complete is not None:
+                        on_complete(task_id, None)
                     raise
                 yield task
 

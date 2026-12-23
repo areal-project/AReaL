@@ -127,12 +127,11 @@ class DistributedStatsTracker:
                 if reduce_group is not None:
                     self.reduce_groups[full_key] = reduce_group
 
-    def scalar(self, *, reduce_group=None, capture: bool = True, **kwargs):
-        """Record scalars. Use capture=False for immediate operational metrics."""
+    def scalar(self, *, reduce_group=None, **kwargs):
         with self.lock:
             for key, value in kwargs.items():
                 full_key = self._get_full_key(key)
-                if capture and reduce_group is None and capture_scalar(full_key, value):
+                if reduce_group is None and capture_scalar(full_key, value):
                     continue
                 self._set_reduce_type(full_key, ReduceType.SCALAR)
                 self.stats[full_key].append(float(value))

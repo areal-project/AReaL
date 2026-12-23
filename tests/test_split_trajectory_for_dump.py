@@ -124,7 +124,7 @@ class TestComputeOutputVersions:
 
 class TestDumpTrajectory:
     @pytest.mark.asyncio
-    async def test_writes_ordered_sample_metadata_and_promotes_session_id(
+    async def test_writes_ordered_sample_metadata_and_promotes_join_keys(
         self, tmp_path
     ):
         executor = WorkflowExecutor.__new__(WorkflowExecutor)
@@ -147,6 +147,7 @@ class TestDumpTrajectory:
                 "session_id": "268-2",
                 "task_label": "task-b",
                 "status": "FAILED",
+                "harness_outcome_code": "MAX_TURNS",
             },
         ]
 
@@ -164,6 +165,7 @@ class TestDumpTrajectory:
         ]
         assert [record["sample_idx"] for record in records] == [0, 1]
         assert [record["session_id"] for record in records] == ["268-1", "268-2"]
+        assert records[1]["harness_outcome_code"] == "MAX_TURNS"
         assert records[0]["metadata"] == metadata[0]
         assert records[1]["metadata"] == metadata[1]
         assert "metadata" not in traj

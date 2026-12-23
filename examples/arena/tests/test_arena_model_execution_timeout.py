@@ -215,7 +215,10 @@ async def test_timeout_episode_exports_zero_only_with_system_veto_clear(
     monkeypatch.setattr(workflow, "_grant_capacity", AsyncMock())
     try:
         if system_error:
-            assert await workflow.arun_episode(None, {}) is None
+            with pytest.raises(type(error)) as raised:
+                await workflow.arun_episode(None, {})
+            assert raised.value is error
+            assert proxy.last_reward is None
             proxy.export_interactions.assert_not_awaited()
         else:
             result = await workflow.arun_episode(None, {})

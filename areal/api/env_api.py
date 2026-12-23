@@ -27,16 +27,11 @@ class ProxyEndpoint:
     """Per-episode inference endpoint credentials injected by AReaL's proxy."""
 
     base_url: str
-    api_key: str = field(repr=False)
+    api_key: str
     session_id: str
     protocol: ProxyProtocol = "openai"
     http_client: Any = None
     export_style: str | None = None
-    # Inline-only capabilities. The gateway credentials are derived from the
-    # admin secret and never grant access to proxy administration.
-    gateway_api_key: str | None = field(default=None, repr=False)
-    session_token: str | None = field(default=None, repr=False)
-    worker_runtime: Any = field(default=None, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         if not self.base_url:
@@ -73,8 +68,6 @@ class EpisodeOutcome:
         Optional backend-defined scalar metrics reported to stats tracking.
     metadata:
         Optional JSON-serializable metadata attached to exported interactions.
-        When providing ``harness_outcome_code``, use a small, fixed vocabulary
-        because the proxy also reports turn counts per code.
     """
 
     status: EpisodeStatus = "ok"
