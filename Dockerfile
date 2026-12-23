@@ -74,10 +74,6 @@ RUN uv pip install "setuptools>=77.0.3,<80" pybind11 nvidia-mathdx wheel
 # pyproject.toml/uv.lock changes (C++ packages stay cached).
 ##############################################################
 
-# Install torch memory saver (CUDA major must match the torch build)
-RUN TMS_CUDA_MAJOR=13 uv pip install --no-build-isolation --no-cache-dir --force-reinstall \
-    git+https://github.com/fzyzcjy/torch_memory_saver.git
-
 # torch >= 2.14 refuses to compile its headers below C++20, but grouped_gemm,
 # DeepGEMM and causal-conv1d hard-code -std=c++17 in setup.py, which overrides
 # torch's default. Those three steps bump the flag to -std=c++20. DeepGEMM's
@@ -193,6 +189,20 @@ RUN --mount=type=cache,target=/root/.cache/uv \
     --mount=type=bind,source=uv.vllm.lock,target=/tmp/vllm/uv.lock \
     uv sync --active --inexact --no-install-project --no-build-isolation \
        --extra cuda --extra sandbox --group dev --project /tmp/vllm
+
+# Rebuild torch memory saver for CUDA 13 (the CUDA major must match the torch build).
+# This has to run after uv sync: the lockfile pins torch_memory_saver, so uv sync
+# replaces any earlier build with one linked against libcudart.so.12, which this
+# image does not ship. Workers that preload the hook then exit with code 127.
+# The version is read from what uv sync installed, so it follows the lockfile.
+# Use the venv's python explicitly: plain `python` here is the base image's, whose
+# site-packages holds its own copy of torch_memory_saver.
+RUN TMS_VERSION="$($VIRTUAL_ENV/bin/python -c 'from importlib.metadata import version; print(version("torch_memory_saver"))')" \
+    && TMS_CUDA_MAJOR=13 uv pip install --no-build-isolation --no-cache-dir --force-reinstall \
+        --no-deps --no-binary torch_memory_saver "torch_memory_saver==${TMS_VERSION}" \
+    && for hook in "$($VIRTUAL_ENV/bin/python -c 'import sysconfig; print(sysconfig.get_paths()["purelib"])')"/torch_memory_saver_hook_mode_*.so; do \
+        ldd "$hook" | grep -Eq '^[[:space:]]*libcudart\.so\.13 => /' || { echo "$hook does not resolve libcudart.so.13"; exit 1; }; \
+    done
 
 # Misc fixes (apply in builder so the venv is clean when copied)
 RUN uv pip uninstall pynvml
