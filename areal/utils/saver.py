@@ -42,11 +42,14 @@ class Saver:
         experiment_name: str,
         trial_name: str,
         fileroot: str,
+        *,
+        create: bool = True,
     ):
         path = os.path.join(
             f"{fileroot}/checkpoints/{getpass.getuser()}/{experiment_name}/{trial_name}",
         )
-        os.makedirs(path, exist_ok=True)
+        if create:
+            os.makedirs(path, exist_ok=True)
         return path
 
     @staticmethod
@@ -55,12 +58,15 @@ class Saver:
         trial_name: str,
         fileroot: str,
         name: str = "default",
+        *,
+        create: bool = True,
     ):
         path = os.path.join(
-            Saver.get_save_root(experiment_name, trial_name, fileroot),
+            Saver.get_save_root(experiment_name, trial_name, fileroot, create=create),
             name,
         )
-        os.makedirs(path, exist_ok=True)
+        if create:
+            os.makedirs(path, exist_ok=True)
         return path
 
     @staticmethod
@@ -72,12 +78,17 @@ class Saver:
         step: int,
         globalstep: int,
         name: str = "default",
+        *,
+        create: bool = True,
     ):
         path = os.path.join(
-            Saver.get_model_save_root(experiment_name, trial_name, fileroot, name),
+            Saver.get_model_save_root(
+                experiment_name, trial_name, fileroot, name, create=create
+            ),
             f"epoch{epoch}epochstep{step}globalstep{globalstep}",
         )
-        os.makedirs(path, exist_ok=True)
+        if create:
+            os.makedirs(path, exist_ok=True)
         return path
 
     @staticmethod
@@ -143,6 +154,19 @@ class Saver:
             return
         if not self._should_save(step, global_step):
             return
+        # MCore workers must validate a trusted Qwen4 source before any mkdir.
+        # Ray may set the override only in the actor workers' environment.
+        engine_config = getattr(engine, "config", None)
+        megatron = getattr(engine_config, "megatron", None)
+        root_key = "AREAL_QWEN4_HF_WEIGHTS_ROOT"
+        defer_mkdir = getattr(megatron, "bridge_type", None) == "mcore-bridge" and (
+            root_key in os.environ
+            or any(
+                root_key in spec.env_vars
+                or root_key in getattr(spec, "ray_runtime_env", {}).get("env_vars", {})
+                for spec in getattr(engine_config, "scheduling_spec", ())
+            )
+        )
         path = Saver.get_model_save_path(
             self.config.experiment_name,
             self.config.trial_name,
@@ -151,6 +175,7 @@ class Saver:
             step,
             global_step,
             name,
+            create=not defer_mkdir,
         )
 
         if self._should_use_async(engine):
@@ -160,7 +185,6 @@ class Saver:
                 # Megatron's HF exporter needs the source directory to retain
                 # remote model code and patch critical config fields. Infer it
                 # here so every periodic trainer save gets the same behavior.
-                engine_config = getattr(engine, "config", None)
                 configured_model_path = getattr(engine_config, "path", None)
                 if configured_model_path and os.path.isdir(configured_model_path):
                     base_model_path = os.fspath(configured_model_path)

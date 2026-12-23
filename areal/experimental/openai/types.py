@@ -6,6 +6,7 @@ from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any
 
+import numpy as np
 import torch
 from openai.types.chat import ChatCompletion
 from openai.types.responses.response import Response
@@ -158,6 +159,51 @@ class InteractionWithTokenLogpReward:
         return self.messages[parent_len:]
 
     def to_tensor_dict(self) -> dict[str, Any]:
+        result = self._base_tensor_dict()
+        if (
+            self.model_response is not None
+            and self.model_response.routed_experts_start_len is not None
+            and "routed_experts" not in result
+        ):
+            result["routed_experts"] = self._assemble_route_suffixes(
+                result["input_ids"].shape[1]
+            )
+            result["r3_routing_valid"] = torch.ones(1, dtype=torch.bool)
+        return result
+
+    def _assemble_route_suffixes(self, length: int) -> torch.Tensor:
+        """Materialize one leaf, keeping its ancestors in suffix form."""
+        if length < 2 or (self.r3_num_moe_layers, self.r3_topk) != (40, 8):
+            raise ValueError("Qwen4 route suffixes require predictor rows and R3 shape")
+        routes = np.empty(
+            (length, self.r3_num_moe_layers, self.r3_topk), dtype=np.uint8
+        )
+        end = length - 1
+        current: InteractionWithTokenLogpReward | None = self
+        while current is not None:
+            response = current.model_response
+            if response is None or response.input_len + response.output_len != end + 1:
+                raise ValueError("Incomplete Qwen4 route history")
+            start = response.routed_experts_start_len
+            suffix = response.routed_experts
+            if (
+                start is None
+                or not 0 <= start <= end
+                or suffix is None
+                or suffix.dtype != np.uint8
+                or suffix.shape != routes[start:end].shape
+            ):
+                raise ValueError("Inconsistent Qwen4 route suffix")
+            routes[start:end] = suffix
+            end = start
+            current = current.parent
+        if end != 0:
+            raise ValueError("Missing Qwen4 route prefix")
+        # As in _preprocess_one, the final token predicts no sampled action.
+        routes[-1] = routes[-2]
+        return torch.from_numpy(routes).unsqueeze(0)
+
+    def _base_tensor_dict(self) -> dict[str, Any]:
         if self._cache is not None:
             return self._cache
         resp = self.model_response
@@ -188,7 +234,17 @@ class InteractionWithTokenLogpReward:
 
         parent_token_rewards_tensor = None
         if self.chat_template_type == "concat" and self.parent is not None:
-            parent_res = self.parent.to_tensor_dict()
+            # Keep one stack frame per turn. Only a full-route child needs
+            # an inherited compact prefix materialized before concatenation.
+            parent_response = self.parent.model_response
+            if (
+                resp.routed_experts_start_len is None
+                and parent_response is not None
+                and parent_response.routed_experts_start_len is not None
+            ):
+                parent_res = self.parent.to_tensor_dict()
+            else:
+                parent_res = self.parent._base_tensor_dict()
             parent_logprobs = parent_res["logprobs"].squeeze(0).tolist()
             parent_loss_mask = parent_res["loss_mask"].squeeze(0).tolist()
             parent_versions = parent_res["versions"].squeeze(0).tolist()
@@ -306,7 +362,7 @@ class InteractionWithTokenLogpReward:
 
     def _r3_tensor_dict(self, *, seq_len: int) -> dict[str, torch.Tensor] | None:
         resp = self.model_response
-        if resp is None:
+        if resp is None or resp.routed_experts_start_len is not None:
             return None
         if (
             resp.routed_experts is None

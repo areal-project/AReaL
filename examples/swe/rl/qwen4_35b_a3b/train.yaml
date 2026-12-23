@@ -1,0 +1,245 @@
+# Qwen4-35B-A3B Arena SWE, single-node 8-GPU Megatron and SGLang AWEX.
+experiment_name: qwen4-arena-swe
+trial_name: ${oc.env:QWEN4_TRIAL_NAME,r6}
+seed: 1
+enable_offload: false
+total_train_epochs: 100
+tokenizer_path: ${actor.path}
+cluster:
+  n_nodes: 1
+  n_gpus_per_node: 8
+  fileroot: ${oc.env:AREAL_OUTPUT_ROOT}
+  name_resolve:
+    type: nfs
+    nfs_record_root: ${cluster.fileroot}/name_resolve
+  ray_port: 29500
+scheduler:
+  type: ray
+rollout:
+  _version: v1
+  backend: sglang:d8t1
+  experiment_name: ${experiment_name}
+  trial_name: ${trial_name}
+  setup_timeout: 7200.0
+  max_concurrent_rollouts: 64
+  queue_size: null
+  consumer_batch_size: ${train_dataset.batch_size}
+  max_head_offpolicyness: 1
+  enable_rollout_tracing: false
+  scheduling_spec:
+  - task_type: worker
+    port_count: 2
+    gpu: 1
+    mem: 64
+    cmd: python -m areal.infra.rpc.rpc_server
+    env_vars:
+      # Use dev554 route suffixes when router replay is enabled.
+      AREAL_QWEN4_R3_COMPACT: '1'
+      # The forked rollout must use the AWEX memory-saver-compatible allocator.
+      PYTORCH_ALLOC_CONF: expandable_segments:False
+      PYTORCH_CUDA_ALLOC_CONF: expandable_segments:False
+      PLE_CPU_OFFLOAD: '0'
+      AREAL_DISABLE_QWEN4_KV_FP4_QUANT: '1'
+    cpu: 4
+  fileroot: ${cluster.fileroot}
+  tokenizer_path: ${tokenizer_path}
+  dump_to_file: true
+  agent:
+    mode: inline
+    tool_call_parser: qwen4
+    reasoning_parser: qwen4
+    chat_template_type: concat
+    chat_template_kwargs:
+      reasoning_effort: high
+    export_style: concat
+    turn_discount: 1.0
+    admin_api_key: ${oc.env:SWE_RL_ADMIN_API_KEY}
+    message_preprocessors:
+    - examples.swe.preprocessors.MergeSystemMessages
+    - examples.swe.preprocessors.StripAnthropicBillingHeader
+    - examples.swe.preprocessors.StripAllSystemReminders
+    - examples.swe.preprocessors.StripAnthropicCacheFields
+    - examples.swe.preprocessors.NormalizeToolCallArguments
+    engine_max_tokens: 262144
+    session_timeout_seconds: 15600
+  return_routed_experts: false
+  scheduling_strategy:
+    type: colocation
+    target: actor
+    fork: true
+  request_timeout: 20000.0
+gconfig:
+  n_samples: 12
+  min_new_tokens: 0
+  max_new_tokens: 65536
+  greedy: false
+  temperature: 1.0
+  max_tokens: 262144
+  top_p: 1.0
+  top_k: 100000000
+actor:
+  _version: v1
+  backend: megatron:(attn:d8p1t1c1|ffn:d1p1t1e8)
+  experiment_name: ${experiment_name}
+  trial_name: ${trial_name}
+  path: ${oc.env:QWEN4_MODEL_PATH}
+  init_from_scratch: false
+  disable_dropout: true
+  gradient_checkpointing: true
+  dtype: bfloat16
+  weight_update_mode: awex
+  mb_spec:
+    max_tokens_per_mb: 262144
+  optimizer:
+    type: adam
+    lr: 3e-6
+    weight_decay: 0.01
+    beta1: 0.9
+    beta2: 0.999
+    eps: 1e-8
+    lr_scheduler_type: constant
+    gradient_clipping: 1.0
+    warmup_steps_proportion: 0.001
+  eps_clip: 0.20
+  eps_clip_higher: 0.28
+  temperature: ${gconfig.temperature}
+  reward_scaling: 1.0
+  reward_bias: 0.0
+  kl_ctl: 0.0
+  ppo_n_minibatches: 1
+  recompute_logprob: false
+  prox_logp_method: reuse_train_logp
+  min_usable_group_size: 8
+  loss_aggregation: token_mean
+  gae_timestep_unit: turn
+  gae_lambda: areal.trainer.ppo.lambda_fn.vapo_length_adaptive_gae
+  gae_lambda_kwargs:
+    alpha: 1.5
+  use_decoupled_loss: true
+  rejection_sampling:
+    metric: ratio
+    upper: 5.0
+  reward_norm:
+    mean_level: group
+    std_level: null
+    group_size: ${gconfig.n_samples}
+  adv_norm:
+    mean_level: null
+    std_level: null
+  megatron:
+    bridge_type: mcore-bridge
+    freeze_ple_table: true
+    language_model_only: false
+    use_bridge_for_update_weights: false
+    enable_mtp: false
+    enable_chunked_logits: true
+    lm_head_loss_chunk_size: 1024
+    recompute_granularity: full
+    recompute_method: uniform
+    recompute_num_layers: 1
+    moe_token_dispatcher_type: alltoall
+    moe_permute_fusion: true
+    moe_router_dtype: null
+    enable_router_replay: false
+    async_save: false
+  max_new_tokens: ${gconfig.max_new_tokens}
+  scheduling_spec:
+  - task_type: worker
+    port_count: 2
+    gpu: 1
+    mem: 64
+    cmd: python -m areal.infra.rpc.rpc_server
+    env_vars:
+      PYTORCH_ALLOC_CONF: expandable_segments:True
+      PLE_CPU_OFFLOAD: '0'
+      QWEN4_ACTOR_COMPACT_QSA: '1'
+      QWEN4_ACTOR_PACKED_GDN_FLASHQLA: '1'
+      AREAL_DISABLE_QWEN4_KV_FP4_QUANT: '1'
+    cpu: 4
+  use_lora: false
+ref: null
+sglang:
+  model_path: ${actor.path}
+  random_seed: ${seed}
+  skip_tokenizer_init: true
+  enable_memory_saver: true
+  dtype: ${actor.dtype}
+  kv_cache_dtype: bfloat16
+  max_running_requests: 64
+  context_length: 262144
+  mem_fraction_static: 0.8
+  enable_multimodal: true
+  disable_radix_cache: false
+  cuda_graph_max_bs_decode: 64
+  attention_backend: trtllm_mha
+  linear_attn_prefill_backend: flashinfer
+  linear_attn_decode_backend: flashinfer
+  moe_runner_backend: flashinfer_cutlass
+  mamba_ssm_dtype: bfloat16
+  enable_return_routed_experts: false
+  speculative_algorithm: null
+  speculative_draft_model_path: null
+  chunked_prefill_size: 32768
+  max_prefill_tokens: 32768
+train_dataset:
+  batch_size: 32
+  shuffle: true
+  pin_memory: true
+  num_workers: 0
+  path: ''
+  type: rl
+  max_length: 262144
+valid_dataset: null
+should_accept_fn: examples.swe.filter_function.filter_function
+saver:
+  experiment_name: ${experiment_name}
+  trial_name: ${trial_name}
+  fileroot: ${cluster.fileroot}
+  freq_epochs: null
+  freq_steps: 20
+  freq_secs: null
+recover:
+  mode: disabled
+  experiment_name: ${experiment_name}
+  trial_name: ${trial_name}
+  fileroot: ${cluster.fileroot}
+  freq_epochs: null
+  freq_steps: null
+  freq_secs: null
+evaluator:
+  experiment_name: ${experiment_name}
+  trial_name: ${trial_name}
+  fileroot: ${cluster.fileroot}
+  freq_epochs: null
+  freq_steps: null
+  freq_secs: null
+stats_logger:
+  experiment_name: ${experiment_name}
+  trial_name: ${trial_name}
+  fileroot: ${cluster.fileroot}
+  wandb:
+    mode: ${oc.env:WANDB_MODE,online}
+    project: ${experiment_name}
+    name: ${trial_name}
+perf_tracer:
+  experiment_name: ${experiment_name}
+  trial_name: ${trial_name}
+  fileroot: ${cluster.fileroot}
+  enabled: false
+  session_tracer:
+    enabled: false
+econfig:
+  dataset_source: arena
+  arena_base_url: ${oc.env:ARENA_OPENAPI_BASE}
+  arena_llm_route_mode: gateway
+  arena_task_envs:
+    DSH_LLM_REQUEST_TIMEOUT_SECONDS: '7200'
+  arena_streams:
+  - name: swe
+    stream_id: ${oc.env:ARENA_STREAM_ID}
+  arena_result_dump_dir: ${cluster.fileroot}/arena-results
+  arena_recovery_root: ${oc.env:AREAL_LOCAL_RECOVERY_ROOT}
+  timeout: 15000.0
+  arena_request_timeout: 180.0
+  arena_registration_timeout: 180.0
+post_exit_hook: ''

@@ -1,0 +1,13 @@
+--- a/megatron/core/transformer/moe/token_dispatcher.py
++++ b/megatron/core/transformer/moe/token_dispatcher.py
+@@ -633,7 +633,9 @@
+         """
+         # Preprocess: Get the metadata for communication, permutation and computation operations.
+         self.hidden_shape = hidden_states.shape
+-        self.probs = probs
++        # The field supplies dtype metadata only. The local probs remains
++        # differentiable for dispatch and must not be pinned by the dispatcher.
++        self.probs = probs.detach()
+         self.routing_map = routing_map
+         assert probs.dim() == 2, "Expected 2D tensor for probs"
+         assert routing_map.dim() == 2, "Expected 2D tensor for token2expert mask"

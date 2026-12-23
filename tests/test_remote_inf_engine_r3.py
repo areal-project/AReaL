@@ -152,3 +152,88 @@ async def test_agenerate_r3_resubmit_shorter_routing_raises(monkeypatch):
 
     with pytest.raises(RuntimeError, match="shorter than the previously accumulated"):
         await _make_engine().agenerate(_make_request())
+
+
+@pytest.mark.asyncio
+async def test_qwen4_route_suffix_resume_keeps_sampled_rows(monkeypatch):
+    # A queued abort precedes an interrupted decode. The resumed prefill
+    # recomputes older routes with different weights.
+    rows = np.arange(3 * 320, dtype=np.int32).reshape(3, 40, 8) % 256
+    replies = iter(
+        [
+            _make_sglang_response(
+                [],
+                "abort",
+                routed_experts=np.array([]),
+                prompt_tokens=3,
+                completion_tokens=0,
+            ),
+            _make_sglang_response(
+                [(-0.1, 100), (-0.2, 101)],
+                "abort",
+                routed_experts=rows[:2],
+                prompt_tokens=3,
+                completion_tokens=2,
+            ),
+            _make_sglang_response(
+                [(-0.3, 200)],
+                routed_experts=(rows + 1) % 256,
+                prompt_tokens=5,
+                completion_tokens=1,
+            ),
+        ]
+    )
+
+    async def get_session():
+        return object()
+
+    async def generate(**kwargs):
+        assert kwargs["payload"]["routed_experts_start_len"] == 2
+        return next(replies)
+
+    monkeypatch.setattr(
+        remote_inf_engine.workflow_context, "get_aiohttp_session", get_session
+    )
+    monkeypatch.setattr(remote_inf_engine, "arequest_with_retry", generate)
+    request = _make_request()
+    request.routed_experts_start_len = 2
+    response = await _make_engine().agenerate(request)
+    assert response.output_tokens == [100, 101, 200]
+    assert response.routed_experts_start_len == 2
+    assert response.routed_experts.dtype == np.uint8
+    rows[2] = (rows[2] + 1) % 256
+    np.testing.assert_array_equal(response.routed_experts, rows)
+
+
+@pytest.mark.parametrize("bad_id", [-1, 256, 1])
+def test_qwen4_route_suffix_rejects_overflow_or_duplicates(bad_id):
+    rows = np.arange(320, dtype=np.int32).reshape(1, 40, 8) % 256
+    rows[0, 0, 0] = bad_id
+    response = _make_sglang_response(
+        [(-0.3, 4)], routed_experts=rows, prompt_tokens=3, completion_tokens=1
+    )
+    with pytest.raises(ValueError, match="expert IDs"):
+        SGLangBackend().parse_generation_response(response, routed_experts_start_len=2)
+
+
+def test_qwen4_routing_window_is_local_to_each_http_request():
+    backend = SGLangBackend()
+    req = _make_request()
+    req.metadata["return_routed_experts"] = True
+    req.routed_experts_start_len = 2
+    child = backend.build_generation_request(req, with_lora=False, version=0)
+    req.routed_experts_start_len = 0
+    root = backend.build_generation_request(req, with_lora=False, version=0)
+    rows = np.arange(320, dtype=np.int32).reshape(1, 40, 8) % 256
+    result = _make_sglang_response(
+        [(-0.1, 5)], routed_experts=rows, prompt_tokens=3, completion_tokens=1
+    )
+    np.testing.assert_array_equal(child.response_parser(result).routed_experts, rows)
+    with pytest.raises(ValueError, match="reshaped|40 layers"):
+        root.response_parser(result)
+    with pytest.raises(ValueError, match="Missing Qwen4 R3 routes"):
+        child.response_parser(_make_sglang_response([(-0.1, 5)], "abort"))
+    req.metadata.clear()
+    plain = backend.build_generation_request(req, with_lora=False, version=0)
+    assert "routed_experts_start_len" not in plain.payload
+    assert plain.response_parser is None

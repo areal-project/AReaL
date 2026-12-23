@@ -5,6 +5,7 @@ import math
 import os
 import subprocess
 import uuid
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Literal, Optional
 
@@ -45,8 +46,12 @@ class ModelRequest:
     # Native video inputs for SGLang, optionally accompanied by image_data.
     video_data: list[str | dict[str, Any]] | None = None
 
+    # For concat replay, capture only new rows after the inherited prefix.
+    routed_experts_start_len: int | None = None
+
     def copy(self):
         return ModelRequest(
+            routed_experts_start_len=self.routed_experts_start_len,
             rid=self.rid,
             input_ids=self.input_ids.copy(),
             gconfig=self.gconfig.new(),
@@ -89,6 +94,8 @@ class ModelResponse:
     sampler_head_ids: list[list[int]] | None = None
     sampler_head_logprobs: list[list[float]] | None = None
     input_videos: list[str | dict[str, Any]] | None = None
+    # First row of a compact route suffix. None denotes ordinary full routing.
+    routed_experts_start_len: int | None = None
 
     @property
     def input_len(self) -> int:
@@ -323,6 +330,8 @@ class HttpRequest:
     # When True, failures are logged and ignored instead of raised. Used for
     # cleanup requests (e.g. unloading a stale LoRA adapter that may be gone).
     best_effort: bool = False
+    # A backend may need request-local context that the server does not echo.
+    response_parser: Callable[[dict[str, Any]], "HttpGenerationResult"] | None = None
 
 
 @dataclass

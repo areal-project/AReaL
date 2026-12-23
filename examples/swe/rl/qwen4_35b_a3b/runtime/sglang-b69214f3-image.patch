@@ -1,0 +1,57 @@
+diff --git a/python/sglang/srt/multimodal/processors/qwen_vl.py b/python/sglang/srt/multimodal/processors/qwen_vl.py
+--- a/python/sglang/srt/multimodal/processors/qwen_vl.py
++++ b/python/sglang/srt/multimodal/processors/qwen_vl.py
+@@ -988,6 +988,39 @@
+             mrope_position_delta,
+         )
+
++    def _tokens_for_prompt(self, input_text, image_data, *, video_data=None, audio_data=None):
++        # AReaL sends compact Qwen4 token IDs. If the native image triplets
++        # already account for every image, an HTML/SVG <image> is plain text.
++        # Keep legacy and mixed placeholder support for other requests.
++        if (
++            not self._hf_processor_takes_input_ids
++            or not isinstance(input_text, list)
++            or not image_data
++            or video_data
++            or audio_data
++            or any(not isinstance(item, (str, bytes)) for item in image_data)
++            or input_text.count(self.IM_TOKEN_ID) != len(image_data)
++        ):
++            return self.mm_tokens
++        start = 0
++        for _ in image_data:
++            pos = input_text.index(self.IM_TOKEN_ID, start)
++            if (
++                pos == 0
++                or pos + 1 >= len(input_text)
++                or input_text[pos - 1] != self.IM_START_TOKEN_ID
++                or input_text[pos + 1] != self.IM_END_TOKEN_ID
++            ):
++                return self.mm_tokens
++            start = pos + 1
++        # combined_regex is cached on the dataclass. Keep the original intact
++        # for concurrent string requests and rebuild only the request-local copy.
++        return replace(
++            self.mm_tokens,
++            image_token_regex=re.compile(re.escape(self.mm_tokens.image_token)),
++            combined_regex=None,
++        )
++
+     async def _process_mm_data_uncached(
+         self,
+         image_data: List[Union[str, bytes]],
+@@ -1002,7 +1035,12 @@
+             image_data=image_data,
+             video_data=request_obj.video_data,
+             audio_data=request_obj.audio_data,
+-            multimodal_tokens=self.mm_tokens,
++            multimodal_tokens=self._tokens_for_prompt(
++                input_text,
++                image_data,
++                video_data=request_obj.video_data,
++                audio_data=request_obj.audio_data,
++            ),
+         )
+         load_time = time.perf_counter()
+         rid = getattr(request_obj, "rid", "anonymous_rid")

@@ -100,6 +100,15 @@ class SWEEnvConfig:
             )
         },
     )
+    arena_recovery_root: str = field(
+        default="",
+        metadata={
+            "help": (
+                "Parent of the temporary Arena recovery directory. All rollout "
+                "workers must see the same filesystem. Empty uses cluster.fileroot."
+            )
+        },
+    )
     arena_result_dump_max_bytes: int = field(
         default=1_000_000,
         metadata={

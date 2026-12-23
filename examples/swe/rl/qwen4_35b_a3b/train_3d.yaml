@@ -1,0 +1,94 @@
+# Two pinned Arena 3D streams on one eight-GPU node.
+defaults:
+  - train_d2t4
+  - _self_
+
+experiment_name: qwen4-3d-d2t4
+trial_name: ${oc.env:QWEN4_TRIAL_NAME}
+seed: 42
+total_train_steps: 100
+
+train_dataset:
+  batch_size: 32
+
+rollout:
+  max_concurrent_rollouts: 1500
+  queue_size: 256
+  return_routed_experts: true
+  request_retries: 0
+  serialize_group_samples: false
+  backend_routing:
+    capacity: 64
+
+gconfig:
+  top_k: 1000000
+  reward_normalization: true
+  reward_normalization_use_std: true
+
+actor:
+  optimizer:
+    beta2: 0.95
+    warmup_steps: 2
+  mb_spec:
+    n_mbs: 128
+    n_mbs_divisor: 8
+  megatron:
+    enable_router_replay: true
+  token_rewards_as_adv: true
+  reward_norm: null
+  rejection_sampling:
+    lower: 0.5
+  # Hydra replaces lists, so retain the full D2T4 worker specification.
+  scheduling_spec:
+  - task_type: worker
+    port_count: 2
+    gpu: 1
+    mem: 64
+    cpu: 4
+    cmd: python -m areal.infra.rpc.rpc_server
+    env_vars:
+      PYTORCH_ALLOC_CONF: expandable_segments:True
+      PLE_CPU_OFFLOAD: '0'
+      QWEN4_ACTOR_COMPACT_QSA: '1'
+      QWEN4_ACTOR_PACKED_GDN_FLASHQLA: '1'
+      QWEN4_ACTOR_CUDNN_QSA: '1'
+      AREAL_DISABLE_QWEN4_KV_FP4_QUANT: '1'
+      AREAL_QWEN4_HF_WEIGHTS_ROOT: ${oc.env:AREAL_QWEN4_HF_WEIGHTS_ROOT}
+
+sglang:
+  enable_return_routed_experts: true
+  mm_process_config:
+    image:
+      min_pixels: 65536
+      max_pixels: 1048576
+  limit_mm_data_per_request:
+    image: 64
+    video: 1
+    audio: 5
+
+saver:
+  freq_steps: 5
+
+recover:
+  mode: auto
+  freq_secs: 7200
+
+econfig:
+  arena_streams:
+  - name: storybook
+    stream_id: ${oc.env:ARENA_STORYBOOK_STREAM}
+    sampling_weight: 1.0
+    harness: ${oc.env:ARENA_3D_HARNESS}
+    llm_protocol: chat_completions
+    reward_mapping_file: ${oc.env:ARENA_STORYBOOK_REWARDS}
+    dataset_snapshot_file: ${oc.env:ARENA_STORYBOOK_SNAPSHOT}
+  - name: modeling
+    stream_id: ${oc.env:ARENA_MODELING_STREAM}
+    sampling_weight: 1.0
+    harness: ${oc.env:ARENA_3D_HARNESS}
+    llm_protocol: chat_completions
+    reward_mapping_file: ${oc.env:ARENA_MODELING_REWARDS}
+    dataset_snapshot_file: ${oc.env:ARENA_MODELING_SNAPSHOT}
+  arena_result_dump_dir: ${cluster.fileroot}/logs/${experiment_name}/${trial_name}/arena-results
+  arena_request_retries: 1
+  arena_poll_interval: 5.0
