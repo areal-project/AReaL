@@ -215,9 +215,11 @@ tokens still pass through attention, vision fusion and MoE. The loss uses the or
 token counts. Only the selected positions contribute to
 `sft/supervised_vocab_{min,max,mean,norm}_logits`, reduced over the TP vocabulary
 shards. Leave this option disabled for the existing all-token `sft/vocab_*` diagnostics.
-Evaluation uses the full output projection. Both training paths preserve entropy
-gradients through row restoration when `actor.megatron.entropy_requires_grad` is true.
-The built-in SFT loss only logs entropy.
+Dense training and evaluation now reduce the same four statistics across TP shards over
+all tokens. Their token population differs from the supervised metrics, and older dense
+runs reported shard-local values. Evaluation uses the full output projection. Both
+training paths preserve entropy gradients through row restoration when
+`actor.megatron.entropy_requires_grad` is true. The built-in SFT loss only logs entropy.
 
 This option requires Ling mbridge packed SFT and sequence parallelism for TP > 1. Keep
 MTP, score centering, tree training and `lm_head_loss_chunk_size` disabled. It is
@@ -254,8 +256,10 @@ following keys into the existing `actor.scheduling_spec[0].env_vars`. Keep the o
 worker settings. Each worker reads these options once before model construction and logs
 the resolved settings under `Packed Ling SFT`. The FLA adapters are active during warmup
 and each synchronous training schedule. They restore the original kernels on exit and
-reuse the same tuner across steps in that worker. No persistent or cross-job kernel
-cache is required.
+reuse the same tuner across steps in that worker. Concurrent packed Ling schedules in
+one Python process are rejected if any of them needs a module-level FLA patch. Use
+separate worker processes in that case. No persistent or cross-job kernel cache is
+required.
 
 ```yaml
 AREAL_LING_L2NORM_REUSE: "1"
@@ -312,7 +316,9 @@ The fitter averages normalized routing counts and swaps up to sixteen pairs per 
 this example. It writes only changed slots, with zero-based layer, logical expert,
 original EP rank and local slot, then destination EP rank and local slot. Set
 `train_dataset.dataset_kwargs.expert_placement` to the resulting shared CSV path.
-Omitting it keeps native dispatch. The trainer reads the file once at initialization.
+Omitting it keeps native dispatch. The controller reads the file once at initialization.
+In SPMD mode, rank 0 reads it and broadcasts the snapshot or the read error over the
+actor CPU group.
 
 This path requires grouped experts in packed Ling mbridge SFT without MTP or tree
 training. Grouped Top-K, router bias, z-loss, W&B tables and HF keys retain logical
@@ -341,11 +347,16 @@ exceeds one, and gradient reduction and parameter gathering overlap disabled. Lo
 `Sharding packed Ling images` in the worker log. Other layouts use replicated vision
 features within TP. Video and unpacked inputs retain the full-row path.
 
-A rank can receive a final microbatch with no images. When either visual module is
-trainable under native DDP, the worker disables gradient reduction and parameter
-gathering overlap before constructing DDP and logs the change. This keeps all PP stages
-on the same communication schedule. Freezing both modules preserves the configured
-overlap settings.
+A rank can receive a final microbatch with no images. If either visual module is
+trainable, the worker disables parameter gathering overlap before constructing native
+DDP. It preserves the original gradient bucket layout during construction, then disables
+gradient reduction overlap before the first backward pass. Freezing both modules
+preserves the configured overlap settings.
+
+For distributed Adam recovery, keep the original bucket size and overlap settings. MCore
+checks the unpadded element count of each bucket. If a checkpoint came from a run that
+disabled overlap before building DDP, keep gradient overlap off for that checkpoint to
+reproduce its single-bucket layout.
 
 To prepare the Arrow directory separately, run the converter before training.
 
@@ -559,12 +570,13 @@ export(
 
 ## Export a Megatron distributed checkpoint to Hugging Face
 
-Run [the CPU converter](convert_ling32_dcp_to_hf.py) in the AReaL environment with a
-trusted checkpoint. The converter shares the expert layout reader with training. PyTorch
-unpickles DCP metadata. Set `DCP` to the directory containing `.metadata` and the
-distributed shards (typically `payloads/default` in an AReaL checkpoint generation). Set
-`BASE` to the matching local HF model directory with its safetensors index, shards,
-tokenizer, processor, and model code. Choose a new directory for `OUT`.
+Run [the CPU converter](convert_ling32_dcp_to_hf.py) on a trusted checkpoint. The
+standalone script reads both native and rearranged expert layouts with PyTorch and
+safetensors, without importing AReaL. PyTorch unpickles DCP metadata. Set `DCP` to the
+directory containing `.metadata` and the distributed shards (typically
+`payloads/default` in an AReaL checkpoint generation). Set `BASE` to the matching local
+HF model directory with its safetensors index, shards, tokenizer, processor, and model
+code. Choose a new directory for `OUT`.
 
 ```bash
 args=(--dcp_path "$DCP" --hf_config_path "$BASE" --output_path "$OUT"

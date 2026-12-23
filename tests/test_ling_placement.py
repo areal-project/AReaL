@@ -132,11 +132,22 @@ def _check_placement_on_two_ranks(rank, url, path, meta):
     import torch.distributed as dist
 
     from areal.engine.megatron_utils.checkpointer import _run_checkpoint_action
+    from areal.trainer.sft_trainer import _placement_snapshot
 
     dist.init_process_group(
         "gloo", rank=rank, world_size=2, init_method=url, timeout=timedelta(seconds=45)
     )
     try:
+        group = dist.group.WORLD
+        csv_path = str(path) + ".csv"
+        # A stale or inaccessible file on a peer must not change its mapping.
+        assert (
+            _placement_snapshot(csv_path if rank == 0 else "missing.csv", group)
+            == _HEADER + _MOVES
+        )
+        assert _placement_snapshot(None, group) is None
+        with pytest.raises(ValueError, match="Cannot read expert placement"):
+            _placement_snapshot(csv_path + ".missing" if rank == 0 else csv_path, group)
 
         def check(expected):
             assert rank == 0
@@ -156,6 +167,7 @@ def test_placement_failure_reaches_every_rank(tmp_path):
     if not torch.distributed.is_gloo_available():
         pytest.skip("Requires Gloo")
     path = tmp_path / "checkpoint"
+    (tmp_path / "checkpoint.csv").write_text(_HEADER + _MOVES)
     meta = _placement().checkpoint(tp=2, cp=1, pp=1, etp=1)
     payload = io.BytesIO()
     torch.save([meta], payload)

@@ -44,6 +44,75 @@ def test_packed_vision_overlap_requires_frozen_parameters(tower, projection):
     assert packed_vision_ddp_config(config) is config
 
 
+@pytest.mark.parametrize("overlap_step", [False, True])
+def test_packed_vision_preserves_mcore_adam_buckets_before_sync(
+    monkeypatch, overlap_step
+):
+    """Build the original optimizer layout, then stop relying on vision hooks."""
+    from types import SimpleNamespace
+
+    pytest.importorskip("megatron.core")
+    from megatron.core import parallel_state as mpu
+    from megatron.core.distributed import DistributedDataParallel as DDP
+    from megatron.core.distributed.distributed_data_parallel_config import (
+        DistributedDataParallelConfig,
+    )
+    from megatron.core.optimizer.distrib_optimizer import DistributedOptimizer
+
+    from areal.api.cli_args import MegatronEngineConfig
+    from areal.models.mcore.ling_sft import LingPackedSFT
+
+    config = MegatronEngineConfig(
+        bridge_type="mbridge", freeze_vision_model=True, freeze_vision_projection=False
+    )
+    config.ddp.bucket_size = 128
+    config.ddp.overlap_grad_reduce = config.ddp.overlap_param_gather = True
+    config.overlap_param_gather_with_optimizer_step = overlap_step
+    runtime = LingPackedSFT()
+    build = runtime.configure(
+        SimpleNamespace(supervised_lm_head=False, expert_placement_csv=None),
+        SimpleNamespace(megatron=config, is_critic=False),
+        None,
+        None,
+    )
+    params = [torch.nn.Parameter(torch.zeros(128)) for _ in range(4)]
+
+    def layout(bucket_size):
+        result = DistributedOptimizer.compute_full_param_layout(
+            params, bucket_size, 2, ddp
+        )
+        return [part.per_bucket_numel_unpadded for part in result.layouts.values()]
+
+    ddp = DistributedDataParallelConfig(
+        use_distributed_optimizer=True,
+        overlap_grad_reduce=build.ddp.overlap_grad_reduce,
+        bucket_size=build.ddp.bucket_size,
+    )
+    saved = layout(None if overlap_step else config.ddp.bucket_size)
+    actual = layout(ddp.bucket_size if ddp.overlap_grad_reduce else None)
+    assert actual == saved
+    assert len(saved[0]) == (1 if overlap_step else 4)
+
+    model = DDP.__new__(DDP)
+    torch.nn.Module.__init__(model)
+    model.ddp_config = ddp
+    model.bucket_groups = [SimpleNamespace(ddp_config=ddp)]
+    model.expert_parallel_bucket_groups = [SimpleNamespace(ddp_config=ddp)]
+    monkeypatch.setattr(mpu, "is_pipeline_first_stage", lambda: False)
+    runtime.setup_vision(model, (), build)
+    assert not build.ddp.overlap_grad_reduce and not ddp.overlap_grad_reduce
+    assert not build.ddp.overlap_param_gather
+    assert config.ddp.overlap_grad_reduce and config.ddp.overlap_param_gather
+    # One real backward hook. Skipped visual parameters never fire theirs.
+    param = params[0]
+    param.main_grad = torch.zeros_like(param)
+    param.grad = torch.ones_like(param)
+    param.grad_added_to_main_grad = False
+    model.param_to_bucket_group = {param: model.bucket_groups[0]}
+    model._make_backward_post_hook(param)()
+    torch.testing.assert_close(param.main_grad, torch.ones_like(param), rtol=0, atol=0)
+
+
 def test_vision_reuses_all_pixels_and_reorders_local_vectors():
     pixels = torch.arange(16, dtype=torch.float32).view(16, 1)
     grid = torch.tensor([[1, 2, 4], [1, 2, 4]])

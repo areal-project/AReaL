@@ -93,6 +93,34 @@ def test_legacy_l2norm_canonicalizes_only_unused_nb_in_both_directions():
     assert (mod.l2norm_fwd_kernel, mod.l2norm_bwd_kernel) == original
 
 
+def test_overlapping_fla_workers_never_restore_foreign_kernels():
+    """An incompatible schedule fails before it sees another trainer's patches."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    target = SimpleNamespace(kernel="original")
+
+    def run(kernel):
+        with compat.use_kernels([(target, "kernel", kernel)] if kernel else []):
+            return target.kernel
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        with compat.use_kernels([(target, "kernel", "first")]):
+            for kernel in ("second", None):
+                with pytest.raises(RuntimeError, match="Concurrent"):
+                    pool.submit(run, kernel).result(timeout=5)
+            with pytest.raises(RuntimeError, match="Concurrent"):
+                compat.kernel_updates(
+                    reuse=True, prune=False, device=torch.device("cpu")
+                )
+            assert target.kernel == "first"
+        with compat.use_kernels([]):
+            assert pool.submit(run, None).result(timeout=5) == "original"
+            with pytest.raises(RuntimeError, match="Concurrent"):
+                pool.submit(run, "second").result(timeout=5)
+        assert pool.submit(run, "second").result(timeout=5) == "second"
+    assert target.kernel == "original"
+
+
 def test_l2norm_does_not_replace_new_or_unrecognized_kernels():
     old = _Kernel(_legacy)
     mod = SimpleNamespace(l2norm_fwd_kernel=old, l2norm_bwd_kernel=_Kernel(_changed))

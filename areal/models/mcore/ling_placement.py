@@ -108,20 +108,24 @@ class _PlacementReader(dcp.FileSystemReader):
 def read_checkpoint_placement(reader: dcp.FileSystemReader) -> dict | None:
     """Decode the optional ShardedObject identically on resume and CPU export."""
     key = "ling_expert_placement/shard_0_1"
-    stored = None
-    keys = reader.read_metadata().state_dict_metadata
-    if key not in keys and any(k.startswith("ling_expert_placement") for k in keys):
+    keys = [
+        k
+        for k in reader.read_metadata().state_dict_metadata
+        if k.startswith("ling_expert_placement")
+    ]
+    if not keys:
+        return None
+    if keys != [key]:
         raise ValueError("Unknown Ling expert placement format")
-    if key in keys:
-        state = {key: io.BytesIO()}
-        dcp.load(state, storage_reader=reader, no_dist=True)
-        value = state[key]
-        if isinstance(value, io.BytesIO):
-            value.seek(0)
-            value = torch.load(value, weights_only=True)
-        (stored,) = value
-        if not isinstance(stored, dict):
-            raise ValueError("Malformed Ling expert placement in checkpoint")
+    state = {key: io.BytesIO()}
+    dcp.load(state, storage_reader=reader, no_dist=True)
+    value = state[key]
+    if isinstance(value, io.BytesIO):
+        value.seek(0)
+        value = torch.load(value, weights_only=True)
+    (stored,) = value
+    if not isinstance(stored, dict):
+        raise ValueError("Malformed Ling expert placement in checkpoint")
     return stored
 
 

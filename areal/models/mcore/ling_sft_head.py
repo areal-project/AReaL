@@ -16,11 +16,40 @@ from areal.models.mcore.vocab_parallel_head import ChunkedLMHeadOutput
 from areal.utils.data import MicroBatchItem
 
 
+@torch.no_grad()
+def reduce_vocab_stats(
+    minimum: torch.Tensor, maximum: torch.Tensor, mean: torch.Tensor, norm: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Combine equal-width TP vocabulary shards without gathering logits."""
+    tp = mpu.get_tensor_model_parallel_world_size()
+    if tp > 1:
+        tp_group = mpu.get_tensor_model_parallel_group()
+        bounds = torch.stack((-minimum, maximum))
+        moments = torch.stack((mean, norm.square()))
+        dist.all_reduce(bounds, op=dist.ReduceOp.MAX, group=tp_group)
+        dist.all_reduce(moments, op=dist.ReduceOp.SUM, group=tp_group)
+        minimum, maximum = -bounds[0], bounds[1]
+        mean, norm = moments[0] / tp, moments[1].sqrt()
+    return minimum, maximum, mean, norm
+
+
+def dense_vocab_output(output: ChunkedLMHeadOutput) -> ChunkedLMHeadOutput:
+    return ChunkedLMHeadOutput(
+        output.logprobs, output.entropy, *reduce_vocab_stats(*output[2:])
+    )
+
+
+def _unpack_rows(logp: torch.Tensor, stats: torch.Tensor) -> tuple[torch.Tensor, ...]:
+    # Stacking entropy with diagnostics must not mark metrics as differentiable.
+    return (logp, stats[:, 0], *stats.detach()[:, 1:].unbind(1))
+
+
 class DenseRows(NamedTuple):
     labels: torch.Tensor
     indices: torch.Tensor | None
 
     def restore(self, output: ChunkedLMHeadOutput) -> ChunkedLMHeadOutput:
+        output = dense_vocab_output(output)
         return ChunkedLMHeadOutput(*restore_dense_rows(self, *output))
 
     @property
@@ -75,9 +104,8 @@ def restore_dense_rows(
     if plan.indices is None:
         return (logp, *diagnostics)
     logp, stats = _gather_rows(logp, *diagnostics)
-    return (
-        logp.index_select(0, plan.indices),
-        *stats.index_select(0, plan.indices).unbind(1),
+    return _unpack_rows(
+        logp.index_select(0, plan.indices), stats.index_select(0, plan.indices)
     )
 
 
@@ -201,15 +229,7 @@ def restore_supervised_rows(
     norm: torch.Tensor,
 ) -> tuple[torch.Tensor, ...]:
     """Restore token scalars in the original pack. No vocabulary-sized gather."""
-    tp = mpu.get_tensor_model_parallel_world_size()
-    if tp > 1:
-        tp_group = mpu.get_tensor_model_parallel_group()
-        bounds = torch.stack((-minimum, maximum))
-        moments = torch.stack((mean, norm.square()))
-        dist.all_reduce(bounds, op=dist.ReduceOp.MAX, group=tp_group)
-        dist.all_reduce(moments, op=dist.ReduceOp.SUM, group=tp_group)
-        minimum, maximum = -bounds[0], bounds[1]
-        mean, norm = moments[0] / tp, moments[1].sqrt()
+    minimum, maximum, mean, norm = reduce_vocab_stats(minimum, maximum, mean, norm)
     logp, stats = _gather_rows(logp, entropy, minimum, maximum, mean, norm)
     idx = plan.original_indices
     full_logp = logp.new_zeros(plan.original_size).index_copy(
@@ -218,4 +238,4 @@ def restore_supervised_rows(
     full_stats = stats.new_zeros((plan.original_size, 5)).index_copy_(
         0, idx, stats[: idx.numel()]
     )
-    return (full_logp, *full_stats.unbind(1))
+    return _unpack_rows(full_logp, full_stats)
