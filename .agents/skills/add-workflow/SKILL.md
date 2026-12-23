@@ -1,164 +1,33 @@
 ---
 name: add-workflow
-description: Guide for adding a new RolloutWorkflow to AReaL. Use when user wants to create a new workflow.
+description: Implement or extend an AReaL rollout workflow, including trajectory export and trainer wiring.
 ---
 
-# Add Workflow
+# Add a rollout workflow
 
-Add a new RolloutWorkflow implementation to AReaL.
-
-## When to Use
-
-This skill is triggered when:
-
-- User asks "how do I add a workflow?"
-- User wants to create a new RolloutWorkflow
-- User mentions implementing a custom rollout
-
-## Prerequisites
-
-Before starting, ensure you understand:
-
-- The workflow's purpose and requirements
-- Input/output data format
-- Reward function to use
-
-## Step-by-Step Guide
-
-### Step 1: Create Workflow File
-
-Create `areal/workflow/<name>.py`:
-
-```python
-import uuid
-from typing import Any, Callable
-
-import torch
-
-from areal.api.cli_args import GenerationHyperparameters
-from areal.api.engine_api import InferenceEngine
-from areal.api.io_struct import ModelRequest, ModelResponse
-from areal.api.reward_api import AsyncRewardWrapper
-from areal.api.workflow_api import RolloutWorkflow
-from areal.utils import logging
-
-logger = logging.getLogger("MyWorkflow")
-
-
-class MyWorkflow(RolloutWorkflow):
-    """Description of your workflow."""
-
-    def __init__(
-        self,
-        gconfig: GenerationHyperparameters,
-        tokenizer,
-        reward_fn: Callable,
-    ):
-        self.gconfig = gconfig.new_with_stop_and_pad_token_ids(tokenizer)
-        self.tokenizer = tokenizer
-        self.async_reward_fn = AsyncRewardWrapper(reward_fn)
-
-    async def arun_episode(
-        self,
-        engine: InferenceEngine,
-        data: dict[str, Any],
-    ) -> dict[str, Any] | None | dict[str, InteractionWithTokenLogpReward]:
-        """Run a single episode. MUST be async and non-blocking."""
-
-        # 1. Prepare input_ids from data
-        input_ids = self.tokenizer.apply_chat_template(
-            data["messages"],
-            tokenize=True,
-            add_generation_prompt=True,
-        )
-
-        # 2. Build ModelRequest
-        req = ModelRequest(
-            rid=uuid.uuid4().hex,
-            input_ids=list(input_ids),
-            gconfig=self.gconfig.new(n_samples=1),
-            tokenizer=self.tokenizer,
-        )
-
-        # 3. Generate completion (async)
-        resp: ModelResponse = await engine.agenerate(req)
-
-        # 4. Compute reward (async)
-        prompt_str = self.tokenizer.decode(input_ids)
-        completion_str = self.tokenizer.decode(resp.output_tokens)
-        reward = await self.async_reward_fn(
-            prompt_str,
-            completion_str,
-            resp.input_tokens,
-            resp.output_tokens,
-            **data,
-        )
-
-        # 5. Return results in expected format
-        return {
-            "input_ids": torch.tensor(resp.input_tokens),
-            "output_ids": torch.tensor(resp.output_tokens),
-            "reward": torch.tensor(reward),
-        }
-```
-
-### Step 2: Register in __init__.py
-
-Add to `areal/workflow/__init__.py`:
-
-```python
-from areal.workflow.<name> import MyWorkflow
-
-__all__ = [
-    # ... existing exports
-    "MyWorkflow",
-]
-```
-
-### Step 3: Update Entry Script
-
-Update your training script to use the new workflow:
-
-```python
-trainer.train(
-    workflow="areal.workflow.<name>.MyWorkflow",
-    # ... other args
-)
-```
-
-### Step 4: Add Tests
-
-Create `tests/test_<name>_workflow.py`:
-
-```python
-import pytest
-from areal.workflow.<name> import MyWorkflow
-
-@pytest.mark.asyncio
-async def test_workflow_basic():
-    # Test basic functionality
-    pass
-```
-
-## Reference Implementations
-
-| Workflow           | File                            | Description                |
-| ------------------ | ------------------------------- | -------------------------- |
-| MultiTurnWorkflow  | `areal/workflow/multi_turn.py`  | Multi-turn conversation    |
-| RLVRWorkflow       | `areal/workflow/rlvr.py`        | RL with verifiable rewards |
-| VisionRLVRWorkflow | `areal/workflow/vision_rlvr.py` | Vision + RLVR              |
-
-## Key Requirements
-
-1. **Async**: `arun_episode` must be `async def` and non-blocking
-1. **No sync I/O**: Use `aiofiles` for file operations
-1. **Wrap rewards**: Use `AsyncRewardWrapper` for reward functions
-1. **Tensor format**: Output tensors should be `[batch, seq_len, ...]`
-1. **Use helpers**: `concat_padded_tensors` for combining outputs
-
-## Common Mistakes
-
-- Using `open()` instead of `aiofiles.open()`
-- Forgetting to `await` async calls
-- Not wrapping reward function with `AsyncRewardWrapper`
-- Wrong tensor shape conventions
+1. Identify the entry script and its consumer. For an OpenAI-style agent start with
+   `examples/math/gsm8k_rl.py` and `areal/workflow/openai/math_agent.py`. For V1 tensor
+   workflows read `areal/api/workflow_api.py` and the closest implementation in
+   `areal/workflow/`. For V2 services follow the existing protocol and tests under
+   `areal/v2/agent_service/` and `tests/v2/agent_service/`.
+1. For `RolloutWorkflow.arun_episode`, follow `RLVRWorkflow` in `areal/workflow/rlvr.py`
+   for chat formatting, request construction, `await engine.agenerate(req)` and
+   non-blocking reward evaluation. Handle rejection (`None`) separately from an accepted
+   trajectory with zero reward. Use async file I/O for optional dumps.
+1. Return the tensor or interaction format expected by the caller. For tensor
+   trajectories, concatenate prompt and completion in `input_ids`. Align
+   `attention_mask`, `loss_mask`, `logprobs`, `versions` and applicable `turn_ids` with
+   the same positions. Mask prompt tokens out of the loss. Preserve generated logprobs
+   and versions, including across turns. Use a leading batch dimension even for one row,
+   with per-row `rewards` and `is_truncated` when known.
+1. A V1 episode is one logical rollout even if exported as multiple rows. With reward
+   normalization and differing row rewards provide one finite `rollout_reward` reference
+   per rollout. Follow the API's rules for interaction exports. Preserve any enabled R3
+   or score-centering metadata.
+1. Pass the dotted workflow path and constructor arguments as in
+   `examples/math/gsm8k_score_centering.py`. Check evaluation too. Only for a public
+   package export, update both `__all__` and `_LAZY_IMPORTS` in
+   `areal/workflow/__init__.py`.
+1. Test with a deterministic fake response. Check exact token order, mask boundaries,
+   version alignment, reward shapes, length stops and rejection. For grouped outputs see
+   `tests/test_grouped_rollout_workflow.py` and `tests/test_logical_rollout_groups.py`.

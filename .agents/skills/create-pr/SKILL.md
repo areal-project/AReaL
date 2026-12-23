@@ -1,86 +1,41 @@
 ---
 name: create-pr
-description: Rebase the current branch onto the latest base branch, squash local commits, generate a Conventional Commit message, and create or update the GitHub pull request.
+description: Prepare, create or update an AReaL GitHub PR when requested, including fork routing, WIP cleanup and validation evidence.
 ---
 
-# Create Pull Request
+# Create or update a pull request
 
-Use this skill when the user asks to create or update a PR for the current branch.
+Accept `--draft` and `--base <branch>` (default `main`). A request for a draft
+description alone ends after preparing the text.
 
-## Inputs
-
-- Optional `--draft`
-- Optional `--base <branch>` (default: `main`)
-
-## Preconditions
-
-1. Verify the current branch is not `main` or `master`.
-1. Check for uncommitted changes with `git status --short`.
-1. Ensure `gh` is available.
-1. If there are uncommitted changes, stop and ask the user whether to commit or stash
-   them first.
-
-## Workflow
-
-### Step 1: Check for an existing PR
-
-- Run `gh pr view --json number,title,url,state,isDraft`.
-- If a PR already exists, tell the user before rewriting history or force-pushing.
-
-### Step 2: Fetch and rebase
-
-```bash
-git fetch origin <base>
-git rebase origin/<base>
-```
-
-- If rebase conflicts occur, abort the rebase and stop.
-- Tell the user which files conflicted and ask them to resolve manually.
-
-### Step 3: Squash into one commit
-
-```bash
-git reset --soft origin/<base>
-```
-
-- Load the `commit-conventions` skill before generating the commit message.
-- Infer `type` and `scope` from the staged diff.
-- Keep the commit subject imperative and under about 72 characters.
-
-### Step 4: Generate PR title and body
-
-- Use the squashed commit message style for the PR title.
-- Follow the repository PR template at `.github/PULL_REQUEST_TEMPLATE.md`.
-- Summarize user-facing changes, risk areas, test commands run, and skipped suites with
-  reasons.
-- For `feat` PRs, fill in `Validation Results (Required for New Features)` with training
-  curves/metrics (when training behavior is affected) or integration test / benchmark
-  results (for infrastructure, SDK, or tooling changes); for `fix` PRs, fill in both
-  `### Symptoms / Manifestation` and `### How It Was Discovered & Reproduced` under
-  `Bug Manifestation & Discovery (Required for Bug Fixes)`. For external
-  ready-for-review PRs, missing these sections may lead to manual closure by
-  maintainers.
-
-### Step 5: Push and create or update the PR
-
-- Push the branch.
-- If history was rewritten, confirm before force-pushing.
-- Create or update the PR with `gh pr create` or `gh pr edit`.
-- Respect `--draft` when requested.
-
-## Guardrails
-
-- Never create a PR from `main` or `master`.
-- Never silently force-push over an existing PR branch.
-- Never bypass `commit-conventions` for the squashed commit.
-- If `gh` authentication or remote permissions fail, stop and report the exact blocker.
-
-## Output
-
-Report:
-
-- Base branch used
-- Final commit message
-- PR title
-- PR URL, if creation or update succeeded
-- Any steps that were skipped or require user follow-up
+1. Check `git status --short --branch`, the current branch, remotes, upstream and `gh`
+   repository context. Resolve the intended base repo, push remote and head owner,
+   especially for forks. Never publish from a detached HEAD, main or master. Check for
+   an existing PR and preserve its target, draft state and user edits.
+1. Compare the intended merge base, commits and diff with the requested scope. Keep
+   uncommitted or unrelated work out of the PR. If it is required, clarify how to
+   include it. Never silently stage, stash or discard it.
+1. Compare the live PR head with the last reviewed tip before any rewrite. If another
+   contributor has pushed, preserve their commits and resolve the divergence with the
+   user. A cleanup request alone does not authorize rewriting shared commits. Squash
+   local WIP commits before publication. Rebase or squash only with authorization on a
+   clean branch, after recording the original tip and checking for shared commits. If
+   conflicts cannot be resolved safely, abort only the operation you started and report
+   affected files. Follow `commit-conventions` and the full pre-commit gate in
+   `AGENTS.md` before committing. Verify the final diff again.
+1. Choose a title following [commit conventions](../commit-conventions/SKILL.md). Follow
+   `.github/PULL_REQUEST_TEMPLATE.md`. Include related issues, risk areas, actual test
+   commands/results and skipped coverage. Leave unverified checklist items unchecked.
+   For external ready-for-review PRs, missing evidence can lead to manual closure.
+   - For `feat`, fill in **Validation Results** with training curves or metrics for
+     training changes, or integration test or benchmark results for infrastructure, SDK
+     and tooling changes.
+   - For `fix`, fill in both **Symptoms / Manifestation** and **How It Was Discovered &
+     Reproduced** in the bug section.
+1. Push only the intended branch with authorization. Use a normal push by default. For a
+   necessary authorized history rewrite, verify the previously reviewed remote tip and
+   use an explicit `--force-with-lease=<ref>:<expected-oid>`. Stop on a moved tip. Never
+   retry with unconditional force.
+1. Use `gh pr create` with the resolved base and head and `--draft` when requested, or
+   `gh pr edit` for the matching PR. Do not create a duplicate. Verify the URL, target
+   and head SHA and report any incomplete steps.

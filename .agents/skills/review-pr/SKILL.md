@@ -1,17 +1,20 @@
 ---
 name: review-pr
-description: Read-only pull request review workflow with risk analysis, targeted checklists, and Codex subagent consultation.
+description: Read-only pull request review workflow with risk analysis, targeted checklists, and optional algorithm review.
 ---
 
 # Review Pull Request
 
 Use this skill when the user asks for a PR review of the current branch or a specific
-PR.
+PR. For a local diff without a PR, use the
+[local review checklist](../../references/local-review.md).
 
 ## Inputs
 
 - Optional PR number
 - Optional `--quick` to stop after the change analysis phase
+- Optional `--economy` to combine related checks into fewer passes while retaining the
+  same risk coverage
 
 ## Hard Rules
 
@@ -22,17 +25,20 @@ PR.
 
 ## Reference Files
 
-- `references/review-pr-domains-and-signals.md`
-- `references/review-pr-templates.md`
+- [Domain and signal tables](references/review-pr-domains-and-signals.md)
+- [Review templates](references/review-pr-templates.md)
 
 ## Workflow
 
 ### Phase 1: Resolve PR context
 
-1. Use `gh pr view` to fetch PR title, body, state, draft status, and changed files.
-1. If no PR exists, stop and report that clearly.
-1. If the PR is closed, stop.
-1. Record the branch name and changed file list.
+1. Use `gh pr view` for the requested PR or current branch. Record base and head
+   revisions, title, body, state, draft status and changed files. Inspect the actual
+   patch with `gh pr diff`. Check isolated changes against code at the PR head,
+   especially when the checkout differs.
+1. If no PR exists, report that and stop the PR workflow. For an explicitly requested
+   local review use the local checklist above.
+1. If the PR is closed or merged, report its state and stop.
 
 ### Phase 2: Change analysis
 
@@ -51,25 +57,26 @@ If `--quick` is set, return the change analysis report and stop here.
 
 1. Select the smallest useful set of review passes from
    `references/review-pr-templates.md`.
-1. Split by risk area, not by file count.
-1. Always include at least one general logic pass.
+1. Group checks by risk area.
+1. Include a general logic pass for executable changes and behavior-changing
+   configuration. For documentation-only work verify paths, examples and compatibility
+   with the current implementation.
 
-### Phase 4: Expert consultation
+### Phase 4: Check high-risk behavior
 
-Consult the matching Codex subagents registered in `.codex/config.toml` when relevant:
+Trace high-risk changes across callers and service boundaries. For engine or placement
+changes follow the [backend index](../../references/training-backends.md) or
+[launcher checklist](../../references/launcher.md). For changes to RL semantics, use the
+[algorithm audit](../../experts/algorithm-expert.md).
 
-- `archon-expert`
-- `fsdp-expert`
-- `megatron-expert`
-- `algorithm-expert`
-- `launcher-expert`
-
-If the Codex runtime supports parallel subagent execution, run independent review passes
-in parallel. Otherwise, execute them serially.
+When delegation is available and authorized, use `algorithm-expert` for an independent
+numerical audit or a general subagent for a focused second pass. Otherwise perform the
+checks locally. Verify findings against the diff and exclude pre-existing issues and
+unsupported suspicions.
 
 ### Phase 5: Final review
 
-Produce findings first, ordered by severity:
+Order findings by severity.
 
 1. `CRITICAL`
 1. `HIGH`
@@ -92,9 +99,15 @@ For every finding, include:
 
 ## Output Shape
 
-Use this structure:
+For a full review use this structure. When no defect is confirmed, say so and list the
+remaining gaps.
 
 ```markdown
+Findings
+1. [severity] Title — path:line
+   - Problem: ...
+   - Fix: ...
+
 CHANGE_ANALYSIS_REPORT:
 - detected_domains: [...]
 - detected_signals: [...]
@@ -102,11 +115,6 @@ CHANGE_ANALYSIS_REPORT:
 - affected_files: [...]
 - related_frameworks: [...]
 - identified_risks: [...]
-
-Findings
-1. [severity] Title — path:line
-   - Problem: ...
-   - Fix: ...
 
 Open Questions
 - ...

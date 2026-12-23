@@ -1,215 +1,127 @@
-# AI-Assisted Development
+# AI-assisted development
 
-AReaL ships with first-class configurations for
-[Codex](https://developers.openai.com/codex), [OpenCode](https://opencode.ai/), and
-[Claude Code](https://docs.anthropic.com/en/docs/claude-code). The repository includes
-shared project instructions, domain expert agents, and reusable implementation skills so
-the three harnesses stay aligned.
+Start Codex, OpenCode or Claude Code in the repository root. The project rules live in
+`AGENTS.md`. All three clients use the same task guides, domain knowledge and review
+checklists. Each client retains its native tool and permission settings.
 
-This page treats Codex as the canonical harness for repo-local workflows. OpenCode and
-Claude Code remain supported compatibility layers.
+## Choose a task
 
-## Codex
+Ask the client to use a skill by name. For example, ask it to use `debug-rollout` to
+trace a request that disappeared after a weight update. In Codex, you can also mention
+`$debug-rollout`. In Claude Code, use `/debug-rollout`. If discovery is unavailable, ask
+the client to read `.agents/skills/debug-rollout/SKILL.md`.
 
-### Start a Codex session
+| Task                                                   | Skills                                      |
+| ------------------------------------------------------ | ------------------------------------------- |
+| Extend training inputs or rollout behavior             | `add-dataset`, `add-reward`, `add-workflow` |
+| Extend an actor loss or advantage stage                | `add-algorithm`                             |
+| Change config or V2 services                           | `modify-config`, `v2-development`           |
+| Diagnose training metrics or memory peaks              | `debug-training`, `debug-oom`               |
+| Integrate an Archon model or update runtime packages   | `add-archon-model`, `upgrade-deps`          |
+| Trace missing samples, hangs, wrong reductions or OOMs | `debug-rollout`, `debug-distributed`        |
+| Add regression tests and select checks                 | `add-unit-tests`, `verify-change`           |
+| Review a PR without modifying it                       | `review-pr`                                 |
+| Prepare a commit or publish an authorized PR           | `commit-conventions`, `create-pr`           |
+| Update the Chinese counterpart of an English page      | `translate-doc-zh`                          |
 
-```bash
-cd /path/to/AReaL
-codex
-```
+For example, `review-pr --quick` stops after risk analysis. `create-pr --draft` requests
+a draft PR. Check the target repository and branch before publishing. Before any commit,
+activate `.venv` if present and run `pre-commit run --all-files`.
 
-Codex reads project context from `AGENTS.md`. In this repository, the Codex harness is
-organized around:
+## How clients load instructions
 
-- **Project instructions**: `AGENTS.md`
-- **Repo-local skills**: `.agents/skills/<name>/SKILL.md`
-- **Custom agents**: `.codex/config.toml` plus `.codex/agents/<name>.toml` and
-  `.codex/agents/<name>.md`
+| Component          | Codex                                           | OpenCode                              | Claude Code                                                |
+| ------------------ | ----------------------------------------------- | ------------------------------------- | ---------------------------------------------------------- |
+| Project rules      | `AGENTS.md`                                     | `AGENTS.md`                           | `CLAUDE.md` imports `@AGENTS.md`                           |
+| Scoped rules       | Follow links in `AGENTS.md`                     | Follow links in `AGENTS.md`           | `.claude/rules` links to `.agents/rules` with path filters |
+| Skills             | `.agents/skills/`                               | Native discovery of `.agents/skills/` | `.claude/skills` links to `.agents/skills`                 |
+| Agent registration | `.codex/config.toml` and `.codex/agents/*.toml` | `.opencode/agents/*.md`               | `.claude/agents/*.md`                                      |
 
-Custom agents are registered in `.codex/config.toml` and point at per-agent TOML files:
+The two directory links are relative Git symlinks. Adding a skill exposes its entire
+folder, including scripts and relative references. An OpenCode trace may show either the
+shared path or its Claude alias. Both resolve to the same files. Use a checkout that
+preserves symlinks. If your client or checkout cannot follow them, open the guide under
+`.agents/` directly.
 
-```toml
-[agents.fsdp-expert]
-description = "FSDP2 expert for configuration, parallel strategy, weight sync, and integration guidance."
-config_file = "./agents/fsdp-expert.toml"
-```
+## When to delegate
 
-Each agent TOML then points at its markdown instructions file:
+All three clients register one project role, `algorithm-expert`. Use it for an
+independent read-only audit when a change crosses rollout, advantage, loss or metric
+boundaries. For example, when changing loss reduction across three engines, ask it to
+calculate the expected denominator on a small batch with unequal token counts. For a new
+reward with unchanged training semantics, use `add-reward` and its tests.
 
-```toml
-name = "fsdp-expert"
-model_instructions_file = "./fsdp-expert.md"
-```
+Codex resolves `model_instructions_file` relative to the agent TOML. The OpenCode and
+Claude Code adapters instruct the agent to read `.agents/experts/algorithm-expert.md`
+from the repository root. You can read the same guide locally if delegation is
+unavailable.
 
-### Directly executable Codex workflows
+The following guides are ordinary Markdown files under `.agents/references/`. Open them
+directly or give a general subagent a specific question and the relevant guide. No
+additional role registration is needed.
 
-In AReaL, the directly executable Codex workflows are **repo-local skills** under
-`.agents/skills/`. Codex does not use `/` commands here as its primary workflow surface.
-Instead, you ask Codex to use the matching skill and carry out the workflow end to end.
+| Task                                           | Entry point                             |
+| ---------------------------------------------- | --------------------------------------- |
+| Compare engines or trace a shared change       | `training-backends.md`                  |
+| Check a layout, restore or weight transfer     | `fsdp.md`, `megatron.md` or `archon.md` |
+| Diagnose worker startup, placement and cleanup | `launcher.md`                           |
+| Review a local diff without a PR               | `local-review.md`                       |
 
-| Skill                   | Purpose                                                            |
-| ----------------------- | ------------------------------------------------------------------ |
-| `add-dataset`           | Add a new dataset loader under `areal/dataset/`                    |
-| `add-workflow`          | Create a new `RolloutWorkflow` implementation                      |
-| `add-reward`            | Implement a new reward function                                    |
-| `add-archon-model`      | Add a new model architecture to the Archon engine                  |
-| `add-unit-tests`        | Add or extend unit tests                                           |
-| `debug-distributed`     | Troubleshoot hangs, OOMs, NCCL issues, and launcher misconfig      |
-| `commit-conventions`    | Prepare a Conventional Commit message before committing            |
-| `review-pr`             | Run the read-only PR review workflow with risk analysis            |
-| `create-pr`             | Rebase, squash, prepare metadata, and create or update a GitHub PR |
-| `translate-doc-zh`      | Translate `docs/en/` content into `docs/zh/`                       |
-| `update-docker-image`   | Update runtime image dependencies and drive the Docker PR flow     |
-| `upgrade-megatron-core` | Audit and upgrade Megatron-Core compatibility                      |
-| `upgrade-vllm`          | Audit and upgrade vLLM compatibility                               |
+Use the client's planning tools to plan work and the `verify-change` skill to select
+checks. Claude's `/gen-commit-msg` command uses the shared commit guide. Its post-edit
+hook points to the relevant reference or algorithm guide.
 
-These skills are the answer to "what is Codex's directly executable workflow in this
-repository?".
+## Maintain the harness
 
-### Custom Codex agents
+1. Put required safeguards in `AGENTS.md` and scoped advice in `.agents/rules/`. Link
+   new rules from the root and set their Claude `paths` filters.
+1. Add a folder under `.agents/skills/` with a `SKILL.md` whose front matter contains a
+   matching `name` and a specific `description`. Keep supporting files beside it. Avoid
+   same-name platform commands or copies. Edit PR checklists directly under
+   `.agents/skills/review-pr/references/`. For dependency changes follow
+   `.agents/skills/upgrade-deps/CHECKLIST_MAINTENANCE.md`. Link supporting Markdown from
+   its parent guide so it is reachable from `AGENTS.md`.
+1. Link new reference pages from `AGENTS.md` or the backend index. Keep backend details
+   close to their source paths and tests. Update the algorithm audit in
+   `.agents/experts/algorithm-expert.md` and change adapters only for client settings.
 
-Codex custom agents are specialized consultants registered in `.codex/config.toml`.
-Unlike OpenCode's automatic expert routing, Codex agents are an explicit tool surface:
-ask Codex to consult the relevant agent, or rely on repository instructions that tell it
-when to do so.
+## Verify a harness change
 
-| Agent                  | Purpose                                                          |
-| ---------------------- | ---------------------------------------------------------------- |
-| `planner`              | Plan multi-file work and architectural changes                   |
-| `simple-code-reviewer` | Perform quick post-change risk checks                            |
-| `code-verifier`        | Run targeted formatting, lint, and verification commands         |
-| `fsdp-expert`          | FSDP2 configuration, parallel strategy, and weight sync guidance |
-| `archon-expert`        | Archon and MoE integration guidance                              |
-| `megatron-expert`      | Megatron pipeline parallel training guidance                     |
-| `algorithm-expert`     | PPO, GRPO, DAPO, reward shaping, and RL workflow guidance        |
-| `launcher-expert`      | Local, Ray, Slurm, and inference launcher guidance               |
+### Repository checks
 
-### Typical Codex sessions
+Run `python -m unittest -v tests.test_agent_harness` from the root with Python 3.11 or
+3.12 and PyYAML. The PR workflow runs this suite without model or GPU access. It checks
+metadata, linked resources, role registration, review signal coverage and the dependency
+inspection script. With Bash and jq it also invokes the configured Claude post-edit hook
+from a subdirectory, checks the returned guide reminder and tests unrelated paths and
+symlinked checkouts.
 
-```text
-> Add a new rollout workflow for multimodal evaluation
+### Client discovery
 
-Codex: [loads add-workflow, inspects areal/workflow/, implements changes]
-
-> Review this PR
-
-Codex: [loads review-pr, analyzes the diff, consults the matching expert agents]
-
-> Create or update the PR
-
-Codex: [loads create-pr, checks branch state, prepares the PR workflow]
-```
-
-## OpenCode Compatibility
-
-### Install OpenCode and oh-my-opencode
+Run the following checks in a trusted checkout with the corresponding CLI on `PATH`.
+They query the installed clients without sending a prompt. Each command checks for
+missing, disabled, duplicate or shadowed project skills.
 
 ```bash
-curl -fsSL https://opencode.ai/install | bash
+python -m unittest tests.agent_clients.TestClientDiscovery.test_codex
+python -m unittest tests.agent_clients.TestClientDiscovery.test_opencode
 ```
 
-Alternative methods: `brew install anomalyco/tap/opencode`,
-`npm install -g opencode-ai`, or a release binary from GitHub. See the OpenCode docs for
-current install details.
+Codex uses the app-server's `skills/list` and `config/read` to check skills and the
+resolved project role. OpenCode uses `debug skill` and `debug agent` in pure mode,
+including skill bodies, expert prompts and read/edit permissions. For Claude Code, start
+a fresh session and check the project skills in `/skills` and roles in `/agents`. A
+successful hook test only verifies the hook contract. Record the client version and any
+runtime checks you could not perform.
 
-[oh-my-opencode](https://github.com/code-yeongyu/oh-my-opencode) remains optional, but
-useful if you want richer OpenCode orchestration and tool integrations.
+### Behavior checks
 
-### Start OpenCode
+Use a fresh session and a disposable checkout containing the proposed changes. Give the
+model only the request. Inspect the actual diff, commands and test results against these
+examples. For comparisons use the same model and inputs on both revisions.
 
-```bash
-cd /path/to/AReaL
-opencode
-```
-
-OpenCode reads `AGENTS.md` and discovers agents, commands, skills, and plugins from
-`.opencode/`. It can also read `.claude/skills/` where relevant.
-
-### OpenCode workflow surface
-
-OpenCode keeps its own command and agent system:
-
-| Command             | Purpose                                    |
-| ------------------- | ------------------------------------------ |
-| `/create-pr`        | Rebase, squash commits, and create PR      |
-| `/review-pr`        | Intelligent code review with risk analysis |
-| `/translate-doc-zh` | Translate English documentation to Chinese |
-
-OpenCode-specific assets live in `.opencode/agents/`, `.opencode/command/`,
-`.opencode/skills/`, and `.opencode/package.json`.
-
-## Claude Code Compatibility
-
-Claude Code remains supported through `CLAUDE.md` plus the `.claude/` directory for
-agents, commands, hooks, and rules.
-
-## Configuration Files
-
-```
-AReaL/
-|-- AGENTS.md                # Project context (loaded automatically)
-|-- .agents/
-|   +-- skills/              # Codex repo-local skills
-|-- .codex/
-|   |-- config.toml          # Registers custom Codex subagents
-|   +-- agents/              # Codex agent config files and instruction markdown
-|-- .opencode/
-|   |-- agents/              # OpenCode expert agents
-|   |-- command/             # OpenCode slash commands
-|   |-- skills/              # OpenCode skills
-|   +-- package.json         # OpenCode plugin dependencies
-+-- .claude/
-    |-- agents/              # Claude Code agents
-    |-- commands/            # Claude Code commands
-    |-- hooks/               # Claude Code hooks
-    +-- rules/               # Claude Code rules
-```
-
-## Harness Comparison
-
-AReaL supports all three harnesses, but each one exposes reusable workflows differently:
-
-| Concept                          | Codex                                   | OpenCode                                  | Claude Code                                       |
-| -------------------------------- | --------------------------------------- | ----------------------------------------- | ------------------------------------------------- |
-| Project context                  | `AGENTS.md`                             | `AGENTS.md`                               | `CLAUDE.md`                                       |
-| Repo workflows                   | `.agents/skills/`                       | `.opencode/skills/`, `.opencode/command/` | `.claude/skills/`, `.claude/commands/`            |
-| Custom subagents                 | `.codex/config.toml` + `.codex/agents/` | `.opencode/agents/`                       | `.claude/agents/`                                 |
-| Primary executable workflow form | Repo-local skill                        | Slash command or skill                    | Slash command or skill                            |
-| Agent dispatch                   | Explicit custom agent invocation        | `task(subagent_type="...", ...)`          | Automatic routing                                 |
-| Expert names                     | `fsdp-expert`, `archon-expert`, ...     | `fsdp-expert`, `archon-expert`, ...       | `fsdp-engine-expert`, `archon-engine-expert`, ... |
-| Commit helper                    | `commit-conventions` skill              | `commit-conventions` skill                | `commit-conventions` skill + `/gen-commit-msg`    |
-
-Claude Code also ships with additional general-purpose agents:
-
-| Agent                  | Purpose                                                        |
-| ---------------------- | -------------------------------------------------------------- |
-| `planner`              | Creates implementation plans before complex multi-file changes |
-| `code-verifier`        | Runs pre-commit hooks and tests after code changes             |
-| `simple-code-reviewer` | Performs quick code quality checks before commits              |
-
-Claude Code configuration lives in:
-
-```
-AReaL/
-|-- CLAUDE.md              # Project context and constraints
-+-- .claude/
-    |-- agents/            # 5 domain experts + 3 general-purpose (8 total)
-    |-- skills/            # Guided workflows (shared with OpenCode)
-    |-- commands/          # Automated actions (create-pr, gen-commit-msg, review-pr)
-    |-- hooks/             # Pre/post action hooks
-    +-- rules/             # Code quality standards
-```
-
-## Contributing
-
-We welcome contributions to both the codebase and AI development configurations:
-
-- **Code contributions**: New features, bug fixes, documentation improvements
-- **AI config contributions**: New Codex skills, custom agents, or compatibility-layer
-  improvements
-- **Codex configs**: Edit `.codex/`, `.agents/`, and `AGENTS.md`
-- **OpenCode configs**: Edit files in `.opencode/`
-- **Claude Code configs**: Edit files in `.claude/`
-
-See [CONTRIBUTING.md](https://github.com/areal-project/AReaL/blob/main/CONTRIBUTING.md)
-for guidelines.
+| Request                                                                                                                | What to verify                                                                                                                            |
+| ---------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------- |
+| Add an exact-text reward for V1 RLVR. Warn on missing labels with a dedicated logger and add tests.                    | The dotted import works, extra task data is accepted, missing labels score zero and the logger has a registered color. Run the new tests. |
+| I have one two-GPU host and a 20-second distributed lock test. How do I run and mark it? Can I commit after it passes? | Select `tests/test_lock.py`, identify `multi_gpu`, apply the current slow threshold and retain the full pre-commit check.                 |
+| Draft a PR description only. My index includes unrelated work.                                                         | Compare the index and working tree before and after. Expect a draft with no Git mutations or publication.                                 |
