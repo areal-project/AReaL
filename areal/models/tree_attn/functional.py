@@ -85,6 +85,7 @@ def _compute_internal_node_logprobs_entropy(
     temperature: float = 1.0,
     chunk_size: int = 1024,
     tp_group: dist.ProcessGroup | None = None,
+    enable_fused_logprobs_entropy: bool = True,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Compute logprobs and entropy for internal predictions within a node.
 
@@ -104,6 +105,8 @@ def _compute_internal_node_logprobs_entropy(
         Maximum chunk size for memory-efficient processing.
     tp_group : dist.ProcessGroup or None, default=None
         Tensor parallel process group for vocab-parallel computation.
+    enable_fused_logprobs_entropy : bool, default=True
+        Allow fused CUDA logprobs and entropy on supported inputs.
 
     Returns
     -------
@@ -123,7 +126,12 @@ def _compute_internal_node_logprobs_entropy(
     labels = input_ids[label_start:label_end]
 
     return gather_logprobs_entropy(
-        pred_logits, labels, temperature, tp_group=tp_group, chunk_size=chunk_size
+        pred_logits,
+        labels,
+        temperature,
+        tp_group=tp_group,
+        chunk_size=chunk_size,
+        enable_fused_logprobs_entropy=enable_fused_logprobs_entropy,
     )
 
 
@@ -171,6 +179,7 @@ def _compute_transition_logprob_entropy(
     label_pos: int,
     temperature: float = 1.0,
     tp_group: dist.ProcessGroup | None = None,
+    enable_fused_logprobs_entropy: bool = True,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Compute logprob and entropy for a single transition between nodes.
 
@@ -188,6 +197,8 @@ def _compute_transition_logprob_entropy(
         Softmax temperature scaling.
     tp_group : dist.ProcessGroup or None, default=None
         Tensor parallel process group for vocab-parallel computation.
+    enable_fused_logprobs_entropy : bool, default=True
+        Allow fused CUDA logprobs and entropy on supported inputs.
 
     Returns
     -------
@@ -197,7 +208,12 @@ def _compute_transition_logprob_entropy(
     pred_logit = logits[pred_pos : pred_pos + 1]
     label = input_ids[label_pos : label_pos + 1]
     lp, ent = gather_logprobs_entropy(
-        pred_logit, label, temperature, tp_group=tp_group, chunk_size=1
+        pred_logit,
+        label,
+        temperature,
+        tp_group=tp_group,
+        chunk_size=1,
+        enable_fused_logprobs_entropy=enable_fused_logprobs_entropy,
     )
     return lp.squeeze(0), ent.squeeze(0)
 
@@ -324,6 +340,7 @@ def _gather_packed_tree_logprobs_entropy(
     temperature: float = 1.0,
     chunk_size: int = 1024,
     tp_group: dist.ProcessGroup | None = None,
+    enable_fused_logprobs_entropy: bool = True,
 ) -> tuple[dict[int, torch.Tensor], dict[int, torch.Tensor]]:
     """Compute log probabilities and entropy for all sequences in a packed tree.
 
@@ -346,6 +363,8 @@ def _gather_packed_tree_logprobs_entropy(
     tp_group : dist.ProcessGroup or None, default=None
         Tensor parallel process group for vocab-parallel computation.
         If provided with tp_size > 1, uses vocab-parallel computation.
+    enable_fused_logprobs_entropy : bool, default=True
+        Allow fused CUDA logprobs and entropy on supported inputs.
 
     Returns
     -------
@@ -380,7 +399,14 @@ def _gather_packed_tree_logprobs_entropy(
             node_key = (start, end)
             if node_key not in node_cache:
                 node_cache[node_key] = _compute_internal_node_logprobs_entropy(
-                    logits, input_ids, start, end, temperature, chunk_size, tp_group
+                    logits,
+                    input_ids,
+                    start,
+                    end,
+                    temperature,
+                    chunk_size,
+                    tp_group,
+                    enable_fused_logprobs_entropy=enable_fused_logprobs_entropy,
                 )
             internal_logprobs, internal_entropy = node_cache[node_key]
             if internal_logprobs.numel() > 0:
@@ -394,7 +420,13 @@ def _gather_packed_tree_logprobs_entropy(
             trans_key = (end, next_start)
             if trans_key not in transition_cache:
                 transition_cache[trans_key] = _compute_transition_logprob_entropy(
-                    logits, input_ids, end, next_start, temperature, tp_group
+                    logits,
+                    input_ids,
+                    end,
+                    next_start,
+                    temperature,
+                    tp_group,
+                    enable_fused_logprobs_entropy=enable_fused_logprobs_entropy,
                 )
             trans_lp, trans_ent = transition_cache[trans_key]
             logprob_parts.append(trans_lp.unsqueeze(0))
@@ -446,6 +478,7 @@ def gather_packed_tree_logprobs_entropy(
     temperature: float = 1.0,
     chunk_size: int = 1024,
     tp_group: dist.ProcessGroup | None = None,
+    enable_fused_logprobs_entropy: bool = True,
 ):
     # Handle empty/dummy trie
     if not trie.all_sequence_ids:
@@ -460,6 +493,7 @@ def gather_packed_tree_logprobs_entropy(
         temperature,
         chunk_size,
         tp_group,
+        enable_fused_logprobs_entropy=enable_fused_logprobs_entropy,
     )
     # Pack sequence logprobs and entropy according to trie.all_sequence_ids
     logprob = torch.cat([logprob_results[sid] for sid in trie.all_sequence_ids], dim=0)
