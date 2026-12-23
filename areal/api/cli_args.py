@@ -1090,8 +1090,9 @@ class MegatronEngineConfig:
         default="hard_ce",
         metadata={
             "help": "MTP draft-head training objective: 'hard_ce' (default token-ID "
-            "cross-entropy) or 'tv' (full-vocab streaming-LSE Total Variation "
-            "distillation aligned with rejection-sampling speculative decoding).",
+            "cross-entropy) or 'tv' (top-K approximate Total Variation distillation "
+            "with exact full-vocabulary streaming-LSE normalization, aligned with "
+            "rejection-sampling speculative decoding).",
             "choices": ["hard_ce", "tv"],
         },
     )

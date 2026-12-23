@@ -112,7 +112,7 @@ actor:
     mtp_tv_proj_chunk_size: 512
     mtp_tv_diagnostics: false
     mtp_grad_clip_mode: grouped
-    mtp_lr: 5.0e-6
+    mtp_lr: 1.0e-5
   max_new_tokens: ${gconfig.max_new_tokens}
   scheduling_spec:
     - task_type: worker
