@@ -504,6 +504,9 @@ WORKDIR /AReaL
 # Keep the runtime utilities provided by the original image recipe.
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
+    ffmpeg \
+    libnuma1 \
+    ibverbs-providers \
     net-tools \
     unzip \
     kmod \
@@ -524,6 +527,39 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     vim \
     && apt-get clean \
     && rm -rf /var/lib/apt/lists/*
+
+# Keep the locked Megatron environment and its Torch 2.13 extensions intact.
+# The processor and RTensor transport also run inside the training workers.
+RUN --mount=type=cache,target=/root/.cache/uv \
+    uv --no-config pip install --python /opt/.venv/bin/python \
+        "opencv-python-headless==4.10.0.84" "mooncake-transfer-engine-cuda13==0.3.13" \
+    && LD_LIBRARY_PATH="/usr/local/cuda/compat:${LD_LIBRARY_PATH}" \
+       python -c 'import cv2, torch; from mooncake.engine import TransferEngine; assert torch.__version__.startswith("2.13.0+cu130")'
+
+# SGLang 1.0.1 requires a different Torch and Transformers ABI. Leave the
+# base image's /opt/sglang alone: its Python can back /opt/.venv symlinks.
+ENV AREAL_SGLANG_VENV=/opt/sglang-1.0.1
+RUN --mount=type=cache,target=/root/.cache/uv \
+    --mount=type=bind,source=requirements-sglang-1.0.1.txt,target=/tmp/inference.txt \
+    uv --no-config venv --python /opt/.venv/bin/python "${AREAL_SGLANG_VENV}" \
+    && uv --no-config pip install --python "${AREAL_SGLANG_VENV}/bin/python" \
+        --only-binary :all: -r /tmp/inference.txt \
+    && uv --no-config pip check --python "${AREAL_SGLANG_VENV}/bin/python"
+
+# The trainer stays on /opt/.venv. Only prepend the following library paths
+# in the inference process, never globally (different Torch and cuDNN builds).
+ENV AREAL_SGLANG_PYTHON="${AREAL_SGLANG_VENV}/bin/python" \
+    AREAL_SGLANG_LIBRARY_PATH="${AREAL_SGLANG_VENV}/lib/python3.12/site-packages/nvidia/cu13/lib:${AREAL_SGLANG_VENV}/lib/python3.12/site-packages/nvidia/cudnn/lib:${AREAL_SGLANG_VENV}/lib/python3.12/site-packages/nvidia/nccl/lib"
+
+# Keep inference packages first, then expose the remaining AReaL dependencies.
+RUN echo /opt/.venv/lib/python3.12/site-packages > "${AREAL_SGLANG_VENV}/lib/python3.12/site-packages/areal-training-deps.pth" \
+    && LD_LIBRARY_PATH="${AREAL_SGLANG_LIBRARY_PATH}:${LD_LIBRARY_PATH}" \
+       "${AREAL_SGLANG_PYTHON}" -c 'import cv2, torch, transformers, sglang; \
+from importlib import metadata as m, util; \
+assert sglang.__version__ == "1.0.1" and transformers.__version__ == "5.19.0"; \
+assert torch.__version__.split("+")[0] == "2.15.0" and torch.version.cuda == "13.2"; \
+assert m.version("flashinfer-jit-cache-sm103a") == "0.7.7+cu130"; \
+assert all(util.find_spec(p) for p in ("sgl_kernel", "flashinfer", "flashinfer_cubin", "flashinfer_jit_cache", "meteorjson"))'
 
 ENV FNM_DIR=/root/.fnm
 ENV NODE_VERSION=24.15.0
