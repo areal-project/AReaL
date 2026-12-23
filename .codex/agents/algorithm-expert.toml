@@ -1,2 +1,2 @@
 name = "algorithm-expert"
-model_instructions_file = "./algorithm-expert.md"
+model_instructions_file = "../../.agents/experts/algorithm-expert.md"

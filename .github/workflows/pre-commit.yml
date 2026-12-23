@@ -34,6 +34,9 @@ jobs:
           # which is not installed in CI. Skip it here; it runs locally instead.
           SKIP=generate-cli-docs pre-commit run --all-files
 
+      - name: Check agent instructions and skill adapters
+        run: python -m unittest tests.test_agent_harness
+
       - name: Validate commit messages
         run: |
           pip install conventional-pre-commit
