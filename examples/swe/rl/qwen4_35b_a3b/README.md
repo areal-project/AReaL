@@ -1,5 +1,7 @@
 # Qwen4-35B-A3B Arena SWE on eight GPUs
 
+See the [two-stream Arena 3D recipe](arena_3d/README.md) for the R3 training profile.
+
 Use [D2T4](D2T4.md) for long multimodal trajectories. The actor splits attention across
 four tensor-parallel ranks in each of two data-parallel replicas. Each batch contains 16
 prompt groups. The profile uses staged Adam offload and a static memory fraction of 0.70
