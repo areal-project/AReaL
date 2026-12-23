@@ -775,9 +775,10 @@ class Envs:
 envs = Envs()
 
 
-def weftmoe_enabled(env: Mapping[str, str] = os.environ) -> bool:
+def weftmoe_enabled(env: Mapping[str, str] | None = None) -> bool:
     return envs.AREAL_USE_WEFTMOE.get(environ=env) == "1"
 
 
-def weftmoe_fp8_enabled(env: Mapping[str, str] = os.environ) -> bool:
-    return weftmoe_enabled(env) and env.get("WEFTMOE_FP8") == "1"
+def weftmoe_fp8_enabled(env: Mapping[str, str] | None = None) -> bool:
+    source = os.environ if env is None else env
+    return weftmoe_enabled(source) and source.get("WEFTMOE_FP8") == "1"

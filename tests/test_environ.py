@@ -229,3 +229,15 @@ def test_weftmoe_worker_flags_require_explicit_opt_in(monkeypatch):
         assert not env.weftmoe_fp8_enabled({**flags, "WEFTMOE_FP8": "1"})
     assert not env.weftmoe_fp8_enabled({"AREAL_USE_WEFTMOE": "1"})
     assert env.weftmoe_fp8_enabled({"AREAL_USE_WEFTMOE": "1", "WEFTMOE_FP8": "1"})
+
+
+def test_weftmoe_reads_current_process_environment(monkeypatch):
+    monkeypatch.delenv("AREAL_USE_WEFTMOE", raising=False)
+    env = _load_environ(monkeypatch)
+    monkeypatch.setattr(
+        os, "environ", {**os.environ, "AREAL_USE_WEFTMOE": "1", "WEFTMOE_FP8": "1"}
+    )
+    assert env.weftmoe_enabled()
+    assert env.weftmoe_fp8_enabled()
+    assert not env.weftmoe_enabled({})
+    assert not env.weftmoe_fp8_enabled({"AREAL_USE_WEFTMOE": "1"})
