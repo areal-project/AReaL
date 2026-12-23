@@ -241,6 +241,62 @@ def test_chunked_cuda_training_preserves_logits_and_entropy_gradients(
     torch.testing.assert_close(logits, original, rtol=0, atol=0)
 
 
+@pytest.mark.multi_gpu
+@pytest.mark.skipif(
+    torch.version.cuda is None or torch.cuda.device_count() < 2,
+    reason="Two NVIDIA GPUs are required",
+)
+def test_gather_logprobs_entropy_uses_logits_device():
+    """Triton must use the input device and restore the caller's current device."""
+    pytest.importorskip("triton")
+    torch.manual_seed(74)
+    with torch.cuda.device(0):
+        logits = torch.randn(7, 1537, device="cuda:1", requires_grad=True)
+        labels = torch.arange(7, device=logits.device)
+        reference = logits.detach().clone().requires_grad_()
+        expected = _reference(reference, labels, 1.0)
+
+        actual = gather_logprobs_entropy(logits, labels, chunk_size=3)
+        assert torch.cuda.current_device() == 0
+        assert "_FusedVocabParallelLogProbsEntropyBackward" in _autograd_node_names(
+            actual[0]
+        )
+        torch.testing.assert_close(actual, expected, rtol=1e-5, atol=2e-5)
+        (actual[0] + actual[1]).sum().backward()
+        assert torch.cuda.current_device() == 0
+        (expected[0] + expected[1]).sum().backward()
+        torch.testing.assert_close(logits.grad, reference.grad, rtol=1e-5, atol=2e-5)
+
+
+@pytest.mark.gpu
+@pytest.mark.skipif(
+    not CUDA_AVAILABLE or torch.version.cuda is None, reason="NVIDIA CUDA is required"
+)
+def test_gather_logprobs_entropy_allows_inplace_masking():
+    """Direct callers can mask both fresh outputs in place before backward."""
+    pytest.importorskip("triton")
+    torch.manual_seed(75)
+    logits = torch.randn(7, 33, device="cuda", requires_grad=True)
+    labels = torch.arange(7, device=logits.device)
+    reference = logits.detach().clone().requires_grad_()
+    expected_lp, expected_entropy = _reference(reference, labels, 1.0)
+    lp_mask, entropy_mask = labels % 2 == 0, labels % 3 == 0
+
+    logprobs, entropy = gather_logprobs_entropy(logits, labels, chunk_size=3)
+    assert "_FusedVocabParallelLogProbsEntropyBackward" in _autograd_node_names(
+        logprobs
+    )
+    logprobs.masked_fill_(lp_mask, 0)
+    entropy.masked_fill_(entropy_mask, 0)
+    expected_lp = expected_lp.masked_fill(lp_mask, 0)
+    expected_entropy = expected_entropy.masked_fill(entropy_mask, 0)
+    torch.testing.assert_close(logprobs, expected_lp, rtol=1e-5, atol=2e-5)
+    torch.testing.assert_close(entropy, expected_entropy, rtol=1e-5, atol=2e-5)
+    (logprobs + entropy).sum().backward()
+    (expected_lp + expected_entropy).sum().backward()
+    torch.testing.assert_close(logits.grad, reference.grad, rtol=1e-5, atol=2e-5)
+
+
 @pytest.mark.gpu
 @pytest.mark.skipif(
     not CUDA_AVAILABLE or torch.version.cuda is None, reason="NVIDIA CUDA is required"
