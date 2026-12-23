@@ -5,7 +5,6 @@
 import copy
 import json
 import math
-import os
 import sys
 from functools import cached_property, partial
 from pathlib import Path
@@ -26,6 +25,7 @@ from areal.models.mcore.bailing_v3_bridge import BailingV3Bridge
 from areal.models.mcore.bailing_v3_mla import BailingV3MLASelfAttention
 from areal.models.mcore.ling_moe import PlacedLingMoELayer, configure_ling_moe
 from areal.models.mcore.ling_placement import ExpertPlacement
+from areal.models.mcore.ling_sft import LingPackedSFT
 from areal.models.mcore.ling_vl_rope import ling_mrope_angles, packed_ling_positions
 from areal.models.transformers.ling3_2 import load_model_class
 
@@ -259,12 +259,13 @@ class LingVLGPTModel(GPTModel):
         video_grid_thw=None,
         mm_token_type_ids=None,
         packed_image_plan=None,
+        flat_packed_positions: bool = False,
         packed_seq_params=None,
         **kwargs,
     ):
         image_mask = input_ids == self._vl_config.image_token_id
         video_mask = input_ids == self._vl_config.video_token_id
-        if getattr(packed_seq_params, "ling_flat_rope", False):
+        if flat_packed_positions:
             # Videos still use the rectangular embedding path. Offsets for
             # these rows include the right padding, stripped after embedding.
             cu = packed_seq_params.cu_seqlens_q
@@ -430,8 +431,13 @@ class LingVLBridge(BailingV3Bridge):
         freeze_vision_projection: bool = False,
         packed_sft: bool = False,
     ):
-        self.packed_sft = packed_sft
-        self.expert_placement: ExpertPlacement | None = None
+        self.packed_sft_adapter = (
+            LingPackedSFT(
+                first_moe=getattr(config.text_config, "first_k_dense_replace", 0)
+            )
+            if packed_sft
+            else None
+        )
         self.vl_config = config
         self.freeze_vision_model = freeze_vision_model
         self.freeze_vision_projection = freeze_vision_projection
@@ -441,6 +447,10 @@ class LingVLBridge(BailingV3Bridge):
         if getattr(config, "quantization_config", None):
             text_config.quantization_config = config.quantization_config
         super().__init__(text_config)
+
+    @property
+    def expert_placement(self) -> ExpertPlacement | None:
+        return self.packed_sft_adapter.placement if self.packed_sft_adapter else None
 
     def _weight_name_mapping_mcore_to_hf(self, name):
         if name.startswith("visual."):
@@ -483,7 +493,7 @@ class LingVLBridge(BailingV3Bridge):
         def provide(pre_process, post_process, vp_stage=None):
             spec = self._get_transformer_layer_spec(vp_stage)
             for layer in spec.layer_specs:
-                if self.packed_sft:
+                if self.packed_sft_adapter is not None:
                     configure_ling_moe(layer, placed=self.expert_placement is not None)
                 attention = layer.submodules.self_attention
                 if hasattr(attention.submodules, "beta_proj"):
@@ -509,8 +519,12 @@ class LingVLBridge(BailingV3Bridge):
                 share_embeddings_and_output_weights=False,
                 **args,
             )
-            keep = os.environ.get("AREAL_LING_KEEP_LAYERS")
-            if self.packed_sft and keep:
+            keep = (
+                self.packed_sft_adapter.options.keep_layers
+                if self.packed_sft_adapter
+                else ()
+            )
+            if keep:
                 from areal.models.mcore.ling_kda_tuning import configure_stage_recompute
 
                 pp = model.pg_collection.pp

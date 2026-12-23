@@ -59,7 +59,6 @@ def test_ling_cp_preserves_sample_positions_and_embedding_gradients(
     if flat:
         model._vl_config.vision_config = SimpleNamespace(spatial_merge_size=2)
         ids = expected_ids
-        params.ling_flat_rope = True
         expected_positions = (
             torch.cat((torch.arange(8), torch.arange(12)))
             .view(1, 1, -1)
@@ -71,7 +70,7 @@ def test_ling_cp_preserves_sample_positions_and_embedding_gradients(
     ):
         monkeypatch.setattr(packing.mpu, "get_context_parallel_rank", lambda: rank)
         local_ids, full_positions, hidden = model(
-            ids, None, None, packed_seq_params=params
+            ids, None, None, packed_seq_params=params, flat_packed_positions=flat
         )
         torch.testing.assert_close(local_ids[0], expected_ids[indices], rtol=0, atol=0)
         torch.testing.assert_close(full_positions, expected_positions, rtol=0, atol=0)

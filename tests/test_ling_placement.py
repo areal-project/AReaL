@@ -64,15 +64,26 @@ def test_global_names():
         placement.logical_name("decoder.layers.1.mlp.experts.linear_fc1.weight")
 
 
-def test_checkpoint_placement(tmp_path):
+def test_checkpoint_placement(tmp_path, monkeypatch):
     meta = _placement().checkpoint(tp=2, cp=1, pp=1, etp=1)
     payload = io.BytesIO()
     torch.save([meta], payload)
     placed, plain = tmp_path / "placed", tmp_path / "plain"
     save({"ling_expert_placement/shard_0_1": payload}, checkpoint_id=placed)
     save({"weight": torch.ones(1)}, checkpoint_id=plain)
+    from torch.distributed.checkpoint import FileSystemReader
+
+    reads = []
+    original = FileSystemReader.read_metadata
+
+    def read(reader):
+        reads.append(reader)
+        return original(reader)
+
+    monkeypatch.setattr(FileSystemReader, "read_metadata", read)
     check_checkpoint_placement(str(plain), None)
     check_checkpoint_placement(str(placed), meta)
+    assert len(reads) == 2
     for path, expected in (
         (plain, meta),
         (placed, None),
@@ -113,3 +124,45 @@ def test_fit_local_tables(tmp_path):
         read_loads(tmp_path, 1, 3)
     with pytest.raises(ValueError, match="No beneficial"):
         write_csv(path, first, fit(np.ones((1, 4)), 2, 3), 2)
+
+
+def _check_placement_on_two_ranks(rank, url, path, meta):
+    from datetime import timedelta
+
+    import torch.distributed as dist
+
+    from areal.engine.megatron_utils.checkpointer import _run_checkpoint_action
+
+    dist.init_process_group(
+        "gloo", rank=rank, world_size=2, init_method=url, timeout=timedelta(seconds=45)
+    )
+    try:
+
+        def check(expected):
+            assert rank == 0
+            check_checkpoint_placement(path, expected)
+
+        _run_checkpoint_action(rank, "placement validation", lambda: check(meta))
+        with pytest.raises(RuntimeError, match="placement or topology differs"):
+            _run_checkpoint_action(rank, "placement validation", lambda: check(None))
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.slow
+def test_placement_failure_reaches_every_rank(tmp_path):
+    """Nonreaders must exit the same failed preflight before model load."""
+    pytest.importorskip("megatron.core")
+    if not torch.distributed.is_gloo_available():
+        pytest.skip("Requires Gloo")
+    path = tmp_path / "checkpoint"
+    meta = _placement().checkpoint(tp=2, cp=1, pp=1, etp=1)
+    payload = io.BytesIO()
+    torch.save([meta], payload)
+    save({"ling_expert_placement/shard_0_1": payload}, checkpoint_id=path)
+    torch.multiprocessing.start_processes(
+        _check_placement_on_two_ranks,
+        args=((tmp_path / "group").as_uri(), str(path), meta),
+        nprocs=2,
+        start_method="fork",
+    )

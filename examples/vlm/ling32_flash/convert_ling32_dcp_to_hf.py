@@ -9,7 +9,6 @@ from __future__ import annotations
 import argparse
 import concurrent.futures
 import gc
-import io
 import json
 import math
 import multiprocessing as mp
@@ -155,19 +154,11 @@ def _identity_spec(layer_idx: int, suffix: str, shape: tuple[int, ...]) -> Tenso
 
 def load_expert_order(reader, config):
     """Read just the optional MCore ShardedObject, without loading optimizer state."""
-    key = "ling_expert_placement/shard_0_1"
-    keys = reader.cached_metadata.state_dict_metadata
-    if key not in keys:
-        if any(k.startswith("ling_expert_placement") for k in keys):
-            raise ValueError("Unknown Ling expert placement format")
+    from areal.models.mcore.ling_placement import read_checkpoint_placement
+
+    placement = read_checkpoint_placement(reader)
+    if placement is None:
         return None
-    state = {key: io.BytesIO()}
-    torch.distributed.checkpoint.load(state, storage_reader=reader, no_dist=True)
-    value = state[key]
-    if isinstance(value, io.BytesIO):
-        value.seek(0)
-        value = torch.load(value, weights_only=True)
-    (placement,) = value
     order = placement["physical_to_logical"]
     identity = list(range(config["num_experts"]))
     first = config.get("first_k_dense_replace", 0)

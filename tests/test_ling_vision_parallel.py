@@ -13,8 +13,35 @@ from areal.models.mcore.ling_vision import (
     insert_local_image_features,
     insert_sharded_image_features,
     local_image_features,
+    packed_vision_ddp_config,
     plan_packed_images,
 )
+
+
+@pytest.mark.parametrize(
+    "tower,projection", [(False, False), (True, False), (False, True), (True, True)]
+)
+def test_packed_vision_overlap_requires_frozen_parameters(tower, projection):
+    """All PP stages must agree even when the final microbatch has no images."""
+    from areal.api.cli_args import MegatronEngineConfig
+
+    config = MegatronEngineConfig()
+    config.freeze_vision_model = tower
+    config.freeze_vision_projection = projection
+    assert packed_vision_ddp_config(config) is config
+    config.ddp.overlap_grad_reduce = config.ddp.overlap_param_gather = True
+    config.ddp.align_param_gather = config.overlap_param_gather_with_optimizer_step = (
+        True
+    )
+    effective = packed_vision_ddp_config(config)
+    frozen = tower and projection
+    assert effective.ddp.overlap_grad_reduce == frozen
+    assert effective.ddp.overlap_param_gather == frozen
+    assert effective.ddp.align_param_gather == frozen
+    assert effective.overlap_param_gather_with_optimizer_step == frozen
+    assert config.ddp.overlap_grad_reduce and config.ddp.overlap_param_gather
+    config.wrap_with_ddp = False
+    assert packed_vision_ddp_config(config) is config
 
 
 def test_vision_reuses_all_pixels_and_reorders_local_vectors():

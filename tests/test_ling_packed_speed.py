@@ -7,6 +7,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from areal.models.mcore import ling_fla_compat as compat
 from areal.models.mcore import ling_kda_tuning as tuning
 from areal.models.mcore.ling_vl_rope import packed_ling_positions
 
@@ -74,26 +75,33 @@ def test_legacy_l2norm_canonicalizes_only_unused_nb_in_both_directions():
     mod = SimpleNamespace(
         l2norm_fwd_kernel=_Kernel(_legacy), l2norm_bwd_kernel=_Kernel(_legacy)
     )
-    tuning._reuse_l2norm(mod)
-    tuning._reuse_l2norm(mod)
-    for kernel in (mod.l2norm_fwd_kernel, mod.l2norm_bwd_kernel):
-        for t in (65535, 65536, 65537, 2097152):
-            grid = (t + 15) // 16
-            assert kernel[grid](T=t, D=128, NB=(t + 65535) // 65536) == (
-                grid,
-                dict(T=t, D=128, NB=1),
-            )
+    original = mod.l2norm_fwd_kernel, mod.l2norm_bwd_kernel
+    updates = compat._l2norm_updates(mod)
+    with compat.use_kernels(updates):
+        assert not compat._l2norm_updates(mod)
+        for kernel in (mod.l2norm_fwd_kernel, mod.l2norm_bwd_kernel):
+            for t in (65535, 65536, 65537, 2097152):
+                grid = (t + 15) // 16
+                assert kernel[grid](T=t, D=128, NB=(t + 65535) // 65536) == (
+                    grid,
+                    dict(T=t, D=128, NB=1),
+                )
+    assert (mod.l2norm_fwd_kernel, mod.l2norm_bwd_kernel) == original
+    with pytest.raises(RuntimeError, match="aborted"), compat.use_kernels(updates):
+        assert mod.l2norm_fwd_kernel is updates[0][2]
+        raise RuntimeError("aborted")
+    assert (mod.l2norm_fwd_kernel, mod.l2norm_bwd_kernel) == original
 
 
 def test_l2norm_does_not_replace_new_or_unrecognized_kernels():
     old = _Kernel(_legacy)
     mod = SimpleNamespace(l2norm_fwd_kernel=old, l2norm_bwd_kernel=_Kernel(_changed))
     with pytest.raises(RuntimeError, match="Unrecognized"):
-        tuning._reuse_l2norm(mod)
+        compat._l2norm_updates(mod)
     assert mod.l2norm_fwd_kernel is old
     new = SimpleNamespace(keys=["D"])
     mod = SimpleNamespace(l2norm_fwd_kernel=new, l2norm_bwd_kernel=new)
-    tuning._reuse_l2norm(mod)
+    compat._l2norm_updates(mod)
     assert mod.l2norm_bwd_kernel is new
 
 
@@ -112,7 +120,7 @@ def test_prune_preserves_full_tuner_for_other_shapes_and_dtypes():
     kernel.fn = SimpleNamespace(
         keys=["BT", "TRANSPOSE_STATE"], configs=configs, cache={"seen": 1}
     )
-    search = tuning._PackedSearch(kernel, {(32, 128, 2)})
+    search = compat._PackedSearch(kernel, {(32, 128, 2)})
     q = torch.empty(1, dtype=torch.bfloat16)
     kwargs = dict(
         H=8, K=128, V=128, BT=64, TRANSPOSE_STATE=False, cu_seqlens=object(), q=q, v=q
@@ -183,7 +191,7 @@ def test_stage_recompute_uses_actual_layer_counts_and_private_config(rank, monke
     )
     n = [21, 17, 17, 17][rank]
     decoder = SimpleNamespace(config=original, layers=[None] * n)
-    tuning.configure_stage_recompute(decoder, rank, 4, "0,0,1,2")
+    tuning.configure_stage_recompute(decoder, rank, 4, (0, 0, 1, 2))
     assert original.recompute_method == "uniform"
     if rank < 2:
         assert decoder.config is original
@@ -216,13 +224,13 @@ def test_packed_layout_flag_is_opt_in(fast):
         "input_ids": ids,
         "cu_seqlens": torch.tensor([0, 2, 8], dtype=torch.int32),
         "max_seqlen": 6,
-        "ling_flat_rope": fast,
+        "flat_packed_positions": fast,
     }
 
     def inspect_layout(**kwargs):
         incoming = kwargs["input_ids"]
         params = kwargs["packed_seq_params"]
-        assert getattr(params, "ling_flat_rope", False) == fast
+        assert kwargs.get("flat_packed_positions", False) == fast
         assert params.max_seqlen_q == 6
         if fast:
             torch.testing.assert_close(incoming, ids, rtol=0, atol=0)
@@ -273,7 +281,7 @@ def test_keep_last_layer_with_kda_replay(monkeypatch):
         num_layers_per_pipeline_rank=3,
         pg_collection=SimpleNamespace(tp=None),
     )
-    tuning.configure_stage_recompute(decoder, 3, 4, "0,0,0,1")
+    tuning.configure_stage_recompute(decoder, 3, 4, (0, 0, 0, 1))
     assert config.recompute_method == "uniform" and config.recompute_num_layers == 1
     x = torch.ones(1, requires_grad=True)
     out = recompute.checkpointed_forward(
@@ -337,10 +345,37 @@ def test_fla_packed_replay_outputs_and_gradients():
         return (out.detach(), *torch.autograd.grad(out, inputs, grad))
 
     expected = evaluate(False)
-    with pytest.MonkeyPatch.context() as patch:
-        for attr in ("l2norm_fwd_kernel", "l2norm_bwd_kernel"):
-            patch.setattr(target, attr, getattr(target, attr))
-        tuning._reuse_l2norm(target)
+    with compat.use_kernels(compat._l2norm_updates(target)):
         for reuse in (False, True):
             for actual, ref in zip(evaluate(reuse), expected, strict=True):
                 torch.testing.assert_close(actual, ref, rtol=0.02, atol=0.002)
+
+
+def test_worker_options_snapshot_and_warmup_lifecycle(monkeypatch):
+    """A failed step restores FLA and a retry reuses this worker's tuner."""
+    pytest.importorskip("megatron.core")
+    from areal.models.mcore.ling_sft import LingPackedSFT
+
+    monkeypatch.setenv("AREAL_LING_KDA_WARMUP_TOKENS", "32768")
+    monkeypatch.setenv("AREAL_LING_KEEP_LAYERS", "0,0,0,1")
+    monkeypatch.setenv("AREAL_LING_PACKED_ROPE", "1")
+    runtime = LingPackedSFT()
+    monkeypatch.setenv("AREAL_LING_PACKED_ROPE", "0")
+    assert runtime.options.packed_rope and not LingPackedSFT().options.packed_rope
+    assert runtime.options.keep_layers == (0, 0, 0, 1)
+    target = SimpleNamespace(kernel="original")
+    calls = []
+
+    def prepare(models, device, dtype, options):
+        calls.append(options.warmup_tokens)
+        return [(target, "kernel", "adapter")]
+
+    monkeypatch.setattr(tuning, "prepare_ling_kda", prepare)
+    for _ in range(2):
+        with runtime.training_context([], torch.device("cpu"), torch.float32):
+            assert target.kernel == "adapter"
+        assert target.kernel == "original"
+    assert calls == [32768]
+    monkeypatch.setenv("AREAL_LING_KDA_WARMUP_TOKENS", "127")
+    with pytest.raises(ValueError, match="WARMUP_TOKENS"):
+        LingPackedSFT()

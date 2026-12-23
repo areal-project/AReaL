@@ -12,12 +12,20 @@ from torch.distributed._functional_collectives import all_gather_tensor_autograd
 from areal.engine.megatron_utils.packed_context_parallel import (
     _build_cp_reassemble_indices,
 )
+from areal.models.mcore.vocab_parallel_head import ChunkedLMHeadOutput
 from areal.utils.data import MicroBatchItem
 
 
 class DenseRows(NamedTuple):
     labels: torch.Tensor
     indices: torch.Tensor | None
+
+    def restore(self, output: ChunkedLMHeadOutput) -> ChunkedLMHeadOutput:
+        return ChunkedLMHeadOutput(*restore_dense_rows(self, *output))
+
+    @property
+    def supervised_only(self) -> bool:
+        return False
 
 
 def plan_dense_rows(item: MicroBatchItem, *, cp: int, rank: int) -> DenseRows:
@@ -47,17 +55,26 @@ def plan_dense_rows(item: MicroBatchItem, *, cp: int, rank: int) -> DenseRows:
     return DenseRows(padded.chunk(cp)[rank], indices)
 
 
-def restore_dense_rows(
-    plan: DenseRows, logp: torch.Tensor, *diagnostics: torch.Tensor
-) -> tuple[torch.Tensor, ...]:
-    """Share one index across loss and diagnostics. Only logp needs gradients."""
-    if plan.indices is None:
-        return (logp, *diagnostics)
-    stats = torch.stack([value.detach() for value in diagnostics], dim=1)
+def _gather_rows(
+    logp: torch.Tensor, entropy: torch.Tensor, *stats: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    # Keep entropy connected if the selected loss backend supports gradients.
+    # Logp-only SFT never traverses the second gather in backward.
+    values = torch.stack((entropy, *stats), dim=1)
     if mpu.get_context_parallel_world_size() > 1:
         group = mpu.get_context_parallel_group()
         logp = all_gather_tensor_autograd(logp, 0, group)
-        stats = all_gather_tensor_autograd(stats, 0, group)
+        values = all_gather_tensor_autograd(values, 0, group)
+    return logp, values
+
+
+def restore_dense_rows(
+    plan: DenseRows, logp: torch.Tensor, *diagnostics: torch.Tensor
+) -> tuple[torch.Tensor, ...]:
+    """Restore differentiable logp and entropy using the same token map."""
+    if plan.indices is None:
+        return (logp, *diagnostics)
+    logp, stats = _gather_rows(logp, *diagnostics)
     return (
         logp.index_select(0, plan.indices),
         *stats.index_select(0, plan.indices).unbind(1),
@@ -74,6 +91,17 @@ class SupervisedRows(NamedTuple):
     labels: torch.Tensor
     original_indices: torch.Tensor
     original_size: int
+
+    def restore(self, output: ChunkedLMHeadOutput) -> ChunkedLMHeadOutput:
+        return ChunkedLMHeadOutput(*restore_supervised_rows(self, *output))
+
+    @property
+    def supervised_only(self) -> bool:
+        return True
+
+    @property
+    def output_processor(self) -> Callable:
+        return project_supervised_rows
 
 
 def plan_supervised_rows(
@@ -182,12 +210,7 @@ def restore_supervised_rows(
         dist.all_reduce(moments, op=dist.ReduceOp.SUM, group=tp_group)
         minimum, maximum = -bounds[0], bounds[1]
         mean, norm = moments[0] / tp, moments[1].sqrt()
-    # Entropy and vocabulary diagnostics never contribute to the SFT objective.
-    stats = torch.stack((entropy.detach(), minimum, maximum, mean, norm), dim=-1)
-    if mpu.get_context_parallel_world_size() > 1:
-        cp_group = mpu.get_context_parallel_group()
-        logp = all_gather_tensor_autograd(logp, 0, cp_group)
-        stats = all_gather_tensor_autograd(stats, 0, cp_group)
+    logp, stats = _gather_rows(logp, entropy, minimum, maximum, mean, norm)
     idx = plan.original_indices
     full_logp = logp.new_zeros(plan.original_size).index_copy(
         0, idx, logp[: idx.numel()]

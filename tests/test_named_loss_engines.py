@@ -73,6 +73,7 @@ def _namespace(monkeypatch, cp_size=1, cp_rank=0):
         "aggregate_eval_losses": lambda losses, group: torch.stack(losses).sum(),
         "tensor_container_to": lambda data, device: data,
         "record_training_batch": lambda *args: nullcontext(),
+        "trace_memory": lambda *args: None,
         "get_model_config": lambda model: model.config,
         "mpu": SimpleNamespace(
             get_data_parallel_group=lambda **kwargs: object(),
@@ -302,6 +303,7 @@ def test_megatron_train_and_eval_preserve_scalar_and_named_contracts(
 
     engine = SimpleNamespace(
         _weight_residency=None,
+        _packed_sft=None,
         hf_config=None,
         device="cpu",
         model=[
