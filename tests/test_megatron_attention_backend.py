@@ -136,6 +136,8 @@ def test_fa3_cp_modern_or_absent_interface_is_unchanged(monkeypatch, available):
 
 
 def test_implicit_flash_cp_uses_compatibility_hook(monkeypatch):
+    pytest.importorskip("megatron.core")
+    pytest.importorskip("mbridge")
     from megatron.core.transformer.enums import AttnBackend
 
     from areal.models.mcore import flash_attention_compat, registry
@@ -184,3 +186,36 @@ def test_fa3_cp_uninspectable_forward_is_left_alone(monkeypatch):
     monkeypatch.setattr(backends, "_flash_attn_bwd_v3", lambda **kwargs: None)
     assert not patch_te_flash_attention_3()
     assert backends._flash_attn_fwd_v3 is iter
+
+
+def test_fa3_cp_positional_windows_and_mixed_interfaces(monkeypatch):
+    import sys
+
+    from areal.models.mcore.flash_attention_compat import patch_te_flash_attention_3
+
+    def forward(value, window_size, tail):
+        return value, window_size, tail
+
+    def backward(value, causal, window_size, tail):
+        return None, None, None, (value, causal, window_size, tail)
+
+    aliases = SimpleNamespace(_flash_attn_fwd_v3=forward)
+    monkeypatch.setitem(
+        sys.modules,
+        "transformer_engine.pytorch.attention.dot_product_attention",
+        SimpleNamespace(backends=aliases),
+    )
+    for incompatible in (
+        iter,
+        lambda *, window_size: None,
+        lambda *, window_size, is_causal: None,
+        lambda *, window_size, window_size_left, causal: None,
+    ):
+        aliases._flash_attn_bwd_v3 = incompatible
+        assert not patch_te_flash_attention_3()
+        assert aliases._flash_attn_fwd_v3 is forward
+    aliases._flash_attn_bwd_v3 = backward
+    assert patch_te_flash_attention_3()
+    assert aliases._flash_attn_fwd_v3(1, 2, 3, 4) == (1, (2, 3), 4)
+    assert aliases._flash_attn_bwd_v3(1, True, 2, 3, 4) == (1, True, (2, 3), 4)
+    assert aliases._flash_attn_bwd_v3(1, True, (2, 3), 4) == (1, True, (2, 3), 4)

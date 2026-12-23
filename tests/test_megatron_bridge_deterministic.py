@@ -120,6 +120,7 @@ def _run_until_provider_finalize(
             bridge=_FakeBridge(provider),
             bridge_type="megatron-bridge",
         )
+    assert tf_config.attention_backend == provider.attention_backend
 
 
 @pytest.mark.parametrize("freeze_encoder", [False, True])

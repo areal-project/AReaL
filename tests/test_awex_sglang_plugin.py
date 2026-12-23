@@ -986,7 +986,11 @@ def test_weftmoe_release_discards_only_fp8_receive_buffers(monkeypatch, fp8, tag
     plugin._patch_memory_transitions()
     scheduler.release_memory_occupation(SimpleNamespace(tags=tags))
     discard = fp8 and (tags is None or "weights" in tags)
-    assert calls == ["unbind", (runner, {"discard_fp8": discard}), "release"]
+    assert calls == (
+        ["release"]
+        if tags == ["kv_cache"]
+        else ["unbind", (runner, {"discard_fp8": discard}), "release"]
+    )
 
 
 @pytest.mark.parametrize("separate_updater", [False, True])
@@ -1055,7 +1059,7 @@ def test_native_memory_dispatch_restores_frozen_draft(
     for version in range(3):
         scheduler._request_dispatcher._mapping[Request](Request(tags))
         scheduler.resume_memory_occupation(Request(tags))
-        assert len(captured) == (version if weftmoe else 0)
+        assert len(captured) == (version + 1 if weftmoe else 0)
         plugin.awex_receive_weights(version)
         torch.testing.assert_close(draft.weight, expected, rtol=0, atol=0)
         torch.testing.assert_close(draft.derived, derived, rtol=0, atol=0)
@@ -1099,3 +1103,104 @@ def test_weftmoe_graph_waits_for_update_and_kv_without_native_tag_tracking(monke
     assert events == ["updated"]
     scheduler.resume_memory_occupation(SimpleNamespace(tags=["kv_cache"]))
     assert events == ["updated", "capture"]
+
+
+def test_weftmoe_scheduler_requires_meta_server(monkeypatch):
+    from areal.engine.awex.plugins.sglang_plugin import awex_run_scheduler_process
+
+    monkeypatch.setenv("AREAL_USE_WEFTMOE", "1")
+    monkeypatch.delenv("AWEX_META_SERVER_ADDR", raising=False)
+    with pytest.raises(ValueError, match="AWEX_META_SERVER_ADDR"):
+        awex_run_scheduler_process()
+
+
+@pytest.mark.parametrize("fp8", [False, True])
+@pytest.mark.parametrize("update", [False, True])
+@pytest.mark.parametrize("staged", [False, True])
+def test_weftmoe_update_or_rollback(monkeypatch, fp8, update, staged):
+    monkeypatch.setenv("AREAL_USE_WEFTMOE", "1")
+    monkeypatch.setenv("WEFTMOE_FP8", str(int(fp8)))
+    events = []
+    monkeypatch.setitem(
+        sys.modules,
+        "weftmoe.sglang",
+        SimpleNamespace(
+            suspend=lambda runner, discard_fp8: events.append(("suspend", discard_fp8)),
+            resume=lambda runner: events.append("resume"),
+        ),
+    )
+    scheduler = SimpleNamespace(
+        tp_worker=SimpleNamespace(model_runner=object()),
+        tp_cpu_group=None,
+        tp_size=1,
+        release_memory_occupation=lambda request: None,
+        resume_memory_occupation=lambda request: None,
+    )
+    plugin = AwexSchedulerPlugin(scheduler)
+    plugin._receiver = SimpleNamespace(
+        release_fp8_bindings=lambda: None,
+        update_weights=lambda version: events.append(("update", version)),
+        wait_for_training_offloaded=lambda version: None,
+        signal_finished_weights_update=lambda: None,
+    )
+    plugin._patch_memory_transitions()
+    tags = ["kv_cache", "weights", "cuda_graph"] if staged else ["weights"]
+    for tag in tags:
+        scheduler.release_memory_occupation(SimpleNamespace(tags=[tag]))
+    assert events == [("suspend", fp8)]
+    if update:
+        monkeypatch.setitem(
+            sys.modules,
+            "sglang.srt.managers.io_struct",
+            SimpleNamespace(ResumeMemoryOccupationReqInput=SimpleNamespace),
+        )
+        plugin._weight_queue.put({"version": 7})
+        plugin.process_awex_queue()
+        if staged:
+            assert events[-1] == ("update", 7)
+            for tag in ("cuda_graph", "kv_cache"):
+                scheduler.resume_memory_occupation(SimpleNamespace(tags=[tag]))
+        assert events == [("suspend", fp8), ("update", 7), "resume"]
+    else:
+        if fp8:
+            with pytest.raises(RuntimeError, match="discarded WeftMoE FP8"):
+                for tag in reversed(tags):
+                    scheduler.resume_memory_occupation(SimpleNamespace(tags=[tag]))
+            assert events == [("suspend", True)]
+        else:
+            for tag in reversed(tags):
+                scheduler.resume_memory_occupation(SimpleNamespace(tags=[tag]))
+            assert events == [("suspend", False), "resume"]
+
+
+@pytest.mark.parametrize("idle", [False, True])
+def test_weftmoe_failed_release_avoids_stranding_bf16(monkeypatch, idle):
+    monkeypatch.setenv("AREAL_USE_WEFTMOE", "1")
+    monkeypatch.setenv("WEFTMOE_FP8", "0")
+    events = []
+    monkeypatch.setitem(
+        sys.modules,
+        "weftmoe.sglang",
+        SimpleNamespace(
+            suspend=lambda *a, **kw: events.append("suspend"),
+            resume=lambda runner: events.append("resume"),
+        ),
+    )
+
+    def fail(request):
+        raise RuntimeError("native release failed")
+
+    scheduler = SimpleNamespace(
+        tp_worker=SimpleNamespace(model_runner=object()),
+        is_fully_idle=lambda: idle,
+        release_memory_occupation=fail,
+        resume_memory_occupation=lambda request: None,
+    )
+    plugin = AwexSchedulerPlugin(scheduler)
+    plugin._patch_memory_transitions()
+    with pytest.raises(
+        RuntimeError, match="native release failed" if idle else "idle scheduler"
+    ):
+        scheduler.release_memory_occupation(SimpleNamespace(tags=["weights"]))
+    assert events == (["suspend", "resume"] if idle else [])
+    assert not plugin._weftmoe_suspended
