@@ -1,5 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 
+from types import SimpleNamespace
+from unittest.mock import patch
+
 import pytest
 import torch
 
@@ -9,6 +12,7 @@ from areal.utils.functional.vocab_parallel import (
     gather_logprobs_entropy,
 )
 from areal.utils.functional.vocab_parallel_kernels import (
+    TRITON_AVAILABLE,
     reusable_vocab_parallel_logits,
 )
 
@@ -91,6 +95,34 @@ def test_regular_entropy_path_remains_differentiable():
     )
 
 
+@pytest.mark.parametrize("enabled", [True, False])
+def test_fsdp_forwards_fused_logprobs_entropy_config(enabled: bool):
+    """The regular actor path forwards the default and the explicit opt-out."""
+    from areal.api.cli_args import TrainEngineConfig
+    from areal.engine import fsdp_engine
+
+    engine = fsdp_engine.FSDPEngine.__new__(fsdp_engine.FSDPEngine)
+    engine.config = TrainEngineConfig(logprobs_chunk_size=3, temperature=0.7)
+    if not enabled:
+        engine.config.enable_fused_logprobs_entropy = False
+    engine.parallel_helper = SimpleNamespace(tp_size=1, sp_size=1)
+    torch.manual_seed(76)
+    logits = torch.randn(7, 33, requires_grad=True)
+    tokens = torch.arange(7)
+    reference = logits.detach().clone().requires_grad_()
+    expected = _reference(reference, tokens.roll(-1), 0.7)
+
+    with patch.object(
+        fsdp_engine, "gather_logprobs_entropy", wraps=gather_logprobs_entropy
+    ) as gather:
+        actual = engine._compute_logprobs_entropy(logits, {"input_ids": tokens[None]})
+    assert gather.call_args.kwargs["enable_fused_logprobs_entropy"] is enabled
+    torch.testing.assert_close(actual, expected, rtol=1e-5, atol=2e-5)
+    for lp, entropy in (actual, expected):
+        (lp + entropy).sum().backward()
+    torch.testing.assert_close(logits.grad, reference.grad, rtol=1e-5, atol=2e-5)
+
+
 @pytest.mark.skipif(not CUDA_AVAILABLE, reason="CUDA is required for Triton kernels")
 @pytest.mark.parametrize("temperature", [0.7, 1.0, 1.5])
 def test_inplace_vocab_parallel_matches_reference_and_reuses_storage(
@@ -162,7 +194,8 @@ def test_inplace_vocab_parallel_rejects_invalid_temperature(temperature: float):
 
 
 @pytest.mark.skipif(not CUDA_AVAILABLE, reason="CUDA is required for Triton kernels")
-def test_reuse_logits_accepts_full_storage_squeeze_view():
+@pytest.mark.parametrize("enabled", [True, False])
+def test_reuse_logits_accepts_full_storage_squeeze_view(enabled: bool):
     """Megatron's full-storage squeeze view should reuse its owning FP32 buffer."""
     torch.manual_seed(321)
     leaf = torch.randn(1, 7, 33, device="cuda", requires_grad=True)
@@ -173,7 +206,11 @@ def test_reuse_logits_accepts_full_storage_squeeze_view():
 
     assert reusable_vocab_parallel_logits(logits) is owner
     logprobs, entropy = gather_logprobs_entropy(
-        logits, labels, reuse_logits=True, chunk_size=3
+        logits,
+        labels,
+        reuse_logits=True,
+        chunk_size=3,
+        enable_fused_logprobs_entropy=enabled,
     )
 
     expected_logprobs, expected_entropy = _reference(original, labels, 1.0)
@@ -301,7 +338,8 @@ def test_gather_logprobs_entropy_allows_inplace_masking():
 @pytest.mark.skipif(
     not CUDA_AVAILABLE or torch.version.cuda is None, reason="NVIDIA CUDA is required"
 )
-def test_strided_cuda_logits_preserve_gradients():
+@pytest.mark.parametrize("enabled", [True, False])
+def test_strided_cuda_logits_preserve_gradients(enabled: bool):
     """A non-contiguous vocabulary view stays differentiable and read-only."""
     torch.manual_seed(37)
     base = torch.randn(11, 130, device="cuda", requires_grad=True)
@@ -309,7 +347,13 @@ def test_strided_cuda_logits_preserve_gradients():
     reference = logits.detach().clone().requires_grad_()
     labels = torch.arange(11, device="cuda", dtype=torch.int32)
     expected = _reference(reference, labels.long(), 1.0)
-    actual = gather_logprobs_entropy(logits, labels, chunk_size=4)
+    actual = gather_logprobs_entropy(
+        logits, labels, chunk_size=4, enable_fused_logprobs_entropy=enabled
+    )
+    nodes = _autograd_node_names(actual[0])
+    assert ("_FusedVocabParallelLogProbsEntropyBackward" in nodes) is (
+        enabled and TRITON_AVAILABLE
+    )
     torch.testing.assert_close(actual, expected, rtol=1e-5, atol=2e-5)
     sum(t.sum() for t in actual).backward()
     sum(t.sum() for t in expected).backward()
