@@ -63,7 +63,7 @@ def _namespace(monkeypatch, cp_size=1, cp_rank=0):
         "torch": torch,
         "dist": distributed,
         "TRANSPORT_DUMMY_KEY": TRANSPORT_DUMMY_KEY,
-        "ChunkedLMHeadOutput": SimpleNamespace,
+        "TokenLogprobsAndStats": SimpleNamespace,
         "compute_microbatch_loss_weight": compute_microbatch_loss_weight,
         "compute_total_loss_weight": compute_total_loss_weight,
         "normalize_loss": normalize_loss,
@@ -303,7 +303,7 @@ def test_megatron_train_and_eval_preserve_scalar_and_named_contracts(
 
     engine = SimpleNamespace(
         _weight_residency=None,
-        _packed_sft=None,
+        _packed_sft_adapter=None,
         hf_config=None,
         device="cpu",
         model=[

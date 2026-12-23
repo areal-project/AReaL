@@ -16,7 +16,6 @@ from contextlib import contextmanager, nullcontext
 from datetime import datetime
 from typing import TYPE_CHECKING, Any
 
-import mbridge
 import torch
 import torch.distributed as dist
 from megatron.core import parallel_state as mpu
@@ -35,8 +34,6 @@ from torch import nn
 from torchdata.stateful_dataloader import StatefulDataLoader
 from transformers import PretrainedConfig
 
-import areal.models.mcore.bailing_moe_bridge  # noqa: F401  # register bridge
-import areal.models.mcore.bailing_v3_bridge  # noqa: F401  # register bridge
 from areal.api import (
     FinetuneSpec,
     InferenceEngine,
@@ -72,21 +69,12 @@ from areal.engine.core.distributed import (
 from areal.engine.core.model import (
     SequencePackingMode,
     disable_dropout_in_model,
-    is_qwen3_5_model,
-    is_valid_vision_model,
     lang_config,
-    requires_padded_seq,
-    resolve_sequence_packing_mode,
     validate_model_packed_seq_dependencies,
 )
 from areal.engine.megatron_utils.activation_storage import (
     install_activation_storage_tracking,
     track_activation_storage,
-)
-from areal.engine.megatron_utils.bailing_v3 import (
-    BailingV3MlaWeightPairs,
-    is_bailing_v3,
-    validate_bailing_v3_weight_update,
 )
 from areal.engine.megatron_utils.checkpointer import MegatronCheckpointManager
 from areal.engine.megatron_utils.deterministic import set_deterministic_algorithms
@@ -100,10 +88,13 @@ from areal.engine.megatron_utils.loss import (
     scale_named_loss_for_native,
 )
 from areal.engine.megatron_utils.megatron import (
+    WeightGrouper,
     all_gather_param,
     convert_to_hf,
     get_named_parameters,
+    make_weight_grouper,
     remove_padding,
+    validate_weight_update,
 )
 from areal.engine.megatron_utils.megatron_lora import get_vllm_lora_target_modules
 from areal.engine.megatron_utils.optimizer_chain import iter_megatron_optimizer_leaves
@@ -127,7 +118,6 @@ from areal.engine.megatron_utils.transport import (
 from areal.engine.r3.asserts import r3_error
 from areal.engine.r3.config import (
     R3MoEConfig,
-    resolve_moe_layer_indices,
     resolve_r3_moe_config,
 )
 from areal.engine.r3.discovery import (
@@ -145,7 +135,6 @@ from areal.engine.r3.orchestration import (
 from areal.engine.r3.transport import localize_r3_tensor
 from areal.infra.dist_rollout import DistRolloutCoordinator
 from areal.infra.platforms import current_platform, is_npu_available
-from areal.models.mcore.bailing_v3_bridge import BailingV3Bridge
 from areal.models.mcore.hf_load import load_weights_from_hf_with_mbridge_fast
 from areal.models.mcore.hf_save import (
     save_critic_value_head,
@@ -155,14 +144,24 @@ from areal.models.mcore.mcore_bridge_adapter import MCoreBridgeAdapter
 from areal.models.mcore.mcore_bridge_checkpoint import (
     finalize_mcore_bridge_checkpoint,
 )
+from areal.models.mcore.model_layout import (
+    R3_PACKING_ERROR,
+    ModelLayout,
+    resolve_model_layout,
+)
+from areal.models.mcore.packed_sft import PackedSFTAdapter, configure_packed_sft
 from areal.models.mcore.registry import (
+    build_mbridge,
+    checkpoint_metadata_for,
+    drops_mtp_head,
+    fp8_training_policy,
     make_hf_and_mcore_config,
     make_mcore_model,
     unwrap_to_gpt_model,
 )
-from areal.models.mcore.vision_checkpoint import checkpoint_qwen3_5_vision_blocks
+from areal.models.mcore.vision_checkpoint import checkpoint_vision_blocks
 from areal.models.mcore.vocab_parallel_head import (
-    ChunkedLMHeadOutput,
+    TokenLogprobsAndStats,
     chunked_lm_head_logprobs_entropy,
 )
 from areal.models.tree_attn.functional import (
@@ -304,10 +303,10 @@ def _validate_areal_lm_head_compatibility(
 
 
 def _map_chunked_lm_head_output(
-    output: ChunkedLMHeadOutput,
+    output: TokenLogprobsAndStats,
     fn: Callable[[torch.Tensor], torch.Tensor],
-) -> ChunkedLMHeadOutput:
-    return ChunkedLMHeadOutput(*(fn(tensor) for tensor in output))
+) -> TokenLogprobsAndStats:
+    return TokenLogprobsAndStats(*(fn(tensor) for tensor in output))
 
 
 def _padded_lm_head_labels(
@@ -408,6 +407,15 @@ class MegatronEngine(TrainEngine):
         }
     )
 
+    @property
+    def bridge_cls(self) -> str:
+        """Compatibility alias for callers using the original backend name."""
+        return self.bridge_type
+
+    @bridge_cls.setter
+    def bridge_cls(self, value: str) -> None:
+        self.bridge_type = value
+
     def __init__(self, config: TrainEngineConfig):
         self.config = config
         self.hf_config: PretrainedConfig
@@ -421,7 +429,7 @@ class MegatronEngine(TrainEngine):
         self.optimizer = None
         self.lr_scheduler = None
         self.bridge = None
-        self._packed_sft = None
+        self._packed_sft_adapter: PackedSFTAdapter | None = None
         self.process_group_initialized = False
         self._initialized = False
         self._has_finalized_model_grads = False
@@ -459,7 +467,7 @@ class MegatronEngine(TrainEngine):
             self.fp8_config.direct_convert if self.enable_fp8 else False
         )
         self.quantization_config: dict[str, int | str | list[str]] | None = None
-        self.bridge_cls: str = getattr(self.mcore_config, "bridge_type", "mbridge")
+        self.bridge_type: str = getattr(self.mcore_config, "bridge_type", "mbridge")
         self.bridge_lora: MegatronBridgeLoRA | None = None
         self.is_vision_model: bool = False
         self.sequence_packing_mode: SequencePackingMode | None = None
@@ -539,7 +547,7 @@ class MegatronEngine(TrainEngine):
 
         apply_megatron_bridge_lora_patch()
         assert self.model is not None, "Model must be initialized before applying LoRA."
-        assert self.bridge_cls == "megatron-bridge"
+        assert self.bridge_type == "megatron-bridge"
 
         target_modules = list(self.config.target_modules or [])
         if not target_modules or "all-linear" in target_modules:
@@ -605,7 +613,7 @@ class MegatronEngine(TrainEngine):
         )
         self.engine_lock = DistributedLock("train_engine_lock")
 
-        if self.config.use_lora and self.bridge_cls != "megatron-bridge":
+        if self.config.use_lora and self.bridge_type != "megatron-bridge":
             raise NotImplementedError(
                 "MegatronEngine LoRA POC currently only supports bridge_type='megatron-bridge'. "
                 "mbridge does not support LoRA in this path."
@@ -614,20 +622,15 @@ class MegatronEngine(TrainEngine):
         self.tokenizer = load_hf_tokenizer(self.config.path)
 
         with patch_bridge_for_tree_training(
-            self.enable_tree_training and self.bridge_cls == "mbridge"
+            self.enable_tree_training and self.bridge_type == "mbridge"
         ):
             self.bridge = self._build_hf_mcore_bridge()
-            self._packed_sft = (
-                getattr(self.bridge, "packed_sft_adapter", None)
-                if self._packed_sft_files
-                else None
-            )
 
             self.hf_config, self.tf_config = make_hf_and_mcore_config(
                 self.config.path,
                 dtype=self.dtype,
                 bridge=self.bridge,
-                bridge_type=self.bridge_cls,
+                bridge_type=self.bridge_type,
             )
             self.tf_config = configure_pipeline_layer_splits(
                 self.parallel_strategy, self.hf_config, self.tf_config
@@ -640,53 +643,35 @@ class MegatronEngine(TrainEngine):
             if self.mcore_config.use_deterministic_algorithms:
                 set_deterministic_algorithms(self.tf_config, prebuild=True)
 
-            self.is_vision_model = is_valid_vision_model(self.hf_config.model_type)
-            self.sequence_packing_mode = resolve_sequence_packing_mode(
-                self.hf_config.model_type, self.bridge_cls
-            )
+            self.is_vision_model = self.model_layout.vision
+            self.sequence_packing_mode = self.model_layout.packing
             self.use_model_packed_seq = (
                 self.sequence_packing_mode == SequencePackingMode.MODEL_THD
             )
-            if (
-                ft_spec.expert_placement_csv is not None or ft_spec.supervised_lm_head
-            ) and (
-                self._packed_sft is None
-                or not self.use_model_packed_seq
-                or self.config.is_critic
-                or self.enable_tree_training
-                or self.mcore_config.enable_mtp
-                or self.mcore_config.enable_mtp_training
-            ):
-                raise ValueError(
-                    "expert_placement and supervised_lm_head require packed Ling "
-                    "mbridge SFT without MTP or tree training"
-                )
-            if self._packed_sft is not None:
-                self.mcore_config = self._packed_sft.configure(
-                    ft_spec,
-                    self.config,
-                    self.tf_config,
-                    self.parallel_strategy,
-                )
+            self._packed_sft_adapter, self.mcore_config = configure_packed_sft(
+                self.bridge,
+                ft_spec,
+                self.config,
+                self.tf_config,
+                self.parallel_strategy,
+                model_owned_thd=self.use_model_packed_seq,
+                tree_training=self.enable_tree_training,
+            )
             validate_model_packed_seq_dependencies(
                 self.hf_config.model_type,
-                self.bridge_cls,
+                self.bridge_type,
                 self.parallel_strategy.context_parallel_size,
             )
-            # ``PADDED`` is the input-routing fallback for every VLM without a
-            # model-owned THD contract. ``use_padded_seq`` is narrower: it
-            # enables Qwen3.5/GDN-specific dense-mask and LM-head semantics.
-            self.use_padded_seq = requires_padded_seq(
-                self.hf_config.model_type, self.bridge_cls
-            )
+            self.use_padded_seq = self.model_layout.use_padded_seq
             if (
                 self._r3_enabled
-                and self.bridge_cls == "mcore-bridge"
-                and not self._supports_r3_qwen4_exp_replay()
+                and self.bridge_type == "mcore-bridge"
+                and not self.model_layout.supports_replay(
+                    self.tf_config, self.sequence_packing_mode
+                )
             ):
                 raise ValueError(
-                    "R3 with mcore-bridge requires the Qwen4Exp all-MoE "
-                    "WRAPPER_THD path with zigzag CP and native routing replay."
+                    "Routing replay requires a validated model layout with zigzag CP"
                 )
             if self.is_vision_model:
                 if (
@@ -698,7 +683,7 @@ class MegatronEngine(TrainEngine):
                         "model-owned or wrapper-owned THD contract. "
                         f"Got context_parallel_size={self.parallel_strategy.context_parallel_size} "
                         f"for model_type={self.hf_config.model_type} and "
-                        f"bridge_type={self.bridge_cls}."
+                        f"bridge_type={self.bridge_type}."
                     )
                 self.processor, self.tokenizer = load_hf_processor_and_tokenizer(
                     self.config.path
@@ -729,8 +714,8 @@ class MegatronEngine(TrainEngine):
             # dispatch in _update_weights_from_distributed silently falls back).
             if self.mcore_config.use_bridge_for_update_weights:
                 fallback_reasons = []
-                if self.bridge_cls not in ("megatron-bridge", "mcore-bridge"):
-                    fallback_reasons.append(f"bridge_type={self.bridge_cls!r}")
+                if self.bridge_type not in ("megatron-bridge", "mcore-bridge"):
+                    fallback_reasons.append(f"bridge_type={self.bridge_type!r}")
                 if self.quantization_config:
                     fallback_reasons.append("FP8/quantized training")
                 if self.config.use_lora:
@@ -748,15 +733,15 @@ class MegatronEngine(TrainEngine):
                     tf_config=self.tf_config,
                     mcore_config=self.mcore_config,
                     bridge=self.bridge,
-                    bridge_type=self.bridge_cls,
+                    bridge_type=self.bridge_type,
                     is_critic=self.config.is_critic,
                     use_lora=self.config.use_lora,
                 )
                 if self.config.gradient_checkpointing:
-                    vision_blocks = checkpoint_qwen3_5_vision_blocks(models)
+                    vision_blocks = checkpoint_vision_blocks(models)
                     if vision_blocks:
                         self.logger.info(
-                            "Enabled activation checkpointing for %d Qwen3.5 vision blocks",
+                            "Enabled activation checkpointing for %d vision blocks",
                             vision_blocks,
                         )
 
@@ -842,8 +827,8 @@ class MegatronEngine(TrainEngine):
 
         primary_model = self.model[0]
         model_config = get_model_config(primary_model)
-        if self._packed_sft is not None:
-            self._packed_sft.setup_vision(
+        if self._packed_sft_adapter is not None:
+            self._packed_sft_adapter.on_model_built(
                 primary_model, self._packed_sft_files, self.mcore_config
             )
 
@@ -994,56 +979,16 @@ class MegatronEngine(TrainEngine):
         return glu_fc1_names
 
     def _build_hf_mcore_bridge(self):
-        if self.bridge_cls == "mbridge":
+        if self.bridge_type == "mbridge":
             hf_config = PretrainedConfig.from_pretrained(
                 self.config.path, trust_remote_code=True
             )
-            architectures = getattr(hf_config, "architectures", None) or []
-            is_ling_vl = "BailingMoeV3VLForConditionalGeneration" in architectures
-            freeze_vision = getattr(self.mcore_config, "freeze_vision_model", None)
-            freeze_projection = getattr(
-                self.mcore_config, "freeze_vision_projection", None
+            self.bridge = build_mbridge(
+                hf_config,
+                path=self.config.path,
+                config=self.mcore_config,
+                packed_sft=bool(getattr(self, "_packed_sft_files", ())),
             )
-            if not is_ling_vl and (
-                freeze_vision is not None or freeze_projection is not None
-            ):
-                raise ValueError("Vision freezing with mbridge requires Ling VL")
-            if is_ling_vl:
-                from transformers import AutoConfig
-
-                from areal.models.mcore.ling_vl_bridge import LingVLBridge
-
-                with hf_module_lock():
-                    vl_config = AutoConfig.from_pretrained(
-                        self.config.path, trust_remote_code=True
-                    )
-                self.bridge = LingVLBridge(
-                    vl_config,
-                    freeze_vision_model=bool(freeze_vision),
-                    freeze_vision_projection=bool(freeze_projection),
-                    packed_sft=bool(self._packed_sft_files),
-                )
-            elif "BailingMoeV3ForCausalLM" in architectures:
-                if self.mcore_config.enable_mtp:
-                    raise ValueError(
-                        "BailingMoeV3 mbridge does not support enable_mtp; "
-                        "the first open-source implementation intentionally "
-                        "drops the MTP head."
-                    )
-                if (self.mcore_config.virtual_pipeline_parallel_size or 1) > 1:
-                    raise ValueError(
-                        "BailingMoeV3 does not support virtual pipeline "
-                        "parallelism; set virtual_pipeline_parallel_size=1."
-                    )
-                # BailingMoeV3 flash checkpoints keep model_type="bailing_hybrid",
-                # which overlaps the v2.5 bridge registration. Dispatch by
-                # architecture so KDA + gated-MLA weights use the v3 bridge.
-                self.bridge = BailingV3Bridge(hf_config)
-            else:
-                with hf_module_lock():
-                    self.bridge = mbridge.AutoBridge.from_pretrained(
-                        self.config.path, trust_remote_code=True
-                    )
             self.bridge.dtype = self.dtype
             if self.mcore_config.disable_parameter_transpose_cache:
                 self.bridge.set_extra_args(disable_parameter_transpose_cache=True)
@@ -1116,7 +1061,7 @@ class MegatronEngine(TrainEngine):
                 "Using mbridge to create models and hf model save/load in MegatronEngine."
             )
 
-        elif self.bridge_cls == "megatron-bridge":
+        elif self.bridge_type == "megatron-bridge":
             from megatron.bridge import AutoBridge as MegatronBridgeAutoBridge
 
             if self.enable_tree_training:
@@ -1133,7 +1078,7 @@ class MegatronEngine(TrainEngine):
                 "Using megatron-bridge to create models and hf model save/load in MegatronEngine."
             )
 
-        elif self.bridge_cls == "mcore-bridge":
+        elif self.bridge_type == "mcore-bridge":
             if self.mcore_config.enable_mtp_training:
                 raise NotImplementedError(
                     "The pinned mcore-bridge does not support MCore 0.19 MTP "
@@ -1292,17 +1237,9 @@ class MegatronEngine(TrainEngine):
         return self
 
     def connect_engine(self, engine: InferenceEngine, meta: WeightUpdateMeta):
-        if self.bridge_cls == "mcore-bridge":
+        if self.bridge_type == "mcore-bridge":
             if meta.type == "awex":
-                if self.hf_config.architectures != ["Qwen4ExpForConditionalGeneration"]:
-                    raise NotImplementedError(
-                        "mcore-bridge AWEX requires the explicit Qwen4Exp adapter."
-                    )
-                from areal.models.mcore.qwen4_exp_awex_binding import (
-                    actor_frozen_binder,
-                )
-
-                actor_frozen_binder(self)
+                self.bridge.prepare_awex(self)
             if (
                 meta.type == "xccl"
                 and not self.mcore_config.use_bridge_for_update_weights
@@ -1508,9 +1445,10 @@ class MegatronEngine(TrainEngine):
                 raise ValueError(f"Unknown weight format {meta.weight_format}. ")
 
     def load(self, meta: SaveLoadMeta):
-        binder = getattr(self, "_qwen4_awex_frozen_binder", None)
-        if binder is not None:
-            binder.invalidate()
+        bridge = getattr(self, "bridge", None)
+        invalidate = getattr(bridge, "invalidate_weight_cache", None)
+        if invalidate is not None:
+            invalidate()
         with self._checkpoint_aware_context(
             with_model=True, with_optimizer=meta.with_optim
         ):
@@ -1639,48 +1577,15 @@ class MegatronEngine(TrainEngine):
             candidate_fields=("num_moe_experts", "num_experts"),
         )
 
-    def _supports_r3_qwen4_exp_replay(self) -> bool:
-        """The bridge preserves token rows through this packed multimodal path."""
-        hf_config = getattr(self, "hf_config", None)
-        tf_config = getattr(self, "tf_config", None)
-        if not (
-            self.bridge_cls == "mcore-bridge"
-            and getattr(hf_config, "model_type", None) == "qwen4_exp"
-            and getattr(hf_config, "architectures", None)
-            == ["Qwen4ExpForConditionalGeneration"]
-            and self.sequence_packing_mode == SequencePackingMode.WRAPPER_THD
-            and getattr(tf_config, "cp_partition_mode", "zigzag") == "zigzag"
-            and getattr(tf_config, "moe_enable_routing_replay", False)
-            and not getattr(tf_config, "mtp_num_layers", None)
-        ):
-            return False
-        # This bridge's integer periodic-layer convention differs from native
-        # MCore. Restrict this path to the deployed all-MoE decoder layout.
-        return len(resolve_moe_layer_indices(tf_config)) == tf_config.num_layers
-
-    def _supports_r3_ling_vl_replay(self) -> bool:
-        """LingVL packs expanded visual rows inside the model before zigzag CP."""
-        hf = getattr(self, "hf_config", None)
-        tf = getattr(self, "tf_config", None)
-        if not (
-            self.bridge_cls == "mbridge"
-            and getattr(hf, "model_type", None) == "bailing_moe_v3_vl"
-            and getattr(hf, "architectures", None)
-            == ["BailingMoeV3VLForConditionalGeneration"]
-            and self.sequence_packing_mode == SequencePackingMode.MODEL_THD
-            and getattr(tf, "cp_partition_mode", "zigzag") == "zigzag"
-            and getattr(tf, "moe_enable_routing_replay", False)
-            and not getattr(tf, "mtp_num_layers", None)
-        ):
-            return False
-        text = getattr(hf, "text_config", hf)
-        dense = getattr(text, "first_k_dense_replace", 0)
-        # SGLang emits empty slots for leading dense layers only.
-        return resolve_moe_layer_indices(tf) == tuple(range(dense, tf.num_layers))
+    @functools.cached_property
+    def model_layout(self) -> ModelLayout:
+        return resolve_model_layout(
+            self.hf_config, self.bridge_type, getattr(self, "bridge", None)
+        )
 
     def _validate_r3_packing(self) -> None:
-        supported_vision = self.is_vision_model and (
-            self._supports_r3_qwen4_exp_replay() or self._supports_r3_ling_vl_replay()
+        supported_vision = self.is_vision_model and self.model_layout.supports_replay(
+            self.tf_config, self.sequence_packing_mode
         )
         use_padded_seq = getattr(self, "use_padded_seq", False)
         if (
@@ -1689,7 +1594,7 @@ class MegatronEngine(TrainEngine):
             or use_padded_seq
         ):
             raise r3_error(
-                "R3 requires packed text, supported Qwen4Exp WRAPPER_THD or LingVL MODEL_THD",
+                R3_PACKING_ERROR,
                 enable_tree_training=self.enable_tree_training,
                 is_vision_model=self.is_vision_model,
                 use_padded_seq=use_padded_seq,
@@ -2122,7 +2027,7 @@ class MegatronEngine(TrainEngine):
         self,
         mb_list: MicroBatchList,
         process_output_fn: Callable[
-            [torch.Tensor | ChunkedLMHeadOutput, dict[str, Any]],
+            [torch.Tensor | TokenLogprobsAndStats, dict[str, Any]],
             torch.Tensor | tuple[torch.Tensor, torch.Tensor] | None,
         ],
         forward_only: bool = False,
@@ -2142,27 +2047,34 @@ class MegatronEngine(TrainEngine):
 
         def forward_step(batch_iter, model):
             source_mb: MicroBatchItem = next(batch_iter)
+            forward_plan = None
             if "sft_pack_indices" in source_mb.padded_mb:
                 from areal.dataset.packed_sft import load_pack_vision
 
                 padded = dict(source_mb.padded_mb)
-                rows = padded.pop("sft_pack_indices")
-                source_mb = source_mb._replace(padded_mb=padded)
-                plan_vision = None
-                if self._packed_sft is not None:
-                    plan_vision = self._packed_sft.prepare_inputs(
-                        source_mb,
-                        training=not forward_only,
-                        gather_cp_output=gather_cp_output,
-                    )
+                data_rows = padded.pop("sft_pack_indices")
+                adapter = self._packed_sft_adapter
                 padded.update(
                     load_pack_vision(
                         self._packed_sft_files,
-                        rows,
+                        data_rows,
                         pixels=mpu.is_pipeline_first_stage(),
-                        plan_vision=plan_vision,
+                        plan_vision=adapter.plan_images(padded)
+                        if adapter is not None
+                        else None,
                     )
                 )
+                source_mb = source_mb._replace(padded_mb=padded)
+                if adapter is not None:
+                    forward_plan = tensor_container_to(
+                        adapter.plan_forward(
+                            source_mb,
+                            training=not forward_only,
+                            gather_cp_output=gather_cp_output,
+                        ),
+                        self.device,
+                        non_blocking=True,
+                    )
             # Keep MicroBatchList CPU-only. The returned accelerator dictionaries
             # are owned solely by this forward step and cannot accumulate in the
             # source list as the schedule consumes more microbatches.
@@ -2236,41 +2148,23 @@ class MegatronEngine(TrainEngine):
             has_vision_inputs = any(
                 _is_multi_modal_payload_key(key) for key in mb_input.padded_mb
             )
-            qwen4_wrapper_thd = (
-                self.bridge_cls == "mcore-bridge"
-                and self.sequence_packing_mode == SequencePackingMode.WRAPPER_THD
-                and self.hf_config.architectures == ["Qwen4ExpForConditionalGeneration"]
-            )
-            qwen35_model_thd = self.use_model_packed_seq and is_qwen3_5_model(
-                self.hf_config.model_type
-            )
-            # Both wrappers retain visual embedding/fusion and mRoPE before
-            # their THD/CP split. Hidden-state mode bypasses only the inner
-            # language model's final projection, so image/video inputs do not
-            # change the chunked LM Head's hidden-state or label contract.
             if (
                 use_chunked_lm_head
-                and not (qwen4_wrapper_thd or qwen35_model_thd)
                 and (
                     has_vision_inputs
                     or (self.is_vision_model and not self.use_padded_seq)
                 )
+                and not self.model_layout.chunked_vision_head
             ):
                 raise NotImplementedError(
-                    "chunked LM Head vision inputs require Qwen3.5 "
-                    "megatron-bridge model-owned THD or Qwen4Exp "
-                    "mcore-bridge wrapper-owned THD; text-only Qwen3.5 "
-                    "also supports padded BSHD"
+                    "chunked LM Head vision inputs require a bridge with aligned hidden states"
                 )
 
             # MTP training: pass the token loss mask through the model's actual
             # THD or BSHD layout. MCore 0.19 derives MTP labels directly from
             # input_ids when the main forward keeps labels=None, so AReaL only
             # needs to provide the aligned supervision mask.
-            # This is intentionally enabled by the training config rather than
-            # gated by the model family: Qwen3.5 is registered as vision-capable
-            # but its text-only and multimodal batches use the same padded MTP
-            # label path. The token loss mask excludes prompt/image tokens;
+            # The token loss mask excludes prompt/image tokens and
             # synchronized rolling additionally removes unavailable future-token
             # targets at sequence and padding boundaries. For packed CP, the
             # forward wrapper applies the same zigzag split to these channels as
@@ -2308,7 +2202,8 @@ class MegatronEngine(TrainEngine):
             output = packed_context_parallel_forward(
                 model,
                 mb_input.padded_mb,
-                gather_cp_output=not cp_local and "sft_rows" not in mb_input.padded_mb,
+                gather_cp_output=not cp_local,
+                forward_plan=forward_plan,
                 is_vision_model=self.is_vision_model,
                 use_padded_seq=self.use_padded_seq,
                 use_model_packed_seq=self.use_model_packed_seq,
@@ -2318,11 +2213,11 @@ class MegatronEngine(TrainEngine):
                 ),
                 return_hidden_states=use_chunked_lm_head,
                 use_wrapper_packed_seq=(
-                    self.bridge_cls == "mcore-bridge"
+                    (self.is_vision_model or self.bridge_type == "mcore-bridge")
                     and self.sequence_packing_mode == SequencePackingMode.WRAPPER_THD
                 ),
                 language_model_only=(
-                    self.bridge_cls == "mcore-bridge"
+                    self.bridge_type == "mcore-bridge"
                     and self.mcore_config.language_model_only
                 ),
             )
@@ -2415,7 +2310,7 @@ class MegatronEngine(TrainEngine):
                 if loss_output is None:
                     device = (
                         output_.logprobs.device
-                        if isinstance(output_, ChunkedLMHeadOutput)
+                        if isinstance(output_, TokenLogprobsAndStats)
                         else output_.device
                     )
                     loss_output = torch.tensor(1.0, device=device)
@@ -2425,9 +2320,12 @@ class MegatronEngine(TrainEngine):
                 return loss_output, {}
 
             if is_pipeline_last_stage:
-                if "sft_rows" in mb_input.padded_mb:
+                if (
+                    forward_plan is not None
+                    and forward_plan.projection_plan is not None
+                ):
                     inputs = dict(
-                        mb_input.orig_mb, sft_rows=mb_input.padded_mb["sft_rows"]
+                        mb_input.orig_mb, _projection_plan=forward_plan.projection_plan
                     )
                     return output, functools.partial(_process_output, inputs)
                 if use_chunked_lm_head:
@@ -2478,8 +2376,8 @@ class MegatronEngine(TrainEngine):
         try:
             r3_context = self._prepare_r3_forward_context(mb_list)
             context = nullcontext()
-            if getattr(self, "_packed_sft", None) is not None:
-                context = self._packed_sft.training_context(
+            if getattr(self, "_packed_sft_adapter", None) is not None:
+                context = self._packed_sft_adapter.schedule_context(
                     self.model, self.device, self.dtype, forward_only=forward_only
                 )
             with context, trace_scope("megatron_engine.forward_backward"):
@@ -2595,9 +2493,9 @@ class MegatronEngine(TrainEngine):
 
             activation_context = nullcontext()
             if self._weight_residency is not None:
-                if self._packed_sft is not None:
+                if self._packed_sft_adapter is not None:
                     # Exclude one-time synthetic warmup from activation tracking.
-                    self._packed_sft.prepare_training(
+                    self._packed_sft_adapter.prepare_training(
                         self.model, self.device, self.dtype
                     )
                 install_activation_storage_tracking()
@@ -3044,40 +2942,21 @@ class MegatronEngine(TrainEngine):
 
     def _validate_fp8_consistency(self):
         """Validate source storage separately from FP8 compute precision."""
-        train_fp8 = self.enable_fp8
-        if (
-            train_fp8
-            and self.bridge_cls == "megatron-bridge"
-            and self.hf_config.model_type in ("qwen3_5", "qwen3_5_text")
-        ):
-            if (
-                self.dtype != torch.bfloat16
-                or self.fp8_config.param
-                or self.mcore_config.ddp.fp8_param_gather
-            ):
-                raise ValueError(
-                    "Qwen3.5 FP8 with Megatron-Bridge requires BF16 parameter "
-                    "storage: set dtype=bfloat16, fp8_config.param=false and "
-                    "ddp.fp8_param_gather=false."
-                )
-            if self.quantization_config:
-                raise ValueError(
-                    "Load a BF16 Qwen3.5 checkpoint for FP8 training; configure the "
-                    "FP8 rollout checkpoint separately in sglang.model_path."
-                )
+        if not self.enable_fp8:
             return
-        weights_fp8 = (
-            self.quantization_config is not None
-            and self.quantization_config.get("quant_method", None) == "fp8"
-        )
-
-        if train_fp8 and not weights_fp8:
+        policy = fp8_training_policy(self.bridge_type, self.hf_config)
+        if policy is not None:
+            policy.validate_storage(
+                dtype=self.dtype,
+                fp8_config=self.fp8_config,
+                ddp=self.mcore_config.ddp,
+                quantization_config=self.quantization_config,
+            )
+            return
+        if (self.quantization_config or {}).get("quant_method") != "fp8":
             raise RuntimeError(
-                "FP8 configuration error: "
-                "If training uses FP8, quantization_config must exist "
-                "and quant_method must be 'fp8' (weights must be FP8). "
-                f"Training fp8={train_fp8}, "
-                f"weights fp8={weights_fp8}, "
+                "FP8 configuration error: If training uses FP8, quantization_config "
+                "must exist and quant_method must be 'fp8' (weights must be FP8). "
                 f"quantization_config={self.quantization_config}"
             )
 
@@ -3251,17 +3130,10 @@ class MegatronEngine(TrainEngine):
         )
 
         optimizer_kwargs = {}
-        if (
-            self.bridge_cls == "mcore-bridge"
-            and self.hf_config.model_type == "qwen4_exp"
-        ):
-            from areal.models.mcore.mcore_bridge_adapter import (
-                qwen4_exp_optimizer_overrides,
-            )
-
-            optimizer_kwargs["config_overrides"] = qwen4_exp_optimizer_overrides(
-                mcore_opt_config
-            )
+        if self.bridge_type == "mcore-bridge":
+            overrides = self.bridge.optimizer_overrides(mcore_opt_config)
+            if overrides is not None:
+                optimizer_kwargs["config_overrides"] = overrides
         if (
             self.optimizer_config.lr_scale_patterns
             and self.optimizer_config.lr_scale != 1.0
@@ -3331,10 +3203,6 @@ class MegatronEngine(TrainEngine):
         self.lr_scheduler = lr_scheduler
 
         if not self.config.use_lora:
-            is_ling = self.hf_config.model_type == "bailing_moe_v3_vl"
-            placement = (
-                getattr(self.bridge, "expert_placement", None) if is_ling else None
-            )
             self.checkpointer = MegatronCheckpointManager(
                 model=self.model,
                 optimizer=self.optimizer,
@@ -3343,15 +3211,11 @@ class MegatronEngine(TrainEngine):
                 use_checkpoint_opt_param_scheduler=self.mcore_config.use_checkpoint_opt_param_scheduler,
                 async_save=self.mcore_config.async_save,
                 checkpoint_writer=self.mcore_config.checkpoint_writer,
-                check_ling_placement=is_ling,
-                expert_placement=placement.checkpoint(
-                    tp=self.parallel_strategy.tensor_parallel_size,
-                    cp=self.parallel_strategy.context_parallel_size,
-                    pp=self.parallel_strategy.pipeline_parallel_size,
-                    etp=self.parallel_strategy.expert_tensor_parallel_size,
-                )
-                if placement is not None
-                else None,
+                model_metadata=checkpoint_metadata_for(
+                    getattr(self, "bridge", None),
+                    getattr(self, "hf_config", None),
+                    getattr(self, "parallel_strategy", None),
+                ),
             )
 
     def _check_rollout_engine_connected(self) -> None:
@@ -3521,7 +3385,7 @@ class MegatronEngine(TrainEngine):
         converted_named_tensors: list[tuple[str, nn.Parameter | torch.Tensor]],
         buffer_size: int,
         weight_chunked_mem_size: int,
-        mla_weight_pairs: BailingV3MlaWeightPairs | None = None,
+        weight_grouper: WeightGrouper | None = None,
     ) -> int:
         param, param_size = self._collect_param(name, param)
 
@@ -3529,7 +3393,7 @@ class MegatronEngine(TrainEngine):
             return buffer_size
 
         if (
-            mla_weight_pairs is None
+            weight_grouper is None
             and buffer_size + param_size > weight_chunked_mem_size
         ):
             self._update_bucket_weights_from_distributed(meta, converted_named_tensors)
@@ -3549,8 +3413,8 @@ class MegatronEngine(TrainEngine):
             hf_config=self.hf_config,
             bridge=getattr(self, "bridge", None),
         )
-        if mla_weight_pairs is not None:
-            converted = mla_weight_pairs.group(converted)
+        if weight_grouper is not None:
+            converted = weight_grouper.group(converted)
             if not converted:
                 return buffer_size
             param_size = sum(t.numel() * t.element_size() for _, t in converted)
@@ -3660,13 +3524,12 @@ class MegatronEngine(TrainEngine):
 
     def _init_weight_update_from_distributed(self, meta: WeightUpdateMeta) -> None:
         assert meta.type == "xccl"
-        if is_bailing_v3(self.hf_config):
-            validate_bailing_v3_weight_update(
-                self.hf_config,
-                use_lora=self.config.use_lora,
-                quantization_config=self.quantization_config,
-                fp8_direct_convert=self.fp8_direct_convert,
-            )
+        validate_weight_update(
+            self.hf_config,
+            use_lora=self.config.use_lora,
+            quantization_config=self.quantization_config,
+            fp8_direct_convert=self.fp8_direct_convert,
+        )
         gen_pp_size = meta.gen_allocation.parallel.pp_size if meta.gen_allocation else 1
         gen_backend = meta.gen_allocation.backend if meta.gen_allocation else None
 
@@ -3817,7 +3680,7 @@ class MegatronEngine(TrainEngine):
         # HF tensors directly from its export method. Falls back to the hand-rolled
         # registry path for FP8 and LoRA, whose conversion contracts differ.
         use_bridge = (
-            self.bridge_cls in ("megatron-bridge", "mcore-bridge")
+            self.bridge_type in ("megatron-bridge", "mcore-bridge")
             and self.mcore_config.use_bridge_for_update_weights
             and not self.quantization_config
             and not self.config.use_lora
@@ -3845,12 +3708,7 @@ class MegatronEngine(TrainEngine):
 
         buffer_size = 0
         converted_named_tensors = []
-        mla_weight_pairs = (
-            BailingV3MlaWeightPairs()
-            if is_bailing_v3(self.hf_config)
-            and getattr(self.hf_config, "q_lora_rank", None) is not None
-            else None
-        )
+        weight_grouper = make_weight_grouper(self.hf_config)
 
         for name, param in get_named_parameters(self.model, num_moe_experts):
             if ".experts." in name and not self.config.use_lora:
@@ -3866,11 +3724,11 @@ class MegatronEngine(TrainEngine):
                 converted_named_tensors,
                 buffer_size,
                 weight_chunked_mem_size,
-                mla_weight_pairs=mla_weight_pairs,
+                weight_grouper=weight_grouper,
             )
 
-        if mla_weight_pairs is not None:
-            mla_weight_pairs.finish()
+        if weight_grouper is not None:
+            weight_grouper.finish()
 
         # Only pipeline parallel heads CAN contain named tensors here
         if converted_named_tensors:
@@ -3984,7 +3842,7 @@ class MegatronEngine(TrainEngine):
         os.makedirs(path, exist_ok=True)
         restored_mtp = False
 
-        if self.bridge_cls == "megatron-bridge":
+        if self.bridge_type == "megatron-bridge":
             if self.config.is_critic:
                 raise ValueError(
                     "Saving critic model is not supported with megatron-bridge."
@@ -4015,7 +3873,7 @@ class MegatronEngine(TrainEngine):
                     source_path=base_model_path,
                     strict=not self._mtp_head_dropped,
                 )
-        elif self.bridge_cls == "mcore-bridge":
+        elif self.bridge_type == "mcore-bridge":
             if self.config.is_critic:
                 raise ValueError(
                     "Saving critic model is not supported with mcore-bridge."
@@ -4084,7 +3942,7 @@ class MegatronEngine(TrainEngine):
             if processor is not None:
                 processor.save_pretrained(path)
             if self._mtp_head_dropped and not self.config.use_lora:
-                if self.bridge_cls == "megatron-bridge":
+                if self.bridge_type == "megatron-bridge":
                     from areal.utils.mtp_checkpoint import restore_frozen_mtp_weights
 
                     # The bridge resolves Hub IDs to the actual local weights.
@@ -4092,7 +3950,7 @@ class MegatronEngine(TrainEngine):
                     restored_mtp = restore_frozen_mtp_weights(
                         str(self.bridge.hf_pretrained.state.source.path), path
                     )
-                # The Ling fast exporter may already have copied the frozen
+                # The fast exporter may already have copied the frozen
                 # draft layer and finalized its HF config and index.
                 if not restored_mtp:
                     self._scrub_mtp_from_saved_config(path)
@@ -4104,19 +3962,11 @@ class MegatronEngine(TrainEngine):
     @property
     def _mtp_head_dropped(self) -> bool:
         """True when the model declares an MTP head but enable_mtp left it unbuilt."""
-        is_bailing_v3_mbridge = self.bridge_cls == "mbridge" and isinstance(
-            self.bridge, BailingV3Bridge
-        )
-        if self.bridge_cls != "megatron-bridge" and not is_bailing_v3_mbridge:
-            return False
-        if not is_bailing_v3_mbridge and getattr(
-            self.mcore_config, "enable_mtp", False
-        ):
-            return False
-        text_config = getattr(self.hf_config, "text_config", self.hf_config)
-        return any(
-            bool(getattr(text_config, key, 0))
-            for key in ("mtp_num_hidden_layers", "num_nextn_predict_layers")
+        return drops_mtp_head(
+            self.bridge_type,
+            getattr(self, "bridge", None),
+            getattr(self, "hf_config", None),
+            getattr(self.mcore_config, "enable_mtp", False),
         )
 
     def _scrub_mtp_from_saved_config(self, path: str) -> None:
@@ -4194,7 +4044,7 @@ class MegatronEngine(TrainEngine):
     def _load_model_from_hf(self, path: str) -> None:
         assert self.model is not None, "Model is not initialized."
 
-        if self.bridge_cls == "megatron-bridge":
+        if self.bridge_type == "megatron-bridge":
             if self.config.is_critic:
                 raise ValueError(
                     "Loading critic model is not supported with megatron-bridge."
@@ -4205,12 +4055,12 @@ class MegatronEngine(TrainEngine):
             # become CUDA tensors and the CPU-tensor indexing raises
             # ``RuntimeError: indices should be either on cpu or on the same
             # device as the indexed tensor (cpu)`` — triggered by ChunkedMapping
-            # for any model with GDN/Mamba-style conv1d weights (e.g. Qwen3.5).
+            # for any model with GDN/Mamba-style conv1d weights.
             # Force CPU as the factory-op default here; tensor data assignment
             # to GPU model params is unaffected (handled by .copy_()).
             with torch.device("cpu"):
                 self.bridge.load_hf_weights(self.model, hf_path=path)
-        elif self.bridge_cls == "mcore-bridge":
+        elif self.bridge_type == "mcore-bridge":
             if self.config.is_critic:
                 raise ValueError(
                     "Loading critic model is not supported with mcore-bridge."
@@ -4265,14 +4115,17 @@ class MegatronEngine(TrainEngine):
                 tp = self.parallel_strategy.tensor_parallel_size
                 shards = tp * self.parallel_strategy.context_parallel_size
                 pack_alignment = 16 * shards
+                preferred_rows = (
+                    self._packed_sft_adapter.preferred_fp8_rows_per_shard
+                    if self._packed_sft_adapter is not None
+                    else None
+                )
                 if (
-                    self._packed_sft is not None
+                    preferred_rows is not None
                     and tp > 1
                     and self.tf_config.sequence_parallel
                 ):
-                    # TE blockwise FP8 all-gather needs 128 rows per SP rank.
-                    # Decide per pack so a partial final block never drops a row.
-                    preferred_pack_alignment = 128 * shards
+                    preferred_pack_alignment = preferred_rows * shards
             if self.config.mb_spec.max_tokens_per_mb % pack_alignment:
                 raise ValueError(
                     f"Packed SFT token budget must be divisible by {pack_alignment}"
@@ -4287,8 +4140,8 @@ class MegatronEngine(TrainEngine):
             )
             for batch, rows in zip(batches.padded_mbs, groups, strict=True):
                 batch["sft_pack_indices"] = rows
-            if self._packed_sft is not None:
-                self._packed_sft.prepare_padding(
+            if self._packed_sft_adapter is not None:
+                self._packed_sft_adapter.prepare_padding(
                     batches, self.tf_config.sequence_parallel
                 )
             return batches
@@ -4322,28 +4175,15 @@ class MegatronEngine(TrainEngine):
             # the original dense batch avoids retaining a third CPU copy.
             mb_list.data = {}
             return mb_list
-        if (
-            self.bridge_cls == "mcore-bridge"
-            and self.hf_config.model_type == "qwen4_exp"
-        ):
-            from areal.engine.megatron_utils.qwen4_exp_mrope import (
-                prepare_qwen4_exp_mrope_inputs,
-            )
-
-            input_ = prepare_qwen4_exp_mrope_inputs(
+        prepared = None
+        if self.bridge_type == "mcore-bridge":
+            prepared = self.bridge.prepare_positions(
                 input_,
-                hf_config=self.hf_config,
                 processor=self.processor,
                 language_model_only=self.mcore_config.language_model_only,
             )
-            if (
-                input_.get("position_ids") is not None
-                and input_["position_ids"].ndim == 3
-                and self.tf_config.position_embedding_type != "mrope"
-            ):
-                raise ValueError(
-                    "Qwen4Exp vision inputs require mrope in the Megatron model config."
-                )
+        if prepared is not None:
+            input_ = prepared
         elif not self.is_vision_model:
             input_ = amend_position_ids(input_)
         # Split the input into micro-batches
@@ -4451,8 +4291,7 @@ class MegatronEngine(TrainEngine):
             f"aligned to: {mb_list.align_to_lengths}, padded to: {mb_list.padded_to_lengths}, "
             f"padding lengths: {mb_list.padding_lengths}."
         )
-        # Modern model implementations takes a dict as the input.
-        # This eliminates a bug of Qwen2.5-VL for transformers<=4.53.1
+        # Use plain dictionaries for compatibility with transformers <= 4.53.1.
         for i, mb in enumerate(mb_list.mbs):
             mb_list.mbs[i] = dict(**mb)
         for i, mb in enumerate(mb_list.padded_mbs):
@@ -4493,7 +4332,7 @@ class MegatronEngine(TrainEngine):
 
     def _compute_logprobs_and_loss(
         self,
-        output: torch.Tensor | ChunkedLMHeadOutput,
+        output: torch.Tensor | TokenLogprobsAndStats,
         inputs: dict[str, Any],
         loss_fn: LossFunction,
         loss_weight_fn: LossNormalizer,
@@ -4502,12 +4341,13 @@ class MegatronEngine(TrainEngine):
         per_token_loss: bool = False,
         total_token_count: torch.Tensor | None = None,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
-        rows = inputs.get("sft_rows")
-        if rows is not None:
+        projection_plan = None
+        adapter = getattr(self, "_packed_sft_adapter", None)
+        if adapter is not None and "_projection_plan" in inputs:
             inputs = dict(inputs)
-            del inputs["sft_rows"]
-            if rows.supervised_only:
-                inputs["supervised_only"] = True
+            projection_plan = inputs.pop("_projection_plan")
+            if projection_plan.supervised_only:
+                inputs["vocab_stats_supervised_only"] = True
         local_weight = compute_microbatch_loss_weight(inputs, loss_weight_fn)
         native_named = per_token_loss and isinstance(local_weight, dict)
         if native_named and total_token_count is None:
@@ -4528,7 +4368,7 @@ class MegatronEngine(TrainEngine):
             isinstance(local_weight, torch.Tensor) and local_weight == 0
         ):
             connected_output = (
-                output.logprobs if isinstance(output, ChunkedLMHeadOutput) else output
+                output.logprobs if isinstance(output, TokenLogprobsAndStats) else output
             )
             loss = connected_output.float().mean() * 0.0
             if native_named:
@@ -4553,7 +4393,9 @@ class MegatronEngine(TrainEngine):
             sc_kwargs = {}
             cp_padded_cu_seqlens = inputs.get("_cp_padded_cu_seqlens")
             if getattr(self.config, "use_score_centering", False):
-                if self.enable_tree_training or isinstance(output, ChunkedLMHeadOutput):
+                if self.enable_tree_training or isinstance(
+                    output, TokenLogprobsAndStats
+                ):
                     raise ValueError(
                         "Score centering requires ordinary packed Megatron logits."
                     )
@@ -4648,10 +4490,10 @@ class MegatronEngine(TrainEngine):
                     chunk_size=self.config.logprobs_chunk_size,
                 )
             else:
-                if not isinstance(output, ChunkedLMHeadOutput):
+                if not isinstance(output, TokenLogprobsAndStats):
                     labels = (
-                        rows.labels
-                        if rows is not None
+                        projection_plan.labels
+                        if projection_plan is not None
                         else inputs.get("_cp_local_labels")
                     )
                     if labels is None:
@@ -4677,7 +4519,7 @@ class MegatronEngine(TrainEngine):
                             self.mcore_config.entropy_requires_grad,
                         ),
                     )
-                    output = ChunkedLMHeadOutput(
+                    output = TokenLogprobsAndStats(
                         logprobs,
                         entropy,
                         vocab_min_logits,
@@ -4685,8 +4527,8 @@ class MegatronEngine(TrainEngine):
                         vocab_mean_logits,
                         vocab_norm_logits,
                     )
-                    if getattr(self, "_packed_sft", None) is not None:
-                        output = self._packed_sft.restore_output(output, rows)
+                    if adapter is not None:
+                        output = adapter.restore_output(output, projection_plan)
                 (
                     logprobs,
                     entropy,
@@ -4769,7 +4611,7 @@ class MegatronEngine(TrainEngine):
 
     def _compute_forward_result(
         self,
-        output: torch.Tensor | ChunkedLMHeadOutput,
+        output: torch.Tensor | TokenLogprobsAndStats,
         inputs: dict[str, Any],
     ) -> torch.Tensor | dict[int, torch.Tensor]:
         if self.config.is_critic and self.enable_tree_training:
@@ -4777,7 +4619,7 @@ class MegatronEngine(TrainEngine):
                 "Tree training with critic model is not supported yet."
             )
         if not self.config.is_critic:
-            if isinstance(output, ChunkedLMHeadOutput):
+            if isinstance(output, TokenLogprobsAndStats):
                 return self._reassemble_cp_forward_scalars(output.logprobs, inputs)
             if self.enable_tree_training:
                 logprobs = _gather_packed_tree_logprobs(

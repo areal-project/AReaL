@@ -353,6 +353,8 @@ def test_cpu_staged_adamw_config_selects_precision_aware_factory(
 
         engine.bridge_cls = "mcore-bridge"
         engine.hf_config = SimpleNamespace(model_type="qwen4_exp")
+        engine.bridge = object.__new__(mcore_bridge_adapter.MCoreBridgeAdapter)
+        engine.bridge.hf_config = engine.hf_config
         monkeypatch.setattr(
             mcore_bridge_adapter,
             "qwen4_exp_optimizer_overrides",

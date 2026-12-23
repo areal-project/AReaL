@@ -220,18 +220,18 @@ def _clean_name(name: str) -> str:
 
 def actor_frozen_binder(engine: Any) -> McoreFrozenBinder:
     """Reuse the verification across eager publication and converter binding."""
-    binder = getattr(engine, "_qwen4_awex_frozen_binder", None)
+    if (
+        engine.bridge_type != "mcore-bridge"
+        or engine.mcore_config.freeze_ple_table is not True
+    ):
+        raise ValueError("Qwen4Exp AWEX requires mcore-bridge and frozen PLE")
+    binder = engine.bridge.frozen_binder
     if binder is None:
-        if (
-            engine.bridge_cls != "mcore-bridge"
-            or engine.mcore_config.freeze_ple_table is not True
-        ):
-            raise ValueError("Qwen4Exp AWEX requires mcore-bridge and frozen PLE")
         checkpoint = FrozenCheckpoint(
             Path(engine.config.path), engine.mcore_config.language_model_only
         )
         binder = McoreFrozenBinder(engine, checkpoint.contract)
-        engine._qwen4_awex_frozen_binder = binder
+        engine.bridge.frozen_binder = binder
     return binder
 
 

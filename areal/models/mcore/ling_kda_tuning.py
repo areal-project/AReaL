@@ -149,7 +149,7 @@ def prepare_ling_kda(
                 "AREAL_LING_KDA_REPLAY requires FP8 full/uniform/1 and FLA disable_recompute support"
             )
         for module in layers:
-            module.ling_replay_phase = in_fp8_activation_recompute_phase
+            module.is_fp8_recompute_phase = in_fp8_activation_recompute_phase
         logger.info("Ling KDA will reuse intermediates during TE checkpoint replay")
     updates = kernel_updates(
         reuse=options.l2norm_reuse, prune=options.kda_prune, device=device

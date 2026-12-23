@@ -25,7 +25,7 @@ def _checkpoint_forward(
     return wrapped
 
 
-def checkpoint_qwen3_5_vision_blocks(models: Iterable[nn.Module]) -> int:
+def checkpoint_vision_blocks(models: Iterable[nn.Module]) -> int:
     """Checkpoint vision blocks missed by Megatron's language-model recompute.
 
     Transformers' Qwen3_5VisionModel currently calls its blocks directly, even
@@ -46,3 +46,7 @@ def checkpoint_qwen3_5_vision_blocks(models: Iterable[nn.Module]) -> int:
                 block._areal_activation_checkpointed = True
                 count += 1
     return count
+
+
+# Keep the original entry point for users of the vision helper.
+checkpoint_qwen3_5_vision_blocks = checkpoint_vision_blocks

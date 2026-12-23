@@ -226,6 +226,25 @@ MTP, score centering, tree training and `lm_head_loss_chunk_size` disabled. It i
 independent of the fused logprob kernel. A batch with very dense supervision can cost
 more to redistribute than it saves in projection work.
 
+### Reusing packed projection in a bridge
+
+A new mbridge model can register its exact Hugging Face architecture in
+`areal/models/mcore/registry.py` and supply a `ModelLayout` on the bridge. Use
+`MODEL_THD` when the model packs its own token rows. Vision support, a chunked output
+head and router replay each require their own validated layout. Models using
+`WRAPPER_THD` let the forward wrapper partition the tokens and positions.
+
+For model-owned THD with zigzag context parallelism, create a `PackedSFTAdapter` per
+worker when packed SFT is enabled. Its forward plan holds model inputs and the output
+projection for one microbatch. Dense and supervised projections share the label and
+restoration logic. The Ling adapter adds router padding, vision sharding, optional
+expert placement, blockwise FP8 alignment and KDA tuning. The generic adapter leaves
+those choices to the model.
+
+A bridge can provide `checkpoint_metadata(parallel)` to save replicated metadata and
+check it before any rank loads model or optimizer tensors. Ling also checks native runs
+with no placement file so they reject checkpoints stored in a different expert order.
+
 ### Packed SFT tuning
 
 The following settings are independent. Keep the other fields of the existing packed
@@ -258,8 +277,9 @@ the resolved settings under `Packed Ling SFT`. The FLA adapters are active durin
 and each synchronous training schedule. They restore the original kernels on exit and
 reuse the same tuner across steps in that worker. Concurrent packed Ling schedules in
 one Python process are rejected if any of them needs a module-level FLA patch. Use
-separate worker processes in that case. No persistent or cross-job kernel cache is
-required.
+separate worker processes in that case. The guard only covers schedules that enter the
+adapter's context. Other code in the same process can see the patched FLA globals. No
+persistent or cross-job kernel cache is required.
 
 ```yaml
 AREAL_LING_L2NORM_REUSE: "1"

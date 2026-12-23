@@ -99,6 +99,31 @@ def test_sharded_router_matches_unpadded_reference(
         ling_moe.mpu, "get_tensor_model_parallel_world_size", lambda: tp
     )
     monkeypatch.setattr(packing.mpu, "is_pipeline_last_stage", lambda **kw: False)
+    from megatron.core.models.gpt.gpt_model import GPTModel
+
+    from areal.models.mcore.ling_sft import LingPackedSFT
+    from areal.models.mcore.ling_vl_bridge import LingVLGPTModel
+
+    # Exercise the entire adapter → THD wrapper → Ling forward path. Replace
+    # only the remaining GPT layers so we can inspect the real replay metadata.
+    monkeypatch.setenv("AREAL_LING_PACKED_ROPE", "1")
+    adapter = LingPackedSFT()
+    model = LingVLGPTModel.__new__(LingVLGPTModel)
+    torch.nn.Module.__init__(model)
+    model.pre_process = False
+    model._vl_config = SimpleNamespace(
+        image_token_id=19,
+        video_token_id=20,
+        vision_config=SimpleNamespace(spatial_merge_size=2),
+    )
+    monkeypatch.setattr(
+        GPTModel,
+        "forward",
+        lambda self, ids, positions, mask, **kw: (
+            kw["packed_seq_params"],
+            kw["padding_mask"],
+        ),
+    )
     router = _router(tp * cp, per_token)
     item = _pack(lengths, 16, block)
     batch = item.padded_mb
@@ -126,16 +151,16 @@ def test_sharded_router_matches_unpadded_reference(
             )
             ling_moe.prepare_ling_padding(item, sequence_parallel=tp > 1)
 
-            def capture(**kw):
-                return kw["packed_seq_params"], kw["padding_mask"]
-
             params, mask = packing.packed_context_parallel_forward(
-                capture,
+                model,
                 batch,
+                forward_plan=adapter.plan_forward(
+                    item, training=True, gather_cp_output=False
+                ),
                 is_vision_model=True,
                 use_model_packed_seq=True,
             )
-            assert params.sft_num_tokens == sum(lengths)
+            assert params.pack_nonpad_token_count == sum(lengths)
             torch.testing.assert_close(mask[0], idx < 0)
             valid = idx >= 0
             valid_counts.append(int(valid.sum()))
@@ -177,7 +202,7 @@ def test_router_spec_and_unmasked_path():
     assert dense.module is TransformerLayer
     item = _pack([16, 32], 16, 16)
     ling_moe.prepare_ling_padding(item, sequence_parallel=False)
-    assert "sft_padding_mask" not in item.padded_mb
+    assert "router_padding_mask" not in item.padded_mb
     router = _router(2)
     scores = torch.randn(5, 8, requires_grad=True)
     output = router.apply_z_loss(scores)
@@ -228,7 +253,7 @@ def test_full_recompute_keeps_each_pack_denominator(monkeypatch):
         x = torch.randn(8, 8, requires_grad=True)
         mask = torch.arange(8) >= n - 8
         params = PackedSeqParams()
-        params.sft_num_tokens = n
+        params.pack_nonpad_token_count = n
         out = recompute.checkpointed_forward(
             block,
             x,
@@ -248,7 +273,7 @@ def test_full_recompute_keeps_each_pack_denominator(monkeypatch):
             x[~mask].logsumexp(-1).square().sum() * router.config.moe_z_loss_coeff / n
         )
         torch.testing.assert_close(x.grad, torch.autograd.grad(target, x)[0])
-        assert ling_moe._PACK_TOKENS.get() is None
+        assert ling_moe._PACK_NONPAD_TOKENS.get() is None
 
 
 def test_selective_moe_replay_and_disabled_loss(monkeypatch):

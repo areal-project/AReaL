@@ -94,6 +94,94 @@ def test_checkpoint_placement(tmp_path, monkeypatch):
             check_checkpoint_placement(str(path), expected)
 
 
+@pytest.mark.parametrize("reordered", [False, True])
+def test_checkpoint_manager_rejects_different_physical_layout(
+    tmp_path, monkeypatch, reordered
+):
+    pytest.importorskip("megatron.core")
+    pytest.importorskip("mbridge")
+    from types import SimpleNamespace
+
+    from areal.api import MegatronParallelStrategy
+    from areal.engine.megatron_utils import checkpointer
+    from areal.models.mcore.ling_vl_bridge import LingVLBridge
+    from areal.models.mcore.registry import checkpoint_metadata_for
+
+    parallel = MegatronParallelStrategy(tensor_parallel_size=2, expert_parallel_size=2)
+    hf = SimpleNamespace(model_type="bailing_moe_v3_vl")
+    if reordered:
+        save({"weight": torch.ones(1)}, checkpoint_id=tmp_path)
+        bridge = object.__new__(LingVLBridge)
+        bridge.packed_sft_adapter = SimpleNamespace(placement=_placement())
+    else:
+        # A different backend still needs the guard when no layout was requested.
+        payload = io.BytesIO()
+        torch.save([_placement().checkpoint(tp=2, cp=1, pp=1, etp=1)], payload)
+        save({"ling_expert_placement/shard_0_1": payload}, checkpoint_id=tmp_path)
+        bridge = None
+
+    extra = checkpoint_metadata_for(bridge, hf, parallel)
+    assert extra.key == "ling_expert_placement"
+    assert (extra.value is not None) == reordered
+    monkeypatch.setattr(torch.distributed, "get_rank", lambda: 0)
+    manager = checkpointer.MegatronCheckpointManager(
+        [], None, None, model_metadata=extra
+    )
+    monkeypatch.setattr(
+        manager,
+        "generate_state_dict",
+        lambda *a, **kw: pytest.fail("loaded tensors before preflight"),
+    )
+    with pytest.raises(RuntimeError, match="placement or topology differs"):
+        manager._load_checkpoint(str(tmp_path))
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "native",
+        "reordered",
+        "unknown_key",
+        "malformed",
+        "wrong_version",
+        "invalid_permutation",
+    ],
+)
+def test_cpu_export_and_resume_validate_same_checkpoint(tmp_path, case):
+    from examples.vlm.ling32_flash import convert_ling32_dcp_to_hf as export
+
+    expected = _placement().checkpoint(tp=2, cp=1, pp=1, etp=1)
+    config = dict(num_hidden_layers=3, num_experts=4, first_k_dense_replace=1)
+    key = "ling_expert_placement/shard_0_1"
+    value = expected
+    if case == "unknown_key":
+        key += "_other"
+    elif case == "malformed":
+        value = "corrupt"
+    elif case == "wrong_version":
+        value = dict(expected, version=2)
+    elif case == "invalid_permutation":
+        value = dict(expected, physical_to_logical=((0, 0, 0, 0),) * 3)
+    payload = io.BytesIO()
+    torch.save([value], payload)
+    save(
+        {"weight": torch.ones(1)} if case == "native" else {key: payload},
+        checkpoint_id=tmp_path,
+    )
+    reader = export.CachedFileSystemReader(tmp_path)
+    if case in ("native", "reordered"):
+        stored = None if case == "native" else expected
+        check_checkpoint_placement(str(tmp_path), stored)
+        assert export.load_expert_order(reader, config) == (
+            stored and stored["physical_to_logical"]
+        )
+    else:
+        with pytest.raises(ValueError):
+            check_checkpoint_placement(str(tmp_path), expected)
+        with pytest.raises(ValueError):
+            export.load_expert_order(reader, config)
+
+
 def test_fit_local_tables(tmp_path):
     import json
 

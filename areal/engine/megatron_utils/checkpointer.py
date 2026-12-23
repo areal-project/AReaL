@@ -19,6 +19,7 @@ from __future__ import annotations
 import os
 import random
 from collections.abc import Callable
+from dataclasses import dataclass
 from functools import partial
 from importlib import metadata
 
@@ -248,6 +249,19 @@ def load_dist_checkpointing(sharded_state_dict, ckpt_dir):
     return state_dict
 
 
+@dataclass(frozen=True)
+class CheckpointMetadata:
+    """Optional replicated model state and its rank-zero preflight.
+
+    A model may need to reject incompatible checkpoints even when it does
+    not write any extra state in this run.
+    """
+
+    key: str
+    value: dict | None
+    validate_before_load: Callable[[str], None]
+
+
 class MegatronCheckpointManager:
     """
     Checkpoint manager for Megatron-LM distributed training.
@@ -311,8 +325,7 @@ class MegatronCheckpointManager:
         use_dist_checkpointing: bool = True,
         async_save: bool = False,
         checkpoint_writer: str = "mcore",
-        check_ling_placement: bool = False,
-        expert_placement: dict | None = None,
+        model_metadata: CheckpointMetadata | None = None,
     ):
         self.model = model
         self.optimizer = optimizer
@@ -327,8 +340,7 @@ class MegatronCheckpointManager:
         self.use_dist_checkpointing = use_dist_checkpointing
         self.async_save = async_save
         self.checkpoint_writer = checkpoint_writer
-        self.check_ling_placement = check_ling_placement or expert_placement is not None
-        self.expert_placement = expert_placement
+        self.model_metadata = model_metadata
         self.load_failed = False
         # AsyncCallsQueue manages outstanding background save processes.
         # Created only when async_save is enabled; sync path keeps zero overhead.
@@ -484,10 +496,13 @@ class MegatronCheckpointManager:
             rng_state = self.get_rng_state()
             state_dict["rng_state"] = rng_state
 
-        if not is_loading and self.expert_placement is not None:
-            state_dict["ling_expert_placement"] = ShardedObject(
-                "ling_expert_placement",
-                self.expert_placement,
+        extra = self.model_metadata
+        if not is_loading and extra is not None and extra.value is not None:
+            if extra.key in state_dict:
+                raise ValueError(f"Duplicate checkpoint key {extra.key!r}")
+            state_dict[extra.key] = ShardedObject(
+                extra.key,
+                extra.value,
                 (1,),
                 (0,),
                 replica_id=self.rank,
@@ -586,14 +601,12 @@ class MegatronCheckpointManager:
         # checkpoint.
         self.wait_async_saves()
 
-        if self.check_ling_placement:
-            from areal.models.mcore.ling_placement import check_checkpoint_placement
-
-            # All ranks share the DCP and the same immutable placement snapshot.
+        if self.model_metadata is not None:
+            extra = self.model_metadata
             _run_checkpoint_action(
                 self.rank,
-                "placement validation",
-                partial(check_checkpoint_placement, local_path, self.expert_placement),
+                f"{extra.key} validation",
+                partial(extra.validate_before_load, local_path),
             )
         elif local_path is not None:
             assert os.path.exists(local_path), (

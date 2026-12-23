@@ -83,6 +83,56 @@ class MCoreBridgeAdapter:
     """Adapt ModelScope mcore-bridge's bridge/config pair to AReaL's engine API."""
 
     backend_name = "mcore-bridge"
+    frozen_binder = None
+
+    def prepare_awex(self, engine) -> None:
+        if self.hf_config.architectures != ["Qwen4ExpForConditionalGeneration"]:
+            raise NotImplementedError(
+                "mcore-bridge AWEX requires the explicit Qwen4Exp adapter."
+            )
+        from areal.models.mcore.qwen4_exp_awex_binding import actor_frozen_binder
+
+        actor_frozen_binder(engine)
+
+    def invalidate_weight_cache(self) -> None:
+        if self.frozen_binder is not None:
+            self.frozen_binder.invalidate()
+
+    def optimizer_overrides(self, config: Any) -> dict[Any, Any] | None:
+        if self.hf_config.model_type == "qwen4_exp":
+            return qwen4_exp_optimizer_overrides(config)
+        return None
+
+    def prepare_positions(
+        self,
+        batch: dict,
+        *,
+        processor,
+        language_model_only: bool,
+    ) -> dict | None:
+        """Return None to use the engine's standard text/vision positions."""
+        if self.hf_config.model_type != "qwen4_exp":
+            return None
+        from areal.engine.megatron_utils.qwen4_exp_mrope import (
+            prepare_qwen4_exp_mrope_inputs,
+        )
+
+        batch = prepare_qwen4_exp_mrope_inputs(
+            batch,
+            hf_config=self.hf_config,
+            processor=processor,
+            language_model_only=language_model_only,
+        )
+        positions = batch.get("position_ids")
+        if (
+            positions is not None
+            and positions.ndim == 3
+            and self.config.position_embedding_type != "mrope"
+        ):
+            raise ValueError(
+                "Qwen4Exp vision inputs require mrope in the Megatron model config."
+            )
+        return batch
 
     def __init__(
         self,

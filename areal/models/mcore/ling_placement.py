@@ -5,19 +5,31 @@ import csv
 import io
 import re
 from dataclasses import dataclass
-from functools import cached_property
+from functools import cached_property, partial
+from typing import TYPE_CHECKING
 
 import torch
 import torch.distributed.checkpoint as dcp
+
+if TYPE_CHECKING:
+    from areal.api import MegatronParallelStrategy
+    from areal.engine.megatron_utils.checkpointer import CheckpointMetadata
+
+_PLACEMENT_KEY = "ling_expert_placement"
 
 
 @dataclass(frozen=True)
 class ExpertPlacement:
     """Routing and HF names share this mapping, including across PP stages."""
 
-    order: tuple[tuple[int, ...], ...]
+    physical_to_logical: tuple[tuple[int, ...], ...]
     first_moe: int
     ep: int
+
+    @property
+    def order(self) -> tuple[tuple[int, ...], ...]:
+        """Compatibility alias for physical-to-logical expert IDs."""
+        return self.physical_to_logical
 
     @classmethod
     def from_csv(
@@ -81,7 +93,7 @@ class ExpertPlacement:
         )
         if not match or int(match[1]) < self.first_moe:
             raise ValueError(f"Unsupported Ling expert weight {name}")
-        logical = self.order[int(match[1])][int(match[2])]
+        logical = self.physical_to_logical[int(match[1])][int(match[2])]
         return name[: match.start(2)] + str(logical)
 
     def checkpoint(self, *, tp: int, cp: int, pp: int, etp: int) -> dict:
@@ -91,7 +103,7 @@ class ExpertPlacement:
             version=1,
             topology=(tp, cp, pp, self.ep, etp),
             first_moe=self.first_moe,
-            physical_to_logical=self.order,
+            physical_to_logical=self.physical_to_logical,
         )
 
 
@@ -107,11 +119,11 @@ class _PlacementReader(dcp.FileSystemReader):
 
 def read_checkpoint_placement(reader: dcp.FileSystemReader) -> dict | None:
     """Decode the optional ShardedObject identically on resume and CPU export."""
-    key = "ling_expert_placement/shard_0_1"
+    key = f"{_PLACEMENT_KEY}/shard_0_1"
     keys = [
         k
         for k in reader.read_metadata().state_dict_metadata
-        if k.startswith("ling_expert_placement")
+        if k.startswith(_PLACEMENT_KEY)
     ]
     if not keys:
         return None
@@ -135,3 +147,23 @@ def check_checkpoint_placement(path: str, expected: dict | None) -> None:
         raise ValueError(
             "Ling expert placement or topology differs from the checkpoint"
         )
+
+
+def placement_metadata(
+    placement: ExpertPlacement | None,
+    parallel: "MegatronParallelStrategy",
+) -> "CheckpointMetadata":
+    """Always preflight, including a native model loading a rearranged DCP."""
+    from areal.engine.megatron_utils.checkpointer import CheckpointMetadata
+
+    expected = None
+    if placement is not None:
+        expected = placement.checkpoint(
+            tp=parallel.tensor_parallel_size,
+            cp=parallel.context_parallel_size,
+            pp=parallel.pipeline_parallel_size,
+            etp=parallel.expert_tensor_parallel_size,
+        )
+    return CheckpointMetadata(
+        _PLACEMENT_KEY, expected, partial(check_checkpoint_placement, expected=expected)
+    )

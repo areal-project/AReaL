@@ -3,6 +3,7 @@
 import functools
 import inspect
 import re
+from typing import Protocol
 
 import torch
 import torch.distributed as dist
@@ -14,6 +15,7 @@ from torch import Tensor
 from torch.nn.parameter import Parameter
 
 from areal.engine.megatron_utils.bailing_v3 import (
+    BailingV3MlaWeightPairs,
     is_bailing_v3,
     validate_bailing_v3_weight_update,
 )
@@ -1262,6 +1264,33 @@ _CONVERSION_FN_REGISTRY = {
     "bailing_moe_linear": convert_bailingmoe_to_hf,
     "bailing_hybrid": convert_bailingmoe_to_hf,
 }
+
+
+class WeightGrouper(Protocol):
+    """Hold converted weights that the inference loader must receive together."""
+
+    def group(self, weights: list[tuple[str, Tensor]]) -> list[tuple[str, Tensor]]: ...
+
+    def finish(self) -> None: ...
+
+
+def make_weight_grouper(hf_config) -> WeightGrouper | None:
+    if is_bailing_v3(hf_config) and getattr(hf_config, "q_lora_rank", None) is not None:
+        return BailingV3MlaWeightPairs()
+    return None
+
+
+def validate_weight_update(
+    hf_config, *, use_lora: bool, quantization_config, fp8_direct_convert: bool
+) -> None:
+    """Reject unsupported conversions before creating any communication groups."""
+    if is_bailing_v3(hf_config):
+        validate_bailing_v3_weight_update(
+            hf_config,
+            use_lora=use_lora,
+            quantization_config=quantization_config,
+            fp8_direct_convert=fp8_direct_convert,
+        )
 
 
 def convert_to_hf(

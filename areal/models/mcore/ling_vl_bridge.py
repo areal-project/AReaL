@@ -24,7 +24,7 @@ from areal.engine.megatron_utils.packed_context_parallel import (
 from areal.models.mcore.bailing_v3_bridge import BailingV3Bridge
 from areal.models.mcore.bailing_v3_mla import BailingV3MLASelfAttention
 from areal.models.mcore.ling_moe import PlacedLingMoELayer, configure_ling_moe
-from areal.models.mcore.ling_placement import ExpertPlacement
+from areal.models.mcore.ling_placement import ExpertPlacement, placement_metadata
 from areal.models.mcore.ling_sft import LingPackedSFT
 from areal.models.mcore.ling_vl_rope import ling_mrope_angles, packed_ling_positions
 from areal.models.transformers.ling3_2 import load_model_class
@@ -260,9 +260,13 @@ class LingVLGPTModel(GPTModel):
         mm_token_type_ids=None,
         packed_image_plan=None,
         flat_packed_positions: bool = False,
+        pack_nonpad_token_count: int | None = None,
         packed_seq_params=None,
         **kwargs,
     ):
+        if pack_nonpad_token_count is not None:
+            # Keep the denominator with this microbatch across layer replay.
+            packed_seq_params.pack_nonpad_token_count = pack_nonpad_token_count
         image_mask = input_ids == self._vl_config.image_token_id
         video_mask = input_ids == self._vl_config.video_token_id
         if flat_packed_positions:
@@ -452,6 +456,9 @@ class LingVLBridge(BailingV3Bridge):
     def expert_placement(self) -> ExpertPlacement | None:
         return self.packed_sft_adapter.placement if self.packed_sft_adapter else None
 
+    def checkpoint_metadata(self, parallel):
+        return placement_metadata(self.expert_placement, parallel)
+
     def _weight_name_mapping_mcore_to_hf(self, name):
         if name.startswith("visual."):
             return ["model." + name]
@@ -541,7 +548,9 @@ class LingVLBridge(BailingV3Bridge):
                         )
                     layer.mlp.register_buffer(
                         "physical_to_logical",
-                        torch.tensor(placement.order[index], dtype=torch.long),
+                        torch.tensor(
+                            placement.physical_to_logical[index], dtype=torch.long
+                        ),
                         persistent=False,
                     )
             for callback in post_model_creation_callbacks:
