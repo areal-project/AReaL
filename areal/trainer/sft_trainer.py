@@ -55,6 +55,26 @@ if TYPE_CHECKING:
 logger = logging.getLogger("SFTTrainer")
 
 
+def _placement_snapshot(
+    path: str | None, group: dist.ProcessGroup | None
+) -> str | None:
+    """Read one CSV per job. A failed read must also reach every SPMD worker."""
+    if group is None:
+        return Path(path).read_text() if path is not None else None
+
+    payload: list[str | None] = [None, None]
+    if dist.get_rank(group) == 0 and path is not None:
+        try:
+            payload[0] = Path(path).read_text()
+        except (OSError, ValueError) as exc:
+            payload[1] = str(exc)
+    dist.broadcast_object_list(payload, src=dist.get_global_rank(group, 0), group=group)
+    csv, error = payload
+    if error is not None:
+        raise ValueError(f"Cannot read expert placement on rank 0: {error}")
+    return csv
+
+
 def _restore_sampler_epoch_for_recovery(
     dataloader: StatefulDataLoader, recover_info: RecoverInfo | None
 ) -> None:
@@ -142,9 +162,15 @@ class SFTTrainer:
             not packed_files or not isinstance(placement, str) or not placement.strip()
         ):
             raise ValueError("expert_placement requires a CSV path and packed SFT")
-        # Send one immutable snapshot to all workers, including remote PP stages.
-        placement_csv = Path(placement).read_text() if placement is not None else None
+        # A controller can validate the path before allocating workers. SPMD
+        # needs the actor CPU group so every rank uses rank zero's snapshot.
+        single_controller = is_single_controller()
+        placement_csv = (
+            _placement_snapshot(placement, None) if single_controller else None
+        )
         self.actor = self._create_actor(config.actor)
+        if packed_files and not single_controller:
+            placement_csv = _placement_snapshot(placement, self.actor.cpu_group)
 
         if is_single_controller() and isinstance(train_dataset, RDataset):
             ds_cfg = DataServiceConfig.from_dataset_config(

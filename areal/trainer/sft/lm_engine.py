@@ -140,8 +140,7 @@ def compute_packed_sft_loss(
         denominator="n_valid_tokens",
     )
 
-    rows = input_.get("sft_rows")
-    if rows is not None and rows.supervised_only:
+    if input_.get("supervised_only", False):
         # Prompt rows weren't projected. Keep the all-token dashboard distinct.
         stats_tracker.stat(
             supervised_vocab_min_logits=vocab_min_logits,

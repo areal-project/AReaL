@@ -110,6 +110,17 @@ def test_ling_sft_scalar_unpad_preserves_loss_and_vocab_stats(
         loss.backward()
 
     monkeypatch.setattr(mod, "get_forward_backward_func", lambda: schedule)
+    if supervised and not entropy_grad:
+        # Evaluation must not run through another worker's patched FLA globals.
+        from areal.models.mcore.ling_fla_compat import use_kernels
+
+        target = SimpleNamespace(kernel="native")
+        with use_kernels([(target, "kernel", "patched")]):
+            with pytest.raises(RuntimeError, match="Concurrent"):
+                engine.forward_backward_batch(
+                    batches, lambda *_: None, forward_only=True
+                )
+        assert target.kernel == "native"
     monkeypatch.setattr(
         mod, "unpad_logits", lambda *args, **kwargs: pytest.fail("per-row unpad")
     )
@@ -123,7 +134,9 @@ def test_ling_sft_scalar_unpad_preserves_loss_and_vocab_stats(
 
     def loss_fn(logp, entropy, batch, **stats):
         assert logp.shape == mask.shape and not any(k.startswith("_cp_") for k in batch)
-        assert batch["sft_rows"].supervised_only == supervised
+        assert "sft_rows" not in batch
+        assert batch.get("supervised_only", False) == supervised
+        assert not any(metric.requires_grad for metric in stats.values())
         if not supervised:
             expected_lp = lp.gather(1, inputs["input_ids"].roll(-1)[:, None]).squeeze(1)
             torch.testing.assert_close(logp, expected_lp)
@@ -160,9 +173,7 @@ def test_supervised_stats_exclude_unprojected_positions(monkeypatch):
 
     tracker = DistributedStatsTracker()
     monkeypatch.setattr(lm_engine, "stats_tracker", tracker)
-    batch = dict(
-        next(iter(_pack())).orig_mb, sft_rows=SimpleNamespace(supervised_only=True)
-    )
+    batch = dict(next(iter(_pack())).orig_mb, supervised_only=True)
     v = batch["loss_mask"].float() * 7
     lm_engine.compute_packed_sft_loss(-v, v, batch, v, v, v, v)
     metrics = tracker.export()
@@ -216,6 +227,8 @@ def _check_distributed_head(rank, size, url):
     from torch.distributed._functional_collectives import all_gather_tensor_autograd
 
     from areal.models.mcore import ling_sft_head as head
+    from areal.models.mcore.ling_sft import LingPackedSFT
+    from areal.models.mcore.vocab_parallel_head import ChunkedLMHeadOutput
     from areal.utils.functional.vocab_parallel import _vocab_parallel_logprobs_entropy
 
     torch.set_num_threads(1)
@@ -337,6 +350,38 @@ def _check_distributed_head(rank, size, url):
                         ref.mean(1),
                         ref.norm(dim=-1),
                     ]
+                    # Both dense evaluation and padded training should give
+                    # the same full-vocabulary metrics as supervised projection.
+                    shard = ref.detach().chunk(tp, dim=-1)[rank % tp]
+                    scores = ChunkedLMHeadOutput(
+                        *expected[:2],
+                        shard.amin(1),
+                        shard.amax(1),
+                        shard.mean(1),
+                        shard.norm(dim=-1),
+                    )
+                    evaluated = LingPackedSFT.restore_output(scores, None)
+                    torch.testing.assert_close(
+                        evaluated, tuple(expected), atol=2e-6, rtol=1e-5
+                    )
+                    shard = torch.nn.functional.linear(
+                        x.detach()[cp_rows, 0], ww.detach()
+                    )
+                    padded = ChunkedLMHeadOutput(
+                        vals,
+                        vals,
+                        shard.amin(1),
+                        shard.amax(1),
+                        shard.mean(1),
+                        shard.norm(dim=-1),
+                    )
+                    dense_output = LingPackedSFT.restore_output(padded, dense)
+                    torch.testing.assert_close(
+                        dense_output[2:], tuple(expected[2:]), atol=2e-6, rtol=1e-5
+                    )
+                    assert not any(
+                        v.requires_grad for v in (*out[2:], *dense_output[2:])
+                    )
                     for got, want in zip(out, expected, strict=True):
                         torch.testing.assert_close(
                             got[m], want[m], atol=2e-6, rtol=1e-5

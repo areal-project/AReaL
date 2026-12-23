@@ -8,11 +8,42 @@ import textwrap
 from collections.abc import Iterator
 from contextlib import contextmanager
 from importlib import import_module
+from threading import Lock
 from typing import Any
 
 import torch
 
 KernelUpdate = tuple[Any, str, Any]
+
+
+# FLA resolves kernels by module globals, including on autograd threads.
+# Never wait across a distributed schedule: ranks could acquire locks in
+# different orders. Unpatched workers can still run concurrently.
+_kernel_lock = Lock()
+_readers = 0
+_patched = False
+
+
+@contextmanager
+def _kernel_scope(*, patch: bool) -> Iterator[None]:
+    global _readers, _patched
+    with _kernel_lock:
+        if _patched or (patch and _readers):
+            raise RuntimeError(
+                "Concurrent Ling schedules cannot share patched FLA kernels"
+            )
+        if patch:
+            _patched = True
+        else:
+            _readers += 1
+    try:
+        yield
+    finally:
+        with _kernel_lock:
+            if patch:
+                _patched = False
+            else:
+                _readers -= 1
 
 
 def _unused_nb(kernel: Any) -> bool:
@@ -128,6 +159,7 @@ def _kda_updates() -> list[KernelUpdate]:
     return updates
 
 
+@_kernel_scope(patch=False)
 def kernel_updates(
     *, reuse: bool, prune: bool, device: torch.device
 ) -> list[KernelUpdate]:
@@ -158,12 +190,13 @@ def kernel_updates(
 @contextmanager
 def use_kernels(updates: list[KernelUpdate]) -> Iterator[None]:
     """Install only for the worker's synchronous forward/backward schedule."""
-    saved = []
-    try:
-        for module, name, kernel in updates:
-            saved.append((module, name, getattr(module, name)))
-            setattr(module, name, kernel)
-        yield
-    finally:
-        for module, name, kernel in reversed(saved):
-            setattr(module, name, kernel)
+    with _kernel_scope(patch=bool(updates)):
+        saved = []
+        try:
+            for module, name, kernel in updates:
+                saved.append((module, name, getattr(module, name)))
+                setattr(module, name, kernel)
+            yield
+        finally:
+            for module, name, kernel in reversed(saved):
+                setattr(module, name, kernel)

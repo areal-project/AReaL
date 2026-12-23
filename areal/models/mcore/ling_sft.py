@@ -22,7 +22,9 @@ if TYPE_CHECKING:
 
     from areal.api import FinetuneSpec, MegatronParallelStrategy
     from areal.api.cli_args import MegatronEngineConfig, TrainEngineConfig
+    from areal.models.mcore.ling_sft_head import DenseRows, SupervisedRows
     from areal.models.mcore.ling_vision import PackedImagePlan
+    from areal.models.mcore.vocab_parallel_head import ChunkedLMHeadOutput
     from areal.utils.data import MicroBatchItem, MicroBatchList
 
 logger = logging.getLogger("MegatronEngine")
@@ -72,17 +74,32 @@ class LingPackedSFT:
         self.supervised_only = False
         self._can_plan_dense = True
         self.placement: ExpertPlacement | None = None
+        self._sync_vision = False
         self._plan_vision = None
         self._kernels = None
 
-    def training_context(
+    def prepare_training(
         self, models: list[torch.nn.Module], device: torch.device, dtype: torch.dtype
-    ) -> AbstractContextManager[None]:
-        from areal.models.mcore.ling_fla_compat import use_kernels
-        from areal.models.mcore.ling_kda_tuning import prepare_ling_kda
-
+    ) -> None:
         if self._kernels is None:
+            from areal.models.mcore.ling_kda_tuning import prepare_ling_kda
+
             self._kernels = prepare_ling_kda(models, device, dtype, self.options)
+
+    def training_context(
+        self,
+        models: list[torch.nn.Module],
+        device: torch.device,
+        dtype: torch.dtype,
+        *,
+        forward_only: bool = False,
+    ) -> AbstractContextManager[None]:
+        """Guard the entire pipeline schedule, including unpatched evaluation."""
+        from areal.models.mcore.ling_fla_compat import use_kernels
+
+        if forward_only:
+            return use_kernels([])
+        self.prepare_training(models, device, dtype)
         return use_kernels(self._kernels)
 
     def configure(
@@ -117,7 +134,8 @@ class LingPackedSFT:
                 ep=parallel.expert_parallel_size,
             )
         effective = packed_vision_ddp_config(mcore)
-        if effective is not mcore:
+        self._sync_vision = effective is not mcore
+        if self._sync_vision:
             logger.warning(
                 "Disabling DDP communication overlap for trainable packed vision. A rank can receive no images."
             )
@@ -126,7 +144,7 @@ class LingPackedSFT:
             self.options,
             self.supervised_only,
             self.placement is not None,
-            effective.ddp.overlap_grad_reduce,
+            effective.ddp.overlap_grad_reduce and not self._sync_vision,
         )
         return effective
 
@@ -141,6 +159,23 @@ class LingPackedSFT:
         from areal.dataset.packed_sft import packed_sft_has_images
         from areal.models.mcore.registry import unwrap_to_gpt_model
 
+        if self._sync_vision and config.ddp.overlap_grad_reduce:
+            # dp_reshardable Adam needs the original bucket boundaries. After
+            # construction both DDP hooks and finish_grad_sync read this same
+            # flag, so no parameter hook is needed on image-free ranks.
+            if not isinstance(model, DistributedDataParallel) or any(
+                group.ddp_config is not model.ddp_config
+                for group in (
+                    *model.bucket_groups,
+                    *model.expert_parallel_bucket_groups,
+                )
+            ):
+                raise RuntimeError(
+                    "Packed vision requires the shared MCore DDP bucket configuration"
+                )
+            model.ddp_config.overlap_grad_reduce = False
+            config.ddp.overlap_grad_reduce = False
+
         if (
             isinstance(model, DistributedDataParallel)
             and not config.ddp.overlap_grad_reduce
@@ -152,6 +187,17 @@ class LingPackedSFT:
             self._plan_vision = unwrap_to_gpt_model(model).enable_packed_vision()
             if self._plan_vision is not None:
                 logger.info("Sharding packed Ling images across TP and CP")
+
+    @staticmethod
+    def restore_output(
+        output: ChunkedLMHeadOutput, rows: DenseRows | SupervisedRows | None
+    ) -> ChunkedLMHeadOutput:
+        if rows is not None:
+            return rows.restore(output)
+        # Evaluation uses native dense projection without a training row plan.
+        from areal.models.mcore.ling_sft_head import dense_vocab_output
+
+        return dense_vocab_output(output)
 
     @staticmethod
     def prepare_padding(batches: MicroBatchList, sequence_parallel: bool) -> None:

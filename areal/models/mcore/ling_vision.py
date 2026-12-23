@@ -12,10 +12,11 @@ if TYPE_CHECKING:
 
 
 def packed_vision_ddp_config(config: "MegatronEngineConfig") -> "MegatronEngineConfig":
-    """Avoid relying on per-parameter hooks when a packed rank may skip vision.
+    """Build native DDP with the same bucket layout as the original run.
 
-    Decide before DDP creates buckets, on all PP stages. Even replicated
-    encoding can skip the entire tower in the last, text-only microbatch.
+    MCore 0.19 collapses buckets if grad overlap is off at construction.
+    Preserve this flag until setup_vision. mbridge disables bucketing itself
+    when parameter gathering overlaps the optimizer step.
     """
     if (
         not config.wrap_with_ddp
@@ -33,7 +34,10 @@ def packed_vision_ddp_config(config: "MegatronEngineConfig") -> "MegatronEngineC
         config,
         ddp=replace(
             config.ddp,
-            overlap_grad_reduce=False,
+            overlap_grad_reduce=(
+                config.ddp.overlap_grad_reduce
+                and not config.overlap_param_gather_with_optimizer_step
+            ),
             overlap_param_gather=False,
             align_param_gather=False,
         ),

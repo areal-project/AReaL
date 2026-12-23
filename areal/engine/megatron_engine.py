@@ -2477,7 +2477,12 @@ class MegatronEngine(TrainEngine):
         forward_backward_func = get_forward_backward_func()
         try:
             r3_context = self._prepare_r3_forward_context(mb_list)
-            with trace_scope("megatron_engine.forward_backward"):
+            context = nullcontext()
+            if getattr(self, "_packed_sft", None) is not None:
+                context = self._packed_sft.training_context(
+                    self.model, self.device, self.dtype, forward_only=forward_only
+                )
+            with context, trace_scope("megatron_engine.forward_backward"):
                 if len(self.model) > 1:
                     data_iterator = [iter(mb_list) for _ in range(len(self.model))]
                 else:
@@ -2588,14 +2593,13 @@ class MegatronEngine(TrainEngine):
                     total_token_count=total_token_count,
                 )
 
-            # Warm up before tracking activations or waiting for the first PP transfer.
-            training_context = (
-                self._packed_sft.training_context(self.model, self.device, self.dtype)
-                if self._packed_sft is not None
-                else nullcontext()
-            )
             activation_context = nullcontext()
             if self._weight_residency is not None:
+                if self._packed_sft is not None:
+                    # Exclude one-time synthetic warmup from activation tracking.
+                    self._packed_sft.prepare_training(
+                        self.model, self.device, self.dtype
+                    )
                 install_activation_storage_tracking()
                 model_chunks = (
                     self.model
@@ -2612,7 +2616,7 @@ class MegatronEngine(TrainEngine):
                     )
                 ]
                 activation_context = track_activation_storage(protected_tensors)
-            with training_context, activation_context as activation_tracker:
+            with activation_context as activation_tracker:
                 self.forward_backward_batch(
                     mb_list,
                     process_output,
@@ -4498,6 +4502,12 @@ class MegatronEngine(TrainEngine):
         per_token_loss: bool = False,
         total_token_count: torch.Tensor | None = None,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+        rows = inputs.get("sft_rows")
+        if rows is not None:
+            inputs = dict(inputs)
+            del inputs["sft_rows"]
+            if rows.supervised_only:
+                inputs["supervised_only"] = True
         local_weight = compute_microbatch_loss_weight(inputs, loss_weight_fn)
         native_named = per_token_loss and isinstance(local_weight, dict)
         if native_named and total_token_count is None:
@@ -4639,7 +4649,6 @@ class MegatronEngine(TrainEngine):
                 )
             else:
                 if not isinstance(output, ChunkedLMHeadOutput):
-                    rows = inputs.get("sft_rows")
                     labels = (
                         rows.labels
                         if rows is not None
@@ -4676,8 +4685,8 @@ class MegatronEngine(TrainEngine):
                         vocab_mean_logits,
                         vocab_norm_logits,
                     )
-                    if rows is not None:
-                        output = rows.restore(output)
+                    if getattr(self, "_packed_sft", None) is not None:
+                        output = self._packed_sft.restore_output(output, rows)
                 (
                     logprobs,
                     entropy,

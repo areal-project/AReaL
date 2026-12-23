@@ -94,6 +94,9 @@ def test_export_dcp_with_hf_mtp(tmp_path, monkeypatch, fp8, placed):
     ]
     if fp8:
         args.append("--fp8")
+    # The CLI must work outside an AReaL installation with or without placement.
+    monkeypatch.setitem(sys.modules, "areal.models.mcore.ling_placement", None)
+    monkeypatch.setitem(sys.modules, "areal", None)
     monkeypatch.setattr(sys, "argv", args)
     monkeypatch.setattr(export, "_ensure_mcore_save_plan", lambda _: None)
     export.main()
