@@ -1,242 +1,411 @@
 # SPDX-License-Identifier: Apache-2.0
 
-import asyncio
 import json
-from dataclasses import replace
+import sqlite3
+from pathlib import Path
 
 import pytest
+from click.testing import CliRunner
 
+from areal.v2.cli.data import data
 from areal.v2.data_engineering import (
-    CalibrationConfig,
-    DataJobConfig,
-    DatasetSnapshot,
-    InsufficientDataError,
-    export_hf_dataset,
+    BusinessFailure,
+    DataPipelineConfig,
+    DataRecord,
+    DedupExcludeOperator,
+    ExecutorConfig,
+    FilterSelectOperator,
+    LocalBlobStore,
+    LocalExecutor,
+    OperatorContext,
+    Pipeline,
+    RequestCache,
+    SQLiteMetadataStore,
+    TransientInfraError,
+    canonical_json_bytes,
     load_snapshot,
-    run_data_job,
+    sha256_digest,
+    verify_artifact,
 )
 from areal.v2.data_engineering.snapshot import read_jsonl
 
 
-def config(**kwargs):
-    return DataJobConfig(
-        recipe="tests.data_engineering_fixtures:create_recipe", target_count=2, **kwargs
-    )
+def test_jcs_uses_utf16_key_order_and_ecmascript_numbers():
+    """RFC 8785 sections 3.2.2 and 3.2.3 and Appendix B."""
+    value = {"\ufb33": 1e21, "😀": [1e-7, 1e-6, -0.0, 1.0, 5e-324], "a": 1e20}
+    expected = '{"a":100000000000000000000,"😀":[1e-7,0.000001,0,1,5e-324],"דּ":1e+21}'
+    assert canonical_json_bytes(value) == expected.encode()
+    assert canonical_json_bytes(dict(reversed(value.items()))) == expected.encode()
+    for invalid in [float("inf"), float("nan"), 2**53, "\ud800"]:
+        with pytest.raises(ValueError):
+            canonical_json_bytes(invalid)
 
 
-def calibration(mode="normal"):
-    return CalibrationConfig(
-        "tests.data_engineering_fixtures:create_calibrator",
-        params={"mode": mode},
-    )
+@pytest.fixture
+def local_executor(tmp_path):
+    """Use the actual adapter and coordinator instead of a mocked cache."""
+    db = SQLiteMetadataStore(tmp_path / "cache.sqlite")
+    blobs = LocalBlobStore(tmp_path / "blobs")
+    try:
+        yield LocalExecutor(
+            ExecutorConfig(max_retries=1, retry_delay=0), RequestCache(db, blobs)
+        )
+    finally:
+        db.close()
 
 
-@pytest.mark.asyncio
-async def test_custom_recipe_cleans_excludes_deduplicates_and_publishes(tmp_path):
-    """Domain cleaning composes with generic ID/input exclusion and publication."""
-    excluded = tmp_path / "excluded.jsonl"
-    excluded.write_text('{"task_id":"excluded"}\n')
-    snapshot = await run_data_job(config(exclude=(str(excluded),)), tmp_path / "job")
-    rows = snapshot.training_rows()
-    assert rows == [
-        {"task_id": "a", "prompt": "1", "answer": "1"},
-        {"task_id": "b", "prompt": "3", "answer": "3"},
+def test_operator_input_is_read_only_and_workspace_is_private(tmp_path, local_executor):
+    """No hard links to shared data and no stale files between steps."""
+    blobs = local_executor.cache.blobs
+    source = blobs.put(b'{"task_id":"a","public":{}}\n')
+    with OperatorContext.create(
+        tmp_path, local_executor, blobs=blobs, source=source
+    ) as ctx:
+        assert len({ctx.inputs, ctx.workspace, ctx.output}) == 3
+        assert not ctx.inputs.stat().st_mode & 0o222
+        assert not (ctx.inputs / "records.jsonl").stat().st_mode & 0o222
+        assert next(ctx.read()).task_id == "a"
+        (ctx.workspace / "private").touch()
+        assert not list(ctx.output.iterdir())
+    assert not ctx.workspace.exists()
+
+
+def test_local_executor_retries_only_transient_and_persists_terminal_outcomes(
+    local_executor, tmp_path
+):
+    """Exhausted transients remain retryable on a later run."""
+    calls = []
+
+    def request(*, key):
+        calls.append(key)
+        if key == "reject":
+            raise BusinessFailure("bad input")
+        if key == "offline" or calls.count(key) == 1:
+            raise TransientInfraError("unavailable")
+        return key
+
+    items = [{"key": k} for k in ("retry", "reject", "offline")]
+    first = list(local_executor.execute(request, items, namespace="one"))
+    assert [o.status for o in first] == ["ok", "business", "infra"]
+    assert [o.retries for o in first] == [1, 0, 1]
+    assert calls.count("reject") == 1
+    second = list(local_executor.execute(request, items, namespace="one"))
+    assert [o.cached for o in second] == [True, True, False]
+    assert calls.count("offline") == 4
+    with sqlite3.connect(tmp_path / "cache.sqlite") as db:
+        assert db.execute("SELECT COUNT(*) FROM request_cache").fetchone() == (2,)
+        assert db.execute("SELECT COUNT(*) FROM audit").fetchone() == (3,)
+
+
+def test_interruption_preserves_completed_requests(local_executor):
+    """Unexpected exceptions propagate without poisoning later retries."""
+    calls = []
+
+    def request(*, i):
+        calls.append(i)
+        if calls == [0, 1]:
+            raise RuntimeError("stop")
+        return i
+
+    items = [{"i": 0}, {"i": 1}]
+    with pytest.raises(RuntimeError, match="stop"):
+        list(local_executor.execute(request, items, namespace="run"))
+    outcomes = list(local_executor.execute(request, items, namespace="run"))
+    assert [o.value for o in outcomes] == [0, 1]
+    assert calls == [0, 1, 1]
+
+
+def test_corrupt_blob_cannot_be_reused(tmp_path):
+    """The requested digest is checked on both read and write."""
+    blobs = LocalBlobStore(tmp_path)
+    digest = blobs.put(b"original")
+    next(tmp_path.iterdir()).write_bytes(b"replaced")
+    with pytest.raises(ValueError, match="digest"):
+        blobs.get(digest)
+    with pytest.raises(ValueError, match="digest"):
+        blobs.put(b"original")
+
+
+def test_dedup_excludes_later_held_out_rows_and_audits_selection(
+    tmp_path, local_executor
+):
+    """A held-out sibling can appear after a candidate in the same stream."""
+    rows = [
+        DataRecord(
+            str(i),
+            {"text": text},
+            metadata={"split": split, "family": family, "pass_rate": rate},
+        )
+        for i, (text, split, family, rate) in enumerate(
+            [
+                (" x ", "train", "a", 0),
+                ("Ｘ", "train", "a", 0),
+                ("y", "train", "b", 0),
+                ("z", "train", "c", 0.5),
+                ("Y", "test", "c", 1),
+                ("w", "train", "d", 1),
+                ("v", "train", "a", 0.2),
+            ]
+        )
     ]
-    assert all("reference" not in row for row in read_jsonl(snapshot.public_path))
-    report = json.loads((snapshot.root / "report.json").read_text())
-    assert report["duplicates"] == 2
-    assert report["excluded"] == 1
-    assert report["rejected_by_recipe"] == 1
-    assert load_snapshot(snapshot.root).dataset_id == snapshot.dataset_id
-    assert json.loads((tmp_path / "job/job.json").read_text())["status"] == "succeeded"
+    with OperatorContext.create(tmp_path, local_executor) as ctx:
+        unique = DedupExcludeOperator(exclude_splits=["test"]).execute(rows, ctx)
+        selection = FilterSelectOperator(
+            where={"pass_rate": {">=": 0, "<": 1}},
+            sort_by="pass_rate",
+            seed=7,
+            group_by="family",
+            quotas={"a": 1},
+        ).execute(unique.records, ctx)
+        assert [r.task_id for r in selection.records] == ["0"]
+        assert (
+            unique.stats.before,
+            unique.stats.excluded,
+            unique.stats.duplicates,
+        ) == (7, 3, 1)
+        assert (
+            selection.stats.before,
+            selection.stats.eligible,
+            selection.stats.after,
+        ) == (3, 2, 1)
 
 
-@pytest.mark.asyncio
-async def test_repeated_jobs_have_identical_snapshot_ids_and_protect_existing_output(
-    tmp_path,
-):
-    """Destination and wall-clock state do not change content identity."""
-    first = await run_data_job(config(), tmp_path / "first")
-    second = await run_data_job(config(), tmp_path / "second")
-    assert first.dataset_id == second.dataset_id
-    with pytest.raises(FileExistsError):
-        await run_data_job(config(), tmp_path / "first")
-    assert first.training_rows() == second.training_rows()
+def _probe(*, task_id: str, public: dict, attempt: int, params: dict) -> bool:
+    assert public == {"question": "q"}
+    public.clear()
+    if attempt == 0 or task_id == "offline":
+        raise TransientInfraError("offline")
+    if attempt == 1:
+        raise BusinessFailure("unsolved")
+    return attempt == 2
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize("mode", ["normal", "mutate", "failure"])
-async def test_public_only_calibration_isolates_backend_mutation_and_execution_failure(
-    tmp_path, mode
-):
-    """A failing execution is not graded as an incorrect model answer."""
-    snapshot = await run_data_job(
-        config(calibration=calibration(mode)), tmp_path / "job"
-    )
-    public = read_jsonl(snapshot.public_path)
-    assert all(row["input"]["value"] != "mutated backend input" for row in public)
-    if mode == "failure":
-        assert "a" not in {row["task_id"] for row in public}
-        probes = read_jsonl(snapshot.root / "probes.jsonl")
-        assert all(row["score"] is None for row in probes if row["task_id"] == "a")
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "mode", ["missing", "duplicate", "unknown", "bad_repeat", "bad_provenance"]
-)
-async def test_bad_calibration_identity_fails_without_publishing(tmp_path, mode):
-    """Calibration alignment errors cannot silently alter a dataset."""
-    output = tmp_path / "job"
-    with pytest.raises(ValueError):
-        await run_data_job(config(calibration=calibration(mode)), output)
-    assert not (output / "dataset").exists()
-    assert json.loads((output / "job.json").read_text())["status"] == "failed"
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "mode",
-    [
-        "conflict",
-        "id_conflict",
-        "alias_conflict",
-        "nan",
-        "bad_selection",
-        "bad_row",
-        "exception",
-    ],
-)
-async def test_invalid_recipe_output_does_not_publish(tmp_path, mode):
-    """Conflicting labels, bad scores, and invalid projections are rejected."""
-    output = tmp_path / "job"
-    with pytest.raises((ValueError, TypeError, RuntimeError)):
-        await run_data_job(
-            config(params={"mode": mode}, calibration=calibration()), output
+def test_calibration_distinguishes_unavailable_and_wrong_answers(tmp_path):
+    """HumanEval n=3, c=1, k=2 gives 2/3. A failed backend has no score."""
+    (tmp_path / "input.jsonl").write_text(
+        "".join(
+            json.dumps(
+                {
+                    "task_id": i,
+                    "public": {"question": "q"},
+                    "reference": {"answer": "secret"},
+                }
+            )
+            + "\n"
+            for i in ("mixed", "offline")
         )
-    assert not (output / "dataset").exists()
-    assert not list(output.glob(".dataset-*"))
-
-
-@pytest.mark.asyncio
-async def test_training_projection_does_not_mutate_public_tasks(tmp_path):
-    """A projection can format its row without rewriting the probed task."""
-    snapshot = await run_data_job(
-        config(params={"mode": "mutating_projection"}, calibration=calibration()),
-        tmp_path / "job",
     )
-    assert read_jsonl(snapshot.public_path)[0]["input"]["value"] == "1"
-    assert snapshot.training_rows()[0]["prompt"] == "formatted training input"
-
-
-@pytest.mark.asyncio
-async def test_cleaning_can_reject_non_json_raw_references(tmp_path):
-    """Dirty input can be cleaned before the retained-data serialization gate."""
-    snapshot = await run_data_job(
-        config(params={"mode": "dirty_reference"}), tmp_path / "job"
+    cfg = DataPipelineConfig.from_dict(
+        {
+            "executor": {"max_workers": 2},
+            "steps": [
+                {"name": "ingest", "params": {"path": "input.jsonl"}},
+                {
+                    "name": "calibrate",
+                    "params": {
+                        "implementation": f"{__name__}:_probe",
+                        "attempts": 4,
+                        "k": 2,
+                    },
+                },
+                {"name": "export"},
+            ],
+        },
+        base_dir=tmp_path,
     )
-    assert len(snapshot.training_rows()) == 2
-    assert (
-        json.loads((snapshot.root / "report.json").read_text())["rejected_by_recipe"]
-        == 1
-    )
+    first = Pipeline(cfg).run(tmp_path / "work")
+    second = Pipeline(cfg).run(tmp_path / "work")
+    assert first.artifact == second.artifact
+    assert second.stats[1]["cache_hits"] == 3
+    mixed, offline = read_jsonl(first.root / "public.jsonl")
+    assert mixed["input"] == {"question": "q"}
+    assert mixed["metadata"]["pass@2"] == pytest.approx(2 / 3)
+    assert mixed["metadata"]["pass_rate"] == pytest.approx(1 / 3)
+    assert offline["metadata"]["pass_rate"] is None
+    assert offline["metadata"]["pass@2"] is None
+    assert offline["metadata"]["valid_attempts"] == 0
 
 
-@pytest.mark.asyncio
-async def test_partial_snapshot_write_failure_cleans_staging_and_marks_job_failed(
-    tmp_path, monkeypatch
-):
-    """An I/O failure after earlier files were written must not publish a snapshot."""
-    from areal.v2.data_engineering import snapshot as snapshot_module
-
-    original = snapshot_module.write_file
-
-    def fail_training_file(path, value):
-        if path.name == "train.jsonl":
-            raise OSError("simulated storage failure")
-        original(path, value)
-
-    monkeypatch.setattr(snapshot_module, "write_file", fail_training_file)
-    output = tmp_path / "job"
-    with pytest.raises(OSError, match="storage failure"):
-        await run_data_job(config(), output)
-    assert not (output / "dataset").exists()
-    assert not list(output.glob(".dataset-*"))
-    assert json.loads((output / "job.json").read_text())["status"] == "failed"
-
-
-@pytest.mark.asyncio
-async def test_multiple_batches_are_bounded_and_keep_progress(tmp_path):
-    """Only declared shortage retries generation; the pool accumulates by batch."""
-    snapshot = await run_data_job(
-        config(params={"mode": "shortage"}, max_batches=2), tmp_path / "success"
-    )
-    assert [row["task_id"] for row in read_jsonl(snapshot.public_path)] == [
-        "batch-0",
-        "batch-1",
-    ]
-    with pytest.raises(InsufficientDataError):
-        await run_data_job(config(params={"mode": "shortage"}), tmp_path / "shortage")
-    with pytest.raises(InsufficientDataError, match="Candidate budget"):
-        await run_data_job(config(max_candidates=2), tmp_path / "budget")
-    assert not (tmp_path / "budget/dataset").exists()
-
-
-@pytest.mark.asyncio
-async def test_source_changes_and_cancellation_leave_explicit_terminal_state(tmp_path):
-    """A data reference never claims unchanged inputs when a recipe rewrites them."""
-    source = tmp_path / "source.txt"
-    source.write_text("original")
-    with pytest.raises(ValueError, match="sources changed"):
-        await run_data_job(
-            config(params={"mode": "change_source"}, inputs={"source": str(source)}),
-            tmp_path / "changed",
-        )
-    with pytest.raises(asyncio.CancelledError):
-        await run_data_job(
-            config(calibration=calibration("cancel")), tmp_path / "cancelled"
-        )
-    assert (
-        json.loads((tmp_path / "cancelled/job.json").read_text())["status"]
-        == "cancelled"
-    )
-
-
-@pytest.mark.asyncio
-async def test_snapshot_tampering_and_wrong_reference_are_rejected(tmp_path):
-    """Both file content and the caller's expected dataset identity are checked."""
-    snapshot = await run_data_job(config(), tmp_path / "job")
-    with pytest.raises(ValueError, match="requested dataset identity"):
-        DatasetSnapshot(snapshot.root, "sha256:wrong").training_rows()
-    snapshot.training_path.write_text("{}\n")
-    with pytest.raises(ValueError, match="digest mismatch"):
-        load_snapshot(snapshot.root)
-
-
-@pytest.mark.asyncio
-async def test_training_view_exports_to_existing_dataset_loader(tmp_path):
-    """A data artifact can be consumed by AReaL's current HF fallback loader."""
+@pytest.mark.parametrize("fmt", ["jsonl", "parquet"])
+def test_pipeline_cli_export_inspect_and_training_loader(tmp_path, fmt):
+    """The manifest covers every view. Private answers stay opt-in."""
     from areal.dataset import get_custom_dataset
+    from areal.v2.data_engineering.operators.ingest import table_rows
 
-    snapshot = await run_data_job(config(), tmp_path / "job")
-    path = export_hf_dataset(snapshot, tmp_path / "hf-data")
-    loaded = get_custom_dataset(path=str(path), type="rl")
-    assert loaded.to_list() == snapshot.training_rows()
-    with pytest.raises(FileExistsError):
-        export_hf_dataset(snapshot, path)
+    (tmp_path / "input.jsonl").write_text(
+        '{"task_id":"a","q":"hello","answer":"secret"}\n'
+    )
+    path = tmp_path / "job.yaml"
+    path.write_text(f"""steps:
+  - name: ingest
+    params: {{path: input.jsonl, public_fields: [q], reference_fields: [answer]}}
+  - name: export
+    params: {{format: {fmt}}}
+""")
+    runner = CliRunner()
+    run = runner.invoke(data, ["run", "--config", str(path)])
+    assert run.exit_code == 0, run.output
+    info = json.loads(run.output)
+    root = Path(info["dataset_path"])
+    raw = (root / "manifest.json").read_bytes()
+    assert raw == canonical_json_bytes(json.loads(raw))
+    assert info["dataset_id"] == sha256_digest(raw)
+    inspected = runner.invoke(
+        data, ["inspect", str(root), "--digest", info["dataset_id"]]
+    )
+    assert inspected.exit_code == 0, inspected.output
+    assert json.loads(inspected.output)["lineage"][-1]["parent"]
+    snapshot = load_snapshot(root)
+    assert "secret" not in str(list(table_rows(snapshot.public_path)))
+    assert list(table_rows(root / f"references.{fmt}"))[0]["reference"] == {
+        "answer": "secret"
+    }
+    assert snapshot.training_rows() == [{"task_id": "a", "q": "hello"}]
+    assert (
+        get_custom_dataset(path=str(root), type="rl").to_list()
+        == snapshot.training_rows()
+    )
+    snapshot.training_path.write_bytes(b"changed")
+    with pytest.raises(ValueError, match="digest"):
+        load_snapshot(root)
+    assert runner.invoke(data, ["inspect", str(root)]).exit_code != 0
 
 
-@pytest.mark.parametrize(
-    "kwargs",
-    [
-        {"seed": True},
-        {"max_batches": 0},
-        {"target_count": 0},
-        {"purpose": "unknown"},
-        {"exclude": "path"},
-    ],
-)
-def test_invalid_job_config_is_rejected(kwargs):
-    """Malformed generic settings fail before recipe execution."""
-    with pytest.raises(ValueError):
-        replace(config(), **kwargs)
+def test_harbor_roundtrip_preserves_private_tests_and_rejects_path_escape(tmp_path):
+    """Check the single-step Harbor spec and rejection of unsafe artifact names."""
+    from areal.dataset.harbor import HarborDatasetLoader
+
+    task = tmp_path / "tasks" / "sample"
+    (task / "environment").mkdir(parents=True)
+    (task / "tests").mkdir()
+    (task / "task.toml").write_text('schema_version = "1.4"\n[environment]\n')
+    (task / "instruction.md").write_text("Write a greeting.")
+    (task / "environment/Dockerfile").write_text("FROM scratch\n")
+    (task / "tests/test.sh").write_bytes(b"#!/bin/sh\nexit 1\n")
+    steps = [
+        {"name": "ingest", "params": {"path": "tasks"}},
+        {"name": "export", "params": {"format": "harbor"}},
+    ]
+    cfg = DataPipelineConfig.from_dict({"steps": steps}, base_dir=tmp_path)
+    result = Pipeline(cfg).run(tmp_path / "job")
+    assert HarborDatasetLoader.is_task_dir(result.root / "sample")
+    assert (result.root / "sample/tests/test.sh").read_bytes() == (
+        task / "tests/test.sh"
+    ).read_bytes()
+    assert verify_artifact(result.root)["count"] == 1
+    # Verify Harbor assets are stored as BlobStore refs rather than inline base64.
+    store_blobs = list((tmp_path / "job/store/blobs").iterdir())
+    assert len(store_blobs) >= 4
+    (tmp_path / "bad.jsonl").write_text(
+        '{"task_id":"../escape","public":{"instruction":"x"}}\n'
+    )
+    steps[0] = {"name": "ingest", "params": {"path": "bad.jsonl"}}
+    with pytest.raises(ValueError, match="Unsafe"):
+        Pipeline(DataPipelineConfig.from_dict({"steps": steps}, base_dir=tmp_path)).run(
+            tmp_path / "bad"
+        )
+
+
+def test_dag_cycle_and_unknown_ref_are_rejected():
+    """Named DAG configs reject unknown upstream IDs and dependency cycles."""
+    with pytest.raises(ValueError, match="unknown upstream"):
+        DataPipelineConfig.from_dict(
+            {
+                "steps": [
+                    {"id": "a", "name": "ingest", "params": {"path": "in.jsonl"}},
+                    {"id": "b", "name": "export", "inputs": {"x": "missing"}},
+                ]
+            }
+        )
+    with pytest.raises(ValueError, match="cycle"):
+        DataPipelineConfig.from_dict(
+            {
+                "steps": [
+                    {"id": "src", "name": "ingest", "params": {"path": "in.jsonl"}},
+                    {"id": "a", "name": "dedup_exclude", "inputs": {"x": "b"}},
+                    {"id": "b", "name": "dedup_exclude", "inputs": {"x": "a"}},
+                    {"id": "out", "name": "export", "inputs": {"x": "b"}},
+                ]
+            }
+        )
+
+
+def _py_rewrite(*, task_id: str, public: dict, params: dict) -> dict:
+    return {"q": public["q"].upper()}
+
+
+def test_tool_agnostic_parity_between_python_and_external_tool(tmp_path):
+    """Different tools over the same input standard produce equivalent training data."""
+    import sys
+
+    (tmp_path / "input.jsonl").write_text(
+        '{"task_id":"t1","q":"hello","answer":"42"}\n'
+        '{"task_id":"t2","q":"world","answer":"99"}\n'
+    )
+    cli_tool = tmp_path / "upper_tool.py"
+    cli_tool.write_text(
+        """\
+import json, os
+from pathlib import Path
+
+manifest = json.loads(Path(os.environ["AREAL_DATA_INPUT_MANIFEST"]).read_text())
+rec = json.loads(Path(manifest["inputs"]["input"]["record_path"]).read_text())
+out = Path(os.environ["AREAL_DATA_OUTPUT_DIR"]) / "result.json"
+out.write_text(json.dumps({"public": {"q": rec["public"]["q"].upper()}}))
+"""
+    )
+
+    cfg_python = DataPipelineConfig.from_dict(
+        {
+            "steps": [
+                {
+                    "name": "ingest",
+                    "params": {
+                        "path": "input.jsonl",
+                        "public_fields": ["q"],
+                        "reference_fields": ["answer"],
+                    },
+                },
+                {
+                    "name": "map",
+                    "params": {"implementation": f"{__name__}:_py_rewrite"},
+                },
+                {"name": "export", "params": {"training_reference_fields": ["answer"]}},
+            ]
+        },
+        base_dir=tmp_path,
+    )
+    cfg_external = DataPipelineConfig.from_dict(
+        {
+            "steps": [
+                {
+                    "name": "ingest",
+                    "params": {
+                        "path": "input.jsonl",
+                        "public_fields": ["q"],
+                        "reference_fields": ["answer"],
+                    },
+                },
+                {
+                    "name": "external_tool",
+                    "params": {"cmd": [sys.executable, str(cli_tool)]},
+                },
+                {"name": "export", "params": {"training_reference_fields": ["answer"]}},
+            ]
+        },
+        base_dir=tmp_path,
+    )
+
+    res_a = Pipeline(cfg_python).run(tmp_path / "run_python")
+    res_b = Pipeline(cfg_external).run(tmp_path / "run_external")
+    snap_a = load_snapshot(res_a.root)
+    snap_b = load_snapshot(res_b.root)
+    assert (
+        snap_a.training_rows()
+        == snap_b.training_rows()
+        == [
+            {"task_id": "t1", "q": "HELLO", "answer": "42"},
+            {"task_id": "t2", "q": "WORLD", "answer": "99"},
+        ]
+    )
+    assert read_jsonl(snap_a.public_path) == read_jsonl(snap_b.public_path)
