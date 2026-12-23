@@ -177,8 +177,13 @@ class PackedSFTAdapter:
     def plan_forward(
         self, item: MicroBatchItem, *, training: bool, gather_cp_output: bool
     ) -> PackedForwardPlan:
+        # The loader pairs local pixels with a global grid. Even a rank with
+        # no pixels needs its routing plan to receive features from peers.
+        kwargs = {}
+        if "packed_image_plan" in item.padded_mb:
+            kwargs["packed_image_plan"] = item.padded_mb.pop("packed_image_plan")
         return PackedForwardPlan(
-            model_kwargs={},
+            model_kwargs=kwargs,
             projection_plan=self.plan_projection(
                 item, training=training, gather_cp_output=gather_cp_output
             ),

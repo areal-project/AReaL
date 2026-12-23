@@ -272,18 +272,49 @@ def test_mcore_bridge_owns_position_and_optimizer_overrides(monkeypatch):
     assert adapter.prepare_positions({}, **opts) is batch
 
 
-def test_wrapper_owned_vision_uses_cp_on_a_new_bridge(monkeypatch):
-    from areal.engine import megatron_engine as module
-    from areal.utils.data import MicroBatchList, MicroBatchSpec
+@pytest.mark.parametrize("has_hook", [False, True])
+def test_text_positions_fall_back_when_bridge_does_not_prepare_them(
+    monkeypatch, has_hook
+):
+    """Text models retain default positions when the hook is absent or returns None."""
+    engine = MegatronEngine(TrainEngineConfig(path="example"))
+    engine.parallel_strategy = MegatronParallelStrategy()
+    engine.sequence_packing_mode = SequencePackingMode.WRAPPER_THD
+    engine.logger = Mock()
+    engine.bridge = SimpleNamespace()
+    if has_hook:
+        engine.bridge.prepare_positions = Mock(return_value=None)
+    monkeypatch.setattr(packing.mpu, "get_data_parallel_group", lambda: None)
+    batch = engine._prepare_mb_list(
+        dict(
+            input_ids=torch.tensor([[3, 2, 1, 0]]),
+            attention_mask=torch.tensor([[1, 1, 1, 0]]),
+        )
+    )
+    if has_hook:
+        engine.bridge.prepare_positions.assert_called_once()
+    torch.testing.assert_close(batch.mbs[0]["position_ids"], torch.arange(3))
 
-    # Exercise the engine's selection and the real packing code on CP rank 0.
+
+@pytest.mark.parametrize("rank, local_ids", [(0, [0, 1, 6, 7]), (1, [2, 3, 4, 5])])
+def test_wrapper_owned_vision_uses_cp_on_a_new_bridge(monkeypatch, rank, local_ids):
+    """An mbridge model can supply three-axis positions before packing and CP."""
+    from areal.engine import megatron_engine as module
+
     engine = MegatronEngine(
         TrainEngineConfig(
             path="example", megatron=MegatronEngineConfig(bridge_type="mbridge")
         )
     )
+    engine.parallel_strategy = MegatronParallelStrategy(context_parallel_size=2)
+    engine.logger = Mock()
+    engine.processor = object()
+    positions = torch.arange(8).view(1, 8, 1) + torch.tensor([0, 10, 20])
     engine.bridge = SimpleNamespace(
-        model_layout=ModelLayout(SequencePackingMode.WRAPPER_THD, vision=True)
+        model_layout=ModelLayout(SequencePackingMode.WRAPPER_THD, vision=True),
+        prepare_positions=Mock(
+            side_effect=lambda batch, **kw: dict(batch, position_ids=positions)
+        ),
     )
     engine.hf_config = SimpleNamespace(model_type="example")
     engine.sequence_packing_mode = engine.model_layout.packing
@@ -295,22 +326,17 @@ def test_wrapper_owned_vision_uses_cp_on_a_new_bridge(monkeypatch):
     engine._cpu_group = object()
     engine.device, engine.dtype = "cpu", torch.bfloat16
     engine.model = [Mock(vp_stage=0, return_value=torch.ones(4, 1, 2))]
-    row = dict(
-        input_ids=torch.arange(8),
-        max_seqlen=8,
-        cu_seqlens=torch.tensor([0, 8], dtype=torch.int32),
-        position_ids=torch.arange(8)[:, None].expand(-1, 3),
-        pixel_values=torch.ones(2, 4),
+    raw = dict(
+        input_ids=torch.arange(8).view(1, 8),
+        attention_mask=torch.ones(1, 8, dtype=torch.bool),
+        multi_modal_input=[{"pixel_values": torch.ones(2, 4)}],
     )
-    batch = MicroBatchList(
-        data={},
-        mb_spec=MicroBatchSpec(),
-        mbs=[row],
-        padded_mbs=[dict(row)],
-        group_lens=[8],
-        padding_lengths=[0],
-        padded_to_lengths=[8],
+    monkeypatch.setattr(module.mpu, "get_data_parallel_group", lambda: None)
+    batch = engine._prepare_mb_list(raw)
+    engine.bridge.prepare_positions.assert_called_once_with(
+        raw, processor=engine.processor, language_model_only=False
     )
+    assert "position_ids" not in raw
 
     def schedule(**kwargs):
         kwargs["forward_step_func"](kwargs["data_iterator"], kwargs["model"])
@@ -320,12 +346,21 @@ def test_wrapper_owned_vision_uses_cp_on_a_new_bridge(monkeypatch):
         module, "validate_transport_padding", lambda *args, **kwargs: None
     )
     monkeypatch.setattr(module.mpu, "get_context_parallel_world_size", lambda: 2)
-    monkeypatch.setattr(module.mpu, "get_context_parallel_rank", lambda: 0)
+    monkeypatch.setattr(module.mpu, "get_context_parallel_rank", lambda: rank)
     monkeypatch.setattr(module.mpu, "get_tensor_model_parallel_world_size", lambda: 1)
     monkeypatch.setattr(module.mpu, "is_pipeline_last_stage", lambda **kw: False)
     engine.forward_backward_batch(batch, lambda *_: None, forward_only=True)
     kw = engine.model[0].call_args.kwargs
-    expected = torch.tensor([[0, 1, 6, 7]])
-    torch.testing.assert_close(kw["input_ids"], expected)
-    torch.testing.assert_close(kw["position_ids"], expected.expand(3, 1, 4))
+    # The wrapper represents page padding as a separate segment after the real row.
+    local_length = batch.padded_to_lengths[0] // 2
+    assert kw["input_ids"].shape == (1, local_length)
+    assert kw["position_ids"].shape == (3, 1, local_length)
+    count = len(local_ids)
+    torch.testing.assert_close(kw["input_ids"][0, :count], torch.tensor(local_ids))
+    torch.testing.assert_close(
+        kw["position_ids"][:, :, :count], positions[:, local_ids].permute(2, 0, 1)
+    )
+    torch.testing.assert_close(
+        kw["pixel_values"], raw["multi_modal_input"][0]["pixel_values"]
+    )
     assert kw["packed_seq_params"].qkv_format == "thd"
