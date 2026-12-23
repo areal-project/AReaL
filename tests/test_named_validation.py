@@ -468,6 +468,47 @@ async def test_grouped_evaluation_distinguishes_missing_scores_from_zero(
 
 
 @pytest.mark.asyncio
+async def test_grouped_evaluation_keeps_answer_after_prm_fallback(monkeypatch):
+    """A keep_original PRM fallback leaves one answer without process rewards."""
+    monkeypatch.setattr(stats_tracker, "TRACKERS", {})
+
+    def answer(score):
+        return InteractionWithTokenLogpReward(
+            model_response=ModelResponse([1], [2], [-0.1], [0]), reward=score
+        )
+
+    scored, fallback = answer(1.0), answer(0.0)
+    scored.token_rewards = torch.tensor([0.5])
+    workflow = _ListWorkflow([{"scored": scored}, {"fallback": fallback}])
+    executor, _ = _executor()
+    task = _RolloutTaskInput(
+        task_id=1,
+        data={},
+        is_eval=True,
+        eval_suite="math",
+        collect_eval_scores=True,
+        workflow=GroupedRolloutWorkflow(workflow, 2, executor.logger),
+    )
+    result = await executor._create_workflow_task(task)()
+
+    torch.testing.assert_close(
+        result.trajectory["token_rewards"],
+        torch.tensor([[0.0, 0.5], [0.0, 0.0]]),
+        rtol=0.0,
+        atol=0.0,
+    )
+    totals = ValidationTotals(2, log_passrate=True)
+    totals.add(evaluation_scores([result.trajectory]))
+    assert totals.metrics() == {
+        "prompt_count": 1,
+        "sample_count": 2,
+        "incomplete_prompt_count": 0,
+        "mean_reward": 0.5,
+        "pass@2": 1.0,
+    }
+
+
+@pytest.mark.asyncio
 async def test_named_evaluation_tracks_tensor_fields_and_scores_per_suite():
     """Suites can use different tensors and report scores separately from row rewards."""
     executor, _ = _executor()

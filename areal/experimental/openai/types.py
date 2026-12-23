@@ -418,6 +418,19 @@ def concat_tensor_interactions(
         batches.extend(tensors)
         counts.append(sum(get_batch_size(t) for t in tensors))
         rewards.append(reference)
+    if any("token_rewards" in t for t in batches):
+        # A PRM keep_original fallback exports an answer without process
+        # rewards; zeros leave only its outcome reward, as for unscored turns.
+        # Copy rather than mutate, since to_tensor_dict() returns its cache.
+        batches = [
+            t
+            if "token_rewards" in t
+            else {
+                **t,
+                "token_rewards": torch.zeros(t["input_ids"].shape, dtype=torch.float32),
+            }
+            for t in batches
+        ]
     result = concat_padded_tensors(batches)
     result["rollout_group"] = RolloutGroup(tuple(counts), tuple(rewards))
     if collect_eval_scores:

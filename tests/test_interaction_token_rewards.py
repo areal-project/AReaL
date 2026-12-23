@@ -7,7 +7,10 @@ import torch
 
 from areal.api import ModelResponse
 from areal.experimental.openai.cache import InteractionCache
-from areal.experimental.openai.types import InteractionWithTokenLogpReward
+from areal.experimental.openai.types import (
+    InteractionWithTokenLogpReward,
+    concat_tensor_interactions,
+)
 
 
 def _interaction(
@@ -216,3 +219,22 @@ def test_concat_with_equal_length_prompt_preserves_parent_metadata_and_rewards()
         rtol=0.0,
         atol=0.0,
     )
+
+
+def test_concat_zero_fills_answers_without_process_rewards():
+    scored = _interaction("scored", [1, 2], [3, 4])
+    scored.token_rewards = torch.tensor([0.5, -0.25])
+    fallback = _interaction("fallback", [5], [6])
+    scored.rollout_index, fallback.rollout_index = 0, 1
+    fallback_row = fallback.to_tensor_dict()
+
+    actual = concat_tensor_interactions({"scored": scored, "fallback": fallback})
+
+    torch.testing.assert_close(
+        actual["token_rewards"],
+        torch.tensor([[0.0, 0.0, 0.5, -0.25], [0.0, 0.0, 0.0, 0.0]]),
+        rtol=0.0,
+        atol=0.0,
+    )
+    assert "token_rewards" not in fallback_row
+    assert "token_rewards" not in fallback.to_tensor_dict()
