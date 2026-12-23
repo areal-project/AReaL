@@ -144,7 +144,7 @@ def main():
         # Mask both row tails. Under zigzag CP they land on the same rank.
         padding = torch.arange(320, device=ids.device)
         padding = ((padding >= 121) & (padding < 128)) | (padding >= 291)
-        params.sft_num_tokens = 121 + (291 - 128)
+        params.pack_nonpad_token_count = 121 + (291 - 128)
         local_padding = split_packed_seqs_for_context_parallel(padding, cu)
         output = model(
             ids,

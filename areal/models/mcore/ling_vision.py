@@ -11,38 +11,49 @@ if TYPE_CHECKING:
     from areal.api.cli_args import MegatronEngineConfig
 
 
-def packed_vision_ddp_config(config: "MegatronEngineConfig") -> "MegatronEngineConfig":
-    """Build native DDP with the same bucket layout as the original run.
+class VisionDDPPolicy(NamedTuple):
+    build_config: "MegatronEngineConfig"
+    disable_grad_overlap_after_wrap: bool = False
+
+
+def vision_ddp_policy(config: "MegatronEngineConfig") -> VisionDDPPolicy:
+    """Preserve optimizer buckets while allowing image-free microbatches.
 
     MCore 0.19 collapses buckets if grad overlap is off at construction.
-    Preserve this flag until setup_vision. mbridge disables bucketing itself
-    when parameter gathering overlaps the optimizer step.
+    mbridge already disables bucketing if the optimizer step gathers parameters.
     """
+    ddp = config.ddp
     if (
         not config.wrap_with_ddp
         or config.use_torch_fsdp2
         or config.use_custom_fsdp
         or (config.freeze_vision_model and config.freeze_vision_projection)
         or not (
-            config.ddp.overlap_grad_reduce
-            or config.ddp.overlap_param_gather
+            ddp.overlap_grad_reduce
+            or ddp.overlap_param_gather
             or config.overlap_param_gather_with_optimizer_step
         )
     ):
-        return config
-    return replace(
+        return VisionDDPPolicy(config)
+    preserve_buckets = (
+        ddp.overlap_grad_reduce and not config.overlap_param_gather_with_optimizer_step
+    )
+    build = replace(
         config,
         ddp=replace(
-            config.ddp,
-            overlap_grad_reduce=(
-                config.ddp.overlap_grad_reduce
-                and not config.overlap_param_gather_with_optimizer_step
-            ),
+            ddp,
+            overlap_grad_reduce=preserve_buckets,
             overlap_param_gather=False,
             align_param_gather=False,
         ),
         overlap_param_gather_with_optimizer_step=False,
     )
+    return VisionDDPPolicy(build, disable_grad_overlap_after_wrap=preserve_buckets)
+
+
+def packed_vision_ddp_config(config: "MegatronEngineConfig") -> "MegatronEngineConfig":
+    """Compatibility helper for callers that only need the build configuration."""
+    return vision_ddp_policy(config).build_config
 
 
 def local_image_features(encode, pixels, grid, merge_size, image_mask, local):
@@ -131,7 +142,7 @@ def plan_packed_images(
     within each CP rank. Work on CPU before reading any Arrow pixel buffers.
     """
     from areal.engine.megatron_utils.packed_context_parallel import (
-        _build_cp_reassemble_indices,
+        build_cp_reassemble_indices,
     )
 
     size = tp_size * cp_size
@@ -155,7 +166,7 @@ def plan_packed_images(
     if positions.numel() != offsets[-1]:
         raise ValueError("Ling grid and image token counts differ")
     if cp_size > 1:
-        positions = _build_cp_reassemble_indices(cu_seqlens, cp_size)[positions]
+        positions = build_cp_reassemble_indices(cu_seqlens, cp_size)[positions]
     local_len = input_ids.numel() // size
     destinations = positions // local_len
     send = destinations[offsets[rank] : offsets[rank + 1]]

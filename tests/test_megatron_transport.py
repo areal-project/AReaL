@@ -162,7 +162,7 @@ def test_partial_pipeline_with_full_length_rows(monkeypatch, dp, vpp):
         ),
         mcore_config=SimpleNamespace(virtual_pipeline_parallel_size=vpp),
         enable_tree_training=False,
-        bridge_cls="mbridge",
+        bridge_type="mbridge",
         is_vision_model=True,
         logger=logging.getLogger(__name__),
         enable_fp8=False,

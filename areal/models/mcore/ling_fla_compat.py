@@ -170,13 +170,9 @@ def kernel_updates(
 
     updates = []
     if reuse:
-        try:
-            module = import_module("fla.modules.norm.l2norm")
-        except ModuleNotFoundError as exc:
-            if exc.name not in ("fla.modules.norm", "fla.modules.norm.l2norm"):
-                raise
-            module = import_module("fla.modules.l2norm")
-        updates.extend(_l2norm_updates(module))
+        from areal.models.mcore.kda_attention import fla_l2norm_module
+
+        updates.extend(_l2norm_updates(fla_l2norm_module()))
     if prune:
         if fla.__version__ != "0.4.2" or torch.cuda.get_device_capability(device) != (
             10,

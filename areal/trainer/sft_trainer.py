@@ -157,20 +157,24 @@ class SFTTrainer:
             raise ValueError(
                 "supervised_lm_head must be a boolean and requires packed SFT"
             )
-        placement = options.get("expert_placement")
-        if placement is not None and (
-            not packed_files or not isinstance(placement, str) or not placement.strip()
+        placement_csv_path = options.get("expert_placement")
+        if placement_csv_path is not None and (
+            not packed_files
+            or not isinstance(placement_csv_path, str)
+            or not placement_csv_path.strip()
         ):
             raise ValueError("expert_placement requires a CSV path and packed SFT")
         # A controller can validate the path before allocating workers. SPMD
         # needs the actor CPU group so every rank uses rank zero's snapshot.
         single_controller = is_single_controller()
-        placement_csv = (
-            _placement_snapshot(placement, None) if single_controller else None
+        placement_csv_text = (
+            _placement_snapshot(placement_csv_path, None) if single_controller else None
         )
         self.actor = self._create_actor(config.actor)
         if packed_files and not single_controller:
-            placement_csv = _placement_snapshot(placement, self.actor.cpu_group)
+            placement_csv_text = _placement_snapshot(
+                placement_csv_path, self.actor.cpu_group
+            )
 
         if is_single_controller() and isinstance(train_dataset, RDataset):
             ds_cfg = DataServiceConfig.from_dataset_config(
@@ -202,7 +206,7 @@ class SFTTrainer:
             train_batch_size=config.train_dataset.batch_size,
             packed_sft_files=packed_files,
             supervised_lm_head=supervised_lm_head,
-            expert_placement_csv=placement_csv,
+            expert_placement_csv=placement_csv_text,
         )
 
         self.actor.initialize(addr=None, ft_spec=ft_spec, role="actor")

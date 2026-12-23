@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 from contextlib import contextmanager
-from typing import Any
+from typing import TYPE_CHECKING, Any, NamedTuple
 
 import torch
 import torch.distributed as dist
@@ -18,6 +18,21 @@ from areal.utils.data import (
     is_multi_modal_key,
     pad_mb_list,
 )
+
+if TYPE_CHECKING:
+    from areal.models.mcore.packed_sft_head import DenseRows, SupervisedRows
+
+
+class PackedForwardPlan(NamedTuple):
+    """CPU-planned model inputs moved alongside a single microbatch.
+
+    A projection plan consumes local logits and restores per-token results.
+    Only this explicit plan can override the standard CP output gather.
+    """
+
+    model_kwargs: dict[str, Any]
+    flat_input_ids: bool = False
+    projection_plan: "DenseRows | SupervisedRows | None" = None
 
 
 def prepare_microbatches_for_sequence_layout(
@@ -82,7 +97,7 @@ def _mtp_version_filtered_loss(
 ):
     """Filter MTP loss numerators without changing MCore's base-mask counts.
 
-    Qwen's bridge can replace packed offsets before GPTModel._postprocess, so
+    The bridge can replace packed offsets before GPTModel._postprocess, so
     capture them there instead of rolling with the outer forward's metadata.
     """
     if input_version_mask is None:
@@ -251,7 +266,7 @@ def split_packed_seqs_for_context_parallel(
     return splitted
 
 
-def _build_cp_reassemble_indices(
+def build_cp_reassemble_indices(
     padded_cu_seqlens: torch.Tensor,
     cp_size: int,
 ) -> torch.Tensor:
@@ -287,6 +302,10 @@ def _build_cp_reassemble_indices(
             )
 
     return indices
+
+
+# Existing downstream users also import the original private spelling.
+_build_cp_reassemble_indices = build_cp_reassemble_indices
 
 
 def reassemble_cp_packed_logprobs(
@@ -325,7 +344,7 @@ def reassemble_cp_packed_logprobs(
 
     # Build index mapping and apply via advanced indexing (differentiable).
     # indices[dst] = src means output[dst] = gathered_flat[src].
-    indices = _build_cp_reassemble_indices(padded_cu_seqlens, cp_size)
+    indices = build_cp_reassemble_indices(padded_cu_seqlens, cp_size)
     return gathered_flat[indices]
 
 
@@ -393,6 +412,23 @@ _VLM_FORWARD_KEYS = (
     "pixel_values_videos",
     "image_grid_thw",
     "video_grid_thw",
+)
+
+
+_RESERVED_FORWARD_KEYS = frozenset(
+    (
+        "input_ids",
+        "attention_mask",
+        "position_ids",
+        "packed_seq_params",
+        "fp32_output",
+        "output_processor",
+        "output_processor_context",
+        "labels",
+        "loss_mask",
+        "mm_token_type_ids",
+        *_VLM_FORWARD_KEYS,
+    )
 )
 
 
@@ -602,6 +638,7 @@ def packed_context_parallel_forward(
     return_hidden_states: bool = False,
     use_wrapper_packed_seq: bool = False,
     language_model_only: bool = False,
+    forward_plan: PackedForwardPlan | None = None,
 ):
     if use_model_packed_seq and use_wrapper_packed_seq:
         raise ValueError(
@@ -611,6 +648,17 @@ def packed_context_parallel_forward(
     packed_num_tokens = input_ids.numel()
     position_ids = input_.get("position_ids", None)
     cu_seqlens = input_.get("cu_seqlens", None)
+    if forward_plan is not None:
+        if not use_model_packed_seq or cu_seqlens is None:
+            raise ValueError(
+                "Packed forward plans require model-owned THD and cu_seqlens"
+            )
+        if forward_plan.flat_input_ids and input_.get("max_seqlen") is None:
+            raise ValueError("Flat packed input IDs require max_seqlen")
+        if not _RESERVED_FORWARD_KEYS.isdisjoint(forward_plan.model_kwargs):
+            raise ValueError(
+                "A packed forward plan cannot override reserved model inputs"
+            )
     # `attention_mask`: dense torch.Tensor (flex attention with Megatron) or None.
     # `tree_triton_data`: read from a separate key; takes priority over
     # attention_mask when forwarded as the final attention mask argument.
@@ -633,7 +681,7 @@ def packed_context_parallel_forward(
     #   positions/packing), so image-free microbatches take the padded
     #   branch too.
     # - Architectures whose attention/SSM kernels reject packed sequences
-    #   (use_padded_seq, e.g. Qwen3.5 GDN) must run on [B, S] padded input.
+    #   (use_padded_seq) must run on [B, S] padded input.
     needs_padded_form = is_vision_model or use_padded_seq
     if has_vision_inputs and language_model_only:
         raise ValueError(
@@ -666,17 +714,7 @@ def packed_context_parallel_forward(
                     "Attention mask and tree attention are not supported with "
                     "the model-packed THD forward."
                 )
-            # Packed Ling builds mRoPE directly from THD offsets. Other bridges
-            # and video embedding still need complete rectangular rows.
-            flat = input_.get("flat_packed_positions", False) and all(
-                input_.get(key) is None
-                for key in (
-                    "video_grid_thw",
-                    "pixel_values_videos",
-                    "mm_token_type_ids",
-                )
-            )
-            if flat and input_.get("max_seqlen") is not None:
+            if forward_plan is not None and forward_plan.flat_input_ids:
                 input_ids = input_ids.long()
                 max_seqlen = input_["max_seqlen"]
             else:
@@ -733,9 +771,6 @@ def packed_context_parallel_forward(
             if key in input_:
                 vlm_kwargs[key] = input_[key]
 
-        if use_model_packed_seq and "packed_image_plan" in input_:
-            vlm_kwargs["packed_image_plan"] = input_["packed_image_plan"]
-
     if is_vision_model and input_.get("mm_token_type_ids") is not None:
         token_types = input_["mm_token_type_ids"]
         if token_types.shape != input_["input_ids"].shape:
@@ -763,17 +798,16 @@ def packed_context_parallel_forward(
     # this forward. MCore 0.19 derives targets from input_ids and performs the
     # boundary-safe rolls internally.
     extra_forward_kwargs: dict[str, Any] = {}
-    if use_model_packed_seq and input_.get("flat_packed_positions", False):
-        extra_forward_kwargs["flat_packed_positions"] = True
-    rows = input_.get("sft_rows")
-    if use_model_packed_seq and rows is not None and rows.supervised_only:
-        extra_forward_kwargs["output_processor"] = rows.output_processor
-        extra_forward_kwargs["output_processor_context"] = rows
-    if use_model_packed_seq and "sft_padding_mask" in input_:
-        # The Ling bridge supplies decoder_input, bypassing GPT's SP scatter.
-        # Every PP stage receives its own local mask and the same pack length.
-        packed_seq_params.sft_num_tokens = input_["sft_num_tokens"]
-        extra_forward_kwargs["padding_mask"] = input_["sft_padding_mask"]
+    if forward_plan is not None:
+        extra_forward_kwargs.update(forward_plan.model_kwargs)
+        projection = forward_plan.projection_plan
+        if projection is not None:
+            gather_cp_output = False
+            if projection.output_processor is not None:
+                extra_forward_kwargs.update(
+                    output_processor=projection.output_processor,
+                    output_processor_context=projection,
+                )
     mtp_loss_mask = input_.get("mtp_loss_mask", None)
     mtp_version_mask = input_.get("mtp_version_mask", None)
     if mtp_version_mask is not None and mtp_loss_mask is None:

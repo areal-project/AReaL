@@ -37,13 +37,15 @@ def prepare_ling_padding(item: MicroBatchItem, *, sequence_parallel: bool) -> No
     if sequence_parallel:
         tp = mpu.get_tensor_model_parallel_world_size()
         mask = mask.view(tp, -1)[mpu.get_tensor_model_parallel_rank()]
-    batch["sft_padding_mask"] = mask.unsqueeze(0)
-    batch["sft_num_tokens"] = total
+    batch["router_padding_mask"] = mask.unsqueeze(0)
+    batch["pack_nonpad_token_count"] = total
 
 
 # The denominator belongs to a specific microbatch, including during replay.
 # Storing it on a shared TransformerConfig would mix outstanding PP forwards.
-_PACK_TOKENS: ContextVar[int | None] = ContextVar("ling_pack_tokens", default=None)
+_PACK_NONPAD_TOKENS: ContextVar[int | None] = ContextVar(
+    "ling_pack_tokens", default=None
+)
 
 
 class LingMoETransformerLayer(TransformerLayer):
@@ -56,14 +58,14 @@ class LingMoETransformerLayer(TransformerLayer):
         padding_mask=None,
         packed_seq_params=None,
     ):
-        count = getattr(packed_seq_params, "sft_num_tokens", None)
-        token = _PACK_TOKENS.set(count)
+        count = getattr(packed_seq_params, "pack_nonpad_token_count", None)
+        token = _PACK_NONPAD_TOKENS.set(count)
         try:
             return super()._forward_mlp(
                 hidden_states, inference_context, padding_mask, packed_seq_params
             )
         finally:
-            _PACK_TOKENS.reset(token)
+            _PACK_NONPAD_TOKENS.reset(token)
 
 
 class LingTopKRouter(TopKRouter):
@@ -78,7 +80,7 @@ class LingTopKRouter(TopKRouter):
         if padding_mask is None:
             return super().apply_z_loss(logits, padding_mask)
 
-        count = _PACK_TOKENS.get()
+        count = _PACK_NONPAD_TOKENS.get()
         if count is None:
             # Selective MoE-only checkpoint replay can run outside the layer.
             # Full-layer replay restores PackedSeqParams and avoids this sync.

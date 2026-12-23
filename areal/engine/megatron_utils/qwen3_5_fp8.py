@@ -8,6 +8,20 @@ class Qwen35FP8Training:
     """Preserve the sensitive B/A projections fused into MCore's GDN input."""
 
     @staticmethod
+    def validate_storage(*, dtype, fp8_config, ddp, quantization_config) -> None:
+        if dtype != torch.bfloat16 or fp8_config.param or ddp.fp8_param_gather:
+            raise ValueError(
+                "Qwen3.5 FP8 with Megatron-Bridge requires BF16 parameter "
+                "storage: set dtype=bfloat16, fp8_config.param=false and "
+                "ddp.fp8_param_gather=false."
+            )
+        if quantization_config:
+            raise ValueError(
+                "Load a BF16 Qwen3.5 checkpoint for FP8 training; configure the "
+                "FP8 rollout checkpoint separately in sglang.model_path."
+            )
+
+    @staticmethod
     def prepare_model(models: list[torch.nn.Module]) -> list[torch.nn.Module]:
         from megatron.core.extensions.transformer_engine import (
             TELayerNormColumnParallelLinear,

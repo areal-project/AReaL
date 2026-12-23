@@ -539,8 +539,8 @@ def linear_with_areal_output(
     return output.float() if fp32_output else output
 
 
-class ChunkedLMHeadOutput(NamedTuple):
-    """Per-token outputs produced without materializing full-sequence logits."""
+class TokenLogprobsAndStats(NamedTuple):
+    """Per-token scalars from a dense, supervised-only or chunked projection."""
 
     logprobs: torch.Tensor
     entropy: torch.Tensor
@@ -548,6 +548,10 @@ class ChunkedLMHeadOutput(NamedTuple):
     vocab_max_logits: torch.Tensor
     vocab_mean_logits: torch.Tensor
     vocab_norm_logits: torch.Tensor
+
+
+# Existing callers may still use the original chunked-head API.
+ChunkedLMHeadOutput = TokenLogprobsAndStats
 
 
 def _tp_world_size(tp_group: dist.ProcessGroup | None) -> int:

@@ -267,7 +267,7 @@ def test_engine_export_routes_frozen_mtp_only_when_dropped(
     bridge.save_hf_pretrained.side_effect = save_backbone
     engine = SimpleNamespace(
         model=object(),
-        bridge_cls="megatron-bridge",
+        bridge_type="megatron-bridge",
         bridge=bridge,
         config=SimpleNamespace(
             is_critic=False, use_lora=mode == "lora", path=str(source)

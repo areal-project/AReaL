@@ -34,7 +34,9 @@ Notes:
 """
 
 import math
+from collections.abc import Callable
 from dataclasses import dataclass, replace
+from importlib import import_module
 
 import torch
 import torch.distributed as dist
@@ -68,14 +70,22 @@ try:
 except ImportError:  # pragma: no cover
     all_to_all_single_autograd = None
 
-# fla / causal-conv1d kernels (optional import; required at runtime for KDA).
-try:
+
+def fla_l2norm_module():
+    """Resolve the module used by KDA and any opt-in kernel tuning."""
     try:
-        from fla.modules.norm.l2norm import l2_norm as l2norm
+        return import_module("fla.modules.norm.l2norm")
     except ModuleNotFoundError as exc:
         if exc.name not in ("fla.modules.norm", "fla.modules.norm.l2norm"):
             raise
-        from fla.modules.l2norm import l2_norm as l2norm
+        return import_module("fla.modules.l2norm")
+
+
+# fla / causal-conv1d kernels (optional import; required at runtime for KDA).
+try:
+    l2norm = getattr(fla_l2norm_module(), "l2_norm", None)
+    if l2norm is None:
+        raise ImportError("This FLA build does not expose l2_norm")
     from fla.ops.kda import chunk_kda, fused_recurrent_kda
 
     HAVE_FLA = True
@@ -436,6 +446,7 @@ class KimiDeltaAttention(MegatronModule):
         super().__init__(config)
 
         # Attributes from arguments
+        self.is_fp8_recompute_phase: Callable[[], bool] | None = None
         self.layer_number = layer_number
         self.bias = bias
         self.conv_bias = conv_bias
@@ -937,7 +948,7 @@ class KimiDeltaAttention(MegatronModule):
 
         # Only TE's grad-enabled single-layer replay may retain FLA intermediates.
         # Never keep them in the original no-grad pipeline forward.
-        replay_phase = getattr(self, "ling_replay_phase", None)
+        replay_phase = self.is_fp8_recompute_phase
         replay_args = {}
         if (
             replay_phase is not None

@@ -362,8 +362,12 @@ def reusable_vocab_parallel_logits(logits: torch.Tensor) -> torch.Tensor | None:
     return workspace
 
 
-def fused_vocab_parallel_available(logits: torch.Tensor) -> bool:
+def can_reuse_logits_inplace(logits: torch.Tensor) -> bool:
+    """Check destructive FP32 reuse only. Other fused paths allocate separate buffers."""
     return reusable_vocab_parallel_logits(logits) is not None
+
+
+fused_vocab_parallel_available = can_reuse_logits_inplace
 
 
 def vocab_tile_count(vocab_size: int) -> int:

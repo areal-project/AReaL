@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Exercise the Ling packed loss through the Megatron forward-step callback."""
+"""Exercise the packed loss through the Megatron forward-step callback."""
 
 from types import SimpleNamespace
 
@@ -28,14 +28,16 @@ def _pack():
 
 @pytest.mark.parametrize("supervised", [False, True])
 @pytest.mark.parametrize("entropy_grad", [False, True])
-def test_ling_sft_scalar_unpad_preserves_loss_and_vocab_stats(
-    monkeypatch, supervised, entropy_grad
+@pytest.mark.parametrize("ling", [True, False])
+def test_packed_sft_scalar_unpad_preserves_loss_and_vocab_stats(
+    monkeypatch, supervised, entropy_grad, ling
 ):
     pytest.importorskip("mbridge")
     from areal.api.cli_args import MegatronEngineConfig
     from areal.dataset import packed_sft
     from areal.engine import megatron_engine as mod
     from areal.models.mcore.ling_sft import LingPackedSFT
+    from areal.models.mcore.packed_sft import PackedSFTAdapter
 
     batches = _pack()
     item = next(iter(batches))
@@ -51,7 +53,7 @@ def test_ling_sft_scalar_unpad_preserves_loss_and_vocab_stats(
     engine._r3_enabled = False
     engine._r3_pending_routed_experts = engine._r3_pending_valid = None
     engine._packed_sft_files = ()
-    engine._packed_sft = LingPackedSFT()
+    engine._packed_sft_adapter = LingPackedSFT() if ling else PackedSFTAdapter()
     engine.tf_config = SimpleNamespace(num_moe_experts=8)
     engine.config = SimpleNamespace(
         is_critic=False,
@@ -59,7 +61,7 @@ def test_ling_sft_scalar_unpad_preserves_loss_and_vocab_stats(
         logprobs_chunk_size=16,
         megatron=MegatronEngineConfig(entropy_requires_grad=entropy_grad),
     )
-    engine.mcore_config = engine._packed_sft.configure(
+    engine.mcore_config = engine._packed_sft_adapter.configure(
         SimpleNamespace(supervised_lm_head=supervised, expert_placement_csv=None),
         engine.config,
         engine.tf_config,
@@ -73,9 +75,12 @@ def test_ling_sft_scalar_unpad_preserves_loss_and_vocab_stats(
     engine.dtype = torch.bfloat16
     engine.model = [object()]
     engine.bridge_cls = "mbridge"
-    engine.hf_config = SimpleNamespace(model_type="bailing_moe_v3_vl")
+    engine.hf_config = SimpleNamespace(
+        model_type="bailing_moe_v3_vl" if ling else "example"
+    )
     engine.use_padded_seq = False
     engine.use_model_packed_seq = True
+    engine.sequence_packing_mode = mod.SequencePackingMode.MODEL_THD
     monkeypatch.setattr(mod, "validate_transport_padding", lambda *a, **k: None)
     monkeypatch.setattr(mod.mpu, "get_context_parallel_world_size", lambda: 1)
     monkeypatch.setattr(mod.mpu, "get_context_parallel_rank", lambda: 0)
@@ -110,7 +115,7 @@ def test_ling_sft_scalar_unpad_preserves_loss_and_vocab_stats(
         loss.backward()
 
     monkeypatch.setattr(mod, "get_forward_backward_func", lambda: schedule)
-    if supervised and not entropy_grad:
+    if ling and supervised and not entropy_grad:
         # Evaluation must not run through another worker's patched FLA globals.
         from areal.models.mcore.ling_fla_compat import use_kernels
 
@@ -134,8 +139,8 @@ def test_ling_sft_scalar_unpad_preserves_loss_and_vocab_stats(
 
     def loss_fn(logp, entropy, batch, **stats):
         assert logp.shape == mask.shape and not any(k.startswith("_cp_") for k in batch)
-        assert "sft_rows" not in batch
-        assert batch.get("supervised_only", False) == supervised
+        assert "_projection_plan" not in batch
+        assert batch.get("vocab_stats_supervised_only", False) == supervised
         assert not any(metric.requires_grad for metric in stats.values())
         if not supervised:
             expected_lp = lp.gather(1, inputs["input_ids"].roll(-1)[:, None]).squeeze(1)
@@ -173,7 +178,7 @@ def test_supervised_stats_exclude_unprojected_positions(monkeypatch):
 
     tracker = DistributedStatsTracker()
     monkeypatch.setattr(lm_engine, "stats_tracker", tracker)
-    batch = dict(next(iter(_pack())).orig_mb, supervised_only=True)
+    batch = dict(next(iter(_pack())).orig_mb, vocab_stats_supervised_only=True)
     v = batch["loss_mask"].float() * 7
     lm_engine.compute_packed_sft_loss(-v, v, batch, v, v, v, v)
     metrics = tracker.export()
@@ -205,12 +210,12 @@ def test_head_plan_routes_labels_across_padding_and_cp(tp, cp):
         for r in range(tp * cp)
     ]
     parts = [
-        indices[plan.local_indices].split(plan.send)
+        indices[plan.local_indices].split(plan.send_counts)
         for indices, plan in zip(layout.chunk(tp * cp), plans, strict=True)
     ]
     selected = []
     for r, plan in enumerate(plans):
-        assert plan.receive == [q.send[r] for q in plans]
+        assert plan.recv_counts == [q.send_counts[r] for q in plans]
         selected.extend([q[r] for q in parts])
     selected = torch.cat(selected)
     assert torch.equal(selected.sort().values, batch["loss_mask"].nonzero().flatten())
@@ -226,7 +231,7 @@ def _check_distributed_head(rank, size, url):
     import torch.distributed as dist
     from torch.distributed._functional_collectives import all_gather_tensor_autograd
 
-    from areal.models.mcore import ling_sft_head as head
+    from areal.models.mcore import packed_sft_head as head
     from areal.models.mcore.ling_sft import LingPackedSFT
     from areal.models.mcore.vocab_parallel_head import ChunkedLMHeadOutput
     from areal.utils.functional.vocab_parallel import _vocab_parallel_logprobs_entropy

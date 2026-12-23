@@ -112,6 +112,12 @@ def _load_kda_attention_module(monkeypatch):
     return module
 
 
+def test_missing_fla_l2norm_symbol_keeps_kda_optional(monkeypatch):
+    _stub_module(monkeypatch, "fla.modules.norm.l2norm")
+    kda = _load_kda_attention_module(monkeypatch)
+    assert not kda.HAVE_FLA and kda.l2norm is None
+
+
 def test_get_parameter_local_cp_slices_each_qkv_section(monkeypatch):
     kda = _load_kda_attention_module(monkeypatch)
     param = torch.arange(12).reshape(12, 1)

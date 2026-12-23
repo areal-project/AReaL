@@ -78,7 +78,7 @@ def test_dense_fp8_training_requires_unquantized_bf16_storage():
     module = pytest.importorskip("areal.engine.megatron_engine")
     engine = SimpleNamespace(
         enable_fp8=True,
-        bridge_cls="megatron-bridge",
+        bridge_type="megatron-bridge",
         hf_config=SimpleNamespace(model_type="qwen3_5"),
         dtype=torch.bfloat16,
         fp8_config=FP8EngineConfig(param=False),

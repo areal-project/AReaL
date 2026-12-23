@@ -20,7 +20,6 @@ import torch
 
 from areal.engine.megatron_utils.bailing_v3 import (
     BailingV3MlaWeightPairs,
-    is_bailing_v3,
     validate_bailing_v3_weight_update,
 )
 
@@ -376,9 +375,8 @@ def _sender_methods(converter):
         re=__import__("re"),
         dist=converter.dist,
         mpu=converter.mpu,
-        BailingV3MlaWeightPairs=BailingV3MlaWeightPairs,
-        is_bailing_v3=is_bailing_v3,
-        validate_bailing_v3_weight_update=validate_bailing_v3_weight_update,
+        make_weight_grouper=converter.make_weight_grouper,
+        validate_weight_update=converter.validate_weight_update,
         convert_to_hf=converter.convert_to_hf,
         all_gather_param=converter.all_gather_param,
         remove_padding=converter.remove_padding,

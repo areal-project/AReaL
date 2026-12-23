@@ -44,9 +44,11 @@ def test_packed_vision_overlap_requires_frozen_parameters(tower, projection):
     assert packed_vision_ddp_config(config) is config
 
 
-@pytest.mark.parametrize("overlap_step", [False, True])
+@pytest.mark.parametrize(
+    "overlap_step,overlap_gather", [(False, False), (False, True), (True, True)]
+)
 def test_packed_vision_preserves_mcore_adam_buckets_before_sync(
-    monkeypatch, overlap_step
+    monkeypatch, overlap_step, overlap_gather
 ):
     """Build the original optimizer layout, then stop relying on vision hooks."""
     from types import SimpleNamespace
@@ -66,7 +68,8 @@ def test_packed_vision_preserves_mcore_adam_buckets_before_sync(
         bridge_type="mbridge", freeze_vision_model=True, freeze_vision_projection=False
     )
     config.ddp.bucket_size = 128
-    config.ddp.overlap_grad_reduce = config.ddp.overlap_param_gather = True
+    config.ddp.overlap_grad_reduce = True
+    config.ddp.overlap_param_gather = overlap_gather
     config.overlap_param_gather_with_optimizer_step = overlap_step
     runtime = LingPackedSFT()
     build = runtime.configure(
@@ -75,6 +78,9 @@ def test_packed_vision_preserves_mcore_adam_buckets_before_sync(
         None,
         None,
     )
+    if not overlap_gather:
+        # The build config compares equal and still needs the post-wrap action.
+        assert build.ddp == config.ddp and build.ddp is not config.ddp
     params = [torch.nn.Parameter(torch.zeros(128)) for _ in range(4)]
 
     def layout(bucket_size):
@@ -99,10 +105,11 @@ def test_packed_vision_preserves_mcore_adam_buckets_before_sync(
     model.bucket_groups = [SimpleNamespace(ddp_config=ddp)]
     model.expert_parallel_bucket_groups = [SimpleNamespace(ddp_config=ddp)]
     monkeypatch.setattr(mpu, "is_pipeline_first_stage", lambda: False)
-    runtime.setup_vision(model, (), build)
+    runtime.on_model_built(model, (), build)
     assert not build.ddp.overlap_grad_reduce and not ddp.overlap_grad_reduce
     assert not build.ddp.overlap_param_gather
-    assert config.ddp.overlap_grad_reduce and config.ddp.overlap_param_gather
+    assert config.ddp.overlap_grad_reduce
+    assert config.ddp.overlap_param_gather == overlap_gather
     # One real backward hook. Skipped visual parameters never fire theirs.
     param = params[0]
     param.main_grad = torch.zeros_like(param)
@@ -351,7 +358,9 @@ def test_forward_keeps_plan_for_rank_with_no_pixels(monkeypatch):
             cu_seqlens=cu,
             pixel_values=torch.empty(0, 3),
             image_grid_thw=grid,
-            packed_image_plan=plan,
+        ),
+        forward_plan=packing.PackedForwardPlan(
+            model_kwargs={"packed_image_plan": plan}
         ),
         is_vision_model=True,
         use_model_packed_seq=True,

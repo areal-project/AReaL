@@ -6,6 +6,7 @@ import types
 from functools import partial
 from typing import Any
 
+import mbridge
 import torch
 from mbridge.core.bridge import Bridge
 from megatron.core import parallel_state as mpu
@@ -17,6 +18,7 @@ from megatron.core.transformer import TransformerConfig
 from megatron.core.transformer.multi_token_prediction import mtp_on_this_rank
 from transformers import AutoConfig, PretrainedConfig
 
+import areal.models.mcore.bailing_moe_bridge  # noqa: F401  # register native mbridge aliases
 from areal.api.cli_args import MegatronEngineConfig
 from areal.engine.megatron_utils.deterministic import set_deterministic_algorithms
 from areal.engine.megatron_utils.mtp_only import freeze_non_mtp_parameters
@@ -29,6 +31,7 @@ from areal.models.mcore.bailing_v3 import (
     hf_to_mcore_config_bailing_v3,
     make_mcore_layer_specs_bailing_v3,
 )
+from areal.models.mcore.bailing_v3_bridge import BailingV3Bridge
 from areal.models.mcore.qwen3 import (
     hf_to_mcore_config_qwen3_dense,
     make_mcore_layer_specs_qwen3_dense,
@@ -345,6 +348,101 @@ def _configure_actor_output_layers(
         )
 
 
+def _build_ling_vl(hf_config, *, path, config, packed_sft):
+    from areal.models.mcore.ling_vl_bridge import LingVLBridge
+
+    with hf_module_lock():
+        vl_config = AutoConfig.from_pretrained(path, trust_remote_code=True)
+    return LingVLBridge(
+        vl_config,
+        freeze_vision_model=bool(config.freeze_vision_model),
+        freeze_vision_projection=bool(config.freeze_vision_projection),
+        packed_sft=packed_sft,
+    )
+
+
+def _validate_text_bridge(config: MegatronEngineConfig) -> None:
+    if any(
+        getattr(config, name, None) is not None
+        for name in ("freeze_vision_model", "freeze_vision_projection")
+    ):
+        raise ValueError("The selected mbridge does not support vision freezing")
+
+
+def _build_bailing_v3(hf_config, *, path, config, packed_sft):
+    _validate_text_bridge(config)
+    if config.enable_mtp:
+        raise ValueError("BailingMoeV3 mbridge does not support enable_mtp")
+    if (config.virtual_pipeline_parallel_size or 1) > 1:
+        raise ValueError("BailingMoeV3 does not support virtual pipeline parallelism")
+    return BailingV3Bridge(hf_config)
+
+
+# V3 and V2.5 can both declare bailing_hybrid. Match exact architecture
+# before handing ordinary checkpoints to mbridge's model_type registration.
+MBRIDGE_FACTORIES = {
+    "BailingMoeV3VLForConditionalGeneration": _build_ling_vl,
+    "BailingMoeV3ForCausalLM": _build_bailing_v3,
+}
+
+
+def build_mbridge(
+    hf_config: PretrainedConfig,
+    *,
+    path: str,
+    config: MegatronEngineConfig,
+    packed_sft: bool,
+) -> Bridge:
+    architectures = getattr(hf_config, "architectures", None) or ()
+    factory = next(
+        (fn for arch, fn in MBRIDGE_FACTORIES.items() if arch in architectures), None
+    )
+    if factory is not None:
+        return factory(hf_config, path=path, config=config, packed_sft=packed_sft)
+    _validate_text_bridge(config)
+    with hf_module_lock():
+        return mbridge.AutoBridge.from_pretrained(path, trust_remote_code=True)
+
+
+def fp8_training_policy(bridge_type: str, hf_config: PretrainedConfig):
+    """Use the same model policy for storage validation and pre-wrap hooks."""
+    if bridge_type == "megatron-bridge" and getattr(hf_config, "model_type", None) in (
+        "qwen3_5",
+        "qwen3_5_text",
+    ):
+        from areal.engine.megatron_utils.qwen3_5_fp8 import Qwen35FP8Training
+
+        return Qwen35FP8Training
+    return None
+
+
+def drops_mtp_head(bridge_type: str, bridge, hf_config, enable_mtp: bool) -> bool:
+    """The Bailing V3 text and VL bridges never build their draft head."""
+    if bridge_type == "mbridge":
+        if not isinstance(bridge, BailingV3Bridge):
+            return False
+    elif bridge_type != "megatron-bridge" or enable_mtp:
+        return False
+    text = getattr(hf_config, "text_config", hf_config)
+    return any(
+        getattr(text, key, 0)
+        for key in ("mtp_num_hidden_layers", "num_nextn_predict_layers")
+    )
+
+
+def checkpoint_metadata_for(bridge, hf_config, parallel):
+    """Consult the model before saving or loading any optimizer shards."""
+    provider = getattr(type(bridge), "checkpoint_metadata", None)
+    if provider is not None:
+        return bridge.checkpoint_metadata(parallel)
+    if getattr(hf_config, "model_type", None) == "bailing_moe_v3_vl":
+        # Other backends can load native weights, never physical expert shards.
+        from areal.models.mcore.ling_placement import placement_metadata
+
+        return placement_metadata(None, parallel)
+    return None
+
+
 # Model registry for different architectures
 def make_hf_and_mcore_config(
     hf_path: str,
@@ -474,14 +572,10 @@ def make_mcore_model(
                 setattr(provider, option, freeze)
         if mcore_config.fp8_config is not None:
             mcore_config.fp8_config.apply_to(provider)
-            if getattr(hf_config, "model_type", None) in ("qwen3_5", "qwen3_5_text"):
-                from areal.engine.megatron_utils.qwen3_5_fp8 import Qwen35FP8Training
-
-                provider.register_pre_wrap_hook(Qwen35FP8Training.prepare_model)
-                logger.info(
-                    "Qwen3.5 FP8 training keeps the fused GDN input projection "
-                    "in BF16 to preserve B/A precision."
-                )
+            policy = fp8_training_policy(bridge_type, hf_config)
+            if policy is not None:
+                provider.register_pre_wrap_hook(policy.prepare_model)
+                logger.info("Applying FP8 training policy %s", policy.__name__)
         vpp_size = mcore_config.virtual_pipeline_parallel_size or 0
 
         provider.tensor_model_parallel_size = mpu.get_tensor_model_parallel_world_size()

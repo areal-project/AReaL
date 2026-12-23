@@ -243,24 +243,32 @@ def test_invalid_recompute_plan(keep):
 
 
 @pytest.mark.parametrize("fast", [True, False])
-def test_packed_layout_flag_is_opt_in(fast):
+@pytest.mark.parametrize("video", [False, True])
+def test_packed_layout_flag_is_opt_in(monkeypatch, fast, video):
     pytest.importorskip("megatron.core")
     from areal.engine.megatron_utils import packed_context_parallel as packing
+    from areal.models.mcore.ling_sft import LingPackedSFT
 
+    monkeypatch.setenv("AREAL_LING_PACKED_ROPE", str(int(fast)))
     ids = torch.arange(8)
     data = {
         "input_ids": ids,
         "cu_seqlens": torch.tensor([0, 2, 8], dtype=torch.int32),
         "max_seqlen": 6,
-        "flat_packed_positions": fast,
     }
+
+    if video:
+        data["video_grid_thw"] = torch.tensor([[1, 2, 2]])
+    plan = LingPackedSFT().plan_forward(
+        SimpleNamespace(padded_mb=data), training=False, gather_cp_output=True
+    )
 
     def inspect_layout(**kwargs):
         incoming = kwargs["input_ids"]
         params = kwargs["packed_seq_params"]
         assert kwargs.get("flat_packed_positions", False) == fast
         assert params.max_seqlen_q == 6
-        if fast:
+        if fast and not video:
             torch.testing.assert_close(incoming, ids, rtol=0, atol=0)
         else:
             assert incoming.shape == (2, 6)
@@ -270,6 +278,7 @@ def test_packed_layout_flag_is_opt_in(fast):
     packing.packed_context_parallel_forward(
         inspect_layout,
         data,
+        forward_plan=plan,
         is_vision_model=True,
         use_model_packed_seq=True,
         return_hidden_states=True,
