@@ -532,10 +532,10 @@ class TestKLK3Metric:
     """Tests for kl_k3 metric (exact forward KL estimator, non-negative)."""
 
     def test_kl_k3_is_non_negative(self):
-        """kl_k3 = exp(-log_ratio) - 1 - (-log_ratio) should be >= 0."""
+        """kl_k3 = exp(log_ratio) - log_ratio - 1 should be >= 0."""
         config = RejectionSamplingConfig(level="token", metric="kl_k3", upper=0.5)
-        # log_ratio = 0.5, kl_k3 = exp(-0.5) - 1 - (-0.5) = 0.6065 - 0.5 = 0.1065
-        # log_ratio = -0.5, kl_k3 = exp(0.5) - 1 - 0.5 = 1.6487 - 1.5 = 0.1487
+        # log_ratio = 0.5, kl_k3 = exp(0.5) - 0.5 - 1 = 1.6487 - 1.5 = 0.1487
+        # log_ratio = -0.5, kl_k3 = exp(-0.5) + 0.5 - 1 = 0.6065 - 0.5 = 0.1065
         # Both below upper=0.5 -> kept
         proximal_logprobs = torch.tensor([[0.5, -0.5, 0.0]])
         old_logprobs = torch.tensor([[0.0, 0.0, 0.0]])
@@ -551,11 +551,37 @@ class TestKLK3Metric:
 
         assert torch.all(result.loss_mask == 1.0)
 
+    def test_kl_k3_uses_documented_estimator_direction(self):
+        """kl_k3 must be r - log(r) - 1, not its reciprocal-form counterpart.
+
+        With r = pi_prox / pi_behave, the documented score is 0.7183 at
+        log_ratio = 1 and 0.3679 at log_ratio = -1. The reverse-direction
+        estimator swaps those two values, so upper=0.5 keeps and rejects the
+        opposite tokens.
+        """
+        config = RejectionSamplingConfig(level="token", metric="kl_k3", upper=0.5)
+        # log_ratio = 1.0 -> documented exp(1) - 2 = 0.7183 > 0.5 -> filtered
+        # log_ratio = -1.0 -> documented exp(-1) - 0 = 0.3679 <= 0.5 -> kept
+        proximal_logprobs = torch.tensor([[1.0, -1.0]])
+        old_logprobs = torch.tensor([[0.0, 0.0]])
+        loss_mask = torch.ones(1, 2)
+
+        result = apply_rejection_sampling(
+            proximal_logprobs,
+            old_logprobs,
+            loss_mask,
+            cu_seqlens=None,
+            config=config,
+        )
+
+        assert result.loss_mask[0, 0] == 0.0
+        assert result.loss_mask[0, 1] == 1.0
+
     def test_kl_k3_filters_stale_tokens(self):
         """kl_k3 with large divergence should exceed threshold."""
         config = RejectionSamplingConfig(level="token", metric="kl_k3", upper=0.5)
-        # log_ratio = 2.0, kl_k3 = exp(-2) - 1 - (-2) = 0.1353 + 1 = 1.1353
-        # kl_k3 = 1.1353 > 0.5 -> filtered
+        # log_ratio = 2.0, kl_k3 = exp(2) - 2 - 1 = 7.3891 - 3 = 4.3891
+        # kl_k3 = 4.3891 > 0.5 -> filtered
         proximal_logprobs = torch.tensor([[0.0, 2.0]])
         old_logprobs = torch.tensor([[0.0, 0.0]])
         loss_mask = torch.ones(1, 2)
