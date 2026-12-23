@@ -114,6 +114,9 @@ LOGGER_COLORS_EXACT = {
     "DaytonaRunner": "light_cyan",
     "DaytonaPythonTool": "light_purple",
     "HarborBackend": "light_cyan",
+    "OpenSandboxRunner": "light_cyan",
+    "OpenSandboxSession": "blue",
+    "OpenSandboxPythonTool": "light_purple",
     # OpenAI - purple
     "OpenAIClient": "light_purple",
     "OpenAICache": "light_purple",
