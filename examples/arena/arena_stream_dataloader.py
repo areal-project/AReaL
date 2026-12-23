@@ -8,14 +8,18 @@ import hashlib
 import json
 import random
 from collections import deque
+from collections.abc import Callable, Iterator
 from threading import Lock
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from torchdata.stateful_dataloader import StatefulDataLoader
 
 from examples.arena.arena_stream import ArenaStreamDataset
 
 from areal.utils.data import cycle_dataloader
+
+if TYPE_CHECKING:
+    from areal.infra.controller.rollout_controller import _RemoteRolloutTaskInput
 
 
 class ArenaStreamDataLoader:
@@ -71,6 +75,23 @@ class ArenaStreamDataLoader:
             "ArenaStreamDataLoader requires RolloutController.prepare_batch for "
             "rejection feedback; use the unwrapped dataset for other consumers"
         )
+
+    def iter_rollout_tasks(
+        self,
+        next_id: Callable[[], int],
+        make_task: Callable[[int, dict[str, Any]], _RemoteRolloutTaskInput],
+    ) -> Iterator[_RemoteRolloutTaskInput]:
+        """Reserve each draw until completion, including during prefetch."""
+        while True:
+            task_id = next_id()
+            row = self.next_rollout(task_id)
+            try:
+                task = make_task(task_id, row)
+            except BaseException:
+                self.complete_rollout(task_id, None)
+                raise
+            task.on_complete = self.complete_rollout
+            yield task
 
     def _next_arena_row(self, stream: str) -> dict[str, Any]:
         if self._positions[stream] == len(self.dataset.indices[stream]):

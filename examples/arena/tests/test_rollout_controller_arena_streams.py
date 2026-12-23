@@ -51,6 +51,21 @@ def make_arena_stream_controller(
     return controller
 
 
+def test_invalid_task_releases_replacement_before_dispatch():
+    loader = make_arena_stream_loader()
+    loader.next_rollout(0)
+    loader.complete_rollout(0, False)
+
+    def invalid_task(task_id, row):
+        raise ValueError("invalid task")
+
+    with pytest.raises(ValueError, match="invalid task"):
+        next(loader.iter_rollout_tasks(lambda: 1, invalid_task))
+    assert loader.next_rollout(2)["stream"] == "a"
+    loader.complete_rollout(2, True)
+    assert loader.state_dict()["debt"]["a"] == 0
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "outcome",

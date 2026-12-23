@@ -712,8 +712,6 @@ class RolloutController:
             try:
                 cleanup()
             except Exception as exc:
-                # In particular, an OOM here must not skip destroy RPCs: those
-                # cancel pending workflows and their external jobs.
                 errors.append(f"{name}: {exc}")
 
         # Proxy is a logical leaf of rollout. Destroy its engines and workers
@@ -1325,6 +1323,7 @@ class RolloutController:
             task_id = pending_task.task_id
 
             manager = self.staleness_manager
+            accepted: bool | None = False
 
             try:
                 # Choose worker via round-robin.
@@ -1401,14 +1400,16 @@ class RolloutController:
                 traj = result["trajectory"] if result is not None else None
                 if traj is not None:
                     traj = self._propagate_mopd_route(pending_task.mopd_route, traj)
+                    rollout = _RolloutResult(
+                        task_id=task_id, trajectory=traj, metrics=result["metrics"]
+                    )
                     manager.on_rollout_accepted()
                     if self.config.enable_rollout_tracing:
                         logger.info(
                             f"Finish and accept rollout. {self._rollout_stats()}"
                         )
-                    return _RolloutResult(
-                        task_id=task_id, trajectory=traj, metrics=result["metrics"]
-                    )
+                    accepted = True
+                    return rollout
 
                 manager.on_rollout_rejected()
                 if self.config.enable_rollout_tracing:
@@ -1423,6 +1424,7 @@ class RolloutController:
                 self.dispatcher.fail(exc)
                 return None
             except asyncio.CancelledError:
+                accepted = None
                 with self._futures_lock:
                     self._pending_futures.pop(task_id, None)
                 raise
@@ -1445,29 +1447,11 @@ class RolloutController:
                 manager.on_rollout_rejected()
                 logger.error("Workflow execution failed: %s", exc, exc_info=True)
                 return None
-
-        on_complete = pending_task.on_complete
-        if on_complete is None:
-            return _submit_then_wait
-
-        async def _submit_with_feedback() -> WorkflowTaskResult | None:
-            accepted = None
-            try:
-                result = await _submit_then_wait()
-                accepted = (
-                    isinstance(result, _RolloutResult) and result.trajectory is not None
-                )
-                return result
-            except Exception:
-                accepted = False
-                raise
             finally:
-                # Cancellation releases a reservation without declaring an
-                # unfinished base task rejected. Feedback precedes consumption
-                # so a partial batch can immediately replenish its source.
-                on_complete(pending_task.task_id, accepted)
+                if pending_task.on_complete is not None:
+                    pending_task.on_complete(task_id, accepted)
 
-        return _submit_with_feedback
+        return _submit_then_wait
 
     def get_capacity(self):
         return self.staleness_manager.get_capacity()
@@ -1604,52 +1588,36 @@ class RolloutController:
         should_accept_fn = self._resolve_should_accept_fn(
             should_accept_fn, should_accept_kwargs
         )
-        # A draw reserves a row only when the loader also handles completion.
-        next_rollout = on_complete = None
-        if callable(getattr(type(dataloader), "next_rollout", None)) and callable(
-            getattr(type(dataloader), "complete_rollout", None)
-        ):
-            next_rollout = dataloader.next_rollout
-            on_complete = dataloader.complete_rollout
 
-        def task_input_generator():
-            base_items = (
-                item for data in cycle_dataloader(dataloader) for item in data
+        def make_task(task_id: int, item: dict[str, Any]) -> _RemoteRolloutTaskInput:
+            workflow_data, mopd_route = self._extract_mopd_route(
+                item, required=self._mopd_routing_enabled
             )
-            while True:
-                task_id = self._task_id_generator.next()
-                item = (
-                    next_rollout(task_id)
-                    if next_rollout is not None
-                    else next(base_items)
-                )
-                try:
-                    workflow_data, mopd_route = self._extract_mopd_route(
-                        item, required=self._mopd_routing_enabled
-                    )
-                    task = _RemoteRolloutTaskInput(
-                        data=workflow_data,
-                        workflow=workflow_str,
-                        workflow_kwargs=workflow_kwargs,
-                        should_accept_fn=should_accept_fn,
-                        should_accept_kwargs=should_accept_kwargs,
-                        task_id=task_id,
-                        mopd_route=mopd_route,
-                        group_size=group_size,
-                        min_usable_group_size=min_usable_group_size,
-                        reward_normalization=reward_normalization,
-                        reward_normalization_use_std=reward_normalization_use_std,
-                        drop_incomplete_group=drop_incomplete_group,
-                        on_complete=on_complete,
-                    )
-                except BaseException:
-                    if on_complete is not None:
-                        on_complete(task_id, None)
-                    raise
-                yield task
+            return _RemoteRolloutTaskInput(
+                data=workflow_data,
+                workflow=workflow_str,
+                workflow_kwargs=workflow_kwargs,
+                should_accept_fn=should_accept_fn,
+                should_accept_kwargs=should_accept_kwargs,
+                task_id=task_id,
+                mopd_route=mopd_route,
+                group_size=group_size,
+                min_usable_group_size=min_usable_group_size,
+                reward_normalization=reward_normalization,
+                reward_normalization_use_std=reward_normalization_use_std,
+                drop_incomplete_group=drop_incomplete_group,
+            )
 
         if not hasattr(self, "data_generator"):
-            self.data_generator = task_input_generator()
+            next_id = self._task_id_generator.next
+            if hasattr(type(dataloader), "iter_rollout_tasks"):
+                self.data_generator = dataloader.iter_rollout_tasks(next_id, make_task)
+            else:
+                self.data_generator = (
+                    make_task(next_id(), item)
+                    for batch in cycle_dataloader(dataloader)
+                    for item in batch
+                )
 
         # Delegate to dispatcher
         assert dataloader.batch_size is not None
