@@ -27,10 +27,15 @@ def _pack():
 
 
 @pytest.mark.parametrize("supervised", [False, True])
-def test_ling_sft_scalar_unpad_preserves_loss_and_vocab_stats(monkeypatch, supervised):
+@pytest.mark.parametrize("entropy_grad", [False, True])
+def test_ling_sft_scalar_unpad_preserves_loss_and_vocab_stats(
+    monkeypatch, supervised, entropy_grad
+):
     pytest.importorskip("mbridge")
+    from areal.api.cli_args import MegatronEngineConfig
     from areal.dataset import packed_sft
     from areal.engine import megatron_engine as mod
+    from areal.models.mcore.ling_sft import LingPackedSFT
 
     batches = _pack()
     item = next(iter(batches))
@@ -46,17 +51,19 @@ def test_ling_sft_scalar_unpad_preserves_loss_and_vocab_stats(monkeypatch, super
     engine._r3_enabled = False
     engine._r3_pending_routed_experts = engine._r3_pending_valid = None
     engine._packed_sft_files = ()
-    engine._plan_vision = None
-    engine._supervised_lm_head = supervised
+    engine._packed_sft = LingPackedSFT()
     engine.tf_config = SimpleNamespace(num_moe_experts=8)
-    engine.mcore_config = SimpleNamespace(
-        enable_mtp_training=False,
-        enable_chunked_logits=False,
-        lm_head_loss_chunk_size=0,
-        entropy_requires_grad=False,
-    )
     engine.config = SimpleNamespace(
-        is_critic=False, temperature=1.0, logprobs_chunk_size=16
+        is_critic=False,
+        temperature=1.0,
+        logprobs_chunk_size=16,
+        megatron=MegatronEngineConfig(entropy_requires_grad=entropy_grad),
+    )
+    engine.mcore_config = engine._packed_sft.configure(
+        SimpleNamespace(supervised_lm_head=supervised, expert_placement_csv=None),
+        engine.config,
+        engine.tf_config,
+        SimpleNamespace(tensor_parallel_size=1),
     )
     engine.process_group_initialized = True
     engine._cpu_group = object()
@@ -110,11 +117,13 @@ def test_ling_sft_scalar_unpad_preserves_loss_and_vocab_stats(monkeypatch, super
     real = reference[positions]
     lp = real.log_softmax(-1)
     expected = -lp[mask, inputs["input_ids"].roll(-1)[mask]].mean()
+    if entropy_grad:
+        expected = expected - (lp.exp() * lp).sum(-1)[mask].mean()
     expected.backward()
 
     def loss_fn(logp, entropy, batch, **stats):
         assert logp.shape == mask.shape and not any(k.startswith("_cp_") for k in batch)
-        assert ("_sft_head" in batch) == supervised
+        assert batch["sft_rows"].supervised_only == supervised
         if not supervised:
             expected_lp = lp.gather(1, inputs["input_ids"].roll(-1)[:, None]).squeeze(1)
             torch.testing.assert_close(logp, expected_lp)
@@ -129,6 +138,9 @@ def test_ling_sft_scalar_unpad_preserves_loss_and_vocab_stats(monkeypatch, super
                 stats[f"vocab_{name}_logits"][keep], tensor[keep]
             )
         loss = -logp[mask].mean()
+        if entropy_grad:
+            assert entropy.requires_grad
+            loss = loss + entropy[mask].mean()
         torch.testing.assert_close(loss, expected)
         return loss
 
@@ -148,7 +160,9 @@ def test_supervised_stats_exclude_unprojected_positions(monkeypatch):
 
     tracker = DistributedStatsTracker()
     monkeypatch.setattr(lm_engine, "stats_tracker", tracker)
-    batch = dict(next(iter(_pack())).orig_mb, _sft_head=object())
+    batch = dict(
+        next(iter(_pack())).orig_mb, sft_rows=SimpleNamespace(supervised_only=True)
+    )
     v = batch["loss_mask"].float() * 7
     lm_engine.compute_packed_sft_loss(-v, v, batch, v, v, v, v)
     metrics = tracker.export()
@@ -272,16 +286,19 @@ def _check_distributed_head(rank, size, url):
                     )
                     vals = cp_rows.float().requires_grad_()
                     result = head.restore_dense_rows(
-                        dense, vals, dense.labels.float(), vals.square()
+                        dense,
+                        vals,
+                        dense.labels.float() + vals - vals.detach(),
+                        vals.square(),
                     )
                     torch.testing.assert_close(result[0], real.float())
                     torch.testing.assert_close(
                         result[1], orig["input_ids"].roll(-1).float()
                     )
                     torch.testing.assert_close(result[2], real.float().square())
-                    (result[0].sum() / cp).backward()
+                    ((result[0] + result[1]).sum() / cp).backward()
                     torch.testing.assert_close(
-                        vals.grad, torch.isin(cp_rows, real).float()
+                        vals.grad, 2 * torch.isin(cp_rows, real).float()
                     )
                     gen = torch.Generator().manual_seed(543)
                     x = torch.randn(len(pos), 1, 4, generator=gen, requires_grad=True)
@@ -326,8 +343,8 @@ def _check_distributed_head(rank, size, url):
                         )
                         assert not got[~m].any()
                     # Match AReaL's replicated-loss scaling and MCore CP sum.
-                    (-out[0][m].mean() / cp).backward()
-                    (-expected[0][m].mean()).backward()
+                    ((out[1][m] - out[0][m]).mean() / cp).backward()
+                    ((expected[1][m] - expected[0][m]).mean()).backward()
                     dist.all_reduce(ww.grad, group=cp_group)
                     torch.testing.assert_close(
                         ww.grad, w.grad.chunk(tp)[rank % tp], rtol=1e-5, atol=2e-6

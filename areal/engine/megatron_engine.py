@@ -421,6 +421,7 @@ class MegatronEngine(TrainEngine):
         self.optimizer = None
         self.lr_scheduler = None
         self.bridge = None
+        self._packed_sft = None
         self.process_group_initialized = False
         self._initialized = False
         self._has_finalized_model_grads = False
@@ -574,8 +575,6 @@ class MegatronEngine(TrainEngine):
 
     def initialize(self, addr: str | None, ft_spec: FinetuneSpec, *args, **kwargs):
         self._packed_sft_files = tuple(ft_spec.packed_sft_files)
-        self._supervised_lm_head = ft_spec.supervised_lm_head
-        self._plan_vision = None
         try:
             self.seed = get_seed()
         except ValueError:
@@ -618,6 +617,11 @@ class MegatronEngine(TrainEngine):
             self.enable_tree_training and self.bridge_cls == "mbridge"
         ):
             self.bridge = self._build_hf_mcore_bridge()
+            self._packed_sft = (
+                getattr(self.bridge, "packed_sft_adapter", None)
+                if self._packed_sft_files
+                else None
+            )
 
             self.hf_config, self.tf_config = make_hf_and_mcore_config(
                 self.config.path,
@@ -643,50 +647,27 @@ class MegatronEngine(TrainEngine):
             self.use_model_packed_seq = (
                 self.sequence_packing_mode == SequencePackingMode.MODEL_THD
             )
-            if ft_spec.expert_placement_csv is not None or self._supervised_lm_head:
-                if (
-                    not self._packed_sft_files
-                    or self.bridge_cls != "mbridge"
-                    or self.hf_config.model_type != "bailing_moe_v3_vl"
-                    or not self.use_model_packed_seq
-                    or self.config.is_critic
-                    or self.enable_tree_training
-                    or self.mcore_config.enable_mtp
-                    or self.mcore_config.enable_mtp_training
-                ):
-                    raise ValueError(
-                        "expert_placement and supervised_lm_head require packed Ling "
-                        "mbridge SFT without MTP or tree training"
-                    )
-            if ft_spec.expert_placement_csv is not None:
-                if not self.tf_config.moe_grouped_gemm:
-                    raise ValueError("expert_placement requires grouped experts")
-                from areal.models.mcore.ling_placement import ExpertPlacement
-
-                self.bridge.expert_placement = ExpertPlacement.from_csv(
-                    ft_spec.expert_placement_csv,
-                    layers=self.tf_config.num_layers,
-                    first_moe=getattr(
-                        self.bridge.hf_config, "first_k_dense_replace", 0
-                    ),
-                    experts=self.tf_config.num_moe_experts,
-                    ep=self.parallel_strategy.expert_parallel_size,
+            if (
+                ft_spec.expert_placement_csv is not None or ft_spec.supervised_lm_head
+            ) and (
+                self._packed_sft is None
+                or not self.use_model_packed_seq
+                or self.config.is_critic
+                or self.enable_tree_training
+                or self.mcore_config.enable_mtp
+                or self.mcore_config.enable_mtp_training
+            ):
+                raise ValueError(
+                    "expert_placement and supervised_lm_head require packed Ling "
+                    "mbridge SFT without MTP or tree training"
                 )
-                self.logger.info("Using static expert placement for packed Ling SFT")
-            if self._supervised_lm_head:
-                if (
-                    getattr(self.config, "use_score_centering", False)
-                    or self.mcore_config.lm_head_loss_chunk_size
-                    or (
-                        self.parallel_strategy.tensor_parallel_size > 1
-                        and not self.tf_config.sequence_parallel
-                    )
-                ):
-                    raise ValueError(
-                        "supervised_lm_head requires Ling mbridge packed SFT, SP for TP>1, "
-                        "no MTP, tree, score centering or chunked LM Head loss"
-                    )
-                self.logger.info("Projecting only supervised rows for packed Ling SFT")
+            if self._packed_sft is not None:
+                self.mcore_config = self._packed_sft.configure(
+                    ft_spec,
+                    self.config,
+                    self.tf_config,
+                    self.parallel_strategy,
+                )
             validate_model_packed_seq_dependencies(
                 self.hf_config.model_type,
                 self.bridge_cls,
@@ -861,38 +842,10 @@ class MegatronEngine(TrainEngine):
 
         primary_model = self.model[0]
         model_config = get_model_config(primary_model)
-        self._ling_kda_pending = bool(
-            self._packed_sft_files
-            and self.bridge_cls == "mbridge"
-            and self.hf_config.model_type == "bailing_moe_v3_vl"
-        )
-        self._ling_flat_rope = (
-            self._ling_kda_pending and os.environ.get("AREAL_LING_PACKED_ROPE") == "1"
-        )
-        # Only native, non-overlapped DDP guarantees a zero main_grad for
-        # unused vision replicas and no per-image parameter collectives.
-        if (
-            self._packed_sft_files
-            and self.bridge_cls == "mbridge"
-            and self.hf_config.model_type == "bailing_moe_v3_vl"
-            and isinstance(primary_model, DDP)
-            and not self.mcore_config.ddp.overlap_grad_reduce
-            and not self.mcore_config.ddp.overlap_param_gather
-            and not self.mcore_config.overlap_param_gather_with_optimizer_step
-            and mpu.is_pipeline_first_stage()
-        ):
-            from areal.dataset.packed_sft import packed_sft_has_images
-
-            # A text-only run should never pay for TP vision gradient sync.
-            if packed_sft_has_images(self._packed_sft_files):
-                model = unwrap_to_gpt_model(primary_model)
-                self._plan_vision = model.enable_packed_vision()
-                if self._plan_vision is not None:
-                    self.logger.info(
-                        "Sharding packed Ling images across TP=%d and CP=%d",
-                        model_config.tensor_model_parallel_size,
-                        model_config.context_parallel_size,
-                    )
+        if self._packed_sft is not None:
+            self._packed_sft.setup_vision(
+                primary_model, self._packed_sft_files, self.mcore_config
+            )
 
         # NOTE: It is recommended to set this option to True for RL training on MoE models for stability.
         if self.mcore_config.use_deterministic_algorithms:
@@ -2189,20 +2142,18 @@ class MegatronEngine(TrainEngine):
 
         def forward_step(batch_iter, model):
             source_mb: MicroBatchItem = next(batch_iter)
-            packed_sft = "sft_pack_indices" in source_mb.padded_mb
-            if packed_sft:
+            if "sft_pack_indices" in source_mb.padded_mb:
                 from areal.dataset.packed_sft import load_pack_vision
 
                 padded = dict(source_mb.padded_mb)
                 rows = padded.pop("sft_pack_indices")
-                if getattr(self, "_ling_flat_rope", False):
-                    padded["ling_flat_rope"] = True
+                source_mb = source_mb._replace(padded_mb=padded)
                 plan_vision = None
-                if self._plan_vision is not None:
-                    plan_vision = functools.partial(
-                        self._plan_vision,
-                        input_ids=padded["input_ids"],
-                        cu_seqlens=padded["cu_seqlens"],
+                if self._packed_sft is not None:
+                    plan_vision = self._packed_sft.prepare_inputs(
+                        source_mb,
+                        training=not forward_only,
+                        gather_cp_output=gather_cp_output,
                     )
                 padded.update(
                     load_pack_vision(
@@ -2212,28 +2163,6 @@ class MegatronEngine(TrainEngine):
                         plan_vision=plan_vision,
                     )
                 )
-                if (
-                    not forward_only
-                    and getattr(self, "_supervised_lm_head", False)
-                    and mpu.is_pipeline_last_stage()
-                ):
-                    from areal.models.mcore.ling_sft_head import plan_supervised_rows
-
-                    tp = mpu.get_tensor_model_parallel_world_size()
-                    cp = mpu.get_context_parallel_world_size()
-                    rank = mpu.get_tensor_and_context_parallel_rank()
-                    if (
-                        rank
-                        != mpu.get_context_parallel_rank() * tp
-                        + mpu.get_tensor_model_parallel_rank()
-                    ):
-                        raise ValueError(
-                            "Ling supervised head requires TP-fastest group order"
-                        )
-                    padded["sft_head"] = plan_supervised_rows(
-                        source_mb, tp=tp, cp=cp, rank=rank
-                    )
-                source_mb = source_mb._replace(padded_mb=padded)
             # Keep MicroBatchList CPU-only. The returned accelerator dictionaries
             # are owned solely by this forward step and cannot accumulate in the
             # source list as the schedule consumes more microbatches.
@@ -2379,7 +2308,7 @@ class MegatronEngine(TrainEngine):
             output = packed_context_parallel_forward(
                 model,
                 mb_input.padded_mb,
-                gather_cp_output=not cp_local and "sft_head" not in mb_input.padded_mb,
+                gather_cp_output=not cp_local and "sft_rows" not in mb_input.padded_mb,
                 is_vision_model=self.is_vision_model,
                 use_padded_seq=self.use_padded_seq,
                 use_model_packed_seq=self.use_model_packed_seq,
@@ -2496,11 +2425,11 @@ class MegatronEngine(TrainEngine):
                 return loss_output, {}
 
             if is_pipeline_last_stage:
-                if "sft_head" in mb_input.padded_mb:
-                    head_inputs = dict(
-                        mb_input.orig_mb, _sft_head=mb_input.padded_mb["sft_head"]
+                if "sft_rows" in mb_input.padded_mb:
+                    inputs = dict(
+                        mb_input.orig_mb, sft_rows=mb_input.padded_mb["sft_rows"]
                     )
-                    return output, functools.partial(_process_output, head_inputs)
+                    return output, functools.partial(_process_output, inputs)
                 if use_chunked_lm_head:
                     if cp_local and cu_seqlens is not None:
                         cp_inputs = dict(mb_input.orig_mb)
@@ -2511,29 +2440,6 @@ class MegatronEngine(TrainEngine):
                         cp_inputs["_cp_old_cu_seqlens"] = mb_input.old_cu_seqlens
                         return output, functools.partial(_process_output, cp_inputs)
                     return output, functools.partial(_process_output, mb_input.orig_mb)
-                # Do not slice [T, V/TP] per row. Plan one reconstruction of
-                # the token scalars on CPU while the device finishes the head.
-                if (
-                    packed_sft
-                    and not forward_only
-                    and (cp_size == 1 or cp_local)
-                    and not self.config.is_critic
-                    and self.bridge_cls == "mbridge"
-                    and self.hf_config.model_type == "bailing_moe_v3_vl"
-                    and not getattr(self.config, "use_score_centering", False)
-                ):
-                    from areal.models.mcore.ling_sft_head import plan_dense_rows
-
-                    plan = plan_dense_rows(
-                        source_mb, cp=cp_size, rank=mpu.get_context_parallel_rank()
-                    )
-                    cp_inputs = dict(
-                        mb_input.orig_mb,
-                        _cp_dense_rows=tensor_container_to(
-                            plan, self.device, non_blocking=True
-                        ),
-                    )
-                    return output, functools.partial(_process_output, cp_inputs)
                 if cp_local and cu_seqlens is not None:
                     padded_cu_seqlens = mb_input.padded_mb["cu_seqlens"]
                     rolled_ids = torch.roll(
@@ -2682,13 +2588,12 @@ class MegatronEngine(TrainEngine):
                     total_token_count=total_token_count,
                 )
 
-            # Each pipeline stage enters here before waiting for its first activation.
-            if getattr(self, "_ling_kda_pending", False):
-                from areal.models.mcore.ling_kda_tuning import prepare_ling_kda
-
-                prepare_ling_kda(self.model, self.device, self.dtype)
-                self._ling_kda_pending = False
-
+            # Warm up before tracking activations or waiting for the first PP transfer.
+            training_context = (
+                self._packed_sft.training_context(self.model, self.device, self.dtype)
+                if self._packed_sft is not None
+                else nullcontext()
+            )
             activation_context = nullcontext()
             if self._weight_residency is not None:
                 install_activation_storage_tracking()
@@ -2707,7 +2612,7 @@ class MegatronEngine(TrainEngine):
                     )
                 ]
                 activation_context = track_activation_storage(protected_tensors)
-            with activation_context as activation_tracker:
+            with training_context, activation_context as activation_tracker:
                 self.forward_backward_batch(
                     mb_list,
                     process_output,
@@ -4346,10 +4251,6 @@ class MegatronEngine(TrainEngine):
                 self.config.mb_spec,
                 alignment,
             )
-            ling_sft = (
-                self.bridge_cls == "mbridge"
-                and self.hf_config.model_type == "bailing_moe_v3_vl"
-            )
             pack_alignment = alignment
             preferred_pack_alignment = None
             if (
@@ -4360,7 +4261,11 @@ class MegatronEngine(TrainEngine):
                 tp = self.parallel_strategy.tensor_parallel_size
                 shards = tp * self.parallel_strategy.context_parallel_size
                 pack_alignment = 16 * shards
-                if ling_sft and tp > 1 and self.tf_config.sequence_parallel:
+                if (
+                    self._packed_sft is not None
+                    and tp > 1
+                    and self.tf_config.sequence_parallel
+                ):
                     # TE blockwise FP8 all-gather needs 128 rows per SP rank.
                     # Decide per pack so a partial final block never drops a row.
                     preferred_pack_alignment = 128 * shards
@@ -4378,13 +4283,10 @@ class MegatronEngine(TrainEngine):
             )
             for batch, rows in zip(batches.padded_mbs, groups, strict=True):
                 batch["sft_pack_indices"] = rows
-            if ling_sft:
-                from areal.models.mcore.ling_moe import prepare_ling_padding
-
-                for item in batches:
-                    prepare_ling_padding(
-                        item, sequence_parallel=self.tf_config.sequence_parallel
-                    )
+            if self._packed_sft is not None:
+                self._packed_sft.prepare_padding(
+                    batches, self.tf_config.sequence_parallel
+                )
             return batches
         assert "attention_mask" in input_ and "input_ids" in input_
         # Parallel sizes
@@ -4736,26 +4638,14 @@ class MegatronEngine(TrainEngine):
                     chunk_size=self.config.logprobs_chunk_size,
                 )
             else:
-                if isinstance(output, ChunkedLMHeadOutput):
-                    (
-                        logprobs,
-                        entropy,
-                        vocab_min_logits,
-                        vocab_max_logits,
-                        vocab_mean_logits,
-                        vocab_norm_logits,
-                    ) = output
-                else:
-                    head = inputs.get("_sft_head")
-                    dense_rows = inputs.get("_cp_dense_rows")
-                    cp_local_labels = inputs.get("_cp_local_labels")
-                    if head is not None:
-                        labels = head.labels
-                    elif dense_rows is not None:
-                        labels = dense_rows.labels
-                    elif cp_local_labels is not None:
-                        labels = cp_local_labels
-                    else:
+                if not isinstance(output, ChunkedLMHeadOutput):
+                    rows = inputs.get("sft_rows")
+                    labels = (
+                        rows.labels
+                        if rows is not None
+                        else inputs.get("_cp_local_labels")
+                    )
+                    if labels is None:
                         labels = torch.roll(inputs["input_ids"], shifts=-1, dims=-1)
                     # The fused Megatron loss path destructively reuses FP32 logits as
                     # softmax/dlogits storage, so diagnostics must consume logits first.
@@ -4778,97 +4668,39 @@ class MegatronEngine(TrainEngine):
                             self.mcore_config.entropy_requires_grad,
                         ),
                     )
-                    if head is not None or dense_rows is not None:
-                        from areal.models.mcore.ling_sft_head import (
-                            restore_dense_rows,
-                            restore_supervised_rows,
-                        )
-
-                        scalars = (
-                            logprobs,
-                            entropy,
-                            vocab_min_logits,
-                            vocab_max_logits,
-                            vocab_mean_logits,
-                            vocab_norm_logits,
-                        )
-                        if head is not None:
-                            restored = restore_supervised_rows(head, *scalars)
-                        else:
-                            restored = restore_dense_rows(dense_rows, *scalars)
-                            inputs = {
-                                k: v for k, v in inputs.items() if k != "_cp_dense_rows"
-                            }
-                        (
-                            logprobs,
-                            entropy,
-                            vocab_min_logits,
-                            vocab_max_logits,
-                            vocab_mean_logits,
-                            vocab_norm_logits,
-                        ) = restored
-            if cp_padded_cu_seqlens is not None:
-                logprobs = reassemble_cp_packed_logprobs(logprobs, cp_padded_cu_seqlens)
-                entropy = reassemble_cp_packed_logprobs(entropy, cp_padded_cu_seqlens)
-                vocab_min_logits = reassemble_cp_packed_logprobs(
-                    vocab_min_logits, cp_padded_cu_seqlens
-                )
-                vocab_max_logits = reassemble_cp_packed_logprobs(
-                    vocab_max_logits, cp_padded_cu_seqlens
-                )
-                vocab_mean_logits = reassemble_cp_packed_logprobs(
-                    vocab_mean_logits, cp_padded_cu_seqlens
-                )
-                vocab_norm_logits = reassemble_cp_packed_logprobs(
-                    vocab_norm_logits, cp_padded_cu_seqlens
-                )
-                cp_padding_length = inputs.get("_cp_padding_length", 0)
-                cp_old_cu_seqlens = inputs.get("_cp_old_cu_seqlens")
-                logprobs = unpad_logits(
-                    logprobs,
-                    cp_padding_length,
-                    cp_padded_cu_seqlens,
-                    cp_old_cu_seqlens,
-                )
-                entropy = unpad_logits(
-                    entropy,
-                    cp_padding_length,
-                    cp_padded_cu_seqlens,
-                    cp_old_cu_seqlens,
-                )
-                vocab_min_logits = unpad_logits(
-                    vocab_min_logits,
-                    cp_padding_length,
-                    cp_padded_cu_seqlens,
-                    cp_old_cu_seqlens,
-                )
-                vocab_max_logits = unpad_logits(
-                    vocab_max_logits,
-                    cp_padding_length,
-                    cp_padded_cu_seqlens,
-                    cp_old_cu_seqlens,
-                )
-                vocab_mean_logits = unpad_logits(
-                    vocab_mean_logits,
-                    cp_padding_length,
-                    cp_padded_cu_seqlens,
-                    cp_old_cu_seqlens,
-                )
-                vocab_norm_logits = unpad_logits(
-                    vocab_norm_logits,
-                    cp_padding_length,
-                    cp_padded_cu_seqlens,
-                    cp_old_cu_seqlens,
-                )
-                if "sc_correction" in sc_kwargs:
-                    sc_kwargs["sc_correction"] = unpad_logits(
-                        reassemble_cp_packed_logprobs(
-                            sc_kwargs["sc_correction"], cp_padded_cu_seqlens
-                        ),
-                        cp_padding_length,
-                        cp_padded_cu_seqlens,
-                        cp_old_cu_seqlens,
+                    output = ChunkedLMHeadOutput(
+                        logprobs,
+                        entropy,
+                        vocab_min_logits,
+                        vocab_max_logits,
+                        vocab_mean_logits,
+                        vocab_norm_logits,
                     )
+                    if rows is not None:
+                        output = rows.restore(output)
+                (
+                    logprobs,
+                    entropy,
+                    vocab_min_logits,
+                    vocab_max_logits,
+                    vocab_mean_logits,
+                    vocab_norm_logits,
+                ) = output
+            if cp_padded_cu_seqlens is not None:
+                # Preserve collective order and share the forward-only CP unpadding path.
+                def restore(values: torch.Tensor) -> torch.Tensor:
+                    return self._reassemble_cp_forward_scalars(values, inputs)
+
+                logprobs = restore(logprobs)
+                entropy = restore(entropy)
+                vocab_min_logits = restore(vocab_min_logits)
+                vocab_max_logits = restore(vocab_max_logits)
+                if vocab_mean_logits is not None:
+                    vocab_mean_logits = restore(vocab_mean_logits)
+                if vocab_norm_logits is not None:
+                    vocab_norm_logits = restore(vocab_norm_logits)
+                if "sc_correction" in sc_kwargs:
+                    sc_kwargs["sc_correction"] = restore(sc_kwargs["sc_correction"])
                 inputs = {k: v for k, v in inputs.items() if not k.startswith("_cp_")}
 
             loss = loss_fn(

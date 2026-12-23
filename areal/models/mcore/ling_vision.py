@@ -2,9 +2,43 @@
 """Whole-image encoding and token routing for packed Ling vision."""
 
 from collections.abc import Callable
-from typing import NamedTuple
+from dataclasses import replace
+from typing import TYPE_CHECKING, NamedTuple
 
 import torch
+
+if TYPE_CHECKING:
+    from areal.api.cli_args import MegatronEngineConfig
+
+
+def packed_vision_ddp_config(config: "MegatronEngineConfig") -> "MegatronEngineConfig":
+    """Avoid relying on per-parameter hooks when a packed rank may skip vision.
+
+    Decide before DDP creates buckets, on all PP stages. Even replicated
+    encoding can skip the entire tower in the last, text-only microbatch.
+    """
+    if (
+        not config.wrap_with_ddp
+        or config.use_torch_fsdp2
+        or config.use_custom_fsdp
+        or (config.freeze_vision_model and config.freeze_vision_projection)
+        or not (
+            config.ddp.overlap_grad_reduce
+            or config.ddp.overlap_param_gather
+            or config.overlap_param_gather_with_optimizer_step
+        )
+    ):
+        return config
+    return replace(
+        config,
+        ddp=replace(
+            config.ddp,
+            overlap_grad_reduce=False,
+            overlap_param_gather=False,
+            align_param_gather=False,
+        ),
+        overlap_param_gather_with_optimizer_step=False,
+    )
 
 
 def local_image_features(encode, pixels, grid, merge_size, image_mask, local):

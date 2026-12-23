@@ -39,6 +39,7 @@ from megatron.core.dist_checkpointing.strategies.fully_parallel import (
     FullyParallelLoadStrategyWrapper,
     FullyParallelSaveStrategyWrapper,
 )
+from torch.distributed.checkpoint import CheckpointException
 
 from areal.engine.megatron_utils.optimizer_chain import (
     get_managed_base_optimizer,
@@ -168,12 +169,19 @@ def _release_retained_payload(tensor_lists: list[list]) -> None:
 
 
 def _run_checkpoint_publication(rank: int, finalize_fn: Callable[[], None]) -> None:
-    """Run a filesystem publication on rank 0 and propagate any failure."""
+    _run_checkpoint_action(rank, "publication", finalize_fn)
+
+
+def _run_checkpoint_action(
+    rank: int, action: str, callback: Callable[[], None]
+) -> None:
+    """Broadcast a failure before peers enter the next checkpoint collective."""
     status: list[tuple[str, str] | None] = [None]
     if rank == 0:
         try:
-            finalize_fn()
-        except Exception as e:
+            callback()
+        except (Exception, CheckpointException) as e:
+            # PyTorch's CheckpointException inherits directly from BaseException.
             status[0] = (type(e).__name__, str(e))
 
     if torch.distributed.is_initialized() and torch.distributed.get_world_size() > 1:
@@ -181,7 +189,7 @@ def _run_checkpoint_publication(rank: int, finalize_fn: Callable[[], None]) -> N
     if status[0] is not None:
         error_type, message = status[0]
         raise RuntimeError(
-            f"Checkpoint publication failed on rank 0: {error_type}: {message}"
+            f"Checkpoint {action} failed on rank 0: {error_type}: {message}"
         )
 
 
@@ -578,16 +586,20 @@ class MegatronCheckpointManager:
         # checkpoint.
         self.wait_async_saves()
 
-        if local_path is not None:
+        if self.check_ling_placement:
+            from areal.models.mcore.ling_placement import check_checkpoint_placement
+
+            # All ranks share the DCP and the same immutable placement snapshot.
+            _run_checkpoint_action(
+                self.rank,
+                "placement validation",
+                partial(check_checkpoint_placement, local_path, self.expert_placement),
+            )
+        elif local_path is not None:
             assert os.path.exists(local_path), (
                 f"Checkpoint path {local_path} does not exist."
             )
         dist_checkpoint_path = local_path
-
-        if self.check_ling_placement:
-            from areal.models.mcore.ling_placement import check_checkpoint_placement
-
-            check_checkpoint_placement(local_path, self.expert_placement)
 
         # Get State Dict for loading
         sharded_state_dict = self.generate_state_dict(

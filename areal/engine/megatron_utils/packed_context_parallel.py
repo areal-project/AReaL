@@ -668,7 +668,7 @@ def packed_context_parallel_forward(
                 )
             # Packed Ling builds mRoPE directly from THD offsets. Other bridges
             # and video embedding still need complete rectangular rows.
-            flat = input_.get("ling_flat_rope", False) and all(
+            flat = input_.get("flat_packed_positions", False) and all(
                 input_.get(key) is None
                 for key in (
                     "video_grid_thw",
@@ -684,8 +684,6 @@ def packed_context_parallel_forward(
                     input_ids, cu_seqlens, input_.get("max_seqlen")
                 )
             packed_seq_params = _build_thd_packed_seq_params(cu_seqlens, max_seqlen)
-            if input_.get("ling_flat_rope", False):
-                packed_seq_params.ling_flat_rope = True
             position_ids = None
         elif use_wrapper_packed_seq or not needs_padded_form:
             if attention_mask is not None or tree_triton_data is not None:
@@ -765,11 +763,12 @@ def packed_context_parallel_forward(
     # this forward. MCore 0.19 derives targets from input_ids and performs the
     # boundary-safe rolls internally.
     extra_forward_kwargs: dict[str, Any] = {}
-    if use_model_packed_seq and "sft_head" in input_:
-        from areal.models.mcore.ling_sft_head import project_supervised_rows
-
-        extra_forward_kwargs["output_processor"] = project_supervised_rows
-        extra_forward_kwargs["output_processor_context"] = input_["sft_head"]
+    if use_model_packed_seq and input_.get("flat_packed_positions", False):
+        extra_forward_kwargs["flat_packed_positions"] = True
+    rows = input_.get("sft_rows")
+    if use_model_packed_seq and rows is not None and rows.supervised_only:
+        extra_forward_kwargs["output_processor"] = rows.output_processor
+        extra_forward_kwargs["output_processor_context"] = rows
     if use_model_packed_seq and "sft_padding_mask" in input_:
         # The Ling bridge supplies decoder_input, bypassing GPT's SP scatter.
         # Every PP stage receives its own local mask and the same pack length.

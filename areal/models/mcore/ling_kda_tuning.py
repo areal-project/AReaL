@@ -3,139 +3,27 @@
 
 from __future__ import annotations
 
-import ast
 import copy
 import inspect
-import os
-import textwrap
 import time
-from importlib import import_module
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import torch
 
+from areal.models.mcore.ling_fla_compat import KernelUpdate, kernel_updates, use_kernels
 from areal.utils import logging
+
+if TYPE_CHECKING:
+    from areal.models.mcore.ling_sft import LingSFTOptions
 
 logger = logging.getLogger("KDAAttention")
 
 
-def _unused_nb(kernel: Any) -> bool:
-    """Only canonicalize the unused constexpr in the old FLA tiled kernels."""
-    if getattr(kernel, "keys", None) != ["D", "NB"]:
-        return False
-    try:
-        tree = ast.parse(textwrap.dedent(inspect.getsource(kernel.base_fn)))
-    except (OSError, TypeError, SyntaxError, AttributeError):
-        return False
-    fn = tree.body[0]
-    if not isinstance(fn, ast.FunctionDef):
-        return False
-    return any(
-        arg.arg == "NB"
-        and arg.annotation
-        and ast.unparse(arg.annotation) == "tl.constexpr"
-        for arg in fn.args.args
-    ) and not any(
-        isinstance(node, ast.Name) and node.id == "NB"
-        for stmt in fn.body
-        for node in ast.walk(stmt)
-    )
-
-
-class _SingleBucket:
-    """FLA #1795 for 0.4.2. Preserve T, grid, masks and the full candidate set."""
-
-    def __init__(self, kernel: Any):
-        self.kernel = kernel
-
-    def __getitem__(self, grid: Any) -> Any:
-        launch = self.kernel[grid]
-
-        def run(*args: Any, **kwargs: Any) -> Any:
-            if "NB" in kwargs:
-                kwargs["NB"] = 1
-            return launch(*args, **kwargs)
-
-        return run
-
-
-def _reuse_l2norm(module: Any) -> None:
-    names = ("l2norm_fwd_kernel", "l2norm_bwd_kernel")
-    kernels = [getattr(module, n) for n in names]
-    if all(
-        isinstance(k, _SingleBucket) or getattr(k, "keys", None) == ["D"]
-        for k in kernels
-    ):
-        return
-    if not all(_unused_nb(k) for k in kernels):
-        raise RuntimeError(
-            "Unrecognized FLA L2Norm kernels. Disable AREAL_LING_L2NORM_REUSE"
-        )
-    for name, kernel in zip(names, kernels, strict=True):
-        setattr(module, name, _SingleBucket(kernel))
-
-
-class _PackedSearch:
-    """Keep separate tuners so FLA's short tuning key cannot leak to other shapes."""
-
-    def __init__(self, kernel: Any, tiles: set[tuple[int, int, int]]):
-        self.original = kernel
-        self.packed = copy.copy(kernel)
-        tuner = copy.copy(kernel.fn)
-        if tuner.keys != ["BT", "TRANSPOSE_STATE"]:
-            raise RuntimeError("Unsupported FLA tuning key")
-        tuner.configs = [
-            c
-            for c in tuner.configs
-            if (c.kwargs["BK"], c.kwargs["BV"], c.num_warps) in tiles
-        ]
-        if len(tuner.configs) != len(tiles) * 3:
-            raise RuntimeError("Unexpected FLA search space for packed Ling")
-        tuner.cache = {}
-        self.packed.fn = tuner
-
-    def __getitem__(self, grid: Any) -> Any:
-        def run(*args: Any, **kw: Any) -> Any:
-            if (
-                kw.get("H") == 8
-                and kw.get("K") == kw.get("V") == 128
-                and kw.get("BT") == 64
-                and kw.get("TRANSPOSE_STATE") is False
-                and kw.get("cu_seqlens") is not None
-                and kw["q"].dtype == kw["v"].dtype == torch.bfloat16
-            ):
-                return self.packed[grid](*args, **kw)
-            return self.original[grid](*args, **kw)
-
-        return run
-
-
-def _prune_kda() -> None:
-    # FLA #1109 excludes BK=32 with four or more warps on SM10x.
-    # Retain two tiles per direction and let Triton choose the stage count.
-    targets = (
-        ("fla.ops.gla.chunk", "chunk_gla_fwd_kernel_o", {(32, 128, 2), (64, 128, 2)}),
-        (
-            "fla.ops.kda.chunk_bwd",
-            "chunk_kda_bwd_kernel_wy_dqkg_fused",
-            {(32, 64, 2), (64, 64, 4)},
-        ),
-    )
-    updates = []
-    for path, name, tiles in targets:
-        module = import_module(path)
-        kernel = getattr(module, name)
-        if not isinstance(kernel, _PackedSearch):
-            updates.append((module, name, _PackedSearch(kernel, tiles)))
-    for module, name, kernel in updates:
-        setattr(module, name, kernel)
-
-
 def configure_stage_recompute(
-    decoder: torch.nn.Module, rank: int, size: int, keep: str
+    decoder: torch.nn.Module, rank: int, size: int, keep: str | tuple[int, ...]
 ) -> None:
     """Preserve the original policy on untouched stages and size uneven stages locally."""
-    counts = [int(x) for x in keep.split(",")]
+    counts = tuple(map(int, keep.split(","))) if isinstance(keep, str) else keep
     if len(counts) != size or min(counts) < 0:
         raise ValueError(
             "AREAL_LING_KEEP_LAYERS needs one nonnegative count per PP stage"
@@ -224,15 +112,15 @@ def _warmup(
 
 
 def prepare_ling_kda(
-    models: list[torch.nn.Module], device: torch.device, dtype: torch.dtype
-) -> None:
-    """Called once on each PP stage before entering the first training schedule."""
-    reuse = os.environ.get("AREAL_LING_L2NORM_REUSE") == "1"
-    prune = os.environ.get("AREAL_LING_KDA_PRUNE") == "1"
-    tokens = int(os.environ.get("AREAL_LING_KDA_WARMUP_TOKENS", "0"))
-    replay = os.environ.get("AREAL_LING_KDA_REPLAY") == "1"
-    if not (reuse or prune or tokens or replay):
-        return
+    models: list[torch.nn.Module],
+    device: torch.device,
+    dtype: torch.dtype,
+    options: LingSFTOptions,
+) -> list[KernelUpdate]:
+    """Prepare each PP stage before it waits for the first activation."""
+    tokens, replay = options.warmup_tokens, options.kda_replay
+    if not (options.l2norm_reuse or options.kda_prune or tokens or replay):
+        return []
     from areal.models.mcore.kda_attention import KimiDeltaAttention, chunk_kda
 
     layers = [
@@ -242,8 +130,7 @@ def prepare_ling_kda(
         if isinstance(m, KimiDeltaAttention)
     ]
     if not layers:
-        return
-    import fla
+        return []
 
     layer = layers[0]
     if replay:
@@ -264,32 +151,17 @@ def prepare_ling_kda(
         for module in layers:
             module.ling_replay_phase = in_fp8_activation_recompute_phase
         logger.info("Ling KDA will reuse intermediates during TE checkpoint replay")
-    if reuse:
-        path = (
-            "fla.modules.l2norm"
-            if fla.__version__ == "0.4.2"
-            else "fla.modules.norm.l2norm"
-        )
-        _reuse_l2norm(import_module(path))
-        logger.info("Packed Ling L2Norm reuses tuning across row counts")
-    if prune:
-        if fla.__version__ != "0.4.2" or torch.cuda.get_device_capability(device) != (
-            10,
-            3,
-        ):
-            raise ValueError("AREAL_LING_KDA_PRUNE requires FLA 0.4.2 on SM103")
-        _prune_kda()
-        logger.info("Packed Ling KDA reduced search enabled for BF16 H8 D128")
+    updates = kernel_updates(
+        reuse=options.l2norm_reuse, prune=options.kda_prune, device=device
+    )
     if tokens:
-        if tokens < 128 or tokens % 64:
-            raise ValueError(
-                "AREAL_LING_KDA_WARMUP_TOKENS must be a multiple of 64 >= 128"
-            )
         start = time.perf_counter()
-        _warmup(chunk_kda, layer, tokens, device, dtype, replay)
+        with use_kernels(updates):
+            _warmup(chunk_kda, layer, tokens, device, dtype, replay)
         torch.cuda.synchronize(device)
         logger.info(
             "Packed Ling KDA forward/backward warmup finished in %.2fs (%d tokens)",
             time.perf_counter() - start,
             tokens,
         )
+    return updates

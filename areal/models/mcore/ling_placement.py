@@ -5,8 +5,10 @@ import csv
 import io
 import re
 from dataclasses import dataclass
+from functools import cached_property
 
 import torch
+import torch.distributed.checkpoint as dcp
 
 
 @dataclass(frozen=True)
@@ -93,11 +95,18 @@ class ExpertPlacement:
         )
 
 
-def check_checkpoint_placement(path: str, expected: dict | None) -> None:
-    """Check the small placement object before loading any model or Adam tensors."""
-    import torch.distributed.checkpoint as dcp
+class _PlacementReader(dcp.FileSystemReader):
+    # dcp.load calls read_metadata again after the optional-key check.
+    @cached_property
+    def metadata(self) -> dcp.Metadata:
+        return super().read_metadata()
 
-    reader = dcp.FileSystemReader(path)
+    def read_metadata(self) -> dcp.Metadata:
+        return self.metadata
+
+
+def read_checkpoint_placement(reader: dcp.FileSystemReader) -> dict | None:
+    """Decode the optional ShardedObject identically on resume and CPU export."""
     key = "ling_expert_placement/shard_0_1"
     stored = None
     keys = reader.read_metadata().state_dict_metadata
@@ -113,7 +122,12 @@ def check_checkpoint_placement(path: str, expected: dict | None) -> None:
         (stored,) = value
         if not isinstance(stored, dict):
             raise ValueError("Malformed Ling expert placement in checkpoint")
-    if stored != expected:
+    return stored
+
+
+def check_checkpoint_placement(path: str, expected: dict | None) -> None:
+    """Validate the physical layout before reading any model or optimizer tensor."""
+    if read_checkpoint_placement(_PlacementReader(path)) != expected:
         raise ValueError(
             "Ling expert placement or topology differs from the checkpoint"
         )

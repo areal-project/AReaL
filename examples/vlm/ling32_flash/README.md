@@ -215,7 +215,9 @@ tokens still pass through attention, vision fusion and MoE. The loss uses the or
 token counts. Only the selected positions contribute to
 `sft/supervised_vocab_{min,max,mean,norm}_logits`, reduced over the TP vocabulary
 shards. Leave this option disabled for the existing all-token `sft/vocab_*` diagnostics.
-Evaluation uses the full output projection.
+Evaluation uses the full output projection. Both training paths preserve entropy
+gradients through row restoration when `actor.megatron.entropy_requires_grad` is true.
+The built-in SFT loss only logs entropy.
 
 This option requires Ling mbridge packed SFT and sequence parallelism for TP > 1. Keep
 MTP, score centering, tree training and `lm_head_loss_chunk_size` disabled. It is
@@ -249,7 +251,11 @@ these settings on the training GPU before combining them with expert placement.
 
 These are opt-in worker settings for the packed Ling mbridge SFT path. Merge the
 following keys into the existing `actor.scheduling_spec[0].env_vars`. Keep the other
-worker settings. No persistent or cross-job kernel cache is required.
+worker settings. Each worker reads these options once before model construction and logs
+the resolved settings under `Packed Ling SFT`. The FLA adapters are active during warmup
+and each synchronous training schedule. They restore the original kernels on exit and
+reuse the same tuner across steps in that worker. No persistent or cross-job kernel
+cache is required.
 
 ```yaml
 AREAL_LING_L2NORM_REUSE: "1"
@@ -315,10 +321,11 @@ the benefit of reduced imbalance. The per-expert W&B metric still measures indiv
 experts, so aggregate counts by the proposed EP slots to assess rank balance.
 
 DCP stores physical expert and optimizer shards together with the placement. Resume with
-the same layout and TP, CP, PP, EP and expert TP sizes. The loader checks these before
-restoring tensors. Use the accompanying `convert_ling32_dcp_to_hf.py` for offline
-export. Older tools that ignore the placement can silently mislabel experts. To start a
-new run with a different layout, use logical HF weights and a fresh optimizer.
+the same layout and TP, CP, PP, EP and expert TP sizes. Rank 0 checks the shared
+checkpoint once and broadcasts validation failures before any rank restores tensors. Use
+the accompanying `convert_ling32_dcp_to_hf.py` for offline export. Older tools that
+ignore the placement can silently mislabel experts. To start a new run with a different
+layout, use logical HF weights and a fresh optimizer.
 
 ### Packed vision
 
@@ -333,6 +340,12 @@ This path runs automatically with native Megatron DDP, sequence parallelism when
 exceeds one, and gradient reduction and parameter gathering overlap disabled. Look for
 `Sharding packed Ling images` in the worker log. Other layouts use replicated vision
 features within TP. Video and unpacked inputs retain the full-row path.
+
+A rank can receive a final microbatch with no images. When either visual module is
+trainable under native DDP, the worker disables gradient reduction and parameter
+gathering overlap before constructing DDP and logs the change. This keeps all PP stages
+on the same communication schedule. Freezing both modules preserves the configured
+overlap settings.
 
 To prepare the Arrow directory separately, run the converter before training.
 
@@ -546,7 +559,8 @@ export(
 
 ## Export a Megatron distributed checkpoint to Hugging Face
 
-Use [the CPU converter](convert_ling32_dcp_to_hf.py) with a trusted checkpoint. PyTorch
+Run [the CPU converter](convert_ling32_dcp_to_hf.py) in the AReaL environment with a
+trusted checkpoint. The converter shares the expert layout reader with training. PyTorch
 unpickles DCP metadata. Set `DCP` to the directory containing `.metadata` and the
 distributed shards (typically `payloads/default` in an AReaL checkpoint generation). Set
 `BASE` to the matching local HF model directory with its safetensors index, shards,

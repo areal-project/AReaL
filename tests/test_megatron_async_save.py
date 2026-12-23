@@ -233,6 +233,28 @@ def test_nonzero_rank_raises_publication_failure_received_from_rank0(
     publish.assert_not_called()
 
 
+def test_checkpoint_preflight_broadcasts_dcp_failure(patched_checkpointer):
+    """CheckpointException bypasses except Exception in PyTorch."""
+    from torch.distributed.checkpoint import CheckpointException
+
+    mod, _, _ = patched_checkpointer
+    check = MagicMock(
+        side_effect=CheckpointException(
+            "read failed", {0: (OSError("invalid shard"), None)}
+        )
+    )
+    with (
+        patch("torch.distributed.is_initialized", return_value=True),
+        patch("torch.distributed.get_world_size", return_value=2),
+        patch("torch.distributed.broadcast_object_list") as broadcast,
+        pytest.raises(RuntimeError, match="invalid shard"),
+    ):
+        mod._run_checkpoint_action(0, "placement validation", check)
+    status = broadcast.call_args.args[0]
+    assert status[0][0] == "CheckpointException"
+    check.assert_called_once()
+
+
 def test_save_reaps_before_scheduling_next(patched_checkpointer, tmp_path):
     mod, manager, queue = patched_checkpointer
 
