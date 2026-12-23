@@ -36,6 +36,8 @@ class HarborTrainConfig(PPOConfig):
     trial_config_path: str | None = None
     agent_kwargs: dict[str, Any] = field(default_factory=dict)
     environment_kwargs: dict[str, Any] = field(default_factory=dict)
+    reward_key: str = "reward"
+    reward_weights: dict[str, float] = field(default_factory=dict)
 
     def build_workflow_kwargs(self) -> dict[str, Any]:
         """Build ``HarborBackend`` constructor kwargs from this config."""
@@ -51,7 +53,7 @@ class HarborTrainConfig(PPOConfig):
                 },
             }
 
-        return {
+        kwargs = {
             "agent_name": self.agent_name,
             "model": self.harbor_model,
             "environment_type": self.environment_type,
@@ -67,6 +69,11 @@ class HarborTrainConfig(PPOConfig):
             "agent_kwargs": dict(self.agent_kwargs or {}),
             "environment_kwargs": dict(self.environment_kwargs or {}),
         }
+        if self.reward_key != "reward":
+            kwargs["reward_key"] = self.reward_key
+        if self.reward_weights:
+            kwargs["reward_weights"] = dict(self.reward_weights)
+        return kwargs
 
     def validate_dataset_size(self, dataset_size: int) -> None:
         """Reject datasets too small to produce a single full training batch."""

@@ -76,6 +76,10 @@ class HarborBackend:
         time and merged underneath explicit constructor arguments.
     reward_key:
         Preferred key in ``TrialResult.verifier_result.rewards`` (default ``"reward"``).
+    reward_weights:
+        Optional weighted sum over named verifier metrics, taking precedence over
+        ``reward_key``. Every configured component must have a finite grade. No
+        normalization is applied. An empty mapping preserves the default selector.
     reward_aggregation:
         Fallback policy when ``reward_key`` is absent from a multi-metric
         ``rewards`` dict: ``"strict"`` (default) rejects ambiguous multi-metric
@@ -143,6 +147,7 @@ class HarborBackend:
         environment_env: Mapping[str, str] | None = None,
         trial_config_path: str | Path | None = None,
         reward_key: str = "reward",
+        reward_weights: Mapping[str, float] | None = None,
         reward_aggregation: Literal["strict", "mean"] = "strict",
         inject_proxy_env: bool = True,
     ) -> None:
@@ -259,6 +264,18 @@ class HarborBackend:
         self.environment_env = {
             str(k): str(v) for k, v in (environment_env or {}).items()
         }
+        self.reward_weights = dict(reward_weights or {})
+        for key, weight in self.reward_weights.items():
+            if (
+                not isinstance(key, str)
+                or not key.strip()
+                or isinstance(weight, bool)
+                or not isinstance(weight, (int, float))
+                or not math.isfinite(weight)
+            ):
+                raise ValueError(
+                    "reward_weights must map named metrics to finite numbers"
+                )
         self.reward_key = reward_key
         self.reward_aggregation = reward_aggregation
         self.inject_proxy_env = bool(inject_proxy_env)
@@ -417,6 +434,17 @@ class HarborBackend:
             fval = float(val)
             if math.isfinite(fval):
                 numeric_rewards[key_str] = fval
+
+        if self.reward_weights:
+            if not self.reward_weights.keys() <= numeric_rewards.keys():
+                return None, numeric_rewards, True
+            weighted = sum(
+                weight * numeric_rewards[key]
+                for key, weight in self.reward_weights.items()
+            )
+            if not math.isfinite(weighted):
+                return None, numeric_rewards, True
+            return weighted, numeric_rewards, False
 
         # If the configured primary reward key was explicitly emitted with an
         # invalid (non-finite / non-numeric) value, never substitute another metric.
@@ -858,11 +886,17 @@ class HarborBackend:
             if scoped_api_key_env_var is not None:
                 os.environ.pop(scoped_api_key_env_var, None)
 
-        return self._result_to_outcome(
+        outcome = self._result_to_outcome(
             result,
             effective_agent=effective_agent,
             effective_environment=effective_environment,
         )
+
+        if task.get("task_id") is not None:
+            outcome.metadata["harbor_task_id"] = str(task["task_id"])
+        if task.get("manifest_index") is not None:
+            outcome.metadata["harbor_manifest_index"] = int(task["manifest_index"])
+        return outcome
 
     async def aclose(self) -> None:
         """Each Harbor trial manages and tears down its own sandbox."""
