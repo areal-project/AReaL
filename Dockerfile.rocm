@@ -75,9 +75,13 @@ RUN if [ "$VARIANT" = "sglang" ]; then \
       && rm -rf /sglang; \
     fi
 
-# vllm: built from v0.33.0 against the base ROCm torch.
+# vllm: built from v0.33.0 against the base ROCm torch. requirements-rocm.txt follows uv.lock
+# (SGLang); the first two pin lines move the packages vLLM 0.33 constrains to their uv.vllm.lock
+# versions, as pyproject.vllm.toml does for the CUDA image.
 RUN if [ "$VARIANT" = "vllm" ]; then \
       pip install --no-deps --no-cache-dir \
+        transformers==5.20.2 tokenizers==0.23.3 xgrammar==0.2.8 llguidance==1.7.6 \
+        outlines_core==0.2.14 compressed-tensors==0.17.0 mcp==2.3.0 \
         astor==0.8.1 blake3==1.0.11 cbor2==6.1.5 depyf==0.20.0 ijson==3.5.1 \
         lm-format-enforcer==0.11.3 model-hosting-container-standards==0.1.16 \
         opencv-python-headless==5.0.0.93 opentelemetry-exporter-http-transport==0.66b1 \
