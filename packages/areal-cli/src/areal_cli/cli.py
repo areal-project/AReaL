@@ -73,6 +73,7 @@ class _LazyGroup(click.Group):
     cls=_LazyGroup,
     lazy_subcommands={
         "agent": "areal.v2.cli.agent:agent",
+        "data": "areal.v2.cli.data:data",
         "inf": "areal.v2.cli.inference:inf",
     },
     context_settings={"help_option_names": ["-h", "--help"]},
