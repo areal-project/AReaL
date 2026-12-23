@@ -960,6 +960,8 @@ class MegatronEngine(TrainEngine):
                     self.config.path, trust_remote_code=True
                 )
             self.bridge.dtype = self.dtype
+            if self.mcore_config.disable_parameter_transpose_cache:
+                self.bridge.set_extra_args(disable_parameter_transpose_cache=True)
             if self.config.gradient_checkpointing:
                 self.bridge.set_extra_args(
                     recompute_granularity=self.mcore_config.recompute_granularity,
