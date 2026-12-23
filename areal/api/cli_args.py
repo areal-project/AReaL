@@ -1554,6 +1554,15 @@ class TrainEngineConfig:
             "and entropy. Must be positive."
         },
     )
+    enable_fused_logprobs_entropy: bool = field(
+        default=True,
+        kw_only=True,
+        metadata={
+            "help": "Use fused CUDA logprobs and entropy for supported training inputs. "
+            "Set to False on all tensor-parallel ranks to use the PyTorch path. "
+            "Megatron's enable_chunked_logits is independent."
+        },
+    )
     # Runtime microbatch limit
     mb_spec: MicroBatchSpec = field(default_factory=MicroBatchSpec)
     pad_to_maximum: bool = field(
