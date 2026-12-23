@@ -492,16 +492,16 @@ class _FusedVocabParallelLogProbsEntropy(torch.autograd.Function):
                 row_stats[1, start:end] = sum_exp
                 row_stats[2, start:end] = mean_shifted
 
-        logprobs_output = logprobs.view_as(labels)
-        entropy_output = entropy.view_as(labels)
         ctx.set_materialize_grads(False)
         if reuse_logits:
-            ctx.mark_non_differentiable(entropy_output)
+            logprobs = logprobs.view_as(labels)
+            entropy = entropy.view_as(labels)
+            ctx.mark_non_differentiable(entropy)
             torch.autograd.graph.increment_version(vocab_parallel_logits)
         ctx.save_for_backward(vocab_parallel_logits, local_targets, row_stats)
         ctx.temperature = temperature
         ctx.chunk_size = chunk_size
-        return logprobs_output, entropy_output
+        return logprobs, entropy
 
     @staticmethod
     def backward(

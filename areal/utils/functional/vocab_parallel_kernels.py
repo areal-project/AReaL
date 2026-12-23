@@ -207,20 +207,21 @@ def fused_exp_sum(
     _check_input(logits, inplace=inplace)
     n_rows, n_cols = logits.shape
     n_tiles = triton.cdiv(n_cols, _BLOCK_SIZE)
-    _exp_sum_kernel[(n_rows, n_tiles)](
-        logits,
-        row_max,
-        partial_sums,
-        partial_weighted_sums,
-        n_rows,
-        n_cols,
-        n_tiles,
-        inv_temperature,
-        STORE_EXP=inplace,
-        BLOCK_SIZE=_BLOCK_SIZE,
-        num_warps=8,
-        num_stages=1,
-    )
+    with torch.cuda.device(logits.device):
+        _exp_sum_kernel[(n_rows, n_tiles)](
+            logits,
+            row_max,
+            partial_sums,
+            partial_weighted_sums,
+            n_rows,
+            n_cols,
+            n_tiles,
+            inv_temperature,
+            STORE_EXP=inplace,
+            BLOCK_SIZE=_BLOCK_SIZE,
+            num_warps=8,
+            num_stages=1,
+        )
 
 
 def fused_normalize_inplace(
@@ -316,25 +317,26 @@ def fused_logits_backward(
     n_rows, n_cols = logits.shape
     n_tiles = triton.cdiv(n_cols, _BLOCK_SIZE)
     dummy = logits
-    _logits_backward_kernel[(n_rows, n_tiles)](
-        logits,
-        out,
-        mean_shifted if mean_shifted is not None else dummy,
-        grad_entropy if grad_entropy is not None else dummy,
-        row_max,
-        sum_exp,
-        local_targets,
-        grad_logprobs if grad_logprobs is not None else dummy,
-        n_rows,
-        n_cols,
-        inv_temperature,
-        logit_scale,
-        HAS_LOGPROBS_GRAD=grad_logprobs is not None,
-        HAS_ENTROPY_GRAD=grad_entropy is not None,
-        BLOCK_SIZE=_BLOCK_SIZE,
-        num_warps=8,
-        num_stages=1,
-    )
+    with torch.cuda.device(logits.device):
+        _logits_backward_kernel[(n_rows, n_tiles)](
+            logits,
+            out,
+            mean_shifted if mean_shifted is not None else dummy,
+            grad_entropy if grad_entropy is not None else dummy,
+            row_max,
+            sum_exp,
+            local_targets,
+            grad_logprobs if grad_logprobs is not None else dummy,
+            n_rows,
+            n_cols,
+            inv_temperature,
+            logit_scale,
+            HAS_LOGPROBS_GRAD=grad_logprobs is not None,
+            HAS_ENTROPY_GRAD=grad_entropy is not None,
+            BLOCK_SIZE=_BLOCK_SIZE,
+            num_warps=8,
+            num_stages=1,
+        )
 
 
 def reusable_vocab_parallel_logits(logits: torch.Tensor) -> torch.Tensor | None:
