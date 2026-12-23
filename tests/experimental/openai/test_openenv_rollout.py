@@ -202,9 +202,11 @@ async def test_openenv_agent_exports_environment_metadata_through_proxy(
         async def __aexit__(self, *_exc):
             session.finish()
 
-        async def set_last_reward(self, reward):
+        async def set_last_reward(self, reward, *, final_task_reward):
             received.append((None, reward))
-            session.completions.set_last_reward(reward)
+            session.completions.set_last_reward(
+                reward, final_task_reward=final_task_reward
+            )
 
         async def set_reward(self, completion_id, reward):
             received.append((completion_id, reward))

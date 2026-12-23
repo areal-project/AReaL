@@ -304,7 +304,8 @@ def test_adaptive_entropy_threshold_applies_to_next_update():
     assert controller.penalty(entropy, mask, TokenMean(mask)).item() == 0
 
 
-def test_entropy_rejection_mask_excludes_outliers_from_gradient_and_feedback():
+@pytest.mark.parametrize("kl_coef", [0.0, 0.4])
+def test_entropy_rejection_mask_excludes_outliers_from_gradient_and_feedback(kl_coef):
     ctl = AdaptiveEntropy(AdaptiveEntropyConfig(target=0.3, initial=0.01))
     h = torch.tensor([[0.1, 1.0]], requires_grad=True)
     logp = torch.tensor([[-1.0, -4.0]], requires_grad=True)
@@ -315,8 +316,10 @@ def test_entropy_rejection_mask_excludes_outliers_from_gradient_and_feedback():
         "input_ids": torch.tensor([[1, 2]]),
         "versions": torch.zeros_like(h, dtype=torch.long),
     }
+    if kl_coef:
+        batch["ref_logp"] = torch.tensor([[-2.0, -2.0]])
     ctl.begin(h.device)
-    with patch("areal.trainer.ppo.actor.stats_tracker"):
+    with patch("areal.trainer.ppo.actor.stats_tracker") as tracker:
         loss = grpo_loss_fn(
             logp,
             h,
@@ -330,8 +333,24 @@ def test_entropy_rejection_mask_excludes_outliers_from_gradient_and_feedback():
             use_decoupled_loss=True,
             prox_logp_method="reuse_train_logp",
             entropy_controller=ctl,
+            use_kl_loss=bool(kl_coef),
+            kl_loss_type="k2",
+            kl_loss_coef=kl_coef,
         )
-    (grad,) = torch.autograd.grad(loss, h)
+    # Only token 0 contributes to either term. Both keep the original denominator.
+    assert loss.item() == pytest.approx((0.5 * kl_coef - 0.01 * 0.1) / 2)
+    logged = [
+        args
+        for args, _ in tracker.weighted_mean.call_args_list
+        if args[0] == "actor_loss/avg"
+    ]
+    assert len(logged) == 1
+    torch.testing.assert_close(logged[0][1], loss, rtol=0, atol=0)
+    assert logged[0][2] == 2
+    grad, logp_grad = torch.autograd.grad(loss, (h, logp))
+    torch.testing.assert_close(
+        logp_grad, torch.tensor([[kl_coef / 2, 0.0]]), rtol=1e-6, atol=1e-8
+    )
     torch.testing.assert_close(
         grad, torch.tensor([[-0.005, 0.0]]), rtol=1e-6, atol=1e-8
     )

@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import os
 import random
 import shutil
 import subprocess
@@ -57,6 +56,7 @@ from areal.infra.utils.proc import kill_process_tree
 from areal.utils import logging, name_resolve, names, stats_tracker
 from areal.utils.data import RolloutGroup, concat_padded_tensors, get_batch_size
 from areal.utils.dynamic_import import bind_filter_kwargs, import_from_string
+from areal.utils.environ import envs
 from areal.utils.errors import ModelExecutionTimeoutError
 from areal.utils.network import (
     find_free_ports,
@@ -134,6 +134,10 @@ class GroupedRolloutWorkflow(RolloutWorkflow):
 
     async def _run_group_attempt(self, engine, data, attempt_id, recovery):
         from areal.experimental.openai import InteractionWithTokenLogpReward
+        from areal.experimental.openai.types import (
+            UNSCORED_EPISODE_BRANCH,
+            resolve_interaction_rollout_reward,
+        )
         from areal.infra import workflow_context
         from areal.infra.processor_cache import ProcessorCallCache
         from areal.infra.workflow_context import WorkflowContext
@@ -154,6 +158,7 @@ class GroupedRolloutWorkflow(RolloutWorkflow):
 
         contract_error: WorkflowContractError | None = None
         unscored_slots: set[int] = set()
+        check_unscored = self.reward_normalization and self.group_size > 1
         pruned: set[int] = set()
 
         async def run_sample(sample_idx: int) -> bool:
@@ -173,18 +178,24 @@ class GroupedRolloutWorkflow(RolloutWorkflow):
             completed_results[sample_idx] = result
             if (
                 result
-                and self.reward_normalization
-                and self.group_size > 1
                 and isinstance(result, dict)
                 and all(
                     isinstance(v, InteractionWithTokenLogpReward)
                     for v in result.values()
                 )
-                and any(v.reward is None for v in result.values())
+                and any(
+                    v.reward is None
+                    and (
+                        check_unscored
+                        or (v.metadata or {}).get(UNSCORED_EPISODE_BRANCH)
+                    )
+                    for v in result.values()
+                )
             ):
                 unscored_slots.add(sample_idx)
+                reason = "reward_normalization" if check_unscored else "episode_reward"
                 self.logger.warning(
-                    f"reward_normalization: rejecting rollout sample_idx={sample_idx} "
+                    f"{reason}: rejecting rollout sample_idx={sample_idx} "
                     "with unscored interactions"
                 )
                 return False
@@ -268,7 +279,11 @@ class GroupedRolloutWorkflow(RolloutWorkflow):
             record_group_metrics = getattr(self.workflow, "record_group_metrics", None)
             if callable(record_group_metrics):
                 rewards = [
-                    result[next(reversed(result))].reward if result else None
+                    resolve_interaction_rollout_reward(
+                        list(result.values()), fallback_to_last=True
+                    )
+                    if result
+                    else None
                     for result in results
                 ]
                 record_group_metrics(data, rewards, self.group_size)
@@ -746,7 +761,7 @@ class RemoteInfEngine(InferenceEngine):
                     "Failed to get server addresses from name_resolve, "
                     "falling back to environment variable."
                 )
-                addrs_str = os.getenv("AREAL_LLM_SERVER_ADDRS")
+                addrs_str = envs.AREAL_LLM_SERVER_ADDRS.get()
                 if addrs_str:
                     # When addr is not provided, fallback to reading addrs from env var
                     self.addresses = addrs_str.split(",")
@@ -1174,9 +1189,8 @@ class RemoteInfEngine(InferenceEngine):
         ModelResponse
             The generated response from the model
         """
-        # Create a shallow copy of the input request
-        # we are going to modify it in-place
-        req = req.copy()
+        limits = self.config.generation_limits
+        req = req.copy_for_generation(limits)
 
         # Populate return_routed_experts from config to metadata
         if self.config.return_routed_experts:
@@ -1190,10 +1204,8 @@ class RemoteInfEngine(InferenceEngine):
                 "Please call generate multiple times with n_samples = 1."
             )
 
-        # Validate max_new_tokens
-        max_new_tokens = min(
-            gconfig.max_tokens - len(req.input_ids), gconfig.max_new_tokens
-        )
+        # Resolve once so resumed requests only spend the remaining budget.
+        max_new_tokens = req.effective_max_new_tokens()
         if max_new_tokens <= 0:
             raise RuntimeError(
                 f"max_new_tokens ({max_new_tokens}) is non-positive! "
@@ -1534,11 +1546,15 @@ class RemoteInfEngine(InferenceEngine):
                 len(req.input_ids),
             )
 
-        # Final abort handling
+            # Accepted tokens become part of the expanded prompt on resubmission.
+            if (
+                stop_reason == "abort"
+                and limits.prompt_error(len(req.input_ids)) is not None
+            ):
+                break
+
         if stop_reason == "abort":
-            # If stop_reason is "abort", the only reason we exit the loop is
-            # len(accumulated_output_tokens) >= gconfig.max_new_tokens
-            # so the actual reason is length
+            # Either the output budget or the next prompt's limit was reached.
             stop_reason = "length"
 
         latency = time.perf_counter() - start_time
@@ -2076,6 +2092,7 @@ class RemoteInfEngine(InferenceEngine):
         """Launch a local inference server."""
         server_args["host"] = gethostip()
         server_args["port"] = find_free_ports(1)[0]
+        server_config = self.config.with_server_context(server_args)
         process = self.backend.launch_server(server_args)
         address = format_hostport(server_args["host"], server_args["port"])
         server_info = LocalInfServerInfo(
@@ -2085,6 +2102,7 @@ class RemoteInfEngine(InferenceEngine):
         )
         try:
             self._wait_for_server(address, process=process)
+            self.config = server_config
             self.local_server_processes.append(server_info)
             return server_info
         except (TimeoutError, RuntimeError) as e:

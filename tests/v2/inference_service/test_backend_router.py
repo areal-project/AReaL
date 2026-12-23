@@ -1045,7 +1045,54 @@ async def test_engine_direct_http_abort_continuation_uses_lease_versions(
             },
             True,
         ),
+        (
+            400,
+            {
+                "error": {
+                    "message": "Input length (64 tokens) exceeds the maximum allowed length (64 tokens). Use a shorter input or enable --allow-auto-truncate."
+                }
+            },
+            True,
+        ),
+        (
+            400,
+            {
+                "error": {
+                    "message": "Input length (63 tokens) exceeds the maximum allowed length (64 tokens). Use a shorter input or enable --allow-auto-truncate."
+                }
+            },
+            False,
+        ),
+        (
+            400,
+            {
+                "error": {
+                    "message": "Input length (65 tokens) exceeds the maximum allowed length (64 tokens)."
+                }
+            },
+            False,
+        ),
         (400, {"error": {"message": MM_PLACEHOLDER_MISMATCH}}, True),
+        (
+            400,
+            {"error": {"message": "No data iterator found for token: <|video_pad|>"}},
+            True,
+        ),
+        (
+            500,
+            {"error": {"message": "No data iterator found for token: <|video_pad|>"}},
+            False,
+        ),
+        (
+            400,
+            {"error": {"message": "No data iterator found for token: <|video_pad|>."}},
+            False,
+        ),
+        (
+            400,
+            {"error": {"message": "No data iterator found for token: unknown"}},
+            False,
+        ),
         (500, {"error": {"message": MM_PLACEHOLDER_MISMATCH}}, False),
         (400, {"error": {"message": MM_PLACEHOLDER_MISMATCH + " extra"}}, False),
         (
@@ -1178,7 +1225,10 @@ async def test_engine_rejection_releases_only_confirmed_unscheduled_requests(
         message = body["error"]["message"]
         assert _backend_context_length_message(error.value) == (
             None
-            if message == MM_PLACEHOLDER_MISMATCH or message.startswith("Image count ")
+            if message == MM_PLACEHOLDER_MISMATCH
+            or message.startswith(
+                ("Image count ", "No data iterator found for token: ")
+            )
             else message
         )
         response = await engine.agenerate(request)

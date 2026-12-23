@@ -38,6 +38,7 @@ from areal.infra.rpc.serialization import deserialize_value, serialize_value
 from areal.utils import logging, perf_tracer, seeding
 from areal.utils.data import broadcast_tensor_container, tensor_container_to
 from areal.utils.dynamic_import import import_from_string
+from areal.utils.environ import envs
 
 logger = logging.getLogger("EngineBP")
 
@@ -538,7 +539,7 @@ def call_engine_method():
                     )
                     broadcast_payload = (
                         _node_shared_vision
-                        if os.environ.get("AREAL_NODE_SHARED_VISION", "0") == "1"
+                        if envs.AREAL_NODE_SHARED_VISION.get() == "1"
                         else broadcast_tensor_container
                     )
                     args_bcast = tensor_container_to(args, bcast_device)

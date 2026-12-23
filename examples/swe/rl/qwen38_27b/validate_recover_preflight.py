@@ -7,6 +7,10 @@ import os
 import subprocess
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from examples.swe.utils import SWEPPOConfig
 
 
 class RecoveryPreflightError(RuntimeError):
@@ -127,6 +131,18 @@ def validate_manifest(checkpoint_root: Path, engine_names: list[str]) -> dict:
     }
 
 
+def load_recovery_config(config_path: Path) -> "SWEPPOConfig":
+    """Compose the training profile without reconfiguring the run or saving files."""
+    from omegaconf import OmegaConf
+
+    from examples.swe.utils import SWEPPOConfig
+
+    from areal.api.cli_args import parse_cli_args, to_structured_cfg
+
+    config, _ = parse_cli_args(["--config", str(config_path)])
+    return OmegaConf.to_object(to_structured_cfg(config, SWEPPOConfig))
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--submission", type=Path, required=True)
@@ -155,15 +171,7 @@ def main() -> None:
         if not args.previous_jobs_only:
             if args.config is None:
                 raise RecoveryPreflightError("A recovery config is required")
-            from omegaconf import OmegaConf
-
-            from examples.swe.utils import SWEPPOConfig
-
-            from areal.api.cli_args import to_structured_cfg
-
-            config = OmegaConf.to_object(
-                to_structured_cfg(OmegaConf.load(args.config), SWEPPOConfig)
-            )
+            config = load_recovery_config(args.config)
             if config.recover.no_save_optim or config.recover.no_load_optim:
                 raise RecoveryPreflightError(
                     "Full recovery requires optimizer save and load"

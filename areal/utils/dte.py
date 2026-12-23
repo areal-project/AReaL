@@ -70,6 +70,8 @@ def apply_dte_config_envvars(
     if config.actor.use_lora:
         raise ValueError("delta weight transfer does not support actor.use_lora=True")
 
+    # Keep this module dependency-free (no `areal` package import); these names
+    # are registered in `areal.utils.environ.envs`.
     exported_env = {
         # Select the separation-specific AWEX update path. Together with
         # DTE_DELTA_TRANSFER, this enables the DTE runtime protocol.

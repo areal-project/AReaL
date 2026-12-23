@@ -12,11 +12,12 @@ from collections.abc import Mapping
 
 from areal.api.alloc_mode import AllocationType, _AllocationMode
 from areal.utils import logging, name_resolve, names
+from areal.utils.environ import envs
 from areal.utils.fs import validate_shared_path
 
 logger = logging.getLogger("LauncherUtils")
 
-LOCAL_CACHE_DIR = os.getenv("AREAL_CACHE_DIR", f"/tmp/areal-{getpass.getuser()}")
+LOCAL_CACHE_DIR = envs.AREAL_CACHE_DIR.get()
 PYTORCH_KERNEL_CACHE_PATH = (
     f"{LOCAL_CACHE_DIR}/.cache/{getpass.getuser()}/torch/kernels/"
 )
