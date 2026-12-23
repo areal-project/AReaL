@@ -634,6 +634,7 @@ def gather_logprobs_entropy(
     tp_group: dist.ProcessGroup | None = None,
     chunk_size: int = 1024,
     reuse_logits: bool = False,
+    enable_fused_logprobs_entropy: bool = True,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Compute log probabilities and entropy with optional vocab parallelism for FSDP.
 
@@ -653,6 +654,8 @@ def gather_logprobs_entropy(
             and dlogits buffer. Intended for Megatron training after all other logits
             consumers have run. Entropy is non-differentiable on this path. Other
             devices and dtypes fall back to the regular path.
+        enable_fused_logprobs_entropy: Enable the non-destructive fused CUDA path.
+            All TP ranks must agree. This does not disable logits storage reuse.
 
     Returns:
         A tuple of (logprobs, entropy):
@@ -677,7 +680,8 @@ def gather_logprobs_entropy(
     # collective sequence even if only some ranks record gradients.
     sharded = tp_group is not None and dist.get_world_size(tp_group) > 1
     if (
-        logits.is_cuda
+        enable_fused_logprobs_entropy
+        and logits.is_cuda
         and torch.version.cuda is not None
         and not torch.compiler.is_compiling()
         and (sharded or (torch.is_grad_enabled() and logits.requires_grad))
