@@ -2,8 +2,8 @@
 
 **Note**: There is no published Intel XPU image yet, so you build one from
 [`Dockerfile.xpu`](https://github.com/areal-project/AReaL/blob/main/Dockerfile.xpu) as
-described below. The image supports the vLLM inference backend and the FSDP2 training
-engine.
+described below. Like the CUDA and ROCm images, it has a vLLM and an SGLang variant, and
+both variants support the FSDP2 training engine.
 
 ## Prerequisites
 
@@ -11,26 +11,27 @@ engine.
 
 The following hardware configurations have been tested:
 
-- **GPU**: 4x Intel Arc Pro B60 (24 GB) in one node
-- **GPU**: 2x Intel Arc Pro B70 (32 GB) in one node
+- **GPU**: 4x Intel Arc Pro B60 (24 GB) in one node (vLLM variant)
+- **GPU**: 2x Intel Arc Pro B70 (32 GB) in one node (vLLM and SGLang variants)
 
 ### Software Requirements
 
-`Dockerfile.xpu` builds on vLLM's official XPU image, `vllm/vllm-openai-xpu:v0.33.0`,
-and keeps its XPU builds of PyTorch, vLLM, Triton and oneCCL.
+Each variant of `Dockerfile.xpu` builds on the inference engine's official XPU image and
+keeps its XPU builds of PyTorch, the inference engine, Triton and oneCCL.
 
-| Component     | Version                                |
-| ------------- | -------------------------------------- |
-| Host OS (B60) | Ubuntu 25.10, kernel 6.17, `xe` driver |
-| Host OS (B70) | Ubuntu 24.04, kernel 6.8, `xe` driver  |
-| Docker        | 29.5.3 (B60), 29.1.3 (B70)             |
-| Base image    | `vllm/vllm-openai-xpu:v0.33.0`         |
-| Container OS  | Ubuntu 24.04                           |
-| PyTorch       | 2.14.0+xpu                             |
-| vLLM          | 0.33.0+xpu                             |
-| oneCCL        | 2022.1                                 |
-| Transformers  | 5.20.2                                 |
-| Ray           | 2.59.0                                 |
+| Component     | vLLM variant                           | SGLang variant                        |
+| ------------- | -------------------------------------- | ------------------------------------- |
+| Host OS (B60) | Ubuntu 25.10, kernel 6.17, `xe` driver | -                                     |
+| Host OS (B70) | Ubuntu 24.04, kernel 6.8, `xe` driver  | Ubuntu 24.04, kernel 6.8, `xe` driver |
+| Docker        | 29.5.3 (B60), 29.1.3 (B70)             | 29.1.3 (B70)                          |
+| Base image    | `vllm/vllm-openai-xpu:v0.33.0`         | `lmsysorg/sglang:v0.5.20-xpu`         |
+| Container OS  | Ubuntu 24.04                           | Ubuntu 24.04                          |
+| PyTorch       | 2.14.0+xpu                             | 2.13.0+xpu                            |
+| vLLM          | 0.33.0+xpu                             | -                                     |
+| SGLang        | -                                      | 0.5.20                                |
+| oneCCL        | 2022.1                                 | 2022.0                                |
+| Transformers  | 5.20.2                                 | 5.12.1                                |
+| Ray           | 2.59.0                                 | 2.55.1                                |
 
 **Note**: This tutorial does not cover the installation of the GPU driver. See the
 [Intel GPU driver documentation](https://dgpu-docs.intel.com/) for the driver.
@@ -38,21 +39,26 @@ and keeps its XPU builds of PyTorch, vLLM, Triton and oneCCL.
 ## Runtime Environment
 
 The pinned Python packages that the image adds to the base image are listed in
-[`requirements-xpu.txt`](https://github.com/areal-project/AReaL/blob/main/requirements-xpu.txt).
+[`requirements-xpu.txt`](https://github.com/areal-project/AReaL/blob/main/requirements-xpu.txt)
+for the vLLM variant and in
+[`requirements-xpu-sglang.txt`](https://github.com/areal-project/AReaL/blob/main/requirements-xpu-sglang.txt)
+for the SGLang variant.
 
 ### Build the Image
 
-Run the build from the root of the AReaL repository:
+Run the build from the root of the AReaL repository. The `VARIANT` build argument
+selects the inference engine, `vllm` by default:
 
 ```bash
 git clone https://github.com/areal-project/AReaL
 cd AReaL
 docker build -f Dockerfile.xpu -t areal-runtime:dev-xpu-vllm .
+docker build -f Dockerfile.xpu --build-arg VARIANT=sglang -t areal-runtime:dev-xpu-sglang .
 ```
 
 Nothing is compiled, so the build takes a few minutes after the base image is pulled. At
-the end, it checks that the XPU PyTorch was not replaced and that AReaL's vLLM server
-imports.
+the end, it checks that the XPU PyTorch was not replaced and that AReaL's vLLM server or
+SGLang engine imports.
 
 ### Create Container
 
@@ -66,6 +72,8 @@ docker run -it --name areal-xpu \
    areal-runtime:dev-xpu-vllm \
    /bin/bash
 ```
+
+For the SGLang variant, use `areal-runtime:dev-xpu-sglang` instead.
 
 - `--device=/dev/dri` exposes all GPUs to the container. To give the container only some
   of them, pass their `card*` and `renderD*` nodes one by one instead, for example
@@ -89,6 +97,8 @@ checkout, reinstall from it to override the bundled copy:
 
 ```bash
 cd /path/to/mount/AReaL
+# vLLM variant only; skip for SGLang. This modifies the checkout's project file.
+cp pyproject.vllm.toml pyproject.toml
 uv pip install --no-deps -e .
 ```
 
@@ -103,9 +113,10 @@ The Docker image is the validated installation path. For custom XPU environments
   both install the CUDA PyTorch from the lock file. Activate the environment and run
   `python` directly. If using `uv run`, activate the intended environment and use
   `uv run --active --no-sync` to select it without changing its packages.
-- `requirements-xpu.txt` is a dependency delta for the pinned base image, not a complete
-  standalone requirements file. Installing PyTorch and the vLLM XPU wheel alone does not
-  reproduce that environment; a standalone recipe is not yet validated.
+- `requirements-xpu.txt` and `requirements-xpu-sglang.txt` are dependency deltas for the
+  pinned base images, not complete standalone requirements files. Installing PyTorch and
+  the vLLM or SGLang XPU packages alone does not reproduce those environments; a
+  standalone recipe is not yet validated.
 - Put the environment's `lib` directory on `LD_LIBRARY_PATH`, as the base image does.
   oneCCL loads its plugins by file name, and without it XCCL initialization fails with
   `oneCCL could not be initialized! Could not load any plugin`.
@@ -125,13 +136,33 @@ The Docker image is the validated installation path. For custom XPU environments
 1. **Device visibility.** AReaL sets `ZE_AFFINITY_MASK` for each worker itself. If
    `ZE_AFFINITY_MASK` is already set in your shell or container, `unset` it before
    launching.
+1. **SGLang attention backend (SGLang variant).** Add `+sglang.attention_backend=null`
+   so that SGLang selects its XPU attention backend. The default, `fa3`, is
+   FlashAttention 3 for NVIDIA GPUs, and the SGLang server fails at startup with
+   `FlashAttention v3 Backend requires SM>=80 and SM<=90`.
+1. **Training attention (SGLang variant).** Add
+   `+actor.attn_impl=kernels-community/flash-attn2@v3`, and the same for `ref` when the
+   config has a reference model. The SGLang variant's Transformers loads
+   `flash_attention_2` from `kernels-community/flash-attn2` without a version, which has
+   no XPU build for PyTorch 2.13, and the trainer fails with
+   `Cannot find a build variant for this system in kernels-community/flash-attn2`.
+   Version 3 of the kernel has one.
+1. **SGLang memory pool (SGLang variant).** Set `sglang.mem_fraction_static=0.5`. With
+   the `0.8` of the example configs, the SGLang server ran out of GPU memory during the
+   first rollout on a 32 GB GPU and exited with
+   `level_zero backend failed with error: 40 (UR_RESULT_ERROR_OUT_OF_RESOURCES)`. AReaL
+   then keeps retrying the server instead of exiting, so stop the job if you see this
+   error.
 
 ## Limitations
 
-- The image includes neither SGLang nor Megatron-Core, Transformer Engine or
-  `torch_memory_saver`. Use `vllm:` for rollout and `fsdp:` for training. Features that
-  need `torch_memory_saver`, such as colocating rollout and training on the same GPUs,
-  are not available.
+- Each image includes one inference engine: use `vllm:` for rollout with the vLLM
+  variant and `sglang:` with the SGLang variant. Use `fsdp:` for training. Neither image
+  includes Megatron-Core or Transformer Engine.
+- The vLLM variant does not include `torch_memory_saver`, so features that need it, such
+  as colocating rollout and training on the same GPUs, are not available. The SGLang
+  variant's base image includes `torch_memory_saver`, but colocation has not been
+  validated on XPU.
 
 ## Run an Example
 
@@ -144,6 +175,25 @@ python3 examples/math/gsm8k_rl.py --config examples/math/gsm8k_grpo.yaml \
     scheduler.type=local cluster.n_gpus_per_node=4 \
     rollout.backend=vllm:d2p1t1 actor.backend=fsdp:d2p1t1 \
     "+rollout.agent.admin_api_key=${AREAL_ADMIN_API_KEY:?Set AREAL_ADMIN_API_KEY to a unique key}" \
+    actor.mb_spec.max_tokens_per_mb=4096 ref.mb_spec.max_tokens_per_mb=4096 \
+    +total_train_steps=3
+```
+
+With the SGLang variant, add the SGLang settings from
+[Required Settings](#xpu-required-settings). The following run was validated on a node
+with 2 GPUs (32 GB each), 1 for inference and 1 for training, with a smaller model and
+batch size:
+
+```bash
+python3 examples/math/gsm8k_rl.py --config examples/math/gsm8k_grpo.yaml \
+    scheduler.type=local cluster.n_gpus_per_node=2 \
+    rollout.backend=sglang:d1p1t1 actor.backend=fsdp:d1p1t1 \
+    actor.path=Qwen/Qwen3-0.6B \
+    "+rollout.agent.admin_api_key=${AREAL_ADMIN_API_KEY:?Set AREAL_ADMIN_API_KEY to a unique key}" \
+    +sglang.attention_backend=null sglang.mem_fraction_static=0.5 \
+    +actor.attn_impl=kernels-community/flash-attn2@v3 \
+    +ref.attn_impl=kernels-community/flash-attn2@v3 \
+    train_dataset.batch_size=64 valid_dataset.batch_size=64 \
     actor.mb_spec.max_tokens_per_mb=4096 ref.mb_spec.max_tokens_per_mb=4096 \
     +total_train_steps=3
 ```

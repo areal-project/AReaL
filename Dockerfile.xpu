@@ -1,27 +1,39 @@
-# Intel XPU counterpart of Dockerfile, vLLM inference backend only.
+# Intel XPU counterpart of Dockerfile. Supports vllm and sglang variants via the VARIANT
+# build argument.
 #
 # Usage:
-#   docker build -f Dockerfile.xpu -t areal-runtime:dev-xpu-vllm .
+#   docker build -f Dockerfile.xpu -t areal-runtime:dev-xpu-vllm .                            # default (vllm)
+#   docker build -f Dockerfile.xpu --build-arg VARIANT=sglang -t areal-runtime:dev-xpu-sglang .  # sglang variant
 #
-# Builds on vLLM's official XPU image and keeps its XPU builds of torch, vLLM, triton and
-# oneCCL: pyproject.vllm.toml pins a CUDA torch, so every package below is installed
-# --no-deps. Validated on 4 x Intel Arc Pro B60 (24 GB) and 2 x Intel Arc Pro B70 (32 GB).
+# Each variant builds on the inference engine's official XPU image and keeps its XPU builds
+# of torch, the engine, triton and oneCCL: pyproject.toml and pyproject.vllm.toml pin a CUDA
+# torch, so every package below is installed --no-deps.
 
-ARG BASE_IMAGE=vllm/vllm-openai-xpu:v0.33.0@sha256:be3a9aea234be64ffc2816ac561c597e0f0b1f44a61a7f4912780e4d77450086
-FROM ${BASE_IMAGE}
+ARG VARIANT=vllm
+ARG VLLM_BASE_IMAGE=vllm/vllm-openai-xpu:v0.33.0@sha256:be3a9aea234be64ffc2816ac561c597e0f0b1f44a61a7f4912780e4d77450086
+ARG SGLANG_BASE_IMAGE=lmsysorg/sglang:v0.5.20-xpu@sha256:e4e10d66de374e6e8cc88136e8dbfc3182787070df8a48e581fb007cc7a51c36
+
+# vLLM base: torch 2.14.0+xpu, vLLM 0.33.0+xpu, vllm-xpu-kernels, oneCCL 2022.1 and xpu-smi
+# in /opt/venv. It sets LD_LIBRARY_PATH=/opt/venv/lib so oneCCL finds its plugins
+# (libccl.so.1, libccl_legacy.so).
+FROM ${VLLM_BASE_IMAGE} AS vllm-base
+COPY requirements-xpu.txt /tmp/requirements-xpu.txt
+
+# SGLang base: torch 2.13.0+xpu, SGLang 0.5.20, sglang-kernel-xpu, triton-xpu,
+# torch_memory_saver and the oneAPI toolkit with oneCCL 2022.0, in /opt/venv.
+FROM ${SGLANG_BASE_IMAGE} AS sglang-base
+COPY requirements-xpu-sglang.txt /tmp/requirements-xpu.txt
+
+FROM ${VARIANT}-base AS runtime
+ARG VARIANT
 
 SHELL ["/bin/bash", "-o", "pipefail", "-c"]
-
-# The base image ships torch 2.14.0+xpu, vLLM 0.33.0+xpu, vllm-xpu-kernels, oneCCL 2022.1
-# and xpu-smi in /opt/venv, and sets LD_LIBRARY_PATH=/opt/venv/lib so oneCCL finds its
-# plugins (libccl.so.1, libccl_legacy.so).
 ENV VIRTUAL_ENV=/opt/venv
 
 ##############################################################
 # Python dependencies (pure-Python delta versus the base image)
 ##############################################################
 
-COPY requirements-xpu.txt /tmp/requirements-xpu.txt
 RUN uv pip install --no-deps --no-cache -r /tmp/requirements-xpu.txt \
     && rm /tmp/requirements-xpu.txt
 
@@ -30,13 +42,26 @@ RUN uv pip install --no-deps --no-cache -r /tmp/requirements-xpu.txt \
 ##############################################################
 
 COPY . /AReaL
-RUN uv pip install --no-deps --no-cache -e /AReaL
+# The vllm variant installs AReaL with pyproject.vllm.toml, so the installed package's
+# dependency metadata matches the image's torch and transformers.
+RUN if [ "$VARIANT" = "vllm" ]; then \
+      cp /AReaL/pyproject.vllm.toml /AReaL/pyproject.toml; \
+    fi \
+    && uv pip install --no-deps --no-cache -e /AReaL
 
-# Fail the build if the XPU torch was replaced or AReaL's vLLM server or XPU worker does
-# not import.
-RUN cd / && python -c "import torch, vllm, areal, kernels; \
-    import areal.engine.vllm_ext.areal_vllm_server, areal.engine.vllm_ext.xpu_worker; \
-    assert torch.version.xpu, torch.__version__; print('OK', torch.__version__, vllm.__version__)"
+# Fail the build if the XPU torch was replaced, or if AReaL's inference server or FSDP
+# training engine does not import.
+RUN cd / && if [ "$VARIANT" = "vllm" ]; then \
+      python -c "import torch, vllm, areal, kernels; \
+        import areal.engine.vllm_ext.areal_vllm_server, areal.engine.vllm_ext.xpu_worker; \
+        import areal.engine.fsdp_engine; \
+        assert torch.version.xpu, torch.__version__; print('OK', torch.__version__, vllm.__version__)"; \
+    else \
+      python -c "import torch, sglang, areal, kernels; \
+        import areal.engine.sglang_remote, sglang.srt.entrypoints.http_server; \
+        import areal.engine.fsdp_engine; \
+        assert torch.version.xpu, torch.__version__; print('OK', torch.__version__, sglang.__version__)"; \
+    fi
 
 WORKDIR /AReaL
 ENTRYPOINT []
