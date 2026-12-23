@@ -39,6 +39,7 @@ from examples.arena.arena_reward_mapping import (
     load_harness_mapping,
     load_reward_mapping,
 )
+from examples.arena.arena_stream import ArenaRolloutGroup, get_arena_stream_name
 from examples.arena.arena_types import ArenaRewardRefConfig, ArenaStreamConfig
 
 from areal.api.env_api import EpisodeOutcome, ProxyEndpoint
@@ -70,14 +71,6 @@ HARNESS_OUTCOME_METRIC_CODES = frozenset(
         "LLM_RESPONSE_TIMEOUT",
     }
 )
-
-
-def get_arena_stream_name(data: dict[str, Any] | None) -> str | None:
-    """Return the configured Arena stream name, falling back to its stream ID."""
-    if not data:
-        return None
-    name = data.get("arena_stream_name") or data.get("stream_id")
-    return str(name) if name else None
 
 
 _ARENA_SESSION_ID_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,199}$")
@@ -562,6 +555,8 @@ class ArenaBackend(ScopedRolloutWorkflow):
     """Launch an Arena online task and use its returned reward for RL."""
 
     name = "arena"
+    extra_dump_keys = ("arena_task_id", "arena_status")
+    rollout_group_cls = ArenaRolloutGroup
     training_kwargs = staticmethod(training_kwargs)
 
     _SYSTEM_FAILURE_STATUSES = ArenaOpenAPIClient.FAILED_TASK_STATUSES - {

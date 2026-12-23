@@ -88,7 +88,15 @@ class ConsumedMetrics:
                 if not key.endswith(suffix):
                     continue
                 scope = key.removesuffix(suffix)
-                if scope != "rollout" and not scope.startswith("rollout/stream/"):
+                # Only attempt scopes carry denominators. A nested reward
+                # (e.g. a domain score) is just an ordinary scalar.
+                if scope != "rollout" and not (
+                    scope.startswith("rollout/")
+                    and (
+                        f"{scope}/accepted" in metrics
+                        or f"{scope}/task_attempt/success" in metrics
+                    )
+                ):
                     continue
                 if metric in _DENOMINATORS:
                     result[f"{scope}/{_DENOMINATORS[metric]}"] = len(values)

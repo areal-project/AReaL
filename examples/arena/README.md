@@ -38,7 +38,8 @@ Successful episodes return the transformed reward. Model failures can contribute
 only with usable interactions and no proxy system error. Ambiguous receipts stay
 unscored unless the completed proxy session confirms a model failure. Infrastructure
 failures are excluded from training. Rollout dumps keep `arena_task_id`, `arena_status`
-and any `harness_outcome_code` under `metadata`. The provided recipes target v1.
+and any `harness_outcome_code` both at the top level and under `metadata`. The provided
+recipes target v1.
 
 Run the offline checks from the repository root with
 `python -m pytest examples/arena/tests tests/test_env_api.py`.

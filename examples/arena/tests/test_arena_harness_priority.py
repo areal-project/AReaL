@@ -157,7 +157,7 @@ async def test_dataset_and_rollout_config_harness_priority_is_consistent(
             assert outcome.status == "ok"
             assert outcome.reward == 0.5
             assert outcome.metadata["arena_task_id"] == "task"
-            assert row["rollout_stream"] == row["arena_stream_name"]
+            assert row["arena_stream_name"] == resolved[0].name
             await workflow.persist_episode_result(row, outcome.reward)
 
     assert [task["harness"] for task in launched] == [h for h, _ in expected]

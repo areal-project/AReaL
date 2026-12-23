@@ -127,7 +127,6 @@ def _resolve_arena_stream(
         row.update(
             {
                 "arena_stream_name": resolved.name,
-                "rollout_stream": resolved.name,
                 "reward_ref_key": reward_ref.key,
                 "reward_ref_version": reward_ref.version,
             }
