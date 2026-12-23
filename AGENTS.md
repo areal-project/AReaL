@@ -1,260 +1,96 @@
-<!-- Go-to brief for AI coding agents working on AReaL. -->
-
-# AGENTS.md -- AReaL Agent Operations Guide
-
-## Quick reference
-
-**Tech stack**: Python 3.12+ | PyTorch | FSDP2 / Megatron / Archon | SGLang / vLLM
-
-```bash
-# Environment
-uv sync --extra cuda            # CUDA + SGLang inference (default); for vLLM: cp pyproject.vllm.toml pyproject.toml && cp uv.vllm.lock uv.lock && uv sync --extra cuda
-uv sync --extra sandbox         # Daytona cloud sandbox backend (optional)
-source .venv/bin/activate        # activate venv BEFORE pre-commit or git commit if venv exists
-pre-commit install --install-hooks  # hooks: Ruff, clang-format, mdformat, nbstripout, conventional-commits
-pre-commit run --all-files       # lint + format everything
-
-# Tests
-uv run pytest tests/test_<topic>.py
-
-# CLI docs
-uv run python docs/generate_cli_docs.py
-
-# Docs build (canonical, release-aligned)
-./docs/build_all.sh
-# Do NOT use `jupyter-book build docs/en|docs/zh` directly for final preview/release,
-# because it skips AReaL-specific static setup and output packaging.
-```
-
-**Hard rules** -- never violate:
-
-- No wildcard imports (`from x import *`).
-- No hardcoded secrets, paths, or endpoints.
-- No skipping pre-commit hooks.
-- No guessing cluster configs or rebuilding CUDA/driver stacks.
-- Integration tests require multi-node hardware -- explain skips explicitly.
-
-**Always do**:
-
-- Read relevant files before modifying code.
-- Run `pre-commit run --all-files` before committing.
-- Follow existing code patterns in the same module.
-- Add tests for new functionality.
-- Ask for decisions and clarifications with short, structured options instead of broad
-  open-ended questions. Use the platform's native question/clarification tool if
-  available.
-
-**Ask first** before:
-
-- Modifying config structures in `areal/api/cli_args.py`.
-- Adding new dependencies.
-- Changing launcher or scheduler logic.
-- Deleting or renaming public APIs.
-
-When unsure, leave a `TODO(agent)` comment and note the constraint in your response.
-
-______________________________________________________________________
-
-## Repository map
-
-```
-areal/                     Core Python package
-|-- api/                   Config dataclasses, contracts, IO structs
-|-- dataset/               Stateful dataset loaders (GSM8K, Geometry3K, CLEVR, ...)
-|-- engine/                Training backends (FSDP2, Megatron) + inference adapters
-|-- experimental/          Prototype engines/workflows (Archon MoE engine)
-|-- infra/                 Launchers (Local/Ray/Slurm), schedulers, utilities
-|-- models/                Model adapters (Megatron-Core, Transformers, custom heads)
-|-- reward/                Built-in reward functions + math parsers
-|-- tests/                 Unit/integration test suites
-|-- trainer/               High-level orchestrators (PPOTrainer, SFTTrainer)
-|-- utils/                 Cross-cutting helpers (logging, data, checkpoints, RL ops)
-+-- workflow/              RolloutWorkflow implementations (RLVR, multi-turn, vision)
-
-docs/                      Jupyter Book docs (https://areal-project.github.io/AReaL/)
-examples/                  Training scripts and launcher recipes
-```
-
-______________________________________________________________________
-
-## Code style & patterns
-
-- **Composition over inheritance** -- keep hierarchies \<= 2 levels; prefer delegation.
-
-| Type             | Pattern         | Example                                   |
-| ---------------- | --------------- | ----------------------------------------- |
-| Config dataclass | `XxxConfig`     | `GRPOConfig`, `FSDPEngineConfig`          |
-| Engine class     | `XxxEngine`     | `FSDPEngine`, `ArchonEngine`              |
-| Workflow class   | `XxxWorkflow`   | `RLVRWorkflow`, `MultiTurnWorkflow`       |
-| Reward function  | `xxx_reward_fn` | `gsm8k_reward_fn`, `geometry3k_reward_fn` |
-
-**Logging**: `areal.utils.logging.getLogger(name)` with **PascalCase** names -- never
-`print` or `logging.__name__`. Per-rank format: `[{Component} Rank {N}]`. Register new
-loggers with color in `areal/utils/logging.py`.
-
-**Performance**:
-
-- No GPU-CPU sync in hot paths (`.item()`, `.tolist()`, `print(tensor)`).
-- Batch ops over Python loops on tensor elements.
-- Explicit `dtype`/`device`; `torch.Size` assertions for shape validation.
-
-**Typing & imports**: explicit type hints; reuse `areal/api/cli_args.py` dataclasses; no
-wildcard imports; heavy optional deps inside functions.
-
-**Async**: rollout workflows must stay non-blocking (`await` + `aiofiles`); no sync I/O
-in `arun_episode`.
-
-______________________________________________________________________
-
-## Domain experts & skills
-
-Fire the appropriate **expert subagent** or **load a skill** based on what you're
-working on. Experts are read-only consultants with deep domain knowledge; skills are
-step-by-step implementation guides.
-
-| Working on...                | Fire subagent      | Load skill          |
-| ---------------------------- | ------------------ | ------------------- |
-| FSDP engine code             | `fsdp-expert`      | --                  |
-| Archon engine / new model    | `archon-expert`    | `add-archon-model`  |
-| Megatron engine code         | `megatron-expert`  | --                  |
-| RL algorithms / PPO / GRPO   | `algorithm-expert` | --                  |
-| Launcher / scheduler / infra | `launcher-expert`  | `debug-distributed` |
-| New reward function          | --                 | `add-reward`        |
-| New dataset loader           | --                 | `add-dataset`       |
-| New rollout workflow         | --                 | `add-workflow`      |
-| Unit tests                   | --                 | `add-unit-tests`    |
-| Distributed debugging        | --                 | `debug-distributed` |
-
-**How to invoke experts and skills** (platform-specific):
-
-| Platform | Fire expert subagent                                                               | Load skill                                         |
-| -------- | ---------------------------------------------------------------------------------- | -------------------------------------------------- |
-| OpenCode | `task(subagent_type="<name>", load_skills=[], run_in_background=true, prompt="…")` | `skill(name="<name>")` or `load_skills=["<name>"]` |
-| Codex    | Invoke registered subagent by canonical name (see `.codex/config.toml`)            | Reference `.agents/skills/<name>/SKILL.md`         |
-
-**Harness layout**:
-
-| Component         | OpenCode                                | Codex                                                  |
-| ----------------- | --------------------------------------- | ------------------------------------------------------ |
-| Root instructions | `AGENTS.md`                             | `AGENTS.md`                                            |
-| Agent configs     | `.opencode/agents/*.md` (frontmatter)   | `.codex/config.toml` + `.codex/agents/*.toml` + `*.md` |
-| Skills            | `.opencode/skills/` + `.agents/skills/` | `.agents/skills/<name>/SKILL.md`                       |
-
-Directly executable workflows (both platforms): `add-workflow`, `review-pr`,
-`create-pr`, `translate-doc-zh`.
-
-______________________________________________________________________
-
-## Core concepts
-
-**Trainer** orchestrator (`areal/trainer/`, `PPOTrainer`, `SFTTrainer`): manages the
-training loop, dataset loading, and workflow execution. Entry point:
-`examples/math/gsm8k_rl.py`.
-
-**Rollout workflows** (`areal/workflow/`, `RolloutWorkflow.arun_episode`): define how
-episodes are generated. Use `add-workflow` skill for step-by-step guide.
-
-**Engines**: *Inference engines* handle async generation via `engine.agenerate()` and
-manage weight updates. *Training engines* consume rollout tensors, compute PPO/GRPO
-updates, and broadcast weight versions (FSDP2, Megatron, or Archon).
-
-**Weight versioning**: async workflows require version alignment via `WeightUpdateMeta`
-(`areal/api/engine_api.py`). Critical for correctness across distributed training.
-
-**Observability**: emit metrics via `stats_tracker.get()`, persist artifacts under
-`dump_dir`, checkpoint via `areal/utils/saver.py` / `recover.py`.
-
-**Launcher / scheduler**: training requires cluster setup (local / Ray / Slurm) via
-configs in `areal/infra/launcher/`. See `launcher-expert` for deployment guidance.
-
-______________________________________________________________________
-
-## API & config rules
-
-*Applies to: `areal/api/**`*
-
-- **Field ordering**: required -> common optional -> rare optional -> internal (`_`
-  prefix).
-- **Validation**: `__post_init__` with `ValueError` and clear message.
-- **Backward compat**: add fields with defaults; deprecate before removing; avoid type
-  changes.
-- **CLI**: use `Literal` for enum choices; all public configs need docstrings with
-  constraints.
-
-______________________________________________________________________
-
-## Distributed code rules
-
-*Applies to: `areal/engine/**`, `areal/experimental/**`*
-
-- Never create global process groups at module level; always pass `process_group`
-  explicitly.
-- `dist.get_rank(group)` not `dist.get_rank()` when group matters.
-- DeviceMesh dimensions must match `ArchonParallelDims`: `dp_shard`, `tp`, `cp`, `ep`,
-  `etp`.
-- All-reduce: all ranks must call. Broadcast: explicit `src`. Barrier: debugging only.
-
-| Issue         | Cause                            | Fix                       |
-| ------------- | -------------------------------- | ------------------------- |
-| Hang          | Mismatched collective calls      | All ranks call same op    |
-| Wrong results | Incorrect `ReduceOp`             | Check SUM vs MEAN         |
-| OOM           | Unsharded tensor on wrong device | Verify DTensor placements |
-
-Debug env vars: `TORCH_DISTRIBUTED_DEBUG=DETAIL`, `NCCL_DEBUG=INFO`,
-`CUDA_LAUNCH_BLOCKING=1`. See the `debug-distributed` skill for the full workflow.
-
-______________________________________________________________________
-
-## Testing rules
-
-*Applies to: `**/tests/**`, `test_*.py`*
-
-| Marker                                  | When                             |
-| --------------------------------------- | -------------------------------- |
-| `@pytest.mark.slow`                     | > 10s (excluded from default CI) |
-| `@pytest.mark.slow` + `@pytest.mark.ci` | Slow but must run in CI          |
-| `@pytest.mark.asyncio`                  | Async tests                      |
-
-- Naming: `test_<what>_<condition>_<expected>()` with Arrange/Act/Assert.
-- GPU: skip gracefully (`@pytest.mark.skipif(not CUDA_AVAILABLE, reason="...")`).
-- Distributed mocking: `torch.distributed.fake_pg`; don't mock FSDP/DTensor internals.
-- Assertions: `torch.testing.assert_close()` with explicit `rtol`/`atol`; prefer
-  `tmp_path`, `monkeypatch`.
-
-| Suite       | Command                       | GPU       |
-| ----------- | ----------------------------- | --------- |
-| Unit        | `pytest tests/test_*.py`      | No        |
-| GRPO        | `pytest tests/grpo/`          | Yes       |
-| FSDP        | `pytest tests/test_fsdp_*.py` | Yes       |
-| Distributed | `pytest tests/torchrun/`      | Multi-GPU |
-
-______________________________________________________________________
-
-## Collaboration & review
-
-- **Branches**: kebab-case (`feature/multi-turn-metrics`, `bugfix/fsdp-weight-sync`).
-- **Commits**: Conventional Commits (e.g., `feat:`, `fix:`, `docs:`, `gov:`), ~72 char
-  subject, imperative voice. Squash WIP before PR.
-- **Pre-merge**: full pre-commit stack; doc-only edits need at least `mdformat --check`.
-- **PRs**: tie to issue, highlight risk areas, list test commands executed, note skipped
-  suites with reasons.
-
-| Skill                | Purpose                                                |
-| -------------------- | ------------------------------------------------------ |
-| `create-pr`          | Rebase, squash, and create or update a PR              |
-| `commit-conventions` | Commit message conventions to load before `git commit` |
-| `review-pr`          | Dynamic PR review with targeted expert consultation    |
-| `translate-doc-zh`   | Translate English docs to Chinese                      |
-
-______________________________________________________________________
-
-## Reference material
-
-- **Docs portal**: <https://areal-project.github.io/AReaL/>
-- **Quickstart**: `docs/tutorial/quickstart.md`
-- **Architecture**: `docs/tutorial/gsm8k_grpo.md`
-- **Customization**: `docs/customization/*.md`
-- **Algorithms**: `docs/algorithms/*.md`
-- **Best practices**: `docs/best_practices/*.md`
-- **CLI reference**: `docs/cli_reference.md`
-- **Agent workflow**: `docs/customization/agent.md`
+# Working on AReaL
+
+Read the relevant implementation, callers and tests before editing. Match the local
+patterns and keep changes scoped. Check the active backend and whether the request uses
+V1 or V2 before applying a recipe.
+
+## Required safeguards
+
+- Preserve unrelated edits, staged files and untracked work. Check `git status --short`
+  first. Get authorization before discarding work, rewriting history, pushing or
+  publishing. Never force-push unconditionally.
+- Keep secrets, machine paths and deployment endpoints out of source and logs. Never
+  guess cluster settings or rebuild driver/CUDA stacks.
+- Ask before adding dependencies, deleting or renaming public APIs, breaking config
+  compatibility or changing launcher/scheduler semantics. Compatible additions with
+  defaults and fixes that restore documented behavior can proceed within scope.
+- Use explicit imports and type hints. No wildcard imports. Use
+  `areal.utils.logging.getLogger` with descriptive PascalCase names for application
+  logging. **Register a color for every new logger** in `areal/utils/logging.py` via
+  `LOGGER_COLORS_EXACT` or `LOGGER_PATTERNS`. Avoid `print` in library code.
+- Keep async rollouts non-blocking. Preserve token, mask, logprob, reward and policy
+  version alignment. Check the producer and consumer together. Keep device-to-host
+  synchronization out of hot paths.
+- All participating ranks must issue matching collectives in the same order on the
+  correct process group. Preserve weight version ordering across training and inference.
+- Test new behavior and regressions. Report test commands and results, and explain any
+  skipped tests.
+
+## Working tree and scoped rules
+
+Read each relevant guide before changing the corresponding area.
+
+| Area                                         | Start here                                                                                                           |
+| -------------------------------------------- | -------------------------------------------------------------------------------------------------------------------- |
+| API, dataclasses, CLI                        | [Config rules](.agents/rules/api-config.md), `areal/api/`                                                            |
+| Python implementation                        | [Code style](.agents/rules/code-style.md)                                                                            |
+| Engines, models, services and weight updates | [Distributed rules](.agents/rules/distributed.md)                                                                    |
+| Tests and hardware requirements              | [Testing rules](.agents/rules/testing.md), `tests/`                                                                  |
+| V1 training and rollouts                     | `areal/trainer/`, `areal/workflow/`, `areal/dataset/`, `areal/reward/`                                               |
+| V2                                           | `areal/v2/` for agent, inference and training services, data engineering, weight updates and CLI                     |
+| Backends and launch                          | [Training backends](.agents/references/training-backends.md), [launch and placement](.agents/references/launcher.md) |
+| Recipes and docs                             | `examples/`, [English quickstart](docs/en/tutorial/quickstart.md), [Chinese docs](docs/zh/intro.md)                  |
+
+## Development and verification
+
+- Check `requires-python` and backend constraints in `pyproject.toml` (SGLang) or
+  `pyproject.vllm.toml` (vLLM). Use the matching lockfile. See
+  [installation](docs/en/tutorial/installation.md) before changing environments. Avoid
+  overwriting tracked manifests to switch backends in a working tree.
+- Run checks with the target backend's configured Python interpreter. Plain `uv run` can
+  sync a vLLM environment to the default SGLang manifest. For a focused test run
+  `python -m pytest tests/test_adv_norm_config.py`. Use `verify-change` for test
+  selection.
+- Activate `.venv` if present before running pre-commit or committing.
+- **Before every commit**, read `commit-conventions` and run
+  `pre-commit run --all-files`. Resolve failures, review generated changes and rerun
+  until clean. Never skip hooks. Use Conventional Commits with an imperative subject.
+- For CLI changes run `python docs/generate_cli_docs.py`. Check Markdown with the
+  repository mdformat configuration. For a release-equivalent docs preview run
+  `./docs/build_all.sh` so assets and packaging are included.
+
+## Task guides and delegation
+
+Use the matching skill on demand. Paths are relative to the repository root. If
+discovery fails, follow the linked repository guide. Check signatures and defaults in
+the current code.
+
+- For extensions and tests use [add-workflow](.agents/skills/add-workflow/SKILL.md),
+  [add-reward](.agents/skills/add-reward/SKILL.md),
+  [add-dataset](.agents/skills/add-dataset/SKILL.md),
+  [add-algorithm](.agents/skills/add-algorithm/SKILL.md),
+  [add-archon-model](.agents/skills/add-archon-model/SKILL.md),
+  [add-unit-tests](.agents/skills/add-unit-tests/SKILL.md),
+  [verify-change](.agents/skills/verify-change/SKILL.md).
+- For diagnosis use [debug-rollout](.agents/skills/debug-rollout/SKILL.md),
+  [debug-training](.agents/skills/debug-training/SKILL.md),
+  [debug-oom](.agents/skills/debug-oom/SKILL.md),
+  [debug-distributed](.agents/skills/debug-distributed/SKILL.md).
+- For services and maintenance use
+  [v2-development](.agents/skills/v2-development/SKILL.md),
+  [modify-config](.agents/skills/modify-config/SKILL.md),
+  [upgrade-deps](.agents/skills/upgrade-deps/SKILL.md),
+  [translate-doc-zh](.agents/skills/translate-doc-zh/SKILL.md).
+- Use the [local review checklist](.agents/references/local-review.md) for uncommitted
+  or branch changes. Use [review-pr](.agents/skills/review-pr/SKILL.md) for a GitHub PR,
+  [commit-conventions](.agents/skills/commit-conventions/SKILL.md) before committing and
+  [create-pr](.agents/skills/create-pr/SKILL.md) for requested publication.
+
+For an independent audit of reward, advantage, policy version or loss semantics, consult
+[algorithm-expert](.agents/experts/algorithm-expert.md) when delegation is available and
+authorized. Otherwise use the guide locally. For other tasks use the relevant reference
+directly. When a second perspective is useful, a general subagent can follow the same
+guide on a scoped question.
+
+See the [harness guide](docs/en/reference/ai_assisted_dev.md) for platform adapters and
+maintenance checks.

@@ -16,14 +16,16 @@ Use this skill when the user asks to translate a document from `docs/en/` to `do
 ### Step 1: Validate the source path
 
 1. Confirm the file exists.
-1. Confirm it is under `docs/en/`.
+1. Resolve the source and confirm it is under `docs/en/`.
 1. Confirm it ends with `.md`.
 1. If any check fails, stop and ask the user for a valid `docs/en/...md` path.
 
 ### Step 2: Resolve the target path
 
 - Source: `docs/en/<path>.md`
-- Target: `docs/zh/<path>.md`
+- Target: `docs/zh/<path>.md`. Verify the resolved destination stays under `docs/zh/`.
+  For generated CLI reference pages, use `docs/generate_cli_docs.py` to regenerate both
+  languages.
 
 ### Step 3: Choose translation mode
 
@@ -37,7 +39,8 @@ Use this skill when the user asks to translate a document from `docs/en/` to `do
   Codex, Claude Code, OpenCode, Megatron, Archon, SGLang, vLLM, PyTorch, HuggingFace,
   and Transformers.
 - Do not translate file paths, code blocks, CLI flags, or literal configuration keys.
-- Preserve Markdown structure, tables, and fenced code blocks.
+- Preserve Markdown structure, tables, MyST labels and directives, link targets and
+  fenced code blocks.
 - Use concise, professional Chinese terminology.
 
 ## Error Handling

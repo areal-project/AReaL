@@ -1,63 +1,30 @@
-<!-- Template for per-package API checklists. Copy this file and fill in for each package. -->
-
-______________________________________________________________________
-
-package: <pip-package-name> github: \<org/repo> branch_template: "v${VERSION}"
+---
+package: example-package
+github: owner/repository
+branch_template: v${VERSION}
 upstream_paths:
+  - example/package/api.py
+---
 
-- path/to/relevant/file.py
-- path/to/relevant/module/
+# Package compatibility checklist
 
-______________________________________________________________________
+Replace all examples when adding a package. Omit the branch template when there is no
+reliable release tag. See [maintenance](../CHECKLIST_MAINTENANCE.md).
 
 ## Affected Files
 
-### Primary (engine layer — most likely to break)
-
-| File                    | Imports / Usage                   |
-| ----------------------- | --------------------------------- |
-| `areal/path/to/file.py` | `module.function`, `module.Class` |
-
-### Secondary (model / infra layer)
-
-| File                    | Imports / Usage   |
-| ----------------------- | ----------------- |
-| `areal/path/to/file.py` | `module.function` |
-
-### Tertiary (tests, config)
-
-| File                 | Imports / Usage   |
-| -------------------- | ----------------- |
-| `tests/test_file.py` | `module.function` |
-
-______________________________________________________________________
+Use the live import inventory. Name the engine, service and indirect consumers that
+require review, including protocol-only clients and test fixtures.
 
 ## API Usage Catalog
 
-For each function/class below, verify the call signature against the upstream source at
-the target version. Focus on: **missing new required parameters**, **removed old
-parameters**, **renamed parameters**, **changed return types**, **changed method
-signatures on returned objects**, and **moved/renamed modules**.
+### 1. Operation and upstream symbol
 
-### 1. `module.submodule.FunctionOrClass`
-
-**Source:** `upstream-repo/path/to/file.py`
-
-Called in `areal/path/to/file.py`:
-
-```python
-# Paste the actual call site code here
-FunctionOrClass(param1=..., param2=...)
-```
-
-**Check:** \[Describe what to verify — new params? renamed? return type change?\]
-
-### 2. ...
-
-______________________________________________________________________
+Identify the local file and enclosing function. Record which arguments, return values,
+side effects and failure behavior the caller depends on. Specify a focused regression
+check and its prerequisites.
 
 ## Version-Guarded Code
 
-<!-- List any AReaL code that has version-specific behavior for this package -->
-
-- `areal/path/to/file.py:LINE` — description of version guard and threshold
+Identify exact pins, feature probes and fallback paths. Describe the evidence needed to
+change them. Include tests for supported variants.
