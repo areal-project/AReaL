@@ -328,7 +328,11 @@ class AdvantagePipeline:
             assert overlong_penalty_factor is not None
             # The penalty updates its input in place. Keep the raw scores
             # available to reward normalization and actor diagnostics.
-            data["rewards"] = task_rewards.clone()
+            data["rewards"] = (
+                task_rewards.clone()
+                if task_rewards.is_floating_point() or task_rewards.is_complex()
+                else task_rewards.float()
+            )
             data = reward_overlong_penalty(
                 data,
                 overlong_tokens=overlong_tokens,

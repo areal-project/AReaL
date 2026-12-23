@@ -457,6 +457,24 @@ def test_default_pipeline_preserves_integer_outcome_rewards():
     )
 
 
+@pytest.mark.parametrize("max_new_tokens, penalty", [(6, 0.0), (5, 0.5), (4, 1.0)])
+def test_overlong_penalty_preserves_integer_task_rewards(max_new_tokens, penalty):
+    """Four generated tokens reach the penalty threshold, midpoint, or limit."""
+    actor = _actor(
+        max_new_tokens=max_new_tokens,
+        overlong_reward_penalty=True,
+        overlong_tokens=2,
+        overlong_penalty_factor=1.0,
+    )
+    actual = actor._compute_advantages(_batch(rewards=(1, 2)))
+    expected = actor._compute_advantages(_batch())
+
+    torch.testing.assert_close(actual["original_rewards"], torch.tensor([1, 2]))
+    torch.testing.assert_close(actual["rewards"], torch.tensor([1.0, 2.0]) - penalty)
+    for key in ("advantages", "returns"):
+        torch.testing.assert_close(actual[key], expected[key], rtol=0, atol=0)
+
+
 def test_shaped_references_require_complete_group_metadata():
     """Manually incomplete metadata cannot change distributed normalization paths."""
     meta = TrajBatchMeta(1, [2], [5])
