@@ -803,6 +803,26 @@ class OpenAIProxyWorkflow(RolloutWorkflow):
                 failure_disposition,
             )
 
+        # A backend can have a verified artifact even when a subsequent model
+        # request ran out of context. Only that backend can opt into keeping
+        # the score. Never suppress a concurrent failure or the overflow metric.
+        overflow_failure = proxy_client.context_overflow
+        if (
+            overflow_failure
+            and episode_outcome is not None
+            and episode_outcome.status == "ok"
+            and isinstance(rewards, float)
+            and agent_error is None
+            and not (invalid_tool_json or model_execution_timeout)
+            and proxy_client.interaction_count > 0
+        ):
+            preserve = await self._call_agent_hook(
+                "preserve_reward_on_context_overflow",
+                episode_outcome,
+                export_style=self.export_style,
+            )
+            overflow_failure = preserve is not True
+
         if self.group_recovery is not None:
             if agent_error is not None and failure_disposition != "model_failure_zero":
                 await self.group_recovery.handle_slot_failure(agent_error, data)
@@ -810,7 +830,7 @@ class OpenAIProxyWorkflow(RolloutWorkflow):
             if (
                 agent_error is None
                 and (episode_outcome is None or episode_outcome.status == "ok")
-                and not (proxy_client.context_overflow or invalid_tool_json)
+                and not (overflow_failure or invalid_tool_json)
             ):
                 await self._assign_rewards(proxy_client, rewards)
 
@@ -852,7 +872,7 @@ class OpenAIProxyWorkflow(RolloutWorkflow):
             raise agent_error
 
         recover_model_failure = (
-            proxy_client.context_overflow
+            overflow_failure
             or invalid_tool_json
             or failure_disposition == "model_failure_zero"
             or (episode_outcome is not None and episode_outcome.status == "model_error")
@@ -897,7 +917,7 @@ class OpenAIProxyWorkflow(RolloutWorkflow):
             )
         else:
             stats_tracker.get(workflow_context.stat_scope()).scalar(
-                context_overflow=0.0,
+                context_overflow=float(proxy_client.context_overflow),
                 invalid_tool_json=0.0,
                 proxy_system_error=float(proxy_client.system_error),
             )
