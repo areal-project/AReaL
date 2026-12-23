@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING
 import torch
 import torch.nn.functional as F
 from torch import nn
+from torch.utils._python_dispatch import _disable_current_modes
 
 if TYPE_CHECKING:
     from areal.experimental.models.archon.qwen3_5.model.args import Qwen3_5ModelArgs
@@ -288,15 +289,19 @@ class GatedDeltaNet(nn.Module):
             "fla.ops.gated_delta_rule.chunk_gated_delta_rule is required. "
             "Install: pip install flash-linear-attention"
         )
-        core_attn_out, _ = chunk_gated_delta_rule(
-            query,
-            key,
-            value,
-            g=g,
-            beta=beta,
-            use_qk_l2norm_in_kernel=True,
-            cu_seqlens=cu_seqlens,
-        )
+        # fla caches the chunk indices of its last call, so it can run different
+        # ops in forward and in recompute. Op-level SAC replays saved outputs by
+        # call order, so keep fla's ops out of its count.
+        with _disable_current_modes():
+            core_attn_out, _ = chunk_gated_delta_rule(
+                query,
+                key,
+                value,
+                g=g,
+                beta=beta,
+                use_qk_l2norm_in_kernel=True,
+                cu_seqlens=cu_seqlens,
+            )
 
         # 7. Per-head gated norm.
         core_attn_out = core_attn_out.reshape(-1, self.head_v_dim)
