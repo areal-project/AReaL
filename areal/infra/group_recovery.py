@@ -4,6 +4,8 @@
 import asyncio
 import errno
 import json
+import logging
+import random
 import time
 from abc import ABC, abstractmethod
 from collections.abc import Awaitable, Callable
@@ -70,13 +72,21 @@ T = TypeVar("T")
 
 def retry_stale_recovery_io(operation: Callable[[], T]) -> T:
     """Reopen an atomically replaced file after a transient shared-FS ESTALE."""
-    for delay in (0.02, 0.04, 0.08):
+    # Each call reopens the path. Keep retrying beyond a short metadata
+    # cache window without synchronizing all rollout workers on the same file.
+    delay = 0.02
+    for attempt in range(20):
         try:
             return operation()
         except OSError as exc:
             if exc.errno != errno.ESTALE:
                 raise
-            time.sleep(delay)
+            if attempt == 3:
+                logging.getLogger(__name__).warning(
+                    "Recovery file still stale after four attempts, retrying"
+                )
+            time.sleep(random.SystemRandom().uniform(0.75, 1.0) * delay)
+            delay = min(delay * 2, 1.0)
     return operation()
 
 

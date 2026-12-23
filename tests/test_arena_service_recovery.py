@@ -25,17 +25,36 @@ def test_arena_recovery_reads_replaced_state_after_stale_handle(tmp_path, monkey
     recovery.publish(2, 3.0)
     real_read = Path.read_text
     stale_attempts = 0
+    monkeypatch.setattr("areal.infra.group_recovery.time.sleep", Mock())
 
     def read(path, *args, **kwargs):
         nonlocal stale_attempts
-        if path == tmp_path / "state" and stale_attempts < 2:
+        if path == tmp_path / "state" and stale_attempts < 8:
             stale_attempts += 1
+            if stale_attempts == 4:
+                recovery.publish(3, 0.0)
             raise OSError(errno.ESTALE, "stale recovery file")
         return real_read(path, *args, **kwargs)
 
     monkeypatch.setattr(Path, "read_text", read)
-    assert recovery.state()[:2] == (2, 3.0)
-    assert stale_attempts == 2
+    assert recovery.state()[:2] == (3, 0.0)
+    assert stale_attempts == 8
+
+
+def test_arena_recovery_bounds_persistent_stale_handle(tmp_path, monkeypatch):
+    recovery = ArenaRecovery(tmp_path, Mock())
+    read = Mock(side_effect=OSError(errno.ESTALE, "stale recovery file"))
+    sleep = Mock()
+    monkeypatch.setattr(Path, "read_text", read)
+    monkeypatch.setattr("areal.infra.group_recovery.time.sleep", sleep)
+    with pytest.raises(OSError) as raised:
+        recovery.state()
+    assert raised.value.errno == errno.ESTALE
+    assert read.call_count == 21
+    delays = [call.args[0] for call in sleep.call_args_list]
+    assert len(delays) == 20
+    assert max(delays) <= 1.0
+    assert 11 < sum(delays) < 16
 
 
 def test_arena_recovery_preserves_nontransient_io_error(tmp_path, monkeypatch):
