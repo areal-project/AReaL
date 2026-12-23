@@ -1696,27 +1696,23 @@ class FSDPEngine(TrainEngine):
     def _init_weight_update_from_distributed(self, meta: WeightUpdateMeta):
         assert meta.type == "xccl"
         gen_pp_size = meta.gen_allocation.parallel.pp_size if meta.gen_allocation else 1
+        gen_backend = meta.gen_allocation.backend if meta.gen_allocation else None
 
         # NOTE: Processes launched with torchrun will set the following env var
         # to True, which blocks creating another TCP store for weight update.
         os.environ["TORCHELASTIC_USE_AGENT_STORE"] = str(False)
 
-        if gen_pp_size > 1:
-            # When the inference side uses PP > 1, we MUST create per-PP-rank
-            # NCCL groups (one per PP stage).  sglang's PP scheduler event loop
-            # processes requests at PP rank 0 BEFORE forwarding them to PP
-            # rank 1.  If a single NCCL group spans all PP ranks, the TCP
-            # rendezvous at PP rank 0 blocks forever because PP rank 1 never
-            # receives the init request -> deadlock.  Per-PP-rank groups avoid
-            # this: each group only requires the trainer + one PP stage's TP
-            # workers, so the rendezvous can complete within one PP stage.
+        if gen_backend == "sglang" and gen_pp_size > 1:
+            # SGLang processes the init request at each PP stage before forwarding
+            # it to the next. A flat group would wait for stages that have not
+            # received the request yet.
             self.logger.info(
                 f"gen_pp_size={gen_pp_size} > 1: creating per-PP-rank "
                 f"weight update groups to avoid PP event-loop deadlock."
             )
             self._init_per_pp_weight_update_groups(meta, gen_pp_size)
         else:
-            # PP == 1: single group spanning all inference workers.
+            # vLLM at any PP size and SGLang PP = 1 join one flat group.
             group_name = "update_weight_group"
             self.weight_update_group_names = [group_name]
 

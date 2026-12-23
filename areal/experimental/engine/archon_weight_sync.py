@@ -110,7 +110,7 @@ def _init_single_weight_update_group(
     meta: WeightUpdateMeta,
     engine: ArchonEngine,
 ) -> None:
-    """Original single-group initialization path (gen_pp_size == 1)."""
+    """Create one group per training head spanning all inference workers."""
     state.master_addr = gethostip()
     state.master_port = find_free_ports(1)[0]
 
@@ -273,10 +273,9 @@ def update_weights_from_distributed(
 ) -> None:
     """Update weights by broadcasting from training engine to inference engine.
 
-    When the inference side uses pipeline parallelism (gen_pp_size > 1), each
-    training PP-stage head broadcasts only its own stage's parameters via its
-    own ``update_weight_group_{pp_rank}`` group (Megatron-style). Otherwise
-    uses the original single-group path.
+    For SGLang PP > 1, each training head broadcasts to its matching inference
+    stage. For vLLM at any PP size and SGLang PP = 1, each head broadcasts to
+    all inference workers through the flat group created at initialization.
     """
     assert engine.rollout_engine is not None
 
@@ -286,7 +285,8 @@ def update_weights_from_distributed(
     dist.barrier(group=engine.cpu_group)
 
     gen_pp_size = meta.gen_allocation.parallel.pp_size if meta.gen_allocation else 1
-    if gen_pp_size > 1:
+    gen_backend = meta.gen_allocation.backend if meta.gen_allocation else None
+    if gen_backend == "sglang" and gen_pp_size > 1:
         logger.debug(
             f"[ArchonWeightSync] update_weights: per-PP-stage mode, "
             f"train_pp_rank={engine.pipeline_parallel_rank}, "
