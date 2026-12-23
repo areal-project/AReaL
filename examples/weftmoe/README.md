@@ -15,13 +15,16 @@ tokenizer.
   CUDA runtime headers from different toolkits can break compilation. The reference BF16
   run used Python 3.12, PyTorch 2.13.0+cu130, Triton 3.7.1, Megatron-Core 0.19.0, SGLang
   0.5.20 and FLA 0.4.2. This branch pins AWEX 0.9.0.
-- Install the [WeftMoE #23](https://github.com/yulangz/WeftMoE/pull/23) merge commit
-  (revision `c9bd995eca84781b62b92837c0ef39f25131691a`) on all workers. Follow the
-  [B300 build instructions](https://github.com/yulangz/WeftMoE/blob/c9bd995eca84781b62b92837c0ef39f25131691a/docs/blackwell.md).
-  The JIT requires CUDA 13 NVCC, a C++20 host compiler, the matching CUTLASS submodule
-  and writable caches. Leave `WEFTMOE_TENSOR_EXTENSION` unset for JIT. Backends that
-  load a fixed extension validate it on the worker. Only set it to a matching binary
-  visible to all workers.
+- Install the [WeftMoE #24](https://github.com/yulangz/WeftMoE/pull/24) merge commit
+  (revision `768b8a006fc67e28e0b0c04dca52342fe6b9fe30`) on all workers. Follow the
+  [B300 build instructions](https://github.com/yulangz/WeftMoE/blob/768b8a006fc67e28e0b0c04dca52342fe6b9fe30/docs/blackwell.md).
+  This revision fixes FP8 training on SM103 when each Ray worker sees one GPU and
+  WeftMoE selects NCCL symmetric memory. It uses an expert-group collective to order
+  peer reads without calling the unsupported NCCL symmetric-memory handle barrier. The
+  JIT requires CUDA 13 NVCC, a C++20 host compiler, the matching CUTLASS submodule and
+  writable caches. Leave `WEFTMOE_TENSOR_EXTENSION` unset for JIT. Backends that load a
+  fixed extension validate it on the worker. Only set it to a matching binary visible to
+  all workers.
 - Use a Ray node with the same Python environment and access to the dataset, checkpoint
   and experiment directory. For a prestarted Ray instance, set the worker environment
   before startup. Check the workers' open-file limits for 512 concurrent completions.
@@ -128,7 +131,7 @@ room for input-length checks on resubmission. It does not increase the total tok
 budget.
 
 For
-[Hopper](https://github.com/yulangz/WeftMoE/blob/c9bd995eca84781b62b92837c0ef39f25131691a/docs/usage.md),
+[Hopper](https://github.com/yulangz/WeftMoE/blob/768b8a006fc67e28e0b0c04dca52342fe6b9fe30/docs/usage.md),
 select compatible attention kernels and the appropriate WeftMoE build. Earlier Hopper
 adapter tests used PyTorch 2.9.1+cu129 and SGLang 0.5.10.post1. A 122B run requires the
 matching checkpoint and expert dimensions. Never reuse a fixed 35B extension for 122B.
@@ -162,13 +165,15 @@ test used the v1 AWEX writer with a local metadata stand-in and identity name ma
 The test reader emitted a CUDA IPC warning at shutdown. Explicitly releasing its views
 before exit removed the warning in a separate IPC check.
 
-The two-layer test did not launch SGLang. A separate BF16 launch with the full 35B model
-and `total_train_steps=2` reached SGLang proxy initialization. It was stopped before the
-first confirmed training update. The full FP8 run did not start. Both modes still need
-end-to-end verification of SGLang suspend, weight transfer, resume and generation with
-updated weights.
+The two-layer test did not launch SGLang. In a separate full Qwen3.5-35B-A3B run on
+eight B300 GPUs, AReaL `6b4ba212b` completed two BF16 steps with the previous WeftMoE
+pin. FP8 needed a local synchronization fix on that revision. Both successful runs
+showed SGLang receiving and resuming at versions 1 and 2, generation after version 1,
+and a rollout finalization timeout during shutdown. Training stopped after the second
+update, so there was no generation check for version 2. See the
+[PR validation results](https://github.com/areal-project/AReaL/pull/1891) for results by
+revision.
 
 CPU checks cover the launcher, configuration, dataset, sampling request and AWEX logic.
-An earlier BF16 integration completed multiple updates on eight B300 GPUs. Full
-three-epoch training, reward quality and distributed checkpoint round trips remain
+Full three-epoch training, reward quality and distributed checkpoint round trips remain
 unverified.
