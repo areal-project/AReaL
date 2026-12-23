@@ -1,8 +1,6 @@
 # Install this file on main. Benchmark policy and jobs live on ascend.
 name: Ascend nightly
 on:
-  schedule:
-    - cron: '0 4 * * *'
   workflow_dispatch:
 
 jobs:

@@ -22,7 +22,9 @@ def _is_sensitive_key(key: object) -> bool:
             "token",
         }
         or "api_key" in normalized
-        or normalized.endswith(("_password", "_secret", "_token", "_credential"))
+        or normalized.endswith(
+            ("_password", "_secret", "_token", "_credential", "_yaml_b64")
+        )
         or "private_key" in normalized
     )
 

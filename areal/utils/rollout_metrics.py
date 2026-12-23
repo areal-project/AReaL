@@ -28,6 +28,17 @@ def _is_quality_metric(key: str) -> bool:
     )
 
 
+def capture_counter(key: str, value: float = 1.0) -> None:
+    """Sum a workflow-defined count over consumed tasks, including rejections.
+
+    Carry the reduction with the metric so the controller need not import the
+    workflow or register its metric names. Outside a capture there is no batch.
+    """
+    metrics = _CAPTURE.get()
+    if metrics is not None and _is_quality_metric(key):
+        metrics.setdefault(f"{key}__sum", []).append(value)
+
+
 def capture_scalar(key: str, value: float) -> bool:
     metrics = _CAPTURE.get()
     # Operational and proxy PRM metrics retain their wall-clock export window.
@@ -75,7 +86,9 @@ class ConsumedMetrics:
             metrics, self._metrics = self._metrics, {}
         result = {}
         for key, values in metrics.items():
-            if values:
+            if key.endswith("__sum"):
+                result[key.removesuffix("__sum")] = sum(values)
+            elif values:
                 result[key] = sum(values) / len(values)
                 result[f"{key}__count"] = len(values)
         # StatsLogger hides internal __count companions. Publish denominators
@@ -86,7 +99,7 @@ class ConsumedMetrics:
                 if not key.endswith(suffix):
                     continue
                 scope = key.removesuffix(suffix)
-                if scope != "rollout":
+                if scope != "rollout" and not scope.startswith("rollout/stream/"):
                     continue
                 if metric in _DENOMINATORS:
                     result[f"{scope}/{_DENOMINATORS[metric]}"] = len(values)

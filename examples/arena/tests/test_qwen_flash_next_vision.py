@@ -18,7 +18,7 @@ from examples.arena.qwen38_flash_next.train_rl import (
     select_evaluation_rows,
     validate_evaluation_only,
 )
-from tests import test_qwen_flash_next_training
+from examples.arena.tests import test_qwen_flash_next_training
 
 from areal.engine.megatron_utils.qwen4_exp_mrope import (
     install_qwen4_exp_visual_token_mask,

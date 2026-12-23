@@ -1,9 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Training entrypoint for Arena Stream RL workflows.
-
-TODO(agent): Adapt ArenaStreamAgentWorkflow and ArenaStreamDataset to AReaL's
-upcoming standard environment protocol once finalized on ``main``.
-"""
+"""Training entrypoint for Arena Stream RL workflows."""
 
 import sys
 import warnings
@@ -30,6 +26,7 @@ from examples.arena.arena_reward_mapping import (
 )
 from examples.arena.arena_stream import ArenaStreamDataset
 from examples.arena.utils import ArenaPPOConfig, ArenaRewardRefConfig, ArenaStreamConfig
+from examples.swe.efficiency import efficiency_agent_kwargs
 
 from areal.api.cli_args import load_expr_config
 from areal.utils import logging
@@ -130,6 +127,7 @@ def _resolve_arena_stream(
         row.update(
             {
                 "arena_stream_name": resolved.name,
+                "rollout_stream": resolved.name,
                 "reward_ref_key": reward_ref.key,
                 "reward_ref_version": reward_ref.version,
             }
@@ -194,7 +192,7 @@ def get_arena_dataset(econfig) -> tuple[Dataset, str]:
 def wrap_arena_training_dataset(
     dataset: Dataset, streams: list[ArenaStreamConfig], config: ArenaPPOConfig
 ) -> Dataset | ArenaStreamDataset:
-    """Wrap Arena training dataset (TODO(agent): adapt to new sampling protocol)."""
+    """Enable per-stream replacement draws on the v1 single controller."""
     if len(streams) > 1 and config.rollout._version == "v1" and is_single_controller():
         return ArenaStreamDataset(dataset, stream_key="arena_stream_name")
     if len(streams) > 1:
@@ -221,7 +219,7 @@ def main(args):
     econfig.arena_streams = resolved_streams
     econfig.arena_streams_yaml_b64 = ""
     econfig.arena_streams_file = ""
-    workflow = "examples.arena.arena_agent.ArenaStreamAgentWorkflow"
+    workflow = config.workflow
 
     econfig_dict = asdict(econfig)
     workflow_kwargs = dict(
@@ -233,6 +231,7 @@ def main(args):
             max_completion_tokens=config.gconfig.max_new_tokens,
         ),
         timeout=econfig.timeout,
+        **efficiency_agent_kwargs(config.actor),
         experiment_name=f"{config.experiment_name}-{config.trial_name}",
     )
 

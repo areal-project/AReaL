@@ -17,13 +17,15 @@ from contextvars import ContextVar
 from dataclasses import dataclass
 from numbers import Real
 from pathlib import Path
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 from urllib.parse import urlparse
 
 import httpx
 
 from examples.arena.arena_client import (
     ArenaAPIError,
+    ArenaConfigurationError,
+    ArenaNotFound,
     ArenaOpenAPIClient,
     ArenaTaskFailedError,
     ArenaTaskResult,
@@ -31,6 +33,7 @@ from examples.arena.arena_client import (
     infer_llm_protocol_from_harness,
 )
 from examples.arena.arena_config import load_arena_stream_configs
+from examples.arena.arena_recovery import training_kwargs
 from examples.arena.arena_reward_breakdown import arena_reward_metrics
 from examples.arena.arena_reward_mapping import (
     load_harness_mapping,
@@ -38,11 +41,17 @@ from examples.arena.arena_reward_mapping import (
 )
 from examples.arena.arena_types import ArenaRewardRefConfig, ArenaStreamConfig
 
+from areal.api.env_api import EpisodeOutcome, ProxyEndpoint
 from areal.experimental.openai.tool_call_parser import InvalidToolCallError
 from areal.infra import workflow_context
+from areal.infra.group_recovery import ScopedRolloutWorkflow
 from areal.utils import logging, stats_tracker
 from areal.utils.dynamic_import import import_from_string
 from areal.utils.errors import ModelExecutionTimeoutError
+from areal.utils.rollout_metrics import capture_counter
+
+if TYPE_CHECKING:
+    from areal.experimental.openai.types import InteractionWithTokenLogpReward
 
 logger = logging.getLogger("ArenaStreamAgent")
 
@@ -126,7 +135,12 @@ _PROXY_INVALID_TOOL_JSON_SHA256 = hashlib.sha256(
 
 
 def _record_arena_metrics(**metrics: float) -> None:
-    stats_tracker.get(workflow_context.stat_scope()).scalar(**metrics)
+    tracker = stats_tracker.get(workflow_context.stat_scope())
+    # Operational counters are reported on the wall clock, even for prefetched jobs.
+    if metrics and all(key.startswith("arena/") for key in metrics):
+        tracker.scalar(capture=False, **metrics)
+    else:
+        tracker.scalar(**metrics)
 
 
 def _record_arena_domain_reward(reward: float, arena_task_type: str) -> None:
@@ -293,6 +307,7 @@ class _WorkerSessionGatewayRegistry:
             return
 
         model_name = entry.target[1]
+        missing_error = None
         try:
             exists = await asyncio.wait_for(
                 entry.client.llm_proxy_exists_async(
@@ -302,9 +317,16 @@ class _WorkerSessionGatewayRegistry:
                 ),
                 timeout=entry.registration_timeout,
             )
+        except ArenaNotFound as exc:
+            # Restore the worker-owned route for its other users. This caller
+            # still receives the original exhausted 404 after restoration.
+            missing_error = exc
+            exists = False
         except asyncio.CancelledError:
             raise
         except Exception:
+            if getattr(entry.client, "group_recovery_enabled", False) is True:
+                raise
             # The probe is advisory unless Arena explicitly confirms a 404.
             # Throttle failures too, otherwise task concurrency can become a
             # control-plane request storm during an Arena outage.
@@ -379,6 +401,9 @@ class _WorkerSessionGatewayRegistry:
             model_name,
             key[1],
         )
+
+        if missing_error is not None:
+            raise missing_error
 
     async def _probe_while_active(
         self,
@@ -537,8 +562,11 @@ class _ArenaTaskWaitTimeout(TimeoutError):
         )
 
 
-class ArenaStreamAgentWorkflow:
+class ArenaBackend(ScopedRolloutWorkflow):
     """Launch an Arena online task and use its returned reward for RL."""
+
+    name = "arena"
+    training_kwargs = staticmethod(training_kwargs)
 
     _SYSTEM_FAILURE_STATUSES = ArenaOpenAPIClient.FAILED_TASK_STATUSES - {
         "HARNESS_FAILED",
@@ -552,11 +580,14 @@ class ArenaStreamAgentWorkflow:
         gen_args: dict[str, Any] | None = None,
         timeout: float = 3600.0,
         reject_terminal_task_failures: bool = False,
+        recovery_directory: str | None = None,
         experiment_name: str = "",
+        export_reward_validation_mask: bool = False,
     ) -> None:
         self.econfig = econfig or {}
         self.gen_args = gen_args or {}
         self.experiment_name = experiment_name
+        self.export_reward_validation_mask = export_reward_validation_mask
         self.reject_terminal_task_failures = reject_terminal_task_failures
         self.timeout = float(self.econfig.get("timeout", timeout))
         self.registration_timeout = float(
@@ -645,7 +676,21 @@ class ArenaStreamAgentWorkflow:
             timeout=self.timeout,
             poll_interval=float(self.econfig.get("arena_poll_interval", 5.0)),
             request_retries=int(self.econfig.get("arena_request_retries", 3)),
+            group_recovery_enabled=bool(recovery_directory),
         )
+
+        self.group_recovery = None
+        if recovery_directory:
+            from examples.arena.arena_recovery import ArenaRecovery
+
+            self.group_recovery = ArenaRecovery(
+                recovery_directory,
+                self.client,
+                stream_ids={
+                    name: stream.stream_id
+                    for name, stream in self.stream_configs.items()
+                },
+            )
 
     def record_group_metrics(
         self,
@@ -1081,6 +1126,75 @@ class ArenaStreamAgentWorkflow:
                     or receipt["collection"].get("status") != "OK"
                 )
             )
+        )
+
+    @classmethod
+    def _is_core_execution_timeout(cls, raw: Any) -> bool:
+        """Identify the runner's agent process deadline, not a provider timeout."""
+        if not isinstance(raw, dict):
+            return False
+        outcome = raw.get("outcome")
+        harness = raw.get("harness")
+        if not isinstance(outcome, dict) or not isinstance(harness, dict):
+            return False
+        return (
+            cls._gameagent_outcome_code(raw) == "AGENT_RUN_TIMEOUT"
+            and outcome.get("class") == "agent"
+            and outcome.get("source") == "runner_deadline"
+            and outcome.get("details") == {"reason": "process_deadline"}
+            and harness.get("phase") == "agent"
+            and harness.get("result_status") == "ERROR"
+            and type(harness.get("exit_code")) is int
+            and harness["exit_code"] == 1
+            and harness.get("summary")
+            == "GAMEAGENT_OUTCOME_CODE=AGENT_RUN_TIMEOUT GAMEAGENT_OUTCOME_CLASS=agent"
+            and raw.get("failure") is None
+        )
+
+    @classmethod
+    def _is_core_execution_timeout_failure(cls, raw: Any, receipt: Any) -> bool:
+        """Bind a trainable deadline to the native process termination receipt.
+
+        A killed runner can leave its final turn in progress. The proxy owns the
+        completed interactions and independently vetoes service errors before
+        exporting that prefix with zero reward.
+        """
+        if not cls._is_core_execution_timeout(raw) or not isinstance(receipt, dict):
+            return False
+        native_raw = receipt.get("raw")
+        turns = receipt.get("turn_statuses")
+        errors = receipt.get("error")
+        delivery = receipt.get("delivery")
+        if (
+            receipt.get("implementation") != "rust-core-runtime"
+            or receipt.get("status") != "ERROR"
+            or type(receipt.get("exit_code")) is not int
+            or receipt["exit_code"] not in (-9, -15)
+            or receipt.get("summary") != raw["harness"]["summary"]
+            or cls._has_harness_receipt_system_failure(receipt)
+            or not isinstance(turns, list)
+            or not turns
+            or turns[-1] != "inProgress"
+            or any(turn != "completed" for turn in turns[:-1])
+            or not isinstance(errors, list)
+            or len(errors) != len(turns)
+            or any(error is not None for error in errors)
+            or (
+                delivery is not None
+                and (
+                    not isinstance(delivery, dict)
+                    or delivery.get("status") != "incomplete"
+                )
+            )
+            or not isinstance(native_raw, dict)
+            or not isinstance(native_raw.get("outcome"), dict)
+            or cls._gameagent_outcome_code(native_raw) != "AGENT_RUN_TIMEOUT"
+            or cls._has_harness_receipt_system_failure(native_raw)
+        ):
+            return False
+        return all(
+            native_raw["outcome"].get(field) == raw["outcome"].get(field)
+            for field in ("code", "class", "source", "details")
         )
 
     @staticmethod
@@ -1626,11 +1740,19 @@ class ArenaStreamAgentWorkflow:
             result_format == "gameagent"
             and result is not None
             and result.score == 0.0
-            and cls._is_core_agent_zero_failure(
-                raw,
-                error.harness_result,
-                invalid_tool_json=invalid_tool_json,
-                model_execution_timeout=model_execution_timeout,
+            and (
+                (
+                    result.status == "HARNESS_FAILED"
+                    and cls._is_core_execution_timeout_failure(
+                        raw, error.harness_result
+                    )
+                )
+                or cls._is_core_agent_zero_failure(
+                    raw,
+                    error.harness_result,
+                    invalid_tool_json=invalid_tool_json,
+                    model_execution_timeout=model_execution_timeout,
+                )
             )
         ):
             return True
@@ -1719,6 +1841,15 @@ class ArenaStreamAgentWorkflow:
             error.status in {"HARNESS_FAILED", "NO_OUTPUT", "TIMEOUT"}
             and disposition == "unknown_failure_reject"
         )
+
+    def augment_exported_interactions(
+        self, interactions: dict[str, InteractionWithTokenLogpReward]
+    ) -> None:
+        """Expose row validity when the training recipe selects binary shaping."""
+        if self.export_reward_validation_mask:
+            from examples.swe.efficiency import add_reward_validation_mask
+
+            add_reward_validation_mask(interactions)
 
     def get_episode_reward_for_export(
         self,
@@ -1942,7 +2073,51 @@ class ArenaStreamAgentWorkflow:
                     model_name,
                 )
 
-    async def run(
+    async def aclose(self) -> None:
+        """Release local registrations. Worker-owned registrations outlive a prompt."""
+        await asyncio.to_thread(self._local_session_gateway_registry.close)
+
+    async def run_episode(
+        self, task: dict[str, Any], proxy: ProxyEndpoint
+    ) -> EpisodeOutcome:
+        """Execute one Stream row, preserving terminal receipts for proxy adjudication."""
+        try:
+            reward = await self._run(
+                task,
+                base_url=proxy.base_url,
+                api_key=proxy.api_key,
+                session_id=proxy.session_id,
+                http_client=proxy.http_client,
+                proxy_gateway_api_key=proxy.gateway_api_key,
+                proxy_session_token=proxy.session_token,
+                worker_runtime=proxy.worker_runtime,
+            )
+        except ArenaConfigurationError:
+            # Keep configuration errors fatal for the trainer's recovery policy.
+            raise
+        except ArenaTaskFailedError as exc:
+            if exc.result is not None:
+                self._task_result.set(exc.result)
+            metadata = self.get_episode_metadata()
+            metadata.update(arena_task_id=exc.task_id, arena_status=exc.status)
+            if exc.status == "HARNESS_FAILED":
+                return _HarnessFailure(exc, metadata)
+            return EpisodeOutcome(
+                status="env_error", reason=exc.status, metadata=metadata
+            )
+        except (ArenaAPIError, httpx.RequestError, TimeoutError) as exc:
+            if self.group_recovery is not None:
+                # The recovery policy needs the original route and status for
+                # service probes, including result-route 404s.
+                raise
+            return EpisodeOutcome(
+                status="env_error",
+                reason=type(exc).__name__,
+                metadata=self.get_episode_metadata(),
+            )
+        return EpisodeOutcome(reward=reward, metadata=self.get_episode_metadata())
+
+    async def _run(
         self,
         data: dict[str, Any],
         **extra_kwargs: Any,
@@ -2013,10 +2188,17 @@ class ArenaStreamAgentWorkflow:
                 failure_reason == "empty_completion"
             )
         stream_name = get_arena_stream_name(data) or self.default_stream_name
+        scope = workflow_context.stat_scope()
+        scopes = [scope]
         if stream_name:
+            scopes.append(f"{scope}/stream/{stream_name}")
             metrics.update(
                 {f"stream/{stream_name}/{key}": value for key, value in metrics.items()}
             )
+        for prefix in scopes:
+            capture_counter(f"{prefix}/task_attempt_count")
+            if status in terminal_statuses:
+                capture_counter(f"{prefix}/task_result_count")
         _record_arena_metrics(**metrics)
 
     async def _run_task(
@@ -2039,13 +2221,13 @@ class ArenaStreamAgentWorkflow:
         ) or extra_kwargs.get("http_client")
 
         if not stream_id:
-            raise ValueError("stream_id is required for ArenaStreamAgentWorkflow")
+            raise ValueError("stream_id is required for ArenaBackend")
         if not data_id:
-            raise ValueError("data_id is required for ArenaStreamAgentWorkflow")
+            raise ValueError("data_id is required for ArenaBackend")
         if not proxy_base_url:
-            raise ValueError("base_url is required for ArenaStreamAgentWorkflow")
+            raise ValueError("base_url is required for ArenaBackend")
         if not proxy_api_key:
-            raise ValueError("api_key is required for ArenaStreamAgentWorkflow")
+            raise ValueError("api_key is required for ArenaBackend")
         if self.llm_route_mode in {"direct", "session_gateway"} and not (
             proxy_session_id and _ARENA_SESSION_ID_PATTERN.fullmatch(proxy_session_id)
         ):
@@ -2303,6 +2485,7 @@ class ArenaStreamAgentWorkflow:
                         or self._is_core_proxy_model_failure(
                             exc.result.raw, ModelExecutionTimeoutError.code
                         )
+                        or self._is_core_execution_timeout(exc.result.raw)
                     ):
                         try:
                             exc.harness_result = (
@@ -2586,13 +2769,13 @@ class ArenaStreamAgentWorkflow:
             )
             actual = stream.get("default_reward_ref")
             if not isinstance(actual, dict):
-                raise ArenaAPIError(
+                raise ArenaConfigurationError(
                     f"Arena Stream {stream_config.name!r} has no default_reward_ref"
                 )
             actual_key = actual.get("key")
             actual_version = actual.get("version")
             if (actual_key, actual_version) != (expected.key, expected.version):
-                raise ArenaAPIError(
+                raise ArenaConfigurationError(
                     f"Arena Stream {stream_config.name!r} reward_ref drifted before "
                     f"launch: expected {expected.key}@{expected.version}, got "
                     f"{actual_key}@{actual_version}"
@@ -2760,3 +2943,48 @@ class ArenaStreamAgentWorkflow:
         if stream_config.reward_threshold is not None:
             return reward >= stream_config.reward_threshold
         return reward > 0.0
+
+
+class _HarnessFailure(EpisodeOutcome):
+    """A receipt can need corroboration from the proxy after end_session."""
+
+    __slots__ = ("_error",)
+
+    def __init__(self, error: ArenaTaskFailedError, metadata: dict[str, str]) -> None:
+        self._error = error
+        model_error = ArenaBackend._is_model_attributed_harness_failure(error)
+        super().__init__(
+            status="model_error" if model_error else "env_error",
+            reason=metadata.get("harness_failure_reason", error.status),
+            metadata=metadata,
+        )
+
+    def resolve_proxy_status(
+        self,
+        *,
+        context_overflow: bool,
+        invalid_tool_json: bool,
+        model_execution_timeout: bool,
+        interaction_count: int,
+    ) -> EpisodeOutcome:
+        disposition = ArenaBackend.classify_proxy_failure(
+            self._error,
+            context_overflow=context_overflow,
+            invalid_tool_json=invalid_tool_json,
+            model_execution_timeout=model_execution_timeout,
+            interaction_count=interaction_count,
+        )
+        return EpisodeOutcome(
+            status="model_error"
+            if disposition == "model_failure_zero"
+            else "env_error",
+            reason=self.reason,
+            metadata=self.metadata,
+        )
+
+
+class ArenaStreamAgentWorkflow(ArenaBackend):
+    """Compatibility adapter for callers using the legacy scalar agent API."""
+
+    async def run(self, data: dict[str, Any], **extra_kwargs: Any) -> float:
+        return await self._run(data, **extra_kwargs)

@@ -7,6 +7,7 @@ def test_redact_sensitive_config_redacts_nested_credentials_only():
     """Credentials should be removed without hiding token-count configuration."""
     config = {
         "admin_api_key": "admin-secret",
+        "tasks_yaml_b64": "opaque",
         "service": {"access_token": "service-secret"},
         "workers": [{"password": "worker-secret", "max_tokens": 131072}],
         "tokenizer_path": "/models/tokenizer",
@@ -16,6 +17,7 @@ def test_redact_sensitive_config_redacts_nested_credentials_only():
 
     assert redacted == {
         "admin_api_key": REDACTED_VALUE,
+        "tasks_yaml_b64": REDACTED_VALUE,
         "service": {"access_token": REDACTED_VALUE},
         "workers": [{"password": REDACTED_VALUE, "max_tokens": 131072}],
         "tokenizer_path": "/models/tokenizer",

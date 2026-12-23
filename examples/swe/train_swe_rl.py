@@ -9,6 +9,7 @@ from typing import Any
 
 from datasets import Dataset
 
+from examples.swe.efficiency import efficiency_agent_kwargs
 from examples.swe.utils import SWEPPOConfig
 
 from areal.api.cli_args import load_expr_config
@@ -159,6 +160,13 @@ def main(args):
 
     config, _ = load_expr_config(args, SWEPPOConfig)
     econfig = config.econfig
+    if econfig.dataset_source != "jsonl":
+        raise ValueError(
+            f"Unsupported econfig.dataset_source: {econfig.dataset_source!r}"
+        )
+    efficiency_kwargs = efficiency_agent_kwargs(
+        config.actor, include_episode_reward=True
+    )
 
     # When using Ray scheduler, ensure SWEAgent deps are on all nodes
     if config.scheduler.type == "ray":
@@ -201,6 +209,7 @@ def main(args):
             max_completion_tokens=config.gconfig.max_new_tokens,
         ),
         timeout=econfig.timeout,
+        **efficiency_kwargs,
     )
 
     # Eval workflow with lower temperature for deterministic evaluation

@@ -1,13 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 
-from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
 
 from examples.arena import train_arena_rl as train_swe_rl
 from examples.arena.arena_stream import ArenaStreamDataset
-from examples.arena.utils import ArenaStreamConfig, SWEEnvConfig
+from examples.arena.utils import ArenaPPOConfig, ArenaStreamConfig, SWEEnvConfig
 
 import areal
 
@@ -28,17 +27,10 @@ def test_arena_entrypoint_enables_compensation_only_for_supported_training(
         ArenaStreamConfig(name=str(i), stream_id=str(i)) for i in range(stream_count)
     ]
     rows = [{"arena_stream_name": stream.name} for stream in streams]
-    config = SimpleNamespace(
-        econfig=SWEEnvConfig(dataset_source="arena"),
-        scheduler=SimpleNamespace(type="local"),
-        rollout=SimpleNamespace(_version=version),
-        train_dataset=SimpleNamespace(batch_size=2),
-        gconfig=SimpleNamespace(
-            temperature=1.0, top_p=1.0, top_k=-1, max_new_tokens=32
-        ),
-        experiment_name="test",
-        trial_name="stream",
-    )
+    config = ArenaPPOConfig()
+    config.rollout._version = version
+    config.train_dataset.batch_size = 2
+    config.econfig = SWEEnvConfig(dataset_source="arena")
     trainer = MagicMock()
     monkeypatch.setitem(areal.__dict__, "PPOTrainer", trainer)
     monkeypatch.setattr(train_swe_rl, "load_expr_config", lambda *args: (config, None))
@@ -51,6 +43,14 @@ def test_arena_entrypoint_enables_compensation_only_for_supported_training(
 
     train_swe_rl.main([])
 
+    selected = trainer.return_value.__enter__.return_value.train.call_args.kwargs[
+        "workflow"
+    ]
+    assert selected == (
+        "examples.arena.arena_agent.ArenaBackend"
+        if version == "v1"
+        else "examples.arena.arena_agent.ArenaStreamAgentWorkflow"
+    )
     datasets = trainer.call_args.kwargs
     assert isinstance(datasets["train_dataset"], ArenaStreamDataset) == enabled
     assert datasets["valid_dataset"] is rows
@@ -118,14 +118,15 @@ def test_arena_qwen_recipe_uses_stream_feedback_with_filter_disabled(
 
         def train(self, **kwargs):
             assert kwargs["dynamic_filter_fn"] is None
+            assert kwargs["workflow"].endswith(".ArenaBackend") == (version == "v1")
             if enabled:
                 loader = create_dataloader(self.dataset, 0, 1, config.train_dataset)
                 assert isinstance(loader, ArenaStreamDataLoader)
-                failed = loader.next_arena_rollout(1)
-                loader.complete_arena_rollout(1, False)
-                replacement = loader.next_arena_rollout(2)
+                failed = loader.next_rollout(1)
+                loader.complete_rollout(1, False)
+                replacement = loader.next_rollout(2)
                 assert replacement["arena_stream_name"] == failed["arena_stream_name"]
-                loader.complete_arena_rollout(2, True)
+                loader.complete_rollout(2, True)
                 assert not any(loader.state_dict()["debt"].values())
 
     monkeypatch.setattr(areal, "PPOTrainer", CaptureTrainer)
@@ -187,17 +188,14 @@ def test_arena_equal_qwen_stream_sampling_preserves_all_rows_and_source_replacem
     seen = set()
     counts = Counter()
     for task_id in range(24):
-        row = loader.next_arena_rollout(task_id)
+        row = loader.next_rollout(task_id)
         seen.add(row["data_id"])
         counts[row["arena_stream_name"]] += 1
-        loader.complete_arena_rollout(task_id, True)
+        loader.complete_rollout(task_id, True)
     assert counts == {"a": 8, "b": 8, "c": 8}
     assert seen == {row["data_id"] for row in rows}
-    failed = loader.next_arena_rollout(24)
-    loader.complete_arena_rollout(24, False)
-    assert (
-        loader.next_arena_rollout(25)["arena_stream_name"]
-        == failed["arena_stream_name"]
-    )
-    loader.complete_arena_rollout(25, True)
+    failed = loader.next_rollout(24)
+    loader.complete_rollout(24, False)
+    assert loader.next_rollout(25)["arena_stream_name"] == failed["arena_stream_name"]
+    loader.complete_rollout(25, True)
     assert not any(loader.state_dict()["debt"].values())

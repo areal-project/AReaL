@@ -52,6 +52,7 @@ from areal.infra.utils.launcher import (
 )
 from areal.infra.utils.ray import get_placement_group_master_ip_and_port
 from areal.utils import name_resolve, names
+from areal.utils.environ import envs
 from areal.utils.offload import get_tms_env_vars
 from areal.utils.recover import check_if_recover
 
@@ -797,15 +798,17 @@ def ray_main(config, run_id: int = 0):
             env_vars = []
             for i in range(n_tasks):
                 env_vars.append(
-                    dict(
-                        AREAL_SGLANG_MULTI_NODE_RANK=str(i % task_group_size),
-                        AREAL_SGLANG_MULTI_NODE_MASTER_ADDR=master_addrs[
+                    {
+                        envs.AREAL_SGLANG_MULTI_NODE_RANK.name: str(
+                            i % task_group_size
+                        ),
+                        envs.AREAL_SGLANG_MULTI_NODE_MASTER_ADDR.name: master_addrs[
                             i // task_group_size
                         ],
-                        AREAL_SGLANG_MULTI_NODE_MASTER_PORT=str(
+                        envs.AREAL_SGLANG_MULTI_NODE_MASTER_PORT.name: str(
                             master_ports[i // task_group_size]
                         ),
-                    )
+                    }
                 )
 
             return env_vars
@@ -948,9 +951,7 @@ def ray_main(config, run_id: int = 0):
                 )
             return env_vars
 
-        _env_vars = dict(
-            AREAL_LLM_SERVER_ADDRS=",".join(llm_addrs),
-        )
+        _env_vars = {envs.AREAL_LLM_SERVER_ADDRS.name: ",".join(llm_addrs)}
         if allocation_mode.gen_backend == "sglang":
             # Required by NCCL weight update group.
             _env_vars["NCCL_CUMEM_ENABLE"] = "0"
@@ -987,7 +988,7 @@ def ray_main(config, run_id: int = 0):
                 **actor_spec.env_vars,
                 **_env_vars,
                 **tms_env_vars,
-                "AREAL_SPMD_MODE": "1",
+                envs.AREAL_SPMD_MODE.name: "1",
             },
             env_hook=partial(torch_env_hook, n_trainer_processes),
         )

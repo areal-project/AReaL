@@ -8,15 +8,16 @@ import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
 
+from examples.arena.arena_agent import get_arena_stream_name
 from tests.test_workflow_executor_filtering import _executor, _TrajectoryWorkflow
 
 from areal.infra.rpc.serialization import deserialize_value, serialize_value
 from areal.infra.workflow_executor import _RolloutTaskInput
 from areal.trainer.ppo.actor import PPOActor
-from areal.trainer.ppo.stats import log_arena_stream_training_counts
+from areal.trainer.ppo.stats import log_stream_training_counts
 from areal.utils import stats_tracker
 from areal.utils.data import RolloutGroup, TrajBatchMeta, concat_batch, split_batch
-from areal.utils.rollout_metrics import ConsumedMetrics, get_arena_stream_name
+from areal.utils.rollout_metrics import ConsumedMetrics
 
 
 @pytest.fixture(autouse=True)
@@ -33,7 +34,7 @@ def _trajectory(stream="a", counts=(2, 1)):
         "input_ids": torch.ones((rows, 4), dtype=torch.long),
         "attention_mask": torch.ones((rows, 4), dtype=torch.bool),
         "loss_mask": torch.tensor([False, True, True, False]).repeat(rows, 1),
-        "rollout_group": RolloutGroup(counts, arena_stream_name=stream),
+        "rollout_group": RolloutGroup(counts, stream_name=stream),
     }
 
 
@@ -71,20 +72,20 @@ async def test_filter_counts_only_explicit_rejections_and_consumed_results():
         result = await executor._create_workflow_task(
             _RolloutTaskInput(
                 task_id=index,
-                data={"arena_stream_name": stream},
+                data={"rollout_stream": stream},
                 workflow=_TrajectoryWorkflow(traj),
                 should_accept_fn=predicate,
             )
         )()
         consumed.consume(result)
         if result.trajectory is not None:
-            assert result.trajectory["rollout_group"].arena_stream_name == stream
+            assert result.trajectory["rollout_group"].stream_name == stream
 
     # An accepted prefetched result has not yet entered the consumer's window.
     await executor._create_workflow_task(
         _RolloutTaskInput(
             task_id=99,
-            data={"arena_stream_name": "pending"},
+            data={"rollout_stream": "pending"},
             workflow=_TrajectoryWorkflow(_trajectory()),
         )
     )()
@@ -108,9 +109,7 @@ def test_arena_stream_metadata_survives_rpc_concat_and_split(stream):
     batched, meta = concat_batch([trajectory])
     assert "rollout_group" not in batched
     restored = split_batch(batched, meta)
-    assert restored[0]["rollout_group"] == RolloutGroup(
-        (2, 1), arena_stream_name=stream
-    )
+    assert restored[0]["rollout_group"] == RolloutGroup((2, 1), stream_name=stream)
 
 
 @pytest.mark.asyncio
@@ -126,7 +125,7 @@ async def test_accuracy_predicate_rejections_reach_arena_stream_counts(correct_c
     result = await executor._create_workflow_task(
         _RolloutTaskInput(
             task_id=1,
-            data={"arena_stream_name": "swe"},
+            data={"rollout_stream": "swe"},
             workflow=_TrajectoryWorkflow(trajectory),
             should_accept_fn=filter_by_accuracy,
         )
@@ -208,9 +207,9 @@ def _arena_stream_counts_worker(rank, init_method):
     )
     try:
         # Both DP ranks have a; only rank 0 has b. Keys must still synchronize.
-        groups = [RolloutGroup((2, 1), arena_stream_name="a")]
+        groups = [RolloutGroup((2, 1), stream_name="a")]
         if rank == 0:
-            groups.append(RolloutGroup((2,), arena_stream_name="b"))
+            groups.append(RolloutGroup((2,), stream_name="b"))
         meta = TrajBatchMeta(
             len(groups), [sum(g.row_counts) for g in groups], [4] * len(groups), groups
         )
@@ -218,7 +217,7 @@ def _arena_stream_counts_worker(rank, init_method):
             sum(meta.traj_group_sizes), 1
         )
         with stats_tracker.scope("ppo_actor"):
-            log_arena_stream_training_counts(meta, loss_mask)
+            log_stream_training_counts(meta, loss_mask)
         stats = stats_tracker.export_all(reduce_group=dist.group.WORLD)
         assert stats["ppo_actor/stream/a/n_groups"] == 2
         assert stats["ppo_actor/stream/a/n_seqs"] == 6
@@ -263,7 +262,7 @@ def test_stream_counts_sum_to_global_ppo_denominators():
             n_tokens=infer_token_denominator(batched, mask),
             n_valid_tokens=mask.bool(),
         )
-        log_arena_stream_training_counts(meta, mask)
+        log_stream_training_counts(meta, mask)
     stats = stats_tracker.export_all()
     for name in ("n_groups", "n_seqs", "n_tokens", "n_valid_tokens"):
         assert (

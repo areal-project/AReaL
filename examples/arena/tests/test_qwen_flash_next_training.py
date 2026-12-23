@@ -361,11 +361,17 @@ def packed_forward(monkeypatch):
     for name, module in (
         ("megatron", ModuleType("megatron")),
         ("megatron.core", core),
+        (
+            "megatron.core.transformer.multi_token_prediction",
+            SimpleNamespace(
+                roll_tensor=Mock(side_effect=AssertionError("Unexpected MTP roll"))
+            ),
+        ),
         ("megatron.core.packed_seq_params", metadata),
     ):
         monkeypatch.setitem(sys.modules, name, module)
     path = (
-        Path(__file__).resolve().parents[1]
+        Path(__file__).resolve().parents[3]
         / "areal/engine/megatron_utils/packed_context_parallel.py"
     )
     spec = importlib.util.spec_from_file_location("_test_packed_inputs", path)
@@ -722,6 +728,7 @@ def test_cp_causal_convolution_preserves_remote_input_gradients(tmp_path):
 
 @pytest.mark.parametrize("device", ["cpu", "meta", "cuda"])
 def test_bridge_live_sync_stages_cpu_exports_after_draining_bucket(monkeypatch, device):
+    pytest.importorskip("mbridge")
     from areal.engine.megatron_engine import MegatronEngine
 
     if device == "cuda" and not torch.cuda.is_available():
@@ -783,6 +790,7 @@ def test_bridge_live_sync_stages_cpu_exports_after_draining_bucket(monkeypatch, 
 
 
 def test_bridge_live_sync_non_sender_does_not_stage_exports(monkeypatch):
+    pytest.importorskip("mbridge")
     from areal.engine.megatron_engine import MegatronEngine
 
     engine = MegatronEngine.__new__(MegatronEngine)
@@ -807,6 +815,7 @@ def test_bridge_live_sync_non_sender_does_not_stage_exports(monkeypatch):
 
 
 def test_mcore_bridge_rejects_unsupported_mtp_before_model_construction():
+    pytest.importorskip("mbridge")
     from areal.engine.megatron_engine import MegatronEngine
 
     engine = MegatronEngine.__new__(MegatronEngine)
@@ -814,3 +823,20 @@ def test_mcore_bridge_rejects_unsupported_mtp_before_model_construction():
     engine.mcore_config = SimpleNamespace(enable_mtp_training=True)
     with pytest.raises(NotImplementedError, match="MCore 0.19 MTP supervision"):
         engine._build_hf_mcore_bridge()
+
+
+def test_recipe_uses_automatic_model_dispatch_and_preserves_group_filter():
+    import yaml
+
+    config = yaml.safe_load(
+        (
+            Path(__file__).parents[3]
+            / "examples/arena/qwen38_flash_next/swe_mm_rl.yaml"
+        ).read_text()
+    )
+    commands = config["rollout"]["scheduling_spec"][0]["additional_bash_cmds"]
+    assert not any(
+        "patch_sglang" in command or "sglang_mm_executor" in command
+        for command in commands
+    )
+    assert config["should_accept_fn"] == "examples.swe.filter_function.filter_function"

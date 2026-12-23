@@ -6,6 +6,7 @@ import functools
 import os
 import time
 from collections.abc import Callable
+from contextlib import ExitStack
 from copy import deepcopy
 from typing import TYPE_CHECKING, Any, cast
 
@@ -49,6 +50,7 @@ from areal.infra import (
 from areal.infra.data_service import DataController
 from areal.infra.data_service.controller.config import DataServiceConfig
 from areal.infra.data_service.rdataset import RDataset
+from areal.infra.group_recovery import enter_workflow_scope
 from areal.infra.utils.concurrent import call_maybe_async
 from areal.infra.workflow_executor import (
     MAX_CONSECUTIVE_EMPTY_ROLLOUT_ROUNDS,
@@ -69,6 +71,7 @@ from areal.utils.evaluator import Evaluator
 from areal.utils.hf_utils import load_hf_processor_and_tokenizer
 from areal.utils.perf_tracer import Category
 from areal.utils.recover import RecoverHandler
+from areal.utils.rollout_timeperf import RolloutTraceObserver
 from areal.utils.saver import Saver
 from areal.utils.stats_logger import StatsLogger
 from areal.v2.inference_service.controller.controller import (
@@ -89,6 +92,13 @@ if TYPE_CHECKING:
     from areal.trainer.ppo.critic import PPOCriticController
 
 logger = logging.getLogger("RLTrainer")
+
+
+def _requires_reference_model(config: PPOConfig) -> bool:
+    """Return whether training needs to construct and score a reference model."""
+    return config.ref is not None and (
+        config.actor.kl_ctl > 0 or config.actor.uses_explicit_kl_loss()
+    )
 
 
 def _collect_trainable_rollout_batch(
@@ -204,6 +214,7 @@ class PPOTrainer:
         train_dataset: Dataset | None = None,
         valid_dataset: Dataset | None = None,
     ):
+        self._workflow_scopes = ExitStack()
         try:
             self._init_impl(config, train_dataset, valid_dataset)
         except Exception:
@@ -269,7 +280,7 @@ class PPOTrainer:
         requires_ref = (
             self.mopd_execution_plan.requires_ref
             if self.mopd_execution_plan is not None
-            else config.actor.kl_ctl > 0 and config.ref is not None
+            else _requires_reference_model(config)
         )
         self._should_offload_critic = bool(
             requires_critic and config.critic is not None and config.critic.offload
@@ -910,6 +921,19 @@ class PPOTrainer:
             raise ValueError(f"Total epochs must be positive: {total_epochs}")
         steps_per_epoch = len(self.train_dataloader)
         max_steps = total_epochs * steps_per_epoch
+        if is_v1_rollout and config.scheduler.type == "ray" and is_single_controller():
+            workflow_kwargs = enter_workflow_scope(
+                self._workflow_scopes,
+                workflow,
+                config.cluster.fileroot,
+                workflow_kwargs,
+            )
+            eval_workflow_kwargs = enter_workflow_scope(
+                self._workflow_scopes,
+                eval_workflow,
+                config.cluster.fileroot,
+                eval_workflow_kwargs,
+            )
         workflow_kwargs = self._maybe_inject_r3_workflow_kwargs(
             workflow, workflow_kwargs
         )
@@ -930,6 +954,28 @@ class PPOTrainer:
                 )
         elif self._requires_proxy_workflow(workflow):
             self._ensure_proxy_started()
+
+        trace_config = (
+            config.rollout.agent.rollout_trace
+            if config.rollout.agent is not None
+            else None
+        )
+        if (
+            is_v1_rollout
+            and isinstance(self.rollout, RolloutController)
+            and self.rollout.proxy_addrs
+            and trace_config is not None
+            and trace_config.enabled
+        ):
+            self._rollout_trace_observer = RolloutTraceObserver(
+                self.rollout.proxy_addrs,
+                config.rollout.agent.admin_api_key
+                if config.rollout.agent is not None
+                else "",
+                logger,
+                use_sglang_server_timing=config.rollout.backend.startswith("sglang:"),
+            )
+            self._rollout_trace_observer.start()
 
         if self.recover_info is None and self._evaluate_before_train(
             eval_workflow=eval_workflow,
@@ -952,6 +998,8 @@ class PPOTrainer:
 
             if self._should_offload_rollout:
                 self._onload_rollout()
+            rollout_started_at = time.time()
+            trace_observer = getattr(self, "_rollout_trace_observer", None)
             with (
                 stats_tracker.record_timing("rollout"),
                 perf_tracer.trace_scope(
@@ -988,6 +1036,12 @@ class PPOTrainer:
                     dynamic_bs=config.dynamic_bs,
                     min_batch_size=min_consumer_batch_size,
                 )
+            rollout_ended_at = time.time()
+            if trace_observer is not None:
+                tracker = stats_tracker.get()
+                with tracker.lock:
+                    rollout_seconds = tracker.stats["timeperf/rollout"][-1]
+                trace_observer.request_poll()
             if self._should_offload_rollout:
                 self._offload_rollout()
             elif self._is_v1_awex_colocate(self.config):
@@ -1340,6 +1394,28 @@ class PPOTrainer:
                 category=Category.INSTR,
                 args={"global_step": global_step},
             ):
+                if trace_observer is not None:
+                    try:
+                        target_gen = trace_observer.request_poll()
+                        trace_observer.wait_for_poll(target_gen, timeout=0.5)
+                        attributed = trace_observer.attribute_step(
+                            rollout_started_at, rollout_ended_at, rollout_seconds
+                        )
+                    except Exception:
+                        logger.exception("Rollout trace attribution failed")
+                        attributed = {
+                            name: rollout_seconds if name == "other" else 0.0
+                            for name in trace_observer.PHASES
+                        }
+                    stats_tracker.get().scalar(
+                        **{
+                            f"timeperf/rollout/{phase}": seconds
+                            for phase, seconds in attributed.items()
+                            if phase != "generate_pending"
+                            or trace_observer.use_sglang_server_timing
+                        }
+                    )
+                    trace_observer.prune_completed(rollout_ended_at)
                 self._export_stats_then_restore_awex_rollout(
                     epoch=epoch,
                     epoch_step=step,
@@ -1411,6 +1487,9 @@ class PPOTrainer:
         # P87: must tolerate a partially-constructed trainer (called from
         # __init__'s failure path), and one engine's destroy() failure must
         # not keep the remaining workers alive.
+        trace_observer = getattr(self, "_rollout_trace_observer", None)
+        if trace_observer is not None:
+            trace_observer.close()
         saver = getattr(self, "saver", None)
         if saver is not None:
             try:
@@ -1457,10 +1536,15 @@ class PPOTrainer:
                     logger.warning(
                         f"{attr}.destroy() failed during close", exc_info=True
                     )
+        scopes = getattr(self, "_workflow_scopes", None)
         try:
-            perf_tracer.save(force=True)
-        except Exception:
-            logger.warning("perf_tracer.save() failed during close", exc_info=True)
+            if scopes is not None:
+                scopes.close()
+        finally:
+            try:
+                perf_tracer.save(force=True)
+            except Exception:
+                logger.warning("perf_tracer.save() failed during close", exc_info=True)
 
     def _config_perf_tracer(self):
         rank = int(os.getenv("RANK", "0"))
@@ -1546,7 +1630,12 @@ class PPOTrainer:
                     ModelAllocation.from_str(self.config.critic.backend, name="critic"),
                 )
             )
-        if self.config.actor.kl_ctl > 0 and self.config.ref is not None:
+        requires_ref = (
+            self.mopd_execution_plan.requires_ref
+            if self.mopd_execution_plan is not None
+            else _requires_reference_model(self.config)
+        )
+        if requires_ref and self.config.ref is not None:
             engine_cfgs.append(
                 (
                     self.config.ref,
@@ -1730,7 +1819,7 @@ class PPOTrainer:
             )
 
         if not is_single_controller():
-            engine = engine_cls(config)
+            engine = engine_cls(config.with_server_context(server_args))
             engine.initialize(
                 train_data_parallel_size=self.actor_alloc.parallel.dp_size
             )
@@ -1801,7 +1890,7 @@ class PPOTrainer:
                 f"Invalid teacher rollout backend: {rollout_alloc.backend}, expected sglang or vllm"
             )
         if not is_single_controller():
-            engine = engine_cls(config)
+            engine = engine_cls(config.with_server_context(server_args))
             engine.initialize(
                 train_data_parallel_size=self.actor_alloc.parallel.dp_size
             )

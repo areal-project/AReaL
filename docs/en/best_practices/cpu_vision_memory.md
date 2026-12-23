@@ -13,6 +13,47 @@ These changes address three separate allocation lifetimes:
   resize cache factory. Cache hits reuse resized images without decoding the originals
   again. Consumers still receive independent PIL copies.
 
+## Optional RTensor transport for large CPU tensors
+
+The default transport is HTTP. To transfer tensors between rollout and actor workers
+over RDMA, install the Mooncake TransferEngine wheel matching the worker's CUDA and
+Python versions on **both** peers. AReaL's lockfiles do not install it. A package in the
+base SGLang image may be invisible inside the AReaL virtual environment. The helper runs
+with the worker's `sys.executable`.
+
+For example, for a CUDA 13 deployment using `/opt/.venv`, run the following after
+syncing the environment. Repeat the import check in the actual rollout and actor
+containers, substituting their respective Python paths.
+
+```bash
+uv pip install --python /opt/.venv/bin/python mooncake-transfer-engine-cuda13
+/opt/.venv/bin/python -c 'import sys; from mooncake.engine import TransferEngine; print(sys.executable, TransferEngine)'
+```
+
+Use trusted Linux peers with accessible RDMA devices. Set
+`AREAL_RTENSOR_TRANSPORT=rdma`, `AREAL_RTENSOR_RDMA_DEVICE` (local device selection) and
+`AREAL_RTENSOR_RDMA_TOKEN_FILE` (a private file containing the same random ASCII token
+for this job) on both sides. Control requests carry the token over plaintext HTTP.
+Workers on the same host need a common writable `/dev/shm` mount and the same effective
+user ID. This transport is separate from actor-side node-local sharing below.
+
+Check the first real cross-host fetch for `RTENSOR_TRANSFER mode=rdma` and a nonzero
+byte count. Local transfers log `mode=shm`. Missing Mooncake or a device failure can
+trigger `RTENSOR_HTTP_FALLBACK`. The fallback can reject a large shard if the encoded
+response exceeds 1 GiB. Set the three worker variables above before the first RTensor
+operation. Each worker reads these settings once. An unknown transport name is an error.
+Loopback addresses use shared memory even when the worker advertises a different network
+address.
+
+Each producer reserves two 256 MiB windows for each transport, or 1 GiB total. When all
+windows for a transport are in use, the producer immediately returns HTTP 503 with a
+retry hint. Clients back off for up to 30 seconds so the server can still process
+release requests. A completed read can release its window even if the checksum fails. If
+a native READ might still be in flight, the producer quarantines the registration until
+lease expiry (90 seconds). Budget separately for import buffers, live tensors and
+actor-side mappings. Treat stored tensors as immutable. Replacing a shard invalidates
+outstanding multi-window fetches, which must restart from the beginning.
+
 ## Enable node-local sharing
 
 Set `AREAL_NODE_SHARED_VISION=1` consistently on every actor rank before RPC calls. The

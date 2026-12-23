@@ -14,7 +14,7 @@ Defaults: batch 32, 12 samples, 128K context, 500 steps, two Arena streams.
 Supply submit_arena.sh's required environment plus ROLLOUT_IMAGE, AWEX_ROOT,
 FLASH_LINEAR_ATTENTION_ROOT. MODEL_PATH selects a Flash V3 checkpoint.
 ACTOR_RUNTIME_PYTHONPATH and ROLLOUT_RUNTIME_PYTHONPATH select optional overlays.
-DATASET_CONFIG overrides the versioned streams YAML. See README_arena.md for
+DATASET_CONFIG overrides the versioned streams YAML. See README.md for
 runtime requirements and differences from the complete swe-dev recipe.
 HELP
     exit 0 ;;

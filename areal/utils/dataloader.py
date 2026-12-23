@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 from collections.abc import Callable
-from typing import Any
+from typing import Any, Protocol, runtime_checkable
 
 from datasets import Dataset
 from torch.utils.data import DistributedSampler
@@ -11,13 +11,38 @@ from areal.api.cli_args import ValidDatasetConfig, _DatasetConfig
 from areal.dataset.mopd import is_remote_dataset
 
 
+@runtime_checkable
+class RolloutDataLoader(Protocol):
+    """Optional prompt source with completion feedback for single-controller rollouts."""
+
+    def next_rollout(self, task_id: int) -> dict[str, Any]: ...
+
+    def complete_rollout(self, task_id: int, accepted: bool | None) -> None:
+        """Release a pending draw. None means cancellation before a decision."""
+        ...
+
+
+@runtime_checkable
+class RolloutDataset(Protocol):
+    """A dataset that supplies a custom training sampler."""
+
+    def create_rollout_dataloader(
+        self,
+        *,
+        rank: int,
+        world_size: int,
+        dataset_config: _DatasetConfig,
+        collate_fn: Callable | None,
+    ) -> RolloutDataLoader: ...
+
+
 def create_dataloader(
     dataset,
     rank: int,
     world_size: int,
     dataset_config: _DatasetConfig,
     collate_fn: Callable | None = None,
-) -> StatefulDataLoader:
+) -> StatefulDataLoader | RolloutDataLoader:
     """Create a stateful dataloader for a dataset with distributed sampler.
 
     Args:
@@ -37,6 +62,16 @@ def create_dataloader(
     drop_sampler_last = True
     if isinstance(dataset_config, ValidDatasetConfig):
         drop_sampler_last = False
+
+    if not isinstance(dataset_config, ValidDatasetConfig) and isinstance(
+        dataset, RolloutDataset
+    ):
+        return dataset.create_rollout_dataloader(
+            rank=rank,
+            world_size=world_size,
+            dataset_config=dataset_config,
+            collate_fn=collate_fn,
+        )
 
     remote_dataset = is_remote_dataset(dataset)
     if remote_dataset and isinstance(dataset_config, ValidDatasetConfig):

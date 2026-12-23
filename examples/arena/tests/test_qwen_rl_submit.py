@@ -10,7 +10,7 @@ from pathlib import Path
 import pytest
 import yaml
 
-RECIPE = Path(__file__).parents[1] / "examples/arena/qwen38_flash_next"
+RECIPE = Path(__file__).parents[3] / "examples/arena/qwen38_flash_next"
 
 
 @pytest.mark.parametrize(
@@ -22,7 +22,7 @@ RECIPE = Path(__file__).parents[1] / "examples/arena/qwen38_flash_next"
     ],
 )
 def test_recipe_python_startup_targets_are_packaged(relative_config):
-    config_path = Path(__file__).parents[1] / relative_config
+    config_path = Path(__file__).parents[3] / relative_config
     config = yaml.safe_load(config_path.read_text())
     for role in ("actor", "rollout"):
         for spec in config[role]["scheduling_spec"]:

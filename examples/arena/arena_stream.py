@@ -5,7 +5,13 @@
 from __future__ import annotations
 
 from collections import defaultdict
-from typing import Any
+from collections.abc import Callable
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from examples.arena.arena_stream_dataloader import ArenaStreamDataLoader
+
+    from areal.api.cli_args import _DatasetConfig
 
 
 class ArenaStreamDataset:
@@ -39,3 +45,26 @@ class ArenaStreamDataset:
 
     def __getitem__(self, index: int) -> dict[str, Any]:
         return self.dataset[index]
+
+    def create_rollout_dataloader(
+        self,
+        *,
+        rank: int,
+        world_size: int,
+        dataset_config: _DatasetConfig,
+        collate_fn: Callable | None,
+    ) -> ArenaStreamDataLoader:
+        from examples.arena.arena_stream_dataloader import ArenaStreamDataLoader
+
+        from areal.utils.dataloader import create_dataloader
+
+        if world_size != 1 or rank != 0:
+            raise ValueError(
+                "Arena stream replacement sampling requires a single rollout controller"
+            )
+        if collate_fn is not None:
+            raise ValueError(
+                "Arena stream replacement sampling requires the default list collator"
+            )
+        schedule = create_dataloader(self.streams, rank, world_size, dataset_config)
+        return ArenaStreamDataLoader(self, schedule, shuffle=dataset_config.shuffle)

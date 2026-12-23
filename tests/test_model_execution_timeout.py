@@ -143,8 +143,13 @@ async def test_running_timeout_abort_never_resubmits_and_releases_route(
 
 
 @pytest.mark.asyncio
-async def test_proxy_records_training_timeout_and_fences_retries(monkeypatch):
-    session = SessionData(session_id="task")
+@pytest.mark.parametrize("auxiliary", [False, True])
+async def test_proxy_records_only_training_timeout_and_fences_retries(
+    monkeypatch, auxiliary
+):
+    session = SessionData(
+        session_id="task", metadata={"auxiliary_system_prompts": ["Title"]}
+    )
     monkeypatch.setattr(srv, "_openai_client", object())
     monkeypatch.setattr(srv, "_session_cache", {"task": session})
     calls = 0
@@ -154,15 +159,23 @@ async def test_proxy_records_training_timeout_and_fences_retries(monkeypatch):
         calls += 1
         raise ModelExecutionTimeoutError()
 
-    request = {"messages": [{"role": "user", "content": "Solve"}]}
+    request = {
+        "messages": [
+            {
+                "role": "system" if auxiliary else "user",
+                "content": "Title" if auxiliary else "Solve",
+            }
+        ]
+    }
     with pytest.raises(ModelExecutionTimeoutError):
         await srv._call_client_create(create_fn, request, "task")
-    assert session.model_execution_timeout is True
-    assert session.recoverable_model_execution_timeout is True
+    assert session.model_execution_timeout is (not auxiliary)
+    assert session.recoverable_model_execution_timeout is (not auxiliary)
     assert session.system_error is False
-    with pytest.raises(ModelExecutionTimeoutError):
-        await srv._call_client_create(create_fn, request, "task")
-    assert calls == 1
+    if not auxiliary:
+        with pytest.raises(ModelExecutionTimeoutError):
+            await srv._call_client_create(create_fn, request, "task")
+        assert calls == 1
 
 
 def test_concurrent_timeout_does_not_prove_the_terminal_cause():
@@ -209,9 +222,8 @@ async def test_timeout_stream_and_end_session_preserve_typed_evidence(monkeypatc
     assert ended["model_execution_timeout"] is True
     assert ended["system_error"] is False
 
-    response = await srv.invalid_tool_call_error_response(
-        None, ModelExecutionTimeoutError()
-    )
+    handler = srv.app.exception_handlers[ModelExecutionTimeoutError]
+    response = await handler(None, ModelExecutionTimeoutError())
     assert response.status_code == 422
     assert response.headers["x-should-retry"] == "false"
 
@@ -307,6 +319,38 @@ async def test_disconnected_stream_with_outstanding_lease_vetoes_later_timeout(
         await asyncio.wait_for(asyncio.gather(*list(route._tasks)), 3)
     assert (await state.snapshot(**identity))["outstanding"] == 0
     assert session.recoverable_model_execution_timeout is False
+
+
+@pytest.mark.parametrize("auxiliary", [False, True])
+@pytest.mark.asyncio
+async def test_cancelled_request_veto_is_isolated_from_auxiliary_calls(
+    monkeypatch, auxiliary
+):
+    """Cancelled auxiliary generation must not poison the training session."""
+    session = SessionData(
+        session_id="task", metadata={"auxiliary_system_prompts": ["Title"]}
+    )
+    monkeypatch.setattr(srv, "_openai_client", object())
+    monkeypatch.setattr(srv, "_session_cache", {"task": session})
+
+    async def create_fn(messages, **kwargs):
+        raise asyncio.CancelledError()
+
+    with pytest.raises(asyncio.CancelledError):
+        await srv._call_client_create(
+            create_fn,
+            {
+                "messages": [
+                    {
+                        "role": "system" if auxiliary else "user",
+                        "content": "Title" if auxiliary else "Solve",
+                    }
+                ]
+            },
+            "task",
+        )
+    session.mark_model_execution_timeout()
+    assert session.recoverable_model_execution_timeout is auxiliary
 
 
 @pytest.mark.asyncio

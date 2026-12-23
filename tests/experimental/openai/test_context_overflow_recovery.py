@@ -37,6 +37,38 @@ class _SuccessfulAgent:
         return 1.0
 
 
+class _RecordingSuccessfulAgent(_SuccessfulAgent):
+    def __init__(self):
+        self.persisted_rewards = []
+
+    async def persist_episode_result(self, data, reward):
+        self.persisted_rewards.append((data, reward))
+
+
+class _SystemFailingAgent(_FailingAgent):
+    @staticmethod
+    def classify_proxy_failure(error, *, context_overflow, interaction_count):
+        return "system_failure_reject"
+
+
+class _ModelFailingAgent(_FailingAgent):
+    @staticmethod
+    def classify_proxy_failure(error, *, context_overflow, interaction_count):
+        return "model_failure_zero"
+
+
+class _RecordingFailingAgent(_FailingAgent):
+    def __init__(self):
+        self.failure_dispositions = []
+        self.persisted_rewards = []
+
+    async def record_failure_disposition(self, data, error, disposition):
+        self.failure_dispositions.append((data, error, disposition))
+
+    async def persist_episode_result(self, data, reward):
+        self.persisted_rewards.append((data, reward))
+
+
 class _FakeProxyClient:
     context_overflow = True
     context_overflow_message = "prompt exceeds context window"
@@ -56,7 +88,8 @@ class _FakeProxyClient:
     async def __aexit__(self, exc_type, exc_val, exc_tb):
         return None
 
-    async def set_last_reward(self, reward: float):
+    async def set_last_reward(self, reward: float, *, final_task_reward: bool):
+        assert final_task_reward
         self.last_reward = reward
         self.interaction.reward = reward
 
@@ -66,6 +99,8 @@ class _FakeProxyClient:
     async def export_interactions(self, **kwargs):
         if self.interaction_count == 0:
             return {}
+        if kwargs.get("reset_task_reward"):
+            self.interaction.reward = 0.0
         return {"completion-1": self.interaction}
 
 
@@ -104,6 +139,7 @@ async def test_recovered_overflow_keeps_all_eleven_siblings(monkeypatch, failure
     proxy = OpenAIProxyWorkflow(mode="inline", agent=_FailingAgent())
     monkeypatch.setattr(proxy, "_grant_capacity", AsyncMock())
     monkeypatch.setattr(proxy, "_record_interaction_stats", lambda *_, **__: None)
+    monkeypatch.setattr(proxy, "record_episode_metrics", lambda *_, **__: None)
     completed = []
 
     class Episodes(RolloutWorkflow):
@@ -258,7 +294,7 @@ async def test_context_overflow_recovers_existing_interactions_with_zero_reward(
     monkeypatch.setattr(
         workflow_module, "OpenAIProxyClient", lambda *args, **kwargs: fake_client
     )
-    agent = _FailingAgent()
+    agent = _RecordingFailingAgent()
     workflow = OpenAIProxyWorkflow(mode="inline", agent=agent)
     monkeypatch.setattr(workflow, "_grant_capacity", AsyncMock())
     monkeypatch.setattr(
@@ -273,6 +309,9 @@ async def test_context_overflow_recovers_existing_interactions_with_zero_reward(
 
     assert result == {"completion-1": fake_client.interaction}
     assert fake_client.last_reward == 0.0
+    assert len(agent.failure_dispositions) == 1
+    assert agent.failure_dispositions[0][2] == "model_failure_zero"
+    assert agent.persisted_rewards == [({}, 0.0)]
     stats = stats_tracker.export_all(reset=True)
     assert stats["rollout/context_overflow"] == 1.0
     assert stats["rollout/reward"] == 0.0
@@ -299,7 +338,8 @@ async def test_context_overflow_overrides_successful_agent_reward_with_zero(
         workflow_context.set(WorkflowContext())
 
     assert result == {"completion-1": fake_client.interaction}
-    assert fake_client.last_reward == 0.0
+    # Only the provisional reward selects the newest interaction.
+    assert fake_client.last_reward == 1.0
     assert fake_client.interaction.reward == 0.0
 
 
@@ -335,7 +375,7 @@ async def test_successful_agent_with_empty_export_is_rejected_and_audited(monkey
     monkeypatch.setattr(
         workflow_module, "OpenAIProxyClient", lambda *args, **kwargs: fake_client
     )
-    agent = _SuccessfulAgent()
+    agent = _RecordingSuccessfulAgent()
     workflow = OpenAIProxyWorkflow(mode="inline", agent=agent)
     monkeypatch.setattr(workflow, "_grant_capacity", AsyncMock())
     monkeypatch.setattr(
@@ -349,6 +389,7 @@ async def test_successful_agent_with_empty_export_is_rejected_and_audited(monkey
         workflow_context.set(WorkflowContext())
 
     assert result is None
+    assert agent.persisted_rewards == [({}, None)]
     assert "rollout/reward" not in stats_tracker.export_all(reset=True)
 
 
@@ -374,6 +415,53 @@ async def test_non_context_agent_failure_still_propagates(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_context_overflow_does_not_mask_classified_system_failure(monkeypatch):
+    """Authoritative system attribution must override an overflow signal."""
+    fake_client = _FakeProxyClient()
+    monkeypatch.setattr(
+        workflow_module, "OpenAIProxyClient", lambda *args, **kwargs: fake_client
+    )
+    workflow = OpenAIProxyWorkflow(mode="inline", agent=_SystemFailingAgent())
+    monkeypatch.setattr(workflow, "_grant_capacity", AsyncMock())
+    monkeypatch.setattr(
+        workflow_context, "get_aiohttp_session", AsyncMock(return_value=object())
+    )
+    workflow_context.set(WorkflowContext(task_id=5))
+    try:
+        with pytest.raises(RuntimeError, match="harness failed"):
+            await workflow.arun_episode(engine=None, data={})
+    finally:
+        workflow_context.set(WorkflowContext())
+
+    assert fake_client.last_reward is None
+
+
+@pytest.mark.asyncio
+async def test_proxy_system_error_overrides_model_failure_classifier(monkeypatch):
+    """An observed proxy 500 must reject even if Harness reports agent failure."""
+    fake_client = _FakeProxyClient()
+    fake_client.context_overflow = False
+    fake_client.system_error = True
+    fake_client.system_error_message = "backend unavailable"
+    monkeypatch.setattr(
+        workflow_module, "OpenAIProxyClient", lambda *args, **kwargs: fake_client
+    )
+    workflow = OpenAIProxyWorkflow(mode="inline", agent=_ModelFailingAgent())
+    monkeypatch.setattr(workflow, "_grant_capacity", AsyncMock())
+    monkeypatch.setattr(
+        workflow_context, "get_aiohttp_session", AsyncMock(return_value=object())
+    )
+    workflow_context.set(WorkflowContext(task_id=7))
+    try:
+        with pytest.raises(RuntimeError, match="harness failed"):
+            await workflow.arun_episode(engine=None, data={})
+    finally:
+        workflow_context.set(WorkflowContext())
+
+    assert fake_client.last_reward is None
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("model_failure", [False, True])
 @pytest.mark.parametrize("explicit_reference", [None, 2.0])
 async def test_concat_episode_reward_preserves_unscored_branch_and_cached_tensors(
@@ -395,11 +483,10 @@ async def test_concat_episode_reward_preserves_unscored_branch_and_cached_tensor
             return {"child": missing, "explicit": explicit, "main": self.interaction}
 
     client = BranchedClient()
-    client.context_overflow = model_failure
     monkeypatch.setattr(
         workflow_module, "OpenAIProxyClient", lambda *args, **kwargs: client
     )
-    agent = _FailingAgent() if model_failure else _SuccessfulAgent()
+    agent = _ModelFailingAgent() if model_failure else _SuccessfulAgent()
     workflow = OpenAIProxyWorkflow(mode="inline", agent=agent, export_style="concat")
     monkeypatch.setattr(workflow, "_grant_capacity", AsyncMock())
     monkeypatch.setattr(

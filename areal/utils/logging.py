@@ -69,6 +69,7 @@ LOGGER_COLORS_EXACT = {
     "SyncRPCServer": "white",
     "RPCSerialization": "white",
     "HttpRTensor": "white",
+    "RTensorTransport": "white",
     # Inference wrappers - white
     "SGLangWrapper": "white",
     "SGLangMTPBridge": "white",
@@ -112,6 +113,7 @@ LOGGER_COLORS_EXACT = {
     "DaytonaClientManager": "blue",
     "DaytonaRunner": "light_cyan",
     "DaytonaPythonTool": "light_purple",
+    "HarborBackend": "light_cyan",
     # OpenAI - purple
     "OpenAIClient": "light_purple",
     "OpenAICache": "light_purple",
@@ -120,6 +122,9 @@ LOGGER_COLORS_EXACT = {
     "TokenLogpReward": "light_purple",
     "PRMRunner": "light_purple",
     "ProxyUtils": "light_purple",
+    "AReaL-SWEAgent": "light_purple",
+    "SWETrain": "light_green",
+    "SWEPrefixMatcher": "light_yellow",
     # Agent Service - purple
     "AgentGateway": "light_purple",
     "AgentBridge": "light_purple",

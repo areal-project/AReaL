@@ -1,6 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 
 
+class ContextLengthExceededError(ValueError):
+    """Raised before generation when the prompt exhausts the context window."""
+
+
 class ModelExecutionTimeoutError(RuntimeError):
     """A backend confirmed that an already running generation exceeded its limit.
 

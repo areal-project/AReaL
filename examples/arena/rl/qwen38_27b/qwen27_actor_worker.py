@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 """Keep CPU Adam offload with the historical dense attention selection."""
 
 import os
@@ -32,11 +33,15 @@ def main() -> None:
     for key in ("NVTE_FUSED_ATTN", "NVTE_FLASH_ATTN", "NVTE_UNFUSED_ATTN"):
         os.environ.pop(key, None)
 
+    from examples.arena.qwen38_flash_next.gdn_conv_autotune import (
+        install as install_conv_buckets,
+    )
     from examples.arena.qwen38_flash_next.grad_norm_guard import (
         install as install_guard,
     )
 
     install_guard()
+    install_conv_buckets()
 
     import torch
 

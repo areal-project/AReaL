@@ -101,11 +101,11 @@ import yaml
 
 from examples.arena.arena_config import load_arena_stream_configs
 from examples.arena.arena_preflight import validate_streams
-from examples.arena.utils import SWEPPOConfig
+from examples.arena.utils import ArenaPPOConfig
 from areal.api.cli_args import load_expr_config
 
 args = ["--config", sys.argv[1]]
-config, _ = load_expr_config(args, SWEPPOConfig)
+config, _ = load_expr_config(args, ArenaPPOConfig)
 if config.scheduler.type != "slurm" or config.econfig.dataset_source != "arena":
     raise ValueError("This entrypoint requires the Slurm scheduler and Arena dataset")
 streams = load_arena_stream_configs(config.econfig)

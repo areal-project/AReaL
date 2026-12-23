@@ -142,11 +142,17 @@ class ArenaEnvConfig:
             "choices": ["", "anthropic", "responses", "chat_completions"],
         },
     )
+    arena_response_validation_policy: str = field(
+        default="final_response",
+        metadata={
+            "help": "Response validation for successfully scored concat episodes.",
+            "choices": ["final_response", "artifact_reward"],
+        },
+    )
     arena_auxiliary_system_prompts: list[str] = field(
         default_factory=list,
         metadata={
             "help": (
-                "TODO(agent): Pending adaptation to AReaL's standard protocol. "
                 "Exact system prompts identifying tool-free auxiliary model calls."
             )
         },
@@ -199,6 +205,13 @@ class ArenaPPOConfig(PPOConfig):
         },
     )
 
+    @property
+    def workflow(self) -> str:
+        """The v2 inference service still invokes the scalar agent API."""
+        if self.rollout._version == "v2":
+            return "examples.arena.arena_agent.ArenaStreamAgentWorkflow"
+        return "examples.arena.arena_agent.ArenaBackend"
+
     def __post_init__(self):
         super().__post_init__()
         if self.should_accept_kwargs and self.should_accept_fn is None:
@@ -209,6 +222,6 @@ class ArenaPPOConfig(PPOConfig):
             validate_accuracy_filter(**self.should_accept_kwargs)
 
 
-# Compatibility aliases for Arena recipes migrated from examples/swe/
+# Compatibility aliases for older recipe imports.
 SWEEnvConfig = ArenaEnvConfig
 SWEPPOConfig = ArenaPPOConfig

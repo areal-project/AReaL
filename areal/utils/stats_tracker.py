@@ -127,11 +127,12 @@ class DistributedStatsTracker:
                 if reduce_group is not None:
                     self.reduce_groups[full_key] = reduce_group
 
-    def scalar(self, *, reduce_group=None, **kwargs):
+    def scalar(self, *, reduce_group=None, capture: bool = True, **kwargs):
+        """Record scalars. Use capture=False for immediate operational metrics."""
         with self.lock:
             for key, value in kwargs.items():
                 full_key = self._get_full_key(key)
-                if reduce_group is None and capture_scalar(full_key, value):
+                if capture and reduce_group is None and capture_scalar(full_key, value):
                     continue
                 self._set_reduce_type(full_key, ReduceType.SCALAR)
                 self.stats[full_key].append(float(value))
@@ -731,7 +732,7 @@ class DistributedStatsTracker:
             x = self._placeholder_scalar(fill=float("inf"), group=effective_group)
             if effective_group is not None:
                 x = self._all_reduce(x, group=effective_group, op=dist.ReduceOp.MIN)
-            if torch.isinf(x):
+            if torch.isposinf(x):
                 return None
             return float(x)
 
@@ -747,7 +748,7 @@ class DistributedStatsTracker:
         )
         if effective_group is not None:
             x = self._all_reduce(x, group=effective_group, op=dist.ReduceOp.MIN)
-        if torch.isinf(x):
+        if torch.isposinf(x):
             return None
         return float(x)
 
@@ -766,7 +767,7 @@ class DistributedStatsTracker:
             x = self._placeholder_scalar(fill=-float("inf"), group=effective_group)
             if effective_group is not None:
                 x = self._all_reduce(x, group=effective_group, op=dist.ReduceOp.MAX)
-            if torch.isinf(x):
+            if torch.isneginf(x):
                 return None
             return float(x)
 
@@ -782,7 +783,7 @@ class DistributedStatsTracker:
         )
         if effective_group is not None:
             x = self._all_reduce(x, group=effective_group, op=dist.ReduceOp.MAX)
-        if torch.isinf(x):
+        if torch.isneginf(x):
             return None
         return float(x)
 

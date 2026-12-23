@@ -89,7 +89,7 @@ class ArenaStreamDataLoader:
         self._positions[stream] += 1
         return row
 
-    def next_arena_rollout(self, task_id: int) -> dict[str, Any]:
+    def next_rollout(self, task_id: int) -> dict[str, Any]:
         """Select and reserve a source before the task is enqueued."""
         with self._lock:
             if task_id in self._tasks:
@@ -116,7 +116,7 @@ class ArenaStreamDataLoader:
             self._tasks[task_id] = (stream, replacement)
             return row
 
-    def complete_arena_rollout(self, task_id: int, accepted: bool | None) -> None:
+    def complete_rollout(self, task_id: int, accepted: bool | None) -> None:
         """Account once for completion, or release a cancelled reservation.
 
         ``None`` denotes cancellation before a result was observed, not a

@@ -106,8 +106,10 @@ async def test_dataset_and_rollout_config_harness_priority_is_consistent(
     harness_case, with_harnesses, monkeypatch
 ):
     """Serialized workers launch and audit the same Harness selected at startup."""
-    from examples.arena.arena_agent import ArenaStreamAgentWorkflow
+    from examples.arena.arena_agent import ArenaBackend
     from examples.arena.train_arena_rl import get_arena_mixture_dataset
+
+    from areal.api import ProxyEndpoint
 
     case = harness_case
     snapshot = write_snapshot(case, with_harnesses)
@@ -124,7 +126,7 @@ async def test_dataset_and_rollout_config_harness_priority_is_consistent(
     expected = expected_routing(case, with_harnesses)
     assert [row["llm_protocol"] for row in dataset] == [p for _, p in expected]
     config["arena_streams"] = [asdict(stream) for stream in resolved]
-    workflow = ArenaStreamAgentWorkflow(econfig=config)
+    workflow = ArenaBackend(econfig=config)
     register = AsyncMock(wraps=workflow.client.register_llm_proxy_async)
     monkeypatch.setattr(workflow.client, "register_llm_proxy_async", register)
     launched = []
@@ -143,14 +145,20 @@ async def test_dataset_and_rollout_config_harness_priority_is_consistent(
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
         for row in dataset:
-            reward = await workflow.run(
+            outcome = await workflow.run_episode(
                 row,
-                base_url="http://rollout-proxy",
-                api_key="session-key",
-                arena_http_client=client,
+                ProxyEndpoint(
+                    base_url="http://rollout-proxy",
+                    api_key="session-key",
+                    session_id="session-" + row["data_id"].split("@")[0],
+                    http_client=client,
+                ),
             )
-            assert reward == 0.5
-            await workflow.persist_episode_result(row, reward)
+            assert outcome.status == "ok"
+            assert outcome.reward == 0.5
+            assert outcome.metadata["arena_task_id"] == "task"
+            assert row["rollout_stream"] == row["arena_stream_name"]
+            await workflow.persist_episode_result(row, outcome.reward)
 
     assert [task["harness"] for task in launched] == [h for h, _ in expected]
     assert [task["reward"] for task in launched] == ["grader@0", "grader@1"]
@@ -172,11 +180,15 @@ async def test_dataset_and_rollout_config_harness_priority_is_consistent(
         workflow._expected_harness(stale_row, workflow.stream_configs["tasks"])
     stale_protocol = "responses" if expected[0][1] == "anthropic" else "anthropic"
     with pytest.raises(ValueError, match="LLM protocol mismatch"):
-        await workflow.run(
+        await workflow.run_episode(
             {**dataset[0], "llm_protocol": stale_protocol},
-            base_url="http://rollout-proxy",
-            api_key="session-key",
+            ProxyEndpoint(
+                base_url="http://rollout-proxy",
+                api_key="session-key",
+                session_id="stale",
+            ),
         )
+    await workflow.aclose()
 
 
 @pytest.mark.parametrize("with_harnesses", [False, True])

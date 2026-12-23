@@ -1,5 +1,5 @@
 # Flash V3 multi-stream resource/model settings from swe-dev@5478d6384.
-# Uses main GRPO group handling; see README_arena.md for recipe differences.
+# Uses main GRPO group handling; see README.md for recipe differences.
 defaults:
 - arena_grpo
 - _self_

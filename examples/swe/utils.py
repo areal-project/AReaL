@@ -27,6 +27,10 @@ class SWEEnvConfig:
         timeout: Maximum time allowed for a single episode in seconds.
     """
 
+    dataset_source: str = field(
+        default="jsonl",
+        metadata={"help": "SWE-bench dataset format.", "choices": ["jsonl"]},
+    )
     dataset_path: str = field(
         default="",
         metadata={"help": "Path to the SWE-bench JSONL dataset file."},

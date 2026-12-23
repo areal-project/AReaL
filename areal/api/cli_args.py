@@ -6,11 +6,13 @@ import math
 import os
 import re
 import warnings
+from collections.abc import Mapping
+from copy import copy
 from dataclasses import MISSING as dataclass_missing
 from dataclasses import asdict, dataclass, field, fields
 from enum import Enum
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, ClassVar, TypeVar
+from typing import TYPE_CHECKING, Any, ClassVar, Literal, TypeVar
 
 import uvloop
 import yaml
@@ -30,10 +32,20 @@ from areal.utils.constants import (
     PROX_LOGP_METHOD_RECOMPUTE,
     PROX_LOGP_METHODS_ALL,
 )
+from areal.utils.generation_context import GenerationLimits as _GenerationLimits
+from areal.utils.generation_context import resolve_generation_limits
 from areal.utils.seqpack import PACKING_ALGORITHMS
 
 if TYPE_CHECKING:
     from transformers import PreTrainedTokenizerFast
+
+    _LossReduction = Literal[
+        "token_mean", "seq_mean", "prompt_mean", "constant", "turn_mean"
+    ]
+else:
+    # OmegaConf structured configs reject Literal annotations at runtime.
+    # TODO(agent): use the Literal directly when OmegaConf supports it.
+    _LossReduction = str
 
 uvloop.install()
 
@@ -1362,6 +1374,12 @@ class MegatronEngineConfig:
             raise ValueError(
                 "lm_head_loss_chunk_size does not support enable_mtp_training=True"
             )
+        if self.moe_enable_deepep and self.bridge_type == "megatron-bridge":
+            raise ValueError(
+                "megatron.moe_enable_deepep=True is not supported for "
+                "bridge_type='megatron-bridge' because it forces "
+                "moe_token_dispatcher_type='alltoall' (DeepEP requires 'flex')."
+            )
 
 
 class SchedulingStrategyType(str, Enum):
@@ -2009,6 +2027,124 @@ class AdvantageConfig:
 
 
 @dataclass
+class LossTermConfig:
+    """One actor loss with its own support, reduction, and final coefficient.
+
+    Implementations return unreduced token-shaped tensors. ``mask_key`` refers
+    to a batch-only support mask; zero reward does not imply missing support.
+    ``reduction=None`` inherits actor.loss_aggregation. Named loss mappings replace
+    the implicit legacy objective, so include a policy term when desired.
+    """
+
+    implementation: str = field(
+        default="policy",
+        metadata={
+            "help": "Built-in key (policy, entropy, mopd, reference_kl) or trusted dotted callable path."
+        },
+    )
+    enabled: bool = field(
+        default=True,
+        metadata={
+            "help": "Disable a term without importing or evaluating its implementation."
+        },
+    )
+    coefficient: float = field(
+        default=1.0,
+        metadata={"help": "Finite nonnegative multiplier applied once to this loss."},
+    )
+    reduction: _LossReduction | None = field(
+        default=None,
+        metadata={
+            "help": "None inherits policy reduction. token_mean averages supported tokens; turn_mean averages supported turns; prompt_mean averages rollout groups equally and tokens equally within each group. prompt_mean preserves response-level optimizer scheduling and normalizes by full-update active groups. seq_mean averages active response means; constant uses actor.loss_aggregation_divisor.",
+            "choices": [
+                "token_mean",
+                "seq_mean",
+                "turn_mean",
+                "prompt_mean",
+                "constant",
+            ],
+        },
+    )
+    mask_key: str = field(
+        default="loss_mask",
+        metadata={
+            "help": "Prediction-aligned, batch-derived binary support mask key. Intersected with the post-advantage loss_mask; custom masks are not shifted automatically."
+        },
+    )
+    kwargs: dict[str, Any] = field(
+        default_factory=dict,
+        metadata={
+            "help": "JSON-serializable algorithm kwargs for loss_fn(*, outputs, batch, mask, ...). Runtime arguments cannot be overridden. Built-in kwargs override actor defaults except pipeline-owned prox_logp_method/use_decoupled_loss, which must match the actor."
+        },
+    )
+
+    @property
+    def is_active_reference_kl(self) -> bool:
+        """Plan reference scoring without importing user plugins."""
+        return (
+            self.enabled
+            and self.coefficient > 0
+            and self.implementation
+            in (
+                "reference_kl",
+                "areal.trainer.ppo.loss_functions.reference_kl_loss",
+            )
+        )
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.implementation, str) or not self.implementation.strip():
+            raise ValueError("loss implementation must be a nonempty string")
+        self.implementation = self.implementation.strip()
+        if not isinstance(self.enabled, bool):
+            raise ValueError("loss enabled must be boolean")
+        if (
+            isinstance(self.coefficient, bool)
+            or not isinstance(self.coefficient, (int, float))
+            or not math.isfinite(self.coefficient)
+            or self.coefficient < 0
+        ):
+            raise ValueError("loss coefficient must be finite and nonnegative")
+        if self.reduction not in {
+            None,
+            "token_mean",
+            "seq_mean",
+            "turn_mean",
+            "prompt_mean",
+            "constant",
+        }:
+            raise ValueError("invalid loss reduction")
+        if not isinstance(self.mask_key, str) or not self.mask_key:
+            raise ValueError("loss mask_key must be a nonempty string")
+        if isinstance(self.kwargs, DictConfig):
+            self.kwargs = OmegaConf.to_container(self.kwargs, resolve=False)
+        if not isinstance(self.kwargs, dict):
+            raise ValueError("loss kwargs must be a mapping")
+        try:
+            json.dumps(self.kwargs, allow_nan=False)
+        except (TypeError, ValueError) as exc:
+            raise ValueError("loss kwargs must be JSON-serializable") from exc
+
+
+def validate_kl_loss_options(kl_loss_type: str, kl_loss_clip: float | None) -> None:
+    """Validate the estimator and cap shared by both explicit reference KL paths."""
+    if kl_loss_type not in ("low_var_kl", "k3", "k2", "mse"):
+        raise ValueError(
+            f"Unsupported kl_loss_type: {kl_loss_type!r}. "
+            "Expected one of 'low_var_kl', 'k3', 'k2', 'mse'."
+        )
+    if kl_loss_clip is not None and (
+        isinstance(kl_loss_clip, bool)
+        or not isinstance(kl_loss_clip, int | float)
+        or not math.isfinite(kl_loss_clip)
+        or kl_loss_clip <= 0
+    ):
+        raise ValueError(
+            "kl_loss_clip must be None or a finite positive number, "
+            f"got {kl_loss_clip!r}."
+        )
+
+
+@dataclass
 class PPOActorConfig(TrainEngineConfig):
     """Configuration for PPO actor model, a subclass of a TrainEngine."""
 
@@ -2016,6 +2152,13 @@ class PPOActorConfig(TrainEngineConfig):
         default_factory=AdvantageConfig,
         metadata={
             "help": "Composable advantage computation; defaults preserve GAE/PRM settings."
+        },
+    )
+
+    losses: dict[str, LossTermConfig] = field(
+        default_factory=dict,
+        metadata={
+            "help": "Named losses with independent masks, reductions, and coefficients. A nonempty mapping replaces the default objective."
         },
     )
 
@@ -2039,7 +2182,7 @@ class PPOActorConfig(TrainEngineConfig):
     c_clip: float | None = field(
         default=None,
         metadata={
-            "help": "Dual clipping factor for policy ratio, must be > 1.0. None disables dual clipping."
+            "help": "Dual-Clip PPO factor for policy ratio (Ye et al., AAAI 2020, https://arxiv.org/abs/1912.09729), must be > 1.0. None disables dual clipping."
         },
     )
     # M2PO
@@ -2139,10 +2282,53 @@ class PPOActorConfig(TrainEngineConfig):
     )
 
     # KL Control
-    kl_ctl: float = field(default=0.1, metadata={"help": "KL divergence coefficient"})
+    kl_ctl: float = field(
+        default=0.1,
+        metadata={
+            "help": "Reward-level KL coefficient. Set to 0.0 for use_kl_loss or named reference_kl."
+        },
+    )
     kl_estimator: str = field(
         default="k1",
-        metadata={"help": "KL divergence estimator", "choices": ["k1", "k2", "k3"]},
+        metadata={"help": "Reward-level KL estimator.", "choices": ["k1", "k2", "k3"]},
+    )
+    use_kl_loss: bool = field(
+        default=False,
+        metadata={
+            "help": "Add per-token reference KL directly to the actor loss. "
+            "Requires ref, kl_ctl=0.0, and empty actor.losses. For named losses, "
+            "use implementation=reference_kl."
+        },
+    )
+    kl_loss_coef: float = field(
+        default=0.0,
+        metadata={
+            "help": "Coefficient for use_kl_loss. Zero logs KL without applying a penalty. "
+            "Tune separately from kl_ctl. "
+            "Must be finite and non-negative."
+        },
+    )
+    kl_loss_type: str = field(
+        default="low_var_kl",
+        metadata={
+            "help": "Estimator for explicit reference-policy KL loss. "
+            "'low_var_kl' / 'k3': Schulman non-negative k3 estimator "
+            "(exp(r) - r - 1, r = log pi_ref - log pi_theta). "
+            "'k2' / 'mse': 0.5 * (log pi_theta - log pi_ref)^2. "
+            "For on-policy samples without clipping, the expected gradients "
+            "correspond to KL(ref ‖ policy) for k3 and KL(policy ‖ ref) for k2.",
+            "choices": ["low_var_kl", "k3", "k2", "mse"],
+        },
+    )
+    kl_loss_clip: float | None = field(
+        default=10.0,
+        metadata={
+            "help": "Upper cap applied to per-token k3/low_var_kl explicit KL loss "
+            "output before reduction (tokens exceeding the cap receive zero KL "
+            "gradient). Defaults to 10.0; set to null to disable output capping "
+            "(the internal pre-exp log-ratio clamp remains active). Ignored for "
+            "k2/mse."
+        },
     )
 
     # SAPO (Soft Adaptive Policy Optimization) - https://arxiv.org/abs/2511.20347
@@ -2179,16 +2365,23 @@ class PPOActorConfig(TrainEngineConfig):
             "'seq_mean': average per-response token means. "
             "'prompt_mean': average per-prompt-group token means while preserving "
             "the response-level optimizer schedule; groups may span steps. "
+            "'turn_mean': average token means over supported turns. "
             "'constant': sum of masked token losses divided by "
             "(n_active_responses * loss_aggregation_divisor). Tree-packed actor "
             "training currently supports only 'token_mean'.",
-            "choices": ["token_mean", "seq_mean", "prompt_mean", "constant"],
+            "choices": [
+                "token_mean",
+                "seq_mean",
+                "prompt_mean",
+                "constant",
+                "turn_mean",
+            ],
         },
     )
     loss_aggregation_divisor: float | None = field(
         default=None,
         metadata={
-            "help": "Positive fixed denominator L for loss_aggregation='constant'. "
+            "help": "Positive fixed denominator L for any active constant loss reduction. "
             "Unused by other loss aggregation modes.",
         },
     )
@@ -2285,6 +2478,12 @@ class PPOActorConfig(TrainEngineConfig):
             return min(2, target_group_size)
         return 1
 
+    def uses_explicit_kl_loss(self) -> bool:
+        """The standalone switch also supports logging at zero coefficient."""
+        return self.use_kl_loss or any(
+            spec.is_active_reference_kl for spec in self.losses.values()
+        )
+
     def should_compute_prox_logp(self) -> bool:
         """Determine if forward pass is needed for proximal log-probabilities.
 
@@ -2300,6 +2499,30 @@ class PPOActorConfig(TrainEngineConfig):
 
     def __post_init__(self):
         """Validate PPO actor configuration."""
+        if not isinstance(self.losses, (dict, DictConfig)):
+            raise ValueError("actor.losses must be a mapping")
+        losses = {}
+        for name, spec in self.losses.items():
+            if not isinstance(name, str) or not name.isidentifier():
+                raise ValueError("loss term names must be Python identifiers")
+            if isinstance(spec, LossTermConfig):
+                losses[name] = spec
+            elif isinstance(spec, Mapping):
+                losses[name] = LossTermConfig(**dict(spec))
+            else:
+                raise ValueError(
+                    f"actor.losses.{name} must be a loss configuration mapping"
+                )
+        self.losses = losses
+        if self.losses and self.m2_threshold is not None:
+            raise ValueError(
+                "Named losses do not support forward-dependent M2PO selection"
+            )
+        if self.losses and not any(
+            s.enabled and s.coefficient > 0 for s in self.losses.values()
+        ):
+            raise ValueError("At least one active loss term is required")
+
         if isinstance(self.advantage, (dict, DictConfig)):
             self.advantage = AdvantageConfig(**dict(self.advantage))
         if not isinstance(self.advantage, AdvantageConfig):
@@ -2353,8 +2576,10 @@ class PPOActorConfig(TrainEngineConfig):
 
         from areal.utils.constants import ProxLogpMethod
 
+        method = ProxLogpMethod(self.prox_logp_method)
         if (
-            ProxLogpMethod(self.prox_logp_method) == ProxLogpMethod.REUSE_TRAIN_LOGP
+            self.use_decoupled_loss
+            and method == ProxLogpMethod.REUSE_TRAIN_LOGP
             and self.ppo_n_minibatches > 1
         ):
             logger.warning(
@@ -2381,7 +2606,7 @@ class PPOActorConfig(TrainEngineConfig):
         ):
             logger.warning(
                 "rejection_sampling is configured but use_decoupled_loss=False. "
-                "Filtering will be ignored. Set use_decoupled_loss=True to enable."
+                "Filtering will be ignored by the policy loss. Set use_decoupled_loss=True to enable it."
             )
         # Warn if decoupled loss is enabled but no rejection sampling configured.
         # The old default (behave_imp_weight_cap=5.0, mode=token_mask) enabled
@@ -2400,6 +2625,43 @@ class PPOActorConfig(TrainEngineConfig):
                 "    upper: 5.0"
             )
 
+        # Validate explicit KL loss configuration
+        validate_kl_loss_options(self.kl_loss_type, self.kl_loss_clip)
+        for spec in self.losses.values():
+            if spec.is_active_reference_kl:
+                validate_kl_loss_options(
+                    spec.kwargs.get("kl_loss_type", self.kl_loss_type),
+                    spec.kwargs.get("kl_loss_clip", self.kl_loss_clip),
+                )
+        if (
+            isinstance(self.kl_loss_coef, bool)
+            or not isinstance(self.kl_loss_coef, int | float)
+            or not math.isfinite(self.kl_loss_coef)
+            or self.kl_loss_coef < 0
+        ):
+            raise ValueError(
+                "kl_loss_coef must be a finite non-negative number, "
+                f"got {self.kl_loss_coef!r}."
+            )
+        if self.use_kl_loss and self.losses:
+            raise ValueError(
+                "actor.use_kl_loss=True is not supported with explicit named "
+                "actor.losses. Use implementation='reference_kl' or leave actor.losses empty."
+            )
+        if self.uses_explicit_kl_loss() and (
+            isinstance(self.kl_ctl, bool) or self.kl_ctl != 0
+        ):
+            raise ValueError(
+                "Explicit reference KL cannot be combined with "
+                f"actor.kl_ctl={self.kl_ctl!r}. Set actor.kl_ctl=0.0 to avoid "
+                "applying KL in both advantages and the actor loss."
+            )
+        if self.use_kl_loss and self.kl_loss_coef == 0:
+            logger.warning(
+                "actor.use_kl_loss=True with actor.kl_loss_coef=0.0: reference KL "
+                "will be computed and logged, but adds zero penalty to the actor loss."
+            )
+
         # Validate SAPO configuration
         if self.use_sapo_loss:
             if self.sapo_tau_pos <= 0 or self.sapo_tau_neg <= 0:
@@ -2416,14 +2678,25 @@ class PPOActorConfig(TrainEngineConfig):
         if self.loss_aggregation not in (
             "token_mean",
             "seq_mean",
+            "turn_mean",
             "prompt_mean",
             "constant",
         ):
             raise ValueError(
                 "loss_aggregation must be 'token_mean', 'seq_mean', "
-                f"'prompt_mean', or 'constant', got {self.loss_aggregation!r}."
+                f"'turn_mean', 'prompt_mean', or 'constant', got {self.loss_aggregation!r}."
             )
-        if self.loss_aggregation == "constant":
+        effective_reductions = (
+            {
+                spec.reduction or self.loss_aggregation
+                for spec in self.losses.values()
+                if spec.enabled and spec.coefficient > 0
+            }
+            if self.losses
+            else {self.loss_aggregation}
+        )
+        uses_constant = "constant" in effective_reductions
+        if uses_constant:
             if (
                 self.loss_aggregation_divisor is None
                 or not math.isfinite(self.loss_aggregation_divisor)
@@ -2431,16 +2704,16 @@ class PPOActorConfig(TrainEngineConfig):
             ):
                 raise ValueError(
                     "loss_aggregation_divisor must be a positive finite value "
-                    "when loss_aggregation='constant'."
+                    "when any active loss uses constant reduction."
                 )
         elif self.loss_aggregation_divisor is not None:
             raise ValueError(
                 "loss_aggregation_divisor is only used when "
-                "loss_aggregation='constant'."
+                "an active loss uses constant reduction."
             )
-        if self.enable_tree_training and self.loss_aggregation != "token_mean":
+        if self.enable_tree_training and effective_reductions != {"token_mean"}:
             raise ValueError(
-                f"loss_aggregation={self.loss_aggregation!r} needs per-sequence "
+                f"Loss reductions {sorted(effective_reductions)} need per-sequence "
                 "boundaries, which tree-packed batches do not carry; tree "
                 "training supports only 'token_mean'."
             )
@@ -2866,6 +3139,26 @@ class SGLangConfig:
         backend = args.pop("fp8_gemm_runner_backend", None)
         if backend is not None:
             args["fp8_gemm_backend"] = backend
+        if pkg_version.is_version_greater_or_equal("sglang", "0.5.20"):
+            if args.get("torchao_config"):
+                raise ValueError(
+                    "SGLang >= 0.5.20 removed --torchao-config; "
+                    "leave sglang.torchao_config empty."
+                )
+            if args.get("enable_nan_detection"):
+                raise ValueError(
+                    "SGLang >= 0.5.20 removed --enable-nan-detection; "
+                    "use the SGLANG_SANITIZE_NAN_LOGITS environment variable instead."
+                )
+            # SGLang split the legacy decode graph options from prefill graphs.
+            for key in ("cuda_graph_max_bs", "cuda_graph_bs"):
+                value = args.pop(key, None)
+                if value is not None:
+                    args.setdefault(f"{key}_decode", value)
+            # SGLang renamed the hybrid-Mamba radix cache strategy option.
+            mamba_strategy = args.pop("mamba_scheduler_strategy", None)
+            if mamba_strategy is not None:
+                args.setdefault("mamba_radix_cache_strategy", mamba_strategy)
         return get_py_cmd("areal.v2.inference_service.sglang.launch_server", args)
 
     @staticmethod
@@ -3062,6 +3355,16 @@ class PRMConfig:
 
 
 @dataclass
+class RolloutTraceConfig:
+    """Opt-in v1 proxy session timing for step rollout breakdown."""
+
+    enabled: bool = field(
+        default=False,
+        metadata={"help": "Track v1 agent sessions for step rollout timing breakdown."},
+    )
+
+
+@dataclass
 class AgentConfig:
     """Configuration for agent workflows and the experimental agent service controller.
 
@@ -3226,6 +3529,10 @@ class AgentConfig:
             "help": "Process-reward shaping applied by the v1 or v2 proxy on concat "
             "trajectory export, before interactions are serialized."
         },
+    )
+    rollout_trace: RolloutTraceConfig = field(
+        default_factory=RolloutTraceConfig,
+        metadata={"help": "Optional v1 session timing for step rollout breakdown."},
     )
 
     def __post_init__(self) -> None:
@@ -3492,6 +3799,28 @@ class InferenceEngineConfig:
         default=None,
         metadata={"help": "API key for the external OpenAI-compatible provider."},
     )
+
+    # Derived on the controller and carried to workers by dataclass RPC.
+    generation_limits: _GenerationLimits = field(
+        default_factory=_GenerationLimits, init=False, repr=False, compare=False
+    )
+
+    @property
+    def effective_context_length(self) -> int | None:
+        return self.generation_limits.context_length
+
+    def with_server_context(
+        self, server_args: Mapping[str, Any] | None
+    ) -> "InferenceEngineConfig":
+        """Resolve the server window without changing a shared rollout config."""
+        from areal.api.alloc_mode import ModelAllocation
+
+        config = copy(self)
+        backend = None
+        if server_args and self.backend != MISSING:
+            backend = ModelAllocation.from_str(self.backend).backend
+        config.generation_limits = resolve_generation_limits(backend, server_args)
+        return config
 
     def __post_init__(self):
         """Validate scheduling_spec length."""
@@ -4549,6 +4878,28 @@ class PPOConfig(BaseExperimentConfig):
 
     def __post_init__(self):
         """Validate the eval generation config."""
+        if self.actor.uses_explicit_kl_loss() and self.ref is None:
+            raise ValueError(
+                "Explicit reference KL requires a reference model ('ref' config)."
+            )
+        # Ordinary advantage preparation replaces behavior scores when
+        # recomputing. Pure MOPD keeps both scores and can still filter.
+        pure_mopd = self.mopd is not None and self.mopd.loss.rl_coefficient == 0
+        if not self.actor.use_decoupled_loss and not (
+            pure_mopd and self.actor.recompute_logprob
+        ):
+            for spec in self.actor.losses.values():
+                if not spec.is_active_reference_kl:
+                    continue
+                rejection = spec.kwargs.get("rejection_sampling")
+                if (
+                    isinstance(rejection, Mapping)
+                    and rejection.get("action", "mask") == "mask"
+                ):
+                    raise ValueError(
+                        "Named reference_kl rejection_sampling requires "
+                        "actor.use_decoupled_loss or pure MOPD with actor.recompute_logprob"
+                    )
         if self.teacher is not None and self.mopd is not None:
             raise ValueError("teacher and mopd cannot be configured at the same time")
         if self.mopd is not None:
@@ -4662,6 +5013,16 @@ class PPOConfig(BaseExperimentConfig):
             raise ValueError("mopd.teacher_engine backend must be Megatron")
         if teacher_engine._version != "v1":
             raise ValueError("mopd.teacher_engine currently requires _version='v1'")
+        requires_rl = self.mopd.loss.rl_coefficient > 0
+        requires_ref = self.ref is not None and (
+            (requires_rl and self.actor.kl_ctl > 0)
+            or self.actor.uses_explicit_kl_loss()
+        )
+        if requires_ref and self.ref._version != "v1":
+            raise ValueError(
+                "mopd with both teacher scoring and reference scoring currently "
+                "requires ref._version='v1'"
+            )
         if not self.rollout.backend.startswith("sglang:"):
             raise ValueError("mopd requires an SGLang rollout backend")
         if self.actor.weight_update_mode != "awex":
