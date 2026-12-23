@@ -3,6 +3,7 @@
 import json
 import os
 import re
+from pathlib import Path
 from typing import TYPE_CHECKING, Optional
 
 from areal.api.cli_args import _DatasetConfig
@@ -84,6 +85,33 @@ def _get_custom_dataset(
     data_worker_cache_attempt_id: str | None = None,
     **kwargs,
 ) -> "Dataset":
+    # Explicit artifact metadata takes precedence over dataset-name heuristics.
+    manifest = Path(path) / "manifest.json"
+    if manifest.is_file():
+        from areal.v2.data_engineering.contracts import ARTIFACT
+
+        try:
+            header = json.loads(manifest.read_bytes())
+        except (ValueError, OSError):
+            if (manifest.parent / "receipt.json").is_file():
+                raise
+            header = {}
+        if isinstance(header, dict) and header.get("artifactType") == ARTIFACT:
+            from areal.v2.data_engineering import verify_artifact
+
+            report = verify_artifact(manifest.parent)
+            if report["format"] == "harbor":
+                from .harbor import get_harbor_rl_dataset
+
+                if type != "rl":
+                    raise ValueError("Harbor tasks require RL training")
+                return get_harbor_rl_dataset(path=path, split=split, **kwargs)
+            from datasets import Dataset
+
+            from areal.v2.data_engineering.operators.ingest import table_rows
+
+            training = manifest.parent / f"train.{report['format']}"
+            return Dataset.from_list(list(table_rows(training)))
     if "gsm8k" in path and type == "sft":
         from .gsm8k import get_gsm8k_sft_dataset
 
