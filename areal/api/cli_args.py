@@ -32,6 +32,7 @@ from areal.utils.constants import (
     PROX_LOGP_METHOD_RECOMPUTE,
     PROX_LOGP_METHODS_ALL,
 )
+from areal.utils.environ import weftmoe_enabled
 from areal.utils.generation_context import GenerationLimits as _GenerationLimits
 from areal.utils.generation_context import resolve_generation_limits
 from areal.utils.seqpack import PACKING_ALGORITHMS
@@ -1778,6 +1779,18 @@ class TrainEngineConfig:
             raise ValueError(
                 f"_version must be either 'v1' or 'v2', got '{self._version}'"
             )
+        # OmegaConf instantiates the schema before composing the actor settings.
+        if (self.backend != MISSING and weftmoe_enabled()) or any(
+            weftmoe_enabled(spec.env_vars) for spec in self.scheduling_spec
+        ):
+            if self._version != "v1" or self.weight_update_mode != "awex":
+                raise ValueError(
+                    "WeftMoE requires _version='v1' and weight_update_mode='awex'"
+                )
+            if self.enable_delta_weight_update:
+                raise ValueError("WeftMoE does not support enable_delta_weight_update")
+            if self.use_lora:
+                raise ValueError("WeftMoE does not support use_lora")
         if self.weight_update_mode == "awex" and not self.megatron.wrap_with_ddp:
             raise ValueError(
                 "weight_update_mode='awex' requires megatron.wrap_with_ddp=true "

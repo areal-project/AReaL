@@ -416,14 +416,17 @@ def test_weftmoe_fp8_requires_bound_distributed_adamw(
     )
     monkeypatch.setenv("AREAL_USE_WEFTMOE", "1")
     monkeypatch.setenv("WEFTMOE_FP8", "1")
-    with pytest.raises(ValueError, match="distributed CPU-staged AdamW"):
+    with pytest.raises(
+        ValueError, match="use_lora" if lora else "distributed CPU-staged AdamW"
+    ):
         engine._weftmoe_token_capacity()
 
 
+@pytest.mark.parametrize("fp8", [False, True])
 @pytest.mark.parametrize("awex", [False, True])
 @pytest.mark.parametrize("operation", ["save", "failed_save", "load", "failed_load"])
 def test_weftmoe_checkpoint_materializes_inside_lease_and_cleans_up(
-    tmp_path, monkeypatch, awex, operation
+    tmp_path, monkeypatch, awex, operation, fp8
 ):
     from contextlib import contextmanager
 
@@ -458,7 +461,9 @@ def test_weftmoe_checkpoint_materializes_inside_lease_and_cleans_up(
         materialized=False, refresh=refresh, discard_materialized=discard
     )
     engine._weftmoe_adapter = SimpleNamespace(
-        master_weights=primary,
+        _masters=primary,
+        master_weights=primary if fp8 else None,
+        weights_updated=refresh,
         restore_bf16_weights=materialize,
         release_bf16_weights=discard,
     )
@@ -495,13 +500,16 @@ def test_weftmoe_checkpoint_materializes_inside_lease_and_cleans_up(
 
 
 @pytest.mark.parametrize("fp8", [False, True])
-def test_awex_publish_restores_bf16_only_after_residency(monkeypatch, fp8):
+@pytest.mark.parametrize("failure", ["init", "convert", "group"])
+def test_awex_publish_restores_bf16_only_after_residency(monkeypatch, fp8, failure):
+    from areal.engine.awex.adapters import megatron_adapter as mod
     from areal.engine.awex.adapters.megatron_adapter import AwexMegatronAdapter
 
     events = []
     weft = SimpleNamespace(
         master_weights=object() if fp8 else None,
         restore_bf16_weights=lambda: events.append("materialize"),
+        release_bf16_weights=lambda: events.append("release"),
     )
     awex = object.__new__(AwexMegatronAdapter)
     awex._legacy_meta_server_client = object()
@@ -509,15 +517,67 @@ def test_awex_publish_restores_bf16_only_after_residency(monkeypatch, fp8):
     awex._engine = SimpleNamespace(_weftmoe_adapter=weft)
     awex._prepare_residency_for_publish = lambda: events.append("resident")
 
-    def before_conversion():
-        events.append("convert")
+    def fail(*args):
+        events.append(failure)
         raise RuntimeError("end of test")
 
-    awex._lazy_initialize_legacy_colocate = before_conversion
+    awex._lazy_initialize_legacy_colocate = fail if failure == "init" else lambda: None
+    awex.get_local_shard_parameters = fail if failure == "convert" else lambda: {}
+    monkeypatch.setattr(mod, "cuda_ipc_allocation", nullcontext)
+    monkeypatch.setattr(mod, "group_tensors_by_shape_and_dtype", fail)
     monkeypatch.setattr(torch.cuda, "ipc_collect", lambda: None)
     with pytest.raises(RuntimeError, match="end of test"):
         awex.execute_legacy_colocate_weight_update(1)
-    assert events == ["resident"] + ([] if fp8 else ["materialize"]) + ["convert"]
+    assert events == ["resident"] + (
+        [failure] if fp8 else ["materialize", failure, "release"]
+    )
+
+
+def test_weftmoe_offload_without_tms_keeps_runtime(monkeypatch):
+    engine = MegatronEngine.__new__(MegatronEngine)
+    engine._weight_residency = None
+    engine._weftmoe_adapter = Mock()
+    engine.is_offload = False
+    monkeypatch.setattr("areal.engine.megatron_engine.is_tms_enabled", lambda: False)
+    with pytest.raises(RuntimeError, match="enable_offload"):
+        engine.offload()
+    engine._weftmoe_adapter.suspend.assert_not_called()
+    assert not engine.is_offload
+
+
+@pytest.mark.parametrize("bridge", ["mbridge", "mcore-bridge"])
+def test_attention_backend_bridge_construction(monkeypatch, bridge):
+    from megatron.core.transformer.enums import AttnBackend
+
+    from areal.engine import megatron_engine as mod
+
+    engine = MegatronEngine.__new__(MegatronEngine)
+    engine.bridge_cls = bridge
+    engine.config = SimpleNamespace(path="test", gradient_checkpointing=False)
+    engine.mcore_config = MegatronEngineConfig(attention_backend="flash")
+    engine.enable_tree_training = engine._r3_enabled = False
+    engine.dtype = torch.bfloat16
+    engine.logger = Mock()
+    engine.parallel_strategy = Mock()
+    mocked = Mock()
+    if bridge == "mbridge":
+        from megatron.core.transformer import TransformerConfig
+
+        mocked.TransformerConfigClass = TransformerConfig
+        monkeypatch.setattr(
+            mod.PretrainedConfig, "from_pretrained", lambda *a, **kw: SimpleNamespace()
+        )
+        monkeypatch.setattr(
+            mod.mbridge.AutoBridge, "from_pretrained", lambda *a, **kw: mocked
+        )
+    else:
+        monkeypatch.setattr(mod, "MCoreBridgeAdapter", mocked)
+    engine._build_hf_mcore_bridge()
+    if bridge == "mbridge":
+        overrides = mocked.set_extra_args.call_args_list[0].kwargs
+    else:
+        overrides = mocked.call_args.kwargs["transformer_config_overrides"]
+    assert overrides["attention_backend"] == AttnBackend.flash
 
 
 @pytest.mark.parametrize("mode", ["off", "legacy", "current", "pending"])

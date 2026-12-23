@@ -56,3 +56,33 @@ def test_example_uses_core_staged_optimizer_config(
     assert config.actor.megatron.cpu_staged_offload.enabled is True
     assert config.actor.megatron.cpu_staged_offload.buffer_count == 2
     assert config.actor.megatron.cpu_staged_offload.bucket_size_mb == 128
+
+
+@pytest.mark.parametrize("top_k", [None, 7, 0])
+def test_weftmoe_entrypoint_forwards_sampling(monkeypatch, top_k):
+    """Exercise the shared DAPO entrypoint up to PPOTrainer.train."""
+    import runpy
+    from unittest.mock import MagicMock
+
+    import areal
+    from areal.api import cli_args
+
+    root = REPOSITORY_ROOT
+    monkeypatch.chdir(root)
+    monkeypatch.setenv("RANK", "1")
+    monkeypatch.setattr(cli_args.name_resolve, "reconfigure", lambda _: None)
+    trainer = MagicMock()
+    monkeypatch.setattr(areal, "PPOTrainer", trainer)
+    monkeypatch.setattr("areal.utils.hf_utils.load_hf_tokenizer", MagicMock())
+    monkeypatch.setattr("areal.dataset.get_custom_dataset", MagicMock())
+    entry = root / "examples/cpu_staged_offload/dapo-math_rl_cpu_staged.py"
+    args = ["--config", str(root / "examples/weftmoe/dapo_math_grpo.yaml")]
+    if top_k is not None:
+        args.append(f"gconfig.top_k={top_k}")
+    runpy.run_path(str(entry))["main"](args)
+    kwargs = trainer.return_value.__enter__.return_value.train.call_args.kwargs
+    assert kwargs["workflow"] == "areal.workflow.openai.math_agent.MathAgent"
+    expected = {"temperature": 1.0, "top_p": 0.95, "max_completion_tokens": 8192}
+    if top_k != 0:
+        expected["extra_body"] = {"top_k": 50 if top_k is None else top_k}
+    assert kwargs["workflow_kwargs"] == expected

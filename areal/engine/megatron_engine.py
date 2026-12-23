@@ -28,6 +28,7 @@ from megatron.core.optimizer import get_megatron_optimizer
 from megatron.core.optimizer_param_scheduler import OptimizerParamScheduler
 from megatron.core.pipeline_parallel import get_forward_backward_func
 from megatron.core.transformer import TransformerConfig
+from megatron.core.transformer.enums import AttnBackend
 from megatron.core.transformer.transformer_block import get_num_layers_to_build
 from megatron.core.transformer.transformer_layer import get_transformer_layer_offset
 from megatron.core.utils import get_model_config
@@ -993,6 +994,10 @@ class MegatronEngine(TrainEngine):
                 "moe_permute_fusion": self.mcore_config.moe_permute_fusion,
                 "moe_router_fusion": self.mcore_config.moe_router_fusion,
             }
+            if self.mcore_config.attention_backend is not None:
+                moe_extra_args["attention_backend"] = AttnBackend[
+                    self.mcore_config.attention_backend
+                ]
             if self._r3_enabled:
                 moe_extra_args["moe_enable_routing_replay"] = True
             if self.mcore_config.moe_shared_expert_overlap is not None:
@@ -1075,6 +1080,10 @@ class MegatronEngine(TrainEngine):
                 "moe_router_fusion": self.mcore_config.moe_router_fusion,
                 "cross_entropy_loss_fusion": self.mcore_config.cross_entropy_loss_fusion,
             }
+            if self.mcore_config.attention_backend is not None:
+                transformer_config_overrides["attention_backend"] = AttnBackend[
+                    self.mcore_config.attention_backend
+                ]
             if self._r3_enabled:
                 transformer_config_overrides["moe_enable_routing_replay"] = True
             for name in (
@@ -1320,12 +1329,13 @@ class MegatronEngine(TrainEngine):
         )
 
     def _weftmoe_token_capacity(self) -> int:
+        if weftmoe_enabled() and self.config.use_lora:
+            raise ValueError("WeftMoE does not support use_lora")
         if weftmoe_fp8_enabled() and (
             self.optimizer_config is None
             or self.optimizer_config.type != "adam"
             or not self.mcore_config.cpu_staged_offload.enabled
             or not self.mcore_config.ddp.use_distributed_optimizer
-            or self.config.use_lora
         ):
             raise ValueError(
                 "WeftMoE FP8 requires a trainable actor with distributed CPU-staged AdamW"
@@ -1463,10 +1473,7 @@ class MegatronEngine(TrainEngine):
                 if finalize_fn is not None:
                     save_kwargs["finalize_fn"] = finalize_fn
                 self.checkpointer.save_checkpoint(meta.path, **save_kwargs)
-                if meta.wait_for_async_save or (
-                    self._weftmoe_adapter is not None
-                    and self._weftmoe_adapter.master_weights is not None
-                ):
+                if meta.wait_for_async_save or self._weftmoe_masters is not None:
                     self.checkpointer.wait_async_saves()
             else:
                 raise ValueError(f"Unknown weight format {meta.weight_format}. ")
@@ -1531,26 +1538,30 @@ class MegatronEngine(TrainEngine):
                 self._assert_checkpoint_model_resident()
             yield
 
+    @property
+    def _weftmoe_masters(self):
+        # The pinned adapter exposes master_weights only for FP8 serialization.
+        # Its unified accessor also covers die-local BF16 checkpoint buffers.
+        adapter = self._weftmoe_adapter
+        return adapter._masters if adapter is not None else None
+
     @contextmanager
     def _materialized_weftmoe_weights(self, *, loading: bool = False):
         adapter = self._weftmoe_adapter
         if adapter is None:
             yield
             return
-        adapter.restore_bf16_weights()
+        masters = self._weftmoe_masters
         try:
+            adapter.restore_bf16_weights()
             yield
         except BaseException:
-            if loading and adapter.master_weights is not None:
-                # A failed checkpoint load may have modified only some masters.
-                # Drop the temporary BF16 view without publishing partial FP8 weights.
-                adapter.master_weights.discard_materialized()
+            if loading and masters is not None:
+                # Never publish partially loaded weights.
+                masters.discard_materialized()
             raise
         finally:
-            if (
-                adapter.master_weights is not None
-                and adapter.master_weights.materialized
-            ):
+            if masters is not None and masters.materialized:
                 adapter.release_bf16_weights()
 
     def _assert_checkpoint_model_resident(self) -> None:
@@ -2835,16 +2846,14 @@ class MegatronEngine(TrainEngine):
             self.is_offload = True
             return
 
-        # Explicit residency drains the adapter in release_memory(), including
-        # direct AWEX calls. Only the TMS fallback needs the hook here.
-        if self._weftmoe_adapter is not None:
-            self._weftmoe_adapter.suspend()
-
         if not is_tms_enabled():
             raise RuntimeError(
                 "torch_memory_saver requires `enable_offload=True` in yaml config."
             )
 
+        # Explicit residency suspends the adapter in release_memory().
+        if self._weftmoe_adapter is not None:
+            self._weftmoe_adapter.suspend()
         self.get_device_stats().log("before offload model")
 
         # Discard gradient buffers via Megatron's native API *before* TMS pause.

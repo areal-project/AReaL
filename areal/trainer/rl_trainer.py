@@ -1607,9 +1607,8 @@ class PPOTrainer:
 
         # Disable some environ for NCCL weight update.
         for spec in self.config.actor.scheduling_spec:
-            spec.env_vars["NCCL_CUMEM_ENABLE"] = (
-                "1" if weftmoe_enabled(spec.env_vars) else "0"
-            )
+            env = spec.env_vars if "AREAL_USE_WEFTMOE" in spec.env_vars else os.environ
+            spec.env_vars["NCCL_CUMEM_ENABLE"] = "1" if weftmoe_enabled(env) else "0"
             spec.env_vars["NCCL_NVLS_ENABLE"] = "0"
 
     def _amend_deterministic_envvar(self):

@@ -645,6 +645,8 @@ def make_mcore_model(
             set_deterministic_algorithms(provider, prebuild=True)
 
         _configure_attention_backend(provider, mcore_config)
+        if hasattr(provider, "attention_backend"):
+            tf_config.attention_backend = provider.attention_backend
         provider.finalize()
 
         if getattr(hf_config, "model_type", None) in (

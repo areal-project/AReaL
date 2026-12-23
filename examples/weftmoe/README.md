@@ -15,9 +15,9 @@ tokenizer.
   CUDA runtime headers from different toolkits can break compilation. The reference BF16
   run used Python 3.12, PyTorch 2.13.0+cu130, Triton 3.7.1, Megatron-Core 0.19.0, SGLang
   0.5.20 and FLA 0.4.2. This branch pins AWEX 0.9.0.
-- Install [WeftMoE #23](https://github.com/yulangz/WeftMoE/pull/23) (revision
-  `88e7f067fdebf8e0cc2abbd9f8035afb2a996e40`) on all workers. Follow the
-  [B300 build instructions](https://github.com/yulangz/WeftMoE/blob/88e7f067fdebf8e0cc2abbd9f8035afb2a996e40/docs/blackwell.md).
+- Install the [WeftMoE #23](https://github.com/yulangz/WeftMoE/pull/23) merge commit
+  (revision `c9bd995eca84781b62b92837c0ef39f25131691a`) on all workers. Follow the
+  [B300 build instructions](https://github.com/yulangz/WeftMoE/blob/c9bd995eca84781b62b92837c0ef39f25131691a/docs/blackwell.md).
   The JIT requires CUDA 13 NVCC, a C++20 host compiler, the matching CUTLASS submodule
   and writable caches. Leave `WEFTMOE_TENSOR_EXTENSION` unset for JIT. Backends that
   load a fixed extension validate it on the worker. Only set it to a matching binary
@@ -128,15 +128,16 @@ room for input-length checks on resubmission. It does not increase the total tok
 budget.
 
 For
-[Hopper](https://github.com/yulangz/WeftMoE/blob/88e7f067fdebf8e0cc2abbd9f8035afb2a996e40/docs/usage.md),
+[Hopper](https://github.com/yulangz/WeftMoE/blob/c9bd995eca84781b62b92837c0ef39f25131691a/docs/usage.md),
 select compatible attention kernels and the appropriate WeftMoE build. Earlier Hopper
 adapter tests used PyTorch 2.9.1+cu129 and SGLang 0.5.10.post1. A 122B run requires the
 matching checkpoint and expert dimensions. Never reuse a fixed 35B extension for 122B.
 
 ## Integration boundaries
 
-This recipe supports the v1 `PPOTrainer` colocated AWEX path. It does not enable WeftMoE
-FP8 in the v2 service or DTE weight-update paths.
+Both BF16 and FP8 require v1 `PPOTrainer` with colocated AWEX and full weight updates.
+WeftMoE rejects LoRA, v2 and delta updates. SGLang needs the AWEX metadata address, the
+Triton MoE runner and disabled shared-expert fusion.
 
 The Megatron adapter is installed before training, invalidated after optimizer updates,
 suspended before memory offload, and closed at engine teardown. Checkpoint operations
@@ -146,8 +147,9 @@ In FP8 mode, the staged optimizer publishes expert weights from its FP32 staging
 Both roles must use the same scale grid (32 × 32 on SM103, 128 × 128 on SM90). AWEX
 sends W bytes and FP32 block scales using its existing canonical parameter mapping; it
 does not send W-transpose. SGLang rebuilds its receive views after memory restoration
-and commits the new version after the transfer. The AWEX package and transport protocol
-are unchanged.
+and drops temporary views immediately after the transfer. If training fails before the
+update, BF16 can resume the previous weights. FP8 requires a fresh AWEX update because
+offload discards the old weights.
 
 ## Verification
 

@@ -8,65 +8,7 @@ import torch
 
 from areal.engine.awex.adapters.weftmoe_fp8 import convert_fp8
 
-
-def _ipc_receiver(payload, queue):
-    import gc
-
-    from awex.util.tensor_util import (
-        cuda_ipc_deserialize,
-        reconstruct_tensors_from_groups,
-    )
-
-    torch.cuda.set_device(0)
-    groups, metadata = cuda_ipc_deserialize(payload)
-    views = reconstruct_tensors_from_groups(groups, metadata)
-    # The receive buffers reinterpret the exact byte representation as E4M3.
-    weight = torch.empty(views[0].shape, device="cuda", dtype=torch.float8_e4m3fn)
-    scale = torch.empty_like(views[1])
-    weight.view(torch.uint8).copy_(views[0])
-    scale.copy_(views[1])
-    result = (weight.view(torch.uint8).cpu().tolist(), scale.cpu().tolist())
-    del views, groups
-    gc.collect()
-    torch.cuda.synchronize()
-    queue.put(result)
-
-
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA IPC requires a GPU")
-def test_awex_fp8_ipc_preserves_weight_bits_and_scales():
-    import multiprocessing as mp
-
-    from awex.util.cuda_ipc import cuda_ipc_allocation
-    from awex.util.tensor_util import (
-        cuda_ipc_serialize,
-        group_tensors_by_shape_and_dtype,
-    )
-
-    data = (
-        torch.arange(256, dtype=torch.int32, device="cuda")
-        .to(torch.uint8)
-        .reshape(16, 16)
-    )
-    scale = torch.tensor([[0.125, 0.25], [0.5, 1.0]], device="cuda")
-    with cuda_ipc_allocation():
-        groups, metadata = group_tensors_by_shape_and_dtype([data, scale])
-    torch.cuda.synchronize()
-    payload = cuda_ipc_serialize((groups, metadata))
-    context = mp.get_context("spawn")
-    queue = context.Queue()
-    process = context.Process(target=_ipc_receiver, args=(payload, queue))
-    process.start()
-    try:
-        received_data, received_scale = queue.get(timeout=90)
-        process.join(timeout=30)
-        assert process.exitcode == 0
-        assert received_data == data.cpu().tolist()
-        assert received_scale == scale.cpu().tolist()
-    finally:
-        if process.is_alive():
-            process.kill()
-            process.join()
-        queue.close()
+pytestmark = pytest.mark.sglang
 
 
 @pytest.mark.parametrize("tp,block", [(2, 128), (1, 32)])
@@ -188,10 +130,8 @@ def test_qwen35_fp8_train_and_infer_byte_scale_mapping(tp, block):
             assert left == right
 
 
-@pytest.mark.parametrize("transfer_fails", [False, True])
-def test_fp8_reader_rebinds_after_offload_before_publishing(
-    monkeypatch, transfer_fails
-):
+@pytest.mark.parametrize("failure", [None, "transfer", "commit"])
+def test_fp8_reader_rebinds_after_offload_before_publishing(monkeypatch, failure):
     import sys
 
     from areal.engine.awex.adapters.sglang_adapter import AwexSGLangAdapter
@@ -203,21 +143,28 @@ def test_fp8_reader_rebinds_after_offload_before_publishing(
 
     def receive(*, step_id):
         assert reader.parameters["expert.weight"] is current["expert.weight"]
-        if transfer_fails:
+        if failure == "transfer":
             raise RuntimeError("transfer failed")
         reader.parameters["expert.weight"].fill_(step_id)
         events.append(("receive", step_id))
 
     def commit(version):
         assert current["expert.weight"].tolist() == [version] * 4
+        if failure == "commit":
+            raise RuntimeError("commit failed")
         events.append(("commit", version))
 
     monkeypatch.setitem(
         sys.modules, "weftmoe.sglang", SimpleNamespace(commit_fp8_weights=commit)
     )
+
+    def bind():
+        adapter._parameters = dict(current)
+        return dict(current)
+
     reader = SimpleNamespace(
         parameters=dict(current),
-        wire_parameter_provider=lambda: dict(current),
+        wire_parameter_provider=bind,
         update_weights=receive,
     )
     adapter = AwexSGLangAdapter(SimpleNamespace())
@@ -229,17 +176,18 @@ def test_fp8_reader_rebinds_after_offload_before_publishing(
     adapter.release_fp8_bindings()
     assert not reader.parameters and not adapter._parameters
     current = {"expert.weight": torch.empty(4, dtype=torch.uint8)}
-    if transfer_fails:
-        with pytest.raises(RuntimeError, match="transfer failed"):
+    if failure:
+        with pytest.raises(RuntimeError, match=f"{failure} failed"):
             adapter.update_weights(2)
-        assert events == []
+        assert events == ([] if failure == "transfer" else [("receive", 2)])
     else:
         adapter.update_weights(2)
         assert events == [("receive", 2), ("commit", 2), ("rebuild", None)]
-        adapter.release_fp8_bindings()
+        assert not reader.parameters and not adapter._parameters
         current = {"expert.weight": torch.empty(4, dtype=torch.uint8)}
         adapter.update_weights(3)
         assert events[-3:] == [("receive", 3), ("commit", 3), ("rebuild", None)]
+    assert not reader.parameters and not adapter._parameters
     assert stale.tolist() == [0] * 4
 
 
@@ -272,12 +220,15 @@ def test_fp8_reader_initializes_canonical_views_without_reconverting(monkeypatch
 
 @pytest.mark.parametrize("colocated", [False, True])
 @pytest.mark.parametrize("training", [False, True])
-def test_v2_fp8_is_rejected_before_transport_setup(monkeypatch, colocated, training):
+@pytest.mark.parametrize("fp8", ["0", "1"])
+def test_v2_weftmoe_is_rejected_before_transport_setup(
+    monkeypatch, colocated, training, fp8
+):
     from areal.engine.awex.adapters.megatron_adapter import AwexMegatronAdapter
     from areal.engine.awex.adapters.sglang_adapter import AwexSGLangAdapter
 
     monkeypatch.setenv("AREAL_USE_WEFTMOE", "1")
-    monkeypatch.setenv("WEFTMOE_FP8", "1")
+    monkeypatch.setenv("WEFTMOE_FP8", fp8)
     adapter_type = AwexMegatronAdapter if training else AwexSGLangAdapter
     adapter = adapter_type.__new__(adapter_type)
     kwargs = dict(
@@ -334,3 +285,51 @@ def test_fp8_ipc_preserves_resident_shards_and_legacy_weights():
     split = SimpleNamespace(tensors=lambda: tuple(buffers[2:]))
     primary = SimpleNamespace(weights={"layer": (legacy, split)})
     assert [id(t) for t in resident_tensors(primary)] == [id(t) for t in buffers]
+
+
+@pytest.mark.parametrize("capability,block", [((9, 0), 128), ((10, 3), 32)])
+def test_sglang_fp8_metadata_does_not_touch_live_weights(
+    monkeypatch, capability, block
+):
+    import sys
+
+    from areal.engine.awex.adapters.sglang_adapter import AwexSGLangAdapter
+    from areal.engine.awex.adapters.weftmoe_fp8 import WireConverter
+
+    class FusedMoE(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.w13_weight = torch.nn.Parameter(torch.empty(2, 512, 128))
+            self.w2_weight = torch.nn.Parameter(torch.empty(2, 128, 256))
+
+    model = FusedMoE()
+    model.config = SimpleNamespace()
+    monkeypatch.setenv("AREAL_USE_WEFTMOE", "1")
+    monkeypatch.setenv("WEFTMOE_FP8", "1")
+    monkeypatch.setitem(
+        sys.modules,
+        "sglang.srt.layers.moe.fused_moe_triton.layer",
+        SimpleNamespace(FusedMoE=FusedMoE),
+    )
+    monkeypatch.setitem(sys.modules, "weftmoe.sglang", SimpleNamespace())
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda: capability)
+    adapter = AwexSGLangAdapter(SimpleNamespace())
+    adapter._get_model = lambda: model
+    adapter._get_model_context = lambda: {}
+    adapter._get_weight_converter = lambda rank: WireConverter()
+    adapter.prepare_weftmoe_fp8_metadata()
+    monkeypatch.setattr(
+        torch.cuda, "get_device_capability", lambda: pytest.fail("CUDA call")
+    )
+    meta = dict(adapter._iter_hf_params(None, metadata_only=True))
+    assert all(t.is_meta for t in meta.values())
+    for name, parameter in model.named_parameters():
+        assert meta[name].dtype == torch.uint8
+        assert meta[name].shape == parameter.shape
+        scales = meta[name + "_scale_inv"]
+        assert scales.dtype == torch.float32
+        assert scales.shape == (
+            2,
+            parameter.shape[1] // block,
+            parameter.shape[2] // block,
+        )

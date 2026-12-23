@@ -48,7 +48,7 @@ from areal.engine.awex.utils import (
 )
 from areal.engine.megatron_utils.weight_residency import MegatronWeightResidency
 from areal.utils import logging
-from areal.utils.environ import envs, weftmoe_fp8_enabled
+from areal.utils.environ import envs, weftmoe_enabled
 
 if TYPE_CHECKING:
     from areal.engine.megatron_engine import MegatronEngine
@@ -394,6 +394,10 @@ class AwexMegatronAdapter(AwexTrainingAdapter):
         return result
 
     def save_parameters(self, save_path: str, names: list[str] | None = None) -> None:
+        if weftmoe_enabled():
+            raise NotImplementedError(
+                "WeftMoE requires the v1 PPOTrainer colocated AWEX path"
+            )
         weights_offloaded = "weights" in self._released_tags
         if weights_offloaded:
             self.resume_memory(tags=["weights"])
@@ -418,9 +422,9 @@ class AwexMegatronAdapter(AwexTrainingAdapter):
         num_engines: int,
         timeout_s: float = 300.0,
     ) -> None:
-        if weftmoe_fp8_enabled():
+        if weftmoe_enabled():
             raise NotImplementedError(
-                "WeftMoE FP8 requires the v1 PPOTrainer colocated AWEX path"
+                "WeftMoE requires the v1 PPOTrainer colocated AWEX path"
             )
         if self._dte_config.enabled:
             validate_dte_world_size(world_size, infer_world_size, train_world_size)
@@ -844,25 +848,9 @@ class AwexMegatronAdapter(AwexTrainingAdapter):
             return optimizer.optimizers
         return [optimizer]
 
-    @torch.no_grad()
-    def execute_legacy_colocate_weight_update(self, version: int) -> None:
-        """Publish v1 colocate weights until the reader acknowledges the IPC export."""
-        from awex.util.tensor_util import (
-            release_tensors,
-        )
-
-        if self._legacy_meta_server_client is None:
-            raise RuntimeError("Legacy AWEX colocate adapter is not initialized")
-        if self._pending_ipc_export is not None:
-            raise RuntimeError(
-                "Previous CUDA IPC export is still awaiting reader acknowledgement"
-            )
-
-        torch.cuda.ipc_collect()
-        self._prepare_residency_for_publish()
-        adapter = getattr(self._engine, "_weftmoe_adapter", None)
-        if adapter is not None and adapter.master_weights is None:
-            adapter.restore_bf16_weights()
+    def _pack_legacy_weights(self, version: int):
+        """Copy live parameters into IPC-owned groups before releasing weights."""
+        from awex.util.tensor_util import release_tensors
 
         self._lazy_initialize_legacy_colocate()
         parameters = self.get_local_shard_parameters()
@@ -906,6 +894,31 @@ class AwexMegatronAdapter(AwexTrainingAdapter):
         parameters.clear()
         gc.collect()
         torch.cuda.empty_cache()
+
+        return group_tensors, metadata, names
+
+    @torch.no_grad()
+    def execute_legacy_colocate_weight_update(self, version: int) -> None:
+        """Publish v1 colocate weights until the reader acknowledges the IPC export."""
+        if self._legacy_meta_server_client is None:
+            raise RuntimeError("Legacy AWEX colocate adapter is not initialized")
+        if self._pending_ipc_export is not None:
+            raise RuntimeError(
+                "Previous CUDA IPC export is still awaiting reader acknowledgement"
+            )
+
+        torch.cuda.ipc_collect()
+        self._prepare_residency_for_publish()
+        adapter = getattr(self._engine, "_weftmoe_adapter", None)
+        materialize = adapter is not None and adapter.master_weights is None
+        try:
+            if materialize:
+                adapter.restore_bf16_weights()
+            group_tensors, metadata, names = self._pack_legacy_weights(version)
+        except BaseException:
+            if materialize:
+                adapter.release_bf16_weights()
+            raise
 
         self.release_memory(tags=["weights"])
 
@@ -1012,9 +1025,9 @@ class AwexMegatronAdapter(AwexTrainingAdapter):
         admin_api_key: str = "areal-admin-key",
         timeout_s: float = 120.0,
     ) -> None:
-        if weftmoe_fp8_enabled():
+        if weftmoe_enabled():
             raise NotImplementedError(
-                "WeftMoE FP8 requires the v1 PPOTrainer colocated AWEX path"
+                "WeftMoE requires the v1 PPOTrainer colocated AWEX path"
             )
         self._colocate_pair_name = pair_name
         self._colocate_kv_store_url = kv_store_url
