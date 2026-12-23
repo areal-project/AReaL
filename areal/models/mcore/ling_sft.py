@@ -199,31 +199,19 @@ class LingPackedSFT(PackedSFTAdapter):
         self, item: MicroBatchItem, *, training: bool, gather_cp_output: bool
     ) -> PackedForwardPlan:
         """Consume Ling-specific CPU metadata before transferring a microbatch."""
+        plan = super().plan_forward(
+            item, training=training, gather_cp_output=gather_cp_output
+        )
         batch = item.padded_mb
-        kwargs = {}
+        kwargs = plan.model_kwargs
         if "router_padding_mask" in batch:
             kwargs["padding_mask"] = batch.pop("router_padding_mask")
             kwargs["pack_nonpad_token_count"] = batch.pop("pack_nonpad_token_count")
-        if "packed_image_plan" in batch:
-            kwargs["packed_image_plan"] = batch.pop("packed_image_plan")
-        if self.options.packed_rope:
-            kwargs["flat_packed_positions"] = True
-        flat_input_ids = (
-            self.options.packed_rope
-            and batch.get("max_seqlen") is not None
-            and all(
-                batch.get(name) is None
-                for name in (
-                    "video_grid_thw",
-                    "pixel_values_videos",
-                    "mm_token_type_ids",
-                )
-            )
+        if not self.options.packed_rope:
+            return plan
+        kwargs["flat_packed_positions"] = True
+        flat_input_ids = batch.get("max_seqlen") is not None and all(
+            batch.get(name) is None
+            for name in ("video_grid_thw", "pixel_values_videos", "mm_token_type_ids")
         )
-        return PackedForwardPlan(
-            model_kwargs=kwargs,
-            flat_input_ids=flat_input_ids,
-            projection_plan=self.plan_projection(
-                item, training=training, gather_cp_output=gather_cp_output
-            ),
-        )
+        return plan._replace(flat_input_ids=flat_input_ids)

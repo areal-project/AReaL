@@ -232,14 +232,19 @@ A new mbridge model can register its exact Hugging Face architecture in
 `areal/models/mcore/registry.py` and supply a `ModelLayout` on the bridge. Use
 `MODEL_THD` when the model packs its own token rows. Vision support, a chunked output
 head and router replay each require their own validated layout. Models using
-`WRAPPER_THD` let the forward wrapper partition the tokens and positions.
+`WRAPPER_THD` let the forward wrapper partition the tokens and positions. A bridge can
+implement `prepare_positions(batch, *, processor, language_model_only)` to supply
+positions before microbatch splitting. Return a batch with `[B, S, 3]` position IDs for
+multimodal mRoPE or return `None` to use the default position handling.
 
 For model-owned THD with zigzag context parallelism, create a `PackedSFTAdapter` per
 worker when packed SFT is enabled. Its forward plan holds model inputs and the output
 projection for one microbatch. Dense and supervised projections share the label and
-restoration logic. The Ling adapter adds router padding, vision sharding, optional
-expert placement, blockwise FP8 alignment and KDA tuning. The generic adapter leaves
-those choices to the model.
+restoration logic. When the adapter supplies an `image_planner`, the loader reads local
+pixels and the base adapter forwards `packed_image_plan` to the model, including on
+ranks with no local pixels. The Ling adapter extends this plan with router padding and
+packed RoPE. It also controls vision sharding, optional expert placement, blockwise FP8
+alignment and KDA tuning.
 
 A bridge can provide `checkpoint_metadata(parallel)` to save replicated metadata and
 check it before any rank loads model or optimizer tensors. Ling also checks native runs

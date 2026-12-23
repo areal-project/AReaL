@@ -4175,9 +4175,11 @@ class MegatronEngine(TrainEngine):
             # the original dense batch avoids retaining a third CPU copy.
             mb_list.data = {}
             return mb_list
+        bridge = getattr(self, "bridge", None)
+        prepare_positions = getattr(bridge, "prepare_positions", None)
         prepared = None
-        if self.bridge_type == "mcore-bridge":
-            prepared = self.bridge.prepare_positions(
+        if callable(prepare_positions):
+            prepared = prepare_positions(
                 input_,
                 processor=self.processor,
                 language_model_only=self.mcore_config.language_model_only,
