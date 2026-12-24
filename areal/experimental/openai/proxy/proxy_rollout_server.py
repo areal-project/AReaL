@@ -24,8 +24,12 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from openai.types.chat import ChatCompletion, ChatCompletionChunk
 from openai.types.chat.completion_create_params import CompletionCreateParams
 from openai.types.responses import Response
-from openai.types.responses.response_create_params import ResponseCreateParams
+from openai.types.responses.response_create_params import (
+    ResponseCreateParamsNonStreaming,
+    ResponseCreateParamsStreaming,
+)
 from pydantic import BaseModel
+from typing_extensions import TypedDict
 
 from areal.api.cli_args import NameResolveConfig
 from areal.experimental.openai.anthropic import (
@@ -1598,12 +1602,33 @@ async def _deferred_openai_sse_stream(
             await openai_stream.aclose()
 
 
+class _ResponseSamplingParams(TypedDict, total=False):
+    # Engine sampling options that the OpenAI SDK sends through extra_body.
+    top_k: int | None
+    stop: str | list[str] | None
+
+
+class _ResponseRequestNonStreaming(
+    ResponseCreateParamsNonStreaming, _ResponseSamplingParams, total=False
+):
+    pass
+
+
+class _ResponseRequestStreaming(
+    ResponseCreateParamsStreaming, _ResponseSamplingParams, total=False
+):
+    pass
+
+
+ResponseRequest = _ResponseRequestNonStreaming | _ResponseRequestStreaming
+
+
 @app.post(
     f"/{RESPONSES_PATHNAME}",
     dependencies=[Depends(validate_json_request)],
 )
 async def responses(
-    request: ResponseCreateParams, session_id: str = Depends(_require_session_key)
+    request: ResponseRequest, session_id: str = Depends(_require_session_key)
 ) -> Response:
     """OpenAI-compatible responses endpoint."""
     if _openai_client is None:

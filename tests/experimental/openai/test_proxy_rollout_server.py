@@ -282,6 +282,76 @@ async def test_responses_http_auxiliary_materializes_tools(monkeypatch, with_too
 
 
 @pytest.mark.asyncio
+async def test_responses_http_forwards_top_k_and_stop_to_engine(monkeypatch):
+    """Sampling fields outside the OpenAI schema must reach the engine request."""
+    from tokenizers import Tokenizer
+    from tokenizers.models import WordLevel
+    from tokenizers.pre_tokenizers import WhitespaceSplit
+    from transformers import PreTrainedTokenizerFast
+
+    from areal.experimental.openai.client import ArealOpenAI
+
+    backend = Tokenizer(
+        WordLevel(
+            {"[UNK]": 0, "[EOS]": 1, "user": 2, "assistant": 3, "task": 4, "answer": 5},
+            unk_token="[UNK]",
+        )
+    )
+    backend.pre_tokenizer = WhitespaceSplit()
+    tokenizer = PreTrainedTokenizerFast(
+        tokenizer_object=backend, unk_token="[UNK]", eos_token="[EOS]"
+    )
+    tokenizer.chat_template = (
+        "{% for m in messages %}{{ m.role }} {{ m.content }} [EOS] {% endfor %}"
+        "{% if add_generation_prompt %}assistant {% endif %}"
+    )
+    requests = []
+
+    class Engine:
+        async def agenerate(self, request):
+            requests.append(request)
+            return ModelResponse(
+                input_tokens=list(request.input_ids),
+                output_tokens=[5, 1],
+                output_logprobs=[-0.2, -0.2],
+                output_versions=[0, 0],
+                stop_reason="stop",
+                tokenizer=tokenizer,
+            )
+
+    client = ArealOpenAI(
+        engine=Engine(),
+        tokenizer=tokenizer,
+        chat_template_type="hf",
+        reasoning_parser="",
+        api_key="test",
+        base_url="http://test.invalid/v1",
+    )
+    monkeypatch.setattr(srv, "_openai_client", client)
+    monkeypatch.setitem(srv._session_cache, "task", SessionData(session_id="task"))
+    monkeypatch.setitem(srv._api_key_to_session, "task-key", "task")
+    try:
+        async with _client() as http:
+            response = await http.post(
+                "/responses",
+                headers={"Authorization": "Bearer task-key"},
+                json={
+                    "model": "test",
+                    "input": "task",
+                    "max_output_tokens": 8,
+                    "top_k": 3,
+                    "stop": ["END"],
+                },
+            )
+    finally:
+        await client.close()
+
+    assert response.status_code == 200, response.text
+    assert requests[0].gconfig.top_k == 3
+    assert requests[0].gconfig.stop == ["END"]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "endpoint,payload,auxiliary",
     [
