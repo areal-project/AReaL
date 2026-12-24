@@ -418,9 +418,11 @@ def concat_tensor_interactions(
         batches.extend(tensors)
         counts.append(sum(get_batch_size(t) for t in tensors))
         rewards.append(reference)
-    if any("token_rewards" in t for t in batches):
+    if collect_eval_scores and any("token_rewards" in t for t in batches):
         # A PRM keep_original fallback exports an answer without process
-        # rewards; zeros leave only its outcome reward, as for unscored turns.
+        # rewards. Evaluation scores ignore them, so zeros only align keys.
+        # Training is excluded: process_weighted shaping scales advantages by
+        # process rewards, so a zero would erase the fallback's outcome signal.
         # Copy rather than mutate, since to_tensor_dict() returns its cache.
         batches = [
             t
