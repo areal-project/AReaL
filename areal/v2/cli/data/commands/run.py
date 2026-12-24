@@ -34,6 +34,7 @@ def run_cmd(config: Path, work_dir: Path | None) -> None:
         LookupError,
         ImportError,
         AttributeError,
+        RuntimeError,
         yaml.YAMLError,
         TransientInfraError,
     ) as exc:
@@ -41,8 +42,18 @@ def run_cmd(config: Path, work_dir: Path | None) -> None:
     click.echo(
         json.dumps(
             {
-                "dataset_id": result.artifact.digest,
                 "dataset_path": str(result.root),
+                "format": result.format,
+                "count": result.count,
+                "summary_path": str(result.summary_path),
+                "outputs": {
+                    sid: {
+                        "dataset_path": str(pub.root),
+                        "format": pub.format,
+                        "count": pub.count,
+                    }
+                    for sid, pub in result.outputs.items()
+                },
                 "stats": result.stats,
             }
         )

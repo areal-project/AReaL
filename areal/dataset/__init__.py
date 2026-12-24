@@ -85,33 +85,6 @@ def _get_custom_dataset(
     data_worker_cache_attempt_id: str | None = None,
     **kwargs,
 ) -> "Dataset":
-    # Explicit artifact metadata takes precedence over dataset-name heuristics.
-    manifest = Path(path) / "manifest.json"
-    if manifest.is_file():
-        from areal.v2.data_engineering.contracts import ARTIFACT
-
-        try:
-            header = json.loads(manifest.read_bytes())
-        except (ValueError, OSError):
-            if (manifest.parent / "receipt.json").is_file():
-                raise
-            header = {}
-        if isinstance(header, dict) and header.get("artifactType") == ARTIFACT:
-            from areal.v2.data_engineering import verify_artifact
-
-            report = verify_artifact(manifest.parent)
-            if report["format"] == "harbor":
-                from .harbor import get_harbor_rl_dataset
-
-                if type != "rl":
-                    raise ValueError("Harbor tasks require RL training")
-                return get_harbor_rl_dataset(path=path, split=split, **kwargs)
-            from datasets import Dataset
-
-            from areal.v2.data_engineering.operators.ingest import table_rows
-
-            training = manifest.parent / f"train.{report['format']}"
-            return Dataset.from_list(list(table_rows(training)))
     if "gsm8k" in path and type == "sft":
         from .gsm8k import get_gsm8k_sft_dataset
 
@@ -246,8 +219,32 @@ def _get_custom_dataset(
             **kwargs,
         )
     else:
-        # Fallback: try loading as a generic HuggingFace dataset from disk.
-        # This supports arbitrary datasets saved via dataset.save_to_disk().
+        # Fallback: support native tabular outputs (data.jsonl / data.parquet)
+        # or generic HuggingFace datasets saved via dataset.save_to_disk().
+        local_path = Path(path)
+        tabular_file: Path | None = None
+        if local_path.is_file() and local_path.suffix in {".jsonl", ".parquet"}:
+            tabular_file = local_path
+        elif local_path.is_dir():
+            for candidate in ("data.parquet", "data.jsonl"):
+                if (local_path / candidate).is_file():
+                    tabular_file = local_path / candidate
+                    break
+        if tabular_file is not None:
+            from datasets import Dataset
+
+            if tabular_file.suffix == ".parquet":
+                import pyarrow.parquet as pq
+
+                rows = [
+                    row
+                    for batch in pq.ParquetFile(tabular_file).iter_batches()
+                    for row in batch.to_pylist()
+                ]
+            else:
+                with tabular_file.open("rb") as stream:
+                    rows = [json.loads(line) for line in stream if line.strip()]
+            return Dataset.from_list(rows)
         try:
             from datasets import DatasetDict, load_from_disk
 
