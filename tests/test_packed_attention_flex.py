@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: Apache-2.0
+
 """Fused packed attention via flex_attention BlockMask (issue #2120)."""
 
 import pytest
