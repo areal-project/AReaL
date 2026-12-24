@@ -45,6 +45,19 @@ async def _use_client(
 
 
 @async_httpx_retry
+async def _request_with_retry(
+    client: httpx.AsyncClient, method: str, url: str, **kwargs: Any
+) -> httpx.Response:
+    """Send one request, retrying transient transport errors.
+
+    Callers translate httpx errors into gateway errors. The retry has to
+    wrap the bare request rather than the caller: once a ``TransportError``
+    has been turned into ``RouterUnreachableError`` it no longer matches
+    the retry predicate, so a decorator on the caller would never retry.
+    """
+    return await client.request(method, url, **kwargs)
+
+
 async def query_router(
     router_addr: str,
     api_key: str | None = None,
@@ -98,8 +111,13 @@ async def query_router(
             headers["Authorization"] = f"Bearer {admin_api_key}"
 
         async with _use_client(client, timeout) as c:
-            resp = await c.post(
-                f"{router_addr}/route", json=payload, headers=headers, timeout=timeout
+            resp = await _request_with_retry(
+                c,
+                "POST",
+                f"{router_addr}/route",
+                json=payload,
+                headers=headers,
+                timeout=timeout,
             )
 
         if resp.status_code == 404:
@@ -126,7 +144,6 @@ async def query_router(
         ) from exc
 
 
-@async_httpx_retry
 async def register_session_in_router(
     router_addr: str,
     sessions: list[dict[str, str]],
@@ -150,7 +167,9 @@ async def register_session_in_router(
         }
 
         async with _use_client(client, timeout) as c:
-            resp = await c.post(
+            resp = await _request_with_retry(
+                c,
+                "POST",
                 f"{router_addr}/register_session",
                 json=payload,
                 headers=headers,
@@ -191,7 +210,6 @@ async def revoke_session_in_router(
         logger.warning("Failed to remove group %s in router: %s", group_id, exc)
 
 
-@async_httpx_retry
 async def get_all_worker_addrs(
     router_addr: str,
     admin_api_key: str,
@@ -205,7 +223,9 @@ async def get_all_worker_addrs(
     """
     try:
         async with _use_client(client, timeout) as c:
-            resp = await c.get(
+            resp = await _request_with_retry(
+                c,
+                "GET",
                 f"{router_addr}/workers",
                 headers={"Authorization": f"Bearer {admin_api_key}"},
                 timeout=timeout,
@@ -217,7 +237,6 @@ async def get_all_worker_addrs(
         raise RouterUnreachableError(f"Failed to get workers: {exc}") from exc
 
 
-@async_httpx_retry
 async def register_model_in_router(
     router_addr: str,
     model: str,
@@ -231,7 +250,9 @@ async def register_model_in_router(
 ) -> dict:
     try:
         async with _use_client(client, timeout) as c:
-            resp = await c.post(
+            resp = await _request_with_retry(
+                c,
+                "POST",
                 f"{router_addr}/register_model",
                 json={
                     "model": model,
@@ -250,7 +271,6 @@ async def register_model_in_router(
         raise RouterUnreachableError(f"Router unreachable: {exc}") from exc
 
 
-@async_httpx_retry
 async def route_external_model(
     router_addr: str,
     name: str,
@@ -261,7 +281,9 @@ async def route_external_model(
 ) -> dict:
     try:
         async with _use_client(client, timeout) as c:
-            resp = await c.post(
+            resp = await _request_with_retry(
+                c,
+                "POST",
                 f"{router_addr}/route",
                 json={"model": name},
                 headers={"Authorization": f"Bearer {admin_api_key}"},
@@ -279,7 +301,6 @@ async def route_external_model(
         raise RouterUnreachableError(f"Router unreachable: {exc}") from exc
 
 
-@async_httpx_retry
 async def list_models_from_router(
     router_addr: str,
     admin_api_key: str,
@@ -289,7 +310,9 @@ async def list_models_from_router(
 ) -> list[str]:
     try:
         async with _use_client(client, timeout) as c:
-            resp = await c.get(
+            resp = await _request_with_retry(
+                c,
+                "GET",
                 f"{router_addr}/models",
                 headers={"Authorization": f"Bearer {admin_api_key}"},
                 timeout=timeout,
@@ -300,7 +323,6 @@ async def list_models_from_router(
         raise RouterUnreachableError(f"Router unreachable: {exc}") from exc
 
 
-@async_httpx_retry
 async def remove_model_from_router(
     router_addr: str,
     name: str,
@@ -312,7 +334,9 @@ async def remove_model_from_router(
     """Remove an external model from the router registry (best-effort rollback)."""
     try:
         async with _use_client(client, timeout) as c:
-            resp = await c.post(
+            resp = await _request_with_retry(
+                c,
+                "POST",
                 f"{router_addr}/remove_model",
                 json={"name": name},
                 headers={"Authorization": f"Bearer {admin_api_key}"},
@@ -323,7 +347,6 @@ async def remove_model_from_router(
         pass  # Best-effort rollback; swallow errors
 
 
-@async_httpx_retry
 async def resolve_worker_addr(
     router_addr: str,
     admin_api_key: str,
@@ -345,7 +368,9 @@ async def resolve_worker_addr(
     """
     try:
         async with _use_client(client, timeout) as c:
-            resp = await c.get(
+            resp = await _request_with_retry(
+                c,
+                "GET",
                 f"{router_addr}/resolve_worker/{worker_id}",
                 headers={"Authorization": f"Bearer {admin_api_key}"},
                 timeout=timeout,
