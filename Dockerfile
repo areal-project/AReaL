@@ -1,4 +1,3 @@
-# syntax=docker/dockerfile:1
 # Build the SGLang and vLLM images from the same Dockerfile.
 # VARIANT selects the matching base image and CUDA extension build.
 #
@@ -318,17 +317,12 @@ CMD ["/bin/bash"]
 FROM lmsysorg/sglang:v1.0.1 AS sglang-deps
 WORKDIR /
 
-ENV AREAL_SGLANG_VENV=/opt/sglang \
-    AREAL_SGLANG_CUDA_HOME=/usr/local/cuda-13.4 \
-    AREAL_SGLANG_CUDA_VERSION="${CUDA_VERSION}" \
-    AREAL_SGLANG_LIBRARY_PATH="${LD_LIBRARY_PATH}" \
-    AREAL_SGLANG_PYTHON=/opt/sglang/bin/areal-infer
-
-RUN /opt/sglang/bin/python -c 'import sys, torch, transformers, sglang; \
+RUN /opt/sglang/bin/python -c 'import cv2, sys, torch, transformers, sglang; \
     from importlib.metadata import version; \
     assert sys.version_info[:2] == (3, 12) and sys.prefix == "/opt/sglang"; \
     assert sglang.__version__ == "1.0.1" and transformers.__version__ == "5.19.0"; \
     assert torch.__version__ == "2.15.0+cu134" and torch.version.cuda == "13.4"; \
+    assert version("mooncake-transfer-engine-cuda13") == "0.3.14"; \
     assert version("sglang-kernel") == "0.4.12+cu134"; \
     assert version("flashinfer-python") == version("flashinfer-cubin") == "0.7.7"; \
     assert version("flashinfer-jit-cache-sm103a") == "0.7.7+cu134"'
@@ -383,8 +377,8 @@ RUN set -eu; \
     done
 
 RUN nvcc --version | grep 'release 13.0' \
-    && "${AREAL_SGLANG_CUDA_HOME}/bin/nvcc" --version | grep 'release 13.4' \
-    && test -e "${AREAL_SGLANG_CUDA_HOME}/compat/libcuda.so.1"
+    && "/usr/local/cuda-13.4/bin/nvcc" --version | grep 'release 13.4' \
+    && test -e "/usr/local/cuda-13.4/compat/libcuda.so.1"
 
 FROM sglang-inference AS sglang-runtime
 
@@ -547,26 +541,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 RUN --mount=type=cache,target=/root/.cache/uv \
     uv --no-config pip install --python /opt/.venv/bin/python \
         "opencv-python-headless==4.10.0.84" "mooncake-transfer-engine-cuda13==0.3.13" \
-    && LD_LIBRARY_PATH="${AREAL_SGLANG_CUDA_HOME}/compat:${LD_LIBRARY_PATH}" \
+    && LD_LIBRARY_PATH="/usr/local/cuda-13.4/compat:${LD_LIBRARY_PATH}" \
        python -c 'import cv2, torch; from mooncake.engine import TransferEngine; assert torch.__version__.startswith("2.13.0+cu130")'
-
-# Restore the official toolchain for rollout subprocesses only. R580 needs
-# the image's forward-compatibility libraries to JIT CUDA 13.4 PTX on B300.
-COPY --chmod=755 <<'SH' /opt/sglang/bin/areal-infer
-#!/bin/sh
-set -eu
-export VIRTUAL_ENV="$AREAL_SGLANG_VENV" CUDA_HOME="$AREAL_SGLANG_CUDA_HOME"
-export CUDA_VERSION="$AREAL_SGLANG_CUDA_VERSION"
-export PATH="$VIRTUAL_ENV/bin:$CUDA_HOME/bin:$PATH"
-export TRITON_PTXAS_PATH="$CUDA_HOME/bin/ptxas"
-export LD_LIBRARY_PATH="$AREAL_SGLANG_LIBRARY_PATH"
-export LIBRARY_PATH="$CUDA_HOME/lib64/stubs"
-unset CPATH CUDNN_HOME TORCH_CUDA_ARCH_LIST
-if grep -qsE '^NVRM version:.*[[:space:]]580[.]' /proc/driver/nvidia/version; then
-    export LD_LIBRARY_PATH="$CUDA_HOME/compat:$LD_LIBRARY_PATH"
-fi
-exec "$VIRTUAL_ENV/bin/python" "$@"
-SH
 
 ENV FNM_DIR=/root/.fnm
 ENV NODE_VERSION=24.15.0
@@ -594,20 +570,12 @@ COPY . /AReaL
 RUN uv pip install --no-cache-dir --no-deps -e /AReaL
 
 # Link against the driver stub at build time only.
-ENV PREPEND_LD_LIBRARY_PATH="${AREAL_SGLANG_CUDA_HOME}/compat:${CUDNN_HOME}/lib" \
+ENV PREPEND_LD_LIBRARY_PATH="/usr/local/cuda-13.4/compat:${CUDNN_HOME}/lib" \
     LIBRARY_PATH="${CUDA_HOME}/lib64/stubs:${LIBRARY_PATH}"
 RUN test -e "${CUDA_HOME}/lib64/stubs/libcuda.so" \
     && test -e "${CUDNN_HOME}/lib/libcudnn.so.9"
 
-# AReaL's AWEX plugin needs the remaining trainer dependencies. Resolve them
-# last, after the official editable SGLang installation and its native wheels.
-RUN printf '%s\n' /AReaL "${VIRTUAL_ENV}/lib/python3.12/site-packages" \
-      > "${AREAL_SGLANG_VENV}/lib/python3.12/site-packages/zz-areal.pth" \
-    && "${AREAL_SGLANG_PYTHON}" -c 'import cv2, sglang, torch, transformers; \
-    from importlib.metadata import version; \
-    assert sglang.__version__ == "1.0.1" and torch.version.cuda == "13.4"; \
-    assert transformers.__version__ == "5.19.0" and version("mooncake-transfer-engine-cuda13") == "0.3.14"' \
-    && python -c 'import torch; from importlib.metadata import version; \
+RUN python -c 'import torch; from importlib.metadata import version; \
     assert torch.version.cuda == "13.0" and version("megatron-core") == "0.19.0"; \
     assert version("transformer-engine") == "2.20.2" and version("mooncake-transfer-engine-cuda13") == "0.3.13"'
 
