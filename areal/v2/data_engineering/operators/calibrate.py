@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""HumanEval pass@k over valid attempts, with optional private local grading."""
+"""HumanEval pass@k over valid attempts, with optional field-projected grading."""
 
 from __future__ import annotations
 
@@ -11,7 +11,7 @@ from dataclasses import dataclass, field, replace
 from ..contracts import DataRecord, JsonObject, positive_int
 from ..execution_utils import batches
 from ..operator import DataOperator, OperatorContext, OperatorResult
-from .map import resolve
+from .map import project_fields, resolve
 
 
 @dataclass
@@ -20,6 +20,8 @@ class CalibrateOperator(DataOperator):
     attempts: int = 1
     k: int = 1
     grader: str | None = None
+    input_fields: list[str] | None = None
+    grader_fields: list[str] | None = None
     params: JsonObject = field(default_factory=dict)
     batch_size: int = 256
 
@@ -29,6 +31,18 @@ class CalibrateOperator(DataOperator):
         positive_int(self.batch_size, "batch_size")
         if not isinstance(self.params, dict):
             raise ValueError("calibrate params must be an object")
+        for label, fields in (
+            ("input_fields", self.input_fields),
+            ("grader_fields", self.grader_fields),
+        ):
+            if fields is not None and (
+                not isinstance(fields, list)
+                or not fields
+                or not all(isinstance(name, str) and name for name in fields)
+            ):
+                raise ValueError(
+                    f"calibrate.{label} must be a nonempty list of field names"
+                )
         self.fn, self.digest = resolve(self.implementation)
         self.grade, self.grade_digest = (
             resolve(self.grader) if self.grader else (None, None)
@@ -46,7 +60,9 @@ class CalibrateOperator(DataOperator):
                 requests = (
                     {
                         "task_id": r.task_id,
-                        "public": r.public,
+                        "data": project_fields(
+                            r.data, self.input_fields, label="calibrate.input_fields"
+                        ),
                         "attempt": i,
                         "params": self.params,
                     }
@@ -59,6 +75,15 @@ class CalibrateOperator(DataOperator):
                 for record in batch:
                     result.stats.before += 1
                     valid = correct = 0
+                    target = (
+                        project_fields(
+                            record.data,
+                            self.grader_fields,
+                            label="calibrate.grader_fields",
+                        )
+                        if self.grade
+                        else None
+                    )
                     for _ in range(self.attempts):
                         outcome = next(outcomes)
                         outcome.count(result.stats)
@@ -68,7 +93,7 @@ class CalibrateOperator(DataOperator):
                         if outcome.status == "business":
                             continue
                         passed = (
-                            self.grade(outcome.value, copy.deepcopy(record.reference))
+                            self.grade(outcome.value, copy.deepcopy(target))
                             if self.grade
                             else outcome.value
                         )
@@ -87,7 +112,7 @@ class CalibrateOperator(DataOperator):
                         else None,
                     }
                     result.stats.after += 1
-                    yield replace(record, metadata=record.metadata | metrics)
+                    yield replace(record, data=record.data | metrics)
                 if next(outcomes, None) is not None:
                     raise ValueError("Unexpected extra calibration outcome")
 
