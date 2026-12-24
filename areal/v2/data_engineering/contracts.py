@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""OCI image-spec 1.1 artifact descriptors and RFC 8785 identities."""
+"""Core data records, execution counters, and RFC 8785 deterministic identities."""
 
 from __future__ import annotations
 
@@ -7,7 +7,7 @@ import hashlib
 import json
 import math
 import re
-from dataclasses import asdict, dataclass, field
+from dataclasses import dataclass, field
 from decimal import Decimal
 from typing import Any
 
@@ -17,12 +17,6 @@ JsonObject = dict[str, Any]
 def positive_int(value: int, name: str, *, minimum: int = 1) -> None:
     if type(value) is not int or value < minimum:
         raise ValueError(f"{name} must be an integer >= {minimum}")
-
-
-TITLE = "org.opencontainers.image.title"
-MANIFEST = "application/vnd.oci.image.manifest.v1+json"
-ARTIFACT = "application/vnd.areal.dataset.v1"
-CONFIG = "application/vnd.areal.data.report.v1+json"
 
 
 def _encode(value: Any) -> str:
@@ -68,80 +62,32 @@ def validate_digest(digest: str) -> None:
 
 
 @dataclass(frozen=True)
-class ArtifactRef:
-    digest: str
-    size: int
-    mediaType: str = MANIFEST
-
-    def __post_init__(self) -> None:
-        validate_digest(self.digest)
-        positive_int(self.size, "size", minimum=0)
-        if not isinstance(self.mediaType, str) or "/" not in self.mediaType:
-            raise ValueError("Invalid mediaType")
-
-
-@dataclass(frozen=True)
-class BlobDescriptor(ArtifactRef):
-    annotations: dict[str, str] = field(default_factory=dict)
-
-    @property
-    def name(self) -> str:
-        return self.annotations[TITLE]
-
-
-@dataclass(frozen=True)
-class ArtifactManifest:
-    config: BlobDescriptor
-    layers: tuple[BlobDescriptor, ...]
-    annotations: dict[str, str] = field(default_factory=dict)
-    schemaVersion: int = 2
-    mediaType: str = MANIFEST
-    artifactType: str = ARTIFACT
-
-    def encode(self) -> bytes:
-        return canonical_json_bytes(asdict(self))
-
-    @property
-    def ref(self) -> ArtifactRef:
-        data = self.encode()
-        return ArtifactRef(sha256_digest(data), len(data))
-
-
-@dataclass(frozen=True)
-class ProductionReceipt:
-    artifact: ArtifactRef
-    # Run-dependent counters stay outside the content identity.
-    stats: list[JsonObject]
-
-
-@dataclass(frozen=True)
 class DataRecord:
-    """Only public is forwarded to synthesis and inference functions."""
-
     task_id: str
-    public: JsonObject
-    reference: JsonObject = field(default_factory=dict)
-    metadata: JsonObject = field(default_factory=dict)
+    data: JsonObject
+    files: dict[str, JsonObject] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         if not isinstance(self.task_id, str) or not self.task_id.strip():
             raise ValueError("task_id must be a nonempty string")
-        if not all(
-            isinstance(v, dict) for v in (self.public, self.reference, self.metadata)
-        ):
-            raise ValueError("public, reference and metadata must be objects")
-        if {"task_id", "reference", "metadata"} & self.public.keys():
-            raise ValueError("Reserved record field in public view")
+        if not isinstance(self.data, dict):
+            raise ValueError("data must be a JSON object")
+        if not isinstance(self.files, dict):
+            raise ValueError("files must be a mapping")
+        for path, info in self.files.items():
+            if not isinstance(path, str) or not path or not isinstance(info, dict):
+                raise ValueError("Invalid file descriptor in record")
+            validate_digest(str(info.get("digest", "")))
 
 
 @dataclass
 class ExecutionStats:
     before: int = 0
     after: int = 0
+    duplicates: int = 0
+    excluded: int = 0
+    eligible: int = 0
     cache_hits: int = 0
     retries: int = 0
     business_failures: int = 0
     infra_failures: int = 0
-    excluded: int = 0
-    duplicates: int = 0
-    eligible: int = 0

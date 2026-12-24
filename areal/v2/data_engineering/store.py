@@ -11,8 +11,8 @@ from pathlib import Path
 from typing import Protocol
 
 from .contracts import (
-    ArtifactManifest,
     JsonObject,
+    canonical_json_bytes,
     sha256_digest,
     validate_digest,
 )
@@ -22,7 +22,8 @@ from .snapshot import file_digest, json_bytes
 class MetadataStore(Protocol):
     def record(
         self,
-        manifest: ArtifactManifest,
+        step_digest: str,
+        metadata: JsonObject,
         parent: str | list[str] | None,
         stats: JsonObject,
     ) -> None: ...
@@ -37,8 +38,8 @@ class SQLiteMetadataStore:
         self.db = sqlite3.connect(path)
         path.chmod(0o600)
         self.db.executescript("""
-            CREATE TABLE IF NOT EXISTS artifacts (
-                digest CHAR(71) PRIMARY KEY, manifest TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS step_records (
+                digest CHAR(71) PRIMARY KEY, metadata TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS lineage (
                 child CHAR(71), parent CHAR(71), PRIMARY KEY(child, parent));
             CREATE TABLE IF NOT EXISTS request_cache (
@@ -51,11 +52,12 @@ class SQLiteMetadataStore:
 
     def record(
         self,
-        manifest: ArtifactManifest,
+        step_digest: str,
+        metadata: JsonObject,
         parent: str | list[str] | None,
         stats: JsonObject,
     ) -> None:
-        key = manifest.ref.digest
+        validate_digest(step_digest)
         parents = (
             [parent]
             if isinstance(parent, str)
@@ -65,16 +67,16 @@ class SQLiteMetadataStore:
         )
         with self.db:
             self.db.execute(
-                "INSERT OR IGNORE INTO artifacts VALUES (?,?)",
-                (key, manifest.encode().decode()),
+                "INSERT OR IGNORE INTO step_records VALUES (?,?)",
+                (step_digest, canonical_json_bytes(metadata).decode()),
             )
             for item in parents:
                 self.db.execute(
-                    "INSERT OR IGNORE INTO lineage VALUES (?,?)", (key, item)
+                    "INSERT OR IGNORE INTO lineage VALUES (?,?)", (step_digest, item)
                 )
             self.db.execute(
                 "INSERT INTO audit VALUES (?)",
-                (json.dumps({"artifact": key, **stats}),),
+                (json.dumps({"step_digest": step_digest, **stats}),),
             )
 
     def audit(self, event: JsonObject) -> None:
