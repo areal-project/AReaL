@@ -1,17 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 
-"""Data operators, local execution, and content-addressed dataset snapshots."""
+"""Data operators, local execution, and native dataset export."""
 
-from .artifacts import materialize_tree, store_tree, verify_artifact
+from .artifacts import materialize_tree, store_tree
 from .config import DataPipelineConfig, ExecutorConfig, OperatorStepConfig, StoreConfig
 from .contracts import (
-    ArtifactManifest,
-    ArtifactRef,
-    BlobDescriptor,
     DataRecord,
     ExecutionStats,
     JsonObject,
-    ProductionReceipt,
     canonical_json_bytes,
     sha256_digest,
 )
@@ -22,6 +18,7 @@ from .executor import (
     LocalExecutor,
     TransientInfraError,
 )
+from .join import JoinConfig, JoinedTask, JoinStrategy, join_named_inputs
 from .operator import (
     DataOperator,
     OperatorContext,
@@ -29,6 +26,7 @@ from .operator import (
     OperatorResult,
     Pipeline,
     PipelineResult,
+    PublishedOutput,
 )
 from .operators import (
     CalibrateOperator,
@@ -36,11 +34,20 @@ from .operators import (
     ExportOperator,
     ExternalToolOperator,
     FilterSelectOperator,
+    GroupByOperator,
+    HarborLayout,
+    HarborSlotSource,
     IngestOperator,
     MapOperator,
+    OutputContract,
     default_registry,
 )
-from .snapshot import DatasetSnapshot, export_hf_dataset, load_snapshot
+from .snapshot import (
+    DatasetSnapshot,
+    detect_dataset_format,
+    export_hf_dataset,
+    load_snapshot,
+)
 from .store import (
     BlobStore,
     LocalBlobStore,
@@ -50,9 +57,6 @@ from .store import (
 )
 
 __all__ = [
-    "ArtifactManifest",
-    "ArtifactRef",
-    "BlobDescriptor",
     "BlobStore",
     "BusinessFailure",
     "CalibrateOperator",
@@ -67,8 +71,14 @@ __all__ = [
     "ExportOperator",
     "ExternalToolOperator",
     "FilterSelectOperator",
+    "GroupByOperator",
+    "HarborLayout",
+    "HarborSlotSource",
     "IngestOperator",
     "ItemOutcome",
+    "JoinConfig",
+    "JoinStrategy",
+    "JoinedTask",
     "JsonObject",
     "LocalBlobStore",
     "LocalExecutor",
@@ -78,19 +88,21 @@ __all__ = [
     "OperatorRegistry",
     "OperatorResult",
     "OperatorStepConfig",
+    "OutputContract",
     "Pipeline",
     "PipelineResult",
-    "ProductionReceipt",
+    "PublishedOutput",
     "RequestCache",
     "SQLiteMetadataStore",
     "StoreConfig",
     "TransientInfraError",
     "canonical_json_bytes",
     "default_registry",
+    "detect_dataset_format",
     "export_hf_dataset",
+    "join_named_inputs",
     "load_snapshot",
     "materialize_tree",
     "sha256_digest",
     "store_tree",
-    "verify_artifact",
 ]

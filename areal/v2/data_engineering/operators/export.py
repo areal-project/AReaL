@@ -1,151 +1,330 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Public, reference and explicitly projected training views, or Harbor tasks."""
+"""Export JSONL, Parquet, HuggingFace Arrow (SFT), or Harbor Task directories."""
 
 from __future__ import annotations
 
-import base64
 from collections.abc import Iterable
 from contextlib import ExitStack
 from dataclasses import dataclass, field
 from itertools import islice
 from pathlib import Path
 
-from ..artifacts import materialize_tree
+from ..artifacts import materialize_tree, validate_rel_path
 from ..contracts import DataRecord, JsonObject, canonical_json_bytes
+from ..join import JoinConfig, join_named_inputs
 from ..operator import DataOperator, OperatorContext, OperatorResult
 from ..snapshot import iter_jsonl, json_bytes, write_file
 from ..store import BlobStore
 from .ingest import validate_task
+from .map import project_fields
 
 _DEFAULT_TASK_TOML = 'schema_version = "1.4"\n[environment]\n'
+_STANDARD_HARBOR_DIRS = frozenset({"environment", "solution", "tests"})
+_RESERVED_HARBOR_METADATA = frozenset({"instruction.md", "task.toml"})
+_SFT_MARKER_FILE = ".areal_swe_sft.json"
+_SFT_MARKER_PAYLOAD: JsonObject = {
+    "format": "areal.swe_sft.pretokenized",
+    "version": 1,
+}
 
 
 def _check_harbor_task_id(task_id: str) -> None:
-    if (
-        task_id in {".", "..", "manifest.json", "receipt.json", "report.json"}
-        or Path(task_id).name != task_id
-    ):
+    if task_id in {".", ".."} or Path(task_id).name != task_id:
         raise ValueError("Unsafe Harbor task name")
 
 
-def _harbor(record: DataRecord, root: Path, *, blobs: BlobStore | None = None) -> None:
+@dataclass(frozen=True)
+class HarborSlotSource:
+    """One upstream DAG role contributing files to a Harbor directory slot."""
+
+    role: str
+    exclude: tuple[str, ...] = ()
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.role, str) or not self.role.strip():
+            raise ValueError("Harbor slot source role must be a nonempty string")
+        raw = tuple(self.exclude) if isinstance(self.exclude, list) else self.exclude
+        if not isinstance(raw, tuple) or not all(isinstance(p, str) for p in raw):
+            raise ValueError("Harbor slot exclude must be a sequence of relative paths")
+        normalized = tuple(dict.fromkeys(validate_rel_path(p).as_posix() for p in raw))
+        object.__setattr__(self, "exclude", normalized)
+
+    @classmethod
+    def coerce(cls, value: HarborSlotSource | str | JsonObject) -> HarborSlotSource:
+        if isinstance(value, cls):
+            return value
+        if isinstance(value, str):
+            return cls(role=value)
+        if isinstance(value, dict):
+            try:
+                return cls(**value)
+            except TypeError as exc:
+                raise ValueError(f"Invalid Harbor slot source: {exc}") from exc
+        raise ValueError("Harbor slot source must be a role name or mapping")
+
+
+@dataclass(frozen=True)
+class HarborLayout:
+    """Declarative mapping from arbitrary DAG roles to Harbor Task Spec slots."""
+
+    instruction_role: str
+    instruction_field: str = "instruction"
+    environment: tuple[HarborSlotSource, ...] = ()
+    solution: tuple[HarborSlotSource, ...] = ()
+    tests: tuple[HarborSlotSource, ...] = ()
+    task_toml_role: str | None = None
+    extra_dirs: dict[str, tuple[HarborSlotSource, ...]] = field(default_factory=dict)
+    metadata_files: dict[str, tuple[str, ...]] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        if (
+            not isinstance(self.instruction_role, str)
+            or not self.instruction_role.strip()
+        ):
+            raise ValueError("harbor.instruction role must be a nonempty string")
+        if (
+            not isinstance(self.instruction_field, str)
+            or not self.instruction_field.strip()
+        ):
+            raise ValueError("harbor.instruction field must be a nonempty string")
+        if self.task_toml_role is not None and (
+            not isinstance(self.task_toml_role, str) or not self.task_toml_role.strip()
+        ):
+            raise ValueError("harbor.task_toml must be a nonempty role name")
+        for attr in ("environment", "solution", "tests"):
+            raw = getattr(self, attr)
+            if not isinstance(raw, (list, tuple)):
+                raise ValueError(f"harbor.{attr} must be a list of slot sources")
+            object.__setattr__(
+                self, attr, tuple(HarborSlotSource.coerce(item) for item in raw)
+            )
+        if not isinstance(self.extra_dirs, dict):
+            raise ValueError(
+                "harbor.extra_dirs must map directory names to lists of slot sources"
+            )
+        clean_extra: dict[str, tuple[HarborSlotSource, ...]] = {}
+        for dir_name, sources in self.extra_dirs.items():
+            rel = validate_rel_path(dir_name).as_posix()
+            top = rel.split("/", 1)[0]
+            if top in _STANDARD_HARBOR_DIRS or rel in _RESERVED_HARBOR_METADATA:
+                raise ValueError(
+                    f"harbor.extra_dirs cannot collide with standard Harbor slot {rel!r}"
+                )
+            if not isinstance(sources, (list, tuple)) or not sources:
+                raise ValueError(
+                    f"harbor.extra_dirs[{rel!r}] must be a nonempty list of slot sources"
+                )
+            clean_extra[rel] = tuple(HarborSlotSource.coerce(item) for item in sources)
+        object.__setattr__(self, "extra_dirs", clean_extra)
+        if not isinstance(self.metadata_files, dict):
+            raise ValueError("harbor.metadata_files must map filenames to role lists")
+        clean_meta: dict[str, tuple[str, ...]] = {}
+        for filename, roles in self.metadata_files.items():
+            rel = validate_rel_path(filename).as_posix()
+            if rel in _RESERVED_HARBOR_METADATA:
+                raise ValueError(f"Reserved Harbor filename in metadata_files: {rel!r}")
+            if (
+                not isinstance(roles, (list, tuple))
+                or not roles
+                or not all(isinstance(r, str) and r.strip() for r in roles)
+            ):
+                raise ValueError(
+                    f"harbor.metadata_files[{rel!r}] must be a nonempty list of role names"
+                )
+            clean_meta[rel] = tuple(dict.fromkeys(roles))
+        object.__setattr__(self, "metadata_files", clean_meta)
+
+    @classmethod
+    def coerce(cls, value: HarborLayout | JsonObject | None) -> HarborLayout | None:
+        if value is None:
+            return None
+        if isinstance(value, cls):
+            return value
+        if not isinstance(value, dict):
+            raise ValueError("export.harbor must be a HarborLayout or mapping")
+        allowed = {
+            "instruction",
+            "environment",
+            "solution",
+            "tests",
+            "task_toml",
+            "extra_dirs",
+            "metadata_files",
+        }
+        unknown = set(value) - allowed
+        if unknown:
+            raise ValueError(f"Unknown export.harbor keys: {sorted(unknown)}")
+        instr = value.get("instruction")
+        if isinstance(instr, str):
+            instr_role, instr_field = instr, "instruction"
+        elif isinstance(instr, dict):
+            if set(instr) - {"role", "field"} or "role" not in instr:
+                raise ValueError(
+                    "harbor.instruction mapping must specify 'role' and optional 'field'"
+                )
+            instr_role = instr["role"]
+            instr_field = instr.get("field", "instruction")
+        else:
+            raise ValueError(
+                "harbor.instruction must be a role name or {role, field} mapping"
+            )
+        return cls(
+            instruction_role=instr_role,
+            instruction_field=instr_field,
+            environment=value.get("environment", ()),
+            solution=value.get("solution", ()),
+            tests=value.get("tests", ()),
+            task_toml_role=value.get("task_toml"),
+            extra_dirs=value.get("extra_dirs", {}),
+            metadata_files=value.get("metadata_files", {}),
+        )
+
+    def referenced_roles(self) -> set[str]:
+        roles = {self.instruction_role}
+        for group in (
+            self.environment,
+            self.solution,
+            self.tests,
+            *self.extra_dirs.values(),
+        ):
+            roles.update(src.role for src in group)
+        if self.task_toml_role is not None:
+            roles.add(self.task_toml_role)
+        for group in self.metadata_files.values():
+            roles.update(group)
+        return roles
+
+
+def _export_single_harbor(
+    record: DataRecord, root: Path, *, blobs: BlobStore | None
+) -> None:
     task_id = record.task_id
     _check_harbor_task_id(task_id)
+    instruction = record.data.get("instruction")
+    if not isinstance(instruction, str):
+        raise ValueError(
+            f"Harbor task {task_id!r} requires a string 'instruction' field"
+        )
     task = root / task_id
     task.mkdir()
-    write_file(task / "instruction.md", record.public["instruction"].encode())
-    if "harbor_blobs" in record.reference:
+    write_file(task / "instruction.md", instruction.encode())
+    if record.files:
         if blobs is None:
-            raise ValueError("BlobStore is required to materialize harbor_blobs")
-        materialize_tree(blobs, record.reference["harbor_blobs"], task)
-    elif "harbor_files" in record.reference:
-        for name, encoded in record.reference["harbor_files"].items():
-            path = Path(name)
-            if path.is_absolute() or ".." in path.parts or not path.name:
-                raise ValueError("Unsafe Harbor file path")
-            target = task / path
-            target.parent.mkdir(parents=True, exist_ok=True)
-            write_file(target, base64.b64decode(encoded, validate=True))
-            if target.suffix == ".sh":
-                target.chmod(0o700)
-    else:
-        raise ValueError("Harbor export requires harbor_blobs or harbor_files")
+            raise ValueError("BlobStore is required to materialize Harbor task files")
+        materialize_tree(blobs, record.files, task)
+    if not (task / "task.toml").is_file():
+        write_file(task / "task.toml", _DEFAULT_TASK_TOML.encode())
     (task / "environment").mkdir(exist_ok=True)
     validate_task(task)
 
 
-def _assemble_multi_input_harbor(ctx: OperatorContext) -> int:
-    """Assemble Harbor tasks by joining named DAG inputs (e.g. public/golden/reward/score)."""
+def _assemble_multi_input_harbor(
+    ctx: OperatorContext, join: JoinConfig, layout: HarborLayout
+) -> int:
+    """Assemble Harbor tasks from named DAG inputs using explicit slot mapping."""
     if ctx.blobs is None:
         raise ValueError("Multi-input Harbor export requires a BlobStore")
-    role_records: dict[str, dict[str, DataRecord]] = {}
-    for role, entry in ctx.named_inputs.items():
-        if not isinstance(entry, Path):
-            raise ValueError(
-                f"Harbor multi-input export expects scalar role inputs, got collection for {role!r}"
-            )
-        rows: dict[str, DataRecord] = {}
-        for rec in ctx.read_named(role):
-            if rec.task_id in rows:
-                raise ValueError(f"Duplicate task_id {rec.task_id!r} in role {role!r}")
-            rows[rec.task_id] = rec
-        role_records[role] = rows
-
-    # Use score/filter role as task selector if provided, else public role, else first role.
-    anchor_role = (
-        "score"
-        if "score" in role_records
-        else "public"
-        if "public" in role_records
-        else next(iter(role_records))
-    )
-    selected_ids = list(role_records[anchor_role])
-    if not selected_ids:
+    unknown = layout.referenced_roles() - set(ctx.named_inputs)
+    if unknown:
+        raise ValueError(
+            f"export.harbor references unknown upstream role(s): {sorted(unknown)}"
+        )
+    joined = join_named_inputs(ctx, join, allow_collections=False)
+    if not joined:
         raise ValueError("Cannot export an empty Harbor dataset")
 
-    for task_id in selected_ids:
+    for item in joined:
+        task_id = item.task_id
         _check_harbor_task_id(task_id)
         task = ctx.output / task_id
         task.mkdir()
-        review: JsonObject = {}
+        written: set[str] = set()
 
-        for role, rows in role_records.items():
-            rec = rows.get(task_id)
-            if rec is None:
+        instr_rec = item.scalars.get(layout.instruction_role)
+        if instr_rec is None:
+            raise ValueError(
+                f"Missing instruction role {layout.instruction_role!r} for task {task_id!r}"
+            )
+        instruction = instr_rec.data.get(layout.instruction_field)
+        if not isinstance(instruction, str):
+            raise ValueError(
+                f"Missing string field {layout.instruction_field!r} in role "
+                f"{layout.instruction_role!r} for task {task_id!r}"
+            )
+        write_file(task / "instruction.md", instruction.encode())
+        written.add("instruction.md")
+
+        def _claim(dest: str) -> None:
+            if dest in written:
                 raise ValueError(
-                    f"Missing task_id {task_id!r} in upstream role {role!r}"
+                    f"Harbor slot file collision at {dest!r} for task {task_id!r}"
                 )
-            if role == "public":
-                if "instruction" in rec.public:
-                    write_file(
-                        task / "instruction.md", rec.public["instruction"].encode()
-                    )
-                if "harbor_blobs" in rec.reference:
-                    materialize_tree(ctx.blobs, rec.reference["harbor_blobs"], task)
-                if "files" in rec.public:
-                    env_files = {
-                        k: v
-                        for k, v in rec.public["files"].items()
-                        if k != "instruction.md"
-                    }
-                    if env_files:
-                        materialize_tree(ctx.blobs, env_files, task / "environment")
-            elif role == "golden":
-                files = rec.reference.get("files") or rec.public.get("files")
-                if files:
-                    materialize_tree(ctx.blobs, files, task / "solution")
-            elif role == "reward":
-                files = rec.reference.get("files") or rec.reference.get("harbor_blobs")
-                if files:
-                    # Place reward artifacts under tests/ unless already prefixed with tests/ or task.toml.
-                    direct = {
-                        k: v
-                        for k, v in files.items()
-                        if k == "task.toml" or k.startswith(("tests/", "environment/"))
-                    }
-                    nested = {k: v for k, v in files.items() if k not in direct}
-                    if direct:
-                        materialize_tree(ctx.blobs, direct, task)
-                    if nested:
-                        materialize_tree(ctx.blobs, nested, task / "tests")
-            elif role == "score":
-                review["score"] = rec.metadata
-                if rec.reference.get("score_report") is not None:
-                    review["report"] = rec.reference["score_report"]
-            else:
-                files = rec.reference.get("files") or rec.public.get("files")
-                if files:
-                    materialize_tree(ctx.blobs, files, task / role)
-                if rec.metadata:
-                    review[role] = rec.metadata
+            written.add(dest)
 
-        if not (task / "task.toml").is_file():
+        if layout.task_toml_role is not None:
+            toml_rec = item.scalars.get(layout.task_toml_role)
+            if toml_rec is not None and "task.toml" in toml_rec.files:
+                _claim("task.toml")
+                materialize_tree(
+                    ctx.blobs, {"task.toml": toml_rec.files["task.toml"]}, task
+                )
+
+        def _materialize_slot(
+            slot_name: str,
+            sources: tuple[HarborSlotSource, ...],
+            *,
+            allow_root_files: tuple[str, ...] = (),
+        ) -> None:
+            staged: dict[str, JsonObject] = {}
+            for src in sources:
+                rec = item.scalars.get(src.role)
+                if rec is None or not rec.files:
+                    continue
+                excluded = set(src.exclude) | {"instruction.md"}
+                if "task.toml" not in allow_root_files:
+                    excluded.add("task.toml")
+                for rel, desc in rec.files.items():
+                    if rel in excluded:
+                        continue
+                    dest = (
+                        rel
+                        if (rel in allow_root_files or rel.startswith(f"{slot_name}/"))
+                        else f"{slot_name}/{rel}"
+                    )
+                    _claim(dest)
+                    staged[dest] = desc
+            if staged:
+                materialize_tree(ctx.blobs, staged, task)
+
+        _materialize_slot("environment", layout.environment)
+        _materialize_slot("solution", layout.solution)
+        _materialize_slot(
+            "tests",
+            layout.tests,
+            allow_root_files=()
+            if layout.task_toml_role is not None
+            else ("task.toml",),
+        )
+        for dir_name, sources in sorted(layout.extra_dirs.items()):
+            _materialize_slot(dir_name, sources)
+
+        for filename, roles in layout.metadata_files.items():
+            payload = {
+                role: item.scalars[role].data
+                for role in roles
+                if item.scalars.get(role) is not None
+            }
+            if payload:
+                _claim(filename)
+                target = task / filename
+                target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+                write_file(target, canonical_json_bytes(payload))
+
+        if "task.toml" not in written:
             write_file(task / "task.toml", _DEFAULT_TASK_TOML.encode())
-        if review:
-            write_file(task / "review.json", canonical_json_bytes(review))
         (task / "environment").mkdir(exist_ok=True)
         validate_task(task)
-    return len(selected_ids)
+    return len(joined)
 
 
 def _parquet(source: Path) -> None:
@@ -158,13 +337,6 @@ def _parquet(source: Path) -> None:
     with ExitStack() as stack:
         writer = None
         while rows := list(islice(stream, 1024)):
-            for row in rows:
-                # Parquet has no empty struct. Only optional view objects may
-                # be absent. Never discard arbitrary fields of training rows.
-                if source.stem == "public" and row["metadata"] == {}:
-                    del row["metadata"]
-                if source.stem == "references" and row["reference"] == {}:
-                    del row["reference"]
             table = pa.Table.from_pylist(rows, schema=writer.schema if writer else None)
             if table.to_pylist() != rows:
                 raise ValueError("Parquet requires a uniform, lossless row schema")
@@ -179,60 +351,145 @@ def _parquet(source: Path) -> None:
     source.unlink()
 
 
+def _validate_pretokenized_sft_rows(rows: list[JsonObject]) -> None:
+    for idx, row in enumerate(rows):
+        input_ids = row.get("input_ids")
+        loss_mask = row.get("loss_mask")
+        if (
+            not isinstance(input_ids, list)
+            or not input_ids
+            or not all(type(tok) is int for tok in input_ids)
+        ):
+            raise ValueError(
+                f"hf_arrow SFT row {idx} requires a nonempty list of integer input_ids"
+            )
+        if (
+            not isinstance(loss_mask, list)
+            or len(loss_mask) != len(input_ids)
+            or not all(type(m) in (int, bool) for m in loss_mask)
+            or not any(loss_mask)
+        ):
+            raise ValueError(
+                f"hf_arrow SFT row {idx} requires length-aligned loss_mask with at "
+                "least one supervised token"
+            )
+
+
+def _export_hf_arrow(rows: list[JsonObject], output_dir: Path) -> None:
+    from datasets import Dataset
+
+    if not rows:
+        raise ValueError("Cannot export an empty hf_arrow dataset")
+    expected_keys = set(rows[0])
+    if any(set(row) != expected_keys for row in rows[1:]):
+        raise ValueError("hf_arrow requires a uniform column schema across rows")
+    is_pretokenized_sft = {"input_ids", "loss_mask"} <= expected_keys
+    if is_pretokenized_sft:
+        _validate_pretokenized_sft_rows(rows)
+    Dataset.from_list(rows).save_to_disk(str(output_dir))
+    if is_pretokenized_sft:
+        write_file(
+            output_dir / _SFT_MARKER_FILE, canonical_json_bytes(_SFT_MARKER_PAYLOAD)
+        )
+
+
 @dataclass
 class ExportOperator(DataOperator):
     is_sink = True
     format: str = "jsonl"
-    training_reference_fields: list[str] = field(default_factory=list)
+    fields: list[str] | None = None
+    include_task_id: bool = True
+    join: JoinConfig | JsonObject = field(default_factory=JoinConfig)
+    harbor: HarborLayout | JsonObject | None = None
 
     def __post_init__(self) -> None:
-        if self.format not in {"jsonl", "parquet", "harbor"}:
-            raise ValueError("Expected jsonl, parquet or harbor")
-        if not isinstance(self.training_reference_fields, list) or any(
-            not isinstance(k, str) or k == "task_id"
-            for k in self.training_reference_fields
-        ):
-            raise ValueError("Invalid training reference fields")
+        if self.format not in {"jsonl", "parquet", "harbor", "hf_arrow"}:
+            raise ValueError("Expected jsonl, parquet, harbor or hf_arrow")
+        if not isinstance(self.include_task_id, bool):
+            raise ValueError("export.include_task_id must be a boolean")
+        if not self.include_task_id and self.format != "hf_arrow":
+            raise ValueError("export.include_task_id=False requires format='hf_arrow'")
+        if self.fields is not None:
+            if self.format == "harbor":
+                raise ValueError("export.fields is not supported with format='harbor'")
+            if (
+                not isinstance(self.fields, list)
+                or not self.fields
+                or any(
+                    not isinstance(k, str) or not k or k == "task_id"
+                    for k in self.fields
+                )
+                or len(self.fields) != len(set(self.fields))
+            ):
+                raise ValueError(
+                    "export.fields must be a nonempty list of unique non-reserved field names"
+                )
+        if not self.include_task_id and not self.fields:
+            raise ValueError(
+                "export.include_task_id=False requires explicit export.fields"
+            )
+        if self.harbor is not None and self.format != "harbor":
+            raise ValueError("export.harbor requires format='harbor'")
+        self._join = JoinConfig.coerce(self.join)
+        self._harbor = HarborLayout.coerce(self.harbor)
 
     def execute(
         self, inputs: Iterable[DataRecord], ctx: OperatorContext
     ) -> OperatorResult:
         result = OperatorResult()
-        if self.format == "harbor" and len(ctx.named_inputs) > 1:
-            count = _assemble_multi_input_harbor(ctx)
+        if len(ctx.named_inputs) > 1:
+            if self.format != "harbor":
+                raise ValueError(
+                    "Multi-input export is only supported for format='harbor'"
+                )
+            if self._harbor is None:
+                raise ValueError(
+                    "Multi-input Harbor export requires an explicit export.harbor layout mapping"
+                )
+            count = _assemble_multi_input_harbor(ctx, self._join, self._harbor)
+            result.stats.before = result.stats.after = count
+            return result
+        if self._join.anchor is not None and self._join.anchor not in ctx.named_inputs:
+            raise ValueError(
+                f"Unknown join.anchor role {self._join.anchor!r}; "
+                f"available roles: {sorted(ctx.named_inputs)}"
+            )
+        if self._harbor is not None and ctx.named_inputs:
+            count = _assemble_multi_input_harbor(ctx, self._join, self._harbor)
             result.stats.before = result.stats.after = count
             return result
 
-        seen = set()
+        seen: set[str] = set()
+        arrow_rows: list[JsonObject] = []
         with ExitStack() as stack:
-            files = {}
-            if self.format != "harbor":
-                for view in ("public", "references", "train"):
-                    path = ctx.output / f"{view}.jsonl"
-                    files[view] = stack.enter_context(path.open("xb"))
-                    path.chmod(0o600)
+            out_file = None
+            if self.format in {"jsonl", "parquet"}:
+                path = ctx.output / "data.jsonl"
+                out_file = stack.enter_context(path.open("xb"))
+                path.chmod(0o600)
             for row in inputs:
                 if row.task_id in seen:
                     raise ValueError("Duplicate task_id in export")
                 seen.add(row.task_id)
                 if self.format == "harbor":
-                    _harbor(row, ctx.output, blobs=ctx.blobs)
+                    _export_single_harbor(row, ctx.output, blobs=ctx.blobs)
                     continue
-                key = {"task_id": row.task_id}
-                files["public"].write(
-                    json_bytes(key | {"input": row.public, "metadata": row.metadata})
+                projected = project_fields(row.data, self.fields, label="export.fields")
+                item = (
+                    {"task_id": row.task_id} | projected
+                    if self.include_task_id
+                    else projected
                 )
-                files["references"].write(
-                    json_bytes(key | {"reference": row.reference})
-                )
-                private = {k: row.reference[k] for k in self.training_reference_fields}
-                if private.keys() & row.public.keys():
-                    raise ValueError("Overlapping public and reference training fields")
-                files["train"].write(json_bytes(key | row.public | private))
+                if self.format == "hf_arrow":
+                    arrow_rows.append(item)
+                else:
+                    assert out_file is not None
+                    out_file.write(json_bytes(item))
         if self.format == "parquet":
-            for path in ctx.output.glob("*.jsonl"):
-                _parquet(path)
-        if self.format == "harbor" and not seen:
+            _parquet(ctx.output / "data.jsonl")
+        elif self.format == "hf_arrow":
+            _export_hf_arrow(arrow_rows, ctx.output)
+        elif self.format == "harbor" and not seen:
             raise ValueError("Cannot export an empty Harbor dataset")
         result.stats.before = result.stats.after = len(seen)
         return result
