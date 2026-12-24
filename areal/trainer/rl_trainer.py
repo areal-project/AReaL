@@ -10,6 +10,7 @@ from contextlib import ExitStack
 from copy import deepcopy
 from typing import TYPE_CHECKING, Any, cast
 
+import torch
 import torch.distributed as dist
 from torchdata.stateful_dataloader import StatefulDataLoader
 
@@ -1610,6 +1611,36 @@ class PPOTrainer:
             # These environs are set by the launcher in the SPMD mode.
             return
         if self.rollout_alloc.backend != "sglang":
+            return
+
+        if torch.version.hip is not None:
+            # RCCL fails the separated weight broadcast with hipErrorInvalidValue in
+            # ncclP2pImportShareableBuffer when actor and rollout see different device
+            # sets (actor 1 GPU, rollout TP4) and NCCL_CUMEM_ENABLE=0. Graph and local
+            # buffer registration stay off so HIP graph capture remains valid.
+            def set_default(spec, name: str, value: str) -> None:
+                # RayScheduler merges ray_runtime_env["env_vars"] under env_vars, so a
+                # value in either source is the user's and must not be overridden.
+                runtime_vars = (spec.ray_runtime_env or {}).get("env_vars") or {}
+                if name not in spec.env_vars and name not in runtime_vars:
+                    spec.env_vars[name] = value
+                    return
+                user_value = spec.env_vars.get(name, runtime_vars.get(name))
+                if name == "NCCL_CUMEM_ENABLE" and str(user_value) == "0":
+                    logger.warning(
+                        "NCCL_CUMEM_ENABLE=0 is set explicitly. On AMD ROCm, "
+                        "NCCL_CUMEM_ENABLE=1 is recommended: with 0, RCCL may fail the "
+                        "separated weight broadcast with hipErrorInvalidValue when the "
+                        "actor and the rollout see different device sets, e.g. one GPU "
+                        "per actor worker and SGLang with TP4."
+                    )
+
+            for spec in self.config.actor.scheduling_spec:
+                set_default(spec, "NCCL_CUMEM_ENABLE", "1")
+            for spec in getattr(self.config.rollout, "scheduling_spec", ()) or ():
+                set_default(spec, "NCCL_CUMEM_ENABLE", "1")
+                set_default(spec, "NCCL_GRAPH_REGISTER", "0")
+                set_default(spec, "NCCL_LOCAL_REGISTER", "0")
             return
 
         # Disable some environ for NCCL weight update.
