@@ -1,3 +1,4 @@
+# syntax=docker/dockerfile:1
 # Build the SGLang and vLLM images from the same Dockerfile.
 # VARIANT selects the matching base image and CUDA extension build.
 #
@@ -5,7 +6,6 @@
 #   docker build -t areal-runtime:dev-sglang .                          # default (sglang)
 #   docker build --build-arg VARIANT=vllm -t areal-runtime:dev-vllm .    # vllm variant
 ARG VARIANT=sglang
-ARG SGLANG_BASE_IMAGE=lmsysorg/sglang:v0.5.20-cu130-runtime
 
 # ============================================================
 # BUILDER STAGE: compile C++ extensions and install all deps
@@ -313,12 +313,26 @@ ENV PATH="$VIRTUAL_ENV/bin:$PATH"
 ENTRYPOINT []
 CMD ["/bin/bash"]
 
-# SGLang 0.5.20 / CUDA 13 variant.
-FROM ${SGLANG_BASE_IMAGE} AS sglang-deps
+# Official inference stack (CUDA 13.4). Build the training extensions with
+# CUDA 13.0 alongside it so nvcc matches the locked cu130 PyTorch wheels.
+FROM lmsysorg/sglang:v1.0.1 AS sglang-deps
 WORKDIR /
 
-# Keep NVIDIA_REQUIRE_CUDA inherited from the base image so NVIDIA Container
-# Toolkit allows cuda-compat-13-0 forward compatibility on R535-R575 hosts.
+ENV AREAL_SGLANG_VENV=/opt/sglang \
+    AREAL_SGLANG_CUDA_HOME=/usr/local/cuda-13.4 \
+    AREAL_SGLANG_CUDA_VERSION="${CUDA_VERSION}" \
+    AREAL_SGLANG_LIBRARY_PATH="${LD_LIBRARY_PATH}" \
+    AREAL_SGLANG_PYTHON=/opt/sglang/bin/areal-infer
+
+RUN /opt/sglang/bin/python -c 'import sys, torch, transformers, sglang; \
+    from importlib.metadata import version; \
+    assert sys.version_info[:2] == (3, 12) and sys.prefix == "/opt/sglang"; \
+    assert sglang.__version__ == "1.0.1" and transformers.__version__ == "5.19.0"; \
+    assert torch.__version__ == "2.15.0+cu134" and torch.version.cuda == "13.4"; \
+    assert version("sglang-kernel") == "0.4.12+cu134"; \
+    assert version("flashinfer-python") == version("flashinfer-cubin") == "0.7.7"; \
+    assert version("flashinfer-jit-cache-sm103a") == "0.7.7+cu134"'
+
 ENV DEBIAN_FRONTEND=noninteractive \
     CUDA_HOME=/usr/local/cuda-13.0 \
     CUDA_VERSION=13.0.3 \
@@ -327,27 +341,25 @@ ENV DEBIAN_FRONTEND=noninteractive \
     UV_HTTP_TIMEOUT=300 \
     UV_LINK_MODE=copy \
     UV_COMPILE_BYTECODE=0
-ENV PATH="${CUDA_HOME}/bin:${VIRTUAL_ENV}/bin:${PATH}"
-ENV LD_LIBRARY_PATH="${CUDA_HOME}/lib64:${LD_LIBRARY_PATH}"
+ENV PATH="${VIRTUAL_ENV}/bin:${CUDA_HOME}/bin:/usr/local/bin:${PATH}" \
+    TRITON_PTXAS_PATH="${CUDA_HOME}/bin/ptxas" \
+    CUDNN_HOME="${VIRTUAL_ENV}/lib/python3.12/site-packages/nvidia/cudnn"
+ENV LD_LIBRARY_PATH="${CUDNN_HOME}/lib:${VIRTUAL_ENV}/lib/python3.12/site-packages/nvidia/nccl/lib:${VIRTUAL_ENV}/lib/python3.12/site-packages/nvidia/cu13/lib:${CUDA_HOME}/lib64:${LD_LIBRARY_PATH}"
 
-# The public SGLang runtime does not include the uv executable. Copy a pinned
-# standalone binary so both released and local development bases can build.
 COPY --from=ghcr.io/astral-sh/uv:0.11.8 /uv /uvx /usr/local/bin/
 
-# Local development bases may still have Torch 2.9 extensions. The lockfile
-# selects Torch 2.13 and CUDA 13 for SGLang 0.5.20.
-
-# Start with a clean environment: the base's Torch/CUDA extension wheels were
-# compiled against Torch 2.9 and cannot be reused with Torch 2.13.
+# Use the image's managed CPython but never install into its inference venv.
 RUN --mount=type=cache,target=/root/.cache/uv \
     --mount=type=bind,source=pyproject.toml,target=/tmp/areal-sglang/pyproject.toml \
     --mount=type=bind,source=uv.lock,target=/tmp/areal-sglang/uv.lock \
-    uv venv --clear "${VIRTUAL_ENV}" \
+    uv venv --python /opt/sglang/bin/python --clear "${VIRTUAL_ENV}" \
     && uv sync --active --locked --no-install-project \
        --extra cuda --extra sandbox --group dev \
        --project /tmp/areal-sglang
 
-RUN python -c 'import sglang, torch; assert sglang.__version__ == "0.5.20"; assert torch.__version__.startswith("2.13.0+cu130"); assert torch.version.cuda == "13.0"'
+RUN python -c 'import sys, torch, transformers; \
+    assert sys.prefix == "/opt/.venv" and transformers.__version__ == "5.12.1"; \
+    assert torch.__version__ == "2.13.0+cu130" and torch.version.cuda == "13.0"'
 
 # Add the CUDA 13 compiler for local extension builds. The inference target
 # also serves as a smoke-testable image while training extensions are built.
@@ -356,12 +368,11 @@ FROM sglang-deps AS sglang-inference
 # CUDA libraries and additional headers come from the installed CUDA 13 wheels.
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
-       cuda-minimal-build-13-0 \
+       cuda-minimal-build-13-0=13.0.3-1 \
     && rm -rf /var/lib/apt/lists/*
 
 ENV CPATH="/opt/.venv/lib/python3.12/site-packages/nvidia/cu13/include" \
-    LIBRARY_PATH="/opt/.venv/lib/python3.12/site-packages/nvidia/cu13/lib" \
-    LD_LIBRARY_PATH="/opt/.venv/lib/python3.12/site-packages/nvidia/cu13/lib:${LD_LIBRARY_PATH}"
+    LIBRARY_PATH="/opt/.venv/lib/python3.12/site-packages/nvidia/cu13/lib"
 
 RUN set -eu; \
     for library in /opt/.venv/lib/python3.12/site-packages/nvidia/cu13/lib/lib*.so.*; do \
@@ -370,7 +381,8 @@ RUN set -eu; \
     done
 
 RUN nvcc --version | grep 'release 13.0' \
-    && python -c 'import sglang, torch; assert sglang.__version__ == "0.5.20"; assert torch.version.cuda == "13.0"'
+    && "${AREAL_SGLANG_CUDA_HOME}/bin/nvcc" --version | grep 'release 13.4' \
+    && test -e "${AREAL_SGLANG_CUDA_HOME}/compat/libcuda.so.1"
 
 FROM sglang-inference AS sglang-runtime
 
@@ -406,11 +418,11 @@ RUN apt-get update \
 # the CUDA 13 Python wheels place their libraries in the venv.
 RUN set -eu; \
     for library in /opt/.venv/lib/python3.12/site-packages/nvidia/cu13/lib/lib*.so; do \
-        target="/usr/local/cuda-13.0/targets/x86_64-linux/lib/$(basename "$library")"; \
+        target="${CUDA_HOME}/targets/x86_64-linux/lib/$(basename "$library")"; \
         if [ ! -e "$target" ]; then ln -s "$library" "$target"; fi; \
     done; \
     for header in /opt/.venv/lib/python3.12/site-packages/nvidia/cu13/include/*; do \
-        target="/usr/local/cuda-13.0/targets/x86_64-linux/include/$(basename "$header")"; \
+        target="${CUDA_HOME}/targets/x86_64-linux/include/$(basename "$header")"; \
         if [ ! -e "$target" ]; then ln -s "$header" "$target"; fi; \
     done
 
@@ -418,7 +430,7 @@ RUN set -eu; \
 # includes these headers from host-compiled C++ files, so expose that directory.
 # Keep nvcc's own headers before the CUDA wheel's host_runtime.h; the latter
 # has a different __cudaLaunch signature. cuDNN headers come from its wheel.
-ENV CPATH="/usr/local/cuda-13.0/targets/x86_64-linux/include/cccl:/usr/local/cuda-13.0/targets/x86_64-linux/include:/opt/.venv/lib/python3.12/site-packages/nvidia/cudnn/include"
+ENV CPATH="${CUDA_HOME}/targets/x86_64-linux/include/cccl:${CUDA_HOME}/targets/x86_64-linux/include:/opt/.venv/lib/python3.12/site-packages/nvidia/cudnn/include"
 RUN test -f "${CUDA_HOME}/targets/x86_64-linux/include/cccl/cuda/std/utility"
 
 # NVIDIA publishes a CUDA 13 core wheel. Build only the PyTorch bindings here;
@@ -533,33 +545,26 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 RUN --mount=type=cache,target=/root/.cache/uv \
     uv --no-config pip install --python /opt/.venv/bin/python \
         "opencv-python-headless==4.10.0.84" "mooncake-transfer-engine-cuda13==0.3.13" \
-    && LD_LIBRARY_PATH="/usr/local/cuda/compat:${LD_LIBRARY_PATH}" \
+    && LD_LIBRARY_PATH="${AREAL_SGLANG_CUDA_HOME}/compat:${LD_LIBRARY_PATH}" \
        python -c 'import cv2, torch; from mooncake.engine import TransferEngine; assert torch.__version__.startswith("2.13.0+cu130")'
 
-# SGLang 1.0.1 requires a different Torch and Transformers ABI. Leave the
-# base image's /opt/sglang alone: its Python can back /opt/.venv symlinks.
-ENV AREAL_SGLANG_VENV=/opt/sglang-1.0.1
-RUN --mount=type=cache,target=/root/.cache/uv \
-    --mount=type=bind,source=requirements-sglang-1.0.1.txt,target=/tmp/inference.txt \
-    uv --no-config venv --python /opt/.venv/bin/python "${AREAL_SGLANG_VENV}" \
-    && uv --no-config pip install --python "${AREAL_SGLANG_VENV}/bin/python" \
-        --only-binary :all: -r /tmp/inference.txt \
-    && uv --no-config pip check --python "${AREAL_SGLANG_VENV}/bin/python"
-
-# The trainer stays on /opt/.venv. Only prepend the following library paths
-# in the inference process, never globally (different Torch and cuDNN builds).
-ENV AREAL_SGLANG_PYTHON="${AREAL_SGLANG_VENV}/bin/python" \
-    AREAL_SGLANG_LIBRARY_PATH="${AREAL_SGLANG_VENV}/lib/python3.12/site-packages/nvidia/cu13/lib:${AREAL_SGLANG_VENV}/lib/python3.12/site-packages/nvidia/cudnn/lib:${AREAL_SGLANG_VENV}/lib/python3.12/site-packages/nvidia/nccl/lib"
-
-# Keep inference packages first, then expose the remaining AReaL dependencies.
-RUN echo /opt/.venv/lib/python3.12/site-packages > "${AREAL_SGLANG_VENV}/lib/python3.12/site-packages/areal-training-deps.pth" \
-    && LD_LIBRARY_PATH="${AREAL_SGLANG_LIBRARY_PATH}:${LD_LIBRARY_PATH}" \
-       "${AREAL_SGLANG_PYTHON}" -c 'import cv2, torch, transformers, sglang; \
-from importlib import metadata as m, util; \
-assert sglang.__version__ == "1.0.1" and transformers.__version__ == "5.19.0"; \
-assert torch.__version__.split("+")[0] == "2.15.0" and torch.version.cuda == "13.2"; \
-assert m.version("flashinfer-jit-cache-sm103a") == "0.7.7+cu130"; \
-assert all(util.find_spec(p) for p in ("sgl_kernel", "flashinfer", "flashinfer_cubin", "flashinfer_jit_cache", "meteorjson"))'
+# Restore the official toolchain for rollout subprocesses only. R580 needs
+# the image's forward-compatibility libraries to JIT CUDA 13.4 PTX on B300.
+COPY --chmod=755 <<'SH' /opt/sglang/bin/areal-infer
+#!/bin/sh
+set -eu
+export VIRTUAL_ENV="$AREAL_SGLANG_VENV" CUDA_HOME="$AREAL_SGLANG_CUDA_HOME"
+export CUDA_VERSION="$AREAL_SGLANG_CUDA_VERSION"
+export PATH="$VIRTUAL_ENV/bin:$CUDA_HOME/bin:$PATH"
+export TRITON_PTXAS_PATH="$CUDA_HOME/bin/ptxas"
+export LD_LIBRARY_PATH="$AREAL_SGLANG_LIBRARY_PATH"
+export LIBRARY_PATH="$CUDA_HOME/lib64/stubs"
+unset CPATH CUDNN_HOME TORCH_CUDA_ARCH_LIST
+if grep -qsE '^NVRM version:.*[[:space:]]580[.]' /proc/driver/nvidia/version; then
+    export LD_LIBRARY_PATH="$CUDA_HOME/compat:$LD_LIBRARY_PATH"
+fi
+exec "$VIRTUAL_ENV/bin/python" "$@"
+SH
 
 ENV FNM_DIR=/root/.fnm
 ENV NODE_VERSION=24.15.0
@@ -586,19 +591,23 @@ RUN curl -fsSL \
 COPY . /AReaL
 RUN uv pip install --no-cache-dir --no-deps -e /AReaL
 
-# Keep Torch's cuDNN 9.20 ahead of older host libraries. LIBRARY_PATH lets
-# SGLang's custom all-reduce JIT link against -lcuda without loading the
-# build-only stub. Keep /usr/local/cuda/compat in PREPEND_LD_LIBRARY_PATH (used
-# by Apptainer --nv on older host drivers such as R550/R570, ignored by Docker),
-# while keeping Docker's LD_LIBRARY_PATH free of /usr/local/cuda/compat so
-# NVIDIA Container Toolkit manages forward-compat dynamically and hosts with
-# native CUDA 13.1+ drivers do not hit CUDA error 803.
-ENV CUDNN_HOME="${VIRTUAL_ENV}/lib/python3.12/site-packages/nvidia/cudnn"
-ENV PREPEND_LD_LIBRARY_PATH="/usr/local/cuda/compat:${CUDNN_HOME}/lib"
-ENV LD_LIBRARY_PATH="${CUDNN_HOME}/lib:${LD_LIBRARY_PATH}"
-ENV LIBRARY_PATH="/usr/local/cuda/compat:${LIBRARY_PATH}"
-RUN test -e /usr/local/cuda/compat/libcuda.so \
+# Link against the driver stub at build time only.
+ENV PREPEND_LD_LIBRARY_PATH="${AREAL_SGLANG_CUDA_HOME}/compat:${CUDNN_HOME}/lib" \
+    LIBRARY_PATH="${CUDA_HOME}/lib64/stubs:${LIBRARY_PATH}"
+RUN test -e "${CUDA_HOME}/lib64/stubs/libcuda.so" \
     && test -e "${CUDNN_HOME}/lib/libcudnn.so.9"
+
+# AReaL's AWEX plugin needs the remaining trainer dependencies. Resolve them
+# last, after the official editable SGLang installation and its native wheels.
+RUN printf '%s\n' /AReaL "${VIRTUAL_ENV}/lib/python3.12/site-packages" \
+      > "${AREAL_SGLANG_VENV}/lib/python3.12/site-packages/zz-areal.pth" \
+    && "${AREAL_SGLANG_PYTHON}" -c 'import cv2, sglang, torch, transformers; \
+    from importlib.metadata import version; \
+    assert sglang.__version__ == "1.0.1" and torch.version.cuda == "13.4"; \
+    assert transformers.__version__ == "5.19.0" and version("mooncake-transfer-engine-cuda13") == "0.3.14"' \
+    && python -c 'import torch; from importlib.metadata import version; \
+    assert torch.version.cuda == "13.0" and version("megatron-core") == "0.19.0"; \
+    assert version("transformer-engine") == "2.20.2" and version("mooncake-transfer-engine-cuda13") == "0.3.13"'
 
 ENTRYPOINT []
 CMD ["/bin/bash"]
