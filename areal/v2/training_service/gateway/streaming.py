@@ -52,6 +52,8 @@ async def query_router(
         raise RouterUnreachableError(f"Router unreachable: {exc}") from exc
     except httpx.TimeoutException as exc:
         raise RouterUnreachableError(f"Router timed out: {exc}") from exc
+    except httpx.TransportError as exc:
+        raise RouterUnreachableError(f"Router transport error: {exc}") from exc
     except httpx.HTTPStatusError as exc:
         raise RouterUnreachableError(
             f"Router returned HTTP {exc.response.status_code}: {exc}"
