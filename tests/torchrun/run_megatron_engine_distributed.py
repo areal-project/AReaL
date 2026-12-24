@@ -100,8 +100,15 @@ def mock_input(
     )
 
 
-def make_engine(model_type, backend, mb_spec, vpp_size=1, init_optimizer=False):
-    bridge_type = _MODEL_BRIDGE_OVERRIDES.get(model_type, "mbridge")
+def make_engine(
+    model_type, backend, mb_spec, vpp_size=1, init_optimizer=False, use_lora=False
+):
+    # LoRA is only supported with megatron-bridge.
+    bridge_type = (
+        "megatron-bridge"
+        if use_lora
+        else _MODEL_BRIDGE_OVERRIDES.get(model_type, "mbridge")
+    )
     config = TrainEngineConfig(
         backend=backend,
         experiment_name="test",
@@ -109,6 +116,7 @@ def make_engine(model_type, backend, mb_spec, vpp_size=1, init_optimizer=False):
         path=MODEL_PATHS[model_type],
         mb_spec=mb_spec,
         optimizer=OptimizerConfig() if init_optimizer else None,
+        use_lora=use_lora,
         megatron=MegatronEngineConfig(
             virtual_pipeline_parallel_size=vpp_size,
             bridge_type=bridge_type,
@@ -381,6 +389,61 @@ def test_grad_norm_mb_invariance(
         f"Test: test_grad_norm_mb_invariance(model_type={model_type}, "
         f"alloc_mode={alloc_mode}) Done."
     )
+
+
+def test_lora_dp_sync(
+    model_type: str, backend: str, output: str | None = None, vpp_size: int = 1
+):
+    """Train on different data per DP rank and compare the adapters of the ranks."""
+    print(f"running test_lora_dp_sync(model_type={model_type} backend={backend})")
+    rank = int(os.environ["RANK"])
+    # Same key as the trainer; the base seed is shared by all ranks.
+    seeding.set_random_seed(0, key=f"trainer{rank}")
+    engine = make_engine(
+        model_type,
+        backend,
+        MicroBatchSpec(max_tokens_per_mb=1024),
+        vpp_size=vpp_size,
+        init_optimizer=True,
+        use_lora=True,
+    )
+    adapters = {
+        name: param
+        for name, param in engine.model.named_parameters()
+        if param.requires_grad
+    }
+    before = {name: param.detach().clone() for name, param in adapters.items()}
+
+    torch.manual_seed(1 + mpu.get_data_parallel_rank())
+    engine.train()
+    for _ in range(2):
+        engine.train_batch(
+            input_=mock_input(batch_size=4, max_seqlen=128),
+            loss_fn=mock_loss_fn,
+            loss_weight_fn=lambda x: x["cu_seqlens"][-1],
+        )
+
+    differing = []
+    for name, param in adapters.items():
+        head = param.detach().clone()
+        dist.broadcast(
+            head,
+            src=mpu.get_data_parallel_src_rank(),
+            group=mpu.get_data_parallel_group(),
+        )
+        if not torch.equal(param, head):
+            differing.append(name)
+    updated = any(not torch.equal(p, before[name]) for name, p in adapters.items())
+    print(
+        f"rank {rank}: {len(differing)}/{len(adapters)} adapters differ from DP rank 0"
+    )
+
+    failed = torch.tensor(int(bool(differing) or not updated), device=engine.device)
+    dist.all_reduce(failed)
+    if rank == 0 and output is not None:
+        write_result(output, failed.item() == 0)
+    dist.barrier()
+    engine.destroy()
 
 
 def test_train_dcp_save_load(
@@ -698,6 +761,7 @@ def main():
             "forward",
             "train",
             "grad_norm_mb_invariance",
+            "lora_dp_sync",
             "simple_dcp_save_load",
             "train_dcp_save_load",
             "train_hf_save_load",
@@ -724,6 +788,13 @@ def main():
         )
     elif args.test_type == "grad_norm_mb_invariance":
         test_grad_norm_mb_invariance(
+            args.model_type,
+            args.backend,
+            output=args.output,
+            vpp_size=args.vpp_size,
+        )
+    elif args.test_type == "lora_dp_sync":
+        test_lora_dp_sync(
             args.model_type,
             args.backend,
             output=args.output,
