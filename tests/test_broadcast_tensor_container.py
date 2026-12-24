@@ -4,7 +4,12 @@ import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
 
-from areal.utils.data import broadcast_tensor_container
+from areal.utils.data import (
+    _flatten_pad_to_max_numel,
+    _unpad_unflatten,
+    all_gather_tensor_container,
+    broadcast_tensor_container,
+)
 
 
 class TensorPair(NamedTuple):
@@ -136,3 +141,43 @@ def test_broadcast_aliases_are_source_selected_and_multimodal_only(tmp_path):
     mp.spawn(
         _run_alias_broadcast, args=(f"file://{tmp_path / 'alias_init'}",), nprocs=2
     )
+
+
+def test_all_gather_tensor_container_handles_scalar_and_noncontiguous_tensors(
+    monkeypatch,
+):
+    """all_gather_tensor_container supports 0-D scalar and non-contiguous tensors."""
+    scalar = torch.tensor(3.5, dtype=torch.float32)
+    flat_scalar = _flatten_pad_to_max_numel(scalar, [[], [2, 2]])
+    assert flat_scalar.shape == (4,)
+    restored_scalar = _unpad_unflatten(flat_scalar, [])
+    assert restored_scalar.shape == ()
+    torch.testing.assert_close(restored_scalar, scalar, rtol=0, atol=0)
+
+    noncontig = torch.arange(6, dtype=torch.int64).reshape(2, 3).t()
+    assert not noncontig.is_contiguous()
+    flat_nc = _flatten_pad_to_max_numel(noncontig, [[3, 2], [2, 2]])
+    assert flat_nc.shape == (6,)
+    restored_nc = _unpad_unflatten(flat_nc, [3, 2])
+    torch.testing.assert_close(restored_nc, noncontig, rtol=0, atol=0)
+
+    # Round-trip through all_gather_tensor_container with a 2-rank in-process stub.
+    monkeypatch.setattr(dist, "get_world_size", lambda group=None: 2)
+
+    def _fake_all_gather_object(output_list, obj, group=None):
+        output_list[0] = obj
+        output_list[1] = obj
+
+    def _fake_all_gather(tensor_list, tensor, group=None):
+        tensor_list[0].copy_(tensor)
+        tensor_list[1].copy_(tensor)
+
+    monkeypatch.setattr(dist, "all_gather_object", _fake_all_gather_object)
+    monkeypatch.setattr(dist, "all_gather", _fake_all_gather)
+
+    gathered = all_gather_tensor_container({"scalar": scalar, "matrix": noncontig})
+    assert len(gathered) == 2
+    for item in gathered:
+        assert item["scalar"].shape == ()
+        torch.testing.assert_close(item["scalar"], scalar, rtol=0, atol=0)
+        torch.testing.assert_close(item["matrix"], noncontig, rtol=0, atol=0)

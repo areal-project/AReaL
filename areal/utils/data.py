@@ -1633,15 +1633,16 @@ def broadcast_tensor(tensor: torch.Tensor | None, src_rank=0, group=None):
 
 def _unpad_unflatten(x, shape):
     assert len(x.shape) == 1
-    pad_size = x.numel() - np.prod(shape)
+    numel = math.prod(shape)
+    pad_size = x.numel() - numel
     assert pad_size >= 0, pad_size
-    return x[: x.numel() - pad_size].view(*shape)
+    return x[:numel].reshape(shape)
 
 
 def _flatten_pad_to_max_numel(x, shapes):
-    pad_size = max(np.prod(shape) for shape in shapes) - x.numel()
+    pad_size = max(math.prod(shape) for shape in shapes) - x.numel()
     assert pad_size >= 0, pad_size
-    return torch.nn.functional.pad(x.view(-1), (0, pad_size), value=0)
+    return torch.nn.functional.pad(x.reshape(-1), (0, pad_size), value=0)
 
 
 def all_gather_tensor_container(data, group=None) -> list:
@@ -1702,7 +1703,7 @@ class _TensorLeaf:
 
     @property
     def numel(self) -> int:
-        return int(np.prod(self.shape))
+        return math.prod(self.shape)
 
 
 def _deconstruct_tensor_container(value, out_tensors: list[torch.Tensor]):
