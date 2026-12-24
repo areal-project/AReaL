@@ -192,11 +192,12 @@ MI308X 上用 SGLang 训练 Qwen3-30B-A3B 时，**开启 aiter 后 rollout 约�
 | `SGLANG_USE_AITER=1`              | `Dockerfile.rocm` 已默认设置；自己安装时需要设置。让 SGLang 的 MoE、LayerNorm 等算子使用 aiter kernel。见[使用 aiter 加速 rollout](#%E4%BD%BF%E7%94%A8-aiter-%E5%8A%A0%E9%80%9F-rollout)。 |
 | `VLLM_ROCM_USE_AITER=1`           | `Dockerfile.rocm` 已默认设置；自己安装时需要设置。让 vLLM 使用 aiter kernel。见[使用 aiter 加速 rollout](#%E4%BD%BF%E7%94%A8-aiter-%E5%8A%A0%E9%80%9F-rollout)。                           |
 | `AREAL_ALLOW_DEFAULT_ADMIN_KEY=1` | 在非回环地址上启动服务、且没有设置自定义 `admin_api_key` 时必须设置，否则 AReaL 会拒绝启动。只应在可信网络中使用。                                                                         |
-| `VLLM_SERVER_DEV_MODE=1`          | 可选，只有 vLLM 共卡模式需要，请在启动训练前 export。vLLM 0.33.0 只在开发模式下提供共卡模式所需的 `/sleep` 和 `/wake_up` 接口。分离部署不需要设置。                                        |
+| `VLLM_SERVER_DEV_MODE=1`          | 启用 vLLM sleep mode 时（例如 vLLM 共卡模式）由 AReaL 自动设置。vLLM 0.33.0 只在开发模式下提供共卡所需的 `/sleep` 和 `/wake_up` 接口。分离部署不需要。                                     |
 
 **注意**：
 
-- `VLLM_SERVER_DEV_MODE=1` 开发模式会在 vLLM 服务上暴露未鉴权的调试接口，请不要把 vLLM 端口暴露到不可信的网络。
+- vLLM 共卡模式会开启开发模式（`VLLM_SERVER_DEV_MODE=1`），它会在 vLLM 服务上暴露未鉴权的调试接口，请不要把 vLLM
+  端口暴露到不可信的网络。
 - AReaL 在 ROCm 上同样通过 `CUDA_VISIBLE_DEVICES` 选择 GPU。如果当前 shell 或容器里已经设置了
   `HIP_VISIBLE_DEVICES` 或 `ROCR_VISIBLE_DEVICES`（可用 `env | grep VISIBLE_DEVICES`
   检查，它们可能来自启动脚本、镜像的 `ENV` 或集群调度器），请在启动前用 `unset` 清除，确保只由 `CUDA_VISIBLE_DEVICES` 控制设备可见性。

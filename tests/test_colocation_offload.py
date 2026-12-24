@@ -3,7 +3,9 @@ from unittest.mock import Mock, call
 
 import pytest
 
+import areal.engine.sglang_remote as sglang_remote_module
 import areal.engine.vllm_remote as vllm_remote_module
+from areal.engine.sglang_remote import SGLangBackend
 from areal.engine.vllm_remote import VLLMBackend
 from areal.trainer.rl_trainer import PPOTrainer
 
@@ -34,6 +36,8 @@ def test_placement_keys_never_reach_the_vllm_command(monkeypatch):
 
     monkeypatch.setattr(vllm_remote_module.subprocess, "Popen", fake_popen)
     monkeypatch.delenv("VLLM_PORT", raising=False)
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "0,1,2,3")
+    monkeypatch.delenv("SLURM_LOCALID", raising=False)
     VLLMBackend().launch_server({"model": "m", **_PLACEMENT})
 
     cmd = " ".join(captured["cmd"])
@@ -93,6 +97,62 @@ def test_an_explicit_vllm_port_is_kept():
     _consume({"nccl_port": 31000}, env)
 
     assert env["VLLM_PORT"] == "40000"
+
+
+def _launch_env(monkeypatch, module, backend, server_args):
+    captured = {}
+
+    def fake_popen(cmd, env, **kwargs):
+        captured.update(env)
+        return SimpleNamespace(pid=1, poll=lambda: None)
+
+    monkeypatch.setattr(module.subprocess, "Popen", fake_popen)
+    backend.launch_server(server_args)
+    return captured
+
+
+@pytest.mark.parametrize(
+    ("sleep_mode", "user_value", "expected"),
+    [(True, None, "1"), (True, "0", "0"), (False, None, None)],
+)
+def test_vllm_sleep_mode_enables_the_sleep_endpoints(
+    monkeypatch, sleep_mode, user_value, expected
+):
+    name = "VLLM_SERVER_DEV_MODE"
+    monkeypatch.delenv(name, raising=False)
+    if user_value is not None:
+        monkeypatch.setenv(name, user_value)
+
+    env = _launch_env(
+        monkeypatch,
+        vllm_remote_module,
+        VLLMBackend(),
+        {"model": "m", "enable_sleep_mode": sleep_mode},
+    )
+
+    assert env.get(name) == expected
+
+
+@pytest.mark.parametrize(
+    ("memory_saver", "user_value", "expected"),
+    [(True, None, "false"), (True, "true", "true"), (False, None, None)],
+)
+def test_sglang_health_does_not_generate_when_memory_can_be_released(
+    monkeypatch, memory_saver, user_value, expected
+):
+    name = "SGLANG_ENABLE_HEALTH_ENDPOINT_GENERATION"
+    monkeypatch.delenv(name, raising=False)
+    if user_value is not None:
+        monkeypatch.setenv(name, user_value)
+
+    env = _launch_env(
+        monkeypatch,
+        sglang_remote_module,
+        SGLangBackend(),
+        {"model_path": "m", "enable_memory_saver": memory_saver},
+    )
+
+    assert env.get(name) == expected
 
 
 def _trainer(offload_rollout: bool, backend: str):

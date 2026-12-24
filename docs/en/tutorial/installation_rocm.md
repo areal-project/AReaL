@@ -227,12 +227,13 @@ are not needed. If the image environment already sets
 | `SGLANG_USE_AITER=1`              | Set by `Dockerfile.rocm`; set it yourself otherwise. Uses aiter kernels for SGLang's MoE, LayerNorm and other operators. See [Accelerate Rollout with aiter](#accelerate-rollout-with-aiter).           |
 | `VLLM_ROCM_USE_AITER=1`           | Set by `Dockerfile.rocm`; set it yourself otherwise. Uses aiter kernels in vLLM. See [Accelerate Rollout with aiter](#accelerate-rollout-with-aiter).                                                   |
 | `AREAL_ALLOW_DEFAULT_ADMIN_KEY=1` | Required when a service starts on a non-loopback address without a custom `admin_api_key`; otherwise AReaL refuses to start. Use it only on a trusted network.                                          |
-| `VLLM_SERVER_DEV_MODE=1`          | Optional, needed only for vLLM colocation; export it before training. vLLM 0.33.0 serves the `/sleep` and `/wake_up` endpoints colocation needs only in dev mode. Separated deployments do not need it. |
+| `VLLM_SERVER_DEV_MODE=1`          | Set automatically when vLLM sleep mode is on, as for vLLM colocation. vLLM 0.33.0 serves the `/sleep` and `/wake_up` endpoints colocation needs only in dev mode. Separated deployments do not need it. |
 
 **Notes**:
 
-- `VLLM_SERVER_DEV_MODE=1` dev mode exposes unauthenticated debug endpoints on the vLLM
-  server. Do not expose vLLM ports to an untrusted network.
+- vLLM colocation turns on dev mode (`VLLM_SERVER_DEV_MODE=1`), which exposes
+  unauthenticated debug endpoints on the vLLM server. Do not expose vLLM ports to an
+  untrusted network.
 - AReaL selects GPUs with `CUDA_VISIBLE_DEVICES` on ROCm as well. If
   `HIP_VISIBLE_DEVICES` or `ROCR_VISIBLE_DEVICES` is already set in your shell or
   container (check with `env | grep VISIBLE_DEVICES`; it may come from a launch script,

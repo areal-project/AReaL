@@ -352,6 +352,10 @@ class VLLMBackend:
             server_args = {"worker_cls": _XPU_WORKER_CLS, **server_args}
         _env = self.build_server_env(os.environ)
         server_args = self._consume_colocation_placement(server_args, _env)
+        if server_args.get("enable_sleep_mode"):
+            # Colocation offloads the server through /sleep and /wake_up, which
+            # vLLM only registers with its development endpoints enabled.
+            _env.setdefault("VLLM_SERVER_DEV_MODE", "1")
         cmd = vLLMConfig.build_cmd_from_args(server_args)
 
         logger.info(f"Launching vLLM server with command: {' '.join(cmd)}")
