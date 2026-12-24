@@ -27,6 +27,8 @@ def _is_sensitive_key(key: object) -> bool:
         or "api_key" in normalized
         or normalized.endswith(("_password", "_secret", "_token", "_credential"))
         or "private_key" in normalized
+        # e.g. SECRET_KEY, AWS_SECRET_ACCESS_KEY
+        or ("secret" in normalized and normalized.endswith("_key"))
     )
 
 
