@@ -1,6 +1,8 @@
 import sys
 from types import ModuleType, SimpleNamespace
 
+import pytest
+
 import areal.engine.vllm_remote as vllm_remote_module
 from areal.engine.awex.plugins import vllm_plugin
 from areal.engine.vllm_remote import VLLMBackend
@@ -33,6 +35,22 @@ def test_launch_server_moves_awex_args_to_env(monkeypatch):
     assert not any("awex" in part for part in captured["cmd"])
     assert captured["env"]["AWEX_META_SERVER_ADDR"] == "10.0.0.1:1234"
     assert captured["env"]["AWEX_TRANSFER_RANK_BASE"] == "4"
+    assert captured["env"]["VLLM_SERVER_DEV_MODE"] == "1"
+
+
+def test_launch_server_rejects_explicit_awex_colocation(monkeypatch):
+    with pytest.raises(ValueError, match="scheduling_strategy.type=colocation"):
+        _launch(
+            monkeypatch,
+            {
+                "model": "m",
+                "awex_colocate_mode": True,
+                "awex_meta_server_addr": "10.0.0.1:1234",
+                "base_gpu_id": 0,
+                "_awex_gpus_per_server": 1,
+                "nccl_port": 5000,
+            },
+        )
 
 
 def test_launch_server_without_awex_sets_no_awex_env(monkeypatch):

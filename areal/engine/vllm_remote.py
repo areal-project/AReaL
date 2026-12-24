@@ -324,9 +324,20 @@ class VLLMBackend:
         if awex_colocate:
             if not awex_meta_addr:
                 raise ValueError("AWEX colocate mode requires awex_meta_server_addr")
+            if "_awex_gpus_per_server" in server_args:
+                # The controller adds SGLang placement args for this layout.
+                raise ValueError(
+                    "AWEX with a vLLM rollout does not support an explicit "
+                    "rollout.scheduling_strategy.type=colocation. Remove it to use "
+                    "the default separation strategy, as in "
+                    "examples/math/gsm8k_grpo_awex_colocate.yaml."
+                )
             # areal_vllm_server starts the AWEX receive driver from these.
             _env["AWEX_META_SERVER_ADDR"] = awex_meta_addr
             _env["AWEX_TRANSFER_RANK_BASE"] = str(awex_transfer_rank_base or 0)
+            # AWEX hands the GPU over through /sleep and /wake_up, which vLLM
+            # only registers with its development endpoints enabled.
+            _env.setdefault("VLLM_SERVER_DEV_MODE", "1")
 
         logger.info(f"Launching vLLM server with command: {' '.join(cmd)}")
         return subprocess.Popen(
