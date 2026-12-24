@@ -137,6 +137,42 @@ class TestGatewayRoutingAndForwarding:
         assert resp.status_code == 502
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "exc_type", [httpx.ReadError, httpx.RemoteProtocolError, httpx.WriteError]
+    )
+    async def test_query_router_transport_error_raises_unreachable(
+        self, router_client, config, exc_type
+    ):
+        router_client.post.side_effect = exc_type("connection reset by peer")
+
+        with pytest.raises(RouterUnreachableError, match="transport error"):
+            await query_router(
+                config.router_addr,
+                SESSION_KEY,
+                config.router_timeout,
+                admin_api_key=ADMIN_KEY,
+                client=router_client,
+            )
+
+    @pytest.mark.asyncio
+    async def test_router_transport_error_maps_to_502(
+        self, client, router_client, upstream_client
+    ):
+        router_client.post.side_effect = httpx.RemoteProtocolError(
+            "Server disconnected without sending a response."
+        )
+
+        resp = await client.post(
+            "/train_batch",
+            json={"args": [], "kwargs": {}},
+            headers={"Authorization": f"Bearer {SESSION_KEY}"},
+        )
+
+        assert resp.status_code == 502
+        assert "transport error" in resp.json()["error"]
+        upstream_client.post.assert_not_awaited()
+
+    @pytest.mark.asyncio
     @patch(f"{MODULE}.streaming.query_router", new_callable=AsyncMock)
     async def test_router_404_key_rejected_maps_to_401(self, mock_query_router, client):
         mock_query_router.side_effect = RouterKeyRejectedError("unknown key", 404)
