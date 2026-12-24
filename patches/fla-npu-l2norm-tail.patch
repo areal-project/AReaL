@@ -1,0 +1,15 @@
+FLA-NPU 26.11.0 (b2155d74d3e9) skips the final partial block in L2Norm backward.
+The existing bounds checks cover a partial block once it is scheduled.
+
+diff --git a/fla_npu/ops/triton/triton_core/l2norm.py b/fla_npu/ops/triton/triton_core/l2norm.py
+--- a/fla_npu/ops/triton/triton_core/l2norm.py
++++ b/fla_npu/ops/triton/triton_core/l2norm.py
+@@ -101,7 +101,7 @@
+     i_t_start = tl.program_id(0)
+     num_blocks = bt_size
+ 
+-    total_i_t = T // BT
++    total_i_t = tl.cdiv(T, BT)
+     base_tasks_per_block = total_i_t // num_blocks
+     remainder_tasks = total_i_t % num_blocks
+ 

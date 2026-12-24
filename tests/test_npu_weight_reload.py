@@ -187,7 +187,9 @@ async def test_xccl_buckets_pause_once_until_finalization(server_handlers):
     order = []
     partial_reload = False
 
-    async def pause(**kwargs):
+    async def pause(*, mode, clear_cache):
+        assert mode == "abort"
+        assert clear_cache is True
         assert not partial_reload, "DP pause would forward through unfinished weights"
         assert not event.is_set()
         order.append("pause")

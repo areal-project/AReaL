@@ -1,11 +1,53 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import signal
+import sys
 from types import ModuleType, SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
+import torch.distributed as dist
 
 from areal.utils import torch_npu_compat
+
+
+@pytest.mark.parametrize("debug", [False, True])
+def test_grouped_p2p_uses_fused_hccl(monkeypatch, debug):
+    """The pinned release needs fused P2P with and without DETAIL mode."""
+    torch_npu = ModuleType("torch_npu")
+    torch_npu.__version__ = "2.13.0.post1"
+    monkeypatch.setitem(sys.modules, "torch_npu", torch_npu)
+    monkeypatch.delenv(torch_npu_compat.GROUPED_P2P_ENV, raising=False)
+    original = Mock(spec=[], __name__="_batch_isend_irecv")
+    monkeypatch.setattr(dist, "batch_isend_irecv", original)
+    monkeypatch.setattr(dist.distributed_c10d, "batch_isend_irecv", original)
+    backend = Mock(spec=["batch_isend_irecv"])
+    active = SimpleNamespace(wrapped_pg=backend) if debug else backend
+    group = SimpleNamespace(_get_backend=lambda device: active)
+    monkeypatch.setattr(dist.distributed_c10d, "get_group_rank", lambda pg, peer: 1)
+    tensor = SimpleNamespace(device=SimpleNamespace(type="npu"))
+    op = SimpleNamespace(op=dist.isend, group=group, peer=5, tensor=tensor)
+
+    torch_npu_compat._apply_grouped_p2p_gate()
+    handles = dist.batch_isend_irecv([op])
+
+    backend.batch_isend_irecv.assert_called_once_with(["isend"], [tensor], [1])
+    assert handles == [backend.batch_isend_irecv.return_value]
+    assert dist.distributed_c10d.batch_isend_irecv is dist.batch_isend_irecv
+    original.assert_not_called()
+
+
+def test_grouped_p2p_opt_in_preserves_native_implementation(monkeypatch):
+    monkeypatch.setitem(sys.modules, "torch_npu", ModuleType("torch_npu"))
+    monkeypatch.setenv(torch_npu_compat.GROUPED_P2P_ENV, "1")
+    original = Mock(spec=[], __name__="_batch_isend_irecv")
+    monkeypatch.setattr(dist, "batch_isend_irecv", original)
+    monkeypatch.setattr(dist.distributed_c10d, "batch_isend_irecv", original)
+
+    torch_npu_compat._apply_grouped_p2p_gate()
+
+    assert dist.batch_isend_irecv is original
+    assert dist.distributed_c10d.batch_isend_irecv is original
 
 
 def test_split_p2p_ops_uneven_peers_preserves_matching_rounds():

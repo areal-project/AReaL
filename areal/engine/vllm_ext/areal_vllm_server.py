@@ -8,11 +8,9 @@ from http import HTTPStatus
 import uvloop
 from fastapi import APIRouter, Depends, Request
 from fastapi.responses import JSONResponse
+from vllm.entrypoints.common.cli_args import make_arg_parser, validate_parsed_serve_args
+from vllm.entrypoints.common.startup import cli_env_setup
 from vllm.entrypoints.launchers.api_server.entry import run_server
-from vllm.entrypoints.launchers.cli_args import (
-    make_arg_parser,
-    validate_parsed_serve_args,
-)
 from vllm.entrypoints.openai.completion.api_router import (
     create_completion as _decorated_create_completion,
 )
@@ -23,7 +21,6 @@ from vllm.entrypoints.scale_out.token_in_token_out.api_router import (
 from vllm.entrypoints.scale_out.token_in_token_out.protocol import GenerateRequest
 from vllm.entrypoints.serve.engine.protocol import ErrorResponse, OpenAIBaseModel
 from vllm.entrypoints.serve.utils.api_utils import (
-    cli_env_setup,
     load_aware_call,
     validate_json_request,
     with_cancellation,
@@ -188,7 +185,7 @@ def _register_runtime_lora_name(
 async def areal_update_weight(request: UpdateWeightsRequest, raw_request: Request):
     logger.info(f"API server starts areal_update_weight, {request.model_path}")
     llm = raw_request.app.state.engine_client
-    await llm.pause_generation(wait_for_inflight_requests=False, clear_cache=True)
+    await llm.pause_generation(mode="abort", clear_cache=True)
     await llm.reset_mm_cache()
     try:
         ret_list = await llm.collective_rpc(
@@ -208,7 +205,7 @@ async def areal_update_weight_lora(
         f"API server starts areal_update_weight_lora, lora_model_path-{request.lora_model_path}, lora_name-{request.lora_name}, lora_int_id-{request.lora_int_id}, base_model_name-{request.base_model_name}"
     )
     llm = raw_request.app.state.engine_client
-    await llm.pause_generation(wait_for_inflight_requests=False, clear_cache=True)
+    await llm.pause_generation(mode="abort", clear_cache=True)
     await llm.reset_mm_cache()
 
     try:
@@ -243,7 +240,7 @@ async def areal_update_weight_lora_xccl(
 ):
     logger.info("API server starts areal_update_weight_lora_xccl")
     llm = raw_request.app.state.engine_client
-    await llm.pause_generation(wait_for_inflight_requests=False, clear_cache=True)
+    await llm.pause_generation(mode="abort", clear_cache=True)
     await llm.reset_mm_cache()
 
     try:
@@ -332,10 +329,7 @@ async def areal_pause_generation(raw_request: Request):
     llm = raw_request.app.state.engine_client
     # Abort all running and waiting requests
     _generation_run_event.clear()
-    await llm.pause_generation(
-        wait_for_inflight_requests=False,
-        clear_cache=True,
-    )
+    await llm.pause_generation(mode="abort", clear_cache=True)
     await llm.reset_mm_cache()
 
     return to_json_response(True, "Generation paused and all requests aborted")
@@ -453,7 +447,7 @@ if __name__ == "__main__":
     )
     parser = make_arg_parser(parser)
     args = parser.parse_args()
-    # The exact-token rollout endpoint is opt-in in vLLM 0.30.
+    # The exact-token rollout endpoint is opt-in.
     args.enable_scale_out = True
     validate_parsed_serve_args(args)
 

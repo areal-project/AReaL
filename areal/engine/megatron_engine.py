@@ -3346,11 +3346,6 @@ class MegatronEngine(TrainEngine):
 
         config.update(config_overrides)
         repatch(config)
-        from areal.engine.megatron_utils.mindspeed_pipeline_layout_patch import (
-            ensure_mindspeed_pipeline_layout_stage_count,
-        )
-
-        ensure_mindspeed_pipeline_layout_stage_count()
         from areal.engine.megatron_utils.mindspeed_gdn_patch import (
             ensure_mindspeed_gdn_native_kkt,
         )

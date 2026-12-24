@@ -161,9 +161,6 @@ def test_mindspeed_repatch_uses_expert_group_size(monkeypatch, pp, etp):
     adaptor = ModuleType("mindspeed.megatron_adaptor")
     adaptor.repatch = captured.update
     monkeypatch.setitem(sys.modules, adaptor.__name__, adaptor)
-    layout = ModuleType("areal.engine.megatron_utils.mindspeed_pipeline_layout_patch")
-    layout.ensure_mindspeed_pipeline_layout_stage_count = lambda: None
-    monkeypatch.setitem(sys.modules, layout.__name__, layout)
     patch = _load_function("areal/engine/megatron_engine.py", "_patch_mindspeed", {})
     strategy = ParallelStrategy(
         data_parallel_size=4,
@@ -439,9 +436,6 @@ def test_mindspeed_repatch_disables_stale_fusion_alias(monkeypatch):
     adaptor = ModuleType("mindspeed.megatron_adaptor")
     adaptor.repatch = repatch
     monkeypatch.setitem(sys.modules, adaptor.__name__, adaptor)
-    layout = ModuleType("areal.engine.megatron_utils.mindspeed_pipeline_layout_patch")
-    layout.ensure_mindspeed_pipeline_layout_stage_count = lambda: None
-    monkeypatch.setitem(sys.modules, layout.__name__, layout)
     patch = _load_function("areal/engine/megatron_engine.py", "_patch_mindspeed", {})
 
     for enabled in [True, False]:
@@ -684,9 +678,6 @@ def test_explicit_overlap_remains_enabled_after_dispatcher_resolution(monkeypatc
     adaptor = ModuleType("mindspeed.megatron_adaptor")
     adaptor.repatch = captured.update
     monkeypatch.setitem(sys.modules, adaptor.__name__, adaptor)
-    layout = ModuleType("areal.engine.megatron_utils.mindspeed_pipeline_layout_patch")
-    layout.ensure_mindspeed_pipeline_layout_stage_count = lambda: None
-    monkeypatch.setitem(sys.modules, layout.__name__, layout)
     patch = _load_function("areal/engine/megatron_engine.py", "_patch_mindspeed", {})
     config = TrainEngineConfig(
         megatron=MegatronEngineConfig(moe_token_dispatcher_type="flex"),

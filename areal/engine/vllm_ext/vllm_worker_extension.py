@@ -1,24 +1,15 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import traceback
-from contextlib import contextmanager
 
 import torch
 import torch.distributed as dist
+from vllm.config import set_current_vllm_config
 from vllm.lora.lora_model import LoRAModel
 from vllm.lora.peft_helper import PEFTHelper
 from vllm.lora.request import LoRARequest
 from vllm.model_executor.model_loader import get_model_loader
 from vllm.model_executor.model_loader.utils import process_weights_after_loading
-
-try:
-    from vllm.config import set_current_vllm_config
-except ImportError:
-    # vLLM < 0.19 does not require an explicit config context for weight loading.
-    @contextmanager
-    def set_current_vllm_config(*_args, **_kwargs):
-        yield
-
 
 from areal.engine.core.distributed import init_custom_process_group
 from areal.engine.vllm_ext.npu_weight_reload import (
