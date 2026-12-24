@@ -208,9 +208,8 @@ class SlurmLauncher:
                 env_string = "--export=" + ",".join(
                     f"{k}={v}" for k, v in _env_vars.items()
                 )
-                srun_additional_args = srun_additional_args + " " + env_string
                 srun_cmd = SRUN_CMD_TEMPLATE.format(
-                    additional_args=srun_additional_args,
+                    additional_args=f"{srun_additional_args} {env_string}",
                     nodes=1,
                     ntasks=1,
                     node_id=node_id,
