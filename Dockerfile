@@ -354,10 +354,12 @@ RUN --mount=type=cache,target=/root/.cache/uv \
     --mount=type=bind,source=uv.lock,target=/tmp/areal-sglang/uv.lock \
     uv venv --python /opt/sglang/bin/python --clear "${VIRTUAL_ENV}" \
     && uv sync --active --locked --no-install-project \
-       --extra cuda --extra sandbox --group dev \
+       --extra cuda-train --extra sandbox --group dev \
        --project /tmp/areal-sglang
 
 RUN python -c 'import sys, torch, transformers; \
+    from importlib.util import find_spec; \
+    assert find_spec("sglang") is None; \
     assert sys.prefix == "/opt/.venv" and transformers.__version__ == "5.12.1"; \
     assert torch.__version__ == "2.13.0+cu130" and torch.version.cuda == "13.0"'
 
@@ -507,7 +509,7 @@ FROM sglang-inference AS sglang-inference-local
 WORKDIR /AReaL
 COPY . /AReaL
 RUN uv sync --active --locked --no-editable \
-    --extra cuda --extra sandbox --group dev \
+    --extra cuda-train --extra sandbox --group dev \
     --project /AReaL
 
 FROM sglang-runtime AS sglang-final
