@@ -11,13 +11,20 @@ from transformers import (
     AttentionInterface,
     AutoModelForCausalLM,
     Gemma3Config,
+    Lfm2Config,
     LlamaConfig,
+    MistralConfig,
     Qwen3Config,
+    Qwen3MoeConfig,
+    Qwen3VLConfig,
+    Qwen3VLForConditionalGeneration,
 )
 from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
 
 import areal.engine.fsdp_engine as engine_module
+from areal.api.cli_args import MicroBatchSpec
 from areal.engine.fsdp_engine import FSDPEngine
+from areal.engine.fsdp_utils.attn_impl import PACKED_SEQ_BOUNDS_KWARG
 
 
 @pytest.fixture(autouse=True)
@@ -110,15 +117,54 @@ def test_engine_packed_llama_sdpa_checkpointing_matches_separate(monkeypatch):
     _assert_packed_training_matches_separate(monkeypatch, "llama", "sdpa", True, False)
 
 
-def _assert_packed_training_matches_separate(
+@pytest.mark.parametrize(
+    "model_type, attn_impl, checkpointing, sliding",
+    [
+        ("llama", "eager", False, False),
+        ("mistral", "sdpa", False, False),
+        ("mistral", "sdpa", True, True),
+        ("mistral", "eager", False, True),
+        ("qwen3_moe", "sdpa", False, False),
+        ("qwen3_moe", "eager", False, False),
+    ],
+)
+def test_engine_packed_non_dict_models_match_separate(
     monkeypatch, model_type, attn_impl, checkpointing, sliding
 ):
-    torch.manual_seed(17)
+    _assert_packed_training_matches_separate(
+        monkeypatch, model_type, attn_impl, checkpointing, sliding
+    )
+
+
+def _make_model_config(model_type, model_kwargs, sliding):
+    if model_type == "llama":
+        return LlamaConfig(**model_kwargs)
+    if model_type == "mistral":
+        return MistralConfig(**model_kwargs, sliding_window=3 if sliding else None)
+    if model_type == "qwen3_moe":
+        return Qwen3MoeConfig(
+            **model_kwargs,
+            num_experts=4,
+            num_experts_per_tok=2,
+            moe_intermediate_size=32,
+        )
     layer_types = (
         ["full_attention", "sliding_attention"]
         if sliding
         else ["full_attention", "full_attention"]
     )
+    return Qwen3Config(
+        **model_kwargs,
+        use_sliding_window=sliding,
+        sliding_window=3 if sliding else None,
+        layer_types=layer_types,
+    )
+
+
+def _assert_packed_training_matches_separate(
+    monkeypatch, model_type, attn_impl, checkpointing, sliding
+):
+    torch.manual_seed(17)
     model_kwargs = dict(
         vocab_size=64,
         hidden_size=32,
@@ -130,15 +176,7 @@ def _assert_packed_training_matches_separate(
         attention_dropout=0.0,
         use_cache=False,
     )
-    if model_type == "llama":
-        config = LlamaConfig(**model_kwargs)
-    else:
-        config = Qwen3Config(
-            **model_kwargs,
-            use_sliding_window=sliding,
-            sliding_window=3 if sliding else None,
-            layer_types=layer_types,
-        )
+    config = _make_model_config(model_type, model_kwargs, sliding)
     model = AutoModelForCausalLM.from_config(config, attn_implementation=attn_impl)
     reference = deepcopy(model)
 
@@ -267,3 +305,208 @@ def test_eager_masks_read_gemma3_nested_text_config(monkeypatch):
     # Both remain causal.
     assert full[0, 1].item() == blocked
     assert sliding[0, 1].item() == blocked
+
+
+@pytest.mark.parametrize("model_type", ["llama", "mistral", "qwen3_moe"])
+def test_non_dict_models_use_sliced_packed_sdpa_without_4d_mask(
+    monkeypatch, model_type
+):
+    """Non-dict models must skip O(S^2) 4D mask creation and hit sliced SDPA."""
+    torch.manual_seed(7)
+    model_kwargs = dict(
+        vocab_size=64,
+        hidden_size=32,
+        intermediate_size=64,
+        num_hidden_layers=2,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=8,
+        attention_dropout=0.0,
+        use_cache=False,
+    )
+    config = _make_model_config(model_type, model_kwargs, sliding=False)
+    model = AutoModelForCausalLM.from_config(config, attn_implementation="sdpa")
+    engine = _make_engine(monkeypatch, config, "sdpa", model)
+
+    observed: list[tuple[object, object]] = []
+    orig_sdpa = ALL_ATTENTION_FUNCTIONS["sdpa"]
+
+    def spy_sdpa(module, query, key, value, attention_mask, **kwargs):
+        observed.append((attention_mask, kwargs.get(PACKED_SEQ_BOUNDS_KWARG)))
+        return orig_sdpa(module, query, key, value, attention_mask, **kwargs)
+
+    AttentionInterface.register("sdpa", spy_sdpa)
+
+    seqs = [torch.tensor([1, 2, 3, 4, 5]), torch.tensor([6, 7, 8, 9, 10, 11])]
+    inputs = {
+        "input_ids": torch.cat([*seqs, torch.zeros(2, dtype=torch.long)]).unsqueeze(0),
+        "position_ids": torch.cat(
+            [torch.arange(5), torch.arange(6), torch.zeros(2, dtype=torch.long)]
+        ).unsqueeze(0),
+        "cu_seqlens": torch.tensor([0, 5, 11], dtype=torch.int32),
+        "attention_mask": None,
+        "use_cache": False,
+    }
+    engine.forward_backward_batch(
+        _PreparedMicroBatches(inputs),
+        lambda logits, ctx: logits[:11].sum(),
+        forward_only=True,
+    )
+
+    assert len(observed) == 2
+    assert all(mask is None and bounds == (0, 5, 11) for mask, bounds in observed)
+    assert inputs["attention_mask"] is None
+    assert PACKED_SEQ_BOUNDS_KWARG not in inputs
+
+
+@pytest.mark.parametrize(
+    "config, expect_dict",
+    [
+        (Qwen3Config(vocab_size=64, hidden_size=32, num_hidden_layers=2), True),
+        (LlamaConfig(vocab_size=64, hidden_size=32, num_hidden_layers=2), False),
+        (MistralConfig(vocab_size=64, hidden_size=32, num_hidden_layers=2), False),
+        (
+            Qwen3MoeConfig(
+                vocab_size=64,
+                hidden_size=32,
+                num_hidden_layers=2,
+                num_experts=4,
+                num_experts_per_tok=2,
+                moe_intermediate_size=32,
+            ),
+            False,
+        ),
+    ],
+)
+@pytest.mark.parametrize("attn_impl", ["flash_attention_2", "sdpa", "eager"])
+def test_prepare_mb_list_sets_model_native_attention_mask_and_bounds(
+    monkeypatch, config, expect_dict, attn_impl
+):
+    monkeypatch.setattr(engine_module.dist, "get_rank", lambda group=None: 0)
+    engine = _make_engine(monkeypatch, config, attn_impl)
+    engine.config.mb_spec = MicroBatchSpec(n_mbs=1, max_tokens_per_mb=32)
+    engine.config.pad_to_maximum = False
+    engine.logger = SimpleNamespace(info=lambda *args, **kwargs: None)
+
+    batch = {
+        "input_ids": torch.tensor([[1, 2, 3, 4], [5, 6, 7, 8]], dtype=torch.long),
+        "attention_mask": torch.ones((2, 4), dtype=torch.bool),
+    }
+    mb_list = engine._prepare_mb_list(batch, allow_transport_padding=False)
+    padded_mb = mb_list.padded_mbs[0]
+
+    if expect_dict:
+        assert padded_mb["attention_mask"] == {
+            "full_attention": None,
+            "sliding_attention": None,
+        }
+    else:
+        assert padded_mb["attention_mask"] is None
+
+    if attn_impl == "sdpa":
+        assert padded_mb[PACKED_SEQ_BOUNDS_KWARG] == tuple(
+            padded_mb["cu_seqlens"].tolist()
+        )
+        assert padded_mb[PACKED_SEQ_BOUNDS_KWARG][:3] == (0, 4, 8)
+    else:
+        assert PACKED_SEQ_BOUNDS_KWARG not in padded_mb
+
+
+@pytest.mark.parametrize("attn_impl", ["sdpa", "eager"])
+def test_engine_packed_qwen3_vl_3d_position_ids_isolates_sequences(
+    monkeypatch, attn_impl
+):
+    """3D mRoPE position_ids set text_position_ids=None in Qwen3-VL; engine must still isolate."""
+    torch.manual_seed(11)
+    config = Qwen3VLConfig(
+        text_config=dict(
+            vocab_size=64,
+            hidden_size=32,
+            intermediate_size=64,
+            num_hidden_layers=2,
+            num_attention_heads=4,
+            num_key_value_heads=2,
+            head_dim=8,
+            attention_dropout=0.0,
+            rope_parameters=dict(
+                rope_type="default", rope_theta=10000.0, mrope_section=[1, 1, 2]
+            ),
+        ),
+        vision_config=dict(
+            depth=1,
+            hidden_size=16,
+            intermediate_size=32,
+            num_heads=2,
+            out_hidden_size=32,
+            patch_size=2,
+            spatial_merge_size=2,
+            temporal_patch_size=2,
+            in_channels=3,
+        ),
+    )
+    model = Qwen3VLForConditionalGeneration._from_config(
+        config, attn_implementation=attn_impl
+    ).eval()
+    engine = _make_engine(monkeypatch, config, attn_impl, model)
+
+    seq_a1 = torch.tensor([1, 2, 3, 4])
+    seq_a2 = torch.tensor([9, 10, 11, 12])
+    seq_b = torch.tensor([20, 21, 22, 23])
+    pos_3d = (
+        torch.cat([torch.arange(4), torch.arange(4), torch.arange(2)])
+        .view(1, 1, 10)
+        .expand(3, 1, 10)
+        .contiguous()
+    )
+
+    def run_packed(seq_a):
+        captured = {}
+        inputs = {
+            "input_ids": torch.cat([seq_a, seq_b, torch.zeros(2, dtype=torch.long)])[
+                None
+            ],
+            "position_ids": pos_3d,
+            "cu_seqlens": torch.tensor([0, 4, 8], dtype=torch.int32),
+            "attention_mask": None,
+            "use_cache": False,
+        }
+        engine.forward_backward_batch(
+            _PreparedMicroBatches(inputs),
+            lambda logits, ctx: captured.__setitem__("b", logits[4:8].detach()),
+            forward_only=True,
+        )
+        return captured["b"]
+
+    assert_close(run_packed(seq_a1), run_packed(seq_a2), rtol=1e-5, atol=1e-5)
+
+
+def test_engine_packed_lfm2_does_not_crash_on_dict_mask(monkeypatch):
+    """Lfm2 has full_attention layer_types without dict-mask support."""
+    torch.manual_seed(13)
+    config = Lfm2Config(
+        vocab_size=64,
+        hidden_size=32,
+        intermediate_size=64,
+        num_hidden_layers=2,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        layer_types=["full_attention", "full_attention"],
+        use_cache=False,
+    )
+    model = AutoModelForCausalLM.from_config(config, attn_implementation="sdpa").eval()
+    engine = _make_engine(monkeypatch, config, "sdpa", model)
+    inputs = {
+        "input_ids": torch.tensor([[1, 2, 3, 4, 5, 6, 7, 8, 0, 0]]),
+        "position_ids": torch.tensor([[0, 1, 2, 3, 0, 1, 2, 3, 0, 1]]),
+        "cu_seqlens": torch.tensor([0, 4, 8], dtype=torch.int32),
+        "attention_mask": None,
+        "use_cache": False,
+    }
+    captured = {}
+    engine.forward_backward_batch(
+        _PreparedMicroBatches(inputs),
+        lambda logits, ctx: captured.__setitem__("logits", logits[:8].detach()),
+        forward_only=True,
+    )
+    assert captured["logits"].shape == (8, 64)
+    assert torch.isfinite(captured["logits"]).all()
