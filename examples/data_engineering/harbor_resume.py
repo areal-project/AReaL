@@ -7,16 +7,16 @@ import tempfile
 from pathlib import Path
 
 from areal.dataset import get_custom_dataset
-from areal.v2.data_engineering import DataPipelineConfig, Pipeline, verify_artifact
+from areal.v2.data_engineering import DataPipelineConfig, Pipeline
 
 
-def rewrite(*, task_id: str, public: dict, params: dict) -> dict:
-    assert set(public) == {"instruction"}
+def rewrite(*, task_id: str, data: dict, params: dict) -> dict:
+    assert set(data) == {"instruction"}
     marker = Path(params["marker"])
     if task_id == "second" and not marker.exists():
         marker.touch()
         raise InterruptedError("simulated interruption")
-    return {"instruction": public["instruction"] + "\nUse a single line.\n"}
+    return {"instruction": data["instruction"] + "\nUse a single line.\n"}
 
 
 def main() -> None:
@@ -41,11 +41,15 @@ def main() -> None:
                 "executor": {"batch_size": 1},
                 "steps": [
                     {"name": "ingest", "params": {"path": "tasks"}},
-                    {"name": "dedup_exclude"},
+                    {
+                        "name": "dedup_exclude",
+                        "params": {"dedup_fields": ["instruction"]},
+                    },
                     {
                         "name": "map",
                         "params": {
                             "implementation": "examples.data_engineering.harbor_resume:rewrite",
+                            "input_fields": ["instruction"],
                             "params": {"marker": str(root / "interrupted")},
                         },
                     },
@@ -63,10 +67,12 @@ def main() -> None:
             raise AssertionError("The simulated failure was not observed")
         result = Pipeline(config).run(work)
         assert result.stats[2]["cache_hits"] == 1
-        report = verify_artifact(result.root, result.artifact.digest)
+        assert result.format == "harbor" and result.count == 2
+        assert result.summary_path.is_file()
+        for extra in ("manifest.json", "report.json", "receipt.json"):
+            assert not (result.root / extra).exists()
         rows = get_custom_dataset(path=str(result.root), type="rl").to_list()
         assert [r["task_id"] for r in rows] == ["first", "second"]
-        assert report["count"] == 2
         for row in rows:
             path = Path(row["task_path"])
             assert (path / "tests/test.sh").read_bytes() == (
@@ -76,7 +82,8 @@ def main() -> None:
         sys.stdout.write(
             json.dumps(
                 {
-                    "dataset_id": result.artifact.digest,
+                    "dataset_path": str(result.root),
+                    "summary_path": str(result.summary_path),
                     "cache_hits": result.stats[2]["cache_hits"],
                     "tasks": len(rows),
                 }

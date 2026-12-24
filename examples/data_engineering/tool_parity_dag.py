@@ -13,12 +13,11 @@ from areal.v2.data_engineering import (
     DataPipelineConfig,
     Pipeline,
     load_snapshot,
-    verify_artifact,
 )
 
 
-def py_rewrite(*, task_id: str, public: dict, params: dict) -> dict:
-    return {"question": public["question"].strip() + " (normalized)"}
+def py_rewrite(*, task_id: str, data: dict, params: dict) -> dict:
+    return {"question": data["question"].strip() + " (normalized)"}
 
 
 def main() -> None:
@@ -38,9 +37,9 @@ from pathlib import Path
 
 manifest = json.loads(Path(os.environ["AREAL_DATA_INPUT_MANIFEST"]).read_text())
 rec = json.loads(Path(manifest["inputs"]["input"]["record_path"]).read_text())
-q = rec["public"]["question"].strip() + " (normalized)"
+q = rec["data"]["question"].strip() + " (normalized)"
 (Path(os.environ["AREAL_DATA_OUTPUT_DIR"]) / "result.json").write_text(
-    json.dumps({"public": {"question": q}})
+    json.dumps({"data": {"question": q}})
 )
 """
         )
@@ -48,23 +47,17 @@ q = rec["public"]["question"].strip() + " (normalized)"
             DataPipelineConfig.from_dict(
                 {
                     "steps": [
-                        {
-                            "name": "ingest",
-                            "params": {
-                                "path": "qa.jsonl",
-                                "public_fields": ["question"],
-                                "reference_fields": ["answer"],
-                            },
-                        },
+                        {"name": "ingest", "params": {"path": "qa.jsonl"}},
                         {
                             "name": "map",
                             "params": {
-                                "implementation": "examples.data_engineering.tool_parity_dag:py_rewrite"
+                                "implementation": "examples.data_engineering.tool_parity_dag:py_rewrite",
+                                "input_fields": ["question"],
                             },
                         },
                         {
                             "name": "export",
-                            "params": {"training_reference_fields": ["answer"]},
+                            "params": {"fields": ["question", "answer"]},
                         },
                     ]
                 },
@@ -76,21 +69,17 @@ q = rec["public"]["question"].strip() + " (normalized)"
             DataPipelineConfig.from_dict(
                 {
                     "steps": [
+                        {"name": "ingest", "params": {"path": "qa.jsonl"}},
                         {
-                            "name": "ingest",
+                            "name": "external_tool",
                             "params": {
-                                "path": "qa.jsonl",
-                                "public_fields": ["question"],
-                                "reference_fields": ["answer"],
+                                "cmd": [sys.executable, str(cli_norm)],
+                                "input_fields": ["question"],
                             },
                         },
                         {
-                            "name": "external_tool",
-                            "params": {"cmd": [sys.executable, str(cli_norm)]},
-                        },
-                        {
                             "name": "export",
-                            "params": {"training_reference_fields": ["answer"]},
+                            "params": {"fields": ["question", "answer"]},
                         },
                     ]
                 },
@@ -98,10 +87,7 @@ q = rec["public"]["question"].strip() + " (normalized)"
             )
         ).run(root / "parity_cli")
 
-        assert (
-            load_snapshot(res_py.root).training_rows()
-            == load_snapshot(res_cli.root).training_rows()
-        )
+        assert load_snapshot(res_py.root).rows() == load_snapshot(res_cli.root).rows()
 
         # 2) Generic multi-input fan-out/fan-in DAG with BlobStore assets -> Harbor Task.
         for tid, prompt, payload in [
@@ -127,7 +113,7 @@ files.mkdir(parents=True, exist_ok=True)
 tid = m["task_id"]
 
 if stage == "branch_a":
-    src = Path(m["inputs"]["public"]["files_dir"]) / "assets/input.bin"
+    src = Path(m["inputs"]["source"]["files_dir"]) / "assets/input.bin"
     (files / "reference.bin").write_bytes(b"REF:" + src.read_bytes())
 elif stage == "branch_b":
     (files / "attempt.bin").write_bytes(b"ATTEMPT:" + tid.encode())
@@ -137,7 +123,7 @@ elif stage == "verifier":
 elif stage == "eval_merge":
     assert len(m["inputs"]["candidates"]) == 1
     metric = 0.25 if tid == "task-a" else 0.95
-    (out / "result.json").write_text(json.dumps({"metadata": {"metric": metric}}))
+    (out / "result.json").write_text(json.dumps({"data": {"metric": metric}}))
 """
         )
 
@@ -146,38 +132,39 @@ elif stage == "eval_merge":
                 "executor": {"max_workers": 2},
                 "steps": [
                     {
-                        "id": "public",
+                        "id": "queries",
                         "name": "ingest",
-                        "params": {"path": "tasks_in", "format": "directory_query"},
+                        "params": {
+                            "path": "tasks_in",
+                            "format": "directory",
+                            "include": ["assets/**"],
+                            "text_fields": {"instruction": "instruction.md"},
+                        },
                     },
                     {
                         "id": "branch_a",
                         "name": "external_tool",
-                        "inputs": {"public": "public"},
+                        "inputs": {"source": "queries"},
                         "params": {"cmd": [sys.executable, str(stage_bin), "branch_a"]},
                     },
                     {
                         "id": "branch_b",
                         "name": "external_tool",
-                        "inputs": {"public": "public"},
+                        "inputs": {"source": "queries"},
                         "params": {"cmd": [sys.executable, str(stage_bin), "branch_b"]},
                     },
                     {
                         "id": "verifier",
                         "name": "external_tool",
-                        "inputs": {"public": "public", "ref": "branch_a"},
-                        "params": {
-                            "cmd": [sys.executable, str(stage_bin), "verifier"],
-                            "expose_reference_roles": ["ref"],
-                        },
+                        "inputs": {"source": "queries", "ref": "branch_a"},
+                        "params": {"cmd": [sys.executable, str(stage_bin), "verifier"]},
                     },
                     {
                         "id": "eval_merge",
                         "name": "external_tool",
                         "inputs": {"verifier": "verifier", "candidates": ["branch_b"]},
                         "params": {
-                            "cmd": [sys.executable, str(stage_bin), "eval_merge"],
-                            "expose_reference_roles": ["verifier", "candidates"],
+                            "cmd": [sys.executable, str(stage_bin), "eval_merge"]
                         },
                     },
                     {
@@ -190,12 +177,25 @@ elif stage == "eval_merge":
                         "id": "pack",
                         "name": "export",
                         "inputs": {
-                            "public": "public",
-                            "golden": "branch_a",
-                            "reward": "verifier",
-                            "score": "filtered",
+                            "queries": "queries",
+                            "ref_solution": "branch_a",
+                            "verifier": "verifier",
+                            "metrics": "filtered",
                         },
-                        "params": {"format": "harbor"},
+                        "params": {
+                            "format": "harbor",
+                            "join": {"strategy": "gate", "anchor": "metrics"},
+                            "harbor": {
+                                "instruction": {
+                                    "role": "queries",
+                                    "field": "instruction",
+                                },
+                                "environment": ["queries"],
+                                "solution": ["ref_solution"],
+                                "tests": ["verifier"],
+                                "metadata_files": {"review.json": ["metrics"]},
+                            },
+                        },
                     },
                 ],
             },
@@ -204,8 +204,10 @@ elif stage == "eval_merge":
 
         dag_res = Pipeline(dag_cfg).run(root / "dag_work")
         dag_res_cached = Pipeline(dag_cfg).run(root / "dag_work")
-        assert dag_res.artifact == dag_res_cached.artifact
-        assert verify_artifact(dag_res.root, dag_res.artifact.digest)["count"] == 1
+        assert dag_res.count == dag_res_cached.count == 1
+        assert dag_res.summary_path.is_file()
+        for extra in ("manifest.json", "report.json", "receipt.json"):
+            assert not (dag_res.root / extra).exists()
         rows = get_custom_dataset(path=str(dag_res.root), type="rl").to_list()
         assert [r["task_id"] for r in rows] == ["task-a"]
 
@@ -213,7 +215,8 @@ elif stage == "eval_merge":
             json.dumps(
                 {
                     "parity_ok": True,
-                    "dag_dataset_id": dag_res.artifact.digest,
+                    "dag_dataset_path": str(dag_res.root),
+                    "summary_path": str(dag_res.summary_path),
                     "selected_tasks": [r["task_id"] for r in rows],
                     "cache_hits_on_rerun": next(
                         s["cache_hits"]
