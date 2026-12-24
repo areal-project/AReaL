@@ -185,7 +185,7 @@ def _register_runtime_lora_name(
 async def areal_update_weight(request: UpdateWeightsRequest, raw_request: Request):
     logger.info(f"API server starts areal_update_weight, {request.model_path}")
     llm = raw_request.app.state.engine_client
-    await llm.pause_generation(wait_for_inflight_requests=False, clear_cache=True)
+    await llm.pause_generation(mode="abort", clear_cache=True)
     await llm.reset_mm_cache()
     try:
         ret_list = await llm.collective_rpc(
@@ -205,7 +205,7 @@ async def areal_update_weight_lora(
         f"API server starts areal_update_weight_lora, lora_model_path-{request.lora_model_path}, lora_name-{request.lora_name}, lora_int_id-{request.lora_int_id}, base_model_name-{request.base_model_name}"
     )
     llm = raw_request.app.state.engine_client
-    await llm.pause_generation(wait_for_inflight_requests=False, clear_cache=True)
+    await llm.pause_generation(mode="abort", clear_cache=True)
     await llm.reset_mm_cache()
 
     try:
@@ -240,7 +240,7 @@ async def areal_update_weight_lora_xccl(
 ):
     logger.info("API server starts areal_update_weight_lora_xccl")
     llm = raw_request.app.state.engine_client
-    await llm.pause_generation(wait_for_inflight_requests=False, clear_cache=True)
+    await llm.pause_generation(mode="abort", clear_cache=True)
     await llm.reset_mm_cache()
 
     try:
@@ -329,10 +329,7 @@ async def areal_pause_generation(raw_request: Request):
     llm = raw_request.app.state.engine_client
     # Abort all running and waiting requests
     _generation_run_event.clear()
-    await llm.pause_generation(
-        wait_for_inflight_requests=False,
-        clear_cache=True,
-    )
+    await llm.pause_generation(mode="abort", clear_cache=True)
     await llm.reset_mm_cache()
 
     return to_json_response(True, "Generation paused and all requests aborted")
