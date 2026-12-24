@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 
-"""Content-verified dataset snapshots and training-data materialization."""
+"""Native dataset snapshots and training-data materialization."""
 
 from __future__ import annotations
 
@@ -13,8 +13,6 @@ from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
-
-from .contracts import ARTIFACT
 
 
 def json_bytes(value: Any) -> bytes:
@@ -58,56 +56,62 @@ def iter_jsonl(path: Path) -> Iterator[dict[str, Any]]:
                 yield row
 
 
-def _verified_manifest(root: Path) -> dict[str, Any]:
-    """Verify an OCI dataset artifact without loading full payloads into memory."""
-    manifest = json.loads((root / "manifest.json").read_bytes())
-    if not isinstance(manifest, dict) or manifest.get("artifactType") != ARTIFACT:
-        raise ValueError("Unsupported data snapshot format")
-    from .artifacts import verify_artifact
-
-    report = verify_artifact(root)
-    if report["format"] not in ("jsonl", "parquet"):
-        raise ValueError("Expected a JSONL or Parquet dataset snapshot")
-    return report
+def detect_dataset_format(root: Path) -> str:
+    """Detect a native dataset format from a directory or tabular file."""
+    if root.is_file():
+        if root.suffix == ".parquet":
+            return "parquet"
+        if root.suffix == ".jsonl":
+            return "jsonl"
+        raise ValueError(f"Unsupported dataset file: {root}")
+    if not root.is_dir():
+        raise FileNotFoundError(f"Dataset path not found: {root}")
+    if (root / "dataset_info.json").is_file() or (root / "state.json").is_file():
+        return "hf_arrow"
+    if (root / "data.parquet").is_file():
+        return "parquet"
+    if (root / "data.jsonl").is_file():
+        return "jsonl"
+    if (root / "task.toml").is_file() or any(
+        child.is_dir() and (child / "task.toml").is_file() for child in root.iterdir()
+    ):
+        return "harbor"
+    raise ValueError(f"Unsupported dataset directory: {root}")
 
 
 @dataclass(frozen=True)
 class DatasetSnapshot:
     root: Path
-    dataset_id: str
-    extension: str = "jsonl"
+    format: str = "jsonl"
 
     @property
-    def public_path(self) -> Path:
-        return self.root / f"public.{self.extension}"
+    def data_path(self) -> Path:
+        if self.format in ("hf_arrow", "harbor") or self.root.is_file():
+            return self.root
+        return self.root / f"data.{self.format}"
 
-    @property
-    def training_path(self) -> Path:
-        return self.root / f"train.{self.extension}"
+    def rows(self) -> list[dict[str, Any]]:
+        if self.format == "hf_arrow":
+            from datasets import load_from_disk
 
-    def training_rows(self) -> list[dict[str, Any]]:
-        manifest = _verified_manifest(self.root)
-        if manifest["dataset_id"] != self.dataset_id:
-            raise ValueError("Snapshot differs from the requested dataset identity")
-        if self.extension != manifest["format"]:
-            raise ValueError("Incorrect training view format")
+            return load_from_disk(str(self.root)).to_list()
+        if self.format not in ("jsonl", "parquet"):
+            raise ValueError(f"Cannot read tabular rows from {self.format!r} dataset")
         from .operators.ingest import table_rows
 
-        return list(table_rows(self.training_path))
+        return list(table_rows(self.data_path))
 
 
 def load_snapshot(root: str | Path) -> DatasetSnapshot:
     path = Path(root).resolve()
-    manifest = _verified_manifest(path)
-    return DatasetSnapshot(
-        path,
-        manifest["dataset_id"],
-        "parquet" if manifest["format"] == "parquet" else "jsonl",
-    )
+    fmt = detect_dataset_format(path)
+    if fmt not in ("jsonl", "parquet", "hf_arrow"):
+        raise ValueError("Expected a JSONL, Parquet, or hf_arrow dataset")
+    return DatasetSnapshot(path, fmt)
 
 
 def export_hf_dataset(snapshot: DatasetSnapshot, destination: str | Path) -> Path:
-    """Materialize a snapshot's training view for HuggingFace dataset loaders."""
+    """Materialize a dataset snapshot as a standard HuggingFace Arrow directory."""
     from datasets import Dataset
 
     destination = Path(destination).resolve()
@@ -118,13 +122,9 @@ def export_hf_dataset(snapshot: DatasetSnapshot, destination: str | Path) -> Pat
         try:
             if destination.exists():
                 raise FileExistsError(f"Training dataset already exists: {destination}")
-            rows = snapshot.training_rows()
+            rows = snapshot.rows()
             staging = Path(tempfile.mkdtemp(prefix=".hf-data-", dir=destination.parent))
             Dataset.from_list(rows).save_to_disk(str(staging))
-            write_file(
-                staging / "areal-source.json",
-                json_bytes({"dataset_id": snapshot.dataset_id}),
-            )
             staging.rename(destination)
         finally:
             if staging is not None:

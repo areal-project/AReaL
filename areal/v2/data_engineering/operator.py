@@ -4,6 +4,9 @@
 from __future__ import annotations
 
 import inspect
+import json
+import os
+import shutil
 import tempfile
 from abc import ABC, abstractmethod
 from collections.abc import Iterable, Iterator
@@ -16,9 +19,8 @@ try:
 except ImportError:  # pragma: no cover - Windows fallback
     fcntl = None
 
-from .artifacts import seal, verify_artifact
 from .config import DataPipelineConfig
-from .contracts import ArtifactRef, DataRecord, ExecutionStats, JsonObject, identity
+from .contracts import DataRecord, ExecutionStats, JsonObject, identity
 from .executor import Executor, LocalExecutor
 from .snapshot import file_digest, iter_jsonl, write_file
 from .store import (
@@ -178,11 +180,62 @@ class OperatorRegistry:
             raise ValueError(f"Invalid parameters for {name}: {exc}") from exc
 
 
+def _replace_dir(source: Path, destination: Path) -> None:
+    """Atomically publish source directory to destination, replacing any prior run."""
+    if not destination.exists():
+        source.rename(destination)
+        return
+    backup = Path(
+        tempfile.mkdtemp(prefix=f".{destination.name}.old-", dir=destination.parent)
+    )
+    backup.rmdir()
+    destination.rename(backup)
+    try:
+        source.rename(destination)
+    except Exception:
+        backup.rename(destination)
+        raise
+    shutil.rmtree(backup, ignore_errors=True)
+
+
+def _write_json_atomic(path: Path, payload: JsonObject) -> None:
+    with tempfile.NamedTemporaryFile(
+        mode="w",
+        encoding="utf-8",
+        prefix=f".{path.name}.",
+        dir=path.parent,
+        delete=False,
+    ) as stream:
+        tmp = Path(stream.name)
+        try:
+            stream.write(
+                json.dumps(payload, indent=2, ensure_ascii=False, sort_keys=True) + "\n"
+            )
+            stream.flush()
+            os.fsync(stream.fileno())
+        except Exception:
+            tmp.unlink(missing_ok=True)
+            raise
+    os.chmod(tmp, 0o600)
+    tmp.replace(path)
+
+
+@dataclass(frozen=True)
+class PublishedOutput:
+    root: Path
+    format: str
+    count: int
+    lineage: list[JsonObject] = field(default_factory=list)
+
+
 @dataclass(frozen=True)
 class PipelineResult:
     root: Path
-    artifact: ArtifactRef
+    format: str
+    count: int
     stats: list[JsonObject]
+    summary_path: Path
+    outputs: dict[str, PublishedOutput] = field(default_factory=dict)
 
 
 class Pipeline:
@@ -212,15 +265,38 @@ class Pipeline:
         order = self.config.topological_order()
         ordered_steps = [instantiated[i] for i in order]
         sinks = [sid for sid, _, op in ordered_steps if op.is_sink]
-        if len(sinks) != 1 or not ordered_steps[-1][2].is_sink:
-            raise ValueError("The pipeline must terminate in exactly one sink step")
+        if not sinks:
+            raise ValueError("The pipeline must contain at least one sink step")
+        is_dag = any(s.inputs is not None for s in self.config.steps)
+        if not is_dag and (len(sinks) != 1 or not ordered_steps[-1][2].is_sink):
+            raise ValueError("Linear pipelines must terminate in exactly one sink step")
+        referenced = {
+            dep for _, step, _ in ordered_steps for dep in step.dependencies()
+        }
+        sink_as_input = set(sinks) & referenced
+        if sink_as_input:
+            raise ValueError(
+                f"Sink step(s) cannot be referenced as upstream inputs: "
+                f"{sorted(sink_as_input)}"
+            )
+        if len(sinks) > 1:
+            for sid in sinks:
+                if (
+                    sid in {".", ".."}
+                    or "/" in sid
+                    or "\\" in sid
+                    or Path(sid).name != sid
+                ):
+                    raise ValueError(
+                        f"Unsafe sink step id for multi-sink output: {sid!r}"
+                    )
         for pos, (sid, step, op) in enumerate(ordered_steps):
             if step.inputs is None:
                 if pos == 0 and not op.is_source:
                     raise ValueError(
                         "Begin the pipeline with ingest or a custom source"
                     )
-                if pos > 0 and op.is_source:
+                if pos > 0 and op.is_source and not is_dag:
                     raise ValueError(
                         f"Source step {sid!r} cannot implicitly follow another step"
                     )
@@ -235,6 +311,11 @@ class Pipeline:
             if self.config.store.root
             else root / "store"
         )
+        multi_sink = len(sinks) > 1
+        multi_root = root / "datasets"
+        if multi_sink:
+            multi_root.mkdir(mode=0o700, parents=True, exist_ok=True)
+
         with ExitStack() as stack:
             lock = stack.enter_context((root / ".lock").open("a"))
             if fcntl is not None:
@@ -247,23 +328,31 @@ class Pipeline:
             executor = self.executor or LocalExecutor(
                 self.config.executor, RequestCache(metadata, blobs)
             )
-            # Map step_id -> (records_blob_digest, manifest_digest)
+            # Map step_id -> (records_blob_digest, step_digest)
             produced: dict[str, tuple[str, str]] = {}
             last_step_id: str | None = None
-            history: list[JsonObject] = []
+            executed_ids: list[str] = []
+            history_by_id: dict[str, JsonObject] = {}
+            ancestors_by_id: dict[str, set[str]] = {}
             stats: list[JsonObject] = []
-            destination = root / "dataset"
+            published: dict[str, PublishedOutput] = {}
 
             for sid, step, op in ordered_steps:
                 final = op.is_sink
                 source_digest: str | None = None
                 named_sources: dict[str, str | list[tuple[str, str]]] | None = None
                 parent_digests: list[str] = []
+                direct_parents: list[str] = []
 
                 if step.inputs is None:
                     if last_step_id is not None and not op.is_source:
+                        if last_step_id not in produced:
+                            raise ValueError(
+                                f"Step {sid!r} cannot implicitly follow sink step {last_step_id!r}"
+                            )
                         source_digest, parent_manifest = produced[last_step_id]
                         parent_digests = [parent_manifest]
+                        direct_parents = [last_step_id]
                 else:
                     named_sources = {}
                     seen_parents: set[str] = set()
@@ -271,6 +360,7 @@ class Pipeline:
                         if isinstance(ref, str):
                             rec_digest, man_digest = produced[ref]
                             named_sources[role] = rec_digest
+                            direct_parents.append(ref)
                             if man_digest not in seen_parents:
                                 seen_parents.add(man_digest)
                                 parent_digests.append(man_digest)
@@ -279,6 +369,7 @@ class Pipeline:
                             for upstream_id in ref:
                                 rec_digest, man_digest = produced[upstream_id]
                                 group_items.append((upstream_id, rec_digest))
+                                direct_parents.append(upstream_id)
                                 if man_digest not in seen_parents:
                                     seen_parents.add(man_digest)
                                     parent_digests.append(man_digest)
@@ -330,7 +421,8 @@ class Pipeline:
                                             "Operator modified read-only inputs"
                                         )
                     counters = asdict(result.stats)
-                    stats.append({"id": sid, "operator": step.name, **counters})
+                    step_stat = {"id": sid, "operator": step.name, **counters}
+                    stats.append(step_stat)
                     parent_entry: str | list[str] | None = (
                         None
                         if not parent_digests
@@ -338,43 +430,83 @@ class Pipeline:
                         if len(parent_digests) == 1
                         else parent_digests
                     )
+                    ancestors: set[str] = set(direct_parents)
+                    for parent_id in direct_parents:
+                        ancestors |= ancestors_by_id[parent_id]
+                    ancestors_by_id[sid] = ancestors
+                    executed_ids.append(sid)
                     # Do not embed potentially private algorithm parameters.
-                    history.append(
-                        {
-                            "id": sid,
-                            "operator": step.name,
-                            "params_digest": identity(step.params),
-                            "code_digest": file_digest(Path(inspect.getfile(type(op)))),
-                            "parent": parent_entry,
-                            "before": result.stats.before,
-                            "after": result.stats.after,
-                            "provenance": result.provenance,
-                        }
-                    )
-                    report = {
-                        "format": getattr(op, "format", "records"),
-                        "count": result.stats.after,
-                        "lineage": history,
+                    step_meta: JsonObject = {
+                        "id": sid,
+                        "operator": step.name,
+                        "params_digest": identity(step.params),
+                        "code_digest": file_digest(Path(inspect.getfile(type(op)))),
+                        "parent": parent_entry,
+                        "before": result.stats.before,
+                        "after": result.stats.after,
+                        "provenance": result.provenance,
                     }
-                    manifest = seal(ctx.output, report, stats)
-                    for descriptor in (manifest.config, *manifest.layers):
-                        if blobs.put(ctx.output / descriptor.name) != descriptor.digest:
-                            raise ValueError("Artifact changed during publication")
-                    if blobs.put(manifest.encode()) != manifest.ref.digest:
-                        raise ValueError("Stored manifest digest mismatch")
-                    if final and destination.exists():
-                        verify_artifact(destination, manifest.ref.digest)
-                    metadata.record(manifest, parent_entry, stats[-1])
+                    history_by_id[sid] = step_meta
                     if not final:
-                        rec_blob = next(
-                            b.digest
-                            for b in manifest.layers
-                            if b.name == "records.jsonl"
-                        )
-                        produced[sid] = (rec_blob, manifest.ref.digest)
+                        rec_blob = blobs.put(ctx.output / "records.jsonl")
+                        step_digest = identity({"step": step_meta, "records": rec_blob})
+                        metadata.record(step_digest, step_meta, parent_entry, step_stat)
+                        produced[sid] = (rec_blob, step_digest)
                         last_step_id = sid
                         continue
-                    if not destination.exists():
-                        ctx.output.rename(destination)
-                    return PipelineResult(destination, manifest.ref, stats)
-        raise ValueError("Missing sink step")
+
+                    relevant = ancestors | {sid}
+                    lineage = [history_by_id[s] for s in executed_ids if s in relevant]
+                    fmt = str(getattr(op, "format", "jsonl"))
+                    destination = (
+                        (multi_root / sid) if multi_sink else (root / "dataset")
+                    )
+                    _replace_dir(ctx.output, destination)
+                    sink_meta: JsonObject = {
+                        "path": str(destination),
+                        "format": fmt,
+                        "count": result.stats.after,
+                        "lineage": lineage,
+                    }
+                    step_digest = identity(sink_meta)
+                    metadata.record(step_digest, sink_meta, parent_entry, step_stat)
+                    published[sid] = PublishedOutput(
+                        destination, fmt, result.stats.after, lineage
+                    )
+
+            summary_path = root / "run_summary.json"
+            _write_json_atomic(
+                summary_path,
+                {
+                    "outputs": {
+                        sid: {
+                            "path": str(pub.root),
+                            "format": pub.format,
+                            "count": pub.count,
+                            "lineage": pub.lineage,
+                        }
+                        for sid, pub in published.items()
+                    },
+                    "stats": stats,
+                },
+            )
+
+            if not multi_sink:
+                only = published[sinks[0]]
+                return PipelineResult(
+                    only.root,
+                    only.format,
+                    only.count,
+                    stats,
+                    summary_path,
+                    outputs=published,
+                )
+            total_count = sum(pub.count for pub in published.values())
+            return PipelineResult(
+                multi_root,
+                "multi",
+                total_count,
+                stats,
+                summary_path,
+                outputs=published,
+            )
