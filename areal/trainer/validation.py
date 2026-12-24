@@ -120,6 +120,14 @@ def suite_input(
         return item
     data = item.copy()
     if suite.input_key is not None:
+        if "messages_chat" in item:
+            # Agents prefer messages_chat, and it may carry multimodal content,
+            # so replacing only messages would be ignored or drop the images.
+            raise ValueError(
+                f"input_key={suite.input_key!r} cannot replace a dataset prompt that "
+                "also provides 'messages_chat'. Build the prompt in the dataset "
+                "or use a custom workflow."
+            )
         prompt = item[suite.input_key]
         data["messages"] = (
             [{"role": "user", "content": prompt}] if isinstance(prompt, str) else prompt

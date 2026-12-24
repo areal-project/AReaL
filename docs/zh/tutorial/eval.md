@@ -92,8 +92,9 @@ trainer = PPOTrainer(
 
 每个集默认使用 `eval_gconfig.n_samples` 和传给 `trainer.train()` 的评测工作流。将 `workflow`
 设为导入路径可改用其他工作流及其默认参数。 采样和列名选项见{ref}`具名验证集参数 <section-validation-suite>`。数学工作流读取
-`messages` 和 `answer`。`input_key` 指定的纯文本会被包装成一条用户消息，`label_key` 指定答案列。自定义 Agent 接收
-`max_new_tokens`、`top_k` 等同名采样参数，并自行转换为 SDK 所需的参数。
+`messages` 和 `answer`。`input_key` 指定的纯文本会被包装成一条用户消息，`label_key` 指定答案列。同时提供
+`messages_chat` 的数据集（如多模态数据集）不能使用 `input_key`。自定义 Agent 接收 `max_new_tokens`、`top_k`
+等同名采样参数，并自行转换为 SDK 所需的参数。
 
 使用确定性采样且每题生成多个回答时，请将工作流的 `seed` 留空，让每次采样使用独立的种子。代理工作流使用
 `rollout.agent.chat_template_type: concat` 时，`stop` 列表必须为空或省略。PRM 评分要求使用该模板。

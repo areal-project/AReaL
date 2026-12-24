@@ -256,17 +256,39 @@ def test_suite_sampling_overrides_preserve_workflow_defaults():
     assert defaults == original
 
 
-def test_prompt_mapping_preserves_source_columns_and_chat_fallback():
-    """An explicit prompt wins while the source row and its chat form stay intact."""
+def test_chat_messages_prefers_nonempty_chat_column():
+    """Built-in agents keep the existing preference for the chat column."""
     from areal.workflow.openai.math_agent import _chat_messages
 
-    chat = [{"role": "user", "content": "original"}]
-    row = {"messages": "rendered", "messages_chat": chat, "question": "new"}
+    chat = [
+        {"role": "system", "content": "Think step by step."},
+        {"role": "user", "content": "chat"},
+    ]
+    plain = [{"role": "user", "content": "plain"}]
+    assert _chat_messages({"messages": plain, "messages_chat": chat}) == chat
+    assert _chat_messages({"messages": plain, "messages_chat": []}) == plain
+    assert _chat_messages({"messages": "text"}) == [{"role": "user", "content": "text"}]
+
+
+def test_prompt_mapping_preserves_source_columns():
+    """An explicit prompt column replaces messages without mutating the row."""
+    from areal.workflow.openai.math_agent import _chat_messages
+
+    row = {"messages": [{"role": "user", "content": "old"}], "question": "new"}
     mapped = suite_input(ValidationSuiteConfig(input_key="question"), row)
     assert _chat_messages(mapped) == [{"role": "user", "content": "new"}]
-    assert mapped["messages_chat"] == chat
-    assert _chat_messages(row) == chat
-    assert row["messages"] == "rendered"
+    assert row["messages"] == [{"role": "user", "content": "old"}]
+
+
+def test_prompt_mapping_rejects_input_key_for_chat_column():
+    """Overriding only messages would be ignored or drop multimodal content."""
+    chat = [{"role": "user", "content": [{"type": "image_url"}]}]
+    row = {"messages": "rendered", "messages_chat": chat, "question": "new"}
+    with pytest.raises(ValueError, match="messages_chat"):
+        suite_input(ValidationSuiteConfig(input_key="question"), row)
+    labeled = suite_input(ValidationSuiteConfig(label_key="question"), row)
+    assert labeled["messages_chat"] == chat
+    assert labeled["answer"] == "new"
 
 
 @pytest.mark.parametrize("enabled", [False, True])

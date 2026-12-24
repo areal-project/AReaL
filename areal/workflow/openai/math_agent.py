@@ -27,13 +27,11 @@ def math_reward_fn(completions: str, answer: str) -> float:
 
 
 def _chat_messages(data: dict[str, Any]) -> list[dict[str, Any]]:
-    """Prefer structured messages, falling back to the chat form of rendered text."""
-    messages = data.get("messages")
-    if isinstance(messages, list):
-        return messages
-    if data.get("messages_chat"):
-        return data["messages_chat"]
-    return [{"role": "user", "content": data["messages"]}]
+    """Prefer the chat column, falling back to messages as text or a message list."""
+    messages = data.get("messages_chat") or data["messages"]
+    if isinstance(messages, str):
+        return [{"role": "user", "content": messages}]
+    return messages
 
 
 class MathAgent:

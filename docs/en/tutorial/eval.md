@@ -106,9 +106,10 @@ Each benchmark inherits `eval_gconfig.n_samples` and the evaluation workflow pas
 `trainer.train()`. Set `workflow` to an import path to use another workflow with its own
 defaults. See the {ref}`per-benchmark settings <section-validation-suite>` for sampling
 and column overrides. The math workflow reads `messages` and `answer`. `input_key` wraps
-plain text in a user message and `label_key` selects the answer. Custom agents receive
-sampling overrides such as `max_new_tokens` and `top_k` under their configuration names
-and translate them to their SDK's arguments.
+plain text in a user message and `label_key` selects the answer. Datasets that also
+provide `messages_chat`, such as multimodal ones, cannot use `input_key`. Custom agents
+receive sampling overrides such as `max_new_tokens` and `top_k` under their
+configuration names and translate them to their SDK's arguments.
 
 For deterministic sampling with multiple answers per prompt, leave the workflow's `seed`
 unset so each answer gets its own seed. Proxy workflows using
