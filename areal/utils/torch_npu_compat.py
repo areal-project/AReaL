@@ -19,7 +19,7 @@ if TYPE_CHECKING:
 
 GROUPED_P2P_ENV = "AREAL_NPU_GROUPED_P2P"
 
-# torch-npu 2.10.0.post2 added a device guard to
+# torch-npu 2.13.0.post1 (git fde4fe8b) still uses this device guard in
 # ``ProcessGroupHCCL::startCoalescing()``:
 #
 #     npuGuard.set_index(getDeviceForRank(groupRanks()[getRank()]).index());
@@ -33,9 +33,6 @@ GROUPED_P2P_ENV = "AREAL_NPU_GROUPED_P2P"
 # ``ProcessGroupHCCL::batch_isend_irecv()`` call is not.
 #
 # Upstream fix: https://gitcode.com/Ascend/pytorch/pull/42579
-# The pinned 2.10.0.post4 wheel (git 5dd8ef3f) still contains this code.
-GROUPED_P2P_BROKEN_SINCE = "2.10.0.post2"
-GROUPED_P2P_FIXED_IN = None  # set once a wheel carrying the fix is validated
 
 
 def import_mindspeed_adaptor() -> ModuleType:
@@ -60,19 +57,6 @@ def import_mindspeed_adaptor() -> ModuleType:
             signal.signal(signum, handler)
 
 
-def grouped_p2p_broken(torch_npu_version: str) -> bool:
-    """Whether this torch-npu carries the ``startCoalescing()`` regression."""
-    from packaging.version import InvalidVersion, Version
-
-    try:
-        version = Version(torch_npu_version)
-    except InvalidVersion:
-        return False
-    if version < Version(GROUPED_P2P_BROKEN_SINCE):
-        return False
-    return GROUPED_P2P_FIXED_IN is None or version < Version(GROUPED_P2P_FIXED_IN)
-
-
 def _split_p2p_ops(p2p_op_list: list["P2POp"]) -> list[list["P2POp"]]:
     """Keep one operation per direction and peer in each fused HCCL call."""
     rounds: list[list[P2POp]] = []
@@ -90,13 +74,8 @@ def _split_p2p_ops(p2p_op_list: list["P2POp"]) -> list[list["P2POp"]]:
 def _apply_grouped_p2p_gate() -> None:
     """Route NPU batched P2P away from torch-npu's broken coalescing path.
 
-    On affected torch-npu versions (see ``GROUPED_P2P_BROKEN_SINCE``), dispatch
-    to the fused per-group HCCL call instead of ``_coalescing_manager()``. This
-    is the path every device used before 2.10.0.post2 and A3 ``Ascend910_9392``
-    used until post2 widened the grouped-P2P device gate.
-
-    Set ``AREAL_NPU_GROUPED_P2P=1`` to keep the coalescing path (e.g. to verify
-    an upstream fix) or ``=0`` to force the fused call on any torch-npu version.
+    Use fused HCCL by default on the pinned A2/A3 stack. Set
+    ``AREAL_NPU_GROUPED_P2P=1`` to test upstream coalescing.
     """
     try:
         import torch
@@ -109,13 +88,9 @@ def _apply_grouped_p2p_gate() -> None:
 
     logger = logging.getLogger("TorchNPUCompat")
 
-    version = getattr(torch_npu, "__version__", "")
-    override = os.getenv(GROUPED_P2P_ENV, "auto").lower()
+    override = os.getenv(GROUPED_P2P_ENV, "0").lower()
     if override in ("1", "true", "on"):
         logger.info(f"{GROUPED_P2P_ENV}={override}: keeping grouped NPU P2P.")
-        return
-    forced = override in ("0", "false", "off")
-    if not forced and not grouped_p2p_broken(version):
         return
 
     original = dist.batch_isend_irecv
@@ -125,7 +100,7 @@ def _apply_grouped_p2p_gate() -> None:
         # torch_npu did not install its override; nothing to gate.
         return
 
-    def legacy_batch_isend_irecv(p2p_op_list):
+    def fused_batch_isend_irecv(p2p_op_list):
         """The fused branch of torch-npu's ``_batch_isend_irecv``."""
         from torch.distributed.distributed_c10d import (
             _get_default_group,
@@ -137,6 +112,9 @@ def _apply_grouped_p2p_gate() -> None:
         if group is None:
             group = _get_default_group()
         backend = group._get_backend(p2p_op_list[0].tensor.device)
+        # TORCH_DISTRIBUTED_DEBUG=DETAIL wraps HCCL in a ProcessGroupWrapper
+        # that does not expose the fused call. Match torch-npu's native path.
+        backend = getattr(backend, "wrapped_pg", backend)
 
         for p2p_op in p2p_op_list:
             if p2p_op.tensor.device.type != "npu":
@@ -159,21 +137,16 @@ def _apply_grouped_p2p_gate() -> None:
 
     def batch_isend_irecv(p2p_op_list):
         if p2p_op_list and p2p_op_list[0].tensor.device.type == "npu":
-            return legacy_batch_isend_irecv(p2p_op_list)
+            return fused_batch_isend_irecv(p2p_op_list)
         return original(p2p_op_list)
 
     batch_isend_irecv._areal_grouped_p2p_gate = True
     torch.distributed.batch_isend_irecv = batch_isend_irecv
     torch.distributed.distributed_c10d.batch_isend_irecv = batch_isend_irecv
-    reason = f"{GROUPED_P2P_ENV}={override}" if forced else f"torch_npu {version}"
     logger.info(
-        f"Grouped NPU P2P disabled ({reason}); using the fused HCCL call. "
+        f"Using fused HCCL P2P on torch-npu {torch_npu.__version__}. "
         f"Override with {GROUPED_P2P_ENV}=1."
     )
 
 
-def _apply() -> None:
-    _apply_grouped_p2p_gate()
-
-
-_apply()
+_apply_grouped_p2p_gate()

@@ -1,15 +1,15 @@
-AReaL-local extension to /inference/v1/generate for the pinned vLLM v0.30.0 source.
+AReaL-local extension to /inference/v1/generate for the pinned vLLM v0.34.0 source.
 
 Adds `expected_token_ids` and refuses to generate unless the fully preprocessed
 engine prompt equals it. Targets `entrypoints/scale_out/token_in_token_out`
-in vLLM v0.30.0, which already includes content_parts support.
+in vLLM v0.34.0, which already includes content_parts support.
 
 Keep it until upstream exposes an equivalent prompt assertion.
 
 diff --git a/vllm/entrypoints/scale_out/token_in_token_out/protocol.py b/vllm/entrypoints/scale_out/token_in_token_out/protocol.py
 --- a/vllm/entrypoints/scale_out/token_in_token_out/protocol.py
 +++ b/vllm/entrypoints/scale_out/token_in_token_out/protocol.py
-@@ -206,6 +206,19 @@
+@@ -282,6 +282,19 @@
                  )
          return self
  
@@ -32,8 +32,8 @@ diff --git a/vllm/entrypoints/scale_out/token_in_token_out/protocol.py b/vllm/en
 diff --git a/vllm/entrypoints/scale_out/token_in_token_out/serving.py b/vllm/entrypoints/scale_out/token_in_token_out/serving.py
 --- a/vllm/entrypoints/scale_out/token_in_token_out/serving.py
 +++ b/vllm/entrypoints/scale_out/token_in_token_out/serving.py
-@@ -59,6 +59,40 @@
- logger = init_logger(__name__)
+@@ -144,6 +144,41 @@
+     )
  
  
 +# Tokens of context shown on either side of an exact-token mismatch. Enough to
@@ -70,10 +70,11 @@ diff --git a/vllm/entrypoints/scale_out/token_in_token_out/serving.py b/vllm/ent
 +        f"{ {modality: len(v) for modality, v in placeholders.items()} }"
 +    )
 +
++
  class ServingTokens(GenerateBaseServing):
      """Provides Tokens IN <> Tokens OUT functionality to vLLM API."""
  
-@@ -251,6 +285,24 @@
+@@ -415,6 +450,24 @@
              else await self._get_trace_headers(raw_request.headers)
          )
  

@@ -8,11 +8,9 @@ from http import HTTPStatus
 import uvloop
 from fastapi import APIRouter, Depends, Request
 from fastapi.responses import JSONResponse
+from vllm.entrypoints.common.cli_args import make_arg_parser, validate_parsed_serve_args
+from vllm.entrypoints.common.startup import cli_env_setup
 from vllm.entrypoints.launchers.api_server.entry import run_server
-from vllm.entrypoints.launchers.cli_args import (
-    make_arg_parser,
-    validate_parsed_serve_args,
-)
 from vllm.entrypoints.openai.completion.api_router import (
     create_completion as _decorated_create_completion,
 )
@@ -23,7 +21,6 @@ from vllm.entrypoints.scale_out.token_in_token_out.api_router import (
 from vllm.entrypoints.scale_out.token_in_token_out.protocol import GenerateRequest
 from vllm.entrypoints.serve.engine.protocol import ErrorResponse, OpenAIBaseModel
 from vllm.entrypoints.serve.utils.api_utils import (
-    cli_env_setup,
     load_aware_call,
     validate_json_request,
     with_cancellation,
@@ -453,7 +450,7 @@ if __name__ == "__main__":
     )
     parser = make_arg_parser(parser)
     args = parser.parse_args()
-    # The exact-token rollout endpoint is opt-in in vLLM 0.30.
+    # The exact-token rollout endpoint is opt-in.
     args.enable_scale_out = True
     validate_parsed_serve_args(args)
 

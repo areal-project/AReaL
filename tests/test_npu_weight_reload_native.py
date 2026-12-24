@@ -467,9 +467,11 @@ def test_native_reload_packed_experts_across_buckets(ep_rank):
     nn.Module.__init__(layer)
     layer.layer_name = "experts"
     layer.quant_config = None
+    layer.shared_expert_online_loader = None
     layer.quant_method = LayoutMethod()
     layer.moe_config = SimpleNamespace(
         is_act_and_mul=True,
+        tp_shard_with_padding=False,
         tp_rank=0,
         moe_parallel_config=SimpleNamespace(tp_size=1),
         num_experts=experts,
@@ -539,7 +541,7 @@ def test_native_reload_repacks_ascend_gdn_derived_weight():
     pytest.importorskip("vllm_ascend")
     from vllm.model_executor.layers.quantization.base_config import QuantizeMethodBase
     from vllm.model_executor.model_loader.reload import record_metadata_for_reloading
-    from vllm_ascend.ops.gdn import initialize_packed_conv_weight
+    from vllm_ascend.attention.gdn import initialize_packed_conv_weight
 
     class LayoutMethod(QuantizeMethodBase):
         def create_weights(self, *args, **kwargs):

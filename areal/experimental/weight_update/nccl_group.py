@@ -64,12 +64,6 @@ def init_custom_process_group(
         # different systems (e.g. RPC) in case the store is multi-tenant.
         store = PrefixStore(group_name, store)
 
-    # NOTE: The pg_options parameter was renamed into backend_options in PyTorch 2.6.0
-    # https://github.com/pytorch/pytorch/commit/a0c7029a75628cd5fa8df83c0de0ea98ee7fd844
-    # We need to determine the appropriate parameter name based on PyTorch version
-    pg_options_param_name = (
-        "backend_options" if str(torch.__version__) >= "2.6" else "pg_options"
-    )
     pg, _ = _new_process_group_helper(
         world_size,
         rank,
@@ -77,7 +71,7 @@ def init_custom_process_group(
         backend,
         store,
         group_name=group_name,
-        **{pg_options_param_name: pg_options},
+        backend_options=pg_options,
         timeout=timeout,
     )
     _world.pg_group_ranks[pg] = {i: i for i in range(world_size)}
@@ -90,7 +84,7 @@ def init_weights_update_group(
     rank,
     world_size,
     group_name,
-    backend="nccl",
+    backend=None,
     role="",
 ):
     """Initialize the Torch process group for model parameter updates."""
@@ -99,7 +93,10 @@ def init_weights_update_group(
     )
     assert group_name != "", "Group name cannot be empty"
 
-    visible_env = os.environ.get("CUDA_VISIBLE_DEVICES", "")
+    if backend is None:
+        backend = current_platform.communication_backend
+
+    visible_env = os.environ.get(current_platform.device_control_env_var, "")
     logger.info(
         f"init custom process group for {role}: master_address={master_address}, master_port={master_port}, "
         f"rank={rank}, world_size={world_size}, group_name={group_name}, backend={backend}, "
