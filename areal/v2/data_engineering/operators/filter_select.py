@@ -36,12 +36,12 @@ class FilterSelectOperator(DataOperator):
             not isinstance(ops, dict) or not ops or ops.keys() - _OPS.keys()
             for ops in self.where.values()
         ):
-            raise ValueError("Expected metadata predicates using comparison operators")
+            raise ValueError("Expected field predicates using comparison operators")
         if not isinstance(self.descending, bool) or not isinstance(self.quotas, dict):
             raise ValueError("Expected boolean descending and a quotas mapping")
         for name in (self.group_by, self.sort_by):
             if name is not None and (not isinstance(name, str) or not name):
-                raise ValueError("Expected a metadata field name")
+                raise ValueError("Expected a field name")
         if self.limit is not None:
             positive_int(self.limit, "limit")
         if self.seed is not None:
@@ -60,12 +60,12 @@ class FilterSelectOperator(DataOperator):
             for row in inputs:
                 result.stats.before += 1
                 if all(
-                    row.metadata.get(key) is not None
-                    and _OPS[op](row.metadata.get(key), target)
+                    row.data.get(key) is not None
+                    and _OPS[op](row.data.get(key), target)
                     for key, tests in self.where.items()
                     for op, target in tests.items()
                 ):
-                    if self.sort_by and row.metadata.get(self.sort_by) is None:
+                    if self.sort_by and row.data.get(self.sort_by) is None:
                         continue
                     result.stats.eligible += 1
                     yield row
@@ -77,16 +77,16 @@ class FilterSelectOperator(DataOperator):
             if self.sort_by:
                 rows = sorted(
                     rows,
-                    key=lambda row: row.metadata[self.sort_by],
+                    key=lambda row: row.data[self.sort_by],
                     reverse=self.descending,
                 )
-            counts = Counter()
+            counts: Counter[object] = Counter()
             for row in rows:
                 if result.stats.after == self.limit:
                     # Continue draining the stream for audit counts.
                     continue
                 if self.group_by:
-                    group = row.metadata.get(self.group_by)
+                    group = row.data.get(self.group_by)
                     if group is None or counts[group] >= self.quotas.get(group, 0):
                         continue
                     counts[group] += 1
