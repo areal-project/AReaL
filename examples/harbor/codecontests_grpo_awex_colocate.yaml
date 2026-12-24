@@ -46,7 +46,11 @@ rollout:
     type: colocation
     target: actor
     fork: true
-  scheduling_spec: ${actor.scheduling_spec}
+  # The forked rollout inherits the actor's environment; SGLang's memory saver
+  # refuses expandable segments.
+  scheduling_spec:
+    - env_vars:
+        PYTORCH_CUDA_ALLOC_CONF: expandable_segments:False
   dump_to_file: true
   agent:
     agent_cls_path: ${workflow}

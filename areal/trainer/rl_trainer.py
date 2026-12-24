@@ -10,6 +10,7 @@ from contextlib import ExitStack
 from copy import deepcopy
 from typing import TYPE_CHECKING, Any, cast
 
+import torch
 import torch.distributed as dist
 from torchdata.stateful_dataloader import StatefulDataLoader
 
@@ -92,6 +93,13 @@ if TYPE_CHECKING:
     from areal.trainer.ppo.critic import PPOCriticController
 
 logger = logging.getLogger("RLTrainer")
+
+
+def _requires_reference_model(config: PPOConfig) -> bool:
+    """Return whether training needs to construct and score a reference model."""
+    return config.ref is not None and (
+        config.actor.kl_ctl > 0 or config.actor.uses_explicit_kl_loss()
+    )
 
 
 def _collect_trainable_rollout_batch(
@@ -273,7 +281,7 @@ class PPOTrainer:
         requires_ref = (
             self.mopd_execution_plan.requires_ref
             if self.mopd_execution_plan is not None
-            else config.actor.kl_ctl > 0 and config.ref is not None
+            else _requires_reference_model(config)
         )
         self._should_offload_critic = bool(
             requires_critic and config.critic is not None and config.critic.offload
@@ -1605,6 +1613,36 @@ class PPOTrainer:
         if self.rollout_alloc.backend != "sglang":
             return
 
+        if torch.version.hip is not None:
+            # RCCL fails the separated weight broadcast with hipErrorInvalidValue in
+            # ncclP2pImportShareableBuffer when actor and rollout see different device
+            # sets (actor 1 GPU, rollout TP4) and NCCL_CUMEM_ENABLE=0. Graph and local
+            # buffer registration stay off so HIP graph capture remains valid.
+            def set_default(spec, name: str, value: str) -> None:
+                # RayScheduler merges ray_runtime_env["env_vars"] under env_vars, so a
+                # value in either source is the user's and must not be overridden.
+                runtime_vars = (spec.ray_runtime_env or {}).get("env_vars") or {}
+                if name not in spec.env_vars and name not in runtime_vars:
+                    spec.env_vars[name] = value
+                    return
+                user_value = spec.env_vars.get(name, runtime_vars.get(name))
+                if name == "NCCL_CUMEM_ENABLE" and str(user_value) == "0":
+                    logger.warning(
+                        "NCCL_CUMEM_ENABLE=0 is set explicitly. On AMD ROCm, "
+                        "NCCL_CUMEM_ENABLE=1 is recommended: with 0, RCCL may fail the "
+                        "separated weight broadcast with hipErrorInvalidValue when the "
+                        "actor and the rollout see different device sets, e.g. one GPU "
+                        "per actor worker and SGLang with TP4."
+                    )
+
+            for spec in self.config.actor.scheduling_spec:
+                set_default(spec, "NCCL_CUMEM_ENABLE", "1")
+            for spec in getattr(self.config.rollout, "scheduling_spec", ()) or ():
+                set_default(spec, "NCCL_CUMEM_ENABLE", "1")
+                set_default(spec, "NCCL_GRAPH_REGISTER", "0")
+                set_default(spec, "NCCL_LOCAL_REGISTER", "0")
+            return
+
         # Disable some environ for NCCL weight update.
         for spec in self.config.actor.scheduling_spec:
             spec.env_vars["NCCL_CUMEM_ENABLE"] = "0"
@@ -1623,7 +1661,12 @@ class PPOTrainer:
                     ModelAllocation.from_str(self.config.critic.backend, name="critic"),
                 )
             )
-        if self.config.actor.kl_ctl > 0 and self.config.ref is not None:
+        requires_ref = (
+            self.mopd_execution_plan.requires_ref
+            if self.mopd_execution_plan is not None
+            else _requires_reference_model(self.config)
+        )
+        if requires_ref and self.config.ref is not None:
             engine_cfgs.append(
                 (
                     self.config.ref,

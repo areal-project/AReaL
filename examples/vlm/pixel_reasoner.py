@@ -43,8 +43,11 @@ def load_manifest(path: str, data_root: str) -> Dataset:
                 raise ValueError(
                     "Exact-match training requires one nonempty reference answer"
                 )
-            if type(row.get("is_video", False)) is not bool:
-                raise ValueError("is_video must be a boolean")
+            raw_is_video = row.get("is_video", False)
+            if raw_is_video is None:
+                raw_is_video = False
+            if type(raw_is_video) is not bool:
+                raise ValueError("is_video must be a boolean or null")
             for name in row["image"]:
                 if not isinstance(name, str) or not name or Path(name).is_absolute():
                     raise ValueError("Visual paths must be nonempty relative strings")
@@ -58,7 +61,7 @@ def load_manifest(path: str, data_root: str) -> Dataset:
                     question=row["question"],
                     image=row["image"],
                     answer=answers,
-                    is_video=bool(row.get("is_video", False)),
+                    is_video=raw_is_video,
                 )
             )
     if not rows:
@@ -76,7 +79,11 @@ def main(args: list[str]):
         raise ValueError("Set data_root to the shared image/frame bundle")
 
     train_dataset = load_manifest(config.train_dataset.path, config.data_root)
-    valid_dataset = load_manifest(config.valid_dataset.path, config.data_root)
+    valid_dataset = (
+        load_manifest(config.valid_dataset.path, config.data_root)
+        if config.valid_dataset is not None and config.valid_dataset.path
+        else None
+    )
     workflow_kwargs = dict(
         processor=config.tokenizer_path,
         gconfig=config.gconfig,
@@ -92,14 +99,22 @@ def main(args: list[str]):
             / "pixel-video"
         ),
     )
-    eval_workflow_kwargs = {**workflow_kwargs, "gconfig": config.eval_gconfig}
+    eval_workflow_kwargs = (
+        {**workflow_kwargs, "gconfig": config.eval_gconfig}
+        if valid_dataset is not None
+        else None
+    )
     with PPOTrainer(
         config, train_dataset=train_dataset, valid_dataset=valid_dataset
     ) as trainer:
         trainer.train(
             workflow="examples.vlm.pixel_reasoner_workflow.PixelReasonerWorkflow",
             workflow_kwargs=workflow_kwargs,
-            eval_workflow="examples.vlm.pixel_reasoner_workflow.PixelReasonerWorkflow",
+            eval_workflow=(
+                "examples.vlm.pixel_reasoner_workflow.PixelReasonerWorkflow"
+                if valid_dataset is not None
+                else None
+            ),
             eval_workflow_kwargs=eval_workflow_kwargs,
         )
 
