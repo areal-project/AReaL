@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: Apache-2.0
+
 """Grouped blockwise FP8 GEMM unit tests (issue #2118).
 
 Note: requires CUDA with SM90+ (H100/H800).

@@ -181,6 +181,22 @@ def _run_experts_fp8_for_loop(
     return out
 
 
+def _fp8_grouped_needs_autograd_fallback(
+    w1: torch.Tensor,
+    w2: torch.Tensor,
+    w3: torch.Tensor,
+    x: torch.Tensor,
+) -> bool:
+    """Return True when grouped FP8 must fall back to the autograd path.
+
+    The grouped FP8 kernel has no backward yet, so trainable calls must use the
+    per-expert loop until a backward kernel (or custom autograd Function) exists.
+    """
+    return torch.is_grad_enabled() and any(
+        tensor.requires_grad for tensor in (x, w1, w2, w3)
+    )
+
+
 def _run_experts_fp8_grouped(
     w1: torch.Tensor,
     w2: torch.Tensor,
@@ -195,11 +211,17 @@ def _run_experts_fp8_grouped(
 
     ``num_tokens_per_expert`` must be aligned to 128 and ``x`` padded accordingly,
     i.e. the same contract as ``_run_experts_grouped_mm`` via
-    ``indices_padding_wrapper``.
+    ``indices_padding_wrapper(..., alignment=128)``.
 
     Weight quantization is cached across forward calls keyed by ``weight_version``;
     the engine bumps the version after each optimizer step to invalidate the cache.
+
+    Grad-enabled calls with trainable inputs or weights fall back to
+    ``_run_experts_fp8_for_loop`` because the grouped Triton kernel has no backward.
     """
+    if _fp8_grouped_needs_autograd_fallback(w1, w2, w3, x):
+        return _run_experts_fp8_for_loop(w1, w2, w3, x, num_tokens_per_expert)
+
     from areal.experimental.models.archon.moe.grouped_fp8 import (
         grouped_fp8_gemm,
         quantize_act_per_token_128,

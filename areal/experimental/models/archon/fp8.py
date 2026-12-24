@@ -98,6 +98,7 @@ def _patch_fp8_experts_forward(mod: nn.Module, use_triton: bool) -> None:
     at call time because ``self.w1/w2/w3`` are read during forward.
     """
     from areal.experimental.models.archon.moe.grouped_experts import (
+        _fp8_grouped_needs_autograd_fallback,
         _run_experts_fp8_for_loop,
         _run_experts_fp8_grouped,
     )
@@ -126,6 +127,16 @@ def _patch_fp8_experts_forward(mod: nn.Module, use_triton: bool) -> None:
     ) -> torch.Tensor:
         w1, w2, w3 = self._get_local_weights()
         if getattr(self, "_fp8_use_grouped", False):
+            if _fp8_grouped_needs_autograd_fallback(w1, w2, w3, x):
+                return _run_experts_fp8_for_loop(
+                    w1,
+                    w2,
+                    w3,
+                    x,
+                    num_tokens_per_expert,
+                    use_triton=self._fp8_use_triton,
+                )
+
             from torch.distributed.tensor import DTensor
 
             cache = getattr(self, "_fp8_weight_cache", None)
@@ -141,7 +152,7 @@ def _patch_fp8_experts_forward(mod: nn.Module, use_triton: bool) -> None:
                 and "ep" in self.w1.device_mesh.mesh_dim_names
             )
             if not is_ep:
-                return indices_padding_wrapper(_call)(
+                return indices_padding_wrapper(_call, alignment=_FP8_BLOCK)(
                     w1, w2, w3, x, num_tokens_per_expert
                 )
             return _call(w1, w2, w3, x, num_tokens_per_expert)
