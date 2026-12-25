@@ -30,6 +30,7 @@ class ReplicateParallel(ParallelStyle):
         input_layout: Expected input placement (default: Replicate).
         desired_input_layout: Target input placement after redistribution (default: Replicate).
         output_layout: Expected output placement (default: Replicate).
+        output_grad_layout: Placement of gradients from local consumers.
         use_local_output: Whether to convert output back to local tensor (default: True).
     """
 
@@ -39,12 +40,14 @@ class ReplicateParallel(ParallelStyle):
         input_layout: Placement | None = None,
         desired_input_layout: Placement | None = None,
         output_layout: Placement | None = None,
+        output_grad_layout: Placement | None = None,
         use_local_output: bool = True,
     ):
         super().__init__()
         self.input_layout = input_layout or Replicate()
         self.output_layout = output_layout or Replicate()
         self.desired_input_layout = desired_input_layout or Replicate()
+        self.output_grad_layout = output_grad_layout
         self.use_local_output = use_local_output
 
     @staticmethod
@@ -62,12 +65,18 @@ class ReplicateParallel(ParallelStyle):
             )
         return (input_tensor, *inputs[1:])
 
-    @staticmethod
-    def _prepare_output_fn(output_layout, use_local_output, mod, outputs, device_mesh):
+    def _prepare_output_fn(self, mod, outputs, device_mesh):
         """Redistribute output and optionally convert back to local tensor."""
-        if outputs.placements != (output_layout,):
-            outputs = outputs.redistribute(placements=(output_layout,), async_op=True)
-        return outputs.to_local() if use_local_output else outputs
+        if outputs.placements != (self.output_layout,):
+            outputs = outputs.redistribute(
+                placements=(self.output_layout,), async_op=True
+            )
+        if not self.use_local_output:
+            return outputs
+        grad_layout = self.output_grad_layout
+        return outputs.to_local(
+            grad_placements=(grad_layout,) if grad_layout is not None else None
+        )
 
     def _apply(self, module: nn.Module, device_mesh: DeviceMesh) -> nn.Module:
         return distribute_module(
@@ -77,5 +86,5 @@ class ReplicateParallel(ParallelStyle):
             partial(
                 self._prepare_input_fn, self.input_layout, self.desired_input_layout
             ),
-            partial(self._prepare_output_fn, self.output_layout, self.use_local_output),
+            self._prepare_output_fn,
         )

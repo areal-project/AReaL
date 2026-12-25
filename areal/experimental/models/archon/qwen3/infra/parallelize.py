@@ -695,6 +695,11 @@ def apply_moe_ep_tp(
         # Apply TP-related MoE handling (input/output conversion, router gate)
         # This handles DTensor/Tensor conversion for sequence parallelism
         if tp_mesh is not None:
+            split_tokens = ep_mesh is not None and etp == 1
+            # Post-expert scores weight partial outputs. Pre-expert scores
+            # already receive a reduced gradient through the TP expert input,
+            # unless the reorderer splits tokens across TP ranks.
+            partial_gate_grad = split_tokens or not moe.score_before_experts
             moe_tp_plan = {
                 "moe": PrepareModuleInputOutput(
                     input_layouts=(Shard(1),),
@@ -703,13 +708,15 @@ def apply_moe_ep_tp(
                     output_layouts=(Partial(),),
                     desired_output_layouts=(Shard(1),),
                 ),
-                "moe.router.gate": ReplicateParallel(),
+                "moe.router.gate": ReplicateParallel(
+                    output_grad_layout=Partial() if partial_gate_grad else None
+                ),
             }
 
             # Apply ReordererSequenceParallel when etp=1 and EP is enabled
             # This ensures each TP rank processes different tokens so the
             # subsequent EP all-to-all doesn't send duplicate data
-            if ep_mesh is not None and etp == 1:
+            if split_tokens:
                 moe_tp_plan["moe.reorderer"] = ReordererSequenceParallel()
 
             parallelize_module(
