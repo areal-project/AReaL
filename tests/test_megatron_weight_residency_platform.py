@@ -10,6 +10,9 @@ nothing (``torch.cuda.empty_cache()`` leaves the NPU allocator cache in place).
 
 from unittest import mock
 
+import pytest
+import torch
+
 from areal.engine.megatron_utils import weight_residency
 from areal.engine.megatron_utils.weight_residency import MegatronWeightResidency
 
@@ -58,3 +61,27 @@ def test_resume_memory_delegates_to_platform():
         residency.resume_memory()
 
     assert spy.calls == ["synchronize"]
+
+
+@pytest.mark.parametrize("shared", [False, True])
+def test_preallocate_only_for_independent_parameter_storage(monkeypatch, shared):
+    from megatron.core.distributed import DistributedDataParallel
+
+    grad = torch.zeros(8)
+    param = grad[4:] if shared else torch.zeros(4)
+    buf = mock.Mock(param_data=param, grad_data=grad, param_data_cpu=None)
+    chunk = mock.Mock(
+        spec=DistributedDataParallel, buffers=[buf], expert_parallel_buffers=[]
+    )
+    engine = _StubEngine()
+    engine.model = [chunk]
+    monkeypatch.setattr(weight_residency, "current_platform", _PlatformSpy())
+    with mock.patch.object(torch, "empty_like") as allocate:
+        MegatronWeightResidency(engine)._offload_model_weights()
+    buf.offload_to_cpu.assert_called_once_with()
+    if shared:
+        allocate.assert_not_called()
+        assert buf.param_data_cpu is None
+    else:
+        allocate.assert_called_once_with(param, device="cpu", pin_memory=True)
+        assert buf.param_data_cpu is allocate.return_value

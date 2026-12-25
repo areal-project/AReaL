@@ -152,6 +152,25 @@ class MegatronWeightResidency:
                 for buffers in [chunk.buffers, chunk.expert_parallel_buffers]:
                     for buf in buffers:
                         if hasattr(buf, "offload_to_cpu"):
+                            # MCore otherwise creates a pageable copy of the whole
+                            # flat buffer before allocating the persistent pinned copy.
+                            # MCore releases shared MXFP8 storage via grad_data.
+                            # A separate CPU copy would trigger a spurious reload.
+                            grad = getattr(buf, "grad_data", None)
+                            if (
+                                hasattr(buf, "param_data_cpu")
+                                and buf.param_data_cpu is None
+                                and buf.param_data is not None
+                                and buf.param_data.untyped_storage().nbytes() > 0
+                                and (
+                                    grad is None
+                                    or grad.untyped_storage().data_ptr()
+                                    != buf.param_data.untyped_storage().data_ptr()
+                                )
+                            ):
+                                buf.param_data_cpu = torch.empty_like(
+                                    buf.param_data, device="cpu", pin_memory=True
+                                )
                             buf.offload_to_cpu()
                             count += 1
                             continue

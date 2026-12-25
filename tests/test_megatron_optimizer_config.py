@@ -336,6 +336,17 @@ def test_precision_aware_optimizer_fields_are_applied_before_validation(
     assert config.exp_avg_sq_dtype is torch.float32
 
 
+def test_staged_rejects_fp8_storage_even_on_bf16_pipeline_stage():
+    engine = _make_test_engine(OptimizerConfig(type="adam"))
+    engine.mcore_config.cpu_staged_offload = CPUStagedOffloadConfig(enabled=True)
+    engine.enable_fp8 = True
+    engine.fp8_config = SimpleNamespace(param=True, recipe="blockwise")
+    with pytest.raises(ValueError, match="FP8 parameter storage"):
+        engine._create_optimizer(
+            FinetuneSpec(total_train_epochs=1, dataset_size=2, train_batch_size=1)
+        )
+
+
 @pytest.mark.parametrize("qwen4_exp", [False, True])
 def test_cpu_staged_adamw_config_selects_precision_aware_factory(
     monkeypatch, qwen4_exp: bool
@@ -358,6 +369,9 @@ def test_cpu_staged_adamw_config_selects_precision_aware_factory(
             "qwen4_exp_optimizer_overrides",
             lambda config: overrides,
         )
+
+    engine.enable_fp8 = True
+    engine.fp8_config = SimpleNamespace(param=False, recipe="blockwise")
 
     def capture_optimizer(config, model, config_arg, **kwargs):
         captured["kwargs"] = kwargs
@@ -387,6 +401,7 @@ def test_cpu_staged_adamw_config_selects_precision_aware_factory(
     )
 
     config = captured["config"]
+    assert config.fp8_recipe is None
     assert captured["model"] is engine.model
     assert captured["kwargs"] == ({"config_overrides": overrides} if qwen4_exp else {})
     assert captured["staged_config"].buffer_count == 3
