@@ -2,13 +2,53 @@
 
 """Adapt independently normalized losses to MCore's native token denominator."""
 
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from typing import Any
 
 import torch
 import torch.distributed as dist
 
+from areal.api.cli_args import PPOActorConfig
 from areal.utils.data import TRANSPORT_DUMMY_KEY
+
+
+def make_entropy_mask_sync(
+    config: PPOActorConfig, group: dist.ProcessGroup
+) -> Callable[[torch.Tensor], torch.Tensor] | None:
+    """Use the same final-stage TP/CP replica for gradients and feedback."""
+    # Both packed sequence filtering and M2PO threshold floating-point
+    # reductions that can round differently across replicas.
+    rejection = config.rejection_sampling
+    if config.m2_threshold is None and (
+        rejection is None or rejection.level != "sequence"
+    ):
+        return None
+    if dist.get_world_size(group) == 1:
+        return None
+    src = dist.get_process_group_ranks(group)[-1]
+
+    def sync_mask(mask: torch.Tensor) -> torch.Tensor:
+        # Autograd may already have saved the original mask for the policy loss.
+        synced = mask.clone(memory_format=torch.contiguous_format)
+        dist.broadcast(synced, src=src, group=group)
+        return synced
+
+    return sync_mask
+
+
+def reduce_entropy_totals(
+    totals: torch.Tensor,
+    dp_group: dist.ProcessGroup,
+    context_and_model_parallel_group: dist.ProcessGroup,
+) -> None:
+    """Give every replica the same feedback before the next entropy backward."""
+    # CP and TP already see the full sequence and vocabulary. Count each DP
+    # shard once, even if filtering decisions differ across replicas.
+    dist.all_reduce(totals, group=dp_group)
+    # With the engine's tp-cp-ep-dp-pp order the last group member is on
+    # the final pipeline stage. Its gate must govern every CP/TP replica.
+    src = dist.get_process_group_ranks(context_and_model_parallel_group)[-1]
+    dist.broadcast(totals, src=src, group=context_and_model_parallel_group)
 
 
 def compute_global_token_count(

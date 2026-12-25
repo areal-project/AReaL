@@ -69,6 +69,7 @@ python3 train.py --config path/to/config.yaml actor.lr=1e-4 seed=42
 
 ### Others
 
+- [AdaptiveEntropy Configuration](section-adaptive-entropy)
 - [Advantage Configuration](section-advantage)
 - [AdvantageFunction Configuration](section-advantage-function)
 - [Agent Configuration](section-agent)
@@ -407,6 +408,7 @@ Configuration for PPO actor model, a subclass of a TrainEngine.
 | `scheduling_strategy`           | [`SchedulingStrategy`](section-scheduling-strategy)             | *SchedulingStrategy*   | The scheduling strategy of this TrainEngine, either separation or colocation. Currently only used by the TrainController.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
 | `advantage`                     | [`AdvantageConfig`](section-advantage)                          | *AdvantageConfig*      | Composable advantage computation; defaults preserve GAE/PRM settings.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 |
 | `losses`                        | `dict`                                                          | `{}`                   | Named losses with independent masks, reductions, and coefficients. A nonempty mapping replaces the default objective.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 |
+| `adaptive_entropy`              | [`AdaptiveEntropyConfig`](section-adaptive-entropy) \| None     | `None`                 | Adaptive entropy bonus for Megatron actors. Omit to disable. Requires entropy_requires_grad=True, token_mean and ppo_n_minibatches=1.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 |
 | `ppo_n_minibatches`             | integer                                                         | `4`                    | Number of minibatches for each PPO update. Separation DTE AdamW delta transfer currently requires 1.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
 | `eps_clip`                      | float                                                           | `0.2`                  | Clipping factor for policy ratio                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
 | `eps_clip_higher`               | float \| None                                                   | `None`                 | Clipping factor (higher value) for policy ratio. Default is None. When eps_clip_higher is set (decoupled), eps_clip will be used as the lower value.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
@@ -953,6 +955,26 @@ Configuration for Weights & Biases experiment tracking.
 | `tags`           | list of string \| None | `None`       | -                                                                                                                          |
 | `config`         | `dict` \| None         | `None`       | -                                                                                                                          |
 | `id_suffix`      | string \| None         | `"train"`    | -                                                                                                                          |
+
+(section-adaptive-entropy)=
+
+## AdaptiveEntropy Configuration
+
+Adjust the entropy bonus after each successful actor update.
+
+Below target, raise the stored level and apply it on the next update. At or above
+target, lower the level and immediately disable the next bonus to avoid further entropy
+pressure. Keeping the level allows rapid reactivation. With the defaults, crossing above
+target at the cap and then below it changes the level from 0.02 to 0.015 to 0.02, while
+the active coefficient goes from 0.02 to 0 to 0.02. Repeated crossings can cause
+oscillation. Optimizer checkpoints restore both values.
+
+| Parameter   | Type  | Default      | Description                                                                                                  |
+| ----------- | ----- | ------------ | ------------------------------------------------------------------------------------------------------------ |
+| `target`    | float | **Required** | Positive target mean entropy in nats over accepted tokens at actor.temperature.                              |
+| `increment` | float | `0.005`      | Positive step size for the stored level, at most maximum.                                                    |
+| `maximum`   | float | `0.02`       | Upper bound on the entropy coefficient.                                                                      |
+| `initial`   | float | `0.0`        | Starting level and coefficient in \[0, maximum\]. Nonzero values apply a bonus before the first measurement. |
 
 (section-advantage)=
 

@@ -96,6 +96,8 @@ from areal.engine.megatron_utils.gpu_staged_optimizer import (
 )
 from areal.engine.megatron_utils.loss import (
     compute_global_token_count,
+    make_entropy_mask_sync,
+    reduce_entropy_totals,
     scale_named_loss_for_native,
 )
 from areal.engine.megatron_utils.megatron import (
@@ -4601,7 +4603,14 @@ class MegatronPPOActor(MegatronEngine):
         from areal.trainer.ppo.actor import PPOActor
 
         super().__init__(config)
-        self.actor = PPOActor(config, self)
+        self.actor = PPOActor(config, self, entropy_reducer=self._reduce_entropy_totals)
+
+    def _reduce_entropy_totals(self, totals: torch.Tensor) -> None:
+        reduce_entropy_totals(
+            totals,
+            dp_group=self.data_parallel_group,
+            context_and_model_parallel_group=self.context_and_model_parallel_group,
+        )
 
     def initialize(
         self,
@@ -4611,6 +4620,15 @@ class MegatronPPOActor(MegatronEngine):
         **kwargs,
     ) -> None:
         super().initialize(addr, ft_spec, *args, **kwargs)
+        controller = self.actor._entropy_controller
+        if controller is None:
+            return
+        # Only TP/CP peers on the loss stage participate, never other stages.
+        controller.sync_mask = make_entropy_mask_sync(
+            self.actor.config, mpu.get_tensor_and_context_parallel_group()
+        )
+        if self.checkpointer is not None:
+            self.checkpointer.optimizer_step_states["adaptive_entropy"] = controller
 
     def configure_mopd_loss(self, config) -> None:
         self.actor.configure_mopd_loss(config)
