@@ -18,7 +18,6 @@ from areal.api import (
     FinetuneSpec,
     InferenceEngine,
     RolloutWorkflow,
-    SaveLoadMeta,
     Scheduler,
     StepInfo,
     WeightUpdateMeta,
@@ -1954,16 +1953,14 @@ class PPOTrainer:
             logger.info(f"Initial LoRA already exists at {path}, skipping save.")
             return path
 
-        meta = SaveLoadMeta(
-            path=path,
-            weight_format="hf",
-            with_optim=False,
+        logger.info(f"Saving initial LoRA weights to {path}...")
+        Saver.save_hf(
+            self.actor,
+            path,
             tokenizer=self.tokenizer,
             processor=self.processor,
             base_model_path=self.config.actor.path,
         )
-        logger.info(f"Saving initial LoRA weights to {path}...")
-        self.actor.save(meta=meta)
         logger.info(f"Initial LoRA saved: {os.listdir(path)}")
 
         return path

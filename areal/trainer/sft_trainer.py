@@ -401,6 +401,12 @@ class SFTTrainer:
         )
         return batch
 
+    def _sync_spmd_workers(self) -> None:
+        # A single controller waits on RPCs and has no worker process group.
+        if not is_single_controller():
+            dist.barrier(group=self.actor.cpu_group)
+            current_platform.synchronize()
+
     def _save_hf(self, epoch: int, epoch_step: int, global_step: int):
         self.saver.save(
             self.actor,
@@ -412,8 +418,7 @@ class SFTTrainer:
         )
 
         if not self.saver.is_async:
-            dist.barrier(group=self.actor.cpu_group)
-            current_platform.synchronize()
+            self._sync_spmd_workers()
 
     def _save_recover_checkpoint(self, epoch: int, epoch_step: int, global_step: int):
         to_save: dict = dict(default=self.actor)
@@ -434,8 +439,7 @@ class SFTTrainer:
             processor=self.processor,
         )
 
-        dist.barrier(group=self.actor.cpu_group)
-        current_platform.synchronize()
+        self._sync_spmd_workers()
 
     def _evaluate_fn(self):
         data_generator = cycle_dataloader(self.valid_dataloader, num_cycles=1)
@@ -443,8 +447,7 @@ class SFTTrainer:
             data = self._load_bcast_from(data_generator)
             self.actor.evaluate_lm(data)
 
-        dist.barrier(group=self.actor.cpu_group)
-        current_platform.synchronize()
+        self._sync_spmd_workers()
 
     def _evaluate_before_train(self) -> bool:
         if self.valid_dataloader is None:
@@ -463,8 +466,7 @@ class SFTTrainer:
 
         evaluated = self.evaluator.evaluate_before_train(evaluate_fn)
         if evaluated:
-            dist.barrier(group=self.actor.cpu_group)
-            current_platform.synchronize()
+            self._sync_spmd_workers()
         return evaluated
 
     def _evaluate(
@@ -481,15 +483,13 @@ class SFTTrainer:
             epoch_step,
             global_step,
         )
-        dist.barrier(group=self.actor.cpu_group)
-        current_platform.synchronize()
+        self._sync_spmd_workers()
 
     def _export_and_commit_stats(self, epoch: int, epoch_step: int, global_step: int):
         stats = self.actor.export_stats()
         self.stats_logger.commit(epoch, epoch_step, global_step, stats)
 
-        dist.barrier(group=self.actor.cpu_group)
-        current_platform.synchronize()
+        self._sync_spmd_workers()
 
     def __enter__(self):
         return self
