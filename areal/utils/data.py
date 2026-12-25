@@ -1205,6 +1205,7 @@ def pad_packed_tensor_dict(
     pad_to_length: int | None,
     pad_value: float = 0.0,
     seq_align_to: int | None = None,
+    pack_align_to: int | None = None,
 ) -> tuple[dict[str, Any], int, torch.Tensor, int | None]:
     """Pad a packed dict of tensors to a specified length.
     This function assumes that the input data contains "cu_seqlens" and "max_seqlen" key,
@@ -1229,6 +1230,16 @@ def pad_packed_tensor_dict(
     max_seqlen = data["max_seqlen"]
     old_cu_seqlens = cu_seqlens.clone()
     total_length = data["cu_seqlens"][-1].item()
+    if pack_align_to is not None:
+        if (
+            seq_align_to is None
+            or seq_align_to <= 0
+            or pack_align_to <= 0
+            or pack_align_to % seq_align_to
+        ):
+            raise ValueError(
+                "pack_align_to must be a positive multiple of seq_align_to"
+            )
     # First pad sequences
     sequence_padded_data = {}
     align_to_length = None
@@ -1238,6 +1249,19 @@ def pad_packed_tensor_dict(
         # Align sequences to an integer multiple of seq_align_to
         pad_size = (-input_lens) % seq_align_to
         input_lens_padded = input_lens + pad_size
+        if pack_align_to is not None and pad_to_length is None:
+            # Water-fill the shortest MODEL_THD rows in aligned units. The
+            # highest affordable floor is bounded by every sorted prefix.
+            units = input_lens_padded // seq_align_to
+            extra = (-units.sum()) % (pack_align_to // seq_align_to)
+            prefix = units.sort().values.cumsum(0)
+            counts = torch.arange(1, batch_size + 1, device=units.device)
+            level = ((prefix + extra) // counts).min()
+            filled = units.clamp_min(level)
+            left = extra - (filled - units).sum()
+            shortest = filled == level
+            filled += shortest & (shortest.cumsum(0) <= left)
+            input_lens_padded = (filled * seq_align_to).to(input_lens.dtype)
         cu_seqlens_padded = torch.zeros(
             batch_size + 1, dtype=torch.int32, device=cu_seqlens.device
         )
@@ -1314,14 +1338,10 @@ def pad_packed_tensor_dict(
         max_seqlen = data["max_seqlen"]
         total_length = data["cu_seqlens"][-1].item()
         if pad_to_length is not None:
-            # Ensure pad_to_length is an integer multiple of both
-            # seq_align_to and N_TOKENS_PER_PAGE.
-            lcm = np.lcm(seq_align_to, N_TOKENS_PER_PAGE).item()
-            pad_to_length = (pad_to_length + lcm - 1) // lcm * lcm
-            if pad_to_length < total_length:
-                # Sequence alignment can make the total exceed the original
-                # target, especially when sequences are short.
-                pad_to_length = (total_length + lcm - 1) // lcm * lcm
+            # The batch target already includes page padding. An explicit
+            # pack alignment takes precedence when the budget caps that target.
+            multiple = pack_align_to or math.lcm(seq_align_to, N_TOKENS_PER_PAGE)
+            pad_to_length = align(max(pad_to_length, total_length), multiple)
 
     if pad_to_length is None:
         return data, 0, old_cu_seqlens, align_to_length
@@ -1384,6 +1404,7 @@ def align_mb_list_sequences(
     mb_list: MicroBatchList,
     pad_value: float = 0.0,
     seq_align_to: int = 1,
+    pack_align_to: int | None = None,
 ) -> MicroBatchList:
     """Align real sequences without adding a synthetic padding sequence.
 
@@ -1400,6 +1421,7 @@ def align_mb_list_sequences(
             pad_to_length=None,
             pad_value=pad_value,
             seq_align_to=seq_align_to,
+            pack_align_to=pack_align_to,
         )
         assert align_to_length is not None
         padded_mb = {
@@ -1423,6 +1445,8 @@ def pad_mb_list(
     pad_to_maximum: bool = False,
     batch_align_to: int | None = None,
     seq_align_to: int | None = None,
+    *,
+    pack_align_to: int | None = None,
 ) -> MicroBatchList:
     """Pad the micro-batch list to the maximum length or to a specific size to:
         1. Reduce memory fragmentation.
@@ -1436,6 +1460,8 @@ def pad_mb_list(
         pad_to_maximum (bool, optional): Whether to pad to the maximum length specified in `mb_spec`. Defaults to False.
         batch_align_to (int, optional): The size to align batch total length to. Defaults to None.
         seq_align_to (int, optional): The size to align each sequence length to. Defaults to None.
+        pack_align_to: Required whole-pack multiple. The planner must align
+            the token budget to this multiple.
 
     Returns:
         MicroBatchList: The padded micro-batch list.
@@ -1444,29 +1470,31 @@ def pad_mb_list(
     pad_to_lengths = []
     old_cu_seqlens_list = []
     align_to_lengths = []
-    if pad_to_maximum and (
-        mb_list.mb_spec.max_tokens_per_mb is None
-        or mb_list.mb_spec.max_tokens_per_mb == DEFAULT_MAX_TOKENS_PER_MB
-    ):
+    limit = mb_list.mb_spec.max_tokens_per_mb
+    if pad_to_maximum and (limit is None or limit == DEFAULT_MAX_TOKENS_PER_MB):
         logger.warning(
             "Unable to pad to maximum because max_tokens_per_mb is not properly set."
         )
         pad_to_maximum = False
+    if batch_align_to is not None and batch_align_to <= 0:
+        raise ValueError("batch_align_to must be positive")
     for mb, length in zip(mb_list.mbs, mb_list.group_lens):
-        if pad_to_maximum and mb_list.mb_spec.max_tokens_per_mb is not None:
-            pad_to_length = mb_list.mb_spec.max_tokens_per_mb
+        if pad_to_maximum and limit is not None:
+            pad_to_length = limit
         else:
-            # NOTE: GPU page size is 2MB
-            # Take hidden size 4096 with bf16 dtype as an example,
-            # the batch size of a page is 256
+            # A backend may supply a model-specific page size. Round in
+            # stages so it need not share a multiple with the default page.
             pad_to_length = align(length, N_TOKENS_PER_PAGE)
             if batch_align_to is not None:
                 pad_to_length = align(pad_to_length, batch_align_to)
+            if pack_align_to is not None and limit is not None:
+                pad_to_length = min(pad_to_length, limit)
         padded_mb, pad_len, old_cu_seqlens, align_to_length = pad_packed_tensor_dict(
             mb,
             pad_to_length,
             pad_value=pad_value,
             seq_align_to=seq_align_to,
+            pack_align_to=pack_align_to,
         )
         padded_mb = {
             key: value for key, value in padded_mb.items() if key != TRANSPORT_DUMMY_KEY
