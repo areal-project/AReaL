@@ -1,0 +1,18 @@
+areal/dataset/__init__.py
+  h_0f206e897c097a 222-247
+areal/v2/cli/data/commands/inspect.py
+  h_0f206e897c097a 9-10,12-14,17-57
+areal/v2/cli/data/commands/run.py
+  h_0f206e897c097a 37,46-56
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.8.1",
+  "base_commit_sha": "88d1268b2d1e247a142db9890df47f0775086050",
+  "prompts": {},
+  "humans": {
+    "h_0f206e897c097a": {
+      "author": "sitabulaixizawaluduo <ljl2020110773@gmail.com>"
+    }
+  }
+}

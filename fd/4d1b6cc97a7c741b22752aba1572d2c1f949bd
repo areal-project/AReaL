@@ -1,0 +1,59 @@
+areal/utils/dataloader.py
+  s_c5c6f277b42edb::t_606df6d0b792c2 20,58
+  s_c5c6f277b42edb::t_0a311b7e717b19 4,40
+tests/test_env_api.py
+  s_c5c6f277b42edb::t_244d5e92276113 139,142-144,163
+examples/arena/tests/test_rollout_controller_arena_streams.py
+  s_c5c6f277b42edb::t_606df6d0b792c2 90,317
+areal/infra/workflow_executor.py
+  s_c5c6f277b42edb::t_606df6d0b792c2 1198-1200
+tests/test_split_trajectory_for_dump.py
+  s_c5c6f277b42edb::t_606df6d0b792c2 127,150,168
+areal/utils/stats_tracker.py
+  s_c5c6f277b42edb::t_606df6d0b792c2 130,134
+examples/arena/utils.py
+  s_c5c6f277b42edb::t_244d5e92276113 208
+examples/arena/tests/test_swe_arena_stream_dispatch.py
+  s_c5c6f277b42edb::t_244d5e92276113 49,117
+examples/arena/tests/test_arena_model_execution_timeout.py
+  s_c5c6f277b42edb::t_244d5e92276113 218-221
+examples/arena/tests/test_arena_backend.py
+  s_c5c6f277b42edb::t_244d5e92276113 45,63-64,76
+areal/infra/controller/rollout_controller.py
+  s_c5c6f277b42edb::t_606df6d0b792c2 180,1449-1450,1468,1579,1622-1623,1643,1646-1647
+  s_c5c6f277b42edb::t_e45a33b3904beb 1607-1613
+examples/arena/README.md
+  s_c5c6f277b42edb::t_244d5e92276113 9-15,41
+areal/experimental/openai/proxy/workflow.py
+  s_c5c6f277b42edb::t_244d5e92276113 12,580,582-589,674,936-941,960
+areal/api/env_api.py
+  s_c5c6f277b42edb::t_244d5e92276113 30
+examples/arena/arena_agent.py
+  s_c5c6f277b42edb::t_606df6d0b792c2 16,135,137
+  s_c5c6f277b42edb::t_244d5e92276113 45-48,657,1956,1959,1970,2080,2082,2097-2100,2102-2104,2114,2935-2936
+areal/utils/rollout_metrics.py
+  s_c5c6f277b42edb::t_606df6d0b792c2 21-22,80,84
+tests/test_rollout_controller.py
+  s_c5c6f277b42edb::t_5067ffc62da16d 1614-1618,1628-1632
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.8.1",
+  "base_commit_sha": "fd4d1b6cc97a7c741b22752aba1572d2c1f949bd",
+  "prompts": {},
+  "sessions": {
+    "s_c5c6f277b42edb": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2a219-603d-79f3-aa0b-3912543a2c68",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "sitabulaixizawaluduo <ljl2020110773@gmail.com>"
+    }
+  },
+  "trace_turns": {
+    "t_244d5e92276113": 9,
+    "t_606df6d0b792c2": 9,
+    "t_e45a33b3904beb": 9
+  }
+}

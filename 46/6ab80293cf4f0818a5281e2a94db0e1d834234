@@ -1,0 +1,29 @@
+examples/arena/tests/test_rollout_controller_arena_streams.py
+  s_c5c6f277b42edb::t_8a84bc5e614a0e 54-68
+areal/infra/controller/rollout_controller.py
+  s_c5c6f277b42edb::t_62220128813c9a 1326,1411,1427,1451-1452,1454,1592-1608,1612-1620
+  s_c5c6f277b42edb::t_8a84bc5e614a0e 1403-1405,1412
+examples/arena/arena_stream_dataloader.py
+  s_c5c6f277b42edb::t_62220128813c9a 11,13,21-23,79-94
+  s_c5c6f277b42edb::t_05e56fcd95898a 95
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.8.1",
+  "base_commit_sha": "466ab80293cf4f0818a5281e2a94db0e1d834234",
+  "prompts": {},
+  "sessions": {
+    "s_c5c6f277b42edb": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2a219-603d-79f3-aa0b-3912543a2c68",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "sitabulaixizawaluduo <ljl2020110773@gmail.com>"
+    }
+  },
+  "trace_turns": {
+    "t_62220128813c9a": 12,
+    "t_8a84bc5e614a0e": 12
+  }
+}

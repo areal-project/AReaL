@@ -1,0 +1,120 @@
+areal/v2/data_engineering/artifacts.py
+  s_54de4fd373a2a7::t_e66ceb43525374 8,94-111
+  s_54de4fd373a2a7::t_7882b189b9bfac 1-7,9-11,20-29,31-36,41-42,58,64-66,68,73,76,82-84
+  s_54de4fd373a2a7::t_38dd24f9d8416f 86-93
+  s_54de4fd373a2a7::t_4bfee861d4ab39 12-19,30,37-40,43-57,59-63,67,69-72,74-75,77-81,85,112
+  s_54de4fd373a2a7::t_dfdbce6714dc8c 113-115
+areal/v2/data_engineering/executor.py
+  s_54de4fd373a2a7::t_7882b189b9bfac 1-5,8-10,17-35,37-49,53-57,59-68,72-75,77-86,90-91,99,102,107,109-110,112,114-115,117-118,120,122-123,130-131,133-135,139,141-143,145,147,160,168,177,189-190
+  s_54de4fd373a2a7::t_4bfee861d4ab39 11-16,36,50-52,58,69-71,76,87-89,92-98,100-101,105,113,124,126-129,136-138,144,146,159,161,169-176,178-186
+  s_54de4fd373a2a7::t_e04e28c3a679df 7,103-104,106,108,111,116,119,121,125,132,140,148-158,162-167,187-188,191-192
+  s_54de4fd373a2a7::t_cf32aab0b14200 6
+areal/v2/data_engineering/operator.py
+  s_54de4fd373a2a7::t_e66ceb43525374 81-82,135
+  s_54de4fd373a2a7::t_e04e28c3a679df 136
+  s_54de4fd373a2a7::t_38dd24f9d8416f 174,176,199-200
+  s_54de4fd373a2a7::t_8e7cbfafd8d8b1 145-146,187,201-202,212
+  s_54de4fd373a2a7::t_5d713568f26244 2,7-11,14-18,26-29,33-38,49,51-52,55-57,59-61,63-66,68-80,83,87-91,93,96-98,100-111,113-115,125-132,137,144,147-148,150,155-157,160,169,177-178,198,204-205,211,213,215
+  s_54de4fd373a2a7::t_4bfee861d4ab39 19-25,39-41,45-48,50,53-54,58,62,67,84-86,92,94-95,99,116-124,133-134,138-143,149,151-154,158-159,161-168,170-173,181-186,188-196,203,206-210,214
+  s_54de4fd373a2a7::t_6072f5a84da7a9 1
+  s_54de4fd373a2a7::t_36459ccefe9fd9 3-6
+  s_54de4fd373a2a7::t_35f8d389e504fa 12-13
+  s_54de4fd373a2a7::t_810039e2b55e9f 30-32
+  s_54de4fd373a2a7::t_aabdd1b38699f2 42-44
+  s_54de4fd373a2a7::t_e3695a795ae2d3 112
+  s_54de4fd373a2a7::t_0e3ef0f14a1be8 175
+  s_54de4fd373a2a7::t_6cecf6dfcb702e 179-180
+  s_54de4fd373a2a7::t_0012711379f734 197
+  s_54de4fd373a2a7::t_d005fe804012d0 216-218
+areal/v2/data_engineering/store.py
+  s_54de4fd373a2a7::t_4bfee861d4ab39 13-17,22-24,48-50,53-56,58-66,71-73,76,78-80,84-86,90,92,94,98-99,105,108,110,121,130,135,145,154,156
+  s_54de4fd373a2a7::t_38dd24f9d8416f 18,131-134,155
+  s_54de4fd373a2a7::t_a7df4b3e04502b 1-12,19-21,25-47,51-52,57,67-70,74-75,77,81-83,87-89,91,93,95-97,100-104,106-107,109,111-120,122-129,136-144,146-153
+  s_54de4fd373a2a7::t_3e536f99917d2b 157-159
+areal/v2/data_engineering/execution_utils.py
+  s_54de4fd373a2a7::t_e66ceb43525374 1-32
+areal/v2/data_engineering/operators/export.py
+  s_54de4fd373a2a7::t_38dd24f9d8416f 10,46,48-68
+  s_54de4fd373a2a7::t_4bfee861d4ab39 1-9,11-45,47,69-123
+  s_54de4fd373a2a7::t_a8f3c607a1f957 124-126
+areal/v2/data_engineering/operators/filter_select.py
+  s_54de4fd373a2a7::t_20974d1ed436ae 1-7,9-13,22-25,27-31,33-34,39,45,47,49-51,53,57,87,97
+  s_54de4fd373a2a7::t_4bfee861d4ab39 14-21,26,32,35-38,46,48,52,54-56
+  s_54de4fd373a2a7::t_8e7cbfafd8d8b1 8,58-86,88-96
+  s_54de4fd373a2a7::t_38dd24f9d8416f 40-44
+areal/v2/data_engineering/snapshot.py
+  s_54de4fd373a2a7::t_e66ceb43525374 68
+  s_54de4fd373a2a7::t_c4a8228c7896b0 66-67
+  s_54de4fd373a2a7::t_95db94cb75ea91 69-71
+areal/v2/data_engineering/__init__.py
+  s_54de4fd373a2a7::t_4bfee861d4ab39 3,5-42,44-49,53-61,63-67,70
+  s_54de4fd373a2a7::t_6d2ed5bfa1560b 68-69
+  s_54de4fd373a2a7::t_070dab76ca18df 71-73
+areal/v2/data_engineering/operators/__init__.py
+  s_54de4fd373a2a7::t_4bfee861d4ab39 1-35
+areal/v2/data_engineering/operators/calibrate.py
+  s_54de4fd373a2a7::t_20974d1ed436ae 1-11,13,15-26,36,44,59-69,79,89,94-95
+  s_54de4fd373a2a7::t_e66ceb43525374 12,14
+  s_54de4fd373a2a7::t_4bfee861d4ab39 27-29,32-35,37-43,45-58,70-78,80-88,90,93
+  s_54de4fd373a2a7::t_e04e28c3a679df 91-92
+  s_54de4fd373a2a7::t_8e7cbfafd8d8b1 30-31
+areal/v2/data_engineering/operators/map.py
+  s_54de4fd373a2a7::t_e66ceb43525374 11,17-18
+  s_54de4fd373a2a7::t_4bfee861d4ab39 16,28,31-37,39-47,55-56
+  s_54de4fd373a2a7::t_8e7cbfafd8d8b1 29-30
+  s_54de4fd373a2a7::t_20974d1ed436ae 1-10,12-15,19-27,38,48-54,57-58
+areal/v2/data_engineering/contracts.py
+  s_54de4fd373a2a7::t_4bfee861d4ab39 123-125
+  s_54de4fd373a2a7::t_a7df4b3e04502b 1-122,126-141
+  s_54de4fd373a2a7::t_c62196153ea200 142-144
+areal/v2/data_engineering/operators/ingest.py
+  s_54de4fd373a2a7::t_38dd24f9d8416f 14,42,74-75,128,132-133,135,139-140,142
+  s_54de4fd373a2a7::t_4bfee861d4ab39 21,30-37,44-48,53-59,61-62,76,80-82,86-90,112-118,122-124,126,143
+  s_54de4fd373a2a7::t_e66ceb43525374 67
+  s_54de4fd373a2a7::t_5d713568f26244 1-10,12-13,15-20,22-29,38-41,43,49-52,63-66,68-73,77-79,83-85,91,108-111,119-121,125,127,136-138,144-145
+  s_54de4fd373a2a7::t_8e7cbfafd8d8b1 11,92-107,129-131,134,141
+  s_54de4fd373a2a7::t_e04e28c3a679df 60
+  s_54de4fd373a2a7::t_df3580f4b797c1 146-148
+areal/v2/data_engineering/config.py
+  s_54de4fd373a2a7::t_a7df4b3e04502b 1-23,27-37,41-49,55-62,64-68,72,75-77,81-83,88-90,98-103,105-106
+  s_54de4fd373a2a7::t_4bfee861d4ab39 24-26,38-40,50-54,63,69-71,78-80,84-87,91-97,104
+  s_54de4fd373a2a7::t_38dd24f9d8416f 73-74
+  s_54de4fd373a2a7::t_70403435114b34 107-109
+areal/v2/data_engineering/operators/dedup_exclude.py
+  s_54de4fd373a2a7::t_38dd24f9d8416f 8,13,33-39
+  s_54de4fd373a2a7::t_20974d1ed436ae 1-7,9-12,14-17,24-32,43-46,49-54,56-57,64-65,68-70,72-75,78-82,85-87,93,105-106,108-109,111-112
+  s_54de4fd373a2a7::t_4bfee861d4ab39 18-23,40-42,47-48,55,58-63,66-67,71,76-77,88-92,110
+  s_54de4fd373a2a7::t_e04e28c3a679df 83-84,94-104,107
+areal/v2/data_engineering/__main__.py
+  s_54de4fd373a2a7::t_4bfee861d4ab39 13-17
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.8.1",
+  "base_commit_sha": "307ce0a520ccd8cadebf1cb0bba835e6e5eeb31f",
+  "prompts": {},
+  "sessions": {
+    "s_54de4fd373a2a7": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a29d3a-9a02-70c0-96f5-c7adbf146bfb",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "sitabulaixizawaluduo <ljl2020110773@gmail.com>"
+    }
+  },
+  "trace_turns": {
+    "t_124bae983ffe92": 1,
+    "t_20974d1ed436ae": 1,
+    "t_38dd24f9d8416f": 1,
+    "t_4bfee861d4ab39": 1,
+    "t_5d713568f26244": 1,
+    "t_7882b189b9bfac": 1,
+    "t_8e7cbfafd8d8b1": 1,
+    "t_9dae75a939c405": 1,
+    "t_a7df4b3e04502b": 1,
+    "t_acd960aaa8c8ad": 1,
+    "t_e04e28c3a679df": 1,
+    "t_e66ceb43525374": 1
+  }
+}

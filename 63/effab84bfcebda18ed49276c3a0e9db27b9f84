@@ -1,0 +1,28 @@
+areal/infra/launcher/ray_bootstrap.py
+  s_e597c6ffa97881::t_04fe078a1b0a24 97
+  s_e597c6ffa97881::t_d58a393f169be7 3,30-33,36-38,41,46-51,60-64,195-197,264-265,324-512
+tests/test_ray_bootstrap.py
+  s_e597c6ffa97881::t_04fe078a1b0a24 7,55-93,97-120
+  s_e597c6ffa97881::t_38b751d0f02cca 94-96
+  s_e597c6ffa97881::t_961a9f77d1bcad 121-122
+examples/math/qwen38_27b_ray_32gpu/README.md
+  s_e597c6ffa97881::t_5a5940245ada24 12
+  s_e597c6ffa97881::t_04fe078a1b0a24 3-4,13-14
+  s_e597c6ffa97881::t_38b751d0f02cca 5-7,18-21
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.4",
+  "base_commit_sha": "63effab84bfcebda18ed49276c3a0e9db27b9f84",
+  "prompts": {},
+  "sessions": {
+    "s_e597c6ffa97881": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a1e856-f5a8-78e0-9289-bdd188400587",
+        "model": "gpt-6.2-sol"
+      },
+      "human_author": "Ran <ran@U-0266R2HC-2254.local>"
+    }
+  }
+}

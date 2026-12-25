@@ -1,0 +1,18 @@
+.agents/skills/create-pr/SKILL.md
+  h_0f206e897c097a 56-59
+.github/PULL_REQUEST_TEMPLATE.md
+  h_0f206e897c097a 8-11,33,38-42,73-75
+.github/workflows/pr-template-check.yml
+  h_0f206e897c097a 215,226,332,334,337,339,407
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.8.0",
+  "base_commit_sha": "9f4aaa09d213b4d374dddf726710db06d0b9ef04",
+  "prompts": {},
+  "humans": {
+    "h_0f206e897c097a": {
+      "author": "sitabulaixizawaluduo <ljl2020110773@gmail.com>"
+    }
+  }
+}

@@ -1,0 +1,18 @@
+areal/v2/data_engineering/operators/dedup_exclude.py
+  h_0f206e897c097a 2,11,30,33-34,42-60,65-66,68,70,72-74,80-83,85-86,89,92,94-95,102,107-108,111,115,123,125,127,131
+areal/v2/data_engineering/operators/filter_select.py
+  h_0f206e897c097a 39,44,63-64,68,80,83,89
+areal/v2/data_engineering/operators/ingest.py
+  h_0f206e897c097a 2,7,9-10,13,16,20-56,80,93-108,111-122,124,128,130-139,141-148,150-183,191-196,205,207-246,248-285,288,290-301,304-316,320,329,339
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.8.1",
+  "base_commit_sha": "67899ab9cc381566e4efbb3997e692a04b05f1b0",
+  "prompts": {},
+  "humans": {
+    "h_0f206e897c097a": {
+      "author": "sitabulaixizawaluduo <ljl2020110773@gmail.com>"
+    }
+  }
+}

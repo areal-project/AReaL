@@ -1,0 +1,837 @@
+examples/openenv/gridworld_agent.py
+  s_c5c6f277b42edb::t_84da19ccf57686 1-132
+areal/v2/inference_service/data_proxy/app.py
+  s_c5c6f277b42edb::t_84da19ccf57686 41,250,509-520
+tests/test_qwen_vl_image_alignment.py
+  s_c5c6f277b42edb::t_84da19ccf57686 271-322
+examples/harbor/codecontests_grpo_awex_colocate.yaml
+  s_c5c6f277b42edb::t_84da19ccf57686 1-180
+areal/experimental/openai/types.py
+  s_c5c6f277b42edb::t_84da19ccf57686 18-19,365,367-368,370,378-379,400,456
+docs/en/customization/actor_losses.md
+  s_c5c6f277b42edb::t_84da19ccf57686 1-156
+examples/arena/tests/test_rollout_controller_arena_streams.py
+  s_c5c6f277b42edb::t_84da19ccf57686 284-288,290-295,297-316,318-361
+  s_c5c6f277b42edb::t_093922c29a4d85 11,289
+  s_c5c6f277b42edb::t_987d90d33d403b 10,62-64,90,102,296,317
+tests/test_score_centering_tis.py
+  s_c5c6f277b42edb::t_84da19ccf57686 95-96,105-106
+areal/v2/inference_service/router/app.py
+  s_c5c6f277b42edb::t_84da19ccf57686 289-292,306-309
+  s_c5c6f277b42edb::t_77479185c36bef 310-311
+.github/workflows/bake-gcp-image.yml
+  s_c5c6f277b42edb::t_84da19ccf57686 39,146,148
+tests/experimental/openai/test_context_overflow_recovery.py
+  s_c5c6f277b42edb::t_84da19ccf57686 91-92,102-103,341-342
+  s_c5c6f277b42edb::t_093922c29a4d85 40-71,142,297,312-314,378,392,417-463,489
+areal/workflow/openai/math_agent.py
+  s_c5c6f277b42edb::t_84da19ccf57686 147-148,150-151,153-155,185-187,189
+areal/engine/vllm_remote.py
+  s_c5c6f277b42edb::t_84da19ccf57686 43-44,312-315
+examples/arena/tests/test_arena_attempt_metrics.py
+  s_c5c6f277b42edb::t_84da19ccf57686 6,10,24-27,584-711
+  s_c5c6f277b42edb::t_093922c29a4d85 18
+  s_c5c6f277b42edb::t_184afec293fe45 11-15
+tests/test_efficiency_composition.py
+  s_c5c6f277b42edb::t_84da19ccf57686 1-330
+docs/zh/reference/metrics_tracking.md
+  s_c5c6f277b42edb::t_84da19ccf57686 338-347
+tests/test_rollout_timeperf.py
+  s_c5c6f277b42edb::t_84da19ccf57686 1-337
+tests/test_sglang_model_patches.py
+  s_c5c6f277b42edb::t_84da19ccf57686 28-30,134-219
+  s_c5c6f277b42edb::t_b95311e50ec681 220-221
+tests/infra/test_process_supervisor.py
+  s_c5c6f277b42edb::t_84da19ccf57686 56-136
+examples/arena/rl/qwen38_27b/README.md
+  s_c5c6f277b42edb::t_84da19ccf57686 83-116
+tests/test_sglang_launch_ports.py
+  s_c5c6f277b42edb::t_84da19ccf57686 181-211
+tests/test_turn_ids_engine_inputs.py
+  s_c5c6f277b42edb::t_84da19ccf57686 1-2,8,10,21-24,34-39,41-46,48-57,59-71,74-77
+areal/infra/workflow_executor.py
+  s_c5c6f277b42edb::t_84da19ccf57686 413-420,693,755,1362-1369,1373-1374,1379-1386,1472-1473,1537-1552
+areal/experimental/openai/client.py
+  s_c5c6f277b42edb::t_84da19ccf57686 72,74-75,79,82,198,213-217,252,279-282,759,761-763,765-781,785-845,1008,1032,1048,1055-1059,1412,1439-1447,1471,1509-1511,1923,1934-1941,1957,1994-1996,2073-2076
+areal/engine/megatron_engine.py
+  s_c5c6f277b42edb::t_84da19ccf57686 586-591,3822,3845-3850,3859
+pyproject.toml
+  s_c5c6f277b42edb::t_84da19ccf57686 11,45,52,54,148,154,157,169,227-229,239-240,242,260-264,302-303,309-310,313-314,317-318
+areal/utils/score_centering.py
+  s_c5c6f277b42edb::t_84da19ccf57686 266-267
+areal/infra/scheduler/ray.py
+  s_c5c6f277b42edb::t_84da19ccf57686 8,10-11,13-14,25,45,61,78-80,106,115,146-148,158,200-208,212-215,319-323,330-331,359-361,367-370,380-393,408,419-422,456-458,477-581,822-823,897-900,902,904-907,909-912,915-940,942-1012,1014-1017,1019-1022,1024-1031,2411-2423,2845-2849
+areal/utils/data.py
+  s_c5c6f277b42edb::t_84da19ccf57686 2122-2168,2193-2195,2217-2220,2222,2306-2313,2323-2325,2467,2527
+  s_c5c6f277b42edb::t_270e925ffe9c3a 447-448,453,475
+docs/zh/cli_reference.md
+  s_c5c6f277b42edb::t_84da19ccf57686 84,97,409,413,430-435,440-441,990-1011,1242-1261,1530-1538
+  s_c5c6f277b42edb::t_c13dc4476c054a 1539
+areal/v2/inference_service/router/client.py
+  s_c5c6f277b42edb::t_84da19ccf57686 8,20,23-27,31-33,63-68,97-98,108-110,114-176,182-183,185,187-195,197-200,202-205,208-214,218-244,361,373,376-379,388-393,396,409,411-418,420-422,426
+examples/arena/rl/qwen38_27b/arena_launch.sh
+  s_c5c6f277b42edb::t_84da19ccf57686 1-15
+packages/areal-cli/tests/test_areal_cli.py
+  s_c5c6f277b42edb::t_84da19ccf57686 1-557
+examples/swe/agent.py
+  s_c5c6f277b42edb::t_84da19ccf57686 12,16,20-22,127-128,136-138,145-146,152-183
+  s_c5c6f277b42edb::t_e5d746af30fa7c 184
+areal/v2/inference_service/inf_bridge.py
+  s_c5c6f277b42edb::t_84da19ccf57686 21,60-61,74,77,182,286-291
+areal/infra/group_recovery.py
+  s_c5c6f277b42edb::t_84da19ccf57686 1-139
+areal/utils/session_request_ids.py
+  s_c5c6f277b42edb::t_84da19ccf57686 1-87
+.gitignore
+  s_c5c6f277b42edb::t_84da19ccf57686 165
+  s_c5c6f277b42edb::t_b3cbf12652ee94 160
+docs/en/algorithms/grpo_series.md
+  s_c5c6f277b42edb::t_84da19ccf57686 83-84,159,167-171,348-349,368-376,442-445,522,524-525,528-561
+areal/dataset/gsm8k.py
+  s_c5c6f277b42edb::t_84da19ccf57686 5-6,57-60
+areal/infra/workflow_context.py
+  s_c5c6f277b42edb::t_84da19ccf57686 43-46,54-55
+.pre-commit-config.yaml
+  s_c5c6f277b42edb::t_84da19ccf57686 104-120
+areal/dataset/geometry3k.py
+  s_c5c6f277b42edb::t_84da19ccf57686 33-38,84-86,144-145
+areal/trainer/ppo/gae.py
+  s_c5c6f277b42edb::t_84da19ccf57686 12,64,66-67,157
+areal/utils/generation_context.py
+  s_c5c6f277b42edb::t_84da19ccf57686 1-123
+docs/zh/tutorial/agentic_rl.md
+  s_c5c6f277b42edb::t_84da19ccf57686 310-314
+examples/arena/README.md
+  s_c5c6f277b42edb::t_84da19ccf57686 214-220,269-272,279-281,649-651,653-675
+  s_c5c6f277b42edb::t_a7a9beb248adf4 7-46,652
+tests/test_mopd_loss.py
+  s_c5c6f277b42edb::t_84da19ccf57686 554-555,620-621
+tests/torchrun/run_fsdp_dcp_distributed.py
+  s_c5c6f277b42edb::t_84da19ccf57686 33-42,129,169-173,220
+packages/areal-cli/src/areal_cli/client.py
+  s_c5c6f277b42edb::t_84da19ccf57686 1-159
+.github/workflows/install-test.yml
+  s_c5c6f277b42edb::t_84da19ccf57686 12,22,84-109
+  s_c5c6f277b42edb::t_062d9482b6add6 110
+tests/test_advantage_pipeline.py
+  s_c5c6f277b42edb::t_84da19ccf57686 7-8,91-92,316-343,470-543
+tests/test_async_reward_wrapper.py
+  s_c5c6f277b42edb::t_84da19ccf57686 71,80
+tests/v2/inference_service/test_backend_router.py
+  s_c5c6f277b42edb::t_84da19ccf57686 4,7,14,27,296-341,352-353,377-382,393-396,457-459,526-775,1048-1136,1225-1233,1239-1311
+  s_c5c6f277b42edb::t_a29ae32f213448 1312-1313
+areal/engine/sglang_qwen4_vl.py
+  s_c5c6f277b42edb::t_84da19ccf57686 2,4,14-19,50-61
+areal/engine/awex/plugins/sglang_plugin.py
+  s_c5c6f277b42edb::t_84da19ccf57686 63,72,138-139,180,182,184,250,322,423-427,440-444,453-455,679,924,928,957,1157,1242,1274,1284,1287
+areal/infra/rpc/rtensor.py
+  s_c5c6f277b42edb::t_84da19ccf57686 17,203-247,251-255,261,269-272,278,280,302,321-325,783-784,793,806-807,809-816
+areal/experimental/openai/cache.py
+  s_c5c6f277b42edb::t_84da19ccf57686 19,25-27,44-92,108,112-115,155-156,162-164,237-245,247-339,346-347,351,353-355,368,381,667-668,762-769,866,907
+areal/engine/fsdp_utils/attn_impl.py
+  s_c5c6f277b42edb::t_84da19ccf57686 3-4,6,16-25,41-128
+areal/infra/controller/rollout_controller.py
+  s_c5c6f277b42edb::t_84da19ccf57686 8,11-12,43-49,52-55,61,66,181,202,241-243,332-342,430-453,706-708,847,1183,1192-1204,1206-1233,1235-1236,1238-1242,1342-1353,1360,1378-1385,1421-1434,1450-1472,1581,1609-1611,1614-1624,1628,1634,1641,1643-1647,1757-1762,1767,1773-1790,1793,1802
+docs/en/best_practices/cli_guide.md
+  s_c5c6f277b42edb::t_84da19ccf57686 148,150-152,154-177
+areal/engine/vllm_ext/areal_vllm_server.py
+  s_c5c6f277b42edb::t_84da19ccf57686 16-61,210,230,253,268,358,413-417
+docs/en/cli_reference.md
+  s_c5c6f277b42edb::t_84da19ccf57686 86,99,411,415,432-437,442-443,992-1013,1244-1263,1532-1540
+  s_c5c6f277b42edb::t_9a10c65d3a9746 1541
+areal/trainer/ppo/turn_utils.py
+  s_c5c6f277b42edb::t_84da19ccf57686 1-80
+examples/arena/tests/test_qwen_rl_submit.py
+  s_c5c6f277b42edb::t_093922c29a4d85 13,25
+examples/arena/rl/qwen38_27b/qwen27_train_rl.py
+  s_c5c6f277b42edb::t_84da19ccf57686 3,5,20,24-39
+areal/engine/awex/utils.py
+  s_c5c6f277b42edb::t_84da19ccf57686 8,39
+tests/test_stats_tracker.py
+  s_c5c6f277b42edb::t_84da19ccf57686 357-384
+examples/arena/rl/qwen38_27b/train.sbatch
+  s_c5c6f277b42edb::t_84da19ccf57686 61-70,75,79-80,83,85-86,90-97,131,152
+docs/zh/_toc.yml
+  s_c5c6f277b42edb::t_84da19ccf57686 36,51
+tests/torchrun/run_fsdp_ulysses_forward.py
+  s_c5c6f277b42edb::t_84da19ccf57686 19-20,22-25,39,82
+Dockerfile
+  s_c5c6f277b42edb::t_84da19ccf57686 1-2,7-8,13-15,33-37,60,65-66,77-80,83-87,95-97,99-106,119-120,134,141-143,145,164-167,190-205,216,252-254,269,315-571
+packages/areal-cli/src/areal_cli/config.py
+  s_c5c6f277b42edb::t_84da19ccf57686 1-292
+.github/PULL_REQUEST_TEMPLATE.md
+  s_c5c6f277b42edb::t_84da19ccf57686 5-14,33-60,73-75
+tests/experimental/test_env_rollout.py
+  s_c5c6f277b42edb::t_84da19ccf57686 1-535
+tests/conftest.py
+  s_c5c6f277b42edb::t_84da19ccf57686 6-27
+areal/trainer/ppo/loss_functions.py
+  s_c5c6f277b42edb::t_84da19ccf57686 1-259
+areal/tools/check_pyproject_consistency.py
+  s_c5c6f277b42edb::t_84da19ccf57686 50-52,201-202,204-206,209-211,270-272,284-323,330,333,343-346
+  s_c5c6f277b42edb::t_826a6581e4e36c 347-348
+areal/infra/platforms/platform.py
+  s_c5c6f277b42edb::t_84da19ccf57686 119-142
+packages/areal-cli/src/areal_cli/ray_client.py
+  s_c5c6f277b42edb::t_84da19ccf57686 1-603
+areal/engine/sglang_qsa_compress_gather.py
+  s_c5c6f277b42edb::t_84da19ccf57686 2,4,11,23-25
+examples/openenv/README.md
+  s_c5c6f277b42edb::t_84da19ccf57686 1-105
+areal/infra/launcher/ray.py
+  s_c5c6f277b42edb::t_84da19ccf57686 55,801-805,808,811,954,991
+tests/test_ray_scheduler.py
+  s_c5c6f277b42edb::t_84da19ccf57686 4-5,7-8,10,13,47-48,354-432,860-1175
+areal/v2/inference_service/sglang/mtp_weight_update_bridge.py
+  s_c5c6f277b42edb::t_84da19ccf57686 5,18,22,42-43,46,71,106,118,172-178,191-192,214-218,223-227,248-254
+examples/harbor/train.py
+  s_c5c6f277b42edb::t_84da19ccf57686 1-124
+areal/v2/inference_service/router/__main__.py
+  s_c5c6f277b42edb::t_84da19ccf57686 9,18
+  s_c5c6f277b42edb::t_1ec5596937aaf9 8
+tests/test_megatron_bridge_deterministic.py
+  s_c5c6f277b42edb::t_84da19ccf57686 350-504
+examples/openenv/config_echo.yaml
+  s_c5c6f277b42edb::t_84da19ccf57686 1-154
+areal/engine/sglang_processors/qwen_vl.py
+  s_c5c6f277b42edb::t_84da19ccf57686 4-5,7,14-19,36-102,113-115,146-151,162-166,168-170
+areal/infra/launcher/sglang_server.py
+  s_c5c6f277b42edb::t_84da19ccf57686 31,137-139,210,212
+areal/v2/inference_service/data_proxy/config.py
+  s_c5c6f277b42edb::t_84da19ccf57686 6,43-44
+  s_c5c6f277b42edb::t_3bdd2d51b54a84 45
+docs/en/tutorial/agentic_rl.md
+  s_c5c6f277b42edb::t_84da19ccf57686 345-351
+examples/swe/rollout_efficiency_zh.md
+  s_c5c6f277b42edb::t_84da19ccf57686 1-83
+tests/test_vllm_xpu_worker.py
+  s_c5c6f277b42edb::t_84da19ccf57686 1-98
+areal/infra/launcher/local.py
+  s_c5c6f277b42edb::t_84da19ccf57686 40,386,417
+tests/test_serialization.py
+  s_c5c6f277b42edb::t_84da19ccf57686 150
+areal/trainer/mopd/loss.py
+  s_c5c6f277b42edb::t_84da19ccf57686 4,34-43,52-53,63-65,138
+areal/v2/inference_service/controller/controller.py
+  s_c5c6f277b42edb::t_84da19ccf57686 351-354,508-512
+areal/tools/validation_base.py
+  s_c5c6f277b42edb::t_84da19ccf57686 64-65
+examples/arena/qwen38_flash_next/actor_worker.py
+  s_c5c6f277b42edb::t_093922c29a4d85 15
+  s_c5c6f277b42edb::t_84da19ccf57686 16-17,23
+tests/experimental/openai/test_openenv_rollout.py
+  s_c5c6f277b42edb::t_84da19ccf57686 1-695
+docs/en/_toc.yml
+  s_c5c6f277b42edb::t_84da19ccf57686 36,51
+tests/v2/cli/test_train_cli_parser.py
+  s_c5c6f277b42edb::t_84da19ccf57686 1-55
+tests/test_data_engineering_module.py
+  s_c5c6f277b42edb::t_84da19ccf57686 7-8,11
+  s_c5c6f277b42edb::t_b1c035f32a16e7 12
+areal/engine/fsdp_engine.py
+  s_c5c6f277b42edb::t_84da19ccf57686 64-69,95-100,246,254,305-312,880-900,908-912,1240-1244,1248,1526-1547,2261-2269,2325,2610-2611
+areal/experimental/openai/proxy/workflow.py
+  s_c5c6f277b42edb::t_84da19ccf57686 18-19,21,23,27,43-47,52-60,97,100-121,125-138,178-183,185-186,188-190,192-193,198,209-214,237-252,256-257,264,268,278-279,449,452-459,470-504,542-556,560-563,565,575-576,605-615,625,630-633,680-687,702-703,706-708,712,721-724,726-731,737-787,796-830,861-870,886-892,894-904,911-929,941-947,949-950,953-958,962-963,966-974,976-982,989,991-1008
+  s_c5c6f277b42edb::t_093922c29a4d85 7-8,253-255,299-344,358-424,432-444,590-599,688,831-845,847-849,937,983
+  s_c5c6f277b42edb::t_b8ad209170366e 12,445,600-604,964-965,984-988,990
+tests/test_ppo_actor_truncation.py
+  s_c5c6f277b42edb::t_84da19ccf57686 26-27,31-32,35,48-50,63-72,317-452
+examples/openenv/config_gridworld.yaml
+  s_c5c6f277b42edb::t_84da19ccf57686 1-156
+areal/experimental/env/harbor.py
+  s_c5c6f277b42edb::t_84da19ccf57686 1-868
+docs/en/reference/metrics_tracking.md
+  s_c5c6f277b42edb::t_84da19ccf57686 357-368
+areal/trainer/ppo/advantage.py
+  s_c5c6f277b42edb::t_84da19ccf57686 11,26,46,317,323,329-331,376,382-386,395,401-402,409,415,417,428-430,440-454,459-462,464-468,522-524,532,555
+areal/experimental/engine/archon_engine.py
+  s_c5c6f277b42edb::t_84da19ccf57686 38-43,1036,1136-1140,1144,1492-1493
+docs/en/reference/agent_workflow.md
+  s_c5c6f277b42edb::t_84da19ccf57686 60-77,103-109
+  s_c5c6f277b42edb::t_bb2b9a794dd45c 110
+tests/test_reuse_train_logp.py
+  s_c5c6f277b42edb::t_84da19ccf57686 3-4,7-15,35-40,43-44,46-47,49,51-114
+areal/utils/config_utils.py
+  s_c5c6f277b42edb::t_093922c29a4d85 25-27
+tests/experimental/openai/test_resolve_max_total_tokens.py
+  s_c5c6f277b42edb::t_84da19ccf57686 3-4,39-66
+areal/v2/inference_service/sglang/launch_server.py
+  s_c5c6f277b42edb::t_84da19ccf57686 43-88,101,110,124-130,141,152-153,155,157-160,172-174
+examples/arena/arena_recovery.py
+  s_c5c6f277b42edb::t_093922c29a4d85 1-380
+tests/test_sglang_mtp_weight_update_bridge.py
+  s_c5c6f277b42edb::t_84da19ccf57686 5,7,17-32,37-39,65,72-75,81,90-95,104,117-118,124,135,143,185,203-205,251
+examples/arena/qwen38_flash_next/train_rl.py
+  s_c5c6f277b42edb::t_84da19ccf57686 7,16-18,34-37,193,224-232,237-238,245-246,274-275,281,293,309,311,330
+tests/test_fsdp_tp.py
+  s_c5c6f277b42edb::t_84da19ccf57686 11,47-51
+areal/infra/rpc/guard/engine_blueprint.py
+  s_c5c6f277b42edb::t_84da19ccf57686 41,542
+areal/models/tree_attn/constants.py
+  s_c5c6f277b42edb::t_84da19ccf57686 5,10-11
+areal/models/tree_attn/module_fsdp.py
+  s_c5c6f277b42edb::t_84da19ccf57686 13,17
+areal/dataset/__init__.py
+  s_c5c6f277b42edb::t_84da19ccf57686 35,67-74,212-217
+  s_c5c6f277b42edb::t_e7b47f363ec759 218-219
+tests/test_explicit_kl_loss.py
+  s_c5c6f277b42edb::t_84da19ccf57686 1-1421
+tests/test_packed_attention_mask.py
+  s_c5c6f277b42edb::t_84da19ccf57686 1-176
+areal/experimental/openai/anthropic.py
+  s_c5c6f277b42edb::t_84da19ccf57686 14-29
+  s_c5c6f277b42edb::t_e8b7ff071e3bc6 30
+examples/arena/tests/test_qwen27_arena_cleanup.py
+  s_c5c6f277b42edb::t_093922c29a4d85 11,16
+  s_c5c6f277b42edb::t_84da19ccf57686 1-2,4-5,14,19,22-54,56-60,63,68,92-95,109,115,124,128-137,141,144,149-197
+  s_c5c6f277b42edb::t_f37a26f3c04367 12
+tests/test_inference_engines.py
+  s_c5c6f277b42edb::t_84da19ccf57686 376,431-437
+docs/zh/tutorial/online_proxy.md
+  s_c5c6f277b42edb::t_84da19ccf57686 199-200,275-280
+tests/test_qwen35_fp8_deepgemm.py
+  s_c5c6f277b42edb::t_84da19ccf57686 194-240
+tests/test_environ.py
+  s_c5c6f277b42edb::t_84da19ccf57686 6,11-12,123-220
+tests/v2/inference_service/test_data_proxy_chat.py
+  s_c5c6f277b42edb::t_84da19ccf57686 16,641-677
+  s_c5c6f277b42edb::t_a0b5ff29d6d5bf 678-679
+tests/test_sglang_cuda_graph_config.py
+  s_c5c6f277b42edb::t_84da19ccf57686 3-5,8,56-242
+areal/experimental/models/archon/qwen3_5/model/model.py
+  s_c5c6f277b42edb::t_84da19ccf57686 10,292-304
+tests/test_packed_attention_engine.py
+  s_c5c6f277b42edb::t_84da19ccf57686 1-269
+tests/v2/weight_update/test_nccl_group.py
+  s_c5c6f277b42edb::t_84da19ccf57686 3,13-56
+  s_c5c6f277b42edb::t_75199241c35546 57-58
+tests/infra/test_remote_inf_engine.py
+  s_c5c6f277b42edb::t_84da19ccf57686 3,5,10-15,17,19,37-56,81-158
+areal/experimental/openai/proxy/server.py
+  s_c5c6f277b42edb::t_84da19ccf57686 11,15-21,23,74,88-89,110-111,119,123,125-128,136,144-147,164,171,226-232,289-320,339-341,343-362,364-380
+areal/api/cli_args.py
+  s_c5c6f277b42edb::t_84da19ccf57686 9-10,15,35-36,42-49,1377-1382,2029-2146,2158-2164,2185,2285-2290,2293-2331,2368,2372-2378,2384,2481-2486,2502-2525,2579,2581-2582,2609,2628-2664,2681,2687,2689-2699,2707,2712,2714,2716,3142-3161,3357-3366,3533-3536,3803-3824,4881-4902,5016-5025
+.github/workflows/tag-release-image.yml
+  s_c5c6f277b42edb::t_84da19ccf57686 9
+docs/en/tutorial/online_proxy.md
+  s_c5c6f277b42edb::t_84da19ccf57686 221-223,300-309
+tests/test_rollout_controller.py
+  s_c5c6f277b42edb::t_84da19ccf57686 2,28,714-764,1614,1624-1625,1762-1966,1982,2006-2096
+examples/skypilot/README.md
+  s_c5c6f277b42edb::t_84da19ccf57686 28,81
+docs/en/reference/environment_variables.md
+  s_c5c6f277b42edb::t_84da19ccf57686 1-103
+docs/en/customization/advantage.md
+  s_c5c6f277b42edb::t_84da19ccf57686 73-77,91-95
+areal/utils/dte.py
+  s_c5c6f277b42edb::t_84da19ccf57686 73-74
+examples/arena/arena_client.py
+  s_c5c6f277b42edb::t_84da19ccf57686 8,11,30-74,181-182,366-380,461,463-466,952-953,1043-1205,1213-1215,1218-1240,1244-1249,1394-1395,1425-1427,1441,1542-1543,1558-1559,1586-1587,1596
+examples/arena/rl/qwen38_27b/cleanup_arena.py
+  s_c5c6f277b42edb::t_84da19ccf57686 1-154
+examples/harbor/README.md
+  s_c5c6f277b42edb::t_84da19ccf57686 1-45
+tests/infra/test_local_scheduler_device_env.py
+  s_c5c6f277b42edb::t_84da19ccf57686 1-111
+examples/openenv/echo_agent.py
+  s_c5c6f277b42edb::t_84da19ccf57686 1-141
+areal/engine/sglang_processors/_tensor_storage.py
+  s_c5c6f277b42edb::t_84da19ccf57686 4,43-49,51-55
+tests/test_env_api.py
+  s_c5c6f277b42edb::t_84da19ccf57686 1-422
+areal/experimental/env/__init__.py
+  s_c5c6f277b42edb::t_84da19ccf57686 1-14
+tests/test_megatron_critic_hf_export.py
+  s_c5c6f277b42edb::t_84da19ccf57686 1-200
+areal/engine/core/distributed.py
+  s_c5c6f277b42edb::t_84da19ccf57686 60-61,63,65
+tests/test_proxy_attempt_retirement.py
+  s_c5c6f277b42edb::t_84da19ccf57686 1-65
+areal/v2/inference_service/router/backend.py
+  s_c5c6f277b42edb::t_84da19ccf57686 25,29,31,191-196,200,229-237,239-270
+examples/arena/tests/test_qwen_flash_next_training.py
+  s_c5c6f277b42edb::t_093922c29a4d85 364,374,731,793,818,826-842
+  s_c5c6f277b42edb::t_0a7d817250411d 365-369
+tests/test_config_redaction.py
+  s_c5c6f277b42edb::t_093922c29a4d85 10,20
+tests/test_prompt_mean_loss.py
+  s_c5c6f277b42edb::t_84da19ccf57686 265,269-272,289
+examples/tir/tir_workflow.py
+  s_c5c6f277b42edb::t_84da19ccf57686 217-222
+tests/test_rtensor_rdma.py
+  s_c5c6f277b42edb::t_84da19ccf57686 1-685
+areal/experimental/env/rollout.py
+  s_c5c6f277b42edb::t_84da19ccf57686 1-222
+docs/en/customization/dataset.md
+  s_c5c6f277b42edb::t_84da19ccf57686 128-129,154-157
+tests/v2/inference_service/test_sglang_launch_server_sm8x.py
+  s_c5c6f277b42edb::t_84da19ccf57686 1-124
+areal/engine/awex/dte/delta_config.py
+  s_c5c6f277b42edb::t_84da19ccf57686 17,107,109-110
+areal/api/loss.py
+  s_c5c6f277b42edb::t_84da19ccf57686 11,13,23-35,71-88
+areal/utils/environ.py
+  s_c5c6f277b42edb::t_84da19ccf57686 3,5-13,15-17,24-44,57-58,85-96,100-103,105,114,118,122,126,136-139,165,174-769
+tests/test_distillation_loss.py
+  s_c5c6f277b42edb::t_84da19ccf57686 43-45,51,194-224
+areal/v2/inference_service/sglang/pp_bridge.py
+  s_c5c6f277b42edb::t_84da19ccf57686 33-34,96-97,110,114,119,123,129-130,146-147,163-164,176-177,185-191,194,204-205,211,214,220,224-226,230,233,238-245
+areal/models/tree_attn/triton_kernel.py
+  s_c5c6f277b42edb::t_84da19ccf57686 170-182,189-190,192-193,232-233,242,261,263-268,270,294,302,314,321,325,331-334,338-340,350-351,357,360,364-526,536,541-543,545-546,548,555-565,579-633,635-636,674-675,978,1205,1208-1215,1246-1249,1264-1265,1277,1280,1283-1284,1287,1306
+tests/test_examples.py
+  s_c5c6f277b42edb::t_84da19ccf57686 66,69,71-77,98-100
+tests/test_tree_attn_triton.py
+  s_c5c6f277b42edb::t_84da19ccf57686 1-349
+tests/experimental/openai/test_proxy_rollout_server.py
+  s_c5c6f277b42edb::t_84da19ccf57686 8,11,16,22,33,35,38,47,757-758,787-842,899-1253,1359,1366,1370-1421,1752-1753,1775-1779,1797,2097-2543,2704-2862
+  s_c5c6f277b42edb::t_093922c29a4d85 5,48-622,856,882
+  s_c5c6f277b42edb::t_74faf302ec574b 2863
+tests/test_vlm_sft_dataset.py
+  s_c5c6f277b42edb::t_84da19ccf57686 3,90,136,147-161
+areal/trainer/ppo/policy_loss.py
+  s_c5c6f277b42edb::t_84da19ccf57686 1-436
+.agents/skills/upgrade-deps/checklists/torchao.md
+  s_c5c6f277b42edb::t_84da19ccf57686 25,47-50
+tests/test_warmup_process_groups.py
+  s_c5c6f277b42edb::t_84da19ccf57686 13,65,75-97,107,109,114,116
+tests/test_workflow_executor_filtering.py
+  s_c5c6f277b42edb::t_84da19ccf57686 14-19,201-241
+docs/zh/reference/agent_workflow.md
+  s_c5c6f277b42edb::t_84da19ccf57686 46-59,79-83
+  s_c5c6f277b42edb::t_fc53c082a68623 84
+examples/arena/rl/qwen38_27b/validate_recover_preflight.py
+  s_c5c6f277b42edb::t_84da19ccf57686 10-12,135-137,139-142,174
+  s_c5c6f277b42edb::t_b15ec1571a0e35 13,134,138,143-145
+tests/test_trainer_eval_before_train.py
+  s_c5c6f277b42edb::t_84da19ccf57686 161,188,563-593,595,599,611-630,633-643
+  s_c5c6f277b42edb::t_093922c29a4d85 596-598,600-610,631-632
+  s_c5c6f277b42edb::t_79e60685537765 594
+areal/experimental/openai/proxy/client_session.py
+  s_c5c6f277b42edb::t_093922c29a4d85 38
+  s_c5c6f277b42edb::t_84da19ccf57686 66-68,106,116,121,160-163,166,169,173-175,184-185,204,215-222,227-228,251-258,264-265,267-270,307,316,431-438,444-448,472-481
+areal/engine/awex/transport/nccl_group.py
+  s_c5c6f277b42edb::t_84da19ccf57686 8,12,73-75,126
+tests/test_rollout_version_race.py
+  s_c5c6f277b42edb::t_84da19ccf57686 11,19
+areal/engine/sglang_model_patches.py
+  s_c5c6f277b42edb::t_84da19ccf57686 287-294,299-303,305-311
+areal/trainer/sft_trainer.py
+  s_c5c6f277b42edb::t_84da19ccf57686 38,161-162
+areal/v2/cli/cli.py
+  s_c5c6f277b42edb::t_84da19ccf57686 18-26
+areal/trainer/ppo/loss.py
+  s_c5c6f277b42edb::t_84da19ccf57686 1-534
+areal/trainer/ppo/actor.py
+  s_c5c6f277b42edb::t_84da19ccf57686 23,36-38,43-57,60,62,99-100,118-129,166,181-182,189-200,203-206,439-443,457,469,472-476,503,512-521,565-570,702-713,751-778,1023-1026,1050-1071,1094,1130,1134-1146,1148-1153,1156-1159,1175-1178,1197,1207,1249,1260,1265-1278,1339-1344
+examples/swe/train_swe_rl.py
+  s_c5c6f277b42edb::t_84da19ccf57686 12,163-167,169,212
+  s_c5c6f277b42edb::t_e8fe54dac2e8a3 168
+tests/test_efficiency_shaping.py
+  s_c5c6f277b42edb::t_84da19ccf57686 1-508
+tests/test_awex_sglang_plugin.py
+  s_c5c6f277b42edb::t_84da19ccf57686 14,29-44,134-228,275,279,282,299-301,327-331,344,346-348,351,373-377
+areal/experimental/env/openenv.py
+  s_c5c6f277b42edb::t_84da19ccf57686 1-109
+areal/experimental/openai/proxy/proxy_rollout_server.py
+  s_c5c6f277b42edb::t_84da19ccf57686 16,21,36,38,43-45,49,55-58,79,87-90,109,142,145,149,152,354-357,359,361,388-389,395,443,466-472,603-618,639,650-651,656-660,665-668,686-689,694-696,709,713,718,723-725,733-740,771-774,781,784,789,793-808,810-817,836-838,843-844,861-873,878-914,945-949,951-954,1172-1186,1307-1309,1312-1313,1320-1346,1357-1361,1371-1374,1411-1412,1547-1551,1553,1555-1556,1771-1776,1839-1850,1873-1881,1884-1889,1891-1893,1895-1896,1898-1906,1908-1915,1917-1925,1927-1928,1930-1934,1936-1937,1939,1941-1943,1945-1947,1970,2078-2087,2089-2093
+  s_c5c6f277b42edb::t_093922c29a4d85 992-1032,1150-1152,1159-1166,1170
+areal/infra/launcher/ray_bootstrap.py
+  s_c5c6f277b42edb::t_84da19ccf57686 44,58,113,252
+docs/generate_cli_docs.py
+  s_c5c6f277b42edb::t_84da19ccf57686 266-267
+docs/generate_env_docs.py
+  s_c5c6f277b42edb::t_84da19ccf57686 1-91
+areal/models/mcore/hf_save.py
+  s_c5c6f277b42edb::t_84da19ccf57686 387,405-411,416-417
+areal/v2/inference_service/sglang/_weight_updater_proxy.py
+  s_c5c6f277b42edb::t_84da19ccf57686 1-32
+docs/zh/customization/actor_losses.md
+  s_c5c6f277b42edb::t_84da19ccf57686 1-123
+examples/arena/rl/qwen38_27b/configure_sglang_logging.py
+  s_c5c6f277b42edb::t_84da19ccf57686 15,24
+tests/experimental/openai/test_backend_overflow.py
+  s_c5c6f277b42edb::t_84da19ccf57686 1-124
+areal/models/mcore/registry.py
+  s_c5c6f277b42edb::t_84da19ccf57686 447-452,570-582,593,598-604
+examples/tir/tests/test_tir_workflow_async.py
+  s_c5c6f277b42edb::t_84da19ccf57686 8,13,15,110-214
+areal/engine/awex/transport/metadata.py
+  s_c5c6f277b42edb::t_84da19ccf57686 14,26
+tests/test_packed_attention_vlm.py
+  s_c5c6f277b42edb::t_84da19ccf57686 1-161
+examples/arena/tests/test_arena_context_overflow_recovery.py
+  s_c5c6f277b42edb::t_093922c29a4d85 1-12,15-653
+  s_c5c6f277b42edb::t_1b9eac109f2beb 13-14
+examples/arena/tests/test_qwen_gdn_conv_autotune.py
+  s_c5c6f277b42edb::t_093922c29a4d85 1-91
+areal/engine/vllm_ext/xpu_worker.py
+  s_c5c6f277b42edb::t_84da19ccf57686 1-18
+README.md
+  s_c5c6f277b42edb::t_84da19ccf57686 186
+areal/v2/cli/state.py
+  s_c5c6f277b42edb::t_84da19ccf57686 33,52
+areal/v2/inference_service/vllm/bridge.py
+  s_c5c6f277b42edb::t_84da19ccf57686 37
+examples/arena/arena_agent.py
+  s_c5c6f277b42edb::t_84da19ccf57686 20,27-28,47,51-54,138-143,310,320-324,328-329,405-406,569-570,583,585,590,679,682-683,685-694,1131-1199,1743-1755,1845-1853,2076-2120,2191-2192,2194,2198-2201,2224,2226,2228,2230,2488,2772,2778,2960,2976,2983
+  s_c5c6f277b42edb::t_093922c29a4d85 36,684
+  s_c5c6f277b42edb::t_153600e77d3960 44,407,565,568,2946-2959,2961-2975,2977-2982,2984-2990
+tests/test_data_engineering_parallel_stages.py
+  s_c5c6f277b42edb::t_84da19ccf57686 25-26
+tests/test_vllm_pp_mismatch.py
+  s_c5c6f277b42edb::t_84da19ccf57686 131
+.github/workflows/test-areal.yml
+  s_c5c6f277b42edb::t_84da19ccf57686 43,65,93,131,133-135,137-138,144,147,149-166,168-172,176,188,190,208,220-268,317-328,332,402,421-427
+  s_c5c6f277b42edb::t_093922c29a4d85 375-376
+  s_c5c6f277b42edb::t_0168bd0e5cd46d 374
+areal/infra/platforms/xpu.py
+  s_c5c6f277b42edb::t_84da19ccf57686 4,8-9,21-22,47-72
+  s_c5c6f277b42edb::t_77d2d32285b860 73
+areal/engine/sglang_qwen_vl_cpu.py
+  s_c5c6f277b42edb::t_84da19ccf57686 4,14-19,23,41-50,61-62
+docs/zh/best_practices/cli_guide.md
+  s_c5c6f277b42edb::t_84da19ccf57686 131,133-134,136-157
+tests/test_mopd_config.py
+  s_c5c6f277b42edb::t_84da19ccf57686 11,19,136-184
+  s_c5c6f277b42edb::t_82b7e9823c3264 185-186
+areal/engine/awex/adapters/sglang_adapter.py
+  s_c5c6f277b42edb::t_84da19ccf57686 405-416,1537-1550,1558,1569
+tests/infra/test_platforms.py
+  s_c5c6f277b42edb::t_84da19ccf57686 58-104
+tests/test_actor_loss_plugins.py
+  s_c5c6f277b42edb::t_84da19ccf57686 1-959
+tests/test_adv_norm_config.py
+  s_c5c6f277b42edb::t_84da19ccf57686 7,1227-1275
+areal/v2/cli/training/__init__.py
+  s_c5c6f277b42edb::t_84da19ccf57686 5-7,13-36,42
+tests/experimental/openai/test_response_reward_validation.py
+  s_c5c6f277b42edb::t_84da19ccf57686 118-193
+tests/test_generation_context.py
+  s_c5c6f277b42edb::t_84da19ccf57686 1-387
+tests/test_score_centering.py
+  s_c5c6f277b42edb::t_84da19ccf57686 10,146-159,415,417,442,472-489,531-533
+areal/engine/awex/qwen3_5_fp8.py
+  s_c5c6f277b42edb::t_84da19ccf57686 354-365,374-375,394-395
+areal/trainer/ppo/loss_reduction.py
+  s_c5c6f277b42edb::t_84da19ccf57686 14,24,28-29,76,115,119,136,159-164,185,213-216
+areal/utils/qwen_vl_image.py
+  s_c5c6f277b42edb::t_84da19ccf57686 10-11,16,19,21,24-28,30,32-33,38-48,93-113,129-131,139-144,156-158,166,184,188-189,199,245-397
+areal/infra/rpc/_rdma_worker.py
+  s_c5c6f277b42edb::t_84da19ccf57686 1-56
+areal/engine/awex/adapters/megatron_adapter.py
+  s_c5c6f277b42edb::t_84da19ccf57686 51,122,279,283
+examples/openenv/train.py
+  s_c5c6f277b42edb::t_84da19ccf57686 1-76
+areal/api/__init__.py
+  s_c5c6f277b42edb::t_84da19ccf57686 27-31,58-62
+areal/infra/scheduler/exceptions.py
+  s_c5c6f277b42edb::t_84da19ccf57686 47-50
+tests/experimental/openai/test_streaming_chat_completions.py
+  s_c5c6f277b42edb::t_84da19ccf57686 20,32,549-591
+  s_c5c6f277b42edb::t_98acab3f340374 592-593
+areal/v2/inference_service/sglang/scheduler.py
+  s_c5c6f277b42edb::t_84da19ccf57686 6,17,19,46-47,73-81,102-103,128,170-172,189-191,196-200,215-228,234-239,241,243,245,248,280-290
+tests/infra/test_proc.py
+  s_c5c6f277b42edb::t_84da19ccf57686 5-6,9-10,14-15,248-292
+tests/test_http_error_diagnostics.py
+  s_c5c6f277b42edb::t_84da19ccf57686 158-186
+  s_c5c6f277b42edb::t_bf2062e5c3a494 157
+packages/areal-cli/README.md
+  s_c5c6f277b42edb::t_84da19ccf57686 1-67
+tests/test_backend_auto_markers.py
+  s_c5c6f277b42edb::t_84da19ccf57686 1-128
+tests/test_local_scheduler.py
+  s_c5c6f277b42edb::t_84da19ccf57686 18,579-581
+docs/zh/algorithms/grpo_series.md
+  s_c5c6f277b42edb::t_84da19ccf57686 77,136,143-145,308,327-331,384,445,447,450-473
+examples/harbor/__init__.py
+  s_c5c6f277b42edb::t_84da19ccf57686 1-3
+areal/utils/functional/functional.py
+  s_c5c6f277b42edb::t_84da19ccf57686 189-196,200-217,219-263,265-274,276-286,303-304,306-311,313-317,320-323,328-342,345-364,367-403,405,407-408,411-412,414-420,422,425,489-490,593,797
+tests/test_sglang_visual_text_roundtrip.py
+  s_c5c6f277b42edb::t_84da19ccf57686 6,9-10,13,15,24,30-168,181,185,188,193,196-197,199-209,219,221-234,328-419
+  s_c5c6f277b42edb::t_4d2c0c6f99a1da 420-421
+areal/utils/rollout_timeperf.py
+  s_c5c6f277b42edb::t_84da19ccf57686 1-306
+tests/test_slurm_role_runtime.py
+  s_c5c6f277b42edb::t_84da19ccf57686 125-129
+tests/test_token_rewards_advantage.py
+  s_c5c6f277b42edb::t_84da19ccf57686 270-275,277,357-362,364
+examples/skypilot/ray_cluster.sky.yaml
+  s_c5c6f277b42edb::t_84da19ccf57686 4
+.github/workflows/build-docker-image.yml
+  s_c5c6f277b42edb::t_84da19ccf57686 5-14,130-131,133-145,161,172,183-184,186,188-193,203,213,220,227,266
+examples/swe/efficiency.py
+  s_c5c6f277b42edb::t_84da19ccf57686 1-631
+docs/zh/tutorial/installation.md
+  s_c5c6f277b42edb::t_84da19ccf57686 22-23,27,37-38,41,45,52,89-92,97-98,114-119,121-122,126-129,132-135,141,143,160-161,190-195,217
+areal/api/env_api.py
+  s_c5c6f277b42edb::t_093922c29a4d85 6,35-39
+  s_c5c6f277b42edb::t_84da19ccf57686 1-5,7-29,31-34,40-190
+  s_c5c6f277b42edb::t_e027c1f8796add 30
+areal/utils/functional/loss_aggregation.py
+  s_c5c6f277b42edb::t_84da19ccf57686 14-16,232-252
+areal/engine/sglang_mm_executor.py
+  s_c5c6f277b42edb::t_84da19ccf57686 9,16-21,38-47
+packages/areal-cli/src/areal_cli/commands.py
+  s_c5c6f277b42edb::t_84da19ccf57686 1-239
+tests/experimental/archon/test_qwen3_5.py
+  s_c5c6f277b42edb::t_84da19ccf57686 47-50,54-56,1288-1326
+  s_c5c6f277b42edb::t_740df5250640e6 1327-1328
+tests/test_data_engineering_execution.py
+  s_c5c6f277b42edb::t_84da19ccf57686 32-33
+tests/test_openai_math_tool_agent.py
+  s_c5c6f277b42edb::t_84da19ccf57686 1-119
+tests/v2/agent_service/test_controller.py
+  s_c5c6f277b42edb::t_84da19ccf57686 345-355
+areal/utils/vllm_response.py
+  s_c5c6f277b42edb::t_84da19ccf57686 9-10
+tests/v2/inference_service/test_sglang_routed_experts_compat.py
+  s_c5c6f277b42edb::t_84da19ccf57686 5-6,11,55-164,166-167,169-172
+areal/api/io_struct.py
+  s_c5c6f277b42edb::t_84da19ccf57686 21-22,29-32,54-69,115-117
+  s_c5c6f277b42edb::t_1c0a238b662b1d 118
+.agents/skills/upgrade-deps/checklists/vllm.md
+  s_c5c6f277b42edb::t_84da19ccf57686 7-9,24-29,67-68,70,76-79,90-93,97,99-101,103,106-112,135-138,143-144,148,150-152,154,157-171,183-186,403-444,449-457
+  s_c5c6f277b42edb::t_74a120d64d866d 458
+areal/engine/sglang_remote.py
+  s_c5c6f277b42edb::t_84da19ccf57686 39,41,44-48,88,90-92,98,117-118,144,158-163,448,595-598,600-602,657-663,668,679-681,707,743-748,750-758
+areal/infra/remote_inf_engine.py
+  s_c5c6f277b42edb::t_84da19ccf57686 13,41,45,47,59,68,70,127-135,137-140,152-153,159-177,179-202,204-213,215-223,226-255,257,268,278-289,293-299,764,1064,1192-1193,1207-1208,1244-1311,1346-1373,1407-1411,1438-1442,1456-1460,1466,1549-1555,1557,1595-1596,2095,2105
+areal/v2/inference_service/sglang/rpc_proxy.py
+  s_c5c6f277b42edb::t_84da19ccf57686 6,10-15,43-47
+tests/test_session_request_ids.py
+  s_c5c6f277b42edb::t_84da19ccf57686 1-115
+areal/dataset/harbor.py
+  s_c5c6f277b42edb::t_84da19ccf57686 1-166
+tests/v2/inference_service/test_controller.py
+  s_c5c6f277b42edb::t_84da19ccf57686 601-607,625-630
+.agents/skills/upgrade-deps/SKILL.md
+  s_c5c6f277b42edb::t_84da19ccf57686 32-34,36-38,74-75,318,320-324,327-328,523-524
+tests/v2/inference_service/test_controller_integration.py
+  s_c5c6f277b42edb::t_84da19ccf57686 601-604
+examples/arena/tests/test_arena_service_recovery.py
+  s_c5c6f277b42edb::t_093922c29a4d85 1-10,12-85,87-763,765-835
+  s_c5c6f277b42edb::t_2f7411cd71508c 11,86,764
+tests/test_run_example.py
+  s_c5c6f277b42edb::t_84da19ccf57686 1-72
+tests/test_ppo_stats.py
+  s_c5c6f277b42edb::t_84da19ccf57686 6,59-93,271,351
+examples/arena/tests/test_arena_model_execution_timeout.py
+  s_c5c6f277b42edb::t_093922c29a4d85 1-10,12-68,70-83,85-138,140-170,172-199,201-206,209-210,214-217,219-231
+  s_c5c6f277b42edb::t_09ca6fd26e0ec6 11,69,84,139,171,200,207-208,211-213,218
+areal/engine/awex/dte/delta_detect.py
+  s_c5c6f277b42edb::t_84da19ccf57686 70,76,81,91,106,112,123,295
+tests/test_deterministic_sampling.py
+  s_c5c6f277b42edb::t_84da19ccf57686 481-554
+examples/arena/tests/test_arena_efficiency_recipe.py
+  s_c5c6f277b42edb::t_093922c29a4d85 1-16,18-213,215-304
+  s_c5c6f277b42edb::t_1496de97349083 17,214
+examples/arena/tests/test_arena_job_cleanup.py
+  s_c5c6f277b42edb::t_84da19ccf57686 240,379-430,612-663
+areal/utils/logging.py
+  s_c5c6f277b42edb::t_84da19ccf57686 72,116
+  s_c5c6f277b42edb::t_0c89bfa932ee2b 125-127
+examples/skypilot/single_node.sky.yaml
+  s_c5c6f277b42edb::t_84da19ccf57686 11
+areal/infra/utils/proc.py
+  s_c5c6f277b42edb::t_84da19ccf57686 26-32,42-45,94-95,135-146,168-169,202-203,213-216
+tests/test_actor_loss_distributed.py
+  s_c5c6f277b42edb::t_84da19ccf57686 1-76
+areal/utils/perf_tracer.py
+  s_c5c6f277b42edb::t_84da19ccf57686 27,1309,1660-1662
+areal/utils/errors.py
+  s_c5c6f277b42edb::t_84da19ccf57686 4-7
+docs/zh/customization/dataset.md
+  s_c5c6f277b42edb::t_84da19ccf57686 114-115,140-143
+.github/workflows/nightly.yml
+  s_c5c6f277b42edb::t_84da19ccf57686 5-6,8-22,25,47-48,50-61,63-66,68,71-74,77-81,83-84,88-112,114-116,120-145,148-161,163-319
+examples/arena/tests/test_arena_episode_reward.py
+  s_c5c6f277b42edb::t_84da19ccf57686 13,34,118-119,379-385,400-405,408-409,413-447,508-514,628-631,634,636-637,639-657,662-670,678-770,772-995
+tests/test_model_execution_timeout.py
+  s_c5c6f277b42edb::t_84da19ccf57686 225-226
+  s_c5c6f277b42edb::t_093922c29a4d85 146-152,162-169,172-173,175-178,324-353
+  s_c5c6f277b42edb::t_6bc6946ac9b6e0 354-355
+areal/infra/utils/launcher.py
+  s_c5c6f277b42edb::t_84da19ccf57686 15,20
+pyproject.vllm.toml
+  s_c5c6f277b42edb::t_84da19ccf57686 27,61,69,74-76,164,265,268-271,310-311,317-318,321-322,325-326
+docs/en/tutorial/installation.md
+  s_c5c6f277b42edb::t_84da19ccf57686 22-23,27,41-43,46,50,58,107-109,115-116,132-137,139-140,144-147,150-155,161,163,183-185,225,250-251
+docs/en/best_practices/cpu_vision_memory.md
+  s_c5c6f277b42edb::t_84da19ccf57686 16-56
+packages/areal-cli/pyproject.toml
+  s_c5c6f277b42edb::t_84da19ccf57686 1-44
+tests/test_policy_version_mask.py
+  s_c5c6f277b42edb::t_84da19ccf57686 71
+tests/test_fsdp_benchmark.py
+  s_c5c6f277b42edb::t_84da19ccf57686 25
+  s_c5c6f277b42edb::t_1ee214088e0529 26
+areal/infra/utils/process_supervisor.py
+  s_c5c6f277b42edb::t_84da19ccf57686 3,8,16,18,22,28,34,56-58,67-68,84-85,91,96-99,107,110-122,127-128,133-142,145,151,154-155,160,169-170,178
+tests/test_rejection_sampling.py
+  s_c5c6f277b42edb::t_84da19ccf57686 1-2,8,47-72,578-595
+  s_c5c6f277b42edb::t_eee2fa113f096f 596
+areal/infra/rollout_group.py
+  s_c5c6f277b42edb::t_84da19ccf57686 1-54
+areal/utils/stats_tracker.py
+  s_c5c6f277b42edb::t_84da19ccf57686 735,751,770,786
+  s_c5c6f277b42edb::t_93652465482d06 130-131,135
+areal/trainer/mopd/execution.py
+  s_c5c6f277b42edb::t_84da19ccf57686 28-42,46-48,50-59,61,64,66
+areal/v2/inference_service/sglang/bridge.py
+  s_c5c6f277b42edb::t_84da19ccf57686 46
+areal/infra/backend_router.py
+  s_c5c6f277b42edb::t_84da19ccf57686 23,61
+areal/api/scheduler_api.py
+  s_c5c6f277b42edb::t_84da19ccf57686 4,52-56
+  s_c5c6f277b42edb::t_d6bce56f25dd9c 57
+examples/arena/tests/test_swe_arena_multi_stream.py
+  s_c5c6f277b42edb::t_093922c29a4d85 35
+  s_c5c6f277b42edb::t_84da19ccf57686 936-1085,1918,1961-1962
+tests/test_grouped_rollout_workflow.py
+  s_c5c6f277b42edb::t_84da19ccf57686 6,264-266,491-729
+  s_c5c6f277b42edb::t_093922c29a4d85 216-219,239,428-466
+  s_c5c6f277b42edb::t_bc8cc05f363253 467-468
+tests/experimental/openai/test_image_alignment.py
+  s_c5c6f277b42edb::t_84da19ccf57686 394-424
+areal/trainer/rl_trainer.py
+  s_c5c6f277b42edb::t_84da19ccf57686 9,53,74,97-103,217,283,924-936,958-979,1001-1002,1039-1044,1397-1418,1490-1492,1539,1541-1547,1633-1638,1822,1893
+examples/arena/qwen38_flash_next/gdn_conv_autotune.py
+  s_c5c6f277b42edb::t_84da19ccf57686 1-110
+tests/test_pyproject_consistency.py
+  s_c5c6f277b42edb::t_84da19ccf57686 7-8,59-158
+tests/test_teacher_rtensor_cleanup.py
+  s_c5c6f277b42edb::t_84da19ccf57686 113
+tests/test_workflow_recovery_clock.py
+  s_c5c6f277b42edb::t_84da19ccf57686 1-29
+packages/areal-cli/src/areal_cli/__init__.py
+  s_c5c6f277b42edb::t_84da19ccf57686 1-38
+areal/utils/sglang_image.py
+  s_c5c6f277b42edb::t_84da19ccf57686 7,15-25
+tests/test_prm_config.py
+  s_c5c6f277b42edb::t_84da19ccf57686 218-242
+areal/infra/rpc/rdma_tensor_batch.py
+  s_c5c6f277b42edb::t_84da19ccf57686 1-884
+.agents/skills/upgrade-deps/checklists/sglang.md
+  s_c5c6f277b42edb::t_84da19ccf57686 12-13,15,17-18,20-25,37-49,63,81-83,224-225,232-234,239-241,510,518,520-523,534-537,539-542,553,555-557,561-564,587-676,684-687
+docs/zh/reference/environment_variables.md
+  s_c5c6f277b42edb::t_84da19ccf57686 1-97
+tests/experimental/openai/test_qwen_image_features.py
+  s_c5c6f277b42edb::t_84da19ccf57686 1-108
+areal/tools/validate_docker_installation.py
+  s_c5c6f277b42edb::t_84da19ccf57686 8-9,27-32,39-40,100-109,124,126-128,252
+areal/v2/inference_service/sglang/routed_experts_compat.py
+  s_c5c6f277b42edb::t_84da19ccf57686 61,65-68,85-91,150-203
+  s_c5c6f277b42edb::t_0566bb6cbe1737 204
+examples/arena/tests/test_qwen_flash_next_recovery.py
+  s_c5c6f277b42edb::t_84da19ccf57686 4,12-14,42,45,49-51,71-83,102-103
+  s_c5c6f277b42edb::t_093922c29a4d85 8,10
+areal/experimental/openai/proxy/session_trace.py
+  s_c5c6f277b42edb::t_84da19ccf57686 1-137
+areal/infra/data_service/controller/controller.py
+  s_c5c6f277b42edb::t_84da19ccf57686 27,45
+tests/experimental/test_harbor_backend.py
+  s_c5c6f277b42edb::t_84da19ccf57686 1-943
+examples/arena/rl/qwen38_27b/train_efficiency.yaml
+  s_c5c6f277b42edb::t_84da19ccf57686 1,3-52
+  s_c5c6f277b42edb::t_093922c29a4d85 2,53
+examples/swe/rollout_efficiency.md
+  s_c5c6f277b42edb::t_84da19ccf57686 1-103
+tests/test_sglang_pp_unit.py
+  s_c5c6f277b42edb::t_84da19ccf57686 356-435
+.agents/skills/create-pr/SKILL.md
+  s_c5c6f277b42edb::t_84da19ccf57686 56-62
+areal/experimental/openai/finalization.py
+  s_c5c6f277b42edb::t_84da19ccf57686 5,9,13-34,55-166,175-177,184-185,193-195,197-203,207-219,222,226,231-232,235,237-239,241-242,245-250,261-270
+  s_c5c6f277b42edb::t_093922c29a4d85 7
+areal/infra/rpc/guard/data_blueprint.py
+  s_c5c6f277b42edb::t_84da19ccf57686 14-15,22,25,27,29,53-76,181-191,194-195,242-287
+areal/infra/launcher/slurm.py
+  s_c5c6f277b42edb::t_84da19ccf57686 44,483-485,491-493,541-546,632,675
+tests/test_awex_delta_common.py
+  s_c5c6f277b42edb::t_84da19ccf57686 24,28-31,39-44,46-51,53-55,312,315,318,331-334,336,338
+tests/test_sglang_mm_tensor_storage.py
+  s_c5c6f277b42edb::t_84da19ccf57686 9-10,25-38,40,42,64,67,83,87-88,105,108
+packages/areal-cli/src/areal_cli/cli.py
+  s_c5c6f277b42edb::t_84da19ccf57686 1-110
+areal/v2/inference_service/data_proxy/__main__.py
+  s_c5c6f277b42edb::t_84da19ccf57686 17,81,148-150
+areal/infra/utils/http.py
+  s_c5c6f277b42edb::t_84da19ccf57686 18-20,92,155-182,195,225-227,233,235,237
+areal/infra/scheduler/local.py
+  s_c5c6f277b42edb::t_84da19ccf57686 796-798,800
+tests/test_gsm8k_rl_dataset.py
+  s_c5c6f277b42edb::t_84da19ccf57686 1-31
+tests/test_ppo_gae.py
+  s_c5c6f277b42edb::t_84da19ccf57686 608-640
+areal/infra/rpc/node_shared_vision.py
+  s_c5c6f277b42edb::t_84da19ccf57686 19-20,208
+docs/zh/customization/advantage.md
+  s_c5c6f277b42edb::t_84da19ccf57686 65-68,78-79
+examples/arena/rl/qwen38_27b/qwen27_actor_worker.py
+  s_c5c6f277b42edb::t_093922c29a4d85 36
+  s_c5c6f277b42edb::t_84da19ccf57686 1,37-38,44
+areal/trainer/ppo/stats.py
+  s_c5c6f277b42edb::t_9d7db946fd5bbb 6,12,16-59
+areal/utils/dataloader.py
+  s_c5c6f277b42edb::t_fb617e416bcc9d 4,14-38,45,66-75
+areal/utils/rollout_metrics.py
+  s_c5c6f277b42edb::t_71ba88cf6de7c1 31-41,89-91,102
+examples/arena/__init__.py
+  s_c5c6f277b42edb::t_19a0144fb93340 2,4-6
+examples/arena/arena_flash_v3.yaml
+  s_c5c6f277b42edb::t_a7f48041b95bc0 2
+examples/arena/arena_grpo.yaml
+  s_c5c6f277b42edb::t_46e5eb6291f5cd 17
+examples/arena/arena_stream.py
+  s_c5c6f277b42edb::t_f84632c93dd1c7 8-14,48-70
+examples/arena/arena_stream_dataloader.py
+  s_c5c6f277b42edb::t_c59ddc7c40fddc 92,119
+examples/arena/submit_arena.sh
+  s_c5c6f277b42edb::t_a84e4249956285 104,108
+examples/arena/submit_arena_flash_v3.sh
+  s_c5c6f277b42edb::t_d5aad18a98744e 17
+examples/arena/tests/test_arena_backend.py
+  s_c5c6f277b42edb::t_5a5716bc52a555 1-142
+examples/arena/tests/test_arena_harness_priority.py
+  s_c5c6f277b42edb::t_346e755ea607bb 109,112-113,129,148,150-155,157-161,183,185-189,191
+examples/arena/tests/test_arena_stream_dataloader.py
+  s_c5c6f277b42edb::t_e70ddf0445c40f 33,35,37,40-41,43,49-56,61-62,64-66,69,72-75,81-82,86,88,94,96,98,111,113-115,117,127-131,134,139-141,147-151,156,158,161,213-214
+examples/arena/tests/test_qwen_flash_next_vision.py
+  s_c5c6f277b42edb::t_63f051494cb9ea 21
+examples/arena/tests/test_stream_training_metrics.py
+  s_c5c6f277b42edb::t_593b2455b6072d 11,17,20,37,75,82,88,112,128,210,212,220,265
+examples/arena/tests/test_swe_arena_stream_dispatch.py
+  s_c5c6f277b42edb::t_c3ecf07b35dbf6 9,30-33,46-53,121,125-127,129,191,194,197-200
+examples/arena/train_arena_rl.py
+  s_c5c6f277b42edb::t_14a356fdfd946a 2,29,130,195,222,234
+examples/arena/utils.py
+  s_c5c6f277b42edb::t_8ee17a86ef9a88 145-151,208-214,225
+examples/swe/filter_function.py
+  s_c5c6f277b42edb::t_f9ccd9a20225cb 108,139-145
+examples/swe/utils.py
+  s_c5c6f277b42edb::t_38f18405a68e82 30-33
+tests/test_filter_function.py
+  s_c5c6f277b42edb::t_ef1de3f17b5181 182,186-187
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.8.1",
+  "base_commit_sha": "4fe6aa0c68288101fea7fde5a3fcfcbf6082611e",
+  "prompts": {},
+  "sessions": {
+    "s_c5c6f277b42edb": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2a219-603d-79f3-aa0b-3912543a2c68",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "sitabulaixizawaluduo <ljl2020110773@gmail.com>"
+    }
+  },
+  "trace_turns": {
+    "t_093922c29a4d85": 1,
+    "t_84da19ccf57686": 1
+  }
+}

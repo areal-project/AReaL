@@ -1,0 +1,22 @@
+areal/engine/awex/adapters/sglang_adapter.py
+  h_0f206e897c097a 757,776-778,781-783
+areal/engine/awex/qwen3_5_fp8.py
+  h_0f206e897c097a 18,21-22,47-54,57-88,91,101-104,126,131-162,169,194-230,236-237,239-240,246-249,256-262,264,288-291,293,295-296,335-379,381-383,385,388,420-424,426-432,434,442-443,445-447,450-455,461-464,466,468-471,502,505-508,511-518,527,530-542,544,555-561,578-585,594,614,651,657,660-675,677-701,704-705,721-723
+areal/engine/megatron_engine.py
+  h_0f206e897c097a 2872-2888,4030-4041,4138
+areal/tools/prepare_qwen35_fp8.py
+  h_0f206e897c097a 2-6,31-38,41-47,107-109,115-116,126-137,139-144
+tests/test_qwen35_mxfp8.py
+  h_0f206e897c097a 1-327
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.8.1",
+  "base_commit_sha": "513f131910e7bf896bbc4dd6b47fdc5a396ef30b",
+  "prompts": {},
+  "humans": {
+    "h_0f206e897c097a": {
+      "author": "sitabulaixizawaluduo <ljl2020110773@gmail.com>"
+    }
+  }
+}

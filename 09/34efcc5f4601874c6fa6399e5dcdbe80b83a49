@@ -1,0 +1,41 @@
+AGENTS.md
+  s_407ac213a5002b::t_4dff716dfe35df 11-14
+  s_407ac213a5002b::t_16e4fe5c377475 7-10,15
+.agents/skills/review-pr/SKILL.md
+  s_407ac213a5002b::t_16e4fe5c377475 61-64
+.agents/skills/review-pr/references/review-pr-templates.md
+  s_407ac213a5002b::t_4dff716dfe35df 34-37,39-41
+  s_407ac213a5002b::t_f870032ed26fef 12-13
+  s_407ac213a5002b::t_16e4fe5c377475 32-33,38,42
+.agents/references/local-review.md
+  s_407ac213a5002b::t_4dff716dfe35df 14-15
+  s_407ac213a5002b::t_16e4fe5c377475 16
+.agents/rules/code-style.md
+  s_407ac213a5002b::t_4dff716dfe35df 13-20
+  s_407ac213a5002b::t_16e4fe5c377475 11,21-25
+.agents/skills/verify-change/SKILL.md
+  s_407ac213a5002b::t_16e4fe5c377475 16
+  s_407ac213a5002b::t_7c2919051b9be4 12-15
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.8.3",
+  "base_commit_sha": "0934efcc5f4601874c6fa6399e5dcdbe80b83a49",
+  "prompts": {},
+  "sessions": {
+    "s_407ac213a5002b": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2a39c-69d0-7e71-8a5f-5c5b2fe47ffa",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "Xujie Shen <shenxujie.sxj@antgroup.com>"
+    }
+  },
+  "trace_turns": {
+    "t_16e4fe5c377475": 26,
+    "t_4dff716dfe35df": 26,
+    "t_c5aec699878d15": 26,
+    "t_f870032ed26fef": 26
+  }
+}

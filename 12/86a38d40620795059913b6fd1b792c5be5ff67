@@ -1,0 +1,14 @@
+areal/v2/data_engineering/README.md
+  h_0f206e897c097a 30-32,37-38,48-50,55,57,64-103,109-110,113-114,118-119,133,135,137-138
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.8.1",
+  "base_commit_sha": "1286a38d40620795059913b6fd1b792c5be5ff67",
+  "prompts": {},
+  "humans": {
+    "h_0f206e897c097a": {
+      "author": "sitabulaixizawaluduo <ljl2020110773@gmail.com>"
+    }
+  }
+}

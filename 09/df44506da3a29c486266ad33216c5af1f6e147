@@ -1,0 +1,14 @@
+.github/workflows/install-test.yml
+  h_0f206e897c097a 35-37
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.8.1",
+  "base_commit_sha": "09df44506da3a29c486266ad33216c5af1f6e147",
+  "prompts": {},
+  "humans": {
+    "h_0f206e897c097a": {
+      "author": "sitabulaixizawaluduo <ljl2020110773@gmail.com>"
+    }
+  }
+}

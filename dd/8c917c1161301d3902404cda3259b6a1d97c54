@@ -1,0 +1,19 @@
+tests/test_data_engineering.py
+  s_54de4fd373a2a7::t_acd960aaa8c8ad 4-5,8,10,12-25,27-28,33-196,198-214,216-233,235-287,289-300,302-306,309-329,333-334,337-343,345-355,358-376,378-396,399-411
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.8.1",
+  "base_commit_sha": "dd8c917c1161301d3902404cda3259b6a1d97c54",
+  "prompts": {},
+  "sessions": {
+    "s_54de4fd373a2a7": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a29d3a-9a02-70c0-96f5-c7adbf146bfb",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "sitabulaixizawaluduo <ljl2020110773@gmail.com>"
+    }
+  }
+}

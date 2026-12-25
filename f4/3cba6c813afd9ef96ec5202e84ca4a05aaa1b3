@@ -1,0 +1,20 @@
+areal/dataset/__init__.py
+  s_54de4fd373a2a7::t_e66ceb43525374 89-114
+  s_54de4fd373a2a7::t_2ca55f8851c1c5 88
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.8.1",
+  "base_commit_sha": "f43cba6c813afd9ef96ec5202e84ca4a05aaa1b3",
+  "prompts": {},
+  "sessions": {
+    "s_54de4fd373a2a7": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a29d3a-9a02-70c0-96f5-c7adbf146bfb",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "sitabulaixizawaluduo <ljl2020110773@gmail.com>"
+    }
+  }
+}

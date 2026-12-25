@@ -1,0 +1,20 @@
+areal/v2/data_engineering/artifacts.py
+  h_0f206e897c097a 2,8,12-17,19,25-29,31,41-42,64
+areal/v2/data_engineering/contracts.py
+  h_0f206e897c097a 2,10,67-68,73-80,87-89
+areal/v2/data_engineering/join.py
+  h_0f206e897c097a 1-185
+areal/v2/data_engineering/store.py
+  h_0f206e897c097a 15,25-26,41-42,55-56,60,70-71,75,79
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.8.1",
+  "base_commit_sha": "428bada72e21bbbd62e6fffc0c17a28f7c3d941d",
+  "prompts": {},
+  "humans": {
+    "h_0f206e897c097a": {
+      "author": "sitabulaixizawaluduo <ljl2020110773@gmail.com>"
+    }
+  }
+}
