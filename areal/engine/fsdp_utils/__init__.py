@@ -204,3 +204,37 @@ def get_cosine_schedule_with_warmup(
         return max(min_lr_ratio, x * coef + intercept)
 
     return torch.optim.lr_scheduler.LambdaLR(optimizer, lr_lambda, last_epoch)
+
+
+def get_linear_schedule_with_warmup(
+    optimizer: torch.optim.Optimizer,
+    num_warmup_steps: int,
+    num_training_steps: int,
+    min_lr_ratio: float = 0.0,
+    last_epoch: int = -1,
+):
+    """Linear warmup from 0, then linear decay to ``min_lr_ratio`` of the peak lr.
+
+    Matches ``transformers.get_linear_schedule_with_warmup`` when
+    ``min_lr_ratio`` is 0, and Megatron's linear decay style (which decays to
+    ``min_lr = min_lr_ratio * lr``) otherwise. The learning rate stays at the
+    floor after ``num_training_steps``.
+
+    Args:
+        optimizer: The optimizer for which to schedule the learning rate.
+        num_warmup_steps: The number of steps for the warmup phase.
+        num_training_steps: The total number of training steps.
+        min_lr_ratio: The final lr ratio w.r.t. the maximum, in [0, 1].
+        last_epoch: The index of the last epoch when resuming training.
+    """
+    assert min_lr_ratio >= 0 and min_lr_ratio <= 1.0
+
+    def lr_lambda(current_step):
+        if current_step < num_warmup_steps:
+            return float(current_step) / float(max(1, num_warmup_steps))
+        remaining = float(num_training_steps - current_step) / float(
+            max(1, num_training_steps - num_warmup_steps)
+        )
+        return min_lr_ratio + (1.0 - min_lr_ratio) * max(0.0, remaining)
+
+    return torch.optim.lr_scheduler.LambdaLR(optimizer, lr_lambda, last_epoch)
