@@ -80,7 +80,7 @@ def plan_dense_rows(item: MicroBatchItem, *, cp: int, rank: int) -> DenseRows:
     # and scalar outputs, including the masked last position of every row.
     lengths = original.diff()
     indices = torch.arange(ids.numel(), device=cu.device) + torch.repeat_interleave(
-        cu[:-1] - original[:-1], lengths, output_size=ids.numel()
+        cu[: lengths.numel()] - original[:-1], lengths, output_size=ids.numel()
     )
     if cp > 1:
         indices = build_cp_reassemble_indices(cu, cp)[indices]
@@ -146,7 +146,7 @@ class SupervisedRows(NamedTuple):
 
 def plan_supervised_rows(
     item: MicroBatchItem, *, tp: int, cp: int, rank: int
-) -> SupervisedRows:
+) -> SupervisedRows | None:
     """Plan all split sizes on CPU. TP is the fastest axis inside TP x CP."""
     padded = item.padded_mb
     cu = padded["cu_seqlens"]
@@ -163,8 +163,11 @@ def plan_supervised_rows(
     padded_positions = padded["loss_mask"].nonzero().flatten()
     unpadded_positions = item.orig_mb["loss_mask"].nonzero().flatten()
     n = padded_positions.numel()
-    if not n or n != unpadded_positions.numel():
-        raise ValueError("Packed SFT requires matching, nonempty supervision")
+    if n != unpadded_positions.numel():
+        raise ValueError("SFT requires matching supervision before and after padding")
+    if not n:
+        # The normal loss callback produces a connected zero for this batch.
+        return None
     if cp > 1:
         cp_major_positions = build_cp_reassemble_indices(cu, cp)[padded_positions]
         cp_major_positions, permutation = cp_major_positions.sort()

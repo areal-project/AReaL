@@ -393,6 +393,11 @@ def build_mbridge(
     config: MegatronEngineConfig,
     packed_sft: bool,
 ) -> Bridge:
+    """Pass the SFT request to the bridge for either source of THD rows.
+
+    The factory keyword ``packed_sft`` refers to the model's token layout.
+    A registered bridge decides whether to provide an adapter.
+    """
     architectures = getattr(hf_config, "architectures", None) or ()
     factory = next(
         (fn for arch, fn in MBRIDGE_FACTORIES.items() if arch in architectures), None

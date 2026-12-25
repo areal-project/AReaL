@@ -183,23 +183,57 @@ processor's size mapping when reproducing a particular preprocessing recipe. Use
 Windowed packing counts batch size in packs. With a fixed budget, the default step count
 is the number of packs divided by batch size, rounded up. The next shuffled pass fills
 the final batch. Set `pack_batches_per_epoch` to override the step count. For global
-packing, use only `packing: true` as the packing option. Omit all packing options for
-ordinary sample batches.
+packing, use only `packing: true` as the packing option.
 
-With full-model blockwise FP8 and TP greater than one, Ling packed SFT prefers 128 rows
-per sequence-parallel rank for the FP8 all-gather. Each pack keeps the required 16-row
-alignment if the extra padding would exceed 2% of its aligned size or the microbatch
-token budget. Only the final masked tail can grow. Pack membership and supervised
-targets stay fixed.
+### Batching by trajectory
 
-For Ling packed SFT, router z-loss excludes the alignment padding in every row. Prompt,
-image and response tokens all contribute. The default reduction uses the number of real
-tokens in the pack across TP and CP. Full activation recomputation reuses that count.
-Selective MoE-only recomputation can require a scalar reduction to recover it. Per-token
-training keeps Megatron's final loss normalization. Expert-bias updates exclude padding.
-The dispatch map and the expert-load metrics still include executed padding.
+To count original conversations in the global batch, remove `packing`,
+`pack_window_size`, `fixed_pack_token_budget` and `pack_batches_per_epoch` from
+`train_dataset.dataset_kwargs`. Setting only `packing: false` leaves windowed packing
+active if the other keys still have values. Keep the same model, input files and worker
+options. The following settings give a global batch of 128 trajectories and a 256
+Ki-token limit per microbatch including alignment padding.
 
-### Packed SFT output projection
+```yaml
+actor:
+  pad_to_maximum: false
+  mb_spec:
+    max_tokens_per_mb: 262144
+train_dataset:
+  batch_size: 128
+  drop_last: false
+  max_length: 262144
+  dataset_kwargs:
+    supervised_lm_head: true
+    # expert_placement: /shared/placement.csv
+```
+
+For a finite JSONL split, the single controller visits every retained row once per
+complete epoch. With 1,302 rows this gives ten full updates and a final update of 22
+rows. Check the learning rate schedule and any step limit after switching batch units.
+The controller balances DP shards by input token count, including prompts. Megatron
+dynamically groups each shard into microbatches and synchronizes the count across DP.
+Each trajectory keeps its own attention, position and label boundaries in THD layout.
+The final batch must still supply enough real microbatches per DP replica for the
+pipeline. MoE training rejects dummy microbatches. SPMD uses a distributed sampler that
+can drop rows when the split size is uneven across replicas.
+
+### SFT alignment and routing
+
+Both batching modes use the same Ling SFT adapter. With full-model blockwise FP8 and TP
+greater than one, Ling SFT prefers 128 rows per sequence-parallel rank for the FP8
+all-gather. Each pack keeps the required 16-row alignment if the extra padding would
+exceed 2% of its aligned size or the microbatch token budget. Only the final masked tail
+can grow. Pack membership and supervised targets stay fixed.
+
+For Ling SFT, router z-loss excludes the alignment padding in every row. Prompt, image
+and response tokens all contribute. The default reduction uses the number of real tokens
+in the pack across TP and CP. Full activation recomputation reuses that count. Selective
+MoE-only recomputation can require a scalar reduction to recover it. Per-token training
+keeps Megatron's final loss normalization. Expert-bias updates exclude padding. The
+dispatch map and the expert-load metrics still include executed padding.
+
+### SFT output projection
 
 The default Ling training path removes alignment tails after computing per-token losses
 and diagnostics. This keeps full-vocabulary tensors out of the per-row backward copies.
@@ -208,23 +242,22 @@ training path gathers log probabilities and the five diagnostics in two collecti
 shares the convolution sequence indices across layers and activation recomputation
 within each microbatch.
 
-For sparse supervision, set `train_dataset.dataset_kwargs.supervised_lm_head: true`
-alongside the existing packing options. The final PP stage selects shifted prediction
-rows, balances them across TP and CP, and applies the native output layer. All real
-tokens still pass through attention, vision fusion and MoE. The loss uses the original
-token counts. Only the selected positions contribute to
-`sft/supervised_vocab_{min,max,mean,norm}_logits`, reduced over the TP vocabulary
-shards. Leave this option disabled for the existing all-token `sft/vocab_*` diagnostics.
-Dense training and evaluation now reduce the same four statistics across TP shards over
-all tokens. Their token population differs from the supervised metrics, and older dense
-runs reported shard-local values. Evaluation uses the full output projection. Both
-training paths preserve entropy gradients through row restoration when
+For sparse supervision, set `train_dataset.dataset_kwargs.supervised_lm_head: true`. The
+final PP stage selects shifted prediction rows, balances them across TP and CP, and
+applies the native output layer. All real tokens still pass through attention, vision
+fusion and MoE. The loss uses the original token counts. Only the selected positions
+contribute to `sft/supervised_vocab_{min,max,mean,norm}_logits`, reduced over the TP
+vocabulary shards. Leave this option disabled for the existing all-token `sft/vocab_*`
+diagnostics. Dense training and evaluation now reduce the same four statistics across TP
+shards over all tokens. Their token population differs from the supervised metrics, and
+older dense runs reported shard-local values. Evaluation uses the full output
+projection. Both training paths preserve entropy gradients through row restoration when
 `actor.megatron.entropy_requires_grad` is true. The built-in SFT loss only logs entropy.
 
-This option requires Ling mbridge packed SFT and sequence parallelism for TP > 1. Keep
-MTP, score centering, tree training and `lm_head_loss_chunk_size` disabled. It is
-independent of the fused logprob kernel. A batch with very dense supervision can cost
-more to redistribute than it saves in projection work.
+This option requires Ling mbridge SFT and sequence parallelism for TP > 1. Keep MTP,
+score centering, tree training and `lm_head_loss_chunk_size` disabled. It is independent
+of the fused logprob kernel. A batch with very dense supervision can cost more to
+redistribute than it saves in projection work.
 
 ### Reusing packed projection in a bridge
 
@@ -238,22 +271,23 @@ positions before microbatch splitting. Return a batch with `[B, S, 3]` position 
 multimodal mRoPE or return `None` to use the default position handling.
 
 For model-owned THD with zigzag context parallelism, create a `PackedSFTAdapter` per
-worker when packed SFT is enabled. Its forward plan holds model inputs and the output
-projection for one microbatch. Dense and supervised projections share the label and
-restoration logic. When the adapter supplies an `image_planner`, the loader reads local
-pixels and the base adapter forwards `packed_image_plan` to the model, including on
-ranks with no local pixels. The Ling adapter extends this plan with router padding and
-packed RoPE. It also controls vision sharding, optional expert placement, blockwise FP8
-alignment and KDA tuning.
+worker for SFT. The bridge factory's `packed_sft` flag refers to the THD execution
+layout for both ordinary and prepacked data. Its forward plan holds model inputs and the
+output projection for one microbatch. Dense and supervised projections share the label
+and restoration logic. When the adapter supplies an `image_planner`, the loader reads
+local pixels and the base adapter forwards `packed_image_plan` to the model, including
+on ranks with no local pixels. The Ling adapter extends this plan with router padding
+and packed RoPE. It also controls vision sharding, optional expert placement, blockwise
+FP8 alignment and KDA tuning.
 
 A bridge can provide `checkpoint_metadata(parallel)` to save replicated metadata and
 check it before any rank loads model or optimizer tensors. Ling also checks native runs
 with no placement file so they reject checkpoints stored in a different expert order.
 
-### Packed SFT tuning
+### SFT tuning
 
-The following settings are independent. Keep the other fields of the existing packed
-recipe, including its checkpoint, data and packing budget. For a controlled comparison,
+The following settings are independent. Keep the other fields of the existing recipe,
+including its checkpoint, data and microbatch budget. For a controlled comparison,
 change one setting at a time. Compare steady-state tokens/s, step time, peak memory and
 loss on identical packs. FP8 and distributed reduction order can change rounding.
 
@@ -273,18 +307,18 @@ increase workspace memory. MoE permutation fusion needs the Transformer Engine
 permutation and chunk-sort kernels supported by the installed Megatron Core. Verify
 these settings on the training GPU before combining them with expert placement.
 
-### Packed Ling cold start and recomputation
+### Ling SFT cold start and recomputation
 
-These are opt-in worker settings for the packed Ling mbridge SFT path. Merge the
-following keys into the existing `actor.scheduling_spec[0].env_vars`. Keep the other
-worker settings. Each worker reads these options once before model construction and logs
-the resolved settings under `Packed Ling SFT`. The FLA adapters are active during warmup
-and each synchronous training schedule. They restore the original kernels on exit and
-reuse the same tuner across steps in that worker. Concurrent packed Ling schedules in
-one Python process are rejected if any of them needs a module-level FLA patch. Use
-separate worker processes in that case. The guard only covers schedules that enter the
-adapter's context. Other code in the same process can see the patched FLA globals. No
-persistent or cross-job kernel cache is required.
+These are opt-in worker settings for Ling mbridge SFT. Merge the following keys into the
+existing `actor.scheduling_spec[0].env_vars`. Keep the other worker settings. Each
+worker reads these options once before model construction and logs the resolved settings
+under `Ling SFT`. The FLA adapters are active during warmup and each synchronous
+training schedule. They restore the original kernels on exit and reuse the same tuner
+across steps in that worker. Concurrent packed Ling schedules in one Python process are
+rejected if any of them needs a module-level FLA patch. Use separate worker processes in
+that case. The guard only covers schedules that enter the adapter's context. Other code
+in the same process can see the patched FLA globals. No persistent or cross-job kernel
+cache is required.
 
 ```yaml
 AREAL_LING_L2NORM_REUSE: "1"
@@ -345,11 +379,11 @@ Omitting it keeps native dispatch. The controller reads the file once at initial
 In SPMD mode, rank 0 reads it and broadcasts the snapshot or the read error over the
 actor CPU group.
 
-This path requires grouped experts in packed Ling mbridge SFT without MTP or tree
-training. Grouped Top-K, router bias, z-loss, W&B tables and HF keys retain logical
-expert IDs. Only dispatch and local expert ownership change. Extra indexing can outweigh
-the benefit of reduced imbalance. The per-expert W&B metric still measures individual
-experts, so aggregate counts by the proposed EP slots to assess rank balance.
+This path requires grouped experts in Ling mbridge SFT without MTP or tree training.
+Grouped Top-K, router bias, z-loss, W&B tables and HF keys retain logical expert IDs.
+Only dispatch and local expert ownership change. Extra indexing can outweigh the benefit
+of reduced imbalance. The per-expert W&B metric still measures individual experts, so
+aggregate counts by the proposed EP slots to assess rank balance.
 
 DCP stores physical expert and optimizer shards together with the placement. Resume with
 the same layout and TP, CP, PP, EP and expert TP sizes. Rank 0 checks the shared
@@ -358,19 +392,20 @@ the accompanying `convert_ling32_dcp_to_hf.py` for offline export. Older tools t
 ignore the placement can silently mislabel experts. To start a new run with a different
 layout, use logical HF weights and a fresh optimizer.
 
-### Packed vision
+### SFT vision
 
-For packed image SFT, the first pipeline stage assigns each whole image to one rank in
-the TP × CP group. Each rank reads its own patches from Arrow. A differentiable
+For image SFT, the first pipeline stage assigns each whole image to one rank in the TP ×
+CP group. Prepacked batches read local patches directly from Arrow. Ordinary batches
+assemble images on CPU and select local patches before device transfer. A differentiable
 all-to-all sends each projected vector to its token position, including images that
 cross CP or SP boundaries. Repeated image references and activation recomputation still
 run separately. Megatron sums trainable vision and projector gradients across TP once
-per step. Text-only datasets skip this extra reduction.
+per step. A prepacked split known to contain only text skips this extra reduction.
 
 This path runs automatically with native Megatron DDP, sequence parallelism when TP
 exceeds one, and gradient reduction and parameter gathering overlap disabled. Look for
 `Sharding packed Ling images` in the worker log. Other layouts use replicated vision
-features within TP. Video and unpacked inputs retain the full-row path.
+features within TP. Video inputs retain the full-row path.
 
 A rank can receive a final microbatch with no images. If either visual module is
 trainable, the worker disables parameter gathering overlap before constructing native

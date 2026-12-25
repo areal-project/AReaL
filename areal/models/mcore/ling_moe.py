@@ -31,7 +31,8 @@ def prepare_ling_padding(item: MicroBatchItem, *, sequence_parallel: bool) -> No
     # Each row has its own alignment tail. Images and unsupervised prompt
     # tokens count towards z-loss, including legitimate tokens with ID zero.
     mask = torch.ones_like(batch["input_ids"], dtype=torch.bool)
-    for start, length in zip(cu[:-1], original.diff(), strict=True):
+    # pad_to_maximum may append an extra segment. Leave it entirely masked.
+    for start, length in zip(cu[: original.numel() - 1], original.diff(), strict=True):
         mask[start : start + length] = False
     mask = split_packed_seqs_for_context_parallel(mask, cu)
     if sequence_parallel:

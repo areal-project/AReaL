@@ -149,7 +149,11 @@ from areal.models.mcore.model_layout import (
     ModelLayout,
     resolve_model_layout,
 )
-from areal.models.mcore.packed_sft import PackedSFTAdapter, configure_packed_sft
+from areal.models.mcore.packed_sft import (
+    PackedSFTAdapter,
+    configure_packed_sft,
+    use_sft_adapter,
+)
 from areal.models.mcore.registry import (
     build_mbridge,
     checkpoint_metadata_for,
@@ -624,7 +628,11 @@ class MegatronEngine(TrainEngine):
         with patch_bridge_for_tree_training(
             self.enable_tree_training and self.bridge_type == "mbridge"
         ):
-            self.bridge = self._build_hf_mcore_bridge()
+            self.bridge = self._build_hf_mcore_bridge(
+                sft=use_sft_adapter(
+                    ft_spec, self.config, tree_training=self.enable_tree_training
+                )
+            )
 
             self.hf_config, self.tf_config = make_hf_and_mcore_config(
                 self.config.path,
@@ -978,7 +986,7 @@ class MegatronEngine(TrainEngine):
                     glu_fc1_names.add(_normalize_glu_param_name(full_name))
         return glu_fc1_names
 
-    def _build_hf_mcore_bridge(self):
+    def _build_hf_mcore_bridge(self, *, sft: bool = False):
         if self.bridge_type == "mbridge":
             hf_config = PretrainedConfig.from_pretrained(
                 self.config.path, trust_remote_code=True
@@ -987,7 +995,7 @@ class MegatronEngine(TrainEngine):
                 hf_config,
                 path=self.config.path,
                 config=self.mcore_config,
-                packed_sft=bool(getattr(self, "_packed_sft_files", ())),
+                packed_sft=sft,
             )
             self.bridge.dtype = self.dtype
             if self.mcore_config.disable_parameter_transpose_cache:
@@ -2047,13 +2055,13 @@ class MegatronEngine(TrainEngine):
 
         def forward_step(batch_iter, model):
             source_mb: MicroBatchItem = next(batch_iter)
+            adapter = getattr(self, "_packed_sft_adapter", None)
             forward_plan = None
             if "sft_pack_indices" in source_mb.padded_mb:
                 from areal.dataset.packed_sft import load_pack_vision
 
                 padded = dict(source_mb.padded_mb)
                 data_rows = padded.pop("sft_pack_indices")
-                adapter = self._packed_sft_adapter
                 padded.update(
                     load_pack_vision(
                         self._packed_sft_files,
@@ -2065,29 +2073,26 @@ class MegatronEngine(TrainEngine):
                     )
                 )
                 source_mb = source_mb._replace(padded_mb=padded)
-                if adapter is not None:
-                    forward_plan = tensor_container_to(
-                        adapter.plan_forward(
-                            source_mb,
-                            training=not forward_only,
-                            gather_cp_output=gather_cp_output,
-                        ),
-                        self.device,
-                        non_blocking=True,
-                    )
-            # Keep MicroBatchList CPU-only. The returned accelerator dictionaries
-            # are owned solely by this forward step and cannot accumulate in the
-            # source list as the schedule consumes more microbatches.
-            mb_input = (
-                prepare_vision_microbatch(source_mb)
-                if self.is_vision_model
+            elif (
+                self.is_vision_model
                 and not self.enable_tree_training
                 and has_multi_modal_tensors(source_mb.padded_mb)
-                else source_mb
-            ).to(
-                self.device,
-                non_blocking=True,
-            )
+            ):
+                source_mb = prepare_vision_microbatch(source_mb)
+            elif adapter is not None:
+                # Plans consume CPU metadata. Keep the schedule's source reusable.
+                source_mb = source_mb._replace(padded_mb=dict(source_mb.padded_mb))
+            if adapter is not None:
+                forward_plan = tensor_container_to(
+                    adapter.plan_forward(
+                        source_mb,
+                        training=not forward_only,
+                        gather_cp_output=gather_cp_output,
+                    ),
+                    self.device,
+                    non_blocking=True,
+                )
+            mb_input = source_mb.to(self.device, non_blocking=True)
             model_vp_stage = self._model_vp_stage(model)
 
             cu_seqlens = mb_input.padded_mb.get("cu_seqlens", None)
@@ -4083,6 +4088,27 @@ class MegatronEngine(TrainEngine):
         *,
         allow_transport_padding: bool = False,
     ) -> MicroBatchList:
+        tp_size = self.parallel_strategy.tensor_parallel_size
+        cp_size = self.parallel_strategy.context_parallel_size
+        shards = tp_size * cp_size
+        adapter = getattr(self, "_packed_sft_adapter", None)
+        # TE validates SP-local rows before all-gather. Blockwise wgrad
+        # requires at least 16 rows per shard, independent of how rows were
+        # batched. A bridge may prefer a larger block if the tail fits.
+        blockwise = (
+            self.enable_fp8
+            and self.fp8_config.recipe == "blockwise"
+            and not self.fp8_config.only_routed_experts_fp8
+        )
+        preferred_pack_align_to = None
+        if (
+            blockwise
+            and tp_size > 1
+            and adapter is not None
+            and adapter.preferred_fp8_rows_per_shard is not None
+            and self.tf_config.sequence_parallel
+        ):
+            preferred_pack_align_to = adapter.preferred_fp8_rows_per_shard * shards
         if "sft_pack_indices" in input_:
             from areal.dataset.packed_sft import packed_sft_microbatches
 
@@ -4093,39 +4119,14 @@ class MegatronEngine(TrainEngine):
                 raise ValueError(
                     "Packed SFT requires model-owned THD without pad_to_maximum"
                 )
-            alignment = math.lcm(
-                16,
-                2
-                * self.parallel_strategy.context_parallel_size
-                * self.parallel_strategy.tensor_parallel_size,
-            )
+            alignment = math.lcm(16, 2 * shards)
             batches, groups = packed_sft_microbatches(
                 input_,
                 self._packed_sft_files,
                 self.config.mb_spec,
                 alignment,
             )
-            pack_alignment = alignment
-            preferred_pack_alignment = None
-            if (
-                self.enable_fp8
-                and self.fp8_config.recipe == "blockwise"
-                and not self.fp8_config.only_routed_experts_fp8
-            ):
-                tp = self.parallel_strategy.tensor_parallel_size
-                shards = tp * self.parallel_strategy.context_parallel_size
-                pack_alignment = 16 * shards
-                preferred_rows = (
-                    self._packed_sft_adapter.preferred_fp8_rows_per_shard
-                    if self._packed_sft_adapter is not None
-                    else None
-                )
-                if (
-                    preferred_rows is not None
-                    and tp > 1
-                    and self.tf_config.sequence_parallel
-                ):
-                    preferred_pack_alignment = preferred_rows * shards
+            pack_alignment = 16 * shards if blockwise else alignment
             if self.config.mb_spec.max_tokens_per_mb % pack_alignment:
                 raise ValueError(
                     f"Packed SFT token budget must be divisible by {pack_alignment}"
@@ -4136,20 +4137,15 @@ class MegatronEngine(TrainEngine):
                 False,
                 alignment,
                 pack_align_to=pack_alignment,
-                preferred_pack_align_to=preferred_pack_alignment,
+                preferred_pack_align_to=preferred_pack_align_to,
             )
             for batch, rows in zip(batches.padded_mbs, groups, strict=True):
                 batch["sft_pack_indices"] = rows
-            if self._packed_sft_adapter is not None:
-                self._packed_sft_adapter.prepare_padding(
-                    batches, self.tf_config.sequence_parallel
-                )
+            if adapter is not None:
+                adapter.prepare_padding(batches, self.tf_config.sequence_parallel)
             return batches
         assert "attention_mask" in input_ and "input_ids" in input_
-        # Parallel sizes
         pp_size = self.parallel_strategy.pipeline_parallel_size
-        cp_size = self.parallel_strategy.context_parallel_size
-        tp_size = self.parallel_strategy.tensor_parallel_size
         if self.enable_tree_training:
             assert cp_size == 1, (
                 "Context parallelism is not supported in tree training."
@@ -4234,38 +4230,35 @@ class MegatronEngine(TrainEngine):
         # Account for the per-sequence padding required by context/sequence
         # parallelism while allocating micro-batches. Otherwise a group that is
         # within max_tokens_per_mb before alignment can exceed it in the forward.
-        align_to_multiple_of = tp_size * cp_size * 2 if cp_size > 1 else tp_size
+        align_to_multiple_of = 2 * shards if cp_size > 1 else tp_size
         pack_align_to = None
-        if self.enable_fp8:
-            fp8_alignment = DEFAULT_VECTORIZED_ALIGNMENT_BYTES
+        if (
+            blockwise
+            and self.sequence_packing_mode == SequencePackingMode.MODEL_THD
+            and not self.config.pad_to_maximum
+        ):
+            limit = mb_spec.max_tokens_per_mb
+            pack_align_to = 16 * shards
+            # Preserve the existing fixed block policy for other bridges.
             if (
-                self.fp8_config.recipe == "blockwise"
-                and not self.fp8_config.only_routed_experts_fp8
+                adapter is None
+                and tp_size > 1
+                and (limit is None or limit % (128 * shards) == 0)
             ):
-                # TE validates local SP rows before all-gather. Blockwise wgrad
-                # also needs 16-row alignment after CP partitioning.
-                fp8_alignment = 16 * tp_size * cp_size
-                if (
-                    self.sequence_packing_mode == SequencePackingMode.MODEL_THD
-                    and not self.config.pad_to_maximum
-                ):
-                    limit = mb_spec.max_tokens_per_mb
-                    # Prefer whole 128-row SP quantization blocks when this
-                    # does not lower the configured microbatch capacity.
-                    block = 128 * tp_size * cp_size
-                    if tp_size > 1 and (limit is None or limit % block == 0):
-                        fp8_alignment = block
-                    pack_align_to = math.lcm(align_to_multiple_of, fp8_alignment)
-                    if limit is not None:
-                        budget = limit - limit % pack_align_to
-                        if not budget:
-                            raise ValueError(
-                                f"max_tokens_per_mb={limit} is smaller than the "
-                                f"FP8 pack alignment {pack_align_to}"
-                            )
-                        mb_spec = MicroBatchSpec.new(mb_spec, max_tokens_per_mb=budget)
-            if pack_align_to is None:
-                align_to_multiple_of = math.lcm(align_to_multiple_of, fp8_alignment)
+                pack_align_to = 128 * shards
+            if limit is not None:
+                budget = limit - limit % pack_align_to
+                if not budget:
+                    raise ValueError(
+                        f"max_tokens_per_mb={limit} is smaller than the "
+                        f"FP8 pack alignment {pack_align_to}"
+                    )
+                mb_spec = MicroBatchSpec.new(mb_spec, max_tokens_per_mb=budget)
+        elif self.enable_fp8:
+            fp8_alignment = (
+                16 * shards if blockwise else DEFAULT_VECTORIZED_ALIGNMENT_BYTES
+            )
+            align_to_multiple_of = math.lcm(align_to_multiple_of, fp8_alignment)
         mb_list = split_padded_tensor_dict_into_mb_list(
             input_,
             mb_spec,
@@ -4287,7 +4280,10 @@ class MegatronEngine(TrainEngine):
             pad_to_maximum=self.config.pad_to_maximum,
             seq_align_to=align_to_multiple_of,
             pack_align_to=pack_align_to,
+            preferred_pack_align_to=preferred_pack_align_to,
         )
+        if adapter is not None:
+            adapter.prepare_padding(mb_list, self.tf_config.sequence_parallel)
         self.logger.info(
             f"#microbatch: {len(mb_list.group_lens)}, microbatch #tokens: {mb_list.group_lens}, "
             f"aligned to: {mb_list.align_to_lengths}, padded to: {mb_list.padded_to_lengths}, "

@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -15,6 +16,59 @@ from areal.utils.data import (
     collate_samples_to_list,
     concat_batch,
 )
+
+
+@pytest.mark.parametrize("controller", [True, False])
+def test_ordinary_sft_counts_trajectories_with_model_options(
+    tmp_path, monkeypatch, controller
+):
+    from areal.trainer import sft_trainer as trainer
+
+    csv = tmp_path / "placement.csv"
+    csv.write_text("placement snapshot")
+    config = Mock(
+        actor=SimpleNamespace(backend="megatron:d1"),
+        total_train_epochs=5,
+        valid_dataset=None,
+        train_dataset=SimpleNamespace(
+            batch_size=4,
+            num_workers=0,
+            shuffle=False,
+            drop_last=False,
+            dataset_kwargs=dict(supervised_lm_head=True, expert_placement=str(csv)),
+        ),
+    )
+    actor = Mock(data_parallel_rank=0, data_parallel_world_size=1)
+    monkeypatch.setattr(trainer, "is_single_controller", lambda: controller)
+    monkeypatch.setattr(trainer.logging, "setup_file_logging", Mock())
+    monkeypatch.setattr(trainer.seeding, "set_random_seed", Mock())
+    monkeypatch.setattr(
+        trainer, "load_hf_processor_and_tokenizer", lambda _: (None, None)
+    )
+    monkeypatch.setattr(trainer.SFTTrainer, "_init_scheduler", Mock())
+    monkeypatch.setattr(trainer.SFTTrainer, "_create_actor", lambda *_: actor)
+    monkeypatch.setattr(trainer.SFTTrainer, "_config_perf_tracer", Mock())
+    for name in ("Evaluator", "Saver", "RecoverHandler", "StatsLogger"):
+        monkeypatch.setattr(trainer, name, Mock())
+    monkeypatch.setattr(trainer.dist, "get_rank", lambda group: 0)
+    monkeypatch.setattr(trainer.dist, "get_global_rank", lambda group, rank: 0)
+    broadcast = Mock()
+    monkeypatch.setattr(trainer.dist, "broadcast_object_list", broadcast)
+    # No Arrow backing or prepacking. The last two samples form a short batch.
+    dataset = [dict(input_ids=[i, i + 1], loss_mask=[0, 1]) for i in range(10)]
+    run = trainer.SFTTrainer(config, dataset)
+    spec = actor.initialize.call_args.kwargs["ft_spec"]
+    assert spec.is_sft and not spec.packed_sft_files and spec.supervised_lm_head
+    assert spec.expert_placement_csv == csv.read_text()
+    assert broadcast.call_count == int(not controller)
+    assert spec.steps_per_epoch == 3 and spec.total_train_steps == 15
+    assert run._packed_dataset is None
+    for _ in range(2):
+        batches = list(run.train_dataloader)
+        assert list(map(len, batches)) == [4, 4, 2]
+        assert [int(x["input_ids"][0, 0]) for b in batches for x in b] == list(
+            range(10)
+        )
 
 
 def test_full_batches_keep_each_row_once(tmp_path):

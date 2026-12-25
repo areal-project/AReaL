@@ -2,6 +2,7 @@
 """Exercise the packed loss through the Megatron forward-step callback."""
 
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -29,8 +30,9 @@ def _pack():
 @pytest.mark.parametrize("supervised", [False, True])
 @pytest.mark.parametrize("entropy_grad", [False, True])
 @pytest.mark.parametrize("ling", [True, False])
+@pytest.mark.parametrize("prepacked", [False, True])
 def test_packed_sft_scalar_unpad_preserves_loss_and_vocab_stats(
-    monkeypatch, supervised, entropy_grad, ling
+    monkeypatch, supervised, entropy_grad, ling, prepacked
 ):
     pytest.importorskip("mbridge")
     from areal.api.cli_args import MegatronEngineConfig
@@ -42,6 +44,10 @@ def test_packed_sft_scalar_unpad_preserves_loss_and_vocab_stats(
     batches = _pack()
     item = next(iter(batches))
     padded = item.padded_mb
+    if not prepacked:
+        del padded["sft_pack_indices"]
+        padded["mm_token_type_ids"] = torch.zeros_like(padded["input_ids"])
+    monkeypatch.setenv("AREAL_LING_PACKED_ROPE", "1")
     inputs = item.orig_mb
     mask = inputs["loss_mask"]
     positions = torch.tensor([0, 1, 2, 4, 5, 6, 7, 8, 12, 13, 14, 15])
@@ -87,11 +93,19 @@ def test_packed_sft_scalar_unpad_preserves_loss_and_vocab_stats(
     monkeypatch.setattr(mod.mpu, "get_tensor_model_parallel_world_size", lambda: 1)
     monkeypatch.setattr(mod.mpu, "is_pipeline_last_stage", lambda **kw: True)
     monkeypatch.setattr(mod.mpu, "is_pipeline_first_stage", lambda **kw: False)
-    monkeypatch.setattr(packed_sft, "load_pack_vision", lambda *a, **kw: {})
+
+    def load_vision(*a, **kw):
+        assert prepacked
+        return {}
+
+    monkeypatch.setattr(packed_sft, "load_pack_vision", load_vision)
     monkeypatch.setattr(mod.mpu, "get_tensor_model_parallel_rank", lambda: 0)
     monkeypatch.setattr(mod.mpu, "get_tensor_and_context_parallel_rank", lambda: 0)
 
     def model(**kw):
+        if ling:
+            assert kw["input_ids"].ndim == 1 and kw["flat_packed_positions"]
+            assert "mm_token_type_ids" not in kw
         if not supervised:
             assert "output_processor" not in kw
             return logits.unsqueeze(0)
@@ -168,8 +182,93 @@ def test_packed_sft_scalar_unpad_preserves_loss_and_vocab_stats(
             out, inp, loss_fn, lambda b: b["loss_mask"].sum(), mask.sum()
         ),
     )
-    assert padded["sft_pack_indices"] == [0, 1, 2]
+    if prepacked:
+        assert padded["sft_pack_indices"] == [0, 1, 2]
+    else:
+        assert "mm_token_type_ids" in padded
     torch.testing.assert_close(logits.grad, reference.grad, rtol=1e-5, atol=1e-7)
+
+
+@pytest.mark.parametrize("pad_to_maximum", [False, True])
+def test_ordinary_sft_plans_aligned_rows_and_keeps_boundaries(
+    monkeypatch, pad_to_maximum
+):
+    pytest.importorskip("mbridge")
+    from areal.api import MegatronParallelStrategy
+    from areal.api.cli_args import MicroBatchSpec, TrainEngineConfig
+    from areal.engine import megatron_engine as mod
+    from areal.models.mcore.ling_sft import LingPackedSFT
+    from areal.models.mcore.packed_sft_head import plan_dense_rows
+    from areal.trainer.sft.lm_engine import _align_loss_mask
+    from areal.utils.data import collate_samples_to_list, concat_batch
+
+    monkeypatch.setenv("AREAL_LING_PACKED_ROPE", "1")
+    monkeypatch.setattr(mod.mpu, "get_data_parallel_group", lambda: None)
+    monkeypatch.setattr(mod.mpu, "get_context_parallel_world_size", lambda: 1)
+    monkeypatch.setattr(mod.mpu, "get_context_parallel_rank", lambda: 0)
+    monkeypatch.setattr(mod.mpu, "get_tensor_model_parallel_world_size", lambda: 2)
+    monkeypatch.setattr(mod.mpu, "get_tensor_model_parallel_rank", lambda: 0)
+    monkeypatch.setattr(mod.mpu, "get_tensor_and_context_parallel_rank", lambda: 0)
+    monkeypatch.setattr(mod.mpu, "is_pipeline_last_stage", lambda: True)
+    engine = mod.MegatronEngine(
+        TrainEngineConfig(
+            path="example",
+            mb_spec=MicroBatchSpec(max_tokens_per_mb=4352),
+            pad_to_maximum=pad_to_maximum,
+        )
+    )
+    engine.logger = Mock()
+    engine.parallel_strategy = MegatronParallelStrategy(tensor_parallel_size=2)
+    engine.is_vision_model = True
+    engine.sequence_packing_mode = mod.SequencePackingMode.MODEL_THD
+    engine.tf_config = SimpleNamespace(sequence_parallel=True)
+    engine.enable_fp8 = True
+    engine.fp8_config = SimpleNamespace(
+        recipe="blockwise", only_routed_experts_fp8=False
+    )
+    adapter = engine._packed_sft_adapter = LingPackedSFT()
+    adapter.supervised_only = True
+    # The longest row has an active first token. Neither row may wrap around.
+    rows = [
+        dict(
+            input_ids=torch.arange(n),
+            loss_mask=[1] + [0] * (n - 2) + [1],
+            multi_modal_input=[],
+            mm_token_type_ids=torch.zeros(n, dtype=torch.long),
+        )
+        for n in (2015, 2031)
+    ]
+    data, _ = concat_batch(collate_samples_to_list(rows))
+    _align_loss_mask(data)
+    assert data["input_token_loss_mask"][:, 0].all()
+    assert data["loss_mask"].sum() == 2
+    batches = engine._prepare_mb_list(data, allow_transport_padding=True)
+    # 4046 real tokens, 4064 mandatory, 4096 preferred (less than 2% extra).
+    assert batches.padded_to_lengths == [4352 if pad_to_maximum else 4096]
+    item = next(iter(batches))
+    orig = item.orig_mb
+    assert not orig["loss_mask"][orig["cu_seqlens"][1:] - 1].any()
+    dense = plan_dense_rows(item, cp=1, rank=0)
+    assert torch.equal(item.padded_mb["input_ids"][dense.indices], orig["input_ids"])
+
+    def plan(training=True):
+        return adapter.plan_forward(
+            item._replace(padded_mb=dict(item.padded_mb)),
+            training=training,
+            gather_cp_output=False,
+        )
+
+    forward = plan()
+    assert forward.flat_input_ids
+    assert forward.model_kwargs["pack_nonpad_token_count"] == 4046
+    expected = torch.ones_like(item.padded_mb["input_ids"], dtype=torch.bool)
+    expected[dense.indices] = False
+    assert torch.equal(forward.model_kwargs["padding_mask"][0], expected.chunk(2)[0])
+    assert sorted(forward.projection_plan.labels.tolist()) == [2014, 2030]
+    assert plan(training=False).projection_plan is None
+    orig["loss_mask"].zero_()
+    item.padded_mb["loss_mask"].zero_()
+    assert plan().projection_plan is None
 
 
 def test_supervised_stats_exclude_unprojected_positions(monkeypatch):

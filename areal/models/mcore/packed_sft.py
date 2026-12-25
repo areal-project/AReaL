@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Model-owned packed SFT. Each bridge opts in to its supported operations."""
+"""Model-owned THD for SFT with ordinary or prepacked inputs."""
 
 from __future__ import annotations
 
@@ -28,6 +28,19 @@ if TYPE_CHECKING:
     from areal.utils.data import MicroBatchItem, MicroBatchList
 
 
+def use_sft_adapter(
+    spec: FinetuneSpec, config: TrainEngineConfig, *, tree_training: bool
+) -> bool:
+    """Select SFT actors, including callers that predate the objective flag."""
+    return (
+        (spec.is_sft or bool(spec.packed_sft_files))
+        and not config.is_critic
+        and not tree_training
+        and not config.megatron.enable_mtp
+        and not config.megatron.enable_mtp_training
+    )
+
+
 def configure_packed_sft(
     bridge: object,
     spec: FinetuneSpec,
@@ -41,19 +54,17 @@ def configure_packed_sft(
     """Activate only a bridge's declared packed SFT capabilities."""
     mcore = config.megatron
     adapter = (
-        getattr(bridge, "packed_sft_adapter", None) if spec.packed_sft_files else None
+        getattr(bridge, "packed_sft_adapter", None)
+        if use_sft_adapter(spec, config, tree_training=tree_training)
+        else None
     )
     if adapter is not None and not model_owned_thd:
-        raise ValueError("Packed SFT adapters require model-owned THD")
-    if (spec.expert_placement_csv is not None or spec.supervised_lm_head) and (
-        adapter is None
-        or config.is_critic
-        or tree_training
-        or mcore.enable_mtp
-        or mcore.enable_mtp_training
+        raise ValueError("SFT adapters require model-owned THD")
+    if adapter is None and (
+        spec.expert_placement_csv is not None or spec.supervised_lm_head
     ):
         raise ValueError(
-            "These SFT options require a packed actor adapter and model-owned THD "
+            "These SFT options require an SFT actor adapter and model-owned THD "
             "without MTP or tree training"
         )
     if adapter is not None:
