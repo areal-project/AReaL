@@ -3,19 +3,25 @@
 """Plugin contracts, configuration transport, and logical reward normalization."""
 
 import copy
+import math
 from dataclasses import asdict, replace
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
 import torch
-from omegaconf import OmegaConf
+from hydra.core.global_hydra import GlobalHydra
+from omegaconf import DictConfig, OmegaConf
 
 from areal.api.cli_args import (
     AdvantageConfig,
     AdvantageFunctionConfig,
+    GRPOConfig,
     NormConfig,
     PPOActorConfig,
+    parse_cli_args,
+    to_structured_cfg,
 )
 from areal.infra.rpc.serialization import deserialize_value, serialize_value
 from areal.trainer.ppo.actor import PPOActor
@@ -27,6 +33,9 @@ from areal.trainer.ppo.advantage import (
 )
 from areal.trainer.ppo.advantage_algorithms import token_gae
 from areal.utils.data import RolloutGroup, TrajBatchMeta
+
+EXAMPLES_DIR = Path(__file__).resolve().parents[1] / "examples"
+REINFORCE_BASELINE_CONFIG = EXAMPLES_DIR / "math/gsm8k_reinforce_baseline.yaml"
 
 
 def scale_outcome(inputs, *, scale=2.0, references=None):
@@ -541,3 +550,89 @@ def test_advantage_pipeline_and_mopd_sanitize_nonfinite_masked_logprobs(
     )
     assert torch.isfinite(prepared["logprobs"]).all()
     assert torch.all(prepared["mopd_behavior_logprobs"][:, 3:] == 0.0)
+
+
+def _load_example(path: Path) -> DictConfig:
+    cfg = OmegaConf.load(path)
+    if isinstance(cfg, DictConfig) and "defaults" in cfg:
+        # Resolve inherited actor settings with the same search path as training.
+        try:
+            cfg, _ = parse_cli_args(["--config", str(path)])
+        finally:
+            GlobalHydra.instance().clear()
+    return cfg
+
+
+def test_group_centered_examples_disable_adv_norm(monkeypatch):
+    """Check the effective settings, including recipes inheriting reward_norm."""
+    # The SWE efficiency profile locates its parent via this Hydra search path.
+    monkeypatch.setenv("QWEN_REPO", str(EXAMPLES_DIR.parent))
+    for path in sorted(EXAMPLES_DIR.rglob("*.yaml")):
+        if path == REINFORCE_BASELINE_CONFIG:
+            # REINFORCE++-baseline intentionally whitens advantages after centering.
+            continue
+        cfg = _load_example(path)
+        if OmegaConf.select(cfg, "actor.reward_norm.mean_level") != "group":
+            continue
+        adv_norm = OmegaConf.select(cfg, "actor.adv_norm")
+        if adv_norm is not None:
+            # An empty mapping defaults to batch/batch. Explicit null/null is valid.
+            norm = OmegaConf.merge(OmegaConf.structured(NormConfig), adv_norm)
+            assert norm.mean_level is None and norm.std_level is None, path
+
+
+def test_reinforce_baseline_centers_by_group_then_normalizes_by_batch():
+    """REINFORCE++-baseline uses a group baseline and global normalization."""
+    cfg = _load_example(REINFORCE_BASELINE_CONFIG)
+    actor = OmegaConf.to_object(to_structured_cfg(cfg, GRPOConfig)).actor
+    assert actor.reward_norm is not None
+    assert actor.reward_norm.mean_level == "group"
+    assert not actor.reward_norm.mean_leave1out
+    assert actor.reward_norm.std_level is None
+    assert actor.adv_norm is not None
+    assert actor.adv_norm.mean_level == "batch"
+    assert actor.adv_norm.std_level == "batch"
+
+
+@pytest.mark.parametrize(
+    "recipe, std_level, leave_one_out",
+    [("grpo", "group", False), ("drgrpo", None, False), ("rloo", None, True)],
+)
+def test_gsm8k_null_adv_norm_deserializes_to_none(recipe, std_level, leave_one_out):
+    """Check the actor settings after merging the training configuration schema."""
+    cfg = _load_example(EXAMPLES_DIR / f"math/gsm8k_{recipe}.yaml")
+    assert cfg.actor.adv_norm is None
+    actor = OmegaConf.to_object(to_structured_cfg(cfg, GRPOConfig)).actor
+    assert isinstance(actor, PPOActorConfig)
+    assert actor.adv_norm is None
+    assert actor.reward_norm is not None
+    assert actor.reward_norm.mean_level == "group"
+    assert actor.reward_norm.std_level == std_level
+    assert actor.reward_norm.mean_leave1out is leave_one_out
+    if std_level is None:
+        assert actor.reward_scaling == 1.0
+        assert actor.reward_bias == 0.0
+
+
+@pytest.mark.parametrize("std_level", [None, "group"])
+def test_group_reward_norm_preserves_zero_advantages_with_unequal_lengths(std_level):
+    """Response lengths in one prompt must not shift another prompt's baseline."""
+    data = _batch((1.0, 0.0, 0.0, 0.0))
+    # A short correct and a long wrong response, then two equally wrong responses.
+    data["loss_mask"] = torch.tensor(
+        [
+            [0, 0, 0, 0, 1],
+            [0, 1, 1, 1, 1],
+            [0, 0, 0, 1, 1],
+            [0, 0, 0, 1, 1],
+        ]
+    )
+    norm = NormConfig(mean_level="group", std_level=std_level, group_size=2)
+    actor = _actor(reward_norm=norm, adv_norm=None)
+    result = actor._compute_advantages(data)
+
+    # The sample variance of [1, 0] is 0.5.
+    magnitude = 0.5 if std_level is None else 0.5 / (math.sqrt(0.5) + norm.eps)
+    expected = torch.tensor([magnitude] + [-magnitude] * 4 + [0.0] * 4)
+    active = result["advantages"][result["loss_mask"].bool()]
+    torch.testing.assert_close(active, expected, rtol=1e-6, atol=0)
