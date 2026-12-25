@@ -326,4 +326,10 @@ def create_engine_module(
     _register_compute_route("/rw/train", "train_rw", endpoint_prefix="rw_")
     _register_compute_route("/rw/evaluate", "evaluate_rw", endpoint_prefix="rw_")
 
+    # -- DPO routes --------------------------------------------------------
+
+    _register_compute_route("/dpo/train", "train_dpo", endpoint_prefix="dpo_")
+    _register_compute_route("/dpo/evaluate", "evaluate_dpo", endpoint_prefix="dpo_")
+    _register_compute_route("/dpo/compute_logp", "compute_logp", endpoint_prefix="dpo_")
+
     return bp

@@ -43,15 +43,19 @@ def register_engine_routes(
 
     # -- dispatch helpers --------------------------------------------------
 
-    def _dispatch_compute_route(path: str, *, pad_eval_batch: bool = False):
+    def _dispatch_compute_route(
+        path: str, *, pad_eval_batch: bool = False, default_group_size: int = 1
+    ):
         async def handler(request: Request):
             dispatcher = app.state.dispatcher
             try:
                 body = await request.body()
                 return _raw_json_response(
-                    await dispatcher.dispatch(path, pad_eval_batch=pad_eval_batch).post(
-                        body
-                    )
+                    await dispatcher.dispatch(
+                        path,
+                        pad_eval_batch=pad_eval_batch,
+                        default_group_size=default_group_size,
+                    ).post(body)
                 )
             except Exception as exc:
                 return JSONResponse({"error": str(exc)}, status_code=502)
@@ -161,4 +165,17 @@ def register_engine_routes(
     app.post("/rw/train")(_dispatch_compute_route("/rw/train"))
     app.post("/rw/evaluate")(
         _dispatch_compute_route("/rw/evaluate", pad_eval_batch=True)
+    )
+
+    # -- DPO routes --------------------------------------------------------
+
+    # Consecutive chosen/rejected sequences are an atomic unit on all paths.
+    app.post("/dpo/train")(_dispatch_compute_route("/dpo/train", default_group_size=2))
+    app.post("/dpo/evaluate")(
+        _dispatch_compute_route(
+            "/dpo/evaluate", pad_eval_batch=True, default_group_size=2
+        )
+    )
+    app.post("/dpo/compute_logp")(
+        _dispatch_compute_route("/dpo/compute_logp", default_group_size=2)
     )
