@@ -598,6 +598,7 @@ def packed_context_parallel_forward(
     return_hidden_states: bool = False,
     use_wrapper_packed_seq: bool = False,
     language_model_only: bool = False,
+    bridge_type: str | None = None,
 ):
     if use_model_packed_seq and use_wrapper_packed_seq:
         raise ValueError(
@@ -718,7 +719,13 @@ def packed_context_parallel_forward(
             if key in input_:
                 vlm_kwargs[key] = input_[key]
 
-    if is_vision_model and input_.get("mm_token_type_ids") is not None:
+    # The pinned mbridge VLMs derive positions from placeholders and forward
+    # extra kwargs to language models that do not accept modality IDs.
+    if (
+        is_vision_model
+        and bridge_type != "mbridge"
+        and input_.get("mm_token_type_ids") is not None
+    ):
         token_types = input_["mm_token_type_ids"]
         if token_types.shape != input_["input_ids"].shape:
             raise ValueError("mm_token_type_ids must match input_ids before packing.")
