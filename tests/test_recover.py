@@ -276,11 +276,14 @@ class TestRecoverHandler:
             engine,
             self._step_info(handler),
             *self._dump_dependencies(),
+            tokenizer=Mock(),
+            processor=Mock(),
         )
 
         save_root = Saver.get_save_root("test_exp", "test_trial", str(tmp_path))
         assert checkpoint_pointer.read_latest(save_root).global_step == 3
         meta = engine.save.call_args.args[0]
+        assert meta.tokenizer is None and meta.processor is None
         assert meta.path == checkpoint_pointer.payload_dir(
             checkpoint_pointer.generation_dir(save_root, 3), "default"
         )

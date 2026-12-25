@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import getpass
 import os
+from contextlib import contextmanager
+from tempfile import TemporaryDirectory
 from typing import TYPE_CHECKING
 
 from transformers import PreTrainedTokenizerFast
@@ -15,9 +17,40 @@ from areal.api.cli_args import SaverConfig
 from areal.infra import TrainController
 from areal.utils import timeutil
 from areal.utils.async_checkpoint import AsyncCheckpointManager, AsyncMode
+from areal.utils.environ import is_single_controller
 from areal.utils.logging import getLogger
 
 logger = getLogger("Saver")
+
+
+def _stage_archon_export(engine) -> bool:
+    return (
+        is_single_controller()
+        and getattr(getattr(engine, "train_alloc", None), "backend", None) == "archon"
+    )
+
+
+@contextmanager
+def _hf_export_path(engine, path):
+    """Keep Archon's worker rename private until trainer-owned assets are ready."""
+    if not _stage_archon_export(engine):
+        yield path
+        return
+    parent = os.path.dirname(os.path.abspath(path))
+    os.makedirs(parent, exist_ok=True)
+    with TemporaryDirectory(dir=parent, prefix=".archon-") as staging:
+        pending = os.path.join(staging, "model")
+        yield pending
+        if not os.path.exists(path):
+            os.rename(pending, path)
+            return
+        previous = os.path.join(staging, "previous")
+        os.rename(path, previous)
+        try:
+            os.rename(pending, path)
+        except OSError:
+            os.rename(previous, path)
+            raise
 
 
 class Saver:
@@ -72,12 +105,15 @@ class Saver:
         step: int,
         globalstep: int,
         name: str = "default",
+        *,
+        create: bool = True,
     ):
         path = os.path.join(
             Saver.get_model_save_root(experiment_name, trial_name, fileroot, name),
             f"epoch{epoch}epochstep{step}globalstep{globalstep}",
         )
-        os.makedirs(path, exist_ok=True)
+        if create:
+            os.makedirs(path, exist_ok=True)
         return path
 
     @staticmethod
@@ -151,6 +187,7 @@ class Saver:
             step,
             global_step,
             name,
+            create=not _stage_archon_export(engine),
         )
 
         if self._should_use_async(engine):
@@ -170,15 +207,36 @@ class Saver:
                         "engine model path is not a local directory: %s",
                         configured_model_path,
                     )
+            self.save_hf(engine, path, tokenizer, processor, base_model_path)
+
+    @staticmethod
+    def save_hf(
+        engine: TrainEngine | TrainController,
+        path: str,
+        tokenizer: PreTrainedTokenizerFast | None,
+        processor: AutoProcessor | None,
+        base_model_path: str | None = None,
+    ) -> None:
+        """Synchronously export weights and preprocessing assets to a shared path."""
+        # In single-controller mode only the trainer needs the live HF objects.
+        # SPMD engines already handle rank-zero writes and synchronization locally.
+        trainer_writes = is_single_controller()
+        with _hf_export_path(engine, path) as export_path:
             meta = SaveLoadMeta(
-                path=path,
+                path=export_path,
                 weight_format="hf",
                 with_optim=False,
-                tokenizer=tokenizer,
-                processor=processor,
+                tokenizer=None if trainer_writes else tokenizer,
+                processor=None if trainer_writes else processor,
                 base_model_path=base_model_path,
             )
             engine.save(meta)
+            if trainer_writes:
+                # Write last so exported defaults cannot overwrite runtime changes.
+                if tokenizer is not None:
+                    tokenizer.save_pretrained(export_path)
+                if processor is not None:
+                    processor.save_pretrained(export_path)
 
     def _should_save(self, step: int, global_step: int) -> bool:
         if self._last_freq_check is not None:
