@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import importlib.util
+
 import pytest
 
 import areal.infra.sandbox._client as client_module
 from areal.infra.sandbox._client import DaytonaClientManager
+from areal.infra.sandbox._sdk import DEFAULT_CONNECTION_POOL_MAXSIZE
 
 
 class FakeDaytonaConfig:
@@ -46,19 +49,35 @@ async def test_get_client_returns_singleton():
 
     assert first_client is second_client
     assert isinstance(first_client, FakeAsyncDaytona)
-    assert first_client.config.kwargs == {"connection_pool_maxsize": None}
+    assert first_client.config.kwargs == {
+        "connection_pool_maxsize": DEFAULT_CONNECTION_POOL_MAXSIZE
+    }
 
 
 @pytest.mark.asyncio
 async def test_configure_before_first_use_applies_overrides():
-    DaytonaClientManager.configure(api_url="https://example.daytona.test")
+    DaytonaClientManager.configure(request_timeout=120, connection_pool_maxsize=64)
 
     client = await DaytonaClientManager.get_client()
 
     assert client.config.kwargs == {
-        "connection_pool_maxsize": None,
-        "api_url": "https://example.daytona.test",
+        "connection_pool_maxsize": 64,
+        "request_timeout": 120,
     }
+
+
+@pytest.mark.skipif(
+    importlib.util.find_spec("daytona") is None, reason="daytona package is required"
+)
+def test_client_config_kwargs_are_valid_daytona_config_fields():
+    from daytona import DaytonaConfig
+
+    DaytonaClientManager.configure(request_timeout=120)
+
+    config = DaytonaConfig(**DaytonaClientManager.client_config_kwargs())
+
+    assert config.connection_pool_maxsize == DEFAULT_CONNECTION_POOL_MAXSIZE
+    assert config.request_timeout == 120
 
 
 @pytest.mark.asyncio
@@ -66,7 +85,7 @@ async def test_configure_after_init_raises():
     await DaytonaClientManager.get_client()
 
     with pytest.raises(RuntimeError, match="already initialized"):
-        DaytonaClientManager.configure(api_url="https://example.daytona.test")
+        DaytonaClientManager.configure(request_timeout=120)
 
 
 @pytest.mark.asyncio
