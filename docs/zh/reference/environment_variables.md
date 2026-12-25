@@ -44,6 +44,7 @@
 
 | 变量                                   | 类型   | 默认值     | 旧名称 | 范围 | 说明                                                                      |
 | -------------------------------------- | ------ | ---------- | ------ | ---- | ------------------------------------------------------------------------- |
+| `AREAL_USE_WEFTMOE`                    | `str`  | `0`        | —      | 用户 | 仅设为 1 时在 Megatron 训练和共置 SGLang 采样中启用 WeftMoE。             |
 | `AREAL_FLEX_ATTENTION_BLOCK_SIZE`      | `int`  | `128`      | —      | 用户 | 树注意力使用的 FlexAttention 块大小。                                     |
 | `AREAL_USE_TRITON_TREE_ATTN`           | `int`  | `0`        | —      | 用户 | 整数值等于 1 时启用实验性 Triton 树注意力。                               |
 | `AREAL_DISABLE_FLEX_ATTENTION_DYNAMIC` | `str`  | `0`        | —      | 用户 | 仅设为 1 时禁用 FlexAttention 动态编译。                                  |

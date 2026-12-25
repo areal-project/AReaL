@@ -366,3 +366,262 @@ def test_dcp_save_load_weights(tmp_path_factory, engine, mock_input):
     logger.info(f"Load done, time cost: {time.perf_counter() - start:.4f} seconds.")
     new = engine.forward(input_=mock_input)
     assert torch.allclose(old, new)
+
+
+@pytest.mark.parametrize("sequence_parallel,expected", [(True, 64), (False, 256)])
+def test_weftmoe_token_capacity_includes_padding_and_effective_parallelism(
+    monkeypatch, sequence_parallel, expected
+):
+    from areal.engine import megatron_engine as mod
+
+    engine = MegatronEngine.__new__(MegatronEngine)
+    engine.model = [object()]
+    engine.config = SimpleNamespace(
+        mb_spec=SimpleNamespace(max_tokens_per_mb=257), pad_to_maximum=False
+    )
+    engine.enable_fp8 = False
+    monkeypatch.delenv("WEFTMOE_FP8", raising=False)
+    monkeypatch.setattr(mod.mpu, "get_tensor_model_parallel_world_size", lambda: 4)
+    monkeypatch.setattr(mod.mpu, "get_context_parallel_world_size", lambda: 2)
+    monkeypatch.setattr(
+        mod,
+        "get_model_config",
+        lambda chunk: SimpleNamespace(sequence_parallel=sequence_parallel),
+    )
+    assert engine._weftmoe_token_capacity() == expected
+    engine.config.mb_spec.max_tokens_per_mb = None
+    with pytest.raises(ValueError, match="max_tokens_per_mb"):
+        engine._weftmoe_token_capacity()
+
+
+@pytest.mark.parametrize(
+    "optimizer,staged,ddp,lora",
+    [
+        (None, True, True, False),
+        ("sgd", True, True, False),
+        ("adam", False, True, False),
+        ("adam", True, False, False),
+        ("adam", True, True, True),
+    ],
+)
+def test_weftmoe_fp8_requires_bound_distributed_adamw(
+    monkeypatch, optimizer, staged, ddp, lora
+):
+    engine = MegatronEngine.__new__(MegatronEngine)
+    engine.config = SimpleNamespace(use_lora=lora)
+    engine.optimizer_config = SimpleNamespace(type=optimizer) if optimizer else None
+    engine.mcore_config = SimpleNamespace(
+        cpu_staged_offload=SimpleNamespace(enabled=staged),
+        ddp=SimpleNamespace(use_distributed_optimizer=ddp),
+    )
+    monkeypatch.setenv("AREAL_USE_WEFTMOE", "1")
+    monkeypatch.setenv("WEFTMOE_FP8", "1")
+    with pytest.raises(
+        ValueError, match="use_lora" if lora else "distributed CPU-staged AdamW"
+    ):
+        engine._weftmoe_token_capacity()
+
+
+@pytest.mark.parametrize("fp8", [False, True])
+@pytest.mark.parametrize("awex", [False, True])
+@pytest.mark.parametrize("operation", ["save", "failed_save", "load", "failed_load"])
+def test_weftmoe_checkpoint_materializes_inside_lease_and_cleans_up(
+    tmp_path, monkeypatch, awex, operation, fp8
+):
+    from contextlib import contextmanager
+
+    engine = MegatronEngine.__new__(MegatronEngine)
+    events = []
+
+    @contextmanager
+    def lease(**kwargs):
+        events.append("enter")
+        try:
+            yield
+        finally:
+            events.append("exit")
+
+    def record(name):
+        events.append(name)
+
+    def materialize():
+        assert events[-1] == "enter"
+        primary.materialized = True
+        record("materialize")
+
+    def discard():
+        primary.materialized = False
+        record("discard")
+
+    def refresh():
+        primary.materialized = False
+        record("refresh")
+
+    primary = SimpleNamespace(
+        materialized=False, refresh=refresh, discard_materialized=discard
+    )
+    engine._weftmoe_adapter = SimpleNamespace(
+        _masters=primary,
+        master_weights=primary if fp8 else None,
+        weights_updated=refresh,
+        restore_bf16_weights=materialize,
+        release_bf16_weights=discard,
+    )
+    engine._weight_residency = (
+        SimpleNamespace(checkpoint_residency=lease, release_grad_memory=lambda: None)
+        if awex
+        else None
+    )
+    engine._assert_checkpoint_model_resident = lambda: record("check")
+    engine._offload_aware_context = lease
+
+    def checkpoint(*args, **kwargs):
+        assert primary.materialized
+        record("io")
+        if operation.startswith("failed"):
+            raise OSError("checkpoint error")
+
+    engine.checkpointer = SimpleNamespace(
+        save_checkpoint=checkpoint,
+        load_checkpoint=checkpoint,
+        wait_async_saves=lambda: record("wait"),
+    )
+    monkeypatch.setattr(current_platform, "clear_memory", lambda: None)
+    method = engine.save if operation.endswith("save") else engine.load
+    with (
+        pytest.raises(OSError, match="checkpoint error")
+        if operation.startswith("failed")
+        else nullcontext()
+    ):
+        method(SaveLoadMeta(path=str(tmp_path), weight_format="dcp", with_optim=True))
+    assert events == ["enter", "materialize"] + (["check"] if awex else []) + ["io"] + (
+        ["wait"] if operation == "save" else []
+    ) + (["refresh"] if operation == "load" else ["discard"]) + ["exit"]
+
+
+@pytest.mark.parametrize("fp8", [False, True])
+@pytest.mark.parametrize("failure", ["init", "convert", "group"])
+def test_awex_publish_restores_bf16_only_after_residency(monkeypatch, fp8, failure):
+    from areal.engine.awex.adapters import megatron_adapter as mod
+    from areal.engine.awex.adapters.megatron_adapter import AwexMegatronAdapter
+
+    events = []
+    weft = SimpleNamespace(
+        master_weights=object() if fp8 else None,
+        restore_bf16_weights=lambda: events.append("materialize"),
+        release_bf16_weights=lambda: events.append("release"),
+    )
+    awex = object.__new__(AwexMegatronAdapter)
+    awex._legacy_meta_server_client = object()
+    awex._pending_ipc_export = None
+    awex._engine = SimpleNamespace(_weftmoe_adapter=weft)
+    awex._prepare_residency_for_publish = lambda: events.append("resident")
+
+    def fail(*args):
+        events.append(failure)
+        raise RuntimeError("end of test")
+
+    awex._lazy_initialize_legacy_colocate = fail if failure == "init" else lambda: None
+    awex.get_local_shard_parameters = fail if failure == "convert" else lambda: {}
+    monkeypatch.setattr(mod, "cuda_ipc_allocation", nullcontext)
+    monkeypatch.setattr(mod, "group_tensors_by_shape_and_dtype", fail)
+    monkeypatch.setattr(torch.cuda, "ipc_collect", lambda: None)
+    with pytest.raises(RuntimeError, match="end of test"):
+        awex.execute_legacy_colocate_weight_update(1)
+    assert events == ["resident"] + (
+        [failure] if fp8 else ["materialize", failure, "release"]
+    )
+
+
+def test_weftmoe_offload_without_tms_keeps_runtime(monkeypatch):
+    engine = MegatronEngine.__new__(MegatronEngine)
+    engine._weight_residency = None
+    engine._weftmoe_adapter = Mock()
+    engine.is_offload = False
+    monkeypatch.setattr("areal.engine.megatron_engine.is_tms_enabled", lambda: False)
+    with pytest.raises(RuntimeError, match="enable_offload"):
+        engine.offload()
+    engine._weftmoe_adapter.suspend.assert_not_called()
+    assert not engine.is_offload
+
+
+@pytest.mark.parametrize("bridge", ["mbridge", "mcore-bridge"])
+def test_attention_backend_bridge_construction(monkeypatch, bridge):
+    from megatron.core.transformer.enums import AttnBackend
+
+    from areal.engine import megatron_engine as mod
+
+    engine = MegatronEngine.__new__(MegatronEngine)
+    engine.bridge_cls = bridge
+    engine.config = SimpleNamespace(path="test", gradient_checkpointing=False)
+    engine.mcore_config = MegatronEngineConfig(attention_backend="flash")
+    engine.enable_tree_training = engine._r3_enabled = False
+    engine.dtype = torch.bfloat16
+    engine.logger = Mock()
+    engine.parallel_strategy = Mock()
+    mocked = Mock()
+    if bridge == "mbridge":
+        from megatron.core.transformer import TransformerConfig
+
+        mocked.TransformerConfigClass = TransformerConfig
+        monkeypatch.setattr(
+            mod.PretrainedConfig, "from_pretrained", lambda *a, **kw: SimpleNamespace()
+        )
+        monkeypatch.setattr(
+            mod.mbridge.AutoBridge, "from_pretrained", lambda *a, **kw: mocked
+        )
+    else:
+        monkeypatch.setattr(mod, "MCoreBridgeAdapter", mocked)
+    engine._build_hf_mcore_bridge()
+    if bridge == "mbridge":
+        overrides = mocked.set_extra_args.call_args_list[0].kwargs
+    else:
+        overrides = mocked.call_args.kwargs["transformer_config_overrides"]
+    assert overrides["attention_backend"] == AttnBackend.flash
+
+
+@pytest.mark.parametrize("mode", ["off", "legacy", "current", "pending"])
+def test_weftmoe_optimizer_and_terminal_close(monkeypatch, mode):
+    events = []
+    engine = MegatronEngine.__new__(MegatronEngine)
+    engine._dte_runtime_config = SimpleNamespace(enabled=False)
+
+    def step():
+        events.append("write")
+        return True, 0.5, None
+
+    engine.optimizer = SimpleNamespace(param_groups=[{"lr": 0.1}], step=step)
+    engine.model = [object()]
+    engine.own_global_group = False
+    engine.checkpointer = SimpleNamespace(close=lambda: events.append("checkpoint"))
+    monkeypatch.setattr(current_platform, "empty_cache", lambda: None)
+
+    def before_step():
+        events.append("prefetch")
+        if mode == "pending":
+            raise RuntimeError("Outstanding expert gradients")
+
+    if mode != "off":
+        adapter = SimpleNamespace(
+            weights_updated=lambda: events.append("publish"),
+            close=lambda: events.append("close"),
+        )
+        if mode != "legacy":
+            adapter.before_optimizer_step = before_step
+            adapter.close_for_destroy = lambda: events.append("destroy")
+        engine._weftmoe_adapter = adapter
+
+    if mode == "pending":
+        with pytest.raises(RuntimeError, match="Outstanding expert"):
+            engine.optimizer_step()
+        assert events == ["prefetch"]
+        return
+    assert engine.optimizer_step()["update_successful"] == 1.0
+    engine.destroy()
+    expected = {
+        "off": ["write", "checkpoint"],
+        "legacy": ["write", "publish", "checkpoint", "close"],
+        "current": ["prefetch", "write", "publish", "checkpoint", "destroy"],
+    }
+    assert events == expected[mode]
+    assert engine._weftmoe_adapter is None and engine.model is None

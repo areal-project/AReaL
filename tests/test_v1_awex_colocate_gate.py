@@ -166,3 +166,45 @@ class TestQwen2WeightUpdateGuard:
 
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])
+
+
+@pytest.mark.parametrize("inherited", [True, False])
+@pytest.mark.parametrize(
+    "key,value",
+    [
+        ("weight_update_mode", "xccl"),
+        ("_version", "v2"),
+        ("enable_delta_weight_update", True),
+        ("use_lora", True),
+    ],
+)
+def test_weftmoe_rejects_unsupported_train_config(monkeypatch, inherited, key, value):
+    from areal.api.cli_args import SchedulingSpec, TrainEngineConfig
+
+    monkeypatch.setenv("AREAL_USE_WEFTMOE", "1" if inherited else "0")
+    spec = SchedulingSpec(env_vars={} if inherited else {"AREAL_USE_WEFTMOE": "1"})
+    kwargs = dict(
+        backend="megatron:d1", scheduling_spec=[spec], weight_update_mode="awex"
+    )
+    TrainEngineConfig(**kwargs)
+    with pytest.raises(ValueError, match=key):
+        TrainEngineConfig(**{**kwargs, key: value})
+
+
+@pytest.mark.parametrize(
+    "driver,worker,expected",
+    [("1", None, "1"), ("0", "1", "1"), ("1", "0", "0"), ("0", None, "0")],
+)
+def test_weftmoe_actor_cumem_inherits_driver(monkeypatch, driver, worker, expected):
+    from areal.api.cli_args import SchedulingSpec
+
+    monkeypatch.setattr("areal.trainer.rl_trainer.is_single_controller", lambda: True)
+    monkeypatch.setenv("AREAL_USE_WEFTMOE", driver)
+    spec = SchedulingSpec(env_vars={"NCCL_CUMEM_ENABLE": "1"})
+    if worker is not None:
+        spec.env_vars["AREAL_USE_WEFTMOE"] = worker
+    trainer = object.__new__(PPOTrainer)
+    trainer.rollout_alloc = Mock(backend="sglang")
+    trainer.config = Mock(actor=Mock(scheduling_spec=[spec]))
+    trainer._amend_xccl_weight_update_envvar()
+    assert spec.env_vars["NCCL_CUMEM_ENABLE"] == expected

@@ -64,14 +64,21 @@ class MegatronWeightResidency:
         if not tags_to_release:
             return
 
+        adapter = getattr(self._engine, "_weftmoe_adapter", None)
+        if adapter is not None and (
+            "weights" in tags_to_release
+            or getattr(adapter, "master_weights", None) is None
+        ):
+            adapter.suspend()
+
         if "optimizer" in tags_to_release:
             self._offload_optimizer_states()
+            self._released_tags.add("optimizer")
         if "weights" in tags_to_release:
             self._offload_model_weights()
+            self._released_tags.add("weights")
 
         current_platform.clear_memory()
-
-        self._released_tags.update(tags_to_release)
         logger.info("release_memory done: tags=%s", tags_to_release)
 
     def resume_memory(self, tags: list[str] | None = None) -> None:
@@ -146,37 +153,43 @@ class MegatronWeightResidency:
             return
         if not isinstance(model, (list, tuple)):
             model = [model]
+        if any(not isinstance(chunk, DDP) for chunk in model):
+            raise RuntimeError(
+                "Megatron flat-buffer residency requires MCore DDP; per-parameter weight offload is forbidden"
+            )
         count = 0
+        nbytes = 0
         for chunk in model:
-            if isinstance(chunk, DDP):
-                for buffers in [chunk.buffers, chunk.expert_parallel_buffers]:
-                    for buf in buffers:
-                        if hasattr(buf, "offload_to_cpu"):
-                            buf.offload_to_cpu()
-                            count += 1
-                            continue
-                        if buf.param_data.storage().size() > 0:
-                            if not hasattr(buf, "cpu_param_data"):
-                                buf.cpu_param_data = torch.zeros(
-                                    buf.param_data.data.shape,
-                                    dtype=buf.param_data.data.dtype,
-                                    pin_memory=True,
-                                    device="cpu",
-                                )
-                            buf.cpu_param_data.copy_(buf.param_data.data)
-                            buf.param_data_size = buf.param_data.storage().size()
-                            buf.param_data.storage().resize_(0)
-                            count += 1
-                        if buf.grad_data.storage().size() > 0:
-                            buf.grad_data_size = buf.grad_data.storage().size()
-                            buf.grad_data.storage().resize_(0)
-            else:
-                raise RuntimeError(
-                    "Megatron flat-buffer residency requires MCore DDP; "
-                    "per-parameter weight offload is forbidden"
-                )
+            for buffers in [chunk.buffers, chunk.expert_parallel_buffers]:
+                for buf in buffers:
+                    move_params = not getattr(buf, "_weftmoe_fp8_master_managed", False)
+                    if move_params and buf.param_data is not None:
+                        size = buf.param_data.untyped_storage().nbytes()
+                        nbytes += size
+                        count += int(size > 0)
+                    if hasattr(buf, "offload_to_cpu"):
+                        buf.offload_to_cpu(move_params=move_params)
+                        continue
+                    if (
+                        buf.param_data is not None
+                        and move_params
+                        and buf.param_data.storage().size() > 0
+                    ):
+                        if not hasattr(buf, "cpu_param_data"):
+                            buf.cpu_param_data = torch.zeros(
+                                buf.param_data.data.shape,
+                                dtype=buf.param_data.data.dtype,
+                                pin_memory=True,
+                                device="cpu",
+                            )
+                        buf.cpu_param_data.copy_(buf.param_data.data)
+                        buf.param_data_size = buf.param_data.storage().size()
+                        buf.param_data.storage().resize_(0)
+                    if buf.grad_data.storage().size() > 0:
+                        buf.grad_data_size = buf.grad_data.storage().size()
+                        buf.grad_data.storage().resize_(0)
         current_platform.synchronize()
-        logger.info("Offloaded %d weight buffers to CPU", count)
+        logger.info("Offloaded %d flat weight buffers (%d bytes) to CPU", count, nbytes)
 
     def _reload_model_weights(self, load_grad: bool = False) -> None:
         from megatron.core.distributed import DistributedDataParallel as DDP
@@ -190,12 +203,18 @@ class MegatronWeightResidency:
             if isinstance(chunk, DDP):
                 for buffers in [chunk.buffers, chunk.expert_parallel_buffers]:
                     for buf in buffers:
+                        move_params = not getattr(
+                            buf, "_weftmoe_fp8_master_managed", False
+                        )
                         if hasattr(buf, "reload_from_cpu"):
-                            buf.reload_from_cpu(move_grads=load_grad)
+                            buf.reload_from_cpu(
+                                move_params=move_params, move_grads=load_grad
+                            )
                             continue
-                        if buf.param_data.storage().size() == 0:
-                            buf.param_data.storage().resize_(buf.param_data_size)
-                        buf.param_data.copy_(buf.cpu_param_data, non_blocking=True)
+                        if move_params and buf.param_data is not None:
+                            if buf.param_data.storage().size() == 0:
+                                buf.param_data.storage().resize_(buf.param_data_size)
+                            buf.param_data.copy_(buf.cpu_param_data, non_blocking=True)
                         if (
                             load_grad
                             and hasattr(buf, "grad_data_size")

@@ -32,6 +32,7 @@ from areal.utils.constants import (
     PROX_LOGP_METHOD_RECOMPUTE,
     PROX_LOGP_METHODS_ALL,
 )
+from areal.utils.environ import weftmoe_enabled
 from areal.utils.generation_context import GenerationLimits as _GenerationLimits
 from areal.utils.generation_context import resolve_generation_limits
 from areal.utils.seqpack import PACKING_ALGORITHMS
@@ -1064,6 +1065,18 @@ class MegatronEngineConfig:
     )
     use_checkpoint_opt_param_scheduler: bool = True
 
+    # Keep a string annotation: OmegaConf structured configs do not support Literal.
+    attention_backend: str | None = field(
+        default=None,
+        metadata={
+            "help": "Megatron attention backend for both SFT and RL training: "
+            "'auto', 'flash', 'fused', or 'unfused'. None preserves the model "
+            "bridge and deterministic-mode defaults. 'flash' disables cuDNN "
+            "fused attention without enabling deterministic mode. This does "
+            "not configure rollout attention or pin a FlashAttention version.",
+        },
+    )
+
     # Deterministic Option
     # NOTE: This option forces torch to use deterministic algorithms,
     # which makes sure that two forward passes with the same input
@@ -1292,6 +1305,19 @@ class MegatronEngineConfig:
     )
 
     def __post_init__(self) -> None:
+        if self.attention_backend not in (None, "auto", "flash", "fused", "unfused"):
+            raise ValueError(
+                "megatron.attention_backend must be one of "
+                "None, 'auto', 'flash', 'fused', or 'unfused'"
+            )
+        if self.use_deterministic_algorithms and self.attention_backend not in (
+            None,
+            "flash",
+        ):
+            raise ValueError(
+                "megatron.use_deterministic_algorithms=True requires "
+                "attention_backend=None or 'flash'"
+            )
         if (
             self.freeze_vision_model is not None
             or self.freeze_vision_projection is not None
@@ -1374,11 +1400,14 @@ class MegatronEngineConfig:
             raise ValueError(
                 "lm_head_loss_chunk_size does not support enable_mtp_training=True"
             )
-        if self.moe_enable_deepep and self.bridge_type == "megatron-bridge":
+        if (
+            self.bridge_type == "megatron-bridge"
+            and self.moe_enable_deepep
+            and self.moe_token_dispatcher_type != "flex"
+        ):
             raise ValueError(
                 "megatron.moe_enable_deepep=True is not supported for "
-                "bridge_type='megatron-bridge' because it forces "
-                "moe_token_dispatcher_type='alltoall' (DeepEP requires 'flex')."
+                "bridge_type='megatron-bridge' without moe_token_dispatcher_type='flex'."
             )
 
 
@@ -1750,6 +1779,18 @@ class TrainEngineConfig:
             raise ValueError(
                 f"_version must be either 'v1' or 'v2', got '{self._version}'"
             )
+        # OmegaConf instantiates the schema before composing the actor settings.
+        if (self.backend != MISSING and weftmoe_enabled()) or any(
+            weftmoe_enabled(spec.env_vars) for spec in self.scheduling_spec
+        ):
+            if self._version != "v1" or self.weight_update_mode != "awex":
+                raise ValueError(
+                    "WeftMoE requires _version='v1' and weight_update_mode='awex'"
+                )
+            if self.enable_delta_weight_update:
+                raise ValueError("WeftMoE does not support enable_delta_weight_update")
+            if self.use_lora:
+                raise ValueError("WeftMoE does not support use_lora")
         if self.weight_update_mode == "awex" and not self.megatron.wrap_with_ddp:
             raise ValueError(
                 "weight_update_mode='awex' requires megatron.wrap_with_ddp=true "

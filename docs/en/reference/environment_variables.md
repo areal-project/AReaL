@@ -50,6 +50,7 @@ page.
 
 | Variable                               | Type   | Default    | Legacy name | Scope    | Description                                                                                               |
 | -------------------------------------- | ------ | ---------- | ----------- | -------- | --------------------------------------------------------------------------------------------------------- |
+| `AREAL_USE_WEFTMOE`                    | `str`  | `0`        | —           | User     | Set exactly 1 to use WeftMoE in Megatron training and colocated SGLang rollout.                           |
 | `AREAL_FLEX_ATTENTION_BLOCK_SIZE`      | `int`  | `128`      | —           | User     | FlexAttention block size for tree attention.                                                              |
 | `AREAL_USE_TRITON_TREE_ATTN`           | `int`  | `0`        | —           | User     | Enable experimental Triton tree attention when the integer equals 1.                                      |
 | `AREAL_DISABLE_FLEX_ATTENTION_DYNAMIC` | `str`  | `0`        | —           | User     | Set exactly 1 to disable dynamic FlexAttention compilation.                                               |

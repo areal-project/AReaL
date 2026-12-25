@@ -36,7 +36,7 @@ from areal.infra.platforms import current_platform
 from areal.infra.utils.launcher import TRITON_CACHE_PATH
 from areal.infra.workflow_executor import WorkflowTaskResult
 from areal.utils import perf_tracer, stats_tracker
-from areal.utils.environ import envs
+from areal.utils.environ import envs, weftmoe_enabled
 from areal.utils.errors import ModelExecutionTimeoutError
 from areal.utils.generation_context import is_sglang_context_rejection
 from areal.utils.logging import getLogger
@@ -597,6 +597,19 @@ class SGLangBackend:
             or envs.AWEX_META_SERVER_ADDR.get()
         )
         awex_colocate = server_args.pop("awex_colocate_mode", False)
+        if weftmoe_enabled():
+            if not (awex_colocate and awex_meta_addr):
+                raise ValueError(
+                    "WeftMoE rollout requires the v1 colocated AWEX scheduler"
+                )
+            # WeftMoE binds standard w2 views and handles routed experts only.
+            for key, required in (
+                ("moe_runner_backend", "triton"),
+                ("disable_shared_experts_fusion", True),
+            ):
+                if server_args.get(key) not in (None, required):
+                    raise ValueError(f"WeftMoE requires {key}={required!r}")
+                server_args[key] = required
         theta_native = envs.AREAL_SGLANG_FORK.get().strip().lower() == "theta" and not (
             awex_colocate or awex_meta_addr
         )

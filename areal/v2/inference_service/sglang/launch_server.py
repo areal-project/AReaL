@@ -91,12 +91,13 @@ def normalize_attention_backend(server_args) -> bool:
 
 def areal_launch_server(server_args) -> None:
     # ---- BEGIN AREAL ----
+    from areal.utils.environ import weftmoe_enabled
     from areal.v2.inference_service.sglang.routed_experts_compat import (
         normalize_routed_experts_server_args,
     )
-    # ---- END AREAL ----
 
-    # ---- BEGIN AREAL ----
+    if weftmoe_enabled():
+        raise ValueError("WeftMoE rollout requires the v1 colocated AWEX scheduler")
     normalize_routed_experts_server_args(server_args)
     normalize_attention_backend(server_args)
     # ---- END AREAL ----
