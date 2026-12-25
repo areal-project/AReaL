@@ -199,6 +199,7 @@ examples/tir/
 │   ├── base.py                 # Tool base class
 │   ├── python_tool.py          # Python executor
 │   ├── daytona_python_tool.py  # Daytona cloud sandbox executor
+│   ├── blinkvm_python_tool.py  # BlinkVM cloud sandbox executor
 │   └── calculator_tool.py      # Calculator
 ├── data/                       # Data files
 │   └── sample_math.jsonl       # Sample data
@@ -228,6 +229,32 @@ Notes:
 - The stock `ToolRegistry` uses Daytona's default sandbox settings. If you want to pin a
   snapshot or custom image, update the `daytona_python` factory in
   `examples/tir/tool_manager.py`.
+
+## Cloud sandbox backend (BlinkVM)
+
+Install the optional [BlinkVM](https://blinkvm.dev) SDK and export your API key:
+
+```bash
+uv pip install blinkvm
+export BLINK_SANDBOX_API_KEY=...
+```
+
+Then switch the TIR config to the BlinkVM-backed tool:
+
+```yaml
+tir:
+  enable_tools: "blinkvm_python"
+```
+
+Notes:
+
+- `blinkvm_python` runs each trajectory's code in its own sandbox on the
+  `code-interpreter-v1` template and keeps Python state across tool calls within that
+  trajectory. The sandbox is deleted when the episode ends.
+- Enable only one of `python`, `daytona_python` and `blinkvm_python`: they share the
+  same code markers.
+- To change the template, environment variables, network access or sandbox lifetime,
+  update the `blinkvm_python` factory in `examples/tir/tool_manager.py`.
 
 ## Data engineering recipe
 

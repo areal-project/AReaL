@@ -32,5 +32,25 @@ def test_tools_import_without_daytona():
     importlib.reload(tools_module)
 
 
+def test_tools_import_without_blinkvm():
+    original_find_spec = importlib.util.find_spec
+
+    with __import__("pytest").MonkeyPatch.context() as monkeypatch:
+
+        def fake_find_spec(name, *args, **kwargs):
+            if name == "blinkvm":
+                return None
+            return original_find_spec(name, *args, **kwargs)
+
+        monkeypatch.setattr(importlib.util, "find_spec", fake_find_spec)
+        sys.modules.pop("tools.blinkvm_python_tool", None)
+        reloaded = importlib.reload(tools_module)
+
+        assert hasattr(reloaded, "PythonTool")
+        assert not hasattr(reloaded, "BlinkVMPythonTool")
+
+    importlib.reload(tools_module)
+
+
 def test_sandbox_import_is_safe_without_daytona():
     assert DaytonaRunner is not None
