@@ -28,16 +28,14 @@ except ImportError:
 
 def get_tms_env_vars() -> dict[str, str]:
     """Get environment variables for torch_memory_saver (TMS)."""
-    import torch_memory_saver as tms_pkg
+    from torch_memory_saver.utils import get_binary_path_from_package
 
-    # Locate the LD_PRELOAD shared library
-    dynlib_path = os.path.join(
-        os.path.dirname(os.path.dirname(tms_pkg.__file__)),
-        "torch_memory_saver_hook_mode_preload.abi3.so",
+    # Let TMS pick the LD_PRELOAD hook. CUDA wheels ship one build per CUDA
+    # major (`_cu12`, `_cu13`), and the unsuffixed file in them is the CUDA 12
+    # build, so hard-coding it breaks CUDA 13 images.
+    dynlib_path = str(
+        get_binary_path_from_package("torch_memory_saver_hook_mode_preload")
     )
-
-    if not os.path.exists(dynlib_path):
-        raise RuntimeError(f"LD_PRELOAD so file {dynlib_path} does not exist.")
 
     env_vars = {
         "LD_PRELOAD": dynlib_path,
