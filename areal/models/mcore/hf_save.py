@@ -424,7 +424,7 @@ def save_weights_to_hf_with_mbridge_fast(
                     pp_rank=mpu.get_pipeline_model_parallel_rank(),
                     vpp_rank=vpp_rank,
                     local_shape=list(param.shape),
-                    dtype=str(param.dtype).lstrip("torch."),
+                    dtype=str(param.dtype).removeprefix("torch."),
                     tensor_model_parallel=(
                         hasattr(param, "tensor_model_parallel")
                         and param.tensor_model_parallel
@@ -451,7 +451,7 @@ def save_weights_to_hf_with_mbridge_fast(
                     pp_rank=pp_rank,
                     vpp_rank=vpp_rank,
                     local_shape=list(param.shape),
-                    dtype=str(param.dtype).lstrip("torch."),
+                    dtype=str(param.dtype).removeprefix("torch."),
                     tensor_model_parallel=(
                         hasattr(param, "tensor_model_parallel")
                         and param.tensor_model_parallel
