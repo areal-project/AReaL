@@ -65,6 +65,7 @@ from areal.engine.core import (
     reorder_and_pad_outputs,
 )
 from areal.engine.core.distributed import (
+    abort_process_groups,
     init_custom_process_group,
     warmup_process_groups,
 )
@@ -1185,6 +1186,14 @@ class MegatronEngine(TrainEngine):
         # handles still exist and we expect another engine to
         # clean up these groups.
         if dist.is_initialized() and self.own_global_group:
+            # The rollout workers sharing the weight-update group are stopped
+            # before the trainer is destroyed, so abort that group first.
+            for err in abort_process_groups(getattr(self, "weight_update_group", None)):
+                self.logger.warning(
+                    f"abort weight_update_group failed (ignored): {err}"
+                )
+            self.weight_update_group = None
+            self.weight_update_group_initialized = False
             # Pre-destroy synchronization on a CPU (gloo) group so that all
             # ranks leave the NCCL collective phase together. Without this
             # barrier, rank-0 (which owns the TCPStore server) may exit
