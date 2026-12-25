@@ -58,9 +58,10 @@ If `--quick` is set, return the change analysis report and stop here.
 1. Select the smallest useful set of review passes from
    `references/review-pr-templates.md`.
 1. Group checks by risk area.
-1. Include a general logic pass for executable changes and behavior-changing
-   configuration. For documentation-only work verify paths, examples and compatibility
-   with the current implementation.
+1. For executable changes and behavior-changing configuration, check
+   [architecture and simplicity](references/review-pr-templates.md#architecture-and-simplicity)
+   alongside general logic. For documentation-only work verify paths, examples and
+   compatibility with the current implementation.
 
 ### Phase 4: Check high-risk behavior
 

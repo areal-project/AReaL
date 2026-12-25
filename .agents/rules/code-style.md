@@ -8,14 +8,21 @@ paths:
 
 Rules beyond pre-commit (ruff format/lint).
 
-## Design Patterns
+## Design and ownership
 
-- **Prefer composition over inheritance**: Avoid deep class hierarchies
-  - Good: `Engine` holds a `Checkpointer` instance
-  - Avoid: `CheckpointableEngine(Engine)` →
-    `FSDPCheckpointableEngine(CheckpointableEngine)`
-- Keep inheritance shallow where practical
-- Use mixins sparingly; prefer explicit delegation
+- Keep a decision and the state it depends on together. Resolve configuration where it
+  takes effect. Avoid threading a backend flag through unrelated layers.
+- Share logic when callers rely on the same contract. For example, V1 and V2 both parse
+  vLLM generation results in `areal/utils/vllm_response.py`. A change to that wire
+  format belongs in the parser. A V2 retry policy belongs in the service.
+- Validate external inputs at the boundary. Rely on established internal contracts and
+  keep checks for invariants that can fail locally. Add compatibility fallbacks for
+  specific supported variants and test the condition that selects them.
+- Keep functions focused on one responsibility. Extract a helper when it names a
+  meaningful operation or isolates a dependency. Prefer composition and explicit
+  delegation over deep inheritance or layers of mixins.
+- Use names to describe what the code does. Reserve comments for constraints and
+  decisions a reader could miss, such as why an empty rank still joins a collective.
 
 ## Logging
 

@@ -4,6 +4,15 @@ Read the relevant implementation, callers and tests before editing. Match the lo
 patterns and keep changes scoped. Check the active backend and whether the request uses
 V1 or V2 before applying a recipe.
 
+## Architecture and simplicity
+
+- Trace the behavior to the component that owns it. Fix the cause there when possible.
+- Look for existing helpers and extension points before adding another path.
+- Prefer the simplest design that meets today's requirements. Keep complexity needed for
+  correctness, performance and supported configurations.
+- Before finishing, reread your diff and remove unnecessary branches, abstractions and
+  unrelated edits you introduced. Recheck any code you simplify.
+
 ## Required safeguards
 
 - Preserve unrelated edits, staged files and untracked work. Check `git status --short`
