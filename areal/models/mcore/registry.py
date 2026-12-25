@@ -3,6 +3,7 @@
 import dataclasses
 import inspect
 import types
+from collections.abc import Callable
 from functools import partial
 from typing import Any
 
@@ -412,6 +413,8 @@ def make_mcore_model(
     bridge_type: str = "mbridge",
     is_critic: bool = False,
     use_lora: bool = False,
+    pre_wrap_hook: Callable[[list[torch.nn.Module]], list[torch.nn.Module]]
+    | None = None,
 ) -> list[GPTModel | DDP]:
     if mcore_config is not None and mcore_config.mtp_only:
         if bridge_type != "megatron-bridge" or bridge is None:
@@ -539,8 +542,8 @@ def make_mcore_model(
             )
             provider.mtp_num_layers = None
 
-        # LoRA params are injected after model materialization and do not carry
-        # Megatron main_grad buffers required by fused grad accumulation kernels.
+        # LoRA freezes the base weights before DDP is built, so they do not carry
+        # the Megatron main_grad buffers required by fused grad accumulation kernels.
         if use_lora:
             provider.gradient_accumulation_fusion = False
         elif provider.gradient_accumulation_fusion:
@@ -646,6 +649,11 @@ def make_mcore_model(
                     allow_missing_mtp=not owns_mtp,
                 )
             )
+
+        if pre_wrap_hook is not None:
+            # Register instead of passing it to provide_distributed_model(), which
+            # would drop the hooks registered above.
+            provider.register_pre_wrap_hook(pre_wrap_hook)
 
         ddp_config = MCoreDDPConfig(**dataclasses.asdict(mcore_config.ddp))
         if use_lora:

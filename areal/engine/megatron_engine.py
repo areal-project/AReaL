@@ -526,7 +526,10 @@ class MegatronEngine(TrainEngine):
             mpu.get_data_parallel_group(),
         )
 
-    def _apply_megatron_bridge_lora(self) -> None:
+    def _create_megatron_bridge_lora_hook(
+        self,
+    ) -> Callable[[list[nn.Module]], list[nn.Module]]:
+        """Create a pre-wrap hook that injects LoRA before the model is wrapped in DDP."""
         from megatron.bridge.peft.lora import LoRA as MegatronBridgeLoRA
 
         from areal.engine.megatron_utils.megatron_lora import (
@@ -534,7 +537,6 @@ class MegatronEngine(TrainEngine):
         )
 
         apply_megatron_bridge_lora_patch()
-        assert self.model is not None, "Model must be initialized before applying LoRA."
         assert self.bridge_cls == "megatron-bridge"
 
         target_modules = list(self.config.target_modules or [])
@@ -552,22 +554,45 @@ class MegatronEngine(TrainEngine):
             alpha=self.config.lora_alpha,
             dropout=0.0,
         )
-        self.model = _MegatronModelList(self.bridge_lora(self.model, training=True))
-        self.bridge_lora.set_params_to_save(self.model)
 
-        total_params = sum(param.numel() for param in self.model.parameters())
-        trainable_params = sum(
-            param.numel() for param in self.model.parameters() if param.requires_grad
-        )
-        self.logger.info(
-            "Applied Megatron Bridge LoRA: target_modules=%s, rank=%s, alpha=%s, trainable=%s/%s (%.4f%%)",
-            target_modules,
-            self.config.lora_rank,
-            self.config.lora_alpha,
-            trainable_params,
-            total_params,
-            100.0 * trainable_params / max(total_params, 1),
-        )
+        # A closure, not a bound method: some MoE layers deepcopy the provider with its
+        # hooks, and the engine cannot be copied.
+        def apply_lora(model: list[nn.Module]) -> list[nn.Module]:
+            model = self.bridge_lora(model, training=True)
+            self.bridge_lora.set_params_to_save(model)
+
+            params = [param for chunk in model for param in chunk.parameters()]
+            total_params = sum(param.numel() for param in params)
+            trainable_params = sum(
+                param.numel() for param in params if param.requires_grad
+            )
+            self.logger.info(
+                "Applied Megatron Bridge LoRA: target_modules=%s, rank=%s, alpha=%s, trainable=%s/%s (%.4f%%)",
+                target_modules,
+                self.config.lora_rank,
+                self.config.lora_alpha,
+                trainable_params,
+                total_params,
+                100.0 * trainable_params / max(total_params, 1),
+            )
+            return model
+
+        return apply_lora
+
+    def _check_lora_params_in_ddp(self) -> None:
+        """Raise if DDP would leave the gradient of a trainable parameter local."""
+        missing = [
+            name
+            for chunk in self.model
+            if isinstance(chunk, DDP)
+            for name, param in chunk.named_parameters()
+            if param.requires_grad and not hasattr(param, "main_grad")
+        ]
+        if missing:
+            raise RuntimeError(
+                f"{len(missing)} trainable parameters were added after Megatron DDP was "
+                f"built, so their gradients would not be reduced over ranks: {missing[:4]}"
+            )
 
     def initialize(self, addr: str | None, ft_spec: FinetuneSpec, *args, **kwargs):
         try:
@@ -720,6 +745,11 @@ class MegatronEngine(TrainEngine):
                     bridge_type=self.bridge_cls,
                     is_critic=self.config.is_critic,
                     use_lora=self.config.use_lora,
+                    pre_wrap_hook=(
+                        self._create_megatron_bridge_lora_hook()
+                        if self.config.use_lora
+                        else None
+                    ),
                 )
                 if self.config.gradient_checkpointing:
                     vision_blocks = checkpoint_qwen3_5_vision_blocks(models)
@@ -738,11 +768,11 @@ class MegatronEngine(TrainEngine):
             entropy_requires_grad=self.mcore_config.entropy_requires_grad,
         )
 
-        if self.config.use_lora:
-            self._apply_megatron_bridge_lora()
-
         with self.device:
             self._load_model_from_hf(self.config.path)
+
+        if self.config.use_lora:
+            self._check_lora_params_in_ddp()
 
         # NOTE: Clear high_precision_init_val for FP8 parameters.
         #
