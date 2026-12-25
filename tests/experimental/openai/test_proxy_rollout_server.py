@@ -20,6 +20,7 @@ from areal.experimental.openai.cache import InteractionCache
 from areal.experimental.openai.client import ContextLengthExceededError
 from areal.experimental.openai.proxy import proxy_rollout_server as srv
 from areal.experimental.openai.proxy import workflow as proxy_workflow
+from areal.experimental.openai.proxy.client_session import OpenAIProxyClient
 from areal.experimental.openai.proxy.server import (
     SessionData,
     derive_session_gateway_api_key,
@@ -278,6 +279,76 @@ async def test_responses_http_auxiliary_materializes_tools(monkeypatch, with_too
     )
     assert set(exported) == ({"solve", "title"} if with_tools else {"solve"})
     assert exported["title" if with_tools else "solve"].reward == 1.0
+
+
+@pytest.mark.asyncio
+async def test_responses_http_forwards_top_k_and_stop_to_engine(monkeypatch):
+    """Sampling fields outside the OpenAI schema must reach the engine request."""
+    from tokenizers import Tokenizer
+    from tokenizers.models import WordLevel
+    from tokenizers.pre_tokenizers import WhitespaceSplit
+    from transformers import PreTrainedTokenizerFast
+
+    from areal.experimental.openai.client import ArealOpenAI
+
+    backend = Tokenizer(
+        WordLevel(
+            {"[UNK]": 0, "[EOS]": 1, "user": 2, "assistant": 3, "task": 4, "answer": 5},
+            unk_token="[UNK]",
+        )
+    )
+    backend.pre_tokenizer = WhitespaceSplit()
+    tokenizer = PreTrainedTokenizerFast(
+        tokenizer_object=backend, unk_token="[UNK]", eos_token="[EOS]"
+    )
+    tokenizer.chat_template = (
+        "{% for m in messages %}{{ m.role }} {{ m.content }} [EOS] {% endfor %}"
+        "{% if add_generation_prompt %}assistant {% endif %}"
+    )
+    requests = []
+
+    class Engine:
+        async def agenerate(self, request):
+            requests.append(request)
+            return ModelResponse(
+                input_tokens=list(request.input_ids),
+                output_tokens=[5, 1],
+                output_logprobs=[-0.2, -0.2],
+                output_versions=[0, 0],
+                stop_reason="stop",
+                tokenizer=tokenizer,
+            )
+
+    client = ArealOpenAI(
+        engine=Engine(),
+        tokenizer=tokenizer,
+        chat_template_type="hf",
+        reasoning_parser="",
+        api_key="test",
+        base_url="http://test.invalid/v1",
+    )
+    monkeypatch.setattr(srv, "_openai_client", client)
+    monkeypatch.setitem(srv._session_cache, "task", SessionData(session_id="task"))
+    monkeypatch.setitem(srv._api_key_to_session, "task-key", "task")
+    try:
+        async with _client() as http:
+            response = await http.post(
+                "/responses",
+                headers={"Authorization": "Bearer task-key"},
+                json={
+                    "model": "test",
+                    "input": "task",
+                    "max_output_tokens": 8,
+                    "top_k": 3,
+                    "stop": ["END"],
+                },
+            )
+    finally:
+        await client.close()
+
+    assert response.status_code == 200, response.text
+    assert requests[0].gconfig.top_k == 3
+    assert requests[0].gconfig.stop == ["END"]
 
 
 @pytest.mark.asyncio
@@ -2700,6 +2771,110 @@ class TestExportTrajectories:
     and admin-key authentication.  This eliminates routing ambiguity when
     an API key has been reused across sessions.
     """
+
+    @staticmethod
+    async def _export_rewards(
+        rewards: dict[str, float | None],
+        *,
+        is_eval: bool,
+        suite: str | None,
+        style: str,
+        collect: bool,
+    ) -> tuple[dict[str, float | None], dict]:
+        """Round-trip a finished session through the proxy client and server."""
+        session = SessionData(session_id="task")
+        for key, reward in rewards.items():
+            turn = _prm_interaction(key, [1], [2], [{"role": "user", "content": key}])
+            turn.reward = reward
+            session.completions[key] = turn
+        session.finish()
+        srv._session_cache[session.session_id] = session
+
+        async with _client() as http:
+            # Adapt the in-process ASGI transport to the client's aiohttp interface.
+            @asynccontextmanager
+            async def post(url, **kwargs):
+                response = await http.post(url, **kwargs)
+                yield SimpleNamespace(
+                    raise_for_status=response.raise_for_status,
+                    json=AsyncMock(return_value=response.json()),
+                )
+
+            transport = MagicMock()
+            transport.post.side_effect = post
+            client = OpenAIProxyClient(
+                session=transport,
+                base_url=str(http.base_url),
+                task_id="task",
+                admin_api_key=_ADMIN_KEY,
+            )
+            client.session_id = session.session_id
+            exported = await client.export_interactions(
+                style=style,
+                is_eval=is_eval,
+                eval_suite=suite,
+                collect_eval_scores=collect,
+            )
+        scores = {key: turn.reward for key, turn in exported.items()}
+        return scores, transport.post.call_args.kwargs["json"]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "is_eval,suite,collect,style,unscored_reward",
+        [
+            (False, None, False, "individual", 0.0),
+            (True, None, False, "individual", 0.0),
+            (True, "math", False, "individual", 0.0),
+            (True, None, True, "individual", None),
+            (True, "math", True, "individual", None),
+            (True, "math", True, "concat", None),
+        ],
+    )
+    async def test_client_exports_rewards_by_mode(
+        self, is_eval, suite, collect, style, unscored_reward
+    ):
+        """Only discounted exports fill an unscored response with zero."""
+        scores, payload = await self._export_rewards(
+            {"wrong": 0.0, "unscored": None},
+            is_eval=is_eval,
+            suite=suite,
+            style=style,
+            collect=collect,
+        )
+        assert scores == {"wrong": 0.0, "unscored": unscored_reward}
+        assert payload["is_eval"] is is_eval
+        if suite is None:
+            assert "eval_suite" not in payload
+        else:
+            assert payload["eval_suite"] == suite
+
+    @pytest.mark.asyncio
+    async def test_export_scopes_process_rewards_and_fallback_per_suite(
+        self, monkeypatch
+    ):
+        """One suite's scoring failure leaves the other suite's metrics intact."""
+
+        class Scorer(BaseScorer):
+            name = "judge"
+
+            async def evaluate(self, interaction, ctx):
+                if interaction.interaction_id == "unscored":
+                    raise TimeoutError("judge timed out")
+                return 0.5
+
+        runner = PRMRunner(PRMConfig(scorers=[Scorer()], error_policy="keep_original"))
+        monkeypatch.setattr(srv, "_prm_runner", runner)
+        monkeypatch.setattr(stats_tracker, "TRACKERS", {})
+        for suite, rewards in [("math", {"correct": 1.0}), ("qa", {"unscored": None})]:
+            scores, _ = await self._export_rewards(
+                rewards, is_eval=True, suite=suite, style="concat", collect=True
+            )
+            assert scores == rewards
+
+        metrics = stats_tracker.export_all(reduce_group=None)
+        assert metrics["eval/math/workflow/prm_trajectory_reward/judge"] == 0.5
+        assert metrics["eval/math/workflow/prm_fallback"] == 0.0
+        assert metrics["eval/qa/workflow/prm_fallback"] == 1.0
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("first", ["A", None])

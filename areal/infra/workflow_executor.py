@@ -11,6 +11,7 @@ import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any, Generic, TypeVar, Protocol
+from urllib.parse import quote
 from collections.abc import Generator
 from collections import deque
 import torch
@@ -42,8 +43,7 @@ from areal.v2.inference_service.router.client import backend_session
 from areal.v2.inference_service.router.backend import RoutingError
 from areal.experimental.openai.types import (
     InteractionWithTokenLogpReward,
-    concat_string_interactions,
-    concat_tensor_interactions,
+    concat_interactions,
 )
 from areal.utils import logging, perf_tracer, stats_tracker
 from areal.infra.utils.concurrent import get_executor
@@ -56,6 +56,9 @@ if TYPE_CHECKING:
 
 
 _REJECTED_TRAJECTORY_CLEAR_TIMEOUT_SECONDS = 5.0
+_TRAJECTORY_METADATA_KEYS = frozenset(
+    {"rollout_reward", "rollout_group", "eval_scores"}
+)
 
 
 def check_trajectory_format(
@@ -251,6 +254,8 @@ class _RolloutTaskInput:
     workflow: RolloutWorkflow
     should_accept_fn: Callable[[dict[str, Any]], bool] | None = None
     is_eval: bool = False
+    eval_suite: str | None = None
+    collect_eval_scores: bool = False
 
 
 @dataclass(frozen=True)
@@ -936,7 +941,7 @@ class WorkflowExecutor:
         self._staleness_manager = staleness_manager
 
         # For trajectory format checking
-        self._expected_trajectory_keys: set | None = None
+        self._expected_trajectory_keys: dict[str | None, set[str]] = {}
 
         # Dispatcher will be initialized in initialize() after staleness_manager is ready
         self._dispatcher: (
@@ -1074,6 +1079,7 @@ class WorkflowExecutor:
         task_id: int,
         is_eval: bool,
         sample_metadata: list[dict[str, Any]] | None = None,
+        eval_suite: str | None = None,
     ) -> tuple[bool, str]:
         if traj is None:
             return False, "trajectory is None"
@@ -1143,6 +1149,10 @@ class WorkflowExecutor:
             # Directory is named by batch-global max version (global_tail).
             # Individual records may have tail_version <= global_tail.
             version_dir = os.path.join(dump_dir, str(global_tail))
+            if is_eval and eval_suite is not None:
+                # Escape dots too so a suite cannot be ".." or collide with "42.jsonl".
+                suite_dir = quote(eval_suite, safe="").replace(".", "%2E")
+                version_dir = os.path.join(version_dir, suite_dir)
             await aiofiles.os.makedirs(version_dir, exist_ok=True)
 
             # Handle batched trajectories
@@ -1191,6 +1201,8 @@ class WorkflowExecutor:
                         "prompt": split["prompt_text"],
                         "completion": split["completion_text"],
                     }
+                    if is_eval and eval_suite is not None:
+                        record["eval_suite"] = eval_suite
                     if split["segments"] is not None:
                         record["segments"] = split["segments"]
                     if sample_metadata is not None and sample_metadata[i]:
@@ -1392,14 +1404,19 @@ class WorkflowExecutor:
         async def _execute_workflow() -> WorkflowTaskResult | None:
             """Execute workflow.arun_episode and apply AReaL-specific logic."""
             task_id = pending_task.task_id
+            suite = pending_task.eval_suite
 
             # Set task_id in ContextVar before entering arun_episode
             perf_tracer.set_task_id(task_id)
 
             # Set workflow execution context
-            workflow_context.set(
-                WorkflowContext(is_eval=pending_task.is_eval, task_id=task_id)
+            context = WorkflowContext(
+                is_eval=pending_task.is_eval,
+                task_id=task_id,
+                eval_suite=suite,
+                collect_eval_scores=pending_task.collect_eval_scores,
             )
+            workflow_context.set(context)
 
             manager = self.staleness_manager
             traj: dict[str, Any] | None = None
@@ -1422,23 +1439,25 @@ class WorkflowExecutor:
                         {
                             k: v
                             for k, v in traj.items()
-                            if k not in {"rollout_reward", "rollout_group"}
+                            if k not in _TRAJECTORY_METADATA_KEYS
                         }
                         if "input_ids" in traj
                         else traj
                     )
                     check_trajectory_format(
                         format_data,
-                        expected_keys=self._expected_trajectory_keys,
+                        expected_keys=self._expected_trajectory_keys.get(suite),
                         logger=self.logger,
                     )
                     # Track expected keys for consistency checking
                     if isinstance(traj, dict) and "input_ids" in traj:
-                        if self._expected_trajectory_keys is None:
-                            self._expected_trajectory_keys = set(format_data.keys())
+                        if suite not in self._expected_trajectory_keys:
+                            self._expected_trajectory_keys[suite] = set(
+                                format_data.keys()
+                            )
                             self.logger.info(
                                 "Trajectory format check: tracking keys %s",
-                                self._expected_trajectory_keys,
+                                self._expected_trajectory_keys[suite],
                             )
 
                 # Convert InteractionWithTokenLogpReward to tensor dict if needed.
@@ -1455,13 +1474,12 @@ class WorkflowExecutor:
                         trajectory_metadata = [
                             dict(v.metadata or {}) for v in traj.values()
                         ]
-                    if all(v.has_tensor_data for v in traj.values()):
-                        try:
-                            traj = concat_tensor_interactions(traj)
-                        except (TypeError, ValueError) as exc:
-                            raise WorkflowContractError(str(exc)) from exc
-                    else:
-                        traj = concat_string_interactions(traj)
+                    try:
+                        traj = concat_interactions(
+                            traj, collect_eval_scores=context.score_responses
+                        )
+                    except (TypeError, ValueError) as exc:
+                        raise WorkflowContractError(str(exc)) from exc
 
                 assert traj is None or isinstance(traj, dict), traj
                 if traj is not None and "input_ids" in traj:
@@ -1499,6 +1517,7 @@ class WorkflowExecutor:
                         task_id,
                         pending_task.is_eval,
                         sample_metadata=trajectory_metadata,
+                        eval_suite=suite,
                     )
                     if not dump_success:
                         self.logger.warning(
@@ -1602,6 +1621,8 @@ class WorkflowExecutor:
         task_id: int | None = None,
         is_eval: bool = False,
         callback_addr: str | None = None,
+        eval_suite: str | None = None,
+        collect_eval_scores: bool = False,
     ) -> int:
         """Submit a rollout request to the workflow executor.
 
@@ -1619,6 +1640,8 @@ class WorkflowExecutor:
             should_accept_fn=should_accept_fn,
             task_id=task_id,
             is_eval=is_eval,
+            eval_suite=eval_suite,
+            collect_eval_scores=collect_eval_scores,
         )
 
         # Delegate to dispatcher

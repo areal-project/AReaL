@@ -28,8 +28,7 @@ from areal.experimental.openai.anthropic import (
 from areal.experimental.openai.client import ArealOpenAI
 from areal.experimental.openai.types import (
     InteractionWithTokenLogpReward,
-    concat_string_interactions,
-    concat_tensor_interactions,
+    concat_interactions,
     configure_r3_interactions,
     normalize_group_rewards,
 )
@@ -65,7 +64,7 @@ from areal.v2.inference_service.vllm.bridge import VLLMBridgeBackend
 
 logger = logging.getLogger("InferenceDataProxy")
 
-_INLINE_TRAJECTORY_FIELDS = frozenset(("rewards", "original_rewards"))
+_INLINE_TRAJECTORY_FIELDS = frozenset(("rewards", "original_rewards", "eval_scores"))
 
 
 def _remotize_trajectory(traj: dict[str, Any], node_addr: str) -> dict[str, Any]:
@@ -987,10 +986,15 @@ def create_app(config: DataProxyConfig) -> FastAPI:
                     continue
                 try:
                     _, interactions = session.export_trajectory(
-                        discount=body.discount,
+                        discount=body.reward_discount,
                         style=body.style,
                         trajectory_id=body.trajectory_id,
                         drop_retry_orphans=body.drop_retry_orphans,
+                        include_unscored=(
+                            body.score_responses
+                            and body.remove_session
+                            and not body.discard_trajectory
+                        ),
                     )
                     grouped_interactions.append(interactions)
                 except KeyError:
@@ -1021,9 +1025,7 @@ def create_app(config: DataProxyConfig) -> FastAPI:
                             is_eval=body.is_eval,
                         )
                     except Exception:
-                        logger.exception(
-                            "PRM runner failed for session %s; rejecting group", sid
-                        )
+                        logger.exception("PRM runner failed for session %s", sid)
                         return None
 
                 # Match v1's independently exported group members. Serial judge
@@ -1036,18 +1038,18 @@ def create_app(config: DataProxyConfig) -> FastAPI:
                             export_session_ids, grouped_interactions, strict=True
                         )
                     ]
-                rejected = False
-                for index, task in enumerate(tasks):
+                # Per-answer evaluation can retain a partial PRM group.
+                grouped_interactions = []
+                for task in tasks:
                     result = task.result()
                     if result is None:
-                        rejected = True
                         continue
                     scored, session_stats = result
-                    grouped_interactions[index] = scored
+                    grouped_interactions.append(scored)
                     # Match v1: successfully scored sessions contribute metrics
                     # even if a different member later rejects the whole group.
                     prm_stats.extend(session_stats)
-                if rejected:
+                if not body.score_responses and len(grouped_interactions) != len(tasks):
                     grouped_interactions = []
 
             usable_interactions = [
@@ -1088,7 +1090,8 @@ def create_app(config: DataProxyConfig) -> FastAPI:
                 last_interaction = interactions[next(reversed(interactions))]
                 for interaction in interactions.values():
                     interaction.rollout_index = rollout_index
-                    interaction.rollout_reward = last_interaction.reward
+                    if not body.score_responses:
+                        interaction.rollout_reward = last_interaction.reward
                 merged.update(interactions)
 
             configure_r3_interactions(
@@ -1097,13 +1100,13 @@ def create_app(config: DataProxyConfig) -> FastAPI:
                 topk=config.r3_topk,
             )
 
-            if not merged:
-                traj = {}
-            elif all(v.has_tensor_data for v in merged.values()):
-                traj = concat_tensor_interactions(merged)
-                traj = _remotize_trajectory(traj, node_addr=config.serving_addr)
-            else:
-                traj = concat_string_interactions(merged)
+            traj = {}
+            if merged:
+                traj = concat_interactions(
+                    merged, collect_eval_scores=body.score_responses
+                )
+                if "input_ids" in traj:
+                    traj = _remotize_trajectory(traj, node_addr=config.serving_addr)
 
             serialized = serialize_value(traj)
             if prm_stats is not None:

@@ -13,6 +13,7 @@ from areal.trainer.dpo_trainer import DPOTrainer
 from areal.trainer.rl_trainer import PPOTrainer
 from areal.trainer.rw_trainer import RWTrainer
 from areal.trainer.sft_trainer import SFTTrainer
+from areal.trainer.validation import EvaluationSuite
 from areal.utils import stats_logger as stats_logger_module
 from areal.utils.stats_logger import StatsLogger
 
@@ -94,7 +95,7 @@ class _FailingPPOActor:
     def prepare_batch(self, *_args, **_kwargs):
         return [{}]
 
-    def compute_advantages(self, _rollout_batch):
+    def compute_advantages(self, _rollout_batch, **_kwargs):
         return [{}]
 
     def get_device_stats(self) -> _FakeDeviceStats:
@@ -156,8 +157,10 @@ def _build_supervised_trainer(
 
 def _build_ppo_trainer(events: list[tuple], *, recovered: bool = False):
     trainer = PPOTrainer.__new__(PPOTrainer)
+    trainer._validation_suites = []
     trainer.mopd_execution_plan = None
     trainer.config = SimpleNamespace(
+        valid_dataset=None,
         scheduler=SimpleNamespace(type="local"),
         total_train_epochs=1,
         total_train_steps=None,
@@ -481,7 +484,7 @@ def test_ppo_initial_eval_offloads_rollout_when_evaluation_fails(monkeypatch):
     events: list[str] = []
     trainer = PPOTrainer.__new__(PPOTrainer)
     trainer.eval_rollout = object()
-    trainer.valid_dataloader = object()
+    trainer._validation_suites = [EvaluationSuite(None, [], 1, workflow=object())]
     trainer.evaluator = _CallbackEvaluator()
     trainer._should_offload_rollout = True
     trainer._onload_rollout = lambda *, is_eval: events.append(f"onload:{is_eval}")
@@ -494,10 +497,7 @@ def test_ppo_initial_eval_offloads_rollout_when_evaluation_fails(monkeypatch):
     trainer._evaluate_fn = fail_evaluation
 
     with pytest.raises(RuntimeError, match="evaluation failed"):
-        trainer._evaluate_before_train(
-            eval_workflow=object(),
-            eval_workflow_kwargs=None,
-        )
+        trainer._evaluate_before_train()
 
     assert events == ["onload:True", "evaluate", "offload:True"]
 
@@ -507,13 +507,10 @@ def test_ppo_consumes_initial_eval_without_complete_evaluation_inputs():
     evaluator = _RecordingEvaluator()
     trainer = PPOTrainer.__new__(PPOTrainer)
     trainer.eval_rollout = object()
-    trainer.valid_dataloader = object()
+    trainer._validation_suites = [EvaluationSuite(None, [], 1)]
     trainer.evaluator = evaluator
 
-    ran = trainer._evaluate_before_train(
-        eval_workflow=None,
-        eval_workflow_kwargs=None,
-    )
+    ran = trainer._evaluate_before_train()
 
     assert ran is False
     assert evaluator.callbacks == [None]
@@ -598,6 +595,7 @@ def test_training_scopes_match_rollout_backend(
 
     trainer = _build_ppo_trainer([])
     trainer.config.rollout._version = version
+    trainer._validation_suites = [EvaluationSuite(None, [], 1)]
     trainer.config.scheduler.type = scheduler
     trainer.config.cluster = SimpleNamespace(fileroot=str(tmp_path))
     trainer._workflow_scopes = ExitStack()
@@ -629,3 +627,117 @@ def test_training_scopes_match_rollout_backend(
     finally:
         trainer._workflow_scopes.close()
     assert not list(tmp_path.iterdir())
+
+
+@pytest.mark.parametrize(
+    "template,defaults,overrides,samples,error",
+    [
+        (
+            "hf",
+            {"temperature": 0.5, "max_tokens": 16},
+            {"temperature": 0.0},
+            None,
+            None,
+        ),
+        ("hf", {"seed": 0}, {}, 4, "seed"),
+        ("hf", {"seed": 42}, {}, None, "seed"),
+        ("hf", {"seed": 42}, {}, 1, None),
+        ("hf", {}, {"stop": ["end"]}, None, None),
+        ("concat", {}, {"stop": ["end"]}, None, "stop.*concat"),
+        ("concat", {"stop": ["end"]}, {}, None, "stop.*concat"),
+        ("concat", {"stop": ["end"]}, {"stop": []}, None, None),
+    ],
+)
+def test_proxy_suite_workflow_resolution_and_sampling(
+    template, defaults, overrides, samples, error
+):
+    """Each suite validates the settings of its effective workflow before training."""
+    from areal.api.cli_args import (
+        AgentConfig,
+        DatasetSourceConfig,
+        ValidationSuiteConfig,
+    )
+
+    trainer = _build_ppo_trainer([])
+    workflow = "areal.workflow.openai.math_agent.MathAgent"
+    trainer.config.rollout.agent = AgentConfig(
+        agent_cls_path=workflow, chat_template_type=template
+    )
+    trainer.config.rollout.deterministic_sampling = True
+    trainer.config.eval_gconfig = SimpleNamespace(n_samples=4, seed=None)
+    suites = {
+        "math": ValidationSuiteConfig(
+            sources=[
+                DatasetSourceConfig(path="gsm8k", type="rl"),
+                DatasetSourceConfig(path="aime", type="rl"),
+            ],
+            n_samples=samples,
+            **overrides,
+        ),
+        "other": ValidationSuiteConfig(
+            path="other", workflow="second.Agent", top_p=0.8
+        ),
+    }
+    trainer._validation_suites = [
+        EvaluationSuite(
+            name, [], cfg.n_samples or trainer.config.eval_gconfig.n_samples, cfg
+        )
+        for name, cfg in suites.items()
+    ]
+    trainer._requires_proxy_workflow = lambda wf: isinstance(wf, str)
+    trainer._ensure_proxy_started = Mock()
+    expected = (
+        pytest.raises(ValueError, match=f"math.*{error}")
+        if error
+        else pytest.raises(_StopAfterFirstUpdate)
+    )
+    with expected:
+        trainer.train(
+            workflow=object(), eval_workflow=workflow, eval_workflow_kwargs=defaults
+        )
+    if error:
+        trainer._ensure_proxy_started.assert_not_called()
+    else:
+        assert {s.name: (s.workflow, s.kwargs) for s in trainer._validation_suites} == {
+            "math": (workflow, defaults | overrides),
+            "other": ("second.Agent", {"top_p": 0.8}),
+        }
+
+
+@pytest.mark.parametrize(
+    "seed,samples,overrides,error",
+    [
+        (42, 1, {}, None),
+        (42, 4, {}, "seed"),
+        (None, 4, {}, None),
+        (None, 4, {"temperature": 0.0}, "workflow class or import path"),
+    ],
+)
+def test_spmd_suite_reuses_native_workflow_sampling(
+    monkeypatch, seed, samples, overrides, error
+):
+    """An existing workflow keeps its own generation settings when a suite changes k."""
+    from areal.api.cli_args import GenerationHyperparameters, ValidationSuiteConfig
+    from areal.workflow.rlvr import RLVRWorkflow
+
+    monkeypatch.setenv("AREAL_SPMD_MODE", "1")
+    trainer = _build_ppo_trainer([])
+    trainer.config.rollout.deterministic_sampling = True
+    trainer.config.eval_gconfig = GenerationHyperparameters(n_samples=1, seed=seed)
+    config = ValidationSuiteConfig(path="gsm8k", n_samples=samples, **overrides)
+    trainer._validation_suites = [EvaluationSuite("math", [], samples, config)]
+    workflow = RLVRWorkflow(
+        reward_fn=lambda *args: 1.0,
+        gconfig=trainer.config.eval_gconfig,
+        tokenizer=SimpleNamespace(pad_token_id=0, eos_token_id=1),
+    )
+    expected = (
+        pytest.raises(ValueError, match=f"math.*{error}")
+        if error
+        else pytest.raises(_StopAfterFirstUpdate)
+    )
+    with expected:
+        trainer.train(workflow=workflow, eval_workflow=workflow)
+    if not error:
+        (suite,) = trainer._validation_suites
+        assert suite.workflow is workflow and suite.kwargs == {}

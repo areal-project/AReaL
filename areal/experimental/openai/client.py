@@ -1818,6 +1818,8 @@ class AsyncResponsesWithReward(BaseAsyncResponses):
         temperature: float | None | NotGiven = NOT_GIVEN,
         top_p: float | None | NotGiven = NOT_GIVEN,
         frequency_penalty: float | None | NotGiven = NOT_GIVEN,
+        top_k: int | None | NotGiven = NOT_GIVEN,
+        stop: str | list[str] | None | NotGiven = NOT_GIVEN,
         extra_body: Body | None = None,
         areal_cache: dict[str, InteractionWithTokenLogpReward] | None = None,
         processor_cache: ProcessorCallCache | None = None,
@@ -1940,7 +1942,9 @@ class AsyncResponsesWithReward(BaseAsyncResponses):
             interaction_id=resp_id,
         )
 
-        stop = kwargs.get("stop", None)
+        if is_omitted(top_k):
+            top_k = None
+        stop = None if is_omitted(stop) else stop
         if stop is not None and self.chat_template_type == "concat":
             logger.warning(
                 "stop tokens are not supported in concat mode yet; ignoring stop tokens."
@@ -1956,6 +1960,7 @@ class AsyncResponsesWithReward(BaseAsyncResponses):
             max_new_tokens=max_new_tokens,
             max_tokens=total_tokens,
             top_p=top_p_val,
+            top_k=int(top_k) if top_k is not None else GenerationHyperparameters.top_k,
             stop=stop,
             greedy=temp == 0,
             frequency_penalty=frequency_penalty,

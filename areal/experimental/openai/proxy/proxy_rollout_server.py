@@ -24,8 +24,12 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from openai.types.chat import ChatCompletion, ChatCompletionChunk
 from openai.types.chat.completion_create_params import CompletionCreateParams
 from openai.types.responses import Response
-from openai.types.responses.response_create_params import ResponseCreateParams
+from openai.types.responses.response_create_params import (
+    ResponseCreateParamsNonStreaming,
+    ResponseCreateParamsStreaming,
+)
 from pydantic import BaseModel
+from typing_extensions import TypedDict
 
 from areal.api.cli_args import NameResolveConfig
 from areal.experimental.openai.anthropic import (
@@ -44,6 +48,7 @@ from areal.infra.utils.http import (
     context_length_error_message as _backend_context_length_message,
 )
 from areal.infra.utils.http import validate_admin_api_key
+from areal.infra.workflow_context import rollout_stat_scope
 from areal.utils import name_resolve, names, seeding, stats_tracker
 from areal.utils.dynamic_import import import_from_string
 from areal.utils.environ import envs
@@ -1597,12 +1602,33 @@ async def _deferred_openai_sse_stream(
             await openai_stream.aclose()
 
 
+class _ResponseSamplingParams(TypedDict, total=False):
+    # Engine sampling options that the OpenAI SDK sends through extra_body.
+    top_k: int | None
+    stop: str | list[str] | None
+
+
+class _ResponseRequestNonStreaming(
+    ResponseCreateParamsNonStreaming, _ResponseSamplingParams, total=False
+):
+    pass
+
+
+class _ResponseRequestStreaming(
+    ResponseCreateParamsStreaming, _ResponseSamplingParams, total=False
+):
+    pass
+
+
+ResponseRequest = _ResponseRequestNonStreaming | _ResponseRequestStreaming
+
+
 @app.post(
     f"/{RESPONSES_PATHNAME}",
     dependencies=[Depends(validate_json_request)],
 )
 async def responses(
-    request: ResponseCreateParams, session_id: str = Depends(_require_session_key)
+    request: ResponseRequest, session_id: str = Depends(_require_session_key)
 ) -> Response:
     """OpenAI-compatible responses endpoint."""
     if _openai_client is None:
@@ -1809,6 +1835,7 @@ async def _score_prm_branches(
     *,
     session_id: str,
     is_eval: bool,
+    eval_suite: str | None = None,
 ) -> dict[str, InteractionWithTokenLogpReward]:
     """Score each exported root-to-leaf trajectory in branch-local isolation.
 
@@ -1832,7 +1859,7 @@ async def _score_prm_branches(
     scored_interactions, stats = await score_prm_branches(
         interactions, runner, session_id=session_id, is_eval=is_eval
     )
-    stats.record(is_eval=is_eval)
+    stats.record(is_eval=is_eval, eval_suite=eval_suite)
     return scored_interactions
 
 
@@ -1897,7 +1924,7 @@ async def export_trajectories(
         )
     try:
         interactions = session_data.export_interactions(
-            discount=request.discount,
+            discount=request.reward_discount,
             style=request.style,
             drop_retry_orphans=request.drop_retry_orphans,
             episode_reward=request.episode_reward,
@@ -1923,6 +1950,7 @@ async def export_trajectories(
                     _prm_runner,
                     session_id=session_id,
                     is_eval=request.is_eval,
+                    eval_suite=request.eval_suite,
                 )
             except Exception:
                 keep_original = _prm_runner.config.error_policy == "keep_original"
@@ -1935,9 +1963,9 @@ async def export_trajectories(
                 )
                 if not keep_original:
                     interactions = {}
-            stats_tracker.get("eval-rollout" if request.is_eval else "rollout").scalar(
-                prm_fallback=float(keep_original)
-            )
+            stats_tracker.get(
+                rollout_stat_scope(request.is_eval, request.eval_suite)
+            ).scalar(prm_fallback=float(keep_original))
     finally:
         # Never reopen an export after finalization, even if scoring is cancelled.
         active = _finish_export(session_data)

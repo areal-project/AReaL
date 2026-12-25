@@ -81,13 +81,21 @@ def _run(agent, output_item: dict, requests: list[dict]) -> float:
     return asyncio.run(main())
 
 
-def test_math_tool_agent_sends_configured_completion_cap():
-    """The per-call output cap is max_completion_tokens, not the total budget."""
+@pytest.mark.parametrize(
+    "sampling,cap",
+    [({}, 1024), ({"max_new_tokens": 64, "top_k": 3, "stop": ["END"]}, 64)],
+)
+def test_math_tool_agent_sends_configured_completion_cap(sampling, cap):
+    """The Responses SDK receives the effective sampling settings for each run."""
     requests = []
-    _run(math_agent.MathToolAgent(**EXAMPLE_KWARGS), _FINAL_ANSWER, requests)
+    _run(
+        math_agent.MathToolAgent(**EXAMPLE_KWARGS, **sampling), _FINAL_ANSWER, requests
+    )
 
     assert len(requests) == 1
-    assert requests[0]["max_output_tokens"] == 1024
+    assert requests[0]["max_output_tokens"] == cap
+    for key in ("top_k", "stop"):
+        assert requests[0].get(key) == sampling.get(key)
     assert requests[0]["temperature"] == 1.0
     assert requests[0]["top_p"] == 1.0
 
