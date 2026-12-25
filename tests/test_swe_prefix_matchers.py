@@ -203,7 +203,7 @@ def test_swe_tool_id_prefix_matcher_plain_assistant_mismatch_warns_and_rejects(
 
 
 def test_swe_tool_id_prefix_matcher_token_limit_resume_rejects():
-    """Arena's malformed token-limit continuation remains a separate branch."""
+    """A malformed token-limit continuation remains a separate branch."""
     candidate_prefix = [
         {"role": "system", "content": "system"},
         {"role": "user", "content": "initial"},

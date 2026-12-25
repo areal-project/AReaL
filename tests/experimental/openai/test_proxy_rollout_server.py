@@ -853,7 +853,7 @@ async def test_export_restores_session_and_interaction_metadata(
             headers=_admin_headers(),
             json={
                 "task_id": "metadata-test",
-                "metadata": {"arena_task_id": "arena-a", "label": "session"},
+                "metadata": {"external_task_id": "task-a", "label": "session"},
             },
         )
         assert started.status_code == 200
@@ -879,7 +879,7 @@ async def test_export_restores_session_and_interaction_metadata(
 
     assert response.status_code == 200
     restored = deserialize_interactions(response.json()["interactions"])["turn"]
-    assert restored.metadata == {"arena_task_id": "arena-a", "label": "interaction"}
+    assert restored.metadata == {"external_task_id": "task-a", "label": "interaction"}
     assert session.metadata["label"] == "session"
     assert restored.has_tensor_data is tensor_payload
     if tensor_payload:
@@ -1275,7 +1275,7 @@ def test_require_session_key_accepts_gateway_capability_for_active_session():
     session_id = srv._require_session_key(
         _Request(
             {
-                "authorization": "Bearer arena-gateway-key",
+                "authorization": "Bearer test-gateway-key",
                 "x-api-key": gateway_key,
                 "x-session-id": "task-1-0",
                 "x-session-token": session_token,

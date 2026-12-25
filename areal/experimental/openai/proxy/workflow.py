@@ -51,19 +51,6 @@ logger = logging.getLogger("OpenAIProxyWorkflow")
 
 _GROUP_FINALIZE_TIMEOUT_SECONDS = 15
 
-HARNESS_OUTCOME_METRIC_CODES = frozenset(
-    {
-        "AGENT_MAX_TURNS_EXCEEDED",
-        "AGENT_RUN_TIMEOUT",
-        "AUTONOMOUS_INCOMPLETE_NO_SHIP",
-        "GAMEAGENT_RUN_FAILED",
-        "INVALID_TOOL_JSON",
-        "LLM_CONTEXT_WINDOW_EXCEEDED",
-        "LLM_RESPONSE_FAILED",
-        "LLM_RESPONSE_TIMEOUT",
-    }
-)
-
 AgentFailureDisposition = Literal[
     "model_failure_zero",
     "system_failure_reject",
@@ -590,12 +577,7 @@ class OpenAIProxyWorkflow(RolloutWorkflow):
                 include=not is_harness_error,
             )
             if is_harness_error:
-                outcome_code = (
-                    harness_outcome_code
-                    if isinstance(harness_outcome_code, str)
-                    and harness_outcome_code in HARNESS_OUTCOME_METRIC_CODES
-                    else "OTHER"
-                )
+                outcome_code = harness_outcome_code or "OTHER"
                 OpenAIProxyWorkflow._record_turn_distribution(
                     tracker,
                     "num_turns_harness_err",
@@ -688,8 +670,7 @@ class OpenAIProxyWorkflow(RolloutWorkflow):
                 score=resolve_interaction_rollout_reward(
                     list(interactions.values()), fallback_to_last=True
                 ),
-                is_harness_error=bool(episode_metadata.get("harness_failed"))
-                or episode_metadata.get("arena_status") == "HARNESS_FAILED",
+                is_harness_error=bool(episode_metadata.get("harness_failed")),
                 harness_outcome_code=episode_metadata.get("harness_outcome_code"),
             )
             return interactions
@@ -973,6 +954,8 @@ class OpenAIProxyWorkflow(RolloutWorkflow):
 
         self._set_individual_rollout_reward(interactions)
         episode_metadata = await self._get_agent_episode_metadata()
+        # Use only the agent's bounded metric code, never a free-form failure reason.
+        harness_outcome_code = episode_metadata.get("harness_outcome_code")
         if episode_outcome is not None:
             for key, value in episode_outcome.metadata.items():
                 episode_metadata.setdefault(key, value)
@@ -993,9 +976,8 @@ class OpenAIProxyWorkflow(RolloutWorkflow):
         self._record_interaction_stats(
             interactions,
             score=score,
-            is_harness_error=bool(episode_metadata.get("harness_failed"))
-            or episode_metadata.get("arena_status") == "HARNESS_FAILED",
-            harness_outcome_code=episode_metadata.get("harness_outcome_code"),
+            is_harness_error=bool(episode_metadata.get("harness_failed")),
+            harness_outcome_code=harness_outcome_code,
         )
         self._record_episode_outcome_metrics(episode_outcome)
         self.record_episode_metrics(data, score)

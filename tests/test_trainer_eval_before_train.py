@@ -591,10 +591,22 @@ def test_workflow_scope_failure_preserves_primary_error_and_flushes_trace(
 def test_training_scopes_match_rollout_backend(
     tmp_path, monkeypatch, version, scheduler, enabled
 ):
-    from contextlib import ExitStack
+    from contextlib import ExitStack, contextmanager
     from pathlib import Path
+    from tempfile import TemporaryDirectory
 
-    from examples.swe.arena_agent import ArenaStreamAgentWorkflow
+    from areal.infra.group_recovery import ScopedRolloutWorkflow
+
+    class TestWorkflow(ScopedRolloutWorkflow):
+        @staticmethod
+        @contextmanager
+        def training_kwargs(fileroot, kwargs):
+            with TemporaryDirectory(dir=fileroot) as directory:
+                yield {**kwargs, "recovery_directory": directory}
+
+    monkeypatch.setattr(
+        "areal.infra.group_recovery.import_from_string", lambda _: TestWorkflow
+    )
 
     trainer = _build_ppo_trainer([])
     trainer.config.rollout._version = version
@@ -616,8 +628,8 @@ def test_training_scopes_match_rollout_backend(
     try:
         with pytest.raises(Captured):
             trainer.train(
-                workflow=ArenaStreamAgentWorkflow,
-                eval_workflow="examples.swe.arena_agent.ArenaStreamAgentWorkflow",
+                workflow=TestWorkflow,
+                eval_workflow="test.TestWorkflow",
                 workflow_kwargs={"timeout": 1},
                 eval_workflow_kwargs={"timeout": 2},
             )

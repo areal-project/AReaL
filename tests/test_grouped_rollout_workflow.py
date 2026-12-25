@@ -205,7 +205,7 @@ async def test_grouped_rollout_reward_normalization_rejects_missing_reward():
 async def test_grouped_rollout_unscored_branches_preserve_healthy_slots_and_metrics(
     monkeypatch, unscored_slots, drop_incomplete, accepted
 ):
-    # Each episode has a valid terminal Arena score; some also export an
+    # Each episode has a valid terminal score; some also export an
     # unscored branch, as can happen after context compaction.
     episodes = [{f"terminal-{i}": _interaction(float(i))} for i in range(12)]
     for i in range(12 - unscored_slots, 12):

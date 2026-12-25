@@ -136,9 +136,12 @@ async def test_proxy_workflow_inline_env_backend_ok_exports_reward_and_metadata(
         reward=0.75,
         reason="solved",
         metrics={"turns": 3.0},
-        metadata={"custom_tag": "demo"},
+        metadata={"custom_tag": "demo", "source": "outcome"},
     )
     backend = _StubBackend(outcome=outcome)
+    monkeypatch.setattr(
+        backend, "get_episode_metadata", lambda: {"source": "agent"}, raising=False
+    )
     workflow = OpenAIProxyWorkflow(
         mode="inline", agent=backend, proxy_addr="http://proxy.local"
     )
@@ -157,6 +160,7 @@ async def test_proxy_workflow_inline_env_backend_ok_exports_reward_and_metadata(
     assert result["completion-1"].metadata["harness_failed"] is False
     assert result["completion-1"].metadata["harness_outcome_code"] == "solved"
     assert result["completion-1"].metadata["custom_tag"] == "demo"
+    assert result["completion-1"].metadata["source"] == "agent"
     assert len(backend.seen_proxies) == 1
     assert backend.seen_proxies[0].base_url == "http://proxy.local"
     assert backend.seen_proxies[0].session_id == "sess-test-1"

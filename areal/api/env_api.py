@@ -3,7 +3,7 @@
 """Unified Episode-level Environment API for Agentic RL backends.
 
 This module defines a pure, zero-inheritance Episode contract shared across
-black-box agent harnesses (e.g. Harbor, Arena, coding/terminal agents) and
+black-box agent harnesses (e.g. Harbor, coding/terminal agents) and
 wrapped white-box step environments (e.g. OpenEnv, Gymnasium).
 """
 
