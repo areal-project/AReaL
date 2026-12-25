@@ -257,7 +257,8 @@ jobs:
   npu-pr-tests:
     name: npu-pr-tests
     if: github.repository == 'areal-project/AReaL'
-    runs-on: linux-aarch64-a3-800i-8
+    # Validation-only: ADR-0057 A3 16-card test feds runner.
+    runs-on: linux-aarch64-a3-800i-areal-test-feds-16
     timeout-minutes: 135
     container:
       image: swr.cn-north-12.myhuaweicloud.com/ascend/areal_npu:a3-nightly
