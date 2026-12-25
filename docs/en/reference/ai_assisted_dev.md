@@ -51,10 +51,9 @@ boundaries. For example, when changing loss reduction across three engines, ask 
 calculate the expected denominator on a small batch with unequal token counts. For a new
 reward with unchanged training semantics, use `add-reward` and its tests.
 
-Codex resolves `model_instructions_file` relative to the agent TOML. The OpenCode and
-Claude Code adapters instruct the agent to read `.agents/experts/algorithm-expert.md`
-from the repository root. You can read the same guide locally if delegation is
-unavailable.
+All three adapters tell the agent to read `.agents/experts/algorithm-expert.md` from the
+repository root. Codex passes that instruction through `developer_instructions` in the
+role TOML. If delegation is unavailable, follow the same guide locally.
 
 The following guides are ordinary Markdown files under `.agents/references/`. Open them
 directly or give a general subagent a specific question and the relevant guide. No
@@ -107,12 +106,17 @@ python -m unittest tests.agent_clients.TestClientDiscovery.test_codex
 python -m unittest tests.agent_clients.TestClientDiscovery.test_opencode
 ```
 
-Codex uses the app-server's `skills/list` and `config/read` to check skills and the
-resolved project role. OpenCode uses `debug skill` and `debug agent` in pure mode,
-including skill bodies, expert prompts and read/edit permissions. For Claude Code, start
-a fresh session and check the project skills in `/skills` and roles in `/agents`. A
-successful hook test only verifies the hook contract. Record the client version and any
-runtime checks you could not perform.
+- Codex uses the app-server's `skills/list` and `config/read`. The test checks that the
+  registered role's `developer_instructions` points to the shared guide. To verify
+  behavior, inspect a delegated audit for a read of the guide before the review.
+- OpenCode checks skill paths and bodies, the expert prompt and file permissions.
+  Version 1 uses `debug skill` and `debug agent` with `--pure`. Version 2 runs
+  `debug agents` to wait for plugins, then queries `api skill.list` for this checkout on
+  the same local service. The CLI can start the service if needed.
+- For Claude Code, start a fresh session and check the project skills in `/skills` and
+  roles in `/agents`. A successful hook test only verifies the hook contract.
+
+Record the client version and any runtime checks you could not perform.
 
 ### Behavior checks
 

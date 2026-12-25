@@ -43,8 +43,8 @@
 例如，修改三个引擎的损失归约时，可以让它用各 rank 有效 token 数不同的小批次手算预期分母。 仅新增奖励函数且训练语义不变时，使用 `add-reward`
 并运行相关测试即可。
 
-Codex 以角色 TOML 文件所在目录为基准解析 `model_instructions_file`。OpenCode 和 Claude Code
-的适配文件会指示子代理从仓库根目录读取 `.agents/experts/algorithm-expert.md`。 无法委派时，可以直接按这份指南检查。
+三个客户端的适配文件都会指示子代理从仓库根目录读取 `.agents/experts/algorithm-expert.md`。Codex 通过角色 TOML 中的
+`developer_instructions` 传递这条指令。无法委派时，可以直接按这份指南检查。
 
 以下文件均位于 `.agents/references/`。可以直接查阅，也可以把具体问题和对应指南交给通用子代理，无需额外注册角色。
 
@@ -89,9 +89,13 @@ python -m unittest tests.agent_clients.TestClientDiscovery.test_codex
 python -m unittest tests.agent_clients.TestClientDiscovery.test_opencode
 ```
 
-Codex 通过 app-server 的 `skills/list` 和 `config/read` 查询技能列表和项目角色的配置路径。OpenCode 使用纯净模式下的
-`debug skill` 和 `debug agent`，还会核对 skill 正文、专家提示和读写权限。对于 Claude Code，在新会话中通过 `/skills` 和
-`/agents` 检查项目技能与角色。钩子测试只验证钩子的输入和输出。记录客户端版本和未能完成的运行时检查。
+- Codex 通过 app-server 的 `skills/list` 和 `config/read` 查询技能列表和项目角色的配置路径。测试会检查已注册角色的
+  `developer_instructions` 是否指向共享指南。验证实际行为时，查看委派记录，确认子代理在审查前读取了指南。
+- OpenCode 检查技能路径和正文、专家提示及文件读写权限。v1 使用带 `--pure` 的 `debug skill` 和 `debug agent`。 v2 先用
+  `debug agents` 等待插件加载，再通过同一个本地服务的 `api skill.list` 查询当前仓库的技能。CLI 会按需启动服务。
+- 对于 Claude Code，在新会话中通过 `/skills` 和 `/agents` 检查项目技能与角色。钩子测试只验证钩子的输入和输出。
+
+记录客户端版本和未能完成的运行时检查。
 
 ### 行为检查
 
