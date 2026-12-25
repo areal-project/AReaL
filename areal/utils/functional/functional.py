@@ -310,9 +310,18 @@ def _rejection_bounds(
                 return None, ratio
             return _check_bounds(ratio, config), ratio if compute_weight else None
     elif config.metric in ("kl_k1", "kl_k2", "kl_k3"):
+        # k3 is the only asymmetric estimator here. It estimates KL(base || new)
+        # when the tokens are drawn from the base policy, and the reject filter
+        # scores the behavior policy that produced the data against the proximal
+        # policy. Swap the operands for k3 so the filter uses r - log(r) - 1 as
+        # documented; k1(log r) and k2((log r)^2 / 2) are unchanged by the swap
+        # or already ordered correctly.
+        log_probs, log_probs_base = proximal, old
+        if config.metric == "kl_k3":
+            log_probs, log_probs_base = old, proximal
         values = KLEstimator._compute_approx_kl(
-            log_probs=proximal,
-            log_probs_base=old,
+            log_probs=log_probs,
+            log_probs_base=log_probs_base,
             kl_estimator=config.metric.removeprefix("kl_"),
             apply_clamp=False,
         )
