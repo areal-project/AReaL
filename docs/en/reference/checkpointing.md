@@ -228,6 +228,31 @@ When training resumes:
 1. Training continues from `last_step_info.next().global_step`
 1. Inference engine weights are synchronized to match recovered state
 
+### Restarting a legacy Megatron critic
+
+Older Megatron critics could register the ValueHead after DDP had built its optimizer
+buckets. A checkpoint from such a run can contain the model weights but lack optimizer
+slots for the head. Even with unchanged parallelism, loading the optimizer can fail with
+a bucket size mismatch.
+
+For standard Megatron DDP, start a **new training process** with the same experiment,
+trial and parallelism. This recovery path requires `optimizer_cpu_offload=False`. Keep
+the original recovery settings and override these fields for the first restart:
+
+```yaml
+recover:
+  mode: auto
+  no_load_optim: true
+  no_save_optim: false
+```
+
+This restores the model weights, RNG, data position and training step. **Both the actor
+and critic** start with fresh optimizers and learning rate schedules. Adam moments and
+warmup progress are lost. The schedule restarts at step zero, so cosine decay may not
+reach `min_lr` in the remaining training steps. After a new recovery checkpoint with
+optimizer state has been published, remove the `no_load_optim` override for subsequent
+restarts. Leave it off for ordinary recovery.
+
 ## Best Practices
 
 ### Frequency Guidelines

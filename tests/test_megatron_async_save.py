@@ -25,6 +25,7 @@ import weakref
 from unittest.mock import MagicMock, patch
 
 import pytest
+import torch
 
 
 def _import_checkpointer():
@@ -381,6 +382,61 @@ def test_load_checkpoint_builds_optimizer_template_with_is_loading(
     assert kwargs["is_loading"] is True
     assert kwargs["metadata"] == {"distrib_optim_sharding_type": "dp_reshardable"}
     manager.optimizer.load_state_dict.assert_called_once_with({"step": 1})
+    manager.optimizer.reload_model_params.assert_not_called()
+
+
+def test_model_only_dcp_rejects_cpu_offload_before_reading_weights(
+    patched_checkpointer, tmp_path
+):
+    """Even a stub rank without a local HDO must reject the load before DCP."""
+    mod, manager, _ = patched_checkpointer
+    manager.optimizer = types.SimpleNamespace(
+        config=types.SimpleNamespace(optimizer_cpu_offload=True),
+        is_stub_optimizer=True,
+        optimizer=None,
+    )
+    with (
+        patch.object(manager, "generate_state_dict") as template,
+        patch.object(mod, "load_dist_checkpointing") as load,
+        pytest.raises(NotImplementedError, match="optimizer_cpu_offload"),
+    ):
+        manager.load_checkpoint(str(tmp_path), with_optimizer=False, with_rng=False)
+
+    template.assert_not_called()
+    load.assert_not_called()
+
+
+def test_model_only_dcp_refreshes_masters_after_loading_weights(
+    patched_checkpointer, tmp_path
+):
+    """Skip the old optimizer layout and refresh each optimizer from the loaded model."""
+    mod, manager, _ = patched_checkpointer
+    head = torch.nn.Linear(4, 1, bias=False, dtype=torch.bfloat16)
+    head.sharded_state_dict = head.state_dict
+    manager.model = [head]
+    master = head.weight.detach().float().clone()
+    ordinary = types.SimpleNamespace(
+        reload_model_params=lambda: master.copy_(head.weight.detach())
+    )
+    staged = MagicMock(manages_cpu_residency=True)
+    manager.optimizer = types.SimpleNamespace(
+        chained_optimizers=[ordinary, types.SimpleNamespace(optimizer=staged)]
+    )
+    manager.lr_scheduler = MagicMock()
+    saved = torch.tensor([[1, -2, 3, -4]], dtype=torch.bfloat16)
+
+    with (
+        patch.object(mod.mpu, "set_virtual_pipeline_model_parallel_rank"),
+        patch.object(
+            mod, "load_dist_checkpointing", return_value={"model": {"weight": saved}}
+        ) as load,
+    ):
+        manager.load_checkpoint(str(tmp_path), with_optimizer=False, with_rng=False)
+
+    assert set(load.call_args.kwargs["sharded_state_dict"]) == {"model"}
+    torch.testing.assert_close(master, saved.float(), rtol=0, atol=0)
+    staged.reset_from_model_params.assert_called_once_with()
+    manager.lr_scheduler.load_state_dict.assert_not_called()
 
 
 class _FakeRequest:
