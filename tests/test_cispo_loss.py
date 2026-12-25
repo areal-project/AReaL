@@ -224,3 +224,112 @@ def test_cispo_config_validation():
         loss_aggregation="seq_mean",
     )
     PPOActorConfig(use_cispo_loss=True, eps_clip=1.0, eps_clip_higher=4.0)
+
+
+@pytest.mark.parametrize("eps_clip,eps_clip_higher", BANDS)
+@pytest.mark.parametrize(
+    "case",
+    [
+        "both_neginf",
+        "logprob_neginf_adv_zero",
+        "logprob_neginf_adv_pos",
+        "prox_neginf",
+        "adv_nan",
+        "adv_posinf",
+        "logprob_nan",
+    ],
+)
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16, torch.float64])
+def test_cispo_masked_nonfinite_inputs_do_not_poison_loss_or_grad(
+    eps_clip, eps_clip_higher, case, dtype
+):
+    loss_mask = torch.tensor([True, True, False])
+    base_lp = torch.tensor([-1.0, -2.0, -0.5], dtype=dtype)
+    base_prox = torch.tensor([-1.1, -1.9, -0.4], dtype=dtype)
+    base_adv = torch.tensor([1.0, -1.0, 2.0], dtype=dtype)
+
+    ref_lp = base_lp.clone().requires_grad_(True)
+    ref_loss, ref_stat = cispo_loss_fn(
+        logprobs=ref_lp,
+        proximal_logprobs=base_prox,
+        advantages=base_adv,
+        eps_clip=eps_clip,
+        eps_clip_higher=eps_clip_higher,
+        loss_mask=loss_mask,
+    )
+    ref_loss.backward()
+
+    lp = base_lp.clone()
+    prox = base_prox.clone()
+    adv = base_adv.clone()
+    if case == "both_neginf":
+        lp[2] = -float("inf")
+        prox[2] = -float("inf")
+    elif case == "logprob_neginf_adv_zero":
+        lp[2] = -float("inf")
+        prox[2] = 0.0
+        adv[2] = 0.0
+    elif case == "logprob_neginf_adv_pos":
+        lp[2] = -float("inf")
+        prox[2] = -2.0
+    elif case == "prox_neginf":
+        prox[2] = -float("inf")
+    elif case == "adv_nan":
+        adv[2] = float("nan")
+    elif case == "adv_posinf":
+        adv[2] = float("inf")
+    elif case == "logprob_nan":
+        lp[2] = float("nan")
+    lp.requires_grad_(True)
+
+    loss, stat = cispo_loss_fn(
+        logprobs=lp,
+        proximal_logprobs=prox,
+        advantages=adv,
+        eps_clip=eps_clip,
+        eps_clip_higher=eps_clip_higher,
+        loss_mask=loss_mask,
+    )
+    loss.backward()
+
+    assert torch.isfinite(loss)
+    assert torch.isfinite(stat["loss"]).all()
+    assert stat["loss"][2] == 0
+    assert lp.grad is not None
+    assert torch.isfinite(lp.grad).all()
+    assert lp.grad[2] == 0
+    torch.testing.assert_close(loss, ref_loss, rtol=0, atol=0)
+    torch.testing.assert_close(
+        stat["loss"][loss_mask], ref_stat["loss"][loss_mask], rtol=0, atol=0
+    )
+    torch.testing.assert_close(lp.grad, ref_lp.grad, rtol=0, atol=0)
+
+
+def test_cispo_rejection_sampling_masked_token_with_nonfinite_inputs():
+    loss_mask = torch.tensor([True, True])
+    lp = torch.tensor([-1.0, -float("inf")], requires_grad=True)
+    prox = torch.tensor([-1.1, -float("inf")])
+    old = torch.tensor([-1.1, -float("inf")])
+    adv = torch.tensor([1.0, float("nan")])
+    rs = RejectionSamplingConfig(
+        level="token", action="mask", metric="kl_k2", upper=0.5
+    )
+
+    loss, stat = cispo_loss_fn(
+        logprobs=lp,
+        proximal_logprobs=prox,
+        advantages=adv,
+        eps_clip=0.2,
+        eps_clip_higher=0.28,
+        loss_mask=loss_mask,
+        old_logprobs=old,
+        rejection_sampling=rs,
+    )
+    loss.backward()
+
+    assert torch.isfinite(loss)
+    assert torch.isfinite(stat["loss"]).all()
+    assert stat["loss"][1] == 0
+    assert lp.grad is not None
+    assert torch.isfinite(lp.grad).all()
+    assert lp.grad[1] == 0
