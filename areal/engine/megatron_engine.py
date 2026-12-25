@@ -4327,6 +4327,7 @@ class MegatronEngine(TrainEngine):
                     if mpu.get_tensor_model_parallel_world_size() > 1
                     else None,
                     chunk_size=self.config.logprobs_chunk_size,
+                    enable_fused_logprobs_entropy=self.config.enable_fused_logprobs_entropy,
                 )
             else:
                 if isinstance(output, ChunkedLMHeadOutput):
@@ -4360,6 +4361,7 @@ class MegatronEngine(TrainEngine):
                         if mpu.get_tensor_model_parallel_world_size() > 1
                         else None,
                         chunk_size=self.config.logprobs_chunk_size,
+                        enable_fused_logprobs_entropy=self.config.enable_fused_logprobs_entropy,
                         reuse_logits=_reuse_chunked_logits_storage(
                             self.mcore_config.enable_chunked_logits,
                             self.mcore_config.entropy_requires_grad,

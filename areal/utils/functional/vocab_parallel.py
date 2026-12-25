@@ -383,13 +383,13 @@ def _all_reduce_if_needed(
         dist.all_reduce(tensor, op=op, group=tp_group)
 
 
-class _InplaceVocabParallelLogProbsEntropy(torch.autograd.Function):
-    """Megatron-compatible destructive logprob and entropy computation.
+class _FusedVocabParallelLogProbsEntropy(torch.autograd.Function):
+    """Chunk inside one autograd node to avoid full-size SliceBackward buffers.
 
-    The input must be a contiguous CUDA FP32 tensor dedicated to loss computation.
-    Forward overwrites logits with softmax probabilities, and backward overwrites the
-    same storage with dlogits. Chunking happens inside this autograd node so it cannot
-    create full-size SliceBackward buffers.
+    Ordinary training keeps the logits intact for other consumers. Backward
+    recomputes probabilities from the input and three FP32 statistics per row.
+    Megatron can instead donate dedicated FP32 storage, replacing logits with
+    softmax and then dlogits, when entropy gradients aren't needed.
     """
 
     @staticmethod
@@ -400,9 +400,10 @@ class _InplaceVocabParallelLogProbsEntropy(torch.autograd.Function):
         tp_group: dist.ProcessGroup | None,
         temperature: float,
         chunk_size: int,
+        reuse_logits: bool,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         from areal.utils.functional.vocab_parallel_kernels import (
-            fused_exp_sum_inplace,
+            fused_exp_sum,
             fused_normalize_inplace,
             vocab_tile_count,
         )
@@ -419,15 +420,19 @@ class _InplaceVocabParallelLogProbsEntropy(torch.autograd.Function):
                 f"got {tuple(vocab_parallel_logits.shape)} and {tuple(labels.shape)}"
             )
 
-        tp_rank = dist.get_rank(tp_group) if tp_group is not None else 0
-        vocab_start_index = tp_rank * partition_vocab_size
-        local_targets = labels_1d - vocab_start_index
-        target_mask = (local_targets < 0) | (local_targets >= partition_vocab_size)
-        local_targets.masked_fill_(target_mask, -1)
+        # Preserve gather's bounds checks on the unsharded, non-destructive path.
+        mask_targets = reuse_logits or tp_group is not None
+        local_targets = labels_1d.contiguous()
+        if mask_targets:
+            tp_rank = dist.get_rank(tp_group) if tp_group is not None else 0
+            local_targets = labels_1d - tp_rank * partition_vocab_size
+            target_mask = (local_targets < 0) | (local_targets >= partition_vocab_size)
+            local_targets.masked_fill_(target_mask, -1)
 
         num_tokens = logits_2d.size(0)
         logprobs = torch.empty(num_tokens, dtype=torch.float32, device=logits_2d.device)
         entropy = torch.empty_like(logprobs)
+        row_stats = None if reuse_logits else logprobs.new_empty((3, num_tokens))
         workspace_rows = min(chunk_size, num_tokens)
         partial_reduction = torch.empty(
             (2, workspace_rows, vocab_tile_count(partition_vocab_size)),
@@ -442,27 +447,30 @@ class _InplaceVocabParallelLogProbsEntropy(torch.autograd.Function):
         for start in range(0, num_tokens, chunk_size):
             end = min(start + chunk_size, num_tokens)
             rows = end - start
-            chunk_logits = logits_2d[start:end]
+            # A strided input needs a copy of at most one chunk, not the full vocabulary matrix.
+            chunk_logits = logits_2d[start:end].contiguous()
             chunk_targets = local_targets[start:end]
 
-            logits_max = chunk_logits.max(dim=-1).values
+            logits_max = chunk_logits.amax(dim=-1).float()
             _all_reduce_if_needed(logits_max, dist.ReduceOp.MAX, tp_group)
 
-            row_indices = torch.arange(rows, device=logits_2d.device)
-            predicted_logits = chunk_logits[
-                row_indices, chunk_targets.clamp_min(0)
-            ].masked_fill_(chunk_targets < 0, 0.0)
+            indices = chunk_targets.clamp_min(0) if mask_targets else chunk_targets
+            predicted_logits = (
+                chunk_logits.gather(1, indices.long()[:, None]).squeeze(1).float()
+            )
             predicted_logits.sub_(logits_max).mul_(inv_temperature)
-            predicted_logits.masked_fill_(chunk_targets < 0, 0.0)
+            if mask_targets:
+                predicted_logits.masked_fill_(chunk_targets < 0, 0.0)
 
             partial_sums = partial_reduction[0, :rows]
             partial_weighted_sums = partial_reduction[1, :rows]
-            fused_exp_sum_inplace(
+            fused_exp_sum(
                 chunk_logits,
                 logits_max,
                 partial_sums,
                 partial_weighted_sums,
                 inv_temperature,
+                inplace=reuse_logits,
             )
             reduced = reduced_values[:, :rows]
             reduced[0].copy_(predicted_logits)
@@ -475,18 +483,25 @@ class _InplaceVocabParallelLogProbsEntropy(torch.autograd.Function):
             sum_exp = reduced[1]
             log_sum_exp = sum_exp.log()
             logprobs[start:end] = reduced[0] - log_sum_exp
-            entropy[start:end] = log_sum_exp - reduced[2] / sum_exp
-            fused_normalize_inplace(chunk_logits, sum_exp)
+            mean_shifted = reduced[2] / sum_exp
+            entropy[start:end] = log_sum_exp - mean_shifted
+            if row_stats is None:
+                fused_normalize_inplace(chunk_logits, sum_exp)
+            else:
+                row_stats[0, start:end] = logits_max
+                row_stats[1, start:end] = sum_exp
+                row_stats[2, start:end] = mean_shifted
 
-        logprobs_output = logprobs.view_as(labels)
-        entropy_output = entropy.view_as(labels)
         ctx.set_materialize_grads(False)
-        ctx.mark_non_differentiable(entropy_output)
-        torch.autograd.graph.increment_version(vocab_parallel_logits)
-        ctx.save_for_backward(vocab_parallel_logits, local_targets)
+        if reuse_logits:
+            logprobs = logprobs.view_as(labels)
+            entropy = entropy.view_as(labels)
+            ctx.mark_non_differentiable(entropy)
+            torch.autograd.graph.increment_version(vocab_parallel_logits)
+        ctx.save_for_backward(vocab_parallel_logits, local_targets, row_stats)
         ctx.temperature = temperature
         ctx.chunk_size = chunk_size
-        return logprobs_output, entropy_output
+        return logprobs, entropy
 
     @staticmethod
     def backward(
@@ -495,30 +510,48 @@ class _InplaceVocabParallelLogProbsEntropy(torch.autograd.Function):
         grad_entropy: torch.Tensor | None,
     ) -> tuple:
         from areal.utils.functional.vocab_parallel_kernels import (
+            fused_logits_backward,
             fused_softmax_backward_inplace,
         )
 
-        del grad_entropy
-        softmax, local_targets = ctx.saved_tensors
-        partition_vocab_size = softmax.size(-1)
-        softmax_2d = softmax.view(-1, partition_vocab_size)
+        saved, local_targets, row_stats = ctx.saved_tensors
+        saved_2d = saved.view(-1, saved.size(-1))
+        grad_input = (
+            saved_2d if row_stats is None else saved_2d.new_empty(saved_2d.shape)
+        )
         grad_logprobs_1d = (
             grad_logprobs.reshape(-1).contiguous()
             if grad_logprobs is not None
             else None
         )
-        num_tokens = softmax_2d.size(0)
+        if grad_entropy is not None:
+            grad_entropy = grad_entropy.reshape(-1).contiguous()
+        num_tokens = saved_2d.size(0)
         for start in range(0, num_tokens, ctx.chunk_size):
-            end = min(start + ctx.chunk_size, num_tokens)
-            fused_softmax_backward_inplace(
-                softmax_2d[start:end],
-                local_targets[start:end],
-                grad_logprobs_1d[start:end] if grad_logprobs_1d is not None else None,
-                1.0 / ctx.temperature,
-            )
+            rows = slice(start, start + ctx.chunk_size)
+            grad_lp = grad_logprobs_1d[rows] if grad_logprobs_1d is not None else None
+            if row_stats is None:
+                fused_softmax_backward_inplace(
+                    saved_2d[rows], local_targets[rows], grad_lp, 1.0 / ctx.temperature
+                )
+            else:
+                fused_logits_backward(
+                    saved_2d[rows].contiguous(),
+                    row_stats[0, rows],
+                    row_stats[1, rows],
+                    local_targets[rows],
+                    grad_lp,
+                    1.0 / ctx.temperature,
+                    out=grad_input[rows],
+                    mean_shifted=row_stats[2, rows],
+                    grad_entropy=grad_entropy[rows]
+                    if grad_entropy is not None
+                    else None,
+                )
 
-        torch.autograd.graph.increment_version(softmax)
-        return softmax, None, None, None, None
+        if row_stats is None:
+            torch.autograd.graph.increment_version(saved)
+        return grad_input.view_as(saved), None, None, None, None, None
 
 
 def _vocab_parallel_logprobs(
@@ -555,8 +588,8 @@ def _inplace_vocab_parallel_logprobs_entropy(
     chunk_size: int = 1024,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Destructively reuse CUDA FP32 logits as softmax and dlogits storage."""
-    logprobs, entropy = _InplaceVocabParallelLogProbsEntropy.apply(
-        vocab_parallel_logits, labels, tp_group, temperature, chunk_size
+    logprobs, entropy = _FusedVocabParallelLogProbsEntropy.apply(
+        vocab_parallel_logits, labels, tp_group, temperature, chunk_size, True
     )
     return logprobs, entropy
 
@@ -601,6 +634,7 @@ def gather_logprobs_entropy(
     tp_group: dist.ProcessGroup | None = None,
     chunk_size: int = 1024,
     reuse_logits: bool = False,
+    enable_fused_logprobs_entropy: bool = True,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Compute log probabilities and entropy with optional vocab parallelism for FSDP.
 
@@ -620,6 +654,8 @@ def gather_logprobs_entropy(
             and dlogits buffer. Intended for Megatron training after all other logits
             consumers have run. Entropy is non-differentiable on this path. Other
             devices and dtypes fall back to the regular path.
+        enable_fused_logprobs_entropy: Enable the non-destructive fused CUDA path.
+            All TP ranks must agree. This does not disable logits storage reuse.
 
     Returns:
         A tuple of (logprobs, entropy):
@@ -640,7 +676,38 @@ def gather_logprobs_entropy(
                 temperature=temperature,
                 chunk_size=chunk_size,
             )
-    if tp_group is not None and dist.get_world_size(tp_group) > 1:
+    # FSDP packs tokens into a 2-D matrix. TP ranks must agree on the
+    # collective sequence even if only some ranks record gradients.
+    sharded = tp_group is not None and dist.get_world_size(tp_group) > 1
+    if (
+        enable_fused_logprobs_entropy
+        and logits.is_cuda
+        and torch.version.cuda is not None
+        and not torch.compiler.is_compiling()
+        and (sharded or (torch.is_grad_enabled() and logits.requires_grad))
+        and logits.ndim == 2
+        and logits.numel() > 0
+        and logits.dtype in (torch.float32, torch.bfloat16, torch.float16)
+        and labels.shape == logits.shape[:-1]
+        and labels.device == logits.device
+        and labels.dtype in (torch.int32, torch.int64)
+        and chunk_size > 0
+        and isinstance(temperature, (float, int))
+        and math.isfinite(temperature)
+        and temperature > 0
+    ):
+        from areal.utils.functional.vocab_parallel_kernels import TRITON_AVAILABLE
+
+        if TRITON_AVAILABLE:
+            return _FusedVocabParallelLogProbsEntropy.apply(
+                logits,
+                labels,
+                tp_group if sharded else None,
+                temperature,
+                chunk_size,
+                False,
+            )
+    if sharded:
         fn = functools.partial(
             _vocab_parallel_logprobs_entropy,
             tp_group=tp_group,

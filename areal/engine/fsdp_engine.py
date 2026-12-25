@@ -2376,6 +2376,7 @@ class FSDPEngine(TrainEngine):
             if self.parallel_helper.tp_size > 1
             else None,
             chunk_size=self.config.logprobs_chunk_size,
+            enable_fused_logprobs_entropy=self.config.enable_fused_logprobs_entropy,
         )
         if self.parallel_helper.sp_size > 1:
             logprobs = self._sp_all_gather(logprobs)
@@ -2528,6 +2529,7 @@ class FSDPEngine(TrainEngine):
                     if self.parallel_helper.tp_size > 1
                     else None,
                     chunk_size=self.config.logprobs_chunk_size,
+                    enable_fused_logprobs_entropy=self.config.enable_fused_logprobs_entropy,
                 )
             else:
                 logprobs, entropy = self._compute_logprobs_entropy(
