@@ -40,6 +40,11 @@ class VLLMWorkerExtension:
         current_platform.synchronize()
         torch.distributed.barrier()
 
+    def areal_load_awex_plugin(self):
+        from areal.engine.awex.plugins.vllm_plugin import load_awex_vllm_plugin
+
+        load_awex_vllm_plugin()
+
     def _areal_needs_layerwise_reload(self) -> bool:
         # Only ROCm aiter MoE repacks unquantized expert weights after loading, so a
         # plain load_weights writes checkpoint-layout rows into a shuffled buffer.

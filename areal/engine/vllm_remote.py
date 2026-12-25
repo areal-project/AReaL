@@ -272,7 +272,9 @@ class VLLMBackend:
         return HttpRequest(endpoint="/health", payload={}, method="GET")
 
     def get_abort_all_request(self) -> HttpRequest:
-        raise NotImplementedError("vLLM does not support abort_all_requests")
+        # vLLM has no abort-all route; pausing aborts every in-flight request and
+        # clears the caches, and callers resume with continue_generation.
+        return HttpRequest(endpoint="/areal_pause_generation", payload={})
 
     def get_offload_request(self, tags: list[str] | None = None) -> HttpRequest:
         """Get vLLM offload request.
@@ -313,8 +315,29 @@ class VLLMBackend:
             # XPU workers see every device of the node, so vLLM needs a worker
             # that starts at the device the scheduler assigned.
             server_args = {"worker_cls": _XPU_WORKER_CLS, **server_args}
+        server_args = dict(server_args)
+        awex_meta_addr = server_args.pop("awex_meta_server_addr", None)
+        awex_colocate = server_args.pop("awex_colocate_mode", False)
+        awex_transfer_rank_base = server_args.pop("_awex_transfer_rank_base", None)
         cmd = vLLMConfig.build_cmd_from_args(server_args)
         _env = self.build_server_env(os.environ)
+        if awex_colocate:
+            if not awex_meta_addr:
+                raise ValueError("AWEX colocate mode requires awex_meta_server_addr")
+            if "_awex_gpus_per_server" in server_args:
+                # The controller adds SGLang placement args for this layout.
+                raise ValueError(
+                    "AWEX with a vLLM rollout does not support an explicit "
+                    "rollout.scheduling_strategy.type=colocation. Remove it to use "
+                    "the default separation strategy, as in "
+                    "examples/math/gsm8k_grpo_awex_colocate.yaml."
+                )
+            # areal_vllm_server starts the AWEX receive driver from these.
+            _env["AWEX_META_SERVER_ADDR"] = awex_meta_addr
+            _env["AWEX_TRANSFER_RANK_BASE"] = str(awex_transfer_rank_base or 0)
+            # AWEX hands the GPU over through /sleep and /wake_up, which vLLM
+            # only registers with its development endpoints enabled.
+            _env.setdefault("VLLM_SERVER_DEV_MODE", "1")
 
         logger.info(f"Launching vLLM server with command: {' '.join(cmd)}")
         return subprocess.Popen(
@@ -578,6 +601,9 @@ class RemotevLLMEngine(InferenceEngine):
 
     def offload(self, tags: list[str] | None = None):
         return self._engine.offload(tags=tags)
+
+    def abort_all_requests(self):
+        return self._engine.abort_all_requests()
 
     def onload(self, tags: list[str] | None = None):
         return self._engine.onload(tags=tags)
