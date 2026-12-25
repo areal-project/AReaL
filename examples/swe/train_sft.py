@@ -4,8 +4,11 @@ import pathlib
 import shutil
 import sys
 
-sys.path.append(str(pathlib.Path(__file__).parent))
-from config import SweSFTConfig
+if not __package__:
+    # Keep the direct script entry point as well as module-based Ray workers.
+    sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2]))
+
+from examples.swe.config import SweSFTConfig
 
 from areal import SFTTrainer
 from areal.api.cli_args import load_expr_config
