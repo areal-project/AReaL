@@ -3,6 +3,7 @@
 """Shared policy surrogate and proximal-policy helpers."""
 
 import math
+from collections.abc import Mapping
 from typing import Any
 
 import torch
@@ -21,6 +22,11 @@ from areal.utils.constants import (
 from areal.utils.functional import cispo_loss_fn, ppo_actor_loss_fn, sapo_loss_fn
 from areal.utils.functional.loss_aggregation import PolicyGradientReduction
 from areal.utils.score_centering import resolve_score_centering_rejection
+
+
+def get_prediction_versions(batch: Mapping[str, Any]) -> torch.Tensor | None:
+    """Prefer versions aligned before packing. Direct callers may pass aligned versions."""
+    return batch.get("prediction_versions", batch.get("versions"))
 
 
 def compute_policy_surrogate(
@@ -61,7 +67,7 @@ def compute_policy_surrogate(
         prox_logp_method=prox_logp_method,
         old_logp=old_logp,
         logprobs=logprobs.detach(),
-        versions=input_data.get("versions"),
+        versions=get_prediction_versions(input_data),
         current_version=current_version,
     )
 

@@ -12,6 +12,7 @@ from areal.trainer.mopd.loss import mopd_loss_fn
 from areal.trainer.ppo.policy_loss import (
     _resolve_proximal_logp,
     compute_policy_surrogate,
+    get_prediction_versions,
 )
 from areal.utils import stats_tracker
 from areal.utils.constants import PROX_LOGP_METHOD_RECOMPUTE, ProxLogpMethod
@@ -152,7 +153,7 @@ def _rejection_mask(
         prox_logp_method=prox_logp_method,
         old_logp=old_logp,
         logprobs=logprobs,
-        versions=batch.get("versions"),
+        versions=get_prediction_versions(batch),
         current_version=batch.get("current_version"),
     )
     return compute_rejection_mask(
