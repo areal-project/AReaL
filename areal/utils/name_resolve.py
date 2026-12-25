@@ -411,6 +411,11 @@ class NfsNameRecordRepository(NameRecordRepository):
         self.__to_delete = set()
 
 
+def _in_subtree(name: str, name_root: str) -> bool:
+    """Whether ``name`` is ``name_root`` itself or a path below it."""
+    return name == name_root or name.startswith(name_root.rstrip("/") + "/")
+
+
 class Etcd3NameRecordRepository(NameRecordRepository):
     """Implements a name record repository using etcd3 as the backend storage.
 
@@ -596,6 +601,8 @@ class Etcd3NameRecordRepository(NameRecordRepository):
                 key = key_metadata_tuple[1].key.decode(
                     "utf-8"
                 )  # Extract the key from metadata
+                if not _in_subtree(key, name_root):
+                    continue
                 # Remove from our tracking
                 if key in self._entries:
                     del self._entries[key]
@@ -618,6 +625,9 @@ class Etcd3NameRecordRepository(NameRecordRepository):
             rs = []
             name_root = os.path.normpath(name_root)
             for value_metadata_tuple in self._client.get_prefix(name_root):
+                key = value_metadata_tuple[1].key.decode("utf-8")
+                if not _in_subtree(key, name_root):
+                    continue
                 value = value_metadata_tuple[0].decode("utf-8")  # Extract the value
                 rs.append(value)
             return sorted(rs)
@@ -633,11 +643,13 @@ class Etcd3NameRecordRepository(NameRecordRepository):
         """
         with self._lock:
             rs = []
+            name_root = os.path.normpath(name_root)
             for key_metadata_tuple in self._client.get_prefix(name_root):
                 key = key_metadata_tuple[1].key.decode(
                     "utf-8"
                 )  # Extract the key from metadata
-                rs.append(key)
+                if _in_subtree(key, name_root):
+                    rs.append(key)
             return sorted(rs)
 
     def get(self, name):
