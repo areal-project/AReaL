@@ -123,6 +123,8 @@ class DPOController(TrainController):
 
 class DPOControllerV2(GatewayTrainController):
     def train_dpo(self, *args, **kwargs):
+        kwargs = dict(kwargs)
+        kwargs.setdefault("group_size", 2)
         payload = {
             "args": serialize_value(list(args)),
             "kwargs": serialize_value(kwargs),
