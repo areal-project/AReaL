@@ -6,6 +6,7 @@ import asyncio
 import json
 import subprocess
 import tempfile
+import tomllib
 import unittest
 from pathlib import Path
 
@@ -14,7 +15,9 @@ SKILLS = ROOT / ".agents/skills"
 
 
 class TestClientDiscovery(unittest.TestCase):
-    def check_skills(self, records: list[dict], path_key: str) -> None:
+    def check_skills(
+        self, records: list[dict], path_key: str, *, check_content: bool = False
+    ) -> None:
         expected = {p.parent.name: p for p in SKILLS.glob("*/SKILL.md")}
         self.assertTrue(expected)
         discovered = []
@@ -25,7 +28,7 @@ class TestClientDiscovery(unittest.TestCase):
                 continue
             self.assertTrue(entry.get("enabled", True), f"{name} is disabled")
             self.assertEqual(path, expected.get(name), f"Unexpected source for {name}")
-            if path_key == "location":
+            if check_content:
                 body = path.read_text().split("---\n", 2)[2].strip()
                 self.assertTrue(
                     entry["content"].strip() == body, f"Stale content for {name}"
@@ -34,11 +37,11 @@ class TestClientDiscovery(unittest.TestCase):
         self.assertCountEqual(discovered, expected.keys())
 
     def test_opencode(self) -> None:
-        def debug(*args: str) -> dict | list:
+        def query(*args: str) -> dict | list:
             # Some builds truncate large JSON responses when stdout is a pipe.
             with tempfile.TemporaryFile() as output:
                 subprocess.run(
-                    ["opencode", "debug", *args, "--pure"],
+                    ["opencode", *args],
                     cwd=ROOT,
                     stdout=output,
                     stderr=subprocess.PIPE,
@@ -48,15 +51,47 @@ class TestClientDiscovery(unittest.TestCase):
                 output.seek(0)
                 return json.load(output)
 
-        self.check_skills(debug("skill"), "location")
+        version = subprocess.check_output(
+            ["opencode", "--version"], cwd=ROOT, text=True, timeout=10
+        ).strip()
+        major = version.removeprefix("opencode ").removeprefix("v").split(".")[0]
+        if major == "2":
+            # debug agents waits for plugins. Query the same server for skills
+            # because a fresh standalone server can return an empty list at startup.
+            agents = {agent["id"]: agent for agent in query("debug", "agents")}
+            skills = query(
+                "api", "skill.list", "--param", f"location[directory]={ROOT}"
+            )
+            self.check_skills(skills["data"], "path", check_content=True)
+        elif major == "1":
+            self.check_skills(
+                query("debug", "skill", "--pure"), "location", check_content=True
+            )
+        else:
+            self.fail(f"Unsupported OpenCode version: {version}")
+
         for adapter in (ROOT / ".opencode/agents").glob("*.md"):
             with self.subTest(role=adapter.stem):
-                role = debug("agent", adapter.stem)
+                if major == "2":
+                    role = agents[adapter.stem]
+                    prompt = role["system"]
+                    # v2 groups file writes under edit. Later rules override earlier ones.
+                    permissions = {
+                        action: rule["effect"]
+                        for rule in role["permissions"]
+                        if rule["resource"] == "*"
+                        for action in ("read", "edit")
+                        if rule["action"] in ("*", action)
+                    }
+                    self.assertEqual(permissions, {"read": "allow", "edit": "deny"})
+                else:
+                    role = query("debug", "agent", adapter.stem, "--pure")
+                    prompt = role["prompt"]
+                    self.assertTrue(role["tools"]["read"])
+                    self.assertFalse(role["tools"]["edit"])
+                    self.assertFalse(role["tools"]["write"])
                 self.assertEqual(role["mode"], "subagent")
-                self.assertIn(f".agents/experts/{adapter.stem}.md", role["prompt"])
-                self.assertTrue(role["tools"]["read"])
-                self.assertFalse(role["tools"]["edit"])
-                self.assertFalse(role["tools"]["write"])
+                self.assertIn(f".agents/experts/{adapter.stem}.md", prompt)
 
     def test_codex(self) -> None:
         skills, agents = asyncio.run(_codex_discovery())
@@ -71,6 +106,10 @@ class TestClientDiscovery(unittest.TestCase):
             registered.get("algorithm-expert"),
             expected,
             "Check project trust and the resolved Codex role config",
+        )
+        role = tomllib.loads(registered["algorithm-expert"].read_text())
+        self.assertIn(
+            ".agents/experts/algorithm-expert.md", role["developer_instructions"]
         )
         self.assertEqual(
             {name for name, path in registered.items() if path.is_relative_to(ROOT)},

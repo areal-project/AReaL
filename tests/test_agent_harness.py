@@ -126,8 +126,9 @@ class TestAgentHarness(unittest.TestCase):
         role = tomllib.loads(adapter.read_text())
         self.assertEqual(role["name"], "algorithm-expert")
         guide = SHARED / "experts/algorithm-expert.md"
-        target = adapter.parent / role["model_instructions_file"]
-        self.assertEqual(target.resolve(strict=True), guide)
+        self.assertIn(
+            guide.relative_to(ROOT).as_posix(), role["developer_instructions"]
+        )
         self.assertTrue(guide.read_text().strip())
 
         for client in (".claude", ".opencode"):
@@ -217,8 +218,22 @@ class TestAgentHarness(unittest.TestCase):
         )
 
     def test_dependency_checklists_match_inspection_output(self) -> None:
+        self._check_dependency_inspection(ROOT)
+
+    def test_dependency_inspection_after_vllm_install(self) -> None:
+        # The documented vLLM setup copies both variant files over the defaults.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            shutil.copytree(UPGRADE, root / UPGRADE.relative_to(ROOT))
+            for filename in ("pyproject.vllm.toml", "uv.vllm.lock"):
+                shutil.copyfile(ROOT / filename, root / filename)
+                shutil.copyfile(ROOT / filename, root / filename.replace(".vllm", ""))
+            self._check_dependency_inspection(root)
+
+    def _check_dependency_inspection(self, root: Path) -> None:
         output = subprocess.run(
-            [sys.executable, str(INSPECT_DEPS)],
+            [sys.executable, str(root / INSPECT_DEPS.relative_to(ROOT))],
+            cwd=root,
             capture_output=True,
             text=True,
             check=True,
@@ -245,9 +260,14 @@ class TestAgentHarness(unittest.TestCase):
 
         # Compare each backend independently, including repeated platform resolutions.
         locked = set()
+        backends = set()
         for filename in ("uv.lock", "uv.vllm.lock"):
             with self.subTest(lock=filename):
-                lock = tomllib.loads((ROOT / filename).read_text())
+                lock = tomllib.loads((root / filename).read_text())
+                project = next(p for p in lock["package"] if p["name"] == "areal")
+                backends.update(
+                    {"sglang", "vllm"} & project["optional-dependencies"].keys()
+                )
                 expected = [
                     (p["name"], p["version"])
                     for p in lock["package"]
@@ -256,7 +276,8 @@ class TestAgentHarness(unittest.TestCase):
                 actual = [tuple(line.split()[:2]) for line in sections[f"[{filename}]"]]
                 locked.update(name for name, _ in expected)
                 self.assertCountEqual(actual, expected)
-        self.assertEqual(locked, packages)
+        # Only the backend-specific packages depend on which variants are present.
+        self.assertEqual(locked, (packages - {"sglang", "vllm"}) | backends)
 
     def test_dependency_inspector_preserves_variants_and_imports(self) -> None:
         inspect = runpy.run_path(str(INSPECT_DEPS))
