@@ -187,6 +187,7 @@ class SGLangBackend:
             "top_p": gconfig.top_p,
             "top_k": gconfig.top_k,
             "max_new_tokens": gconfig.max_new_tokens,
+            "min_new_tokens": min(gconfig.min_new_tokens, gconfig.max_new_tokens),
             "temperature": 0.0 if gconfig.greedy else gconfig.temperature,
             "stop_token_ids": stop_token_ids,
             "ignore_eos": gconfig.ignore_eos,

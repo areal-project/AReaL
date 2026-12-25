@@ -40,6 +40,7 @@ class VLLMBridgeBackend:
             "top_p": gconfig.top_p,
             "top_k": gconfig.top_k,
             "max_tokens": max_new_tokens,
+            "min_tokens": min(gconfig.min_new_tokens, max_new_tokens),
             "temperature": 0.0 if gconfig.greedy else gconfig.temperature,
             "stop_token_ids": gconfig.stop_token_ids,
             "ignore_eos": gconfig.ignore_eos,
@@ -126,5 +127,9 @@ class VLLMBridgeBackend:
         remaining_tokens: int,
     ) -> None:
         http_req.payload["max_tokens"] = remaining_tokens
+        http_req.payload["min_tokens"] = min(
+            max(0, req.gconfig.min_new_tokens - len(accumulated_tokens)),
+            remaining_tokens,
+        )
         if "prompt" in http_req.payload:
             http_req.payload["prompt"] = list(req.input_ids) + accumulated_tokens
