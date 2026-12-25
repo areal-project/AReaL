@@ -325,9 +325,11 @@ def test_text_only_arrow_skips_vision_gradient_sync(tmp_path: Path):
     assert not packed_sft_has_images(tuple(str(p) for p in tmp_path.glob("*.arrow")))
 
 
-@pytest.mark.parametrize("ling", [False, True])
+@pytest.mark.parametrize(
+    "ling, prepacked", [(False, True), (True, True), (True, False)]
+)
 @pytest.mark.parametrize("rank", [0, 1])
-def test_forward_keeps_image_plan_from_loader_on_every_rank(monkeypatch, ling, rank):
+def test_forward_keeps_image_plan_on_every_rank(monkeypatch, ling, prepacked, rank):
     """Rank 0 gets no pixels but must receive both image vectors from rank 1."""
     pytest.importorskip("megatron.core")
     from datasets import Dataset
@@ -349,6 +351,7 @@ def test_forward_keeps_image_plan_from_loader_on_every_rank(monkeypatch, ling, r
     )
     monkeypatch.setattr(packed_sft, "_open_split", lambda path: ds)
     monkeypatch.setattr(packing.mpu, "is_pipeline_last_stage", lambda **kw: False)
+    monkeypatch.setattr(packing.mpu, "is_pipeline_first_stage", lambda: True)
     monkeypatch.setenv("AREAL_LING_PACKED_ROPE", "0")
     adapter = LingPackedSFT() if ling else PackedSFTAdapter()
     adapter.image_planner = partial(
@@ -363,12 +366,17 @@ def test_forward_keeps_image_plan_from_loader_on_every_rank(monkeypatch, ling, r
     batch = dict(
         input_ids=ids, cu_seqlens=torch.tensor([0, 8], dtype=torch.int32), max_seqlen=8
     )
-    batch.update(
-        packed_sft.load_pack_vision(
-            (), [0], pixels=True, plan_vision=adapter.plan_images(batch)
+    if prepacked:
+        batch.update(
+            packed_sft.load_pack_vision(
+                (), [0], pixels=True, plan_vision=adapter.plan_images(batch)
+            )
         )
-    )
-    item = MicroBatchItem({}, batch, 0, None)
+        item = MicroBatchItem({}, batch, 0, None)
+    else:
+        batch["multi_modal_input"] = [dict(image_grid_thw=grid, pixel_values=pixels)]
+        item = packing.prepare_vision_microbatch(MicroBatchItem({}, batch, 0, None))
+        batch = item.padded_mb
     forward_plan = adapter.plan_forward(item, training=True, gather_cp_output=False)
     assert "packed_image_plan" not in batch
 

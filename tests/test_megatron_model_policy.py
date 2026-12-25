@@ -85,8 +85,18 @@ def test_registered_bridge_owns_layout_sft_and_checkpoint(monkeypatch, tmp_path)
         configure()
     spec.expert_placement_csv = None
     spec.packed_sft_files = ()
-    with pytest.raises(ValueError, match="packed actor adapter"):
+    with pytest.raises(ValueError, match="SFT actor adapter"):
         configure()
+    spec.is_sft = True
+    assert configure()[0] is adapter
+    mcore.enable_mtp_training = True
+    with pytest.raises(ValueError, match="without MTP"):
+        configure()
+    mcore.enable_mtp_training = False
+    spec.supervised_lm_head = False
+    assert configure()[0] is adapter and not adapter.supervised_only
+    spec.is_sft = False
+    assert configure()[0] is None
 
     monkeypatch.setattr(torch.distributed, "get_rank", lambda: 0)
     extra = registry.checkpoint_metadata_for(bridge, hf, parallel)

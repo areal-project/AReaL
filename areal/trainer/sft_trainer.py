@@ -151,19 +151,17 @@ class SFTTrainer:
             )
             self._packed_dataset = train_dataset
         supervised_lm_head = options.get("supervised_lm_head", False)
-        if not isinstance(supervised_lm_head, bool) or (
-            supervised_lm_head and not packed_files
-        ):
-            raise ValueError(
-                "supervised_lm_head must be a boolean and requires packed SFT"
-            )
+        if not isinstance(supervised_lm_head, bool):
+            raise ValueError("supervised_lm_head must be a boolean")
         placement_csv_path = options.get("expert_placement")
         if placement_csv_path is not None and (
-            not packed_files
-            or not isinstance(placement_csv_path, str)
-            or not placement_csv_path.strip()
+            not isinstance(placement_csv_path, str) or not placement_csv_path.strip()
         ):
-            raise ValueError("expert_placement requires a CSV path and packed SFT")
+            raise ValueError("expert_placement requires a non-empty CSV path")
+        if self.actor_alloc.backend != "megatron" and (
+            supervised_lm_head or placement_csv_path is not None
+        ):
+            raise ValueError("supervised_lm_head and expert_placement require Megatron")
         # A controller can validate the path before allocating workers. SPMD
         # needs the actor CPU group so every rank uses rank zero's snapshot.
         single_controller = is_single_controller()
@@ -171,7 +169,7 @@ class SFTTrainer:
             _placement_snapshot(placement_csv_path, None) if single_controller else None
         )
         self.actor = self._create_actor(config.actor)
-        if packed_files and not single_controller:
+        if placement_csv_path is not None and not single_controller:
             placement_csv_text = _placement_snapshot(
                 placement_csv_path, self.actor.cpu_group
             )
@@ -207,6 +205,7 @@ class SFTTrainer:
             packed_sft_files=packed_files,
             supervised_lm_head=supervised_lm_head,
             expert_placement_csv=placement_csv_text,
+            is_sft=True,
         )
 
         self.actor.initialize(addr=None, ft_spec=ft_spec, role="actor")

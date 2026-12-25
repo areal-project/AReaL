@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Packed SFT policy owned by the Ling bridge, one instance per worker."""
+"""Ling's SFT policy for model-owned THD, one instance per worker."""
 
 from __future__ import annotations
 
@@ -63,7 +63,7 @@ class LingSFTOptions:
 
 
 class LingPackedSFT(PackedSFTAdapter):
-    """Build the model-specific parts of the existing packed training schedule."""
+    """Plan Ling microbatches from either trajectories or prepacked rows."""
 
     preferred_fp8_rows_per_shard = 128
 
@@ -137,7 +137,7 @@ class LingPackedSFT(PackedSFTAdapter):
                 "Disabling DDP communication overlap for trainable packed vision. A rank can receive no images."
             )
         logger.info(
-            "Packed Ling SFT %s, supervised_lm_head=%s, static_placement=%s, overlap_grad_reduce=%s",
+            "Ling SFT %s, supervised_lm_head=%s, static_placement=%s, overlap_grad_reduce=%s",
             self.options,
             self.supervised_only,
             self.placement is not None,
@@ -180,7 +180,7 @@ class LingPackedSFT(PackedSFTAdapter):
             and not config.ddp.overlap_param_gather
             and not config.overlap_param_gather_with_optimizer_step
             and mpu.is_pipeline_first_stage()
-            and packed_sft_has_images(files)
+            and (not files or packed_sft_has_images(files))
         ):
             self.image_planner = unwrap_to_gpt_model(model).enable_packed_vision()
             if self.image_planner is not None:
@@ -195,14 +195,38 @@ class LingPackedSFT(PackedSFTAdapter):
         for item in batches:
             prepare_ling_padding(item, sequence_parallel=sequence_parallel)
 
+    def _prepare_images(self, batch: dict) -> None:
+        """Select local CPU patches unless the loader already did so."""
+        grid = batch.get("image_grid_thw")
+        if grid is None or not grid.numel() or "packed_image_plan" in batch:
+            return
+        if not mpu.is_pipeline_first_stage():
+            # Later stages still need the global grid for multimodal RoPE.
+            batch.pop("pixel_values", None)
+            return
+        planner = self.plan_images(batch)
+        if planner is not None:
+            pixels = batch["pixel_values"]
+            if pixels.size(0) != grid.prod(1).sum():
+                raise ValueError("SFT patch count differs from image grids")
+            image_plan = planner(grid)
+            batch["packed_image_plan"] = image_plan
+            batch["pixel_values"] = pixels[image_plan.patches]
+
     def plan_forward(
         self, item: MicroBatchItem, *, training: bool, gather_cp_output: bool
     ) -> PackedForwardPlan:
         """Consume Ling-specific CPU metadata before transferring a microbatch."""
+        batch = item.padded_mb
+        video = any(
+            batch.get(name) is not None
+            for name in ("video_grid_thw", "pixel_values_videos")
+        )
+        if not video:
+            self._prepare_images(batch)
         plan = super().plan_forward(
             item, training=training, gather_cp_output=gather_cp_output
         )
-        batch = item.padded_mb
         kwargs = plan.model_kwargs
         if "router_padding_mask" in batch:
             kwargs["padding_mask"] = batch.pop("router_padding_mask")
@@ -210,8 +234,9 @@ class LingPackedSFT(PackedSFTAdapter):
         if not self.options.packed_rope:
             return plan
         kwargs["flat_packed_positions"] = True
-        flat_input_ids = batch.get("max_seqlen") is not None and all(
-            batch.get(name) is None
-            for name in ("video_grid_thw", "pixel_values_videos", "mm_token_type_ids")
-        )
+        flat_input_ids = batch.get("max_seqlen") is not None and not video
+        if flat_input_ids:
+            # Ling derives modalities from token IDs. The JSONL loader also
+            # supplies types, which would trigger a redundant 2-D reconstruction.
+            batch.pop("mm_token_type_ids", None)
         return plan._replace(flat_input_ids=flat_input_ids)

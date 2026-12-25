@@ -16,6 +16,15 @@ from areal.v2.training_service.controller.controller import (
 )
 
 
+def _align_loss_mask(data: dict[str, Any]) -> None:
+    """Shift targets within each right-padded row, preserving token provenance."""
+    tokens = data["loss_mask"].bool()
+    data["input_token_loss_mask"] = tokens
+    # A trajectory's first token has no predictor. Never wrap it around
+    # to the last position, which can precede a different row after packing.
+    data["loss_mask"] = torch.nn.functional.pad(tokens[..., 1:], (0, 1))
+
+
 class LMEngine:
     def __init__(self, engine: TrainEngine):
         self.engine = engine
@@ -28,8 +37,7 @@ class LMEngine:
     def _train_lm(self, data: dict[str, Any]) -> None:
         self.engine.train()
         if "sft_pack_indices" not in data:
-            data["input_token_loss_mask"] = data["loss_mask"].bool()
-            data["loss_mask"] = torch.roll(data["loss_mask"].bool(), shifts=-1, dims=-1)
+            _align_loss_mask(data)
         stage_batch_for_engine(data, self.engine)
         stats = self.engine.train_batch(
             input_=data,
@@ -45,8 +53,7 @@ class LMEngine:
 
     def _evaluate_lm(self, data: dict[str, Any]) -> None:
         self.engine.eval()
-        data["input_token_loss_mask"] = data["loss_mask"].bool()
-        data["loss_mask"] = torch.roll(data["loss_mask"].bool(), shifts=-1, dims=-1)
+        _align_loss_mask(data)
         stage_batch_for_engine(data, self.engine)
         self.engine.eval_batch(
             input_=data,

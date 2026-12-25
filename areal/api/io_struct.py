@@ -170,6 +170,8 @@ class FinetuneSpec:
     packed_sft_files: tuple[str, ...] = ()
     supervised_lm_head: bool = False
     expert_placement_csv: str | None = None
+    # The training objective is independent of dataset prepacking.
+    is_sft: bool = False
 
     @property
     def total_train_steps(self):
