@@ -48,7 +48,7 @@ from areal.utils import name_resolve, names, seeding, stats_tracker
 from areal.utils.dynamic_import import import_from_string
 from areal.utils.environ import envs
 from areal.utils.errors import ModelExecutionTimeoutError
-from areal.utils.hf_utils import load_hf_processor_and_tokenizer
+from areal.utils.hf_utils import load_hf_config, load_hf_processor_and_tokenizer
 from areal.utils.logging import getLogger
 from areal.utils.network import find_free_ports, gethostip
 from areal.v2.inference_service.router.backend import RoutingError
@@ -437,13 +437,15 @@ async def alloc_ports(raw_request: Request):
         raise HTTPException(status_code=500, detail=f"Internal server error: {str(e)}")
 
 
-def _setup_openai_client():
+async def _setup_openai_client():
     global _openai_client, _session_timeout_seconds, _admin_api_key
     global _message_preprocessors, _prefix_matcher, _deterministic_sampling
     global _prm_runner, _session_trace
     config = _engine.config
     _deterministic_sampling = bool(getattr(config, "deterministic_sampling", False))
-    processor, tokenizer = load_hf_processor_and_tokenizer(config.tokenizer_path)
+    processor, tokenizer = await asyncio.to_thread(
+        load_hf_processor_and_tokenizer, config.tokenizer_path
+    )
     if processor is not None and not hasattr(processor, "image_processor"):
         processor = None
     agent_cfg = config.agent
@@ -518,14 +520,9 @@ async def configure(raw_request: Request):
     rank = data.get("rank", 0)
     seeding.set_random_seed(config.seed, key=f"proxy{rank}")
     if getattr(config.rollout, "return_routed_experts", False):
-        from transformers import AutoConfig
-
         from areal.engine.r3.config import resolve_r3_moe_config
 
-        hf_config = AutoConfig.from_pretrained(
-            config.actor.path,
-            trust_remote_code=True,
-        )
+        hf_config = await asyncio.to_thread(load_hf_config, config.actor.path)
         r3_config = resolve_r3_moe_config(hf_config)
         _r3_num_moe_layers = r3_config.num_moe_layers
         _r3_topk = r3_config.topk
@@ -571,7 +568,7 @@ async def call_engine_method(raw_request: Request):
     result = method(*args, **kwargs)
 
     if method_name == "initialize":
-        _setup_openai_client()
+        await _setup_openai_client()
     elif method_name == "pause" and _resume_streams is None:
         _resume_streams = asyncio.Event()
     elif method_name == "resume" and _resume_streams is not None:

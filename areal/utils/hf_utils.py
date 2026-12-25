@@ -2,16 +2,20 @@
 
 from __future__ import annotations
 
+import errno
+import importlib
 import json
 import os
 import shutil
 import tempfile
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
+from contextlib import ExitStack, contextmanager
 from functools import lru_cache
 from pathlib import Path
 from typing import Any, Literal, overload
 
 import transformers
+from filelock import FileLock
 
 import areal.utils.logging as logging
 from areal.utils import pkg_version
@@ -224,6 +228,34 @@ def apply_chat_template(
     return result
 
 
+@contextmanager
+def hf_module_lock() -> Iterator[None]:
+    """Serialize remote-code copy and import across ranks sharing an HF cache."""
+    cache = Path(transformers.utils.HF_MODULES_CACHE)
+    with ExitStack() as stack:
+        try:
+            cache.mkdir(parents=True, exist_ok=True)
+            # Nested processor/tokenizer imports must reuse the same lock.
+            stack.enter_context(
+                FileLock(cache / "areal-hf-modules.lock", is_singleton=True)
+            )
+        except OSError as exc:
+            # Prepopulated read-only caches need no writes from this process.
+            # Let Transformers report any missing module or inaccessible path.
+            if exc.errno not in (errno.EACCES, errno.EROFS, errno.EPERM):
+                raise
+            logger.warning("Cannot lock HF module cache %s: %s", cache, exc)
+        # A peer may have populated a previously missing package while we waited.
+        importlib.invalidate_caches()
+        yield
+
+
+def load_hf_config(path: str) -> transformers.PretrainedConfig:
+    """Serialize remote config imports on a shared HF module cache."""
+    with hf_module_lock():
+        return transformers.AutoConfig.from_pretrained(path, trust_remote_code=True)
+
+
 @lru_cache(maxsize=8)
 def load_hf_tokenizer(
     model_name_or_path: str,
@@ -233,13 +265,14 @@ def load_hf_tokenizer(
     kwargs = {}
     if padding_side is not None:
         kwargs["padding_side"] = padding_side
-    tokenizer = transformers.AutoTokenizer.from_pretrained(
-        model_name_or_path,
-        fast_tokenizer=fast_tokenizer,
-        trust_remote_code=True,
-        force_download=False,
-        **kwargs,
-    )
+    with hf_module_lock():
+        tokenizer = transformers.AutoTokenizer.from_pretrained(
+            model_name_or_path,
+            fast_tokenizer=fast_tokenizer,
+            trust_remote_code=True,
+            force_download=False,
+            **kwargs,
+        )
     if tokenizer.pad_token_id is None:
         tokenizer.pad_token_id = tokenizer.eos_token_id
     return tokenizer
@@ -255,12 +288,13 @@ def load_hf_processor_and_tokenizer(
     # NOTE: use the raw type annoation will trigger cuda initialization
     tokenizer = load_hf_tokenizer(model_name_or_path, fast_tokenizer, padding_side)
     try:
-        processor = transformers.AutoProcessor.from_pretrained(
-            model_name_or_path,
-            trust_remote_code=True,
-            force_download=False,
-            use_fast=True,
-        )
+        with hf_module_lock():
+            processor = transformers.AutoProcessor.from_pretrained(
+                model_name_or_path,
+                trust_remote_code=True,
+                force_download=False,
+                use_fast=True,
+            )
     except Exception:
         processor = None
         logger.warning(
