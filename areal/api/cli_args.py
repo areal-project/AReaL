@@ -1205,6 +1205,13 @@ class MegatronEngineConfig:
         },
     )
 
+    disable_parameter_transpose_cache: bool = field(
+        default=False,
+        metadata={
+            "help": "Requantize mbridge TE weights per microbatch to reduce GPU memory."
+        },
+    )
+
     disable_grad_buffers_cpu_backup: bool = field(
         default=False,
         metadata={
