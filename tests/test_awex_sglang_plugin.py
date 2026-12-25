@@ -667,7 +667,7 @@ def test_awex_rejects_megatron_without_ddp_flat_buffers():
 
 
 @pytest.mark.parametrize(
-    "installed", ["0.5.9", "0.5.10.post1", "0.5.18.dev10+g85b539146"]
+    "installed", ["0.5.9", "0.5.10.post1", "0.5.18.dev10+g85b539146", "1.0.1"]
 )
 def test_supported_sglang_builds_are_accepted(monkeypatch, installed):
     import areal.engine.awex.plugins.sglang_plugin as plugin

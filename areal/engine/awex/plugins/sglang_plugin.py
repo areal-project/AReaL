@@ -78,6 +78,7 @@ SUPPORTED_SGLANG_VERSIONS = (
     "0.5.18.dev10+g85b539146",
     "0.5.19.dev125+g119b5ffe4",
     "0.5.20",
+    "1.0.1",
 )
 
 
