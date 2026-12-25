@@ -652,6 +652,72 @@ class TestRolloutControllerV2Construction:
             encoded = data_proxy_cmd[data_proxy_cmd.index("--prm-config") + 1]
             assert json.loads(encoded) == asdict(cfg.agent.prm)
 
+    @pytest.mark.parametrize("allow_recovery", [True, False])
+    @pytest.mark.asyncio
+    async def test_async_initialize_forwards_tool_call_parser_allow_recovery(
+        self, allow_recovery
+    ):
+        from areal.api.cli_args import SchedulingSpec
+        from areal.api.io_struct import LocalInfServerInfo
+
+        worker = MagicMock()
+        worker.ip = "127.0.0.1"
+        worker.worker_ports = [18000]
+
+        scheduler = MagicMock(n_gpus_per_node=8)
+        scheduler.get_workers.return_value = [worker]
+
+        cfg = InferenceEngineConfig(
+            backend="sglang:d1",
+            tokenizer_path="mock-tokenizer",
+            _version="v2",
+            agent=AgentConfig(
+                agent_cls_path="tests.experimental.openai.utils.SimpleAgent",
+                tool_call_parser="qwen3_coder",
+                tool_call_parser_allow_recovery=allow_recovery,
+            ),
+            scheduling_spec=(
+                SchedulingSpec(
+                    gpu=0,
+                    cpu=1,
+                    mem=1,
+                    cmd="python -m areal.v2.inference_service.guard",
+                ),
+            ),
+            admin_api_key="test-admin-key",
+        )
+        controller = RolloutControllerV2(config=cfg, scheduler=scheduler)
+        controller._callback_host = "127.0.0.1"
+        controller._callback_port = 19000
+
+        with patch.object(controller, "_async_fork_on_guard") as mock_fork:
+            mock_fork.side_effect = [
+                ("127.0.0.1", 18081),
+                ("127.0.0.1", 18082),
+                ("127.0.0.1", 18080),
+            ]
+            await controller._async_initialize(
+                server_args={},
+                server_infos=[
+                    LocalInfServerInfo(
+                        host="127.0.0.1", port=30000, process=MagicMock()
+                    )
+                ],
+            )
+
+        data_proxy_calls = [
+            c for c in mock_fork.call_args_list if c.kwargs.get("role") == "data-proxy"
+        ]
+        assert len(data_proxy_calls) == 1
+        data_proxy_cmd = data_proxy_calls[0].kwargs["raw_cmd"]
+        parser_arg = data_proxy_cmd.index("--tool-call-parser")
+        assert data_proxy_cmd[parser_arg + 1] == "qwen3_coder"
+        # The data proxy CLI defaults to allowing recovery, so strict parsing
+        # only takes effect if the controller passes the negated flag.
+        assert (
+            "--no-tool-call-parser-allow-recovery" in data_proxy_cmd
+        ) is not allow_recovery
+
 
 class TestOnlineCallbackFlow:
     @pytest.mark.asyncio

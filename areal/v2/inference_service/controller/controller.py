@@ -505,6 +505,8 @@ class RolloutControllerV2:
             "--chat-template-type",
             agent_cfg.chat_template_type,
         ]
+        if not agent_cfg.tool_call_parser_allow_recovery:
+            data_proxy_base_cmd.append("--no-tool-call-parser-allow-recovery")
         if cfg.effective_context_length is not None:
             data_proxy_base_cmd += [
                 "--generation-limits",
