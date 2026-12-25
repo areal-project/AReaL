@@ -785,3 +785,20 @@ class TestMathVerifyWorkerTextWrappedAnswers:
         pred = "Result: \\boxed{(1/2)^{2} + \\sqrt{9}}"
         gold = "answer is 0.25 + 3"
         assert worker.verify(pred, gold) == 1.0
+
+
+def test_verify_returns_after_timeout_when_impl_hangs():
+    import threading
+    import time
+
+    from areal.reward import MathVerifyWorker
+
+    release = threading.Event()
+    worker = MathVerifyWorker(timeout=0.2)
+    worker._verify_impl = lambda response, ground_truth: (release.wait(5), 1.0)[1]
+    start = time.monotonic()
+    try:
+        assert worker.verify("1", "1") == 0.0
+        assert time.monotonic() - start < 2.0
+    finally:
+        release.set()
