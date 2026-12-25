@@ -1,9 +1,27 @@
 # SPDX-License-Identifier: Apache-2.0
 
+import threading
+from collections.abc import Iterator
+from contextlib import contextmanager
+from typing import Any
+
 import torch
 from transformers import AttentionInterface
 from transformers.integrations.hub_kernels import is_kernel
 from transformers.integrations.sdpa_attention import sdpa_attention_forward
+from transformers.masking_utils import (
+    ALL_MASK_ATTENTION_FUNCTIONS,
+    causal_mask_function,
+)
+
+_DICT_MASK_LAYER_TYPES = frozenset({"full_attention", "sliding_attention"})
+_PACKED_CAUSAL_MASK_QUALNAMES = frozenset(
+    {
+        "causal_mask_function",
+        "sliding_window_overlay.<locals>.inner_mask",
+        "packed_sequence_mask_function.<locals>.inner_mask",
+    }
+)
 
 BUILTIN_ATTN_IMPLS = (
     "eager",
@@ -118,6 +136,87 @@ def packed_sdpa_attention_forward(
         )
         outputs.append(out)
     return torch.cat(outputs, dim=1), None
+
+
+def uses_attention_mask_dict(model_config: Any) -> bool:
+    """Return whether a HuggingFace model expects a dict ``attention_mask`` mapping.
+
+    Models with ``sliding_window`` support whose ``layer_types`` only use
+    ``full_attention`` / ``sliding_attention`` (e.g. Qwen2, Qwen3, Gemma2,
+    Gemma3) accept a dict mapping and bypass ``create_causal_mask``. Other
+    models (e.g. Llama, Mistral, Qwen3-MoE, Qwen3-VL, Qwen3.5, Lfm2, Llama4)
+    expect a Tensor or None.
+    """
+    text_config = getattr(model_config, "text_config", model_config)
+    layer_types = getattr(text_config, "layer_types", None)
+    return (
+        bool(layer_types)
+        and hasattr(text_config, "sliding_window")
+        and all(layer_type in _DICT_MASK_LAYER_TYPES for layer_type in layer_types)
+    )
+
+
+def _is_packed_causal_mask_fn(fn: Any) -> bool:
+    """Return whether ``fn`` is a pure causal/sliding/packed mask composition."""
+    if fn is None:
+        return False
+    qualname = getattr(fn, "__qualname__", "")
+    if qualname in _PACKED_CAUSAL_MASK_QUALNAMES:
+        return True
+    if qualname != "and_masks.<locals>.and_mask":
+        return False
+    closure = getattr(fn, "__closure__", None) or ()
+    children = [
+        item
+        for cell in closure
+        for item in (
+            cell.cell_contents
+            if isinstance(cell.cell_contents, (tuple, list))
+            else (cell.cell_contents,)
+        )
+        if callable(item)
+    ]
+    return bool(children) and all(_is_packed_causal_mask_fn(c) for c in children)
+
+
+@contextmanager
+def suppress_packed_sdpa_mask() -> Iterator[None]:
+    """Skip O(S^2) 4D mask creation in ``create_causal_mask`` for packed SDPA.
+
+    Non-dict models pass ``attention_mask=None`` with reset packed ``position_ids``,
+    which causes transformers to build a ``[1, 1, S, S]`` boolean mask and forces
+    ``packed_sdpa_attention_forward`` off its per-sequence fused SDPA path.
+    Non-standard overlays (e.g. Gemma3 ``block_sequence_ids``, Llama4 chunked
+    attention, custom vmap functions), explicit masks, and other threads are
+    unaffected.
+    """
+    original = ALL_MASK_ATTENTION_FUNCTIONS.get("sdpa")
+    if original is None:
+        yield
+        return
+    owner_thread = threading.get_ident()
+
+    def _packed_sdpa_mask(*args, **kwargs):
+        if threading.get_ident() != owner_thread:
+            return original(*args, **kwargs)
+        batch_size = kwargs.get("batch_size", args[0] if args else None)
+        mask_fn = kwargs.get(
+            "mask_function", args[5] if len(args) > 5 else causal_mask_function
+        )
+        if (
+            batch_size == 1
+            and kwargs.get("attention_mask") is None
+            and not kwargs.get("use_vmap", False)
+            and _is_packed_causal_mask_fn(mask_fn)
+        ):
+            return None
+        return original(*args, **kwargs)
+
+    ALL_MASK_ATTENTION_FUNCTIONS["sdpa"] = _packed_sdpa_mask
+    try:
+        yield
+    finally:
+        ALL_MASK_ATTENTION_FUNCTIONS["sdpa"] = original
 
 
 def register_packed_sdpa() -> None:

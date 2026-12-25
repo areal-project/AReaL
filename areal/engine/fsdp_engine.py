@@ -82,9 +82,6 @@ from areal.engine.core.distributed import (
 from areal.engine.core.model import (
     disable_dropout_in_model,
     is_gemma3_model,
-    is_qwen3_5_model,
-    is_qwen3_moe_model,
-    is_qwen3_vl_model,
     is_qwen_vl_model,
     is_valid_vision_model,
 )
@@ -97,6 +94,8 @@ from areal.engine.fsdp_utils.attn_impl import (
     PACKED_SEQ_BOUNDS_KWARG,
     build_packed_attention_mask,
     register_packed_sdpa,
+    suppress_packed_sdpa_mask,
+    uses_attention_mask_dict,
 )
 from areal.engine.fsdp_utils.checkpoint import DCPState
 from areal.engine.fsdp_utils.grad import fsdp2_clip_grad_norm
@@ -877,17 +876,22 @@ class FSDPEngine(TrainEngine):
                 inputs.update(tree_kwargs)
                 tree_attn_keys = list(tree_kwargs.keys())
 
+            orig_attention_mask = inputs.get("attention_mask")
             packed_mask_applied = (
                 getattr(self, "_use_packed_attn_mask", False)
                 and self.parallel_helper.sp_size == 1
-                and isinstance(inputs.get("attention_mask"), dict)
+                and "cu_seqlens" in inputs
+                and (
+                    orig_attention_mask is None or isinstance(orig_attention_mask, dict)
+                )
             )
+            suppress_sdpa_mask = False
             if packed_mask_applied:
+                use_dict_mask = uses_attention_mask_dict(self.model_config)
                 if self.config.attn_impl == "sdpa":
-                    # Llama's mask API expects a tensor or None. With None,
-                    # reset position IDs preserve packed sequence boundaries.
-                    if self.model_config.model_type == "llama":
+                    if not use_dict_mask:
                         inputs["attention_mask"] = None
+                    suppress_sdpa_mask = True
                     # Normally precomputed on CPU in _prepare_mb_list, so this
                     # loop does not sync the device. Fall back for callers that
                     # build micro-batches themselves.
@@ -895,10 +899,15 @@ class FSDPEngine(TrainEngine):
                         inputs[PACKED_SEQ_BOUNDS_KWARG] = tuple(
                             inputs["cu_seqlens"].tolist()
                         )
-                else:
+                elif use_dict_mask:
                     inputs["attention_mask"] = self._packed_attention_masks(inputs)
+                else:
+                    inputs["attention_mask"] = self._packed_eager_attention_mask(inputs)
 
-            with trace_scope("fsdp_engine.forward"):
+            mask_ctx = (
+                suppress_packed_sdpa_mask() if suppress_sdpa_mask else nullcontext()
+            )
+            with trace_scope("fsdp_engine.forward"), mask_ctx:
                 outputs = self.model(**inputs)
             logits = outputs.logits.squeeze(0)
 
@@ -907,9 +916,7 @@ class FSDPEngine(TrainEngine):
                 del inputs[key]
             if packed_mask_applied:
                 inputs.pop(PACKED_SEQ_BOUNDS_KWARG, None)
-                inputs["attention_mask"] = dict(
-                    full_attention=None, sliding_attention=None
-                )
+                inputs["attention_mask"] = orig_attention_mask
 
             if is_dummy:
                 # No output callback: dummy rows must not affect returned
@@ -1544,6 +1551,25 @@ class FSDPEngine(TrainEngine):
                 **mask_kwargs,
             )
         return dict(full_attention=full, sliding_attention=sliding)
+
+    def _packed_eager_attention_mask(
+        self, inputs: dict[str, Any]
+    ) -> torch.Tensor | None:
+        """4D packed eager mask for uniform non-dict models; None for hybrid models."""
+        hf_config = getattr(self.model_config, "text_config", self.model_config)
+        if getattr(hf_config, "layer_types", None):
+            # Hybrid / multi-layer-type non-dict models (e.g. Qwen3.5, Lfm2,
+            # Llama4) route attention_mask to linear/conv/chunked layers too,
+            # so let the model build per-layer masks from reset position_ids.
+            return None
+        return build_packed_attention_mask(
+            inputs["cu_seqlens"],
+            inputs["input_ids"].shape[-1],
+            device=self.device,
+            dtype=self._compute_dtype(),
+            attn_impl=self.config.attn_impl,
+            sliding_window=getattr(hf_config, "sliding_window", None),
+        )
 
     def _compute_dtype(self) -> torch.dtype:
         """Resolve config.dtype to torch.dtype (canonicalized in TrainEngineConfig)."""
@@ -2246,27 +2272,23 @@ class FSDPEngine(TrainEngine):
             ]
             mb["use_cache"] = False
             padded_mb["use_cache"] = False
-            if (
-                is_qwen3_moe_model(self.model_config.model_type)
-                or is_qwen3_vl_model(self.model_config.model_type)
-                or is_qwen3_5_model(self.model_config.model_type)
-            ):
-                mb["attention_mask"] = None
-                padded_mb["attention_mask"] = None
-            else:
+            if uses_attention_mask_dict(self.model_config):
                 mb["attention_mask"] = dict(full_attention=None, sliding_attention=None)
                 padded_mb["attention_mask"] = dict(
                     full_attention=None, sliding_attention=None
                 )
-                if (
-                    getattr(self, "_use_packed_attn_mask", False)
-                    and self.config.attn_impl == "sdpa"
-                    and self.parallel_helper.sp_size == 1
-                ):
-                    # cu_seqlens is still on CPU here, so this does not sync.
-                    padded_mb[PACKED_SEQ_BOUNDS_KWARG] = tuple(
-                        padded_mb["cu_seqlens"].tolist()
-                    )
+            else:
+                mb["attention_mask"] = None
+                padded_mb["attention_mask"] = None
+            if (
+                getattr(self, "_use_packed_attn_mask", False)
+                and self.config.attn_impl == "sdpa"
+                and self.parallel_helper.sp_size == 1
+            ):
+                # cu_seqlens is still on CPU here, so this does not sync.
+                padded_mb[PACKED_SEQ_BOUNDS_KWARG] = tuple(
+                    padded_mb["cu_seqlens"].tolist()
+                )
             _prepare_multimodal_forward_inputs(mb, padded_mb)
         _drop_multimodal_payloads(mb_list.data)
         return mb_list
