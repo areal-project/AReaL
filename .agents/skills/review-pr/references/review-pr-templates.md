@@ -9,8 +9,8 @@ ______________________________________________________________________
 
 1. Select templates by detected L1 domains and L2 signals.
 1. Use at most one primary template per domain.
-1. Include **General Logic & Boundary** for executable changes, including configuration
-   that controls runtime behavior.
+1. Apply both checks in the universal template to executable changes, including
+   configuration that controls runtime behavior.
 1. Apply cross-domain linkage checks from `review-pr-domains-and-signals.md`.
 
 ______________________________________________________________________
@@ -28,6 +28,17 @@ Checklist:
 - Return-value consistency across code paths
 - No newly introduced hidden behavior changes
 ```
+
+### Architecture and simplicity
+
+Trace one changed decision through its callers. Does the change duplicate a rule, split
+ownership of state or make a shared layer depend on a backend detail? Check whether an
+existing extension point could handle it without weakening correctness, performance or
+compatibility.
+
+Report a design concern only when you can show a concrete cost, such as two places that
+must now change together. Identify the affected paths and the smallest simplification
+that preserves their behavior. Omit stylistic preferences.
 
 ______________________________________________________________________
 

@@ -11,6 +11,9 @@ Its quick mode covers risk analysis only.
    such as a changed default, misaligned mask, blocking call in a rollout, lost cleanup
    on cancellation or a collective skipped on an empty batch. Consult the
    [backend guide](training-backends.md) for distributed changes.
+1. Apply the
+   [architecture and simplicity checks](../skills/review-pr/references/review-pr-templates.md#architecture-and-simplicity)
+   to changed code.
 1. Check that a regression test distinguishes the old and new behavior. Identify missing
    hardware or backend coverage. Use [verify-change](../skills/verify-change/SKILL.md)
    to suggest checks.

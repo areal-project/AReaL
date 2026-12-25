@@ -9,6 +9,11 @@ Inspect `git status --short`, both staged and unstaged diffs, and relevant new f
 For a branch review include committed changes since the intended merge base. Respect
 read-only review requests and report proposed checks without running mutating tools.
 
+When you have edited code, review your diff for duplicated decisions, pass-through
+wrappers and options with no current use case. Could an existing helper replace a new
+branch? Simplify your changes where that improves clarity and preserves validation,
+compatibility, performance and collective ordering. Rerun affected tests after edits.
+
 | Change                       | Select checks                                                                                                                             |
 | ---------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------- |
 | Config or CLI                | Existing recipe parsing, defaults, invalid input, CLI doc generation and `tests/test_generate_cli_docs.py`                                |
