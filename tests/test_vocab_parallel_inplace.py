@@ -9,7 +9,12 @@ from areal.utils.functional.vocab_parallel import (
     gather_logprobs_entropy,
 )
 from areal.utils.functional.vocab_parallel_kernels import (
+    fused_exp_sum_inplace,
+    fused_logits_backward_inplace,
+    fused_normalize_inplace,
+    fused_softmax_backward_inplace,
     reusable_vocab_parallel_logits,
+    vocab_tile_count,
 )
 
 CUDA_AVAILABLE = torch.cuda.is_available()
@@ -193,3 +198,63 @@ def test_reuse_logits_rejects_partial_view():
     partial_view = owner[:, :-1].squeeze(0)
 
     assert reusable_vocab_parallel_logits(partial_view) is None
+
+
+def _has_free_cuda_memory(num_bytes: int) -> bool:
+    if not CUDA_AVAILABLE:
+        return False
+    free, _ = torch.cuda.mem_get_info()
+    return free >= num_bytes
+
+
+# 16385 * 131072 > 2**31, so the last row starts past the int32 range.
+_LARGE_ROWS, _LARGE_COLS = 16385, 131072
+
+
+@pytest.mark.skipif(not CUDA_AVAILABLE, reason="CUDA is required for Triton kernels")
+@pytest.mark.skipif(
+    not _has_free_cuda_memory(_LARGE_ROWS * _LARGE_COLS * 4 + (1 << 30)),
+    reason="Needs about 9.6 GB of free GPU memory",
+)
+def test_inplace_kernels_handle_more_than_int32_elements():
+    """Flat offsets must not overflow when n_rows * n_cols >= 2**31."""
+    n_rows, n_cols = _LARGE_ROWS, _LARGE_COLS
+    assert n_rows * n_cols >= 2**31
+    n_tiles = vocab_tile_count(n_cols)
+    target_col = 5
+    logits = torch.empty((n_rows, n_cols), dtype=torch.float32, device="cuda")
+    zeros = torch.zeros(n_rows, dtype=torch.float32, device="cuda")
+    targets = torch.full((n_rows,), target_col, dtype=torch.long, device="cuda")
+    grad = torch.ones(n_rows, dtype=torch.float32, device="cuda")
+
+    logits.zero_()
+    partial_sums = torch.empty((n_rows, n_tiles), device="cuda")
+    partial_weighted_sums = torch.empty((n_rows, n_tiles), device="cuda")
+    fused_exp_sum_inplace(logits, zeros, partial_sums, partial_weighted_sums, 1.0)
+    torch.cuda.synchronize()
+    assert torch.all(logits[-1] == 1.0)
+    assert partial_sums[-1].sum().item() == n_cols
+
+    sum_exp = torch.full((n_rows,), 2.0, device="cuda")
+    fused_normalize_inplace(logits, sum_exp)
+    torch.cuda.synchronize()
+    assert torch.all(logits[-1] == 0.5)
+
+    fused_softmax_backward_inplace(logits, targets, grad, 1.0)
+    torch.cuda.synchronize()
+    assert logits[-1, target_col].item() == 0.5
+    assert logits[-1, target_col + 1].item() == -0.5
+
+    logits.zero_()
+    fused_logits_backward_inplace(
+        logits,
+        zeros,
+        torch.full((n_rows,), float(n_cols), device="cuda"),
+        targets,
+        grad,
+        1.0,
+    )
+    torch.cuda.synchronize()
+    probability = 1.0 / n_cols
+    assert logits[-1, target_col].item() == pytest.approx(1.0 - probability)
+    assert logits[-1, target_col + 1].item() == pytest.approx(-probability)
