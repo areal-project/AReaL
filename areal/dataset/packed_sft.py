@@ -15,7 +15,12 @@ import torch
 from datasets import Dataset, concatenate_datasets, load_from_disk
 
 from areal.api.cli_args import MicroBatchSpec
-from areal.utils.data import MicroBatchItem, MicroBatchList, align_mb_list_sequences
+from areal.utils.data import (
+    TRANSPORT_DUMMY_KEY,
+    MicroBatchItem,
+    MicroBatchList,
+    align_mb_list_sequences,
+)
 
 
 def plan_packs(lengths, budget, alignment, batch_size):
@@ -103,7 +108,11 @@ def _fixed_packs(lengths, window_size, seed, token_budget, alignment, budget):
     """Seal the final partial window. Runtime CP padding never changes membership."""
     if not lengths or min(lengths) < 1 or max(lengths) > token_budget:
         raise ValueError("Row lengths must fit the fixed pack token budget")
-    order = np.random.RandomState(seed).permutation(len(lengths)).tolist()
+    order = (
+        list(range(len(lengths)))
+        if seed is None
+        else np.random.RandomState(seed).permutation(len(lengths)).tolist()
+    )
     packs = []
     for start in range(0, len(order), window_size):
         window = order[start : start + window_size]
@@ -366,11 +375,52 @@ def packed_sft_microbatches(data, path, mb_spec, alignment):
     columns = ds.data
     mbs = []
     groups = []
+    metadata = {}
+    counts = data.get("sft_pack_counts")
+    dummy_count = 0
+    dummy_limit = 0
+    if counts is not None:
+        if (
+            not counts.numel()
+            or counts.shape != (len(data["sft_pack_indices"]), 2)
+            or counts.dtype != torch.long
+            or not counts.eq(counts[0]).all()
+        ):
+            raise ValueError("Inconsistent global SFT pack counts")
+        real, scheduled = counts[0].tolist()
+        if not 0 < real <= scheduled or scheduled % len(counts):
+            raise ValueError("Invalid global SFT pack counts")
+        metadata["sft_pack_counts"] = (real, scheduled)
+        dummy_limit = scheduled - real
     for indices, valid in zip(
         data["sft_pack_indices"], data["attention_mask"], strict=True
     ):
         rows = indices[valid.bool()].tolist()
-        if not rows or min(rows) < 0 or max(rows) >= len(ds):
+        if not rows:
+            dummy_count += 1
+            if (
+                dummy_count > dummy_limit
+                or indices.numel() == 0
+                or indices[0] != -1
+                or indices[1:].any()
+                or data["sft_row_lengths"][len(groups)].any()
+            ):
+                raise ValueError("Invalid packed SFT row indices")
+            # Never index Arrow with -1. Supply one synthetic token, aligned
+            # by the reader exactly like a real sequence for TP/CP and FP8.
+            mbs.append(
+                {
+                    "input_ids": torch.zeros(1, dtype=torch.long),
+                    "input_token_loss_mask": torch.zeros(1, dtype=torch.bool),
+                    "loss_mask": torch.zeros(1, dtype=torch.bool),
+                    "cu_seqlens": torch.tensor([0, 1], dtype=torch.int32),
+                    "max_seqlen": 1,
+                    TRANSPORT_DUMMY_KEY: True,
+                }
+            )
+            groups.append([])
+            continue
+        if min(rows) < 0 or max(rows) >= len(ds):
             raise ValueError("Invalid packed SFT row indices")
         ids = []
         masks = []
@@ -381,7 +431,11 @@ def packed_sft_microbatches(data, path, mb_spec, alignment):
             mask = torch.tensor(
                 columns["loss_mask"][row].values.to_numpy(), dtype=torch.bool
             )
-            if len(tokens) != len(mask) or mask[0] or not mask.any():
+            if (
+                len(tokens) != len(mask)
+                or not mask[1:].any()
+                or (counts is None and mask[0])
+            ):
                 raise ValueError(f"Invalid causal supervision in row {row}")
             ids.append(tokens)
             masks.append(mask)
@@ -392,18 +446,28 @@ def packed_sft_microbatches(data, path, mb_spec, alignment):
         ):
             raise ValueError("Packed SFT batch exceeds the aligned token budget")
         original = torch.cat(masks)
+        cu = torch.tensor([0, *lengths]).cumsum(0, dtype=torch.int32)
+        shifted = original.roll(-1)
+        # Ordinary SFT may mark the first token as supervised. Keep its
+        # provenance, but never predict it from the preceding trajectory.
+        if counts is not None:
+            shifted[cu[1:] - 1] = False
         mbs.append(
             dict(
                 input_ids=torch.cat(ids),
                 input_token_loss_mask=original,
-                loss_mask=original.roll(-1),
-                cu_seqlens=torch.tensor([0, *lengths]).cumsum(0, dtype=torch.int32),
+                loss_mask=shifted,
+                cu_seqlens=cu,
                 max_seqlen=max(lengths),
             )
         )
         groups.append(rows)
     return MicroBatchList(
-        data={}, mb_spec=mb_spec, mbs=mbs, group_lens=[len(m["input_ids"]) for m in mbs]
+        data=metadata,
+        transport_dummy_count=dummy_count,
+        mb_spec=mb_spec,
+        mbs=mbs,
+        group_lens=[len(m["input_ids"]) for m in mbs],
     ), groups
 
 

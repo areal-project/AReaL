@@ -49,6 +49,7 @@ if TYPE_CHECKING:
     from datasets import Dataset
 
     from areal.dataset.packed_sft import PackIndexDataset
+    from areal.dataset.sft_planner import GlobalSFTDataset
     from areal.engine import FSDPLMEngine, MegatronLMEngine
     from areal.experimental.engine.archon_engine import ArchonLMEngine
     from areal.trainer.sft.lm_engine import LMController
@@ -86,9 +87,42 @@ def _restore_sampler_epoch_for_recovery(
 
 def _prepare_train_dataset(
     dataset: Dataset, config: SFTConfig, allocation: ModelAllocation
-) -> tuple[Dataset | PackIndexDataset, tuple[str, ...]]:
+) -> tuple[Dataset | PackIndexDataset | GlobalSFTDataset, tuple[str, ...]]:
     """Choose the batch unit before creating workers or a distributed sampler."""
     data = config.train_dataset
+    if getattr(data, "microbatch_planner", "local") == "global":
+        from areal.dataset.packed_sft import shared_arrow_files
+        from areal.dataset.sft_planner import GlobalSFTDataset
+
+        if allocation.backend != "megatron" or config.actor.pad_to_maximum:
+            raise ValueError("Global SFT requires Megatron without pad_to_maximum")
+        parallel = allocation.parallel
+        mcore = config.actor.megatron
+        # With TP-CP-EP-DP-PP rank order, an expert group stays within one
+        # attention replica only when it tiles that replica exactly.
+        replica_size = parallel.tp_size * parallel.cp_size
+        expert_group_size = parallel.ep_size * parallel.etp_size
+        if (
+            parallel.dp_size > 1
+            and replica_size % expert_group_size
+            and mcore.moe_token_dispatcher_type == "allgather"
+            and mcore.bridge_type != "megatron-bridge"  # Provider forces alltoall.
+        ):
+            raise ValueError(
+                "Global SFT requires variable-size MoE dispatch across DP. "
+                "Set actor.megatron.moe_token_dispatcher_type=alltoall"
+            )
+        files = shared_arrow_files(dataset)
+        return GlobalSFTDataset(
+            dataset,
+            data,
+            config.actor.mb_spec,
+            parallel,
+            vpp_size=mcore.virtual_pipeline_parallel_size,
+            epochs=config.total_train_epochs,
+            seed=config.seed,
+        ), files
+
     options = data.dataset_kwargs or {}
     window = options.get("pack_window_size")
     steps = options.get("pack_batches_per_epoch")

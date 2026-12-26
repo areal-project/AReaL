@@ -5,7 +5,8 @@ import json
 import os
 import sys
 from collections.abc import Callable
-from dataclasses import asdict
+from copy import deepcopy
+from dataclasses import asdict, fields
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -184,9 +185,16 @@ def configure_evaluation_only(config, task_count):
     config.actor.mb_spec.n_mbs_divisor = 8
     config.actor.optimizer.lr = 0.0
     config.train_dataset.batch_size = task_count
-    config.valid_dataset = ValidDatasetConfig(
-        **{**asdict(config.train_dataset), "shuffle": False, "drop_last": False}
-    )
+    # Copy shared settings without converting nested dataclasses to dicts.
+    # Validation owns the shuffle and drop_last defaults.
+    shared = {
+        field.name: getattr(config.train_dataset, field.name)
+        for field in fields(ValidDatasetConfig)
+        if field.init
+        and field.name not in ("shuffle", "drop_last")
+        and hasattr(config.train_dataset, field.name)
+    }
+    config.valid_dataset = ValidDatasetConfig(**deepcopy(shared))
 
 
 def prepare_arena_training_dataset(

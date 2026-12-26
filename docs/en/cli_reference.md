@@ -769,6 +769,7 @@ Configuration for training dataset loading and preprocessing.
 | `dataset_kwargs`          | `dict`                                                  | `{}`             | Additional keyword arguments for dataset loading. These are passed to the dataset loading function `get_custom_dataset`.                                                                                                      |
 | `scheduling_spec`         | [`SchedulingSpec`](section-scheduling) \| None          | *SchedulingSpec* | Scheduling spec for remote data loading workers. If set, dataset loading will be offloaded to a data service with remote workers.                                                                                             |
 | `setup_timeout`           | float                                                   | `120.0`          | Timeout in seconds for the data service to load and register a dataset. Increase this value when loading large datasets for the first time (e.g. HuggingFace datasets that require downloading and preprocessing).            |
+| `microbatch_planner`      | string                                                  | `"local"`        | Megatron SFT microbatch planning. Local preserves the existing recipe. Global plans each update from shared Arrow rows before DP dispatch. **Choices:** `local`, `global`                                                     |
 
 (section-valid-dataset)=
 

@@ -17,23 +17,31 @@ from megatron.core.transformer.transformer_layer import TransformerLayer
 from areal.engine.megatron_utils.packed_context_parallel import (
     split_packed_seqs_for_context_parallel,
 )
-from areal.utils.data import MicroBatchItem
+from areal.utils.data import TRANSPORT_DUMMY_KEY, MicroBatchItem
 
 
-def prepare_ling_padding(item: MicroBatchItem, *, sequence_parallel: bool) -> None:
+def prepare_ling_padding(
+    item: MicroBatchItem, *, sequence_parallel: bool, z_loss_scale: float = 1.0
+) -> None:
     """Build one local router mask on CPU before transferring each packed batch."""
     batch = item.padded_mb
     cu = batch["cu_seqlens"]
     original = item.orig_mb["cu_seqlens"]
-    total = item.orig_mb["input_ids"].numel()
-    if batch["input_ids"].numel() == total:
+    dummy = item.orig_mb.get(TRANSPORT_DUMMY_KEY) is True
+    total = 0 if dummy else item.orig_mb["input_ids"].numel()
+    if z_loss_scale != 1.0:
+        # An exactly aligned real pack must use the same scaled path.
+        batch["pack_z_loss_scale"] = z_loss_scale
+    elif batch["input_ids"].numel() == total:
         return
-    # Each row has its own alignment tail. Images and unsupervised prompt
-    # tokens count towards z-loss, including legitimate tokens with ID zero.
     mask = torch.ones_like(batch["input_ids"], dtype=torch.bool)
-    # pad_to_maximum may append an extra segment. Leave it entirely masked.
-    for start, length in zip(cu[: original.numel() - 1], original.diff(), strict=True):
-        mask[start : start + length] = False
+    if not dummy:
+        # Include unsupervised prompts and images. Leave alignment tails
+        # and any extra pad_to_maximum segment masked.
+        for start, length in zip(
+            cu[: original.numel() - 1], original.diff(), strict=True
+        ):
+            mask[start : start + length] = False
     mask = split_packed_seqs_for_context_parallel(mask, cu)
     if sequence_parallel:
         tp = mpu.get_tensor_model_parallel_world_size()
@@ -47,6 +55,17 @@ def prepare_ling_padding(item: MicroBatchItem, *, sequence_parallel: bool) -> No
 _PACK_NONPAD_TOKENS: ContextVar[int | None] = ContextVar(
     "ling_pack_tokens", default=None
 )
+_PACK_Z_LOSS_SCALE: ContextVar[float] = ContextVar(
+    "ling_pack_z_loss_scale", default=1.0
+)
+
+
+def routing_counts(output) -> torch.Tensor:
+    # Preserve the reduction layout on a replica with no real work.
+    routes = output[1]
+    if _PACK_NONPAD_TOKENS.get() == 0:
+        return routes.new_zeros(routes.size(-1), dtype=torch.long)
+    return routes.sum(dim=0)
 
 
 class LingMoETransformerLayer(TransformerLayer):
@@ -60,13 +79,16 @@ class LingMoETransformerLayer(TransformerLayer):
         packed_seq_params=None,
     ):
         count = getattr(packed_seq_params, "pack_nonpad_token_count", None)
+        z_loss_scale = getattr(packed_seq_params, "pack_z_loss_scale", 1.0)
         token = _PACK_NONPAD_TOKENS.set(count)
+        scale_token = _PACK_Z_LOSS_SCALE.set(z_loss_scale)
         try:
             return super()._forward_mlp(
                 hidden_states, inference_context, padding_mask, packed_seq_params
             )
         finally:
             _PACK_NONPAD_TOKENS.reset(token)
+            _PACK_Z_LOSS_SCALE.reset(scale_token)
 
 
 class LingTopKRouter(TopKRouter):
@@ -89,12 +111,19 @@ class LingTopKRouter(TopKRouter):
             if self.tp_cp_group.size() > 1:
                 dist.all_reduce(count, group=self.tp_cp_group)
             count = count.clamp_min(1)
+        elif count == 0:
+            count = 1
 
         # MCore sums TP gradients. Its schedule and DDP handle CP scaling.
         # A rank with no real tokens still participates with a zero numerator.
         values = logits.logsumexp(dim=-1).square()
         numerator = values.masked_fill(padding_mask, 0).sum(dtype=torch.float32)
+        # Undo averaging over empty slots in the pipeline and DDP. Native
+        # per-token gradients below already have a real-token denominator.
         contribution = numerator / count
+        scale = _PACK_Z_LOSS_SCALE.get()
+        if scale != 1.0:
+            contribution = contribution * scale
         metric_value = contribution * self.tp_cp_group.size()
         if (
             self.is_mtp_layer
