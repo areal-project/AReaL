@@ -1,6 +1,7 @@
 """Shared math-verifier integration and legacy GSM8K/Geometry3K reward cases."""
 
 import queue
+import signal
 import threading
 import time
 
@@ -13,10 +14,15 @@ from areal.reward import (
 
 
 class _HangingMathVerifyWorker(MathVerifyWorker):
+    finished = False
+
     def _verify_impl(self, response: str, ground_truth: str) -> float:
         del response, ground_truth
-        time.sleep(2.0)
-        return 1.0
+        try:
+            time.sleep(2.0)
+            return 1.0
+        finally:
+            self.finished = True
 
 
 class TestGSM8KRewardFn:
@@ -812,6 +818,10 @@ class TestMathVerifyWorkerTimeout:
 
         assert result == 0.0
         assert elapsed < 1.0
+        if hasattr(signal, "SIGALRM"):
+            # Returning early while a background parse keeps running also meets
+            # the time bound. The in-process call must have unwound by now.
+            assert worker.finished
 
     def test_verify_returns_within_timeout_on_worker_thread_hang(self):
         worker = _HangingMathVerifyWorker(timeout=0.1)
