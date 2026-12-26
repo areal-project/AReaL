@@ -295,7 +295,10 @@ def load_hf_tokenizer(
     model_name_or_path: str,
     fast_tokenizer=True,
     padding_side: str | None = None,
+    *,
+    cache_fingerprint: bytes | None = None,
 ) -> transformers.PreTrainedTokenizerFast:
+    """Include a content fingerprint in the LRU key for mutable local models."""
     kwargs = {}
     if padding_side is not None:
         kwargs["padding_side"] = padding_side
