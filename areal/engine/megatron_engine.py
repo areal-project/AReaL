@@ -10,6 +10,7 @@ import math
 import os
 import re
 import struct
+import warnings
 from collections.abc import Callable, Iterator
 from concurrent.futures import Future
 from contextlib import contextmanager, nullcontext
@@ -25,7 +26,10 @@ from megatron.core.distributed import DistributedDataParallel as DDP
 from megatron.core.distributed import finalize_model_grads
 from megatron.core.optimizer import OptimizerConfig as MCoreOptimizerConfig
 from megatron.core.optimizer import get_megatron_optimizer
-from megatron.core.optimizer_param_scheduler import OptimizerParamScheduler
+from megatron.core.optimizer_param_scheduler import (
+    OptimizerParamScheduler,
+    get_canonical_lr_for_logging,
+)
 from megatron.core.pipeline_parallel import get_forward_backward_func
 from megatron.core.transformer import TransformerConfig
 from megatron.core.transformer.transformer_block import get_num_layers_to_build
@@ -218,6 +222,7 @@ if TYPE_CHECKING:
     from areal.api.cli_args import (
         DPOEngineConfig,
         MOPDTeacherEngineConfig,
+        OptimizerConfig,
         PPOActorConfig,
         PPOCriticConfig,
     )
@@ -233,6 +238,52 @@ if TYPE_CHECKING:
 # rewriting) collapse to the same canonical form.
 _LAYER_IDX_RE = re.compile(r"\.layers\.\d+\.")
 _EXPERT_NUM_RE = re.compile(r"\.(weight|bias)\d+$")
+
+
+def _lr_scale_overrides(
+    config: MCoreOptimizerConfig,
+    optimizer_config: OptimizerConfig,
+    model: list[nn.Module],
+    cpu_group: dist.ProcessGroup,
+    overrides: dict | None = None,
+) -> dict:
+    """Compose LR scaling with MCore defaults or model-specific overrides."""
+    from megatron.core.optimizer import get_standard_config_overrides
+    from megatron.core.optimizer.optimizer_config import ParamKey
+    from megatron.core.optimizer_param_scheduler import ParamGroupOverride
+
+    scale = optimizer_config.lr_scale
+    patterns = tuple(optimizer_config.lr_scale_patterns)
+    keys = [ParamKey(name=pattern) for pattern in patterns]
+    # One collective for all patterns. A PP stage can own none of them.
+    counts = [0] * len(keys)
+    for chunk in model:
+        for name, param in chunk.named_parameters():
+            if param.requires_grad:
+                for i, key in enumerate(keys):
+                    counts[i] += key.matches(param, name)
+    if dist.is_initialized():
+        totals = torch.tensor(counts, dtype=torch.int64, device="cpu")
+        dist.all_reduce(totals, group=cpu_group)
+        counts = totals.tolist()
+    missing = [p for p, n in zip(patterns, counts, strict=True) if not n]
+    if missing:
+        message = (
+            f"lr_scale_patterns {missing} matched no trainable parameters across ranks. "
+            "Check wrapper prefixes, local indices and frozen modules."
+        )
+        if len(missing) == len(patterns):
+            raise ValueError(message)
+        if not dist.is_initialized() or dist.get_rank(cpu_group) == 0:
+            warnings.warn(message, stacklevel=2)
+    if overrides is None:
+        overrides = get_standard_config_overrides(config)
+    return {
+        **overrides,
+        ParamKey(name=patterns): ParamGroupOverride(
+            max_lr=config.lr * scale, min_lr=config.min_lr * scale
+        ),
+    }
 
 
 def _normalize_glu_param_name(name: str) -> str:
@@ -1518,11 +1569,10 @@ class MegatronEngine(TrainEngine):
             update_successful, grad_norm, _ = self.optimizer.step()
         # MTP-only pipeline stages without an MTP block have no parameter
         # groups. Their stub optimizer must still step for global grad stats.
-        current_lr = (
-            self.optimizer.param_groups[0]["lr"]
-            if self.optimizer.param_groups
-            else self.lr_scheduler.get_lr({})
-        )
+        groups = self.optimizer.param_groups
+        current_lr = get_canonical_lr_for_logging(groups)
+        if current_lr is None:
+            current_lr = groups[0]["lr"] if groups else self.lr_scheduler.get_lr({})
 
         return dict(
             update_successful=float(update_successful),
@@ -3080,7 +3130,7 @@ class MegatronEngine(TrainEngine):
             ),
         )
 
-        optimizer_kwargs = {}
+        overrides = None
         if (
             self.bridge_cls == "mcore-bridge"
             and self.hf_config.model_type == "qwen4_exp"
@@ -3089,9 +3139,18 @@ class MegatronEngine(TrainEngine):
                 qwen4_exp_optimizer_overrides,
             )
 
-            optimizer_kwargs["config_overrides"] = qwen4_exp_optimizer_overrides(
-                mcore_opt_config
+            overrides = qwen4_exp_optimizer_overrides(mcore_opt_config)
+        if self.optimizer_config.lr_scale != 1.0:
+            overrides = _lr_scale_overrides(
+                mcore_opt_config,
+                self.optimizer_config,
+                self.model,
+                self.cpu_group,
+                overrides,
             )
+        optimizer_kwargs = (
+            {"config_overrides": overrides} if overrides is not None else {}
+        )
         if staged_adamw_config is None:
             self.optimizer = get_megatron_optimizer(
                 mcore_opt_config, self.model, **optimizer_kwargs
