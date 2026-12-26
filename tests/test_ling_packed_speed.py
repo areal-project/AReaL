@@ -153,20 +153,68 @@ def test_prune_preserves_full_tuner_for_other_shapes_and_dtypes():
     kwargs = dict(
         H=8, K=128, V=128, BT=64, TRANSPOSE_STATE=False, cu_seqlens=object(), q=q, v=q
     )
-    selected = search[None](**kwargs)
-    assert len(selected.configs) == 3 and selected.cache == {}
+    for heads in (8, 16):
+        selected = search[None](**(kwargs | dict(H=heads)))
+        assert len(selected.configs) == 3 and selected.cache == {}
+        assert selected.keys == ["BT", "TRANSPOSE_STATE", "H"]
     for change in (
-        dict(H=16),
+        dict(H=4),
+        dict(H=32),
         dict(K=64),
+        dict(V=64),
+        dict(BT=32),
         dict(q=q.float()),
+        dict(v=q.float()),
         dict(cu_seqlens=None),
         dict(TRANSPOSE_STATE=True),
     ):
         assert search[None](**(kwargs | change)) is kernel.fn
+    assert kernel.fn.keys == ["BT", "TRANSPOSE_STATE"]
     assert len(kernel.fn.configs) == 6 and kernel.fn.cache == {"seen": 1}
 
 
-@pytest.mark.parametrize(("tp", "cp"), [(8, 1), (4, 2), (2, 2)])
+def test_kda_pruning_keeps_safe_search_space_for_tp4_and_tp8(monkeypatch):
+    def kernel(warps):
+        result = _Heuristics()
+        result.fn = SimpleNamespace(
+            keys=["BT", "TRANSPOSE_STATE"],
+            configs=[
+                SimpleNamespace(kwargs={"BK": bk, "BV": bv}, num_warps=w, num_stages=s)
+                for bk in (32, 64)
+                for bv in (64, 128)
+                for w in warps
+                for s in (2, 3, 4)
+            ],
+            cache={},
+        )
+        return result
+
+    module = SimpleNamespace(
+        chunk_gla_fwd_kernel_o=kernel((2, 4, 8)),
+        chunk_kda_bwd_kernel_wy_dqkg_fused=kernel((2, 4)),
+    )
+    monkeypatch.setattr(compat, "import_module", lambda _: module)
+    q = torch.empty(1, dtype=torch.bfloat16)
+    kw = dict(K=128, V=128, BT=64, TRANSPOSE_STATE=False, cu_seqlens=object(), q=q, v=q)
+    with compat.use_kernels(compat._kda_updates()):
+        for heads in (16, 8):
+            fwd = module.chunk_gla_fwd_kernel_o[None](H=heads, **kw)
+            bwd = module.chunk_kda_bwd_kernel_wy_dqkg_fused[None](H=heads, **kw)
+            assert len(fwd.configs) == len(bwd.configs) == 6
+            assert any(
+                c.kwargs == {"BK": 32, "BV": 128} and c.num_warps == 2
+                for c in fwd.configs
+            )
+            assert all(c.kwargs["BK"] != 32 or c.num_warps == 2 for c in bwd.configs)
+            for tuner in (fwd, bwd):
+                key = tuple((kw | dict(H=heads))[k] for k in tuner.keys)
+                assert key not in tuner.cache
+                tuner.cache[key] = heads
+    assert len(module.chunk_gla_fwd_kernel_o.fn.configs) == 36
+    assert len(module.chunk_kda_bwd_kernel_wy_dqkg_fused.fn.configs) == 24
+
+
+@pytest.mark.parametrize(("tp", "cp"), [(8, 1), (4, 1), (4, 2), (2, 2)])
 @pytest.mark.parametrize("replay", [False, True])
 def test_kda_warmup_preserves_rng_and_uses_local_heads(tp, cp, replay):
     calls = []
