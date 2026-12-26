@@ -451,3 +451,263 @@ def test_final_window_balances_short_tail_without_moving_earlier_rows(tmp_path):
     assert sorted(_ids(batches[0])) == [0, 1, 2, 3]
     assert all(i >= 6 for i in _ids(batches[-1]))
     assert [int(packed_row_lengths(x).sum()) for x in batches[-1]] == [32, 32]
+
+
+@pytest.mark.parametrize("packed", [False, True])
+def test_arrow_right_padding_is_excluded_from_planning_and_supervision(
+    tmp_path, packed
+):
+    Dataset.from_dict(
+        dict(
+            input_ids=[[5, 6, 0, 0], [1, 2, 3, 0]],
+            attention_mask=[[1, 1, 0, 0], [1, 1, 1, 0]],
+            loss_mask=[[0, 1, 1, 1], [0, 1, 1, 1]],
+        )
+    ).save_to_disk(tmp_path)
+    loader, reader, spec = _loader(load_from_disk(tmp_path), packing=packed)
+    items = next(iter(loader))
+    assert sorted(int(packed_row_lengths(x).sum()) for x in items) == [2, 3]
+    mbs = reader.microbatches(
+        concat_batch(items)[0], spec, pack_align_to=16, preferred_pack_align_to=None
+    )
+    assert sorted(mbs.group_lens) == [2, 3]
+    assert sum(mb["loss_mask"].sum().item() for mb in mbs.mbs) == 3
+    for mb in mbs.mbs:
+        assert mb["input_ids"].ne(0).all() and not mb["loss_mask"][-1]
+
+
+@pytest.mark.parametrize(
+    "mask", [[1, 0, 1, 0], [0, 1, 1, 1], [1, 2, 1, 0], [1, 1], [0, 0, 0, 0]]
+)
+def test_invalid_arrow_attention_mask_fails_at_planning(tmp_path, mask):
+    Dataset.from_dict(
+        dict(input_ids=[[5, 6, 7, 8]], attention_mask=[mask], loss_mask=[[0, 1, 1, 1]])
+    ).save_to_disk(tmp_path)
+    with pytest.raises(ValueError, match="attention_mask"):
+        _loader(load_from_disk(tmp_path))
+
+
+@pytest.mark.parametrize("rank", [None, 0, 1])
+def test_global_eval_keeps_validation_split_and_short_tail(tmp_path, monkeypatch, rank):
+    from unittest.mock import Mock
+
+    from areal.api.cli_args import ValidDatasetConfig
+    from areal.trainer import sft_trainer as trainer
+    from areal.trainer.sft.lm_engine import LMEngine
+
+    train = _data(tmp_path / "train", [64] * 4)
+    valid = _data(tmp_path / "valid", [17] * 5)
+    config = Mock(
+        actor=TrainEngineConfig(
+            backend="megatron:d2p4t4",
+            mb_spec=MicroBatchSpec(max_tokens_per_mb=64),
+            pad_to_maximum=False,
+        ),
+        train_dataset=TrainDatasetConfig(
+            microbatch_planner="global", batch_size=4, shuffle=False, drop_last=False
+        ),
+        valid_dataset=ValidDatasetConfig(batch_size=4),
+        total_train_epochs=2,
+        seed=17,
+    )
+    actor = Mock(
+        data_parallel_rank=rank or 0, data_parallel_world_size=1 if rank is None else 2
+    )
+    monkeypatch.setattr(trainer, "is_single_controller", lambda: rank is None)
+    monkeypatch.setattr(trainer.logging, "setup_file_logging", Mock())
+    monkeypatch.setattr(trainer.seeding, "set_random_seed", Mock())
+    monkeypatch.setattr(
+        trainer, "load_hf_processor_and_tokenizer", lambda _: (None, None)
+    )
+    monkeypatch.setattr(trainer.SFTTrainer, "_init_scheduler", Mock())
+    monkeypatch.setattr(trainer.SFTTrainer, "_create_actor", lambda *_: actor)
+    monkeypatch.setattr(trainer.SFTTrainer, "_config_perf_tracer", Mock())
+    for name in ("Evaluator", "Saver", "RecoverHandler", "StatsLogger"):
+        monkeypatch.setattr(trainer, name, Mock())
+    run = trainer.SFTTrainer(config, train, valid)
+    spec = run.ft_spec
+    assert spec.total_train_steps == 2
+    full, tail = list(run.valid_dataloader)
+    assert len(tail) == (2 if rank is None else 1)
+    assert _ids(tail) == ([] if rank == 1 else [4])
+    assert spec.packed_sft_files != spec.packed_sft_eval_files
+    reader = PackedSFTReader(spec.packed_sft_eval_files, 16)
+    worker = Mock(stream_microbatches_from_cpu=True)
+    LMEngine(worker).evaluate_lm(tail)
+    batch = worker.eval_batch.call_args.kwargs["input_"]
+    mbs = reader.microbatches(
+        batch, config.actor.mb_spec, pack_align_to=64, preferred_pack_align_to=None
+    )
+    assert [
+        m["input_ids"].numel() for m in mbs.mbs if not m.get(TRANSPORT_DUMMY_KEY)
+    ] == ([] if rank == 1 else [17])
+    assert mbs.transport_dummy_count == int(rank != 0)
+    assert mbs.data["sft_pack_counts"] == (1, 2)
+
+
+@pytest.mark.parametrize("loss", [[0, 0, 1], [0, 1], [0, None, 1]])
+def test_global_rejects_invalid_supervision_before_dp_dispatch(tmp_path, loss):
+    Dataset.from_dict(
+        dict(
+            input_ids=[[1, 2, 3], [6, 7, 0]],
+            attention_mask=[[1, 1, 1], [1, 1, 0]],
+            loss_mask=[[0, 1, 1], loss],
+        )
+    ).save_to_disk(tmp_path)
+    with pytest.raises(ValueError, match="row 1"):
+        _loader(load_from_disk(tmp_path), batch_size=2)
+
+
+@pytest.mark.parametrize("global_plan", [False, True])
+def test_reader_rejects_null_loss_mask(tmp_path, global_plan):
+    Dataset.from_dict(
+        dict(input_ids=[[1, 2, 3]], loss_mask=[[0, None, 0]])
+    ).save_to_disk(tmp_path)
+    reader = PackedSFTReader(tuple(map(str, tmp_path.glob("*.arrow"))), 16)
+    batch = dict(
+        sft_pack_indices=torch.tensor([[0]]),
+        attention_mask=torch.ones(1, 1, dtype=torch.bool),
+    )
+    if global_plan:
+        batch.update(
+            sft_pack_counts=torch.tensor([[1, 1]]), sft_row_lengths=torch.tensor([[3]])
+        )
+    with pytest.raises(ValueError, match="row 0"):
+        reader.microbatches(
+            batch,
+            MicroBatchSpec(max_tokens_per_mb=64),
+            pack_align_to=None,
+            preferred_pack_align_to=None,
+        )
+
+
+@pytest.mark.parametrize("padded", [False, True])
+def test_reader_rejects_stale_planned_lengths(tmp_path, padded):
+    rows = dict(input_ids=[[1, 2, 3, 0]], loss_mask=[[0, 1, 1, 0]])
+    if padded:
+        rows["attention_mask"] = [[1, 1, 1, 0]]
+    Dataset.from_dict(rows).save_to_disk(tmp_path)
+    loader, reader, spec = _loader(load_from_disk(tmp_path))
+    batch = concat_batch(next(iter(loader)))[0]
+    batch["sft_row_lengths"][0, 0] = 2
+    with pytest.raises(ValueError, match="row 0"):
+        reader.microbatches(
+            batch, spec, pack_align_to=None, preferred_pack_align_to=None
+        )
+
+
+def test_global_blockwise_checks_pack_alignment_before_launch(tmp_path):
+    from areal.api.cli_args import FP8EngineConfig
+
+    actor = TrainEngineConfig(
+        mb_spec=MicroBatchSpec(max_tokens_per_mb=80), pad_to_maximum=False
+    )
+    actor.megatron.fp8_config = FP8EngineConfig(recipe="blockwise")
+    cfg = SimpleNamespace(
+        train_dataset=TrainDatasetConfig(microbatch_planner="global", batch_size=2),
+        actor=actor,
+        total_train_epochs=1,
+        seed=1,
+    )
+    allocation = ModelAllocation.from_str("megatron:d2p4t4", name="actor")
+    dataset = _data(tmp_path, [48, 48])
+    with pytest.raises(ValueError, match="divisible by 64"):
+        _prepare_train_dataset(dataset, cfg, allocation)
+    actor.megatron.fp8_config.only_routed_experts_fp8 = True
+    _prepare_train_dataset(dataset, cfg, allocation)
+
+
+@pytest.mark.parametrize("change", ["rename", "replace", "transform", "nested"])
+def test_shared_sft_rejects_changes_that_workers_cannot_reopen(tmp_path, change):
+    from datasets import concatenate_datasets
+
+    raw = dict(input_ids=[[1, 2, 3]], loss_mask=[[0, 0, 1]], other=[[0, 1, 0]])
+    Dataset.from_dict(raw).save_to_disk(tmp_path)
+    original = load_from_disk(tmp_path)
+    if change == "transform":
+        view = original.with_transform(
+            lambda batch: {**batch, "loss_mask": batch["other"]}
+        )
+    elif change == "replace":
+        view = original.remove_columns("loss_mask").add_column(
+            "loss_mask", raw["other"]
+        )
+    else:
+        view = original.rename_columns({"loss_mask": "other", "other": "loss_mask"})
+        if change == "nested":
+            view = concatenate_datasets([original, view])
+    assert view[len(view) - 1]["loss_mask"] == [0, 1, 0]
+    with pytest.raises(ValueError, match="save_to_disk"):
+        _loader(view)
+
+
+def test_shared_sft_accepts_persisted_transform_and_multiple_shards(tmp_path):
+    original = _data(tmp_path / "original", [8, 9])
+    view = original.remove_columns("loss_mask").add_column(
+        "loss_mask", [[0, 1] + [0] * 6, [0, 1] + [0] * 7]
+    )
+    view.save_to_disk(tmp_path / "replacement", num_shards=2)
+    loader, reader, spec = _loader(
+        load_from_disk(tmp_path / "replacement").with_format("torch")
+    )
+    batch = concat_batch(next(iter(loader)))[0]
+    mbs = reader.microbatches(
+        batch, spec, pack_align_to=None, preferred_pack_align_to=None
+    )
+    assert len(mbs) == 2 and all(mb["loss_mask"][0].item() for mb in mbs.mbs)
+
+
+def test_shared_sft_allows_projection_of_unrelated_columns(tmp_path):
+    from areal.dataset.packed_sft import shared_arrow_files
+
+    Dataset.from_dict(
+        dict(
+            input_ids=[[1, 2, 0]],
+            loss_mask=[[0, 1, 0]],
+            attention_mask=[[1, 1, 0]],
+            note=["example"],
+        )
+    ).save_to_disk(tmp_path)
+    source = load_from_disk(tmp_path)
+    assert shared_arrow_files(
+        source.remove_columns("note"), strict=True
+    ) == shared_arrow_files(source, strict=True)
+    selected = source.select_columns(["input_ids", "loss_mask", "attention_mask"])
+    assert shared_arrow_files(selected, strict=True) == shared_arrow_files(source)
+    with pytest.raises(ValueError, match="save_to_disk"):
+        shared_arrow_files(source.remove_columns("attention_mask"), strict=True)
+
+
+def test_megatron_eval_reads_both_tokens_and_images_from_validation(tmp_path):
+    pytest.importorskip("megatron.core")
+    from areal.api import MegatronParallelStrategy
+    from areal.engine.megatron_engine import MegatronEngine
+
+    def split(name, token):
+        path = tmp_path / name
+        media = dict(image_grid_thw=[[1, 1, 1]], pixel_values=[[float(token)]])
+        Dataset.from_dict(
+            dict(
+                input_ids=[[1, token, 2]],
+                loss_mask=[[0, 0, 1]],
+                multi_modal_input=[[media]],
+            )
+        ).save_to_disk(path)
+        return _loader(load_from_disk(path), rank=0)
+
+    _, train, _ = split("train", 3)
+    loader, valid, spec = split("eval", 7)
+    engine = MegatronEngine(
+        TrainEngineConfig(path="example", mb_spec=spec, pad_to_maximum=False)
+    )
+    engine.parallel_strategy = MegatronParallelStrategy(data_parallel_size=2)
+    engine._pack_reader = train
+    engine._eval_pack_reader = valid
+    batch = concat_batch(next(iter(loader)))[0]
+    for evaluation, expected in [(True, 7), (False, 3)]:
+        mbs = engine._prepare_mb_list(batch, evaluation=evaluation)
+        item = mbs.data["sft_reader"].prepare_vision(
+            next(iter(mbs)), pixels=True, plan_vision=None
+        )
+        assert item.orig_mb["input_ids"].tolist() == [1, expected, 2]
+        assert item.padded_mb["pixel_values"].item() == expected

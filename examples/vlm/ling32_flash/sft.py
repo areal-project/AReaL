@@ -23,7 +23,11 @@ def main(args):
     train_dataset = load_sft_split(config.train_dataset, **settings)
     valid_dataset = None
     if config.valid_dataset is not None:
-        valid_dataset = load_sft_split(config.valid_dataset, **settings)
+        valid_dataset = load_sft_split(
+            config.valid_dataset,
+            allow_attention_mask=config.train_dataset.microbatch_planner == "global",
+            **settings,
+        )
     with SFTTrainer(config, train_dataset, valid_dataset) as trainer:
         trainer.train()
 

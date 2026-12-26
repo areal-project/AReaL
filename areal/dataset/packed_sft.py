@@ -10,9 +10,11 @@ from functools import lru_cache, partial
 from pathlib import Path
 
 import numpy as np
+import pyarrow as pa
 import pyarrow.compute as pc
 import torch
 from datasets import Dataset, concatenate_datasets, load_from_disk
+from datasets.table import ConcatenationTable, MemoryMappedTable, Table
 
 from areal.api.cli_args import MicroBatchSpec
 from areal.utils.data import (
@@ -49,7 +51,21 @@ def plan_packs(lengths, budget, alignment, batch_size):
     raise ValueError("Cannot produce full batches of nonempty packs")
 
 
-def shared_arrow_files(dataset: Dataset) -> tuple[str, ...]:
+def _is_file_backed_view(table: Table) -> bool:
+    """Check file identity without comparing potentially large pixel buffers."""
+    if isinstance(table, ConcatenationTable):
+        return all(
+            len(block) == 1 and _is_file_backed_view(block[0]) for block in table.blocks
+        )
+    # Workers reopen paths only. HF stores in-memory operations separately in
+    # replays, so matching schemas and row counts cannot detect swapped labels.
+    return isinstance(table, MemoryMappedTable) and all(
+        op in {"replace_schema_metadata", "drop", "select"}
+        for op, _, _ in table.replays
+    )
+
+
+def shared_arrow_files(dataset: Dataset, *, strict: bool = False) -> tuple[str, ...]:
     """Pass workers only the ordered file names, never decoded image tensors."""
     if not isinstance(dataset, Dataset) or dataset._indices is not None:
         raise ValueError("Packed SFT requires an unindexed, disk-backed Arrow dataset")
@@ -58,6 +74,25 @@ def shared_arrow_files(dataset: Dataset) -> tuple[str, ...]:
     )
     if not files or len(_open_split(files)) != len(dataset):
         raise ValueError("Packed SFT requires the complete shared Arrow split")
+    if strict:
+        # A projection may omit auxiliary columns, but not any SFT inputs.
+        inputs = {
+            "input_ids",
+            "loss_mask",
+            "attention_mask",
+            "mm_token_type_ids",
+            "multi_modal_input",
+        }
+        missing = set(_open_split(files).column_names) - set(dataset.column_names)
+        if (
+            inputs & missing
+            or dataset.format["type"] == "custom"
+            or not _is_file_backed_view(dataset.data)
+        ):
+            raise ValueError(
+                "Global SFT workers reopen original Arrow files. Materialize transforms "
+                "with map, save_to_disk and reload the split before training"
+            )
     return files
 
 
@@ -369,6 +404,46 @@ def pack_alignment(tp: int, cp: int) -> int:
     return math.lcm(16, 2 * tp * cp)
 
 
+def _attended_length(mask: pa.Array, size: int, row: int) -> int:
+    if mask is None or len(mask) != size or mask.null_count:
+        raise ValueError(f"Invalid attention_mask in SFT row {row}")
+    values = mask.to_numpy(zero_copy_only=False)
+    if values.dtype.kind not in "biu":
+        raise ValueError(f"Expected integer or boolean attention_mask in SFT row {row}")
+    length = np.count_nonzero(values)
+    if not length or not (values[:length] == 1).all():
+        raise ValueError(
+            f"Expected a nonempty right-padded attention_mask in SFT row {row}"
+        )
+    return length
+
+
+def sft_row_length(
+    tokens: pa.Array,
+    targets: pa.Array,
+    row: int,
+    attention: pa.ChunkedArray | None = None,
+) -> int:
+    """Validate Arrow rows before DP dispatch and when reopening shared files."""
+    if (
+        tokens is None
+        or targets is None
+        or tokens.null_count
+        or targets.null_count
+        or len(tokens) != len(targets)
+        or not len(tokens)
+    ):
+        raise ValueError(f"Invalid packed SFT tokens or loss_mask in row {row}")
+    length = len(tokens)
+    if attention is not None:
+        length = _attended_length(getattr(attention[row], "values", None), length, row)
+    # A first token cannot be predicted from a preceding trajectory.
+    supervised = targets.slice(1, length - 1).to_numpy(zero_copy_only=False)
+    if not supervised.any():
+        raise ValueError(f"Invalid causal supervision in row {row}")
+    return length
+
+
 def packed_sft_microbatches(data, path, mb_spec, alignment):
     """Form THD microbatches directly. Shift labels within each trajectory."""
     ds = _open_split(path)
@@ -377,6 +452,11 @@ def packed_sft_microbatches(data, path, mb_spec, alignment):
     groups = []
     metadata = {}
     counts = data.get("sft_pack_counts")
+    attention = (
+        columns["attention_mask"]
+        if counts is not None and "attention_mask" in ds.column_names
+        else None
+    )
     dummy_count = 0
     dummy_limit = 0
     if counts is not None:
@@ -424,18 +504,26 @@ def packed_sft_microbatches(data, path, mb_spec, alignment):
             raise ValueError("Invalid packed SFT row indices")
         ids = []
         masks = []
-        for row in rows:
+        planned = (
+            data["sft_row_lengths"][len(groups)][valid.bool()].tolist()
+            if counts is not None
+            else None
+        )
+        for index, row in enumerate(rows):
+            token_values = columns["input_ids"][row].values
+            mask_values = columns["loss_mask"][row].values
+            length = sft_row_length(token_values, mask_values, row, attention)
+            if planned is not None and length != planned[index]:
+                raise ValueError(f"Stale packed SFT length in row {row}")
+            # Trim both channels before shifting labels and computing denominators.
             tokens = torch.tensor(
-                columns["input_ids"][row].values.to_numpy(), dtype=torch.long
+                token_values.slice(0, length).to_numpy(), dtype=torch.long
             )
             mask = torch.tensor(
-                columns["loss_mask"][row].values.to_numpy(), dtype=torch.bool
+                mask_values.slice(0, length).to_numpy(zero_copy_only=False),
+                dtype=torch.bool,
             )
-            if (
-                len(tokens) != len(mask)
-                or not mask[1:].any()
-                or (counts is None and mask[0])
-            ):
+            if counts is None and mask[0]:
                 raise ValueError(f"Invalid causal supervision in row {row}")
             ids.append(tokens)
             masks.append(mask)

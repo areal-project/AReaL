@@ -5,21 +5,34 @@ import math
 from dataclasses import dataclass
 
 import numpy as np
-import pyarrow.compute as pc
 import torch
 from datasets import Dataset
 
 from areal.api.alloc_mode import ParallelStrategy
-from areal.api.cli_args import MicroBatchSpec, TrainDatasetConfig
+from areal.api.cli_args import MicroBatchSpec, TrainDatasetConfig, ValidDatasetConfig
 from areal.dataset.packed_sft import (
     _fixed_packs,
     _pack_window,
     _split_to_count,
     pack_alignment,
+    sft_row_length,
 )
 from areal.utils.data import collate_samples_to_list
 from areal.utils.math import align, ceil_div
 from areal.utils.seqpack import balanced_greedy_partition, get_allocate_fn
+
+
+def _row_lengths(dataset: Dataset) -> list[int]:
+    """Validate supervision before DP dispatch, without decoding tokens or pixels."""
+    columns = dataset.data
+    attention = (
+        columns["attention_mask"] if "attention_mask" in dataset.column_names else None
+    )
+    rows = zip(columns["input_ids"], columns["loss_mask"], strict=True)
+    return [
+        sft_row_length(tokens.values, targets.values, row, attention)
+        for row, (tokens, targets) in enumerate(rows)
+    ]
 
 
 def _fit_without_padding(
@@ -183,7 +196,7 @@ class GlobalSFTDataset:
     def __init__(
         self,
         dataset: Dataset,
-        config: TrainDatasetConfig,
+        config: TrainDatasetConfig | ValidDatasetConfig,
         spec: MicroBatchSpec,
         parallel: ParallelStrategy,
         *,
@@ -200,7 +213,13 @@ class GlobalSFTDataset:
             raise ValueError("Global SFT requires a positive n_mbs_divisor")
         if spec.granularity != 1:
             raise ValueError("Global SFT requires trajectory granularity 1")
-        options = config.dataset_kwargs or {}
+        # Validation continues to count original trajectories and has its
+        # own shuffle/drop_last settings, independent of training windows.
+        options = (
+            {}
+            if isinstance(config, ValidDatasetConfig)
+            else (config.dataset_kwargs or {})
+        )
         window = options.get("pack_window_size")
         fixed = options.get("fixed_pack_token_budget")
         if options.get("pack_batches_per_epoch") is not None:
@@ -213,9 +232,7 @@ class GlobalSFTDataset:
             raise ValueError("pack_window_size must be positive")
         if not {"input_ids", "loss_mask"}.issubset(dataset.column_names):
             raise ValueError("Global SFT requires input_ids and loss_mask columns")
-        self.lengths = pc.list_value_length(
-            dataset.data.column("input_ids")
-        ).to_pylist()
+        self.lengths = _row_lengths(dataset)
         self.planner = GlobalMicrobatchPlanner(self.lengths, spec, parallel, vpp_size)
         alignment = self.planner.alignment
         if (

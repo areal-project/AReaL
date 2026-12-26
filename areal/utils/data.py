@@ -17,7 +17,7 @@ from einops import rearrange
 from torch.utils.data import DistributedSampler
 from torchdata.stateful_dataloader import StatefulDataLoader
 
-from areal.api.cli_args import MicroBatchSpec, NormConfig
+from areal.api.cli_args import FP8EngineConfig, MicroBatchSpec, NormConfig
 from areal.infra.platforms import current_platform
 from areal.utils import logging, seqpack
 from areal.utils.math import align
@@ -63,6 +63,19 @@ def packed_row_lengths(batch: dict[str, Any]) -> torch.Tensor | None:
             "Packed row indices, lengths and mask must have the same shape"
         )
     return lengths[mask.bool()]
+
+
+def blockwise_fp8_pack_alignment(
+    fp8: FP8EngineConfig | None, shards: int
+) -> int | None:
+    """TE blockwise wgrad requires 16 rows per TP/CP shard before all-gather."""
+    if (
+        fp8 is not None
+        and fp8.recipe == "blockwise"
+        and not fp8.only_routed_experts_fp8
+    ):
+        return 16 * shards
+    return None
 
 
 def validate_pack_count(count: int, dp_size: int) -> None:

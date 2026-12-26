@@ -53,7 +53,8 @@ class LMEngine:
 
     def _evaluate_lm(self, data: dict[str, Any]) -> None:
         self.engine.eval()
-        _align_loss_mask(data)
+        if not is_prepacked_batch(data):
+            _align_loss_mask(data)
         stage_batch_for_engine(data, self.engine)
         self.engine.eval_batch(
             input_=data,
