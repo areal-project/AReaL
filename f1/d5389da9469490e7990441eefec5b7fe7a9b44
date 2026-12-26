@@ -1,0 +1,42 @@
+docs/zh/reference/ai_assisted_dev.md
+  s_407ac213a5002b::t_b1ace070f9025c 22
+.agents/skills/modify-config/SKILL.md
+  s_407ac213a5002b::t_b1ace070f9025c 14
+.agents/skills/create-pr/SKILL.md
+  s_407ac213a5002b::t_b1ace070f9025c 15-16
+  s_407ac213a5002b::t_e29539a5696fec 17-21,31-34
+.agents/skills/upgrade-deps/SKILL.md
+  s_407ac213a5002b::t_b1ace070f9025c 59
+.agents/skills/review-pr/SKILL.md
+  s_407ac213a5002b::t_e29539a5696fec 73-76
+.agents/skills/debug-distributed/SKILL.md
+  s_407ac213a5002b::t_e29539a5696fec 18-19
+  s_407ac213a5002b::t_b1ace070f9025c 17
+AGENTS.md
+  s_407ac213a5002b::t_b1ace070f9025c 18-19,95,98
+  s_407ac213a5002b::t_e29539a5696fec 99-101
+.claude/commands/gen-commit-msg.md
+  s_407ac213a5002b::t_e29539a5696fec 9-10
+docs/en/reference/ai_assisted_dev.md
+  s_407ac213a5002b::t_e29539a5696fec 24
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.8.3",
+  "base_commit_sha": "f1d5389da9469490e7990441eefec5b7fe7a9b44",
+  "prompts": {},
+  "sessions": {
+    "s_407ac213a5002b": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2a39c-69d0-7e71-8a5f-5c5b2fe47ffa",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "Xujie Shen <shenxujie.sxj@antgroup.com>"
+    }
+  },
+  "trace_turns": {
+    "t_b1ace070f9025c": 28,
+    "t_e29539a5696fec": 28
+  }
+}
