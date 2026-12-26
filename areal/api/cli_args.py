@@ -2408,9 +2408,12 @@ class PPOActorConfig(TrainEngineConfig):
     rejection_sampling: RejectionSamplingConfig | None = field(
         default=None,
         metadata={
-            "help": "Rejection sampling configuration for filtering stale samples. "
-            "None disables filtering (equivalent to old behave_imp_weight_mode='disabled'). "
-            "Effective with use_decoupled_loss=True, or with score centering for token-wise ratio TIS clamping (no lower bound) or IcePop masking. Score centering retains its correction and original normalization when a sampled token is rejected."
+            "help": "With use_decoupled_loss=True, policy losses that inherit None "
+            "skip both staleness filtering and the behavior-policy importance weight "
+            "pi_proximal/pi_behave (equivalent to the old behave_imp_weight_mode='disabled'). "
+            "Score centering also supports token-wise ratio TIS clamping (no lower bound) "
+            "or IcePop masking. Score centering retains its correction and original "
+            "normalization when a sampled token is rejected."
         },
     )
     importance_sampling_level: str = field(
@@ -2622,9 +2625,11 @@ class PPOActorConfig(TrainEngineConfig):
         if self.use_decoupled_loss and self.rejection_sampling is None:
             logger.warning(
                 "use_decoupled_loss=True with rejection_sampling=None: "
-                "staleness filtering is disabled. If you previously relied on "
-                "the default behave_imp_weight_cap=5.0 with token_mask mode, "
-                "restore equivalent behavior with:\n"
+                "policy losses that inherit this setting skip both staleness "
+                "filtering and the behavior-policy importance weight "
+                "(pi_proximal/pi_behave). If you previously relied on the default "
+                "behave_imp_weight_cap=5.0 with token_mask mode, restore equivalent "
+                "behavior with:\n"
                 "  rejection_sampling:\n"
                 "    level: token\n"
                 "    action: mask\n"
