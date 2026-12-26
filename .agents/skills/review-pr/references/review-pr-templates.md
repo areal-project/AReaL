@@ -1,7 +1,7 @@
 # PR Review: Domain Templates Reference
 
-This file contains canonical domain templates for PR review. Referenced by:
-`.agents/skills/review-pr/SKILL.md`
+Use with the [domain and signal tables](review-pr-domains-and-signals.md). The depth
+labels below are defaults. Increase depth for high-risk changes.
 
 ______________________________________________________________________
 
@@ -9,7 +9,8 @@ ______________________________________________________________________
 
 1. Select templates by detected L1 domains and L2 signals.
 1. Use at most one primary template per domain.
-1. Always include **General Logic & Boundary** for non-doc/config-only PRs.
+1. Apply both checks in the universal template to executable changes, including
+   configuration that controls runtime behavior.
 1. Apply cross-domain linkage checks from `review-pr-domains-and-signals.md`.
 
 ______________________________________________________________________
@@ -19,7 +20,7 @@ ______________________________________________________________________
 ### General Logic & Boundary
 
 ```
-Applicable: Any non-doc/config-only change
+Applicable: Executable code and behavior-changing configuration
 Checklist:
 - Boundary condition correctness (empty inputs, singleton, max-size)
 - Conditional logic correctness (branch inversion, short-circuit mistakes)
@@ -27,6 +28,17 @@ Checklist:
 - Return-value consistency across code paths
 - No newly introduced hidden behavior changes
 ```
+
+### Architecture and simplicity
+
+Trace one changed decision through its callers. Does the change duplicate a rule, split
+ownership of state or make a shared layer depend on a backend detail? Check whether an
+existing extension point could handle it without weakening correctness, performance or
+compatibility.
+
+Report a design concern only when you can show a concrete cost, such as two places that
+must now change together. Identify the affected paths and the smallest simplification
+that preserves their behavior. Omit stylistic preferences.
 
 ______________________________________________________________________
 
@@ -43,7 +55,8 @@ Checklist:
 - DeviceMesh dimensions and DTensor placements are correct for each path
 - Activation checkpoint placement remains compatible with parallel and sharding order requirements
 - Local/global tensor conversion boundaries are explicit and correct
-- Weight version propagation and update ordering are deterministic
+- Check rank participation in AWEX and version propagation through V2 weight updates
+- Verify R3 replay matches token order, layer ownership and padding
 - No debug-only barriers left in hot path
 ```
 
@@ -65,7 +78,7 @@ Checklist:
 ## Domain 3 Template: Inference Backend & Serving Review \[comprehensive\]
 
 ```
-Applicable signals: vllm_ext, remote_inference_backend, request_lifecycle
+Applicable signals: sglang_ext, vllm_ext, remote_inference_backend, request_lifecycle
 Checklist:
 - Request lifecycle (enqueue, execution, cancellation, timeout) is coherent
 - Worker state transitions are safe under concurrency
@@ -118,6 +131,7 @@ Checklist:
 Applicable signals: shape_dtype, numerical_stability, reward_surface, compile_dynamo, mixed_precision_fp8
 Checklist:
 - Tensor shape/dtype transitions are explicit and internally consistent
+- Check the loss denominator with unequal microbatches, padding and empty support
 - Numerical stability is protected (log/division/softmax/clamp paths)
 - Reward-side numerical behavior remains consistent with workflow consumption expectations
 - torch.compile / dynamo assumptions still hold for dynamic shapes and distributed execution
@@ -157,7 +171,7 @@ Checklist:
 Applicable signals: tests_docs_config, logging_import_security, project_docs_metadata
 Checklist:
 - Tests/docs/config edits are internally consistent and non-misleading
-- Logging follows project conventions and avoids sensitive leakage
+- Check new logger colors in areal/utils/logging.py and prevent sensitive data leakage
 - No wildcard imports or obvious dependency hygiene regressions
 - No accidental secrets/keys/tokens introduced
 - Docs build scripts and project templates stay aligned with real contributor workflow
@@ -168,10 +182,10 @@ Checklist:
 ```
 Applicable signals: skill_definition, platform_command_data, agent_registry_config
 Checklist:
-- Canonical skills and derived platform data remain structurally aligned
-- Command docs still point to the correct data files and execution model
-- Agent registry/config changes preserve command discovery and expert routing
-- Cross-platform mirrors are regenerated after canonical changes
+- Shared skills resolve through the client discovery paths and relative symlinks
+- Root instructions and hooks point to the right reference for each task
+- Registered agents resolve their instructions and retain their intended permissions
+- Local review and verification remain usable without a PR or delegated agent
 ```
 
 ## Domain 12 Template: CI/CD & Release Automation Review \[comprehensive\]
@@ -189,7 +203,8 @@ ______________________________________________________________________
 
 ## Signal-Specific Add-On Checklists
 
-Use these only when corresponding L2 signals are detected.
+Use these for the corresponding signals. For backend changes consult
+[upgrade-deps](../../upgrade-deps/SKILL.md) in read-only mode.
 
 ### `tree_attn` Add-On \[comprehensive\]
 
@@ -199,10 +214,11 @@ Use these only when corresponding L2 signals are detected.
 - FSDP/Megatron/Archon variant modules remain behaviorally aligned
 ```
 
-### `vllm_ext` Add-On \[comprehensive\]
+### `sglang_ext` / `vllm_ext` Add-On \[comprehensive\]
 
 ```
-- Server and worker extension hooks still match upstream expectations
+- Compare server plugins, worker extensions and patch targets against the locked backend
+- Verify the V1 and V2 consumers of changed request, response and logprob fields
 - Request pause/resume/cancel semantics remain coherent
 - Integration-specific monkey-patches are scoped and guarded
 ```
@@ -291,7 +307,7 @@ Use these only when corresponding L2 signals are detected.
 
 ```
 - Python/version constraints and extras remain internally consistent
-- Lockfile changes match the intended dependency update scope
+- Compare both manifests and locks, marker-specific resolutions and patched artifacts
 - Build backend/tooling changes do not break install or publish workflows
 ```
 
@@ -314,7 +330,8 @@ Use these only when corresponding L2 signals are detected.
 ### `skill_definition` / `platform_command_data` Add-On \[targeted\]
 
 ```
-- Canonical and derived review-pr data files stay in sync after edits
+- Check that shared skills, references, scripts and checklists resolve in each client
+- Compare referenced symbols, commands and examples to current callers and tests
 - Command/import paths remain correct after file moves or renames
 - Wrapper-specific routing stays out of canonical reference files
 ```

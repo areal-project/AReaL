@@ -16,6 +16,9 @@ Commit message conventions and scope inference rules for the AReaL repository.
 - Commits delegated to sub-agents with this skill loaded
 - Any agent workflow that produces a commit
 
+Activate `.venv` if present and run `pre-commit run --all-files` before every commit.
+Check the staged diff and never bypass hooks.
+
 ## Commit Message Format
 
 ```
@@ -52,22 +55,23 @@ Refs: #123, #456
 
 Infer scope from the **primary** changed file paths:
 
-| File Path Pattern                                            | Scope                          |
-| ------------------------------------------------------------ | ------------------------------ |
-| `areal/workflow/`                                            | `workflow`                     |
-| `areal/engine/`                                              | `engine`                       |
-| `areal/reward/`                                              | `reward`                       |
-| `areal/dataset/`                                             | `dataset`                      |
-| `areal/api/`                                                 | `api`                          |
-| `areal/utils/`                                               | `utils`                        |
-| `areal/infra/`                                               | `infra`                        |
-| `areal/trainer/`                                             | `trainer`                      |
-| `areal/models/`                                              | `models`                       |
-| `areal/experimental/`                                        | `experimental`                 |
-| `docs/`                                                      | `docs`                         |
-| `examples/`                                                  | `examples`                     |
-| `AGENTS.md`, `.agents/`, `.claude/`, `.codex/`, `.opencode/` | `agents`                       |
-| Multiple areas                                               | Omit scope or use broader term |
+| File Path Pattern                                                         | Scope                          |
+| ------------------------------------------------------------------------- | ------------------------------ |
+| `areal/workflow/`                                                         | `workflow`                     |
+| `areal/engine/`                                                           | `engine`                       |
+| `areal/reward/`                                                           | `reward`                       |
+| `areal/dataset/`                                                          | `dataset`                      |
+| `areal/api/`                                                              | `api`                          |
+| `areal/utils/`                                                            | `utils`                        |
+| `areal/infra/`                                                            | `infra`                        |
+| `areal/trainer/`                                                          | `trainer`                      |
+| `areal/models/`                                                           | `models`                       |
+| `areal/experimental/`                                                     | `experimental`                 |
+| `areal/v2/`                                                               | `v2`                           |
+| `docs/`                                                                   | `docs`                         |
+| `examples/`                                                               | `examples`                     |
+| `AGENTS.md`, `CLAUDE.md`, `.agents/`, `.claude/`, `.codex/`, `.opencode/` | `agents`                       |
+| Multiple areas                                                            | Omit scope or use broader term |
 
 ## Rules
 
@@ -110,20 +114,6 @@ Add SAPO and GSPO to the algorithm family documentation
 with configuration examples.
 ```
 
-**Agent/tooling changes:**
-
-```
-chore(agents): port review-pr command to OpenCode
-
-Add OpenCode-native commands with task() category
-delegation instead of hardcoded model names.
-
-Key changes:
-- Create .opencode/command/ with review-pr, create-pr
-- Replace hardcoded model routing with platform-native review routing
-- Add expert subagent consultation patterns
-```
-
 **Governance/maintainer changes:**
 
 ```
@@ -136,45 +126,3 @@ Key changes:
 - Add maintainers for agent_service and infra ownership
 - Align governance docs with updated reviewer responsibilities
 ```
-
-______________________________________________________________________
-
-<!--
-================================================================================
-                            MAINTAINER GUIDE
-================================================================================
-
-Canonical location: .agents/skills/commit-conventions/SKILL.md
-Mirrors: .opencode/skills/commit-conventions/SKILL.md, .claude/skills/commit-conventions/SKILL.md
-Invocation: Automatically loaded on every git commit (all platforms)
-
-## Purpose
-
-Provides Conventional Commits format with AReaL-specific scope inference
-from file paths. Unlike other skills, this one is NOT user-triggered --
-it is loaded by the system/agent on every commit operation.
-
-## How to Update
-
-### When New Modules Are Added
-1. Add the file path pattern and scope to the "Scope Inference" table
-2. Keep table sorted by areal/ subpackages first, then top-level dirs
-
-### When Commit Types Change
-1. Update the "Type Selection" table
-2. Add/update examples to illustrate the new type
-
-### When Adding Examples
-1. Each example should demonstrate a distinct commit pattern
-2. Keep examples realistic -- use actual AReaL module names
-3. Show both subject-only and subject+body+key-changes variants
-
-### Important Design Decisions
-- This skill is ALWAYS loaded (not optional) -- keep it concise to
-  minimize token overhead on every commit
-- Scope inference is path-based, not content-based -- simpler and
-  more deterministic
-- "Multiple areas" -> omit scope rather than invent a new one
-
-================================================================================
--->

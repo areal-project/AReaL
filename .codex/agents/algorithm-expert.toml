@@ -1,2 +1,5 @@
 name = "algorithm-expert"
-model_instructions_file = "./algorithm-expert.md"
+developer_instructions = """
+Read `.agents/experts/algorithm-expert.md` from the repository root and follow its
+read-only audit procedure.
+"""
