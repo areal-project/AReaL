@@ -40,6 +40,8 @@ from areal.utils.vllm_response import parse_vllm_generation_response
 
 logger = logging.getLogger("vLLMEngine")
 
+_XPU_WORKER_CLS = "areal.engine.vllm_ext.xpu_worker.ArealXPUWorker"
+
 
 class VLLMBackend:
     """vLLM-specific backend implementation for remote inference."""
@@ -61,6 +63,13 @@ class VLLMBackend:
     ) -> HttpRequest:
         """Build vLLM generation request."""
         gconfig = req.gconfig
+        if req.video_data is not None:
+            raise NotImplementedError(
+                "ModelRequest.video_data is currently wired only to SGLang. "
+                "The AReaL vLLM adapter does not transport this field yet."
+            )
+        if gconfig.score_centering_top_k:
+            raise ValueError("Score-centering sampler heads currently require SGLang.")
         stop_token_ids = gconfig.stop_token_ids
 
         # NOTE: vLLM uses flat payload structure, not nested sampling_params
@@ -104,10 +113,12 @@ class VLLMBackend:
                                 raise ValueError(
                                     "Not enough images in req.image_data to match image_url entries."
                                 )
-                            mime = detect_image_mime(base64_img)
-                            content["image_url"] = {
-                                "url": f"data:{mime};base64,{base64_img}"
-                            }
+                            if base64_img.startswith(("data:", "http://", "https://")):
+                                image_url = base64_img
+                            else:
+                                mime = detect_image_mime(base64_img)
+                                image_url = f"data:{mime};base64,{base64_img}"
+                            content["image_url"] = {"url": image_url}
             payload["messages"] = parsed_input.copy()
             payload["logprobs"] = True
             return HttpRequest(endpoint="/v1/chat/completions", payload=payload)
@@ -298,6 +309,10 @@ class VLLMBackend:
 
     def launch_server(self, server_args: dict[str, Any]) -> subprocess.Popen:
         """Launch vLLM server subprocess."""
+        if current_platform.device_type == "xpu":
+            # XPU workers see every device of the node, so vLLM needs a worker
+            # that starts at the device the scheduler assigned.
+            server_args = {"worker_cls": _XPU_WORKER_CLS, **server_args}
         cmd = vLLMConfig.build_cmd_from_args(server_args)
         _env = self.build_server_env(os.environ)
 
@@ -440,6 +455,8 @@ class RemotevLLMEngine(InferenceEngine):
         reward_normalization: bool = False,
         drop_incomplete_group: bool = False,
         min_usable_group_size: int = 1,
+        reward_normalization_use_std: bool = True,
+        should_accept_kwargs: dict[str, Any] | None = None,
     ) -> int:
         """Submit a request to the inference engine."""
         return self._engine.submit(
@@ -447,6 +464,7 @@ class RemotevLLMEngine(InferenceEngine):
             workflow=workflow,
             workflow_kwargs=workflow_kwargs,
             should_accept_fn=should_accept_fn,
+            should_accept_kwargs=should_accept_kwargs,
             group_size=group_size,
             min_usable_group_size=min_usable_group_size,
             task_id=task_id,
@@ -454,6 +472,7 @@ class RemotevLLMEngine(InferenceEngine):
             is_eval=is_eval,
             proxy_addr=proxy_addr,
             reward_normalization=reward_normalization,
+            reward_normalization_use_std=reward_normalization_use_std,
             drop_incomplete_group=drop_incomplete_group,
         )
 
@@ -462,6 +481,12 @@ class RemotevLLMEngine(InferenceEngine):
     ) -> list[dict[str, Any] | None]:
         """Wait for a specified number of requests to complete."""
         return self._engine.wait(count, timeout, raise_timeout)
+
+    def get_rollout_result(
+        self, task_id: int, timeout: float | None = None, raise_timeout: bool = True
+    ) -> dict[str, Any] | None:
+        """Transfer the trajectory and quality metrics to the rollout consumer."""
+        return self._engine.get_rollout_result(task_id, timeout, raise_timeout)
 
     def wait_for_task(
         self, task_id: int, timeout: float | None = None, raise_timeout: bool = True
@@ -483,6 +508,7 @@ class RemotevLLMEngine(InferenceEngine):
         reward_normalization: bool = False,
         drop_incomplete_group: bool = False,
         min_usable_group_size: int = 1,
+        reward_normalization_use_std: bool = True,
     ) -> dict[str, Any]:
         """Submit a batch of requests and wait for results.
 
@@ -496,6 +522,7 @@ class RemotevLLMEngine(InferenceEngine):
             group_size=group_size,
             min_usable_group_size=min_usable_group_size,
             reward_normalization=reward_normalization,
+            reward_normalization_use_std=reward_normalization_use_std,
             drop_incomplete_group=drop_incomplete_group,
         )
 
@@ -510,6 +537,8 @@ class RemotevLLMEngine(InferenceEngine):
         reward_normalization: bool = False,
         drop_incomplete_group: bool = False,
         min_usable_group_size: int = 1,
+        reward_normalization_use_std: bool = True,
+        should_accept_kwargs: dict[str, Any] | None = None,
     ):
         """Asynchronously submit and wait until a full batch is ready."""
         return self._engine.prepare_batch(
@@ -517,10 +546,12 @@ class RemotevLLMEngine(InferenceEngine):
             workflow=workflow,
             workflow_kwargs=workflow_kwargs,
             should_accept_fn=should_accept_fn,
+            should_accept_kwargs=should_accept_kwargs,
             group_size=group_size,
             min_usable_group_size=min_usable_group_size,
             dynamic_bs=dynamic_bs,
             reward_normalization=reward_normalization,
+            reward_normalization_use_std=reward_normalization_use_std,
             drop_incomplete_group=drop_incomplete_group,
         )
 
@@ -552,7 +583,11 @@ class RemotevLLMEngine(InferenceEngine):
         return self._engine.onload(tags=tags)
 
     def export_stats(self) -> dict[str, float]:
-        return stats_tracker.export_all(reduce_group=None)
+        result = stats_tracker.export_all(reduce_group=None)
+        executor = self._engine._workflow_executor
+        if executor is not None:
+            result.update(executor.consumed_metrics.export())
+        return result
 
     @classmethod
     def as_controller(cls, config: InferenceEngineConfig, scheduler: Scheduler):

@@ -44,8 +44,15 @@ from transformers.models.qwen3_5.modeling_qwen3_5 import (
 )
 
 try:
+    from areal.experimental.models.archon.activation_checkpoint import (
+        ActivationCheckpointConfig,
+        apply_ac,
+    )
     from areal.experimental.models.archon.qwen2.model.rope import (
         precompute_rope_cache as qwen2_precompute_rope_cache,
+    )
+    from areal.experimental.models.archon.qwen3_5.infra.parallelize import (
+        _get_op_sac_save_list,
     )
     from areal.experimental.models.archon.qwen3_5.model.args import Qwen3_5ModelArgs
     from areal.experimental.models.archon.qwen3_5.model.model import (
@@ -1276,6 +1283,47 @@ def test_model_backward_grad_norm():
 
     total_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), float("inf"))
     assert 0 < total_norm < 1e3, f"Grad norm {total_norm} out of range"
+
+
+@pytest.mark.slow
+@pytest.mark.ci
+@pytest.mark.skipif(
+    not (CUDA_AVAILABLE and FLA_AVAILABLE), reason="Requires CUDA and fla"
+)
+@pytest.mark.parametrize("backward_after_all_forwards", [False, True])
+def test_op_sac_backward_matches_no_ac(backward_after_all_forwards):
+    """Default op-level SAC gives the same grads as no activation checkpointing.
+
+    fla's chunk-index cache hits or misses differently in forward and in
+    recompute. Running all forwards first (as pipeline parallelism does) makes
+    recompute miss where forward hit; otherwise it hits where forward missed.
+    """
+    args = _make_args()
+    model = Qwen3_5Model(args).cuda().to(torch.bfloat16)
+    model.init_weights()
+    model.init_buffers("cuda")
+    micro_batches = [_make_model_inputs(args, seq_len=n) for n in (64, 192)]
+
+    def compute_grads():
+        model.zero_grad()
+        losses = []
+        for inputs in micro_batches:
+            loss = model(**inputs).float().logsumexp(-1).mean()
+            if backward_after_all_forwards:
+                losses.append(loss)
+            else:
+                loss.backward()
+        for loss in losses:
+            loss.backward()
+        return [p.grad.clone() for p in model.parameters()]
+
+    expected = compute_grads()
+    apply_ac(
+        model, ActivationCheckpointConfig(), op_sac_save_list=_get_op_sac_save_list()
+    )
+    actual = compute_grads()
+
+    assert_close(actual, expected, rtol=0, atol=0)
 
 
 @requires_cuda

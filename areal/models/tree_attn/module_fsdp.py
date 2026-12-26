@@ -1,7 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
 
-import os
-
 import torch
 from torch.nn.attention.flex_attention import (
     BlockMask,
@@ -12,10 +10,11 @@ from torch.nn.attention.flex_attention import (
 from areal.models.tree_attn.constants import BLOCK_SIZE, USE_TRITON_TREE_ATTN
 from areal.models.tree_attn.triton_kernel import TRITON_AVAILABLE, tree_attention
 from areal.utils import logging
+from areal.utils.environ import envs
 
 logger = logging.getLogger("TreeAttentionFSDP")
 
-_FLEX_DYNAMIC = not (os.environ.get("AREAL_DISABLE_FLEX_ATTENTION_DYNAMIC", "0") == "1")
+_FLEX_DYNAMIC = not (envs.AREAL_DISABLE_FLEX_ATTENTION_DYNAMIC.get() == "1")
 # max_autotune benchmarks kernel candidates with concrete tensor sizes, which is
 # incompatible with dynamic=True (symbolic shapes).  Disable it in dynamic mode.
 _TORCH_COMPILE_OPTIONS = {

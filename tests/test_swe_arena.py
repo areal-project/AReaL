@@ -2,11 +2,14 @@
 
 import asyncio
 import json
+from dataclasses import asdict
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import httpx
 import pytest
 
-from examples.swe.arena_agent import ArenaStreamAgentWorkflow
+from examples.swe.arena_agent import ArenaStreamAgentWorkflow, _ArenaTaskWaitTimeout
 from examples.swe.arena_client import (
     ArenaAPIError,
     ArenaOpenAPIClient,
@@ -15,6 +18,7 @@ from examples.swe.arena_client import (
     resolve_llm_protocol,
 )
 from examples.swe.filter_function import filter_function
+from examples.swe.utils import SWEEnvConfig
 
 from areal.experimental.openai.proxy.workflow import OpenAIProxyWorkflow
 from areal.infra import workflow_context
@@ -38,6 +42,89 @@ class FakeWorkerRuntime:
 
 def _reset_stats() -> None:
     stats_tracker.export_all(reset=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "artifact, method",
+    [
+        ("harness_result.json", "get_harness_result_async"),
+        ("whitebox-lifecycle.json", "get_whitebox_lifecycle_async"),
+    ],
+)
+async def test_get_harness_result_fetches_authenticated_terminal_artifact(
+    monkeypatch, artifact, method
+):
+    monkeypatch.setenv("ARENA_OPENAPI_TOKEN", "test-token")
+    task_id = "job:env:0"
+    receipt = {
+        "status": "ERROR",
+        "error": [
+            {
+                "message": "context window limit exceeded: compaction is disabled "
+                "(510810 bytes / 196803 estimated tokens)"
+            }
+        ],
+    }
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.url.path == f"/api/artifacts/job:env:0/{artifact}"
+        assert request.headers["Authorization"] == "Bearer test-token"
+        return httpx.Response(200, json=receipt)
+
+    client = ArenaOpenAPIClient(base_url="https://arena.example")
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http_client:
+        actual = await getattr(client, method)(task_id, client=http_client, timeout=5.0)
+    assert actual == receipt
+
+
+@pytest.mark.asyncio
+async def test_get_harness_result_missing_primary_fetches_native_receipt(monkeypatch):
+    """A Harness exposing only native-receipt.json still supplies its receipt."""
+    monkeypatch.setenv("ARENA_OPENAPI_TOKEN", "test-token")
+    receipt = {"implementation": "rust-core-runtime", "status": "ERROR"}
+    paths = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        paths.append(request.url.path)
+        assert request.headers["Authorization"] == "Bearer test-token"
+        if request.url.path.endswith("/harness_result.json"):
+            return httpx.Response(404)
+        return httpx.Response(200, json=receipt)
+
+    client = ArenaOpenAPIClient(base_url="https://arena.example")
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http_client:
+        actual = await client.get_harness_result_async(
+            "job:env:0", client=http_client, timeout=5.0
+        )
+
+    assert actual == receipt
+    assert paths == [
+        "/api/artifacts/job:env:0/harness_result.json",
+        "/api/artifacts/job:env:0/native-receipt.json",
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status_code", [401, 403, 500])
+async def test_get_harness_result_non404_error_propagates(monkeypatch, status_code):
+    """Authentication and server failures must not trigger receipt fallback."""
+    monkeypatch.setenv("ARENA_OPENAPI_TOKEN", "test-token")
+    paths = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        paths.append(request.url.path)
+        return httpx.Response(status_code)
+
+    client = ArenaOpenAPIClient(base_url="https://arena.example", request_retries=0)
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http_client:
+        with pytest.raises(httpx.HTTPStatusError) as exc_info:
+            await client.get_harness_result_async(
+                "job:env:0", client=http_client, timeout=5.0
+            )
+
+    assert exc_info.value.response.status_code == status_code
+    assert paths == ["/api/artifacts/job:env:0/harness_result.json"]
 
 
 def test_resolve_stream_id_when_unspecified_returns_first_active(monkeypatch):
@@ -569,7 +656,8 @@ def test_register_llm_proxy_always_advertises_openai_chat(monkeypatch, protocol)
         )
 
 
-def test_agent_launches_task_through_proxy_and_returns_reward(monkeypatch):
+@pytest.mark.parametrize("step", [0, 17])
+def test_agent_launches_task_through_proxy_and_returns_reward(monkeypatch, step):
     """The Arena agent should forward proxy credentials and return task reward."""
     monkeypatch.setenv("ARENA_OPENAPI_TOKEN", "arena-token")
     monkeypatch.setenv("ARENA_LLM_API_KEY", "test-llm-key")
@@ -577,6 +665,8 @@ def test_agent_launches_task_through_proxy_and_returns_reward(monkeypatch):
 
     result_polls = 0
     registered_model_name = ""
+    worker_runtime = SimpleNamespace(version=step)
+    worker_runtime.get_version = lambda: worker_runtime.version
 
     def handler(request: httpx.Request) -> httpx.Response:
         nonlocal registered_model_name, result_polls
@@ -586,6 +676,7 @@ def test_agent_launches_task_through_proxy_and_returns_reward(monkeypatch):
             assert request.headers["Authorization"] == "Bearer arena-token"
             payload = json.loads(request.content)
             registered_model_name = payload["model_name"]
+            worker_runtime.version = step + 1
             assert registered_model_name.startswith("stream-areal-")
             assert payload["endpoints"] == [
                 {
@@ -606,6 +697,8 @@ def test_agent_launches_task_through_proxy_and_returns_reward(monkeypatch):
                 "base_url": "https://arena.example/api",
                 "api_key": "test-llm-key",
                 "harness": "claude-code-with-skills@5.0.1",
+                "experiment": "arena-test-experiment",
+                "metadata": {"step": str(step)},
                 "envs": {
                     "MODEL_NAME": registered_model_name,
                     "BASE_URL": "https://arena.example/api",
@@ -634,13 +727,14 @@ def test_agent_launches_task_through_proxy_and_returns_reward(monkeypatch):
         transport = httpx.MockTransport(handler)
         async with httpx.AsyncClient(transport=transport) as http_client:
             workflow = ArenaStreamAgentWorkflow(
+                experiment_name="arena-test-experiment",
                 econfig={
                     "arena_base_url": "https://arena.example",
                     "arena_poll_interval": 0.0,
                     "arena_harness": "claude-code-with-skills@5.0.1",
                     "arena_task_envs": {"CLAUDE_CODE_DISABLE_TERMINAL_TITLE": "1"},
                     "timeout": 10.0,
-                }
+                },
             )
             return await workflow.run(
                 {
@@ -652,6 +746,7 @@ def test_agent_launches_task_through_proxy_and_returns_reward(monkeypatch):
                 base_url="http://rollout-proxy",
                 api_key="session-key",
                 arena_http_client=http_client,
+                worker_runtime=worker_runtime,
             )
 
     reward = asyncio.run(run_agent())
@@ -1618,8 +1713,18 @@ def test_agent_passes_configured_threshold_to_custom_reward_transform(monkeypatc
     assert asyncio.run(run_agent()) == 0.875
 
 
-def test_agent_records_global_and_domain_raw_reward_after_transform(monkeypatch):
-    """Reward metrics should expose values on both sides of the transform."""
+@pytest.mark.parametrize(
+    ("config_override", "expect_per_task_reward"),
+    [
+        pytest.param({}, False, id="default"),
+        pytest.param({"arena_log_per_task_reward": False}, False, id="disabled"),
+        pytest.param({"arena_log_per_task_reward": True}, True, id="enabled"),
+    ],
+)
+def test_agent_records_per_task_raw_reward_only_when_enabled(
+    monkeypatch, config_override, expect_per_task_reward
+):
+    """Publish aggregate rewards in all modes and per-task rewards only on opt-in."""
     monkeypatch.setenv("ARENA_OPENAPI_TOKEN", "arena-token")
     monkeypatch.setenv("ARENA_LLM_API_KEY", "test-llm-key")
     _reset_stats()
@@ -1631,10 +1736,13 @@ def test_agent_records_global_and_domain_raw_reward_after_transform(monkeypatch)
         "examples.swe.arena_agent.import_from_string", lambda _: transform
     )
     workflow = ArenaStreamAgentWorkflow(
-        econfig={
-            "arena_base_url": "https://arena.example",
-            "arena_reward_transform_fn": "tests.test_swe_arena.transform",
-        }
+        econfig=asdict(
+            SWEEnvConfig(
+                arena_base_url="https://arena.example",
+                arena_reward_transform_fn="tests.test_swe_arena.transform",
+                **config_override,
+            )
+        )
     )
 
     async def fake_register(**_kwargs):
@@ -1652,7 +1760,7 @@ def test_agent_records_global_and_domain_raw_reward_after_transform(monkeypatch)
 
     data = {
         "stream_id": "stream-1",
-        "data_id": "data-1",
+        "data_id": "env:example@1.0.0",
         "arena_task_type": "swe",
     }
 
@@ -1674,8 +1782,14 @@ def test_agent_records_global_and_domain_raw_reward_after_transform(monkeypatch)
     assert stats["rollout/raw_reward"] == pytest.approx(0.75)
     assert stats["rollout/swe/reward"] == pytest.approx(0.075)
     assert stats["rollout/swe/raw_reward"] == pytest.approx(0.75)
-    assert stats["debug/task/data-1/raw_reward"] == pytest.approx(0.75)
-    assert "rollout/task/data-1/raw_reward" not in stats
+    assert stats["rollout/stream/default/arena_score"] == pytest.approx(0.75)
+    assert stats["rollout/stream/default/training_score"] == pytest.approx(0.075)
+    task_metric = f"task/{data['data_id']}/raw_reward"
+    if expect_per_task_reward:
+        assert stats[f"debug/{task_metric}"] == pytest.approx(0.75)
+    else:
+        assert f"debug/{task_metric}" not in stats
+    assert f"rollout/{task_metric}" not in stats
 
 
 def test_agent_records_global_and_domain_pass_at_k(monkeypatch):
@@ -1924,14 +2038,27 @@ def test_agent_records_arena_terminal_failure_metrics(monkeypatch):
     assert stats["rollout/arena/call_success__count"] == 1
 
 
-def test_agent_timeout_logs_task_and_data_ids(monkeypatch):
+@pytest.mark.parametrize(
+    "failure,task_id",
+    [
+        ("deadline", "task-123"),
+        ("deadline", None),
+        ("before_launch", None),
+        ("client", "task-123"),
+        ("cancel", "task-123"),
+    ],
+)
+def test_agent_timeout_preserves_failure_scope(monkeypatch, failure, task_id):
     monkeypatch.setenv("ARENA_OPENAPI_TOKEN", "arena-token")
     monkeypatch.setenv("ARENA_LLM_API_KEY", "test-llm-key")
     _reset_stats()
     workflow = ArenaStreamAgentWorkflow(
-        econfig={"arena_base_url": "https://arena.example", "timeout": 0.01}
+        econfig={"arena_base_url": "https://arena.example", "timeout": 0.01},
+        reject_terminal_task_failures=True,
     )
+    workflow._dump_task_result = AsyncMock()
     warnings: list[tuple[str, tuple[object, ...]]] = []
+    inner_error = TimeoutError("client poll timed out")
 
     async def register_proxy(**_kwargs):
         return (
@@ -1940,7 +2067,12 @@ def test_agent_timeout_logs_task_and_data_ids(monkeypatch):
         )
 
     async def launch_task(*, on_launch_success, **_kwargs):
-        on_launch_success("task-123")
+        if failure != "before_launch":
+            on_launch_success(task_id)
+        if failure == "client":
+            raise inner_error
+        if failure == "cancel":
+            raise asyncio.CancelledError
         await asyncio.Event().wait()
 
     async def delete_proxy(*_args, **_kwargs):
@@ -1963,15 +2095,45 @@ def test_agent_timeout_logs_task_and_data_ids(monkeypatch):
                 arena_http_client=http_client,
             )
 
-    with pytest.raises(TimeoutError):
+    expected_type = asyncio.CancelledError if failure == "cancel" else TimeoutError
+    with pytest.raises(expected_type) as caught:
         asyncio.run(run_agent())
 
-    assert warnings == [
-        (
-            "Arena task wait timed out: task_id=%s data_id=%s timeout_seconds=%s",
-            ("task-123", "data-456", 0.01),
+    is_local_task_timeout = failure == "deadline" and task_id is not None
+    assert isinstance(caught.value, _ArenaTaskWaitTimeout) == is_local_task_timeout
+    if failure != "cancel":
+        assert (
+            workflow.should_reject_failed_sample(caught.value, "system_failure_reject")
+            == is_local_task_timeout
         )
-    ]
+    if failure == "client":
+        assert caught.value is inner_error
+        assert warnings == []
+    elif failure == "cancel":
+        assert warnings == [
+            (
+                "Arena task wait cancelled locally: task_id=%s data_id=%s",
+                ("task-123", "data-456"),
+            )
+        ]
+    else:
+        assert warnings == [
+            (
+                "Arena task wait timed out: task_id=%s data_id=%s timeout_seconds=%s",
+                (task_id or "unknown", "data-456", 0.01),
+            )
+        ]
+    if task_id and failure != "client":
+        workflow._dump_task_result.assert_awaited_once()
+        dump = workflow._dump_task_result.await_args
+        assert dump.args[2].task_id == task_id
+        assert dump.args[2].status == (
+            "LOCAL_WAIT_CANCELLED" if failure == "cancel" else "LOCAL_WAIT_TIMEOUT"
+        )
+        assert dump.args[2].score is None
+        assert dump.kwargs["training_score"] is None
+    else:
+        workflow._dump_task_result.assert_not_awaited()
 
 
 def test_agent_cleanup_failure_does_not_mask_registration_failure(monkeypatch):
@@ -2090,6 +2252,33 @@ def test_launch_one_task_failed_result_raises(monkeypatch):
         asyncio.run(launch_task())
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("launch_method", ["launch_one_task", "launch_one_task_result"])
+@pytest.mark.parametrize("metadata", [{"step": 0}, {"step": None}, {1: "0"}])
+async def test_launch_one_task_invalid_metadata_raises_before_request(
+    monkeypatch, launch_method, metadata
+):
+    monkeypatch.setenv("ARENA_OPENAPI_TOKEN", "arena-token")
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        pytest.fail("Invalid metadata must be rejected before submitting an Arena task")
+
+    client = ArenaOpenAPIClient(base_url="https://arena.example")
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http_client:
+        with pytest.raises(
+            ValueError, match="metadata keys and values must be strings"
+        ):
+            await getattr(client, launch_method)(
+                stream_id="stream-1",
+                data_id="data-1",
+                model_name="deployment-1",
+                proxy_base_url="http://rollout-proxy/v1",
+                proxy_api_key="session-key",
+                metadata=metadata,
+                client=http_client,
+            )
+
+
 def test_launch_one_task_pending_launch_score_polls_result(monkeypatch):
     """Accepted launch envelopes with placeholder scores must still be polled."""
     monkeypatch.setenv("ARENA_OPENAPI_TOKEN", "arena-token")
@@ -2098,6 +2287,9 @@ def test_launch_one_task_pending_launch_score_polls_result(monkeypatch):
     def handler(request: httpx.Request) -> httpx.Response:
         nonlocal get_count
         if request.method == "POST":
+            payload = json.loads(request.content)
+            assert payload["experiment"] == "arena-test-experiment"
+            assert payload["metadata"] == {"step": "0", "custom": "preserved"}
             return httpx.Response(
                 202,
                 json={"task_id": "task-1", "status": "PENDING", "score": 0},
@@ -2119,6 +2311,8 @@ def test_launch_one_task_pending_launch_score_polls_result(monkeypatch):
                 model_name="deployment-1",
                 proxy_base_url="http://rollout-proxy/v1",
                 proxy_api_key="session-key",
+                experiment="arena-test-experiment",
+                metadata={"step": "0", "custom": "preserved"},
                 client=http_client,
             )
 
@@ -2157,3 +2351,126 @@ def test_launch_one_task_failed_launch_score_raises(monkeypatch):
 
     with pytest.raises(ArenaTaskFailedError, match="HARNESS_FAILED"):
         asyncio.run(launch_task())
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+@pytest.mark.parametrize(
+    "override,expected",
+    [
+        (None, "https://control.example/arena/api"),
+        ("https://llm.example/api/", "https://llm.example/api"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_registration_uses_gateway_url_without_changing_control_plane(
+    monkeypatch, asynchronous, override, expected
+):
+    if override is None:
+        monkeypatch.delenv("ARENA_LLM_BASE_URL", raising=False)
+    else:
+        monkeypatch.setenv("ARENA_LLM_BASE_URL", override)
+    client = ArenaOpenAPIClient(
+        base_url="https://control.example/arena/", api_token="test-token"
+    )
+    model = "stream-areal-test"
+
+    def handler(request):
+        assert str(request.url) == "https://control.example/arena/openapi/v1/llm/models"
+        assert request.headers["Authorization"] == "Bearer test-token"
+        return httpx.Response(200, json={"model_name": model})
+
+    kwargs = dict(
+        model_name=model,
+        upstream_base_url="http://proxy.example",
+        upstream_api_key="session-key",
+        deployment_id="deployment",
+    )
+    transport = httpx.MockTransport(handler)
+    if asynchronous:
+        async with httpx.AsyncClient(transport=transport) as http_client:
+            result = await client.register_llm_proxy_async(**kwargs, client=http_client)
+    else:
+        with httpx.Client(transport=transport) as http_client:
+            result = client.register_llm_proxy(**kwargs, client=http_client)
+    assert result == (expected, model)
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "/api",
+        "ftp://llm.example/api",
+        "https://",
+        "https://user:secret@llm.example",
+        "https://llm.example/api?key=secret",
+        "https://llm.example/api#fragment",
+        "https://llm.example:bad/api",
+        "https://llm.example:70000/api",
+        "https://llm. example/api",
+    ],
+)
+def test_invalid_gateway_url_is_rejected_without_echoing_credentials(
+    monkeypatch, value
+):
+    monkeypatch.setenv("ARENA_LLM_BASE_URL", value)
+    with pytest.raises(ValueError, match="Arena LLM base URL") as error:
+        ArenaOpenAPIClient(base_url="https://control.example", api_token="test-token")
+    assert "secret" not in str(error.value)
+
+
+@pytest.mark.parametrize("via_poll", [False, True])
+@pytest.mark.parametrize(
+    "status",
+    [
+        "ERROR",
+        "CANCELLED",
+        "COLLECT_FAILED",
+        "EVAL_FAILED",
+        "FAILED",
+        "HARNESS_FAILED",
+        "NO_OUTPUT",
+        "SETUP_FAILED",
+        "TIMEOUT",
+    ],
+)
+def test_terminal_failure_with_score_stops_without_repolling(
+    monkeypatch, via_poll, status
+):
+    """Both result paths must preserve failure receipts, including grader ERROR."""
+    monkeypatch.setenv("ARENA_OPENAPI_TOKEN", "arena-token")
+    calls = []
+    payload = {
+        "task_id": "task-1",
+        "status": status,
+        "score": 0,
+        "raw": {"error": "subsection not found", "instance_id": "example-1"},
+    }
+
+    def handler(request):
+        calls.append(request.method)
+        # A regression fails immediately instead of spinning until a test timeout.
+        assert len(calls) <= (2 if via_poll else 1)
+        if via_poll and request.method == "POST":
+            return httpx.Response(202, json={"task_id": "task-1", "status": "PENDING"})
+        return httpx.Response(200, json={"data": payload})
+
+    async def launch():
+        client = ArenaOpenAPIClient(base_url="https://arena.example", poll_interval=0.0)
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(handler)
+        ) as http_client:
+            await client.launch_one_task(
+                stream_id="stream-1",
+                data_id="data-1",
+                model_name="deployment-1",
+                proxy_base_url="http://rollout-proxy/v1",
+                proxy_api_key="session-key",
+                client=http_client,
+            )
+
+    with pytest.raises(ArenaTaskFailedError) as exc:
+        asyncio.run(launch())
+    assert exc.value.status == status
+    assert exc.value.result.score == 0
+    assert exc.value.result.raw == payload["raw"]
+    assert calls == (["POST", "GET"] if via_poll else ["POST"])

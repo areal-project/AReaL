@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 
+import io
 from types import SimpleNamespace
 
 import pytest
@@ -86,7 +87,7 @@ def test_vlm_sft_loss_mask_includes_full_answer_and_eos(
         ]
     )
     monkeypatch.setattr(module, "load_dataset", lambda **kwargs: dataset)
-    monkeypatch.setattr(module, "convert_image", lambda image, *args: image)
+    monkeypatch.setattr(module, "convert_image", lambda image, *args, **kwargs: image)
     if module is clevr_count_70k:
         monkeypatch.setattr(module.os, "cpu_count", lambda: 1)
 
@@ -103,3 +104,58 @@ def test_vlm_sft_loss_mask_includes_full_answer_and_eos(
         if include_in_loss
     ]
     assert trained_token_ids == expected_token_ids
+
+
+class _FakeQwenVLProcessor(_FakeProcessor):
+    def __call__(self, **kwargs):
+        return {
+            **super().__call__(**kwargs),
+            "image_grid_thw": torch.tensor([[1, 2, 2]]),
+        }
+
+
+@pytest.mark.parametrize(
+    ("module", "loader"),
+    [
+        (geometry3k, geometry3k.get_geometry3k_sft_dataset),
+        (clevr_count_70k, clevr_count_70k.get_clevr_count_70k_sft_dataset),
+    ],
+)
+def test_vlm_sft_image_grid_thw_keeps_one_row_per_image(monkeypatch, module, loader):
+    """image_grid_thw stays [num_images, 3], as Qwen-VL vision towers expect."""
+    dataset = Dataset.from_list(
+        [
+            {
+                "images": [Image.new("RGB", (4, 4))],
+                "problem": "<image>question",
+                "answer": "answer",
+            }
+        ]
+    )
+    monkeypatch.setattr(module, "load_dataset", lambda **kwargs: dataset)
+    monkeypatch.setattr(module, "convert_image", lambda image, *args, **kwargs: image)
+    if module is clevr_count_70k:
+        monkeypatch.setattr(module.os, "cpu_count", lambda: 1)
+
+    sample = loader(
+        path="unused",
+        split="train",
+        processor=_FakeQwenVLProcessor(add_bos_by_default=False),
+    )[0]
+
+    assert sample["multi_modal_input"][0]["image_grid_thw"] == [[1, 2, 2]]
+
+
+def test_geometry3k_convert_image_keeps_wide_diagram_edges():
+    # Wide diagrams put labels near the left and right edges.
+    image = Image.new("RGB", (1080, 400), "white")
+    image.paste((255, 0, 0), (0, 0, 40, 400))
+    image.paste((0, 0, 255), (1040, 0, 1080, 400))
+
+    out = Image.open(io.BytesIO(geometry3k.convert_image(image, 448, 448)))
+
+    assert out.size == (448, 448)
+    left, right = out.getpixel((4, 224)), out.getpixel((443, 224))
+    assert left[0] > 200 and left[2] < 80
+    assert right[2] > 200 and right[0] < 80
+    assert image.size == (1080, 400)

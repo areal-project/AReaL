@@ -25,6 +25,7 @@ from areal.utils.network import find_free_ports
 
 
 class _FakeDeleteResponse:
+    status = 200
     content_type = "application/json"
 
     def __init__(self, payload):
@@ -740,8 +741,12 @@ class TestRemotize:
     """Test remotize method with various input types."""
 
     @pytest.mark.parametrize("preserve_tensor_aliases", [False, True])
-    def test_remotize_list_of_dicts(self, rpc_server, preserve_tensor_aliases):
+    def test_remotize_list_of_dicts(self, monkeypatch, preserve_tensor_aliases):
         """Test remotizing list of dicts with different attention masks."""
+        # Remotize stores locally; node_addr alone does not upload to an RPC server.
+        backend = _RecordingRTensorBackend()
+        monkeypatch.setattr("areal.infra.rpc.rtensor.get_backend", lambda: backend)
+        monkeypatch.setattr("areal.infra.rpc.rtensor._fetch_buffer", {})
         # Create two trajectory dicts with different seqlens
         traj1 = {
             "attention_mask": torch.tensor([[1, 1, 1, 0], [1, 1, 0, 0]]),
@@ -758,7 +763,7 @@ class TestRemotize:
 
         result = RTensor.remotize(
             [traj1, traj2],
-            node_addr=rpc_server,
+            node_addr="test-node",
             preserve_tensor_aliases=preserve_tensor_aliases,
         )
 
@@ -774,30 +779,10 @@ class TestRemotize:
         assert result[0]["logits"].shape[0] == 2
         assert result[1]["logits"].shape[0] == 3
 
-        # Remotize stores locally; the separate RPC process needs its own copy.
-
-        for remote in result:
-            for tensor in remote.values():
-                shard_id = tensor.shard.shard_id
-                serialized = serialize_value(fetch(shard_id))
-                response = requests.put(
-                    f"http://{rpc_server}/data/{shard_id}",
-                    data=orjson.dumps(serialized),
-                )
-                assert response.status_code == 200
-
         for original, remote, seqlen in zip(
             [traj1, traj2], result, [3, 4], strict=True
         ):
             for key in original:
-                # remotize stores locally; to_local fetches from the RPC process.
-                shard_id = remote[key].shard.shard_id
-                response = requests.put(
-                    f"http://{rpc_server}/data/{shard_id}",
-                    data=orjson.dumps(serialize_value(fetch(shard_id))),
-                    timeout=5,
-                )
-                assert response.status_code == 200
                 torch.testing.assert_close(
                     remote[key].to_local(), original[key][:, :seqlen], rtol=0, atol=0
                 )
@@ -962,6 +947,40 @@ class TestRemotize:
 
 
 class TestRTensorAliasPreservation:
+    def test_compaction_preserves_images_shared_across_trajectories(self, monkeypatch):
+        """Token trimming must not clone a shared image once per trajectory."""
+        backend = _RecordingRTensorBackend()
+        monkeypatch.setattr("areal.infra.rpc.rtensor.get_backend", lambda: backend)
+        monkeypatch.setattr("areal.infra.rpc.rtensor._fetch_buffer", {})
+        image = torch.arange(24, dtype=torch.float32).reshape(2, 3, 4)
+        trajectories = [
+            {
+                "attention_mask": torch.tensor([[1, 1, 0]]),
+                "input_ids": torch.tensor([[index, index + 1, 0]]),
+                "multi_modal_input": [{"pixel_values": image}],
+            }
+            for index in range(12)
+        ]
+
+        remote = RTensor.remotize(
+            trajectories, node_addr="node-a", preserve_tensor_aliases=True
+        )
+        shards = [item["multi_modal_input"][0]["pixel_values"].shard for item in remote]
+        assert all(shard == shards[0] for shard in shards)
+        assert len(backend.store_calls) == 25  # Two token fields per row, one image.
+        local = RTensor.localize(
+            deserialize_value(serialize_value(remote)), preserve_tensor_aliases=True
+        )
+        first_image = local[0]["multi_modal_input"][0]["pixel_values"]
+        for original, restored in zip(trajectories, local, strict=True):
+            assert original["multi_modal_input"][0]["pixel_values"] is image
+            assert original["input_ids"].shape == (1, 3)
+            assert restored["multi_modal_input"][0]["pixel_values"] is first_image
+            torch.testing.assert_close(first_image, image, rtol=0, atol=0)
+            torch.testing.assert_close(
+                restored["input_ids"], original["input_ids"][:, :2], rtol=0, atol=0
+            )
+
     def test_remotize_nested_trajectories_retains_temporary_sources(self, monkeypatch):
         """Compacted sources stay alive across siblings, only until remotize ends."""
         from areal.utils import data as data_utils

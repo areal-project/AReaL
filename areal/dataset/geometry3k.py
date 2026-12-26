@@ -30,6 +30,12 @@ def convert_image(
         and fixed_height is not None
         and (image.width != fixed_width or image.height != fixed_height)
     ):
+        if image.width > fixed_width or image.height > fixed_height:
+            # Shrink oversized diagrams to fit instead of cropping away their
+            # labels. convert() returns a copy (thumbnail() works in place) and
+            # lets palette images be resampled smoothly.
+            image = image.convert("RGB")
+            image.thumbnail((fixed_width, fixed_height))
         preprocess = transforms.Compose(
             [
                 transforms.CenterCrop((fixed_width, fixed_height)),  # <─ 核心操作
@@ -75,7 +81,9 @@ def get_geometry3k_sft_dataset(
         )
         processed_images = []
         for image in images:
-            processed_images.append(convert_image(image, 512, 512))
+            processed_images.append(
+                convert_image(image, fixed_width=512, fixed_height=512)
+            )
         example["images"] = processed_images
         example["seq"] = example["problem"] + example["answer"] + tokenizer.eos_token
 
@@ -102,9 +110,7 @@ def get_geometry3k_sft_dataset(
         multi_modal_input = {}
         multi_modal_input["pixel_values"] = processed_input["pixel_values"]
         if "image_grid_thw" in processed_input:
-            multi_modal_input["image_grid_thw"] = processed_input[
-                "image_grid_thw"
-            ].squeeze(0)
+            multi_modal_input["image_grid_thw"] = processed_input["image_grid_thw"]
         example["multi_modal_input"] = [multi_modal_input]
         example["loss_mask"] = get_multimodal_sft_loss_mask(
             input_ids=example["input_ids"],
@@ -135,7 +141,8 @@ def get_geometry3k_rl_dataset(
 
     def process(sample):
         processed_images = [
-            convert_image(image, 448, 448) for image in sample["images"]
+            convert_image(image, fixed_width=448, fixed_height=448)
+            for image in sample["images"]
         ]
         image_processor_type = processor.image_processor.image_processor_type.lower()
         if "qwen" in image_processor_type:
@@ -178,13 +185,25 @@ def get_geometry3k_rl_dataset(
             }
         ]
 
+        prompt_without_generation = processor.tokenizer.apply_chat_template(
+            messages, add_generation_prompt=False, tokenize=False
+        )
         messages = processor.tokenizer.apply_chat_template(
             messages, add_generation_prompt=True, tokenize=False
+        )
+        # Inspect only the suffix added by the template, not user content or
+        # model-specific role separators. Non-prefix templates are ambiguous;
+        # do not infer a prefill from their full rendered prompt.
+        generation_prompt = (
+            messages[len(prompt_without_generation) :]
+            if messages.startswith(prompt_without_generation)
+            else ""
         )
         return {
             "messages": messages,
             "messages_chat": messages_chat,
             "images": processed_images,
+            "think_prefilled": generation_prompt.rstrip().endswith("<think>"),
         }
 
     dataset = dataset.map(process).remove_columns(["problem"])

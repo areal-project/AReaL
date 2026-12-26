@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import math
 import os
 import threading
 import time
@@ -15,14 +16,15 @@ import torch
 
 from areal.experimental.openai.types import InteractionWithTokenLogpReward
 from areal.utils import logging
+from areal.utils.environ import envs
 
 logger = logging.getLogger("OpenAICache")
 
 # Debug-only: dumping mismatched parent/child messages is OFF by default because
 # the payloads can contain full conversations. Set the dump dir env var to opt in.
-_MISMATCH_DUMP_DIR_ENV = "AREAL_OPENAI_CACHE_MISMATCH_DUMP_DIR"
-_MISMATCH_DUMP_LIMIT_ENV = "AREAL_OPENAI_CACHE_MISMATCH_DUMP_LIMIT"
-_DEFAULT_MISMATCH_DUMP_LIMIT = 20
+_MISMATCH_DUMP_DIR_ENV = envs.AREAL_OPENAI_CACHE_MISMATCH_DUMP_DIR.name
+_MISMATCH_DUMP_LIMIT_ENV = envs.AREAL_OPENAI_CACHE_MISMATCH_DUMP_LIMIT.name
+_DEFAULT_MISMATCH_DUMP_LIMIT = envs.AREAL_OPENAI_CACHE_MISMATCH_DUMP_LIMIT.default
 
 
 @runtime_checkable
@@ -37,6 +39,55 @@ def default_prefix_matcher(a: list[dict], b: list[dict]) -> bool:
     if len(a) > len(b):
         return False
     return b[: len(a)] == a
+
+
+def _filled_reward_tensor(
+    tensors: dict[str, Any], field: str, reward: float
+) -> torch.Tensor:
+    template = tensors.get(field)
+    if template is None:
+        other_field = "original_rewards" if field == "rewards" else "rewards"
+        template = tensors.get(other_field)
+    if template is not None:
+        dtype = template.dtype if template.is_floating_point() else torch.float32
+        return torch.full_like(template, reward, dtype=dtype)
+    input_ids = tensors.get("input_ids")
+    if input_ids is not None:
+        return torch.full((input_ids.shape[0],), float(reward), device=input_ids.device)
+    return torch.tensor([float(reward)])
+
+
+def _has_reward(row: InteractionWithTokenLogpReward) -> bool:
+    return (
+        row.reward is not None
+        or row.original_reward is not None
+        or row.rollout_reward is not None
+        or row.token_rewards is not None
+    )
+
+
+def _independent_unscored(
+    rows: dict[str, InteractionWithTokenLogpReward],
+    *,
+    pending_only: bool,
+) -> set[str]:
+    """Unfinished requests have no response ID yet, so check parents by identity."""
+    candidates = {
+        id(row): key
+        for key, row in rows.items()
+        if (not pending_only or row.output_message_list is None)
+        and row.parent is None
+        and not _has_reward(row)
+    }
+    if candidates:
+        for row in rows.values():
+            if row.parent is not None:
+                candidates.pop(id(row.parent), None)
+    return set(candidates.values())
+
+
+class ExportValidationError(ValueError):
+    """A caller can correct this export request before rewards are modified."""
 
 
 class InteractionCache(OrderedDict[str, InteractionWithTokenLogpReward]):
@@ -54,10 +105,14 @@ class InteractionCache(OrderedDict[str, InteractionWithTokenLogpReward]):
         self._prefix_matcher: Callable[[list[dict], list[dict]], bool] = (
             prefix_matcher if prefix_matcher is not None else default_prefix_matcher
         )
+        self._lock = threading.RLock()
         super().__init__(*args, **kwargs)
         self._apply_reward_discount_called = False
         self._total_reward = 0.0
-        self._lock = threading.Lock()
+        self._last_reward_id: str | None = None
+        self._task_reward_id: str | None = None
+        self._task_interactions: dict[str, InteractionWithTokenLogpReward] | None = None
+        self._frozen_placeholders: set[str] = set()
 
     def __deepcopy__(self, memo):
         """Allow deep-copy of the empty cache.
@@ -86,21 +141,27 @@ class InteractionCache(OrderedDict[str, InteractionWithTokenLogpReward]):
     def total_reward(self) -> float:
         return self._total_reward
 
+    @property
+    def reward_discount_applied(self) -> bool:
+        """Whether scalar rewards have already been propagated backward."""
+        return self._apply_reward_discount_called
+
     def set_reward(self, interaction_id: str, reward: float) -> None:
         """Set reward for a specific completion/response by its ID."""
         with self._lock:  # usually no need to lock, but just in case
             interaction = self[interaction_id]
             self._total_reward -= interaction.reward or 0.0
             interaction.reward = reward
-            if interaction._cache is not None:
-                interaction._cache["rewards"] = torch.tensor([float(reward)])
+            tensors = interaction._cache
+            if tensors is not None:
                 original_reward = (
                     interaction.original_reward
                     if interaction.original_reward is not None
                     else reward
                 )
-                interaction._cache["original_rewards"] = torch.tensor(
-                    [float(original_reward)]
+                tensors["rewards"] = _filled_reward_tensor(tensors, "rewards", reward)
+                tensors["original_rewards"] = _filled_reward_tensor(
+                    tensors, "original_rewards", original_reward
                 )
             self._total_reward += reward
 
@@ -173,9 +234,192 @@ class InteractionCache(OrderedDict[str, InteractionWithTokenLogpReward]):
         assert cloned_parent is not None
         return cache, cloned_parent
 
-    def set_last_reward(self, reward: float) -> None:
-        """Set reward for the most recent completion/response."""
-        self.set_reward(self.last_interaction_id, reward)
+    def freeze_task_interactions(self) -> int:
+        """Pin the first task boundary, including an empty session, without copying tensors."""
+        with self._lock:
+            if self._task_interactions is None:
+                self._task_interactions = dict(self)
+                self._frozen_placeholders = _independent_unscored(
+                    self._task_interactions, pending_only=True
+                )
+            return len(self._task_interactions)
+
+    def set_last_reward(
+        self, reward: float, *, final_task_reward: bool = False
+    ) -> None:
+        """Bind a final score to the task tail even on delayed writes or retries."""
+        with self._lock:
+            if final_task_reward:
+                self.freeze_task_interactions()
+                task = self._task_interactions
+                assert task is not None
+                interaction_id = next(reversed(task))
+                if self.get(interaction_id) is not task[interaction_id]:
+                    raise ValueError("Final task response is no longer available")
+            else:
+                interaction_id = self.last_interaction_id
+            self.set_reward(interaction_id, reward)
+            self._last_reward_id = interaction_id
+            if final_task_reward:
+                self._task_reward_id = interaction_id
+
+    def terminal_reward_id(self, *, episode_reward: float | None) -> str | None:
+        """Legacy episode exports identify the terminal via set_last_reward."""
+        if self._task_reward_id is not None:
+            return self._task_reward_id
+        return self._last_reward_id if episode_reward is not None else None
+
+    def task_export_view(self) -> Self | None:
+        """Isolate a proxy task before retry filtering, discounting or PRM.
+
+        The first of final scoring and session end fixes membership. Independent
+        unscored requests still pending then cannot join by finishing later.
+        New continuations or scored branches outside the snapshot are ambiguous.
+        """
+        with self._lock:
+            task = self._task_interactions
+            retained = {}
+            for key, row in self.items():
+                if task is None or key in task:
+                    if task is not None and row is not task[key]:
+                        return None
+                    retained[key] = row
+                    continue
+                if (
+                    row.parent is not None and row.parent.interaction_id in task
+                ) or _has_reward(row):
+                    return None
+            if task is not None and len(retained) != len(task):
+                # Prompt preparation can fail and delete a pending request after
+                # freeze. The snapshot shares mutable rows, so check both times.
+                missing = task.keys() - retained.keys()
+                if (
+                    self._task_reward_id in missing
+                    or self._last_reward_id in missing
+                    or not missing <= self._frozen_placeholders
+                    or not missing <= _independent_unscored(task, pending_only=True)
+                ):
+                    return None
+            if self._frozen_placeholders:
+                # A late completion mutates the original placeholder in place.
+                # Exclude it before retry pruning and episode reward assignment.
+                independent = _independent_unscored(retained, pending_only=False)
+                for key in self._frozen_placeholders & independent:
+                    if retained[key].output_message_list is not None:
+                        del retained[key]
+            # Retry pruning must not remove live entries if export validation
+            # fails and the caller retries with a different style.
+            view = self.from_dict(retained, session_id=self._session_id)
+            view._last_reward_id = self._last_reward_id
+            view._task_reward_id = self._task_reward_id
+            view._apply_reward_discount_called = self._apply_reward_discount_called
+            view._total_reward = self._total_reward
+            return view
+
+    def reset_task_reward(
+        self, retained: dict[str, InteractionWithTokenLogpReward]
+    ) -> bool:
+        """Zero a uniquely identified, retained task response before discounting."""
+        with self._lock:
+            target = self._task_reward_id
+            if (
+                target is None
+                or target not in retained
+                or self.reward_discount_applied
+                or any(
+                    row.rollout_reward not in (None, 0.0) for row in retained.values()
+                )
+            ):
+                return False
+            self.set_reward(target, 0.0)
+            self[target].rollout_reward = 0.0
+            return True
+
+    def assign_episode_reward(self, reward: float) -> bool:
+        """Score disjoint exported concat segments and report episode scope.
+
+        Call only on a view of exported leaves, before tensor serialization.
+        This is an explicit opt-in for agents with episode-level rewards, such
+        as Arena tasks whose context compaction creates independent chains.
+        Shared ancestry or explicit process/branch rewards retain their current
+        semantics: validate every chain before making any changes.
+        Return whether the graph supports episode-level response validation,
+        including when every leaf already has a score.
+        """
+        if not math.isfinite(reward):
+            raise ValueError("Episode reward must be finite")
+        restored = sum(leaf.reward is None for leaf in self.values())
+        rejection = self._episode_reward_rejection(reward)
+        if not restored:
+            return rejection is None
+
+        if rejection is not None:
+            reason, leaf_id, interaction_id = rejection
+            logger.warning(
+                "Session %s has ambiguous or explicitly scored branches; "
+                "leaving missing rewards unchanged. "
+                "reason=%s leaf=%s interaction=%s exported_leaves=%d",
+                self._session_id,
+                reason,
+                str(leaf_id)[:80],
+                str(interaction_id)[:80],
+                len(self),
+            )
+            return False
+
+        for interaction_id, leaf in self.items():
+            self.set_reward(interaction_id, reward)
+            leaf.rollout_reward = reward
+        logger.info(
+            "Session %s assigned its episode reward to %d unscored concat "
+            "segments (%d total); retaining one logical rollout.",
+            self._session_id,
+            restored,
+            len(self),
+        )
+
+        return True
+
+    def _episode_reward_rejection(
+        self, reward: float
+    ) -> tuple[str, str | None, str | None] | None:
+        """Identify an unsafe branch without logging messages or image payloads."""
+        seen_ids: dict[str, int] = {}
+        for leaf in self.values():
+            current = leaf
+            path_objects: set[int] = set()
+            while current is not None:
+                interaction_id = current.interaction_id
+                object_id = id(current)
+                reason = None
+                if object_id in path_objects:
+                    reason = "cycle"
+                elif interaction_id is None:
+                    reason = "missing_id"
+                elif interaction_id in seen_ids:
+                    reason = (
+                        "shared_ancestor"
+                        if seen_ids[interaction_id] == object_id
+                        else "duplicate_id"
+                    )
+                elif current.output_message_list is None:
+                    reason = "incomplete"
+                elif current.chat_template_type != "concat":
+                    reason = "non_concat"
+                if reason is not None:
+                    return reason, leaf.interaction_id, interaction_id
+                if current.token_rewards is not None:
+                    return "token_rewards", leaf.interaction_id, interaction_id
+                if current is not leaf and current.reward is not None:
+                    return "ancestor_reward", leaf.interaction_id, interaction_id
+                for name in ("reward", "original_reward", "rollout_reward"):
+                    score = getattr(current, name)
+                    if score is not None and score != reward:
+                        return f"{name}_conflict", leaf.interaction_id, interaction_id
+                seen_ids[interaction_id] = object_id
+                path_objects.add(object_id)
+                current = current.parent
+        return None
 
     def _invalidate_tensor_caches_from(
         self, interaction: InteractionWithTokenLogpReward
@@ -416,6 +660,14 @@ class InteractionCache(OrderedDict[str, InteractionWithTokenLogpReward]):
 
                 current_reward = current_reward * turn_discount + interaction.reward
                 interaction.reward = current_reward
+                if interaction._cache is not None:
+                    # Discount changes returns, not the recorded task score.
+                    interaction._cache = {
+                        **interaction._cache,
+                        "rewards": _filled_reward_tensor(
+                            interaction._cache, "rewards", current_reward
+                        ),
+                    }
         return dict(**self)
 
     def __setitem__(
@@ -507,7 +759,14 @@ class InteractionCache(OrderedDict[str, InteractionWithTokenLogpReward]):
                         diff_a,
                         diff_b,
                     )
-        super().__setitem__(key, value)
+        with self._lock:
+            super().__setitem__(key, value)
+
+    def __delitem__(self, key: str) -> None:
+        # Failed model requests remove their placeholders concurrently with
+        # scalar reward assignment.
+        with self._lock:
+            super().__delitem__(key)
 
     def _dump_mismatch(
         self,
@@ -576,7 +835,8 @@ class InteractionCache(OrderedDict[str, InteractionWithTokenLogpReward]):
         children). No reward propagation is performed here.
 
         When ``style='individual'``, all cached completions/responses are returned as-is
-        without constructing the tree.
+        without constructing the tree. Training callers should use the rollout
+        finalizer to apply response-validation policy before reward discounting.
 
         Parameters
         ----------
@@ -603,7 +863,7 @@ class InteractionCache(OrderedDict[str, InteractionWithTokenLogpReward]):
             If an unsupported ``style`` is provided.
         """
         if style not in {"concat", "individual"}:
-            raise ValueError(f"Invalid export interactions style {style}")
+            raise ExportValidationError(f"Invalid export interactions style {style}")
         if drop_retry_orphans:
             self.drop_retry_orphans()
         if (
@@ -644,7 +904,7 @@ class InteractionCache(OrderedDict[str, InteractionWithTokenLogpReward]):
         if style == "concat":
             for interaction in complete_cache.values():
                 if interaction.chat_template_type != "concat":
-                    raise ValueError(
+                    raise ExportValidationError(
                         "Cannot export interactions in 'concat' style when "
                         "interaction.chat_template_type != 'concat' for any interaction. "
                         "This is because when applying chat template using some "
@@ -665,5 +925,6 @@ class InteractionCache(OrderedDict[str, InteractionWithTokenLogpReward]):
                 for id, interaction in complete_cache.items()
                 if id not in has_children
             }
+
         elif style == "individual":
             return dict(**complete_cache)

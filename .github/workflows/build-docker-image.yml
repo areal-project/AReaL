@@ -2,6 +2,16 @@ name: Build and Test Docker Image
 
 on:
   workflow_dispatch:
+    inputs:
+      variant:
+        description: 'Image variant to rebuild and promote (both variants still run unit tests)'
+        required: false
+        type: choice
+        options:
+          - both
+          - sglang
+          - vllm
+        default: 'both'
 
 concurrency:
   group: build-docker-image-${{ github.ref }}
@@ -117,7 +127,22 @@ jobs:
     name: Build and push Docker images
     runs-on: [self-hosted, areal-docker-builder]
     timeout-minutes: 240  # ~90 min/image x 2 + buffer for cache misses
+    outputs:
+      built_variants: ${{ steps.variant-config.outputs.built_variants }}
     steps:
+      - name: Determine variants to build
+        id: variant-config
+        env:
+          SELECTED_VARIANT: ${{ inputs.variant || 'both' }}
+        run: |
+          set -euo pipefail
+          case "$SELECTED_VARIANT" in
+            both) echo 'built_variants=["sglang","vllm"]' >> "$GITHUB_OUTPUT" ;;
+            sglang) echo 'built_variants=["sglang"]' >> "$GITHUB_OUTPUT" ;;
+            vllm) echo 'built_variants=["vllm"]' >> "$GITHUB_OUTPUT" ;;
+            *) echo "Invalid variant: $SELECTED_VARIANT" >&2; exit 1 ;;
+          esac
+
       - uses: actions/checkout@v6
 
       - name: Set up Docker Buildx
@@ -133,6 +158,7 @@ jobs:
           password: ${{ secrets.GHCR_TOKEN }}
 
       - name: Build and push sglang image
+        if: inputs.variant != 'vllm'
         uses: docker/build-push-action@v7
         with:
           context: .
@@ -143,6 +169,7 @@ jobs:
             VARIANT=sglang
 
       - name: Build and push vllm image
+        if: inputs.variant != 'sglang'
         uses: docker/build-push-action@v7
         with:
           context: .
@@ -153,11 +180,17 @@ jobs:
             VARIANT=vllm
 
       - name: Image details
+        env:
+          SELECTED_VARIANT: ${{ inputs.variant || 'both' }}
         run: |
-          echo "✅ Docker images built and pushed successfully!"
+          echo "✅ Docker images built and pushed successfully! (variant=${SELECTED_VARIANT})"
           echo "Images:"
-          echo "  - ${{ env.IMAGE_NAME }}:${{ env.IMAGE_TAG }}-sglang"
-          echo "  - ${{ env.IMAGE_NAME }}:${{ env.IMAGE_TAG }}-vllm"
+          if [ "$SELECTED_VARIANT" != "vllm" ]; then
+            echo "  - ${{ env.IMAGE_NAME }}:${{ env.IMAGE_TAG }}-sglang"
+          fi
+          if [ "$SELECTED_VARIANT" != "sglang" ]; then
+            echo "  - ${{ env.IMAGE_NAME }}:${{ env.IMAGE_TAG }}-vllm"
+          fi
           echo "Commit: ${{ github.sha }}"
           echo "Branch: ${{ github.head_ref || github.ref_name }}"
 
@@ -167,7 +200,7 @@ jobs:
       - build-and-push-images
     uses: ./.github/workflows/test-areal.yml
     with:
-      image_tag: test
+      image_tag: ${{ inputs.variant == 'vllm' && 'dev' || 'test' }}
       variant: sglang
     secrets: inherit
 
@@ -177,20 +210,21 @@ jobs:
       - build-and-push-images
     uses: ./.github/workflows/test-areal.yml
     with:
-      image_tag: test
+      image_tag: ${{ inputs.variant == 'sglang' && 'dev' || 'test' }}
       variant: vllm
     secrets: inherit
 
   promote-images:
     name: Promote ${{ matrix.variant }} test image to dev
     needs:
+      - build-and-push-images
       - run-tests-sglang
       - run-tests-vllm
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
-        variant: [sglang, vllm]
+        variant: ${{ fromJson(needs.build-and-push-images.outputs.built_variants || '["sglang","vllm"]') }}
     steps:
       - name: Log in to GitHub Container Registry
         uses: docker/login-action@v4
@@ -229,7 +263,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        variant: [sglang, vllm]
+        variant: ${{ fromJson(needs.build-and-push-images.outputs.built_variants || '["sglang","vllm"]') }}
     steps:
       - name: Delete test image from GHCR
         env:
