@@ -741,14 +741,12 @@ class FSDPEngine(TrainEngine):
 
             if meta.with_optim and meta.weight_format == "hf":
                 self._load_optimizer_state(meta.path)
+                # HF replaces the optimizer tensors. DCP restores them in place.
+                if self._per_layer_optim_wrapper is not None:
+                    self._per_layer_optim_wrapper.refresh_states()
 
             if meta.with_optim:
                 self._load_lr_scheduler_state(meta.path)
-
-            # Checkpoint load replaces optimizer state tensor objects, losing
-            # pinning and normalization established by PerLayerOptimWrapper.__init__.
-            if meta.with_optim and self._per_layer_optim_wrapper is not None:
-                self._per_layer_optim_wrapper.refresh_states()
 
     @contextmanager
     def _offload_aware_context(self):
@@ -2061,32 +2059,28 @@ class FSDPEngine(TrainEngine):
             tie_word_embeddings=self.model_config.tie_word_embeddings,
         )
 
+    def _dcp_state(self, with_optim: bool) -> DCPState:
+        if self.model is None:
+            raise RuntimeError("Model not initialized")
+        return DCPState(
+            self.model,
+            self.optimizer if with_optim else None,
+            per_layer_optim=self._per_layer_optim_wrapper is not None,
+        )
+
     def _save_to_dcp(
         self,
         path: str,
         with_optim: bool,
     ):
         """Save model in PyTorch Distributed Checkpoint (DCP) format."""
-        if self.model is None:
-            raise RuntimeError("Model not initialized")
-
+        state_dict = {"dcp": self._dcp_state(with_optim)}
         os.makedirs(path, exist_ok=True)
-
-        dcp_state = DCPState(self.model, self.optimizer if with_optim else None)
-        state_dict = {"dcp": dcp_state}
         dcp.save(state_dict, checkpoint_id=path)
 
     def _load_from_dcp(self, path: str, with_optim: bool):
         """Load model from Distributed Checkpoint (DCP) format."""
-        if self.model is None:
-            raise RuntimeError("Model not initialized")
-
-        dcp_state = DCPState(self.model, self.optimizer if with_optim else None)
-        state_dict = {"dcp": dcp_state}
-        dcp.load(
-            state_dict=state_dict,
-            checkpoint_id=path,
-        )
+        dcp.load({"dcp": self._dcp_state(with_optim)}, checkpoint_id=path)
 
     def _save_lr_scheduler_state(self, path: str) -> None:
         # Write replicated state before the synchronous DCP/HF save. Its existing
