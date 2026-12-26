@@ -63,6 +63,10 @@ def _is_tensor_like(obj: Any) -> bool:
 
 
 def _item_weight(d: dict[str, Any]) -> int:
+    # Planned packs are atomic, ordered microbatches. Equal weights give the
+    # same round-robin assignment as DistributedSampler, even for uneven lengths.
+    if "segment_lengths" in d:
+        return 1
     attn_mask = d.get("attention_mask")
     if isinstance(attn_mask, torch.Tensor):
         return int(attn_mask.sum().item())
@@ -91,6 +95,8 @@ def _dispatch_tensors(
             partitioning.
     """
     n = len(item_list)
+    if len({"segment_lengths" in item for item in item_list}) > 1:
+        raise ValueError("Cannot mix prepacked and ordinary inputs in one batch")
     if n % group_size != 0:
         raise ValueError(
             f"item count ({n}) must be divisible by group_size ({group_size})"

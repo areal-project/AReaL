@@ -31,7 +31,11 @@ class TrainingMetrics:
         device: torch.device | None = None,
     ) -> Iterator[None]:
         # Keep lengths on their existing device; transfer once at export.
-        lengths = batch["attention_mask"].detach().bool().sum(dim=-1)
+        if "segment_lengths" in batch:
+            segments = batch["segment_lengths"]
+            lengths = segments[segments > 0]
+        else:
+            lengths = batch["attention_mask"].detach().bool().sum(dim=-1)
         device = lengths.device if device is None else device
         if device.type == "cuda":
             # Input masks can still be on CPU before microbatch preparation.

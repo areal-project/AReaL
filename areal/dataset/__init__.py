@@ -255,6 +255,17 @@ def get_custom_dataset(
 ) -> "Dataset | RDataset":
     from areal.utils.environ import is_single_controller
 
+    packing = getattr(dataset_config, "packing", None)
+    if packing is not None and packing.enabled:
+        if (
+            dataset_config.type != "sft"
+            or dataset_config.sources
+            or (is_single_controller() and dataset_config.scheduling_spec is not None)
+        ):
+            raise ValueError(
+                "Packing requires a local Arrow SFT dataset. Set train_dataset.scheduling_spec=null "
+                "and use a single local dataset, or disable train_dataset.packing.enabled."
+            )
     if dataset_config is not None and dataset_config.sources:
         return get_routed_dataset(
             dataset_config,

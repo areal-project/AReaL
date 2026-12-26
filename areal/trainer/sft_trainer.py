@@ -17,6 +17,7 @@ from areal.api.cli_args import (
     TrainEngineConfig,
     ValidDatasetConfig,
 )
+from areal.dataset.packed_sft import prepare_sft_dataset
 from areal.infra import (
     LocalScheduler,
     RayScheduler,
@@ -68,6 +69,15 @@ class SFTTrainer:
         train_dataset: Dataset,
         valid_dataset: Dataset | None = None,
     ):
+        if (
+            is_single_controller()
+            and config.valid_dataset is not None
+            and isinstance(valid_dataset, RDataset)
+            and not isinstance(train_dataset, RDataset)
+        ):
+            raise ValueError(
+                "Local SFT training requires local validation. Set valid_dataset.scheduling_spec=null."
+            )
         rank = int(os.getenv("RANK", "0"))
         if is_single_controller():
             logging.setup_file_logging(StatsLogger.get_log_path(config.stats_logger))
@@ -87,6 +97,7 @@ class SFTTrainer:
 
         self.actor_alloc = ModelAllocation.from_str(config.actor.backend, name="actor")
 
+        train_dataset = prepare_sft_dataset(train_dataset, config, self.actor_alloc)
         self.actor = self._create_actor(config.actor)
 
         if is_single_controller() and isinstance(train_dataset, RDataset):
