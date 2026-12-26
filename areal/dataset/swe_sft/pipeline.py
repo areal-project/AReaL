@@ -11,6 +11,10 @@ import uuid
 
 from datasets import Dataset
 
+from areal.dataset.tokenization import (
+    patch_chat_template_for_training,
+    require_generation_tracking,
+)
 from areal.utils import logging
 
 from .messages import (
@@ -22,8 +26,6 @@ from .messages import (
 from .tokenization import (
     DATASET_NUM_PROC,
     _dump_samples,
-    _patch_chat_template_for_training,
-    _require_generation_tracking,
     _TokenizeAndMask,
 )
 
@@ -569,8 +571,8 @@ def _tokenize_samples(
         remove_cols.append("error_indices")
 
     dataset = Dataset.from_dict(data)
-    _patch_chat_template_for_training(tokenizer)
-    _require_generation_tracking(tokenizer)
+    patch_chat_template_for_training(tokenizer)
+    require_generation_tracking(tokenizer)
 
     # Dump samples for inspection before the heavy map() pass.
     if dump_dir and dump_n_samples != 0:
@@ -830,7 +832,7 @@ def get_swe_sft_dataset(
         # Cache identity must describe the effective template used by
         # preprocessing, not the unpatched tokenizer state held by the caller.
         # The patch is idempotent, so _tokenize_samples can safely call it again.
-        _patch_chat_template_for_training(tokenizer)
+        patch_chat_template_for_training(tokenizer)
         cache_meta = _build_cache_metadata(path, tokenizer, process_kwargs)
         cache_key = _json_digest(cache_meta)
         entry_dir = _cache_entry_path(cache_dir, cache_key)
