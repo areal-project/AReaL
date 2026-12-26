@@ -386,3 +386,29 @@ class TestUpdateWeightsVersionOrdering:
 
         # A failed version broadcast must not leave inference paused forever.
         controller.rollout.continue_generation.assert_called_once_with()
+
+    def test_failed_weight_update_is_not_published(self):
+        controller = self._controller()
+        controller._weight_update_ctrl.update_weights.return_value = MagicMock(
+            status="error", duration_ms=1.0, error="NCCL timeout"
+        )
+        meta = MagicMock(version=7)
+
+        with pytest.raises(RuntimeError, match="NCCL timeout"):
+            controller.update_weights(meta)
+
+        # Inference still serves the old weights, so the version must not move.
+        controller.rollout.set_version.assert_not_called()
+        controller.rollout.continue_generation.assert_called_once_with()
+
+    def test_generation_resumes_if_weight_update_request_fails(self):
+        controller = self._controller()
+        weights = controller._weight_update_ctrl
+        weights.update_weights.side_effect = httpx.ConnectError("gateway down")
+        meta = MagicMock(version=7)
+
+        with pytest.raises(httpx.ConnectError):
+            controller.update_weights(meta)
+
+        controller.rollout.set_version.assert_not_called()
+        controller.rollout.continue_generation.assert_called_once_with()
