@@ -351,9 +351,10 @@ Use the following options independently or together. Monitor peak memory and
 steady-state speed with the same data order.
 
 - `AREAL_LING_KDA_PRUNE: "1"` limits two autotuners to six configurations each on SM103
-  with FLA 0.4.2. The reduced search only applies to the measured varlen BF16 layout (8
-  local heads, K=V=128, BT=64). Other shapes use the original tuner. The WY search
-  avoids the configurations flagged in
+  with FLA 0.4.2. The reduced search applies to varlen BF16 inputs with 8 or 16 local
+  heads, K=V=128 and BT=64. The cache key includes the local head count so TP4 and TP8
+  tune independently. Other shapes use the original tuner. The WY search avoids the
+  configurations flagged in
   [FLA #1109](https://github.com/fla-org/flash-linear-attention/pull/1109).
 - `AREAL_LING_KDA_REPLAY: "1"` lets FLA reuse intermediates during TE's FP8 activation
   replay under full, uniform, single-layer checkpointing. The initial forward still

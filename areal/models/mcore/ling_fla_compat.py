@@ -113,6 +113,9 @@ class _PackedSearch:
         tuner = copy.copy(kernel.fn)
         if tuner.keys != ["BT", "TRANSPOSE_STATE"]:
             raise RuntimeError("Unsupported FLA tuning key")
+        # Local head count changes the launch grid. Keep tuning decisions
+        # separate for TP4 and TP8 without changing FLA's original tuner.
+        tuner.keys = [*tuner.keys, "H"]
         tuner.configs = [
             c
             for c in tuner.configs
@@ -126,7 +129,7 @@ class _PackedSearch:
     def __getitem__(self, grid: Any) -> Any:
         def run(*args: Any, **kw: Any) -> Any:
             if (
-                kw.get("H") == 8
+                kw.get("H") in (8, 16)
                 and kw.get("K") == kw.get("V") == 128
                 and kw.get("BT") == 64
                 and kw.get("TRANSPOSE_STATE") is False
