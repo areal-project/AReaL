@@ -1158,13 +1158,21 @@ class GatewayTrainController:
         assert meta.version is not None and meta.version > 0, (
             f"meta.version must be a positive integer, got {meta.version}"
         )
-        result = self._weight_update_ctrl.update_weights(version=meta.version)
-        # Publish the version before resuming generation. Requests unblocked by
-        # continue_generation() are served by the new weights, so they must be
-        # stamped with the new version; otherwise every segment resumed during
-        # the version broadcast is recorded as pre-update policy and downstream
-        # importance ratios pick the wrong behavior policy for it.
         try:
+            result = self._weight_update_ctrl.update_weights(version=meta.version)
+            # The gateway reports transfer failures in the response body rather
+            # than with an HTTP error. Do not publish a version whose weights
+            # never reached the inference workers.
+            if result.status != "ok":
+                raise RuntimeError(
+                    f"Weight update v{meta.version} failed: {result.error}"
+                )
+            # Publish the version before resuming generation. Requests unblocked
+            # by continue_generation() are served by the new weights, so they
+            # must be stamped with the new version; otherwise every segment
+            # resumed during the version broadcast is recorded as pre-update
+            # policy and downstream importance ratios pick the wrong behavior
+            # policy for it.
             self.rollout.set_version(meta.version)
         finally:
             self.rollout.continue_generation()
