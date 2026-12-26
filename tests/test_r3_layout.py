@@ -203,3 +203,42 @@ def test_prepare_native_replay_slabs_no_local_routers_noops(local_moe_indices):
 
     assert not slabs.skip_replay
     assert slabs.slabs == []
+
+
+@pytest.mark.parametrize("rank", [0, 1])
+def test_fixed_model_thd_replay_keeps_routes_with_their_tokens(monkeypatch, rank):
+    from megatron.core import parallel_state as mpu
+
+    from areal.api.cli_args import MicroBatchSpec
+    from areal.engine.core.model import SequencePackingMode
+    from areal.engine.megatron_utils.packed_context_parallel import (
+        prepare_microbatches_for_sequence_layout,
+    )
+    from areal.utils.data import MicroBatchList
+
+    monkeypatch.setattr(mpu, "get_context_parallel_world_size", lambda: 2)
+    monkeypatch.setattr(mpu, "get_context_parallel_rank", lambda: rank)
+    row = dict(
+        cu_seqlens=torch.tensor([0, 5, 8], dtype=torch.int32),
+        max_seqlen=5,
+        input_ids=torch.arange(1, 9),
+    )
+    batches = MicroBatchList(
+        data={}, mb_spec=MicroBatchSpec(max_tokens_per_mb=24), mbs=[row], group_lens=[8]
+    )
+    prepare_microbatches_for_sequence_layout(
+        batches, SequencePackingMode.MODEL_THD, pad_to_maximum=True, seq_align_to=4
+    )
+    item = next(iter(batches))
+    assert item.padded_mb["cu_seqlens"].tolist() == [0, 12, 24]
+    routes = torch.tensor([[1, 2, 3, 4, 5], [6, 7, 8, 0, 0]]).view(2, 5, 1, 1)
+    result = prepare_native_replay_slabs(
+        routes, torch.tensor([True, True]), item, [0], sequence_parallel=False
+    )
+    # CP takes the outer quarters on rank 0 and inner quarters on rank 1.
+    expected = (
+        [1, 2, 3, 5, 5, 5, 6, 7, 8, 8, 8, 8]
+        if rank == 0
+        else [4, 5, 5, 5, 5, 5, 8, 8, 8, 8, 8, 8]
+    )
+    assert result.slabs[0].flatten().tolist() == expected

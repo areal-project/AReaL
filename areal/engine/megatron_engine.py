@@ -6,7 +6,6 @@ import dataclasses
 import functools
 import gc
 import json
-import math
 import os
 import re
 import struct
@@ -94,6 +93,7 @@ from areal.engine.megatron_utils.gpu_staged_optimizer import (
     GPUStagedAdamWConfig,
     get_megatron_optimizer_with_gpu_staged_adamw,
 )
+from areal.engine.megatron_utils.layout import packed_token_budget
 from areal.engine.megatron_utils.loss import (
     compute_global_token_count,
     scale_named_loss_for_native,
@@ -175,10 +175,7 @@ from areal.models.tree_attn.module import (
 )
 from areal.models.tree_attn.tree import build_packed_tree_batch
 from areal.utils import logging, name_resolve, names, perf_tracer, stats_tracker
-from areal.utils.constants import (
-    DEFAULT_VECTORIZED_ALIGNMENT_BYTES,
-    DIST_GROUP_DEFAULT_TIMEOUT,
-)
+from areal.utils.constants import DIST_GROUP_DEFAULT_TIMEOUT
 from areal.utils.data import (
     TRANSPORT_DUMMY_KEY,
     MicroBatchItem,
@@ -4111,12 +4108,19 @@ class MegatronEngine(TrainEngine):
         # Account for the per-sequence padding required by context/sequence
         # parallelism while allocating micro-batches. Otherwise a group that is
         # within max_tokens_per_mb before alignment can exceed it in the forward.
-        align_to_multiple_of = tp_size * cp_size * 2 if cp_size > 1 else tp_size
-        align_to_multiple_of = (
-            math.lcm(align_to_multiple_of, DEFAULT_VECTORIZED_ALIGNMENT_BYTES)
-            if self.enable_fp8
-            else align_to_multiple_of
+        budget, align_to_multiple_of, pack_align_to = packed_token_budget(
+            mb_spec.max_tokens_per_mb,
+            tp_size,
+            cp_size,
+            fp8=self.fp8_config if self.enable_fp8 else None,
+            padded=self.sequence_packing_mode == SequencePackingMode.PADDED,
         )
+        if budget != mb_spec.max_tokens_per_mb:
+            if self.config.pad_to_maximum:
+                raise ValueError(
+                    f"pad_to_maximum requires max_tokens_per_mb to be a multiple of {pack_align_to}"
+                )
+            mb_spec = MicroBatchSpec.new(mb_spec, max_tokens_per_mb=budget)
         mb_list = split_padded_tensor_dict_into_mb_list(
             input_,
             mb_spec,
@@ -4137,6 +4141,7 @@ class MegatronEngine(TrainEngine):
             sequence_packing_mode=self.sequence_packing_mode,
             pad_to_maximum=self.config.pad_to_maximum,
             seq_align_to=align_to_multiple_of,
+            pack_align_to=pack_align_to,
         )
         self.logger.info(
             f"#microbatch: {len(mb_list.group_lens)}, microbatch #tokens: {mb_list.group_lens}, "

@@ -517,3 +517,61 @@ def test_skeleton_tensor_leaves_follow_depth_first_order():
     assert [leaf.shape for leaf in leaves] == [(1,), (2,), (3,)]
     assert [leaf.dtype for leaf in leaves] == [torch.long, torch.float32, torch.long]
     assert [leaf.numel for leaf in leaves] == [1, 2, 3]
+
+
+@pytest.mark.parametrize(
+    ("batch_align_to", "fixed", "expected"),
+    [(682, False, 4774), (818, False, 4908), (292, False, 4380), (818, True, 8192)],
+)
+def test_archon_dynamic_page_padding(batch_align_to, fixed, expected):
+    # Archon supplies its own BF16 page alignment for hidden sizes 1536, 2560, 3584.
+    row = dict(
+        cu_seqlens=torch.tensor([0, 4096], dtype=torch.int32),
+        max_seqlen=4096,
+        input_ids=torch.arange(4096),
+    )
+    batches = MicroBatchList(
+        data={},
+        mb_spec=MicroBatchSpec(max_tokens_per_mb=8192),
+        mbs=[row],
+        group_lens=[4096],
+    )
+    result = pad_mb_list(batches, batch_align_to=batch_align_to, pad_to_maximum=fixed)
+    assert result.padded_to_lengths == [expected]
+    assert result.padded_mbs[0]["input_ids"].numel() == expected
+    assert result.padded_mbs[0]["cu_seqlens"].tolist() == [0, 4096, expected]
+
+
+@pytest.mark.parametrize(
+    ("seq", "pack"), [(None, 256), (32, 0), (32, -32), (32, 48), (0, 256)]
+)
+def test_invalid_pack_alignment(seq, pack):
+    row = dict(cu_seqlens=torch.tensor([0, 32]), max_seqlen=32)
+    with pytest.raises(ValueError, match="pack_align_to"):
+        data_module.pad_packed_tensor_dict(
+            row, None, seq_align_to=seq, pack_align_to=pack
+        )
+
+
+def test_pack_alignment_with_fixed_target():
+    row = dict(cu_seqlens=torch.tensor([0, 512]), max_seqlen=512)
+    mb, *_ = data_module.pad_packed_tensor_dict(
+        row, 768, seq_align_to=32, pack_align_to=512
+    )
+    assert mb["cu_seqlens"].tolist() == [0, 512, 1024]
+
+
+@pytest.mark.parametrize(
+    ("lengths", "alignment", "pack", "max_len"),
+    [([64] * 33, 32, 2048, 128), ([208, 208, 15008], 16, 1024, 15008)],
+)
+def test_pack_alignment_fills_short_rows(lengths, alignment, pack, max_len):
+    row = dict(
+        cu_seqlens=torch.tensor([0, *lengths]).cumsum(0), max_seqlen=max(lengths)
+    )
+    mb, *_ = data_module.pad_packed_tensor_dict(
+        row, None, seq_align_to=alignment, pack_align_to=pack
+    )
+    assert mb["max_seqlen"] == max_len
+    assert mb["cu_seqlens"][-1] == ((sum(lengths) + pack - 1) // pack) * pack
+    assert (mb["cu_seqlens"].diff() >= torch.tensor(lengths)).all()

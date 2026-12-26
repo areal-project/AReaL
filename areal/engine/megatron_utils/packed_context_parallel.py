@@ -12,6 +12,7 @@ from megatron.core.transformer.multi_token_prediction import roll_tensor
 
 from areal.engine.core.model import SequencePackingMode
 from areal.utils.data import (
+    DEFAULT_MAX_TOKENS_PER_MB,
     MicroBatchItem,
     MicroBatchList,
     align_mb_list_sequences,
@@ -25,26 +26,42 @@ def prepare_microbatches_for_sequence_layout(
     sequence_packing_mode: SequencePackingMode,
     pad_to_maximum: bool,
     seq_align_to: int,
+    pack_align_to: int | None = None,
 ) -> MicroBatchList:
-    """Apply padding that remains inert in the model's input layout.
-
-    Wrapper-owned THD consumes trailing packed-token padding as a segment.
-    BSHD and model-owned THD reconstruct every segment as a batch row, so their
-    default path aligns only real sequences. ``pad_to_maximum`` keeps its
-    explicit legacy packed-axis behavior until it has a BSHD-native contract.
-    """
-    if sequence_packing_mode == SequencePackingMode.WRAPPER_THD or pad_to_maximum:
+    """Only wrapper-owned THD can consume a synthetic padding segment."""
+    if sequence_packing_mode == SequencePackingMode.WRAPPER_THD:
         return pad_mb_list(
             mb_list,
             pad_value=0.0,
             pad_to_maximum=pad_to_maximum,
+            pack_align_to=pack_align_to,
             seq_align_to=seq_align_to,
         )
-    return align_mb_list_sequences(
-        mb_list,
-        pad_value=0.0,
-        seq_align_to=seq_align_to,
+    limit = mb_list.mb_spec.max_tokens_per_mb if pad_to_maximum else None
+    if limit == DEFAULT_MAX_TOKENS_PER_MB:
+        limit = None
+    if limit is not None and sequence_packing_mode == SequencePackingMode.MODEL_THD:
+        # Fill the fixed budget across real rows using the same water-filling
+        # rule as dynamic packs. The allocator already bounds the aligned sum.
+        if limit <= 0 or limit % (pack_align_to or seq_align_to):
+            raise ValueError(
+                "Fixed THD budget must satisfy pack and sequence alignment"
+            )
+        pack_align_to = limit
+
+    aligned = align_mb_list_sequences(
+        mb_list, seq_align_to=seq_align_to, pack_align_to=pack_align_to
     )
+    if limit is not None and sequence_packing_mode == SequencePackingMode.PADDED:
+        # The dense forward allocates B x S. Widen the reconstruction mask
+        # without introducing synthetic tokens into the packed loss or routing.
+        for mb in aligned.padded_mbs:
+            rows = mb["cu_seqlens"].numel() - 1
+            width = limit // (rows * seq_align_to) * seq_align_to
+            if width < mb["max_seqlen"]:
+                raise ValueError("Padded batch exceeds max_tokens_per_mb")
+            mb["max_seqlen"] = width
+    return aligned
 
 
 def _unwrap_language_model(model: torch.nn.Module) -> torch.nn.Module:
