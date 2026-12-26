@@ -37,6 +37,7 @@ from areal.trainer.ppo.loss import ActorLoss
 from areal.trainer.ppo.loss_functions import mopd_loss, reference_kl_loss
 from areal.trainer.ppo.loss_functions import policy_loss as policy_token_loss
 from areal.trainer.ppo.loss_reduction import (
+    PG_TOKEN_WEIGHTS,
     PreparedLossStep,
     prepare_policy_gradient_batch,
 )
@@ -97,6 +98,7 @@ def _group_training_metrics(
     logical_group_sizes: list[int] | None = None,
     loss_aggregation: LossAggregationMode = "token_mean",
     *,
+    token_weights: torch.Tensor | None = None,
     turn_ids: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     batch_size = loss_mask.shape[0]
@@ -115,7 +117,11 @@ def _group_training_metrics(
     ends = sizes.cumsum(0)
     starts = ends - sizes
     token_counts = loss_mask.reshape(batch_size, -1).sum(1, dtype=torch.float32)
-    if loss_aggregation == "turn_mean":
+    if loss_aggregation == "traj_mean":
+        if token_weights is None or token_weights.shape != loss_mask.shape:
+            raise ValueError("Trajectory metrics require prepared token weights.")
+        unit_counts = token_weights.sum(-1)
+    elif loss_aggregation == "turn_mean":
         if turn_ids is None:
             raise ValueError("turn_mean requires token-aligned rollout turn_ids")
         unit_counts = turn_start_mask(loss_mask, align_turn_ids(turn_ids)).sum(
@@ -524,6 +530,12 @@ class PPOActor:
             raise ValueError(
                 "Distillation is only supported with loss_aggregation='token_mean'."
             )
+        if self.config.loss_aggregation == "traj_mean":
+            prepared_loss = prepare_policy_gradient_batch(
+                data,
+                mode="traj_mean",
+                trajectory_sizes=meta.rollout_row_counts if meta is not None else None,
+            )
         attn_mask = data["attention_mask"]
         loss_mask = data["loss_mask"]
         reward_score = data["rewards"]
@@ -567,6 +579,7 @@ class PPOActor:
                 and self.config.loss_aggregation == "turn_mean"
                 and "turn_ids" not in data
                 else self.config.loss_aggregation,
+                token_weights=data.get(PG_TOKEN_WEIGHTS),
                 turn_ids=data.get("turn_ids"),
             )
             global_denominators["n_groups"] = group_metrics[0]
@@ -704,7 +717,7 @@ class PPOActor:
                 data,
                 group_sizes=meta.traj_group_sizes if meta is not None else None,
             )
-        else:
+        elif self.config.loss_aggregation != "traj_mean":
             prepared_loss = prepare_policy_gradient_batch(
                 data,
                 mode=self.config.loss_aggregation,

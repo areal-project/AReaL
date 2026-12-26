@@ -2370,6 +2370,9 @@ class PPOActorConfig(TrainEngineConfig):
             "help": "Policy-gradient loss reduction. "
             "'token_mean': average over valid tokens. "
             "'seq_mean': average per-response token means. "
+            "'traj_mean': average per-logical-rollout token means using "
+            "RolloutGroup row counts; unannotated rows are separate rollouts. "
+            "Preserves the response-level schedule; rollouts may span steps. "
             "'prompt_mean': average per-prompt-group token means while preserving "
             "the response-level optimizer schedule; groups may span steps. "
             "'turn_mean': average token means over supported turns. "
@@ -2379,6 +2382,7 @@ class PPOActorConfig(TrainEngineConfig):
             "choices": [
                 "token_mean",
                 "seq_mean",
+                "traj_mean",
                 "prompt_mean",
                 "constant",
                 "turn_mean",
@@ -2685,14 +2689,17 @@ class PPOActorConfig(TrainEngineConfig):
         if self.loss_aggregation not in (
             "token_mean",
             "seq_mean",
+            "traj_mean",
             "turn_mean",
             "prompt_mean",
             "constant",
         ):
             raise ValueError(
                 "loss_aggregation must be 'token_mean', 'seq_mean', "
-                f"'turn_mean', 'prompt_mean', or 'constant', got {self.loss_aggregation!r}."
+                f"'traj_mean', 'turn_mean', 'prompt_mean', or 'constant', got {self.loss_aggregation!r}."
             )
+        if self.losses and self.loss_aggregation == "traj_mean":
+            raise ValueError("traj_mean does not yet support named actor losses.")
         effective_reductions = (
             {
                 spec.reduction or self.loss_aggregation
