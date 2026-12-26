@@ -58,6 +58,7 @@ def create_dataloader(
             dataset = dataset.streams
 
     remote_dataset = is_remote_dataset(dataset)
+    shuffle = dataset_config.shuffle
     if remote_dataset and isinstance(dataset_config, ValidDatasetConfig):
         sampler_cls = _PrefetchAwareEvalSampler
     elif remote_dataset:
@@ -66,6 +67,9 @@ def create_dataloader(
         sampler_cls = EvalDistributedSampler
     elif isinstance(dataset, PackIndexDataset):
         sampler_cls = _PackIndexSampler
+        # Shuffled windows already permuted trajectories before packing.
+        if dataset.epoch_steps:
+            shuffle = False
     else:
         sampler_cls = DistributedSampler
 
@@ -76,7 +80,7 @@ def create_dataloader(
             dataset,
             world_size,
             rank,
-            shuffle=dataset_config.shuffle,
+            shuffle=shuffle,
             drop_last=drop_sampler_last,
         ),
         drop_last=dataset_config.drop_last,
@@ -96,6 +100,9 @@ class _PackIndexSampler(DistributedSampler):
     def set_epoch(self, epoch: int) -> None:
         super().set_epoch(epoch)
         self.dataset.set_epoch(epoch)
+        if self.dataset.epoch_steps:
+            self.total_size = len(self.dataset)
+            self.num_samples = self.total_size // self.num_replicas
 
 
 class EvalDistributedSampler(DistributedSampler):

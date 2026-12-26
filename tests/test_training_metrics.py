@@ -12,6 +12,7 @@ import torch.multiprocessing as mp
 from torch import nn
 from torch.utils.checkpoint import checkpoint
 
+from areal.api import FinetuneSpec
 from areal.utils.flops import get_flops_estimator, register_flops_estimator
 from areal.utils.moe_metrics import MoEMetrics, normalize_expert_loads
 from areal.utils.training_metrics import TrainingMetrics
@@ -425,9 +426,7 @@ def test_stats_logger_logs_expert_table_without_expert_scalar_series(monkeypatch
     )
     monkeypatch.setattr(stats_logger.swanlab, "log", lambda *args, **kwargs: None)
     logger = stats_logger.StatsLogger.__new__(stats_logger.StatsLogger)
-    logger.ft_spec = SimpleNamespace(
-        total_train_epochs=1, steps_per_epoch=1, total_train_steps=1
-    )
+    logger.ft_spec = FinetuneSpec(1, 1, 1)
     logger._last_commit_step = -1
     tensorboard_logged = []
     logger.summary_writer = SimpleNamespace(
@@ -532,9 +531,7 @@ def test_stats_logger_large_expert_table_serializes_every_layer(monkeypatch):
     )
     monkeypatch.setattr(stats_logger.swanlab, "log", lambda *args, **kwargs: None)
     logger = stats_logger.StatsLogger.__new__(stats_logger.StatsLogger)
-    logger.ft_spec = SimpleNamespace(
-        total_train_epochs=1, steps_per_epoch=1, total_train_steps=1
-    )
+    logger.ft_spec = FinetuneSpec(1, 1, 1)
     logger._last_commit_step = -1
     logger.summary_writer = None
     logger.print_stats = lambda data: None
@@ -566,9 +563,7 @@ def test_stats_logger_finalizes_each_row_before_next_training_step(
     monkeypatch.setattr(stats_logger.wandb, "log", log)
     monkeypatch.setattr(stats_logger.swanlab, "log", lambda *args, **kwargs: None)
     logger = stats_logger.StatsLogger.__new__(stats_logger.StatsLogger)
-    logger.ft_spec = SimpleNamespace(
-        total_train_epochs=1, steps_per_epoch=10, total_train_steps=10
-    )
+    logger.ft_spec = FinetuneSpec(1, 10, 1)
     logger._last_commit_step = last_commit_step
     logger.summary_writer = None
     logger.print_stats = lambda _data: None

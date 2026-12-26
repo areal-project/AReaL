@@ -309,7 +309,7 @@ class RecoverHandler:
         self._ensure_recover_supported(engine)
         # currently only support recover on one engine
         if not self.freq_ctl.check(
-            epochs=int(step_info.epoch_step == self.ft_spec.steps_per_epoch - 1),
+            epochs=int(step_info.epoch_step == step_info.steps_per_epoch - 1),
             steps=1,
         ):
             return

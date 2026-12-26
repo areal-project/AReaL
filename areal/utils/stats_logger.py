@@ -143,7 +143,7 @@ class StatsLogger:
             return
         logger.info(
             f"Epoch {epoch + 1}/{self.ft_spec.total_train_epochs} "
-            f"Step {step + 1}/{self.ft_spec.steps_per_epoch} "
+            f"Step {step + 1}/{self.ft_spec.steps_in_epoch(epoch)} "
             f"Train step {global_step + 1}/{self.ft_spec.total_train_steps} done."
         )
         if isinstance(data, dict):

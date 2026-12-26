@@ -141,7 +141,7 @@ class Saver:
             and self.config.freq_secs is None
         ):
             return
-        if not self._should_save(step, global_step):
+        if not self._should_save(epoch, step, global_step):
             return
         path = Saver.get_model_save_path(
             self.config.experiment_name,
@@ -180,13 +180,13 @@ class Saver:
             )
             engine.save(meta)
 
-    def _should_save(self, step: int, global_step: int) -> bool:
+    def _should_save(self, epoch: int, step: int, global_step: int) -> bool:
         if self._last_freq_check is not None:
             last_global_step, should_save = self._last_freq_check
             if last_global_step == global_step:
                 return should_save
         should_save = self.freq_ctl.check(
-            epochs=int(step == self.ft_spec.steps_per_epoch - 1), steps=1
+            epochs=int(step == self.ft_spec.steps_in_epoch(epoch) - 1), steps=1
         )
         self._last_freq_check = (global_step, should_save)
         return should_save

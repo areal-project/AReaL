@@ -110,8 +110,8 @@ def _prepare_train_dataset(
     budget = config.actor.mb_spec.max_tokens_per_mb
     if allocation.backend != "megatron" or not budget:
         raise ValueError("Packed SFT requires Megatron and max_tokens_per_mb")
-    if window is not None and (data.shuffle or data.num_workers):
-        raise ValueError("Windowed packing requires shuffle=false and num_workers=0")
+    if window is not None and data.num_workers:
+        raise ValueError("Windowed packing requires num_workers=0")
     # Single controllers load a global batch with sampler world size one.
     # Validate against attention DP before launching workers.
     parallel = allocation.parallel
@@ -126,6 +126,9 @@ def _prepare_train_dataset(
         batches_per_epoch=steps,
         fixed_pack_token_budget=fixed_budget,
         seed=config.seed,
+        shuffle_epochs=config.total_train_epochs
+        if window is not None and data.shuffle
+        else None,
     )
     return index, files
 
@@ -216,8 +219,9 @@ class SFTTrainer:
             supervised_lm_head=supervised_lm_head,
             expert_placement_csv=placement_csv_text,
             is_sft=True,
+            epoch_steps=train_dataset.epoch_steps if packed_files else (),
         )
-
+        self.ft_spec = ft_spec
         self.actor.initialize(addr=None, ft_spec=ft_spec, role="actor")
 
         self.valid_dataloader: StatefulDataLoader | None = None
@@ -265,11 +269,6 @@ class SFTTrainer:
             else 0
         )
 
-        total_epochs = config.total_train_epochs
-        steps_per_epoch = len(self.train_dataloader)
-        max_steps = total_epochs * steps_per_epoch
-
-        global_step = 0
         _restore_sampler_epoch_for_recovery(
             self.train_dataloader,
             self.recover_info,
@@ -281,14 +280,21 @@ class SFTTrainer:
                 epoch_step=-1,
                 global_step=-1,
             )
-        for global_step in range(start_step, max_steps):
+        epoch = 0
+        epoch_start = 0
+        epoch_end = self.ft_spec.steps_in_epoch(0)
+        for global_step in range(start_step, self.ft_spec.total_train_steps):
             if (
                 config.total_train_steps is not None
                 and global_step >= config.total_train_steps
             ):
                 break
-            epoch = global_step // steps_per_epoch
-            step = global_step % steps_per_epoch
+            # Resume may skip several complete epochs with different lengths.
+            while global_step >= epoch_end:
+                epoch += 1
+                epoch_start = epoch_end
+                epoch_end += self.ft_spec.steps_in_epoch(epoch)
+            step = global_step - epoch_start
 
             with (
                 stats_tracker.record_timing("load_bcast"),

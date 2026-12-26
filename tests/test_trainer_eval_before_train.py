@@ -7,6 +7,7 @@ from unittest.mock import Mock
 import pytest
 import torch
 
+from areal.api import FinetuneSpec
 from areal.api.cli_args import InferenceEngineConfig
 from areal.trainer import dpo_trainer, rl_trainer, rw_trainer, sft_trainer
 from areal.trainer.dpo_trainer import DPOTrainer
@@ -144,6 +145,7 @@ def _build_supervised_trainer(
         SimpleNamespace(last_step_info=_FakeLastStepInfo()) if recovered else None
     )
     trainer.train_dataloader = _FakeDataLoader([[{}], [{}]] if recovered else [[{}]])
+    trainer.ft_spec = FinetuneSpec(1, len(trainer.train_dataloader), 1)
     trainer.saver = _FakeSaver()
     trainer.actor = _FailingUpdateActor(update_method, events)
     trainer._load_bcast_from = lambda data_generator: next(data_generator)
@@ -240,6 +242,40 @@ def test_supervised_trainers_order_initial_eval_around_recovery(
             "epoch_step": -1,
             "global_step": -1,
         }
+
+
+@pytest.mark.parametrize("start", [0, 3, 4, 5, 7])
+def test_sft_preserves_variable_epoch_boundaries_on_resume(monkeypatch, start):
+    _disable_timing_contexts(monkeypatch, sft_trainer)
+    monkeypatch.setattr(sft_trainer, "is_single_controller", lambda: False)
+    trainer = _build_supervised_trainer(SFTTrainer, "train_lm", [])
+    trainer.config.total_train_epochs = 3
+    trainer.ft_spec = FinetuneSpec(3, 12, 4, epoch_steps=(3, 2, 3))
+    if start:
+        trainer.recover_info = SimpleNamespace(
+            last_step_info=Mock(
+                next=Mock(return_value=SimpleNamespace(global_step=start))
+            )
+        )
+    trainer.actor = Mock()
+    trainer._evaluate_before_train = lambda: False
+    trainer._save_hf = Mock()
+    trainer._save_recover_checkpoint = Mock()
+    trainer._evaluate = Mock()
+    trainer._save_perf_tracer = Mock()
+    trainer.train()
+    expected = [(e, s) for e, size in enumerate((3, 2, 3)) for s in range(size)]
+    for handler in (
+        trainer._save_hf,
+        trainer._save_recover_checkpoint,
+        trainer._evaluate,
+    ):
+        assert [call.kwargs for call in handler.call_args_list] == [
+            dict(epoch=epoch, epoch_step=step, global_step=i)
+            for i, (epoch, step) in enumerate(expected)
+            if i >= start
+        ]
+    assert trainer.actor.step_lr_scheduler.call_count == len(expected) - start
 
 
 @pytest.mark.parametrize("recovered", [False, True], ids=["fresh", "recovered"])
@@ -522,11 +558,7 @@ def test_ppo_consumes_initial_eval_without_complete_evaluation_inputs():
 def test_initial_eval_stats_use_step_zero_before_first_update(monkeypatch):
     """Baseline and first-update metrics should occupy distinct log steps."""
     stats_logger = StatsLogger.__new__(StatsLogger)
-    stats_logger.ft_spec = SimpleNamespace(
-        total_train_epochs=1,
-        steps_per_epoch=1,
-        total_train_steps=1,
-    )
+    stats_logger.ft_spec = FinetuneSpec(1, 1, 1)
     stats_logger._last_commit_step = -1
     stats_logger._trackio_enabled = False
     stats_logger.summary_writer = None

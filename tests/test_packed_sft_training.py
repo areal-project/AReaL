@@ -2,20 +2,27 @@
 from types import SimpleNamespace
 from unittest.mock import Mock
 
+import numpy as np
 import pytest
 import torch
 from datasets import Dataset
 
+from areal.api import FinetuneSpec
+from areal.api.alloc_mode import ModelAllocation
 from areal.api.cli_args import MicroBatchSpec, TrainDatasetConfig
 from areal.dataset.packed_sft import (
     PackedSFTReader,
     PackIndexDataset,
+    PackSchedule,
     packed_sft_microbatches,
     plan_packs,
 )
 from areal.infra.controller.train_controller import _dispatch_tensors, _item_weight
 from areal.infra.rpc.rtensor import RTensor, TensorShardInfo
-from areal.trainer.sft_trainer import _restore_sampler_epoch_for_recovery
+from areal.trainer.sft_trainer import (
+    _prepare_train_dataset,
+    _restore_sampler_epoch_for_recovery,
+)
 from areal.utils.data import (
     align_mb_list_sequences,
     collate_samples_to_list,
@@ -218,6 +225,122 @@ def test_no_silent_truncation():
         plan_packs([3, 17], 16, 4, 1)
     with pytest.raises(ValueError):
         plan_packs([3], 16, 4, 2)
+
+
+@pytest.mark.parametrize("fixed", [False, True])
+def test_shuffle_before_window_packing_replays_unequal_epochs(tmp_path, fixed):
+    # Four-row windows naturally produce 9, 8, 9, 8 packs across the four seeds.
+    lengths = [8, 7, 6, 5, 5, 4, 3, 2, 2, 2, 2, 2, 1]
+    Dataset.from_dict(
+        dict(input_ids=[[i] * (16 * n) for i, n in enumerate(lengths)])
+    ).save_to_disk(str(tmp_path))
+    options = dict(pack_window_size=4)
+    if fixed:
+        options["fixed_pack_token_budget"] = 128
+    config = TrainDatasetConfig(
+        batch_size=4, shuffle=True, num_workers=0, dataset_kwargs=options
+    )
+    run = SimpleNamespace(
+        train_dataset=config,
+        actor=SimpleNamespace(mb_spec=MicroBatchSpec(max_tokens_per_mb=128)),
+        seed=0,
+        total_train_epochs=4,
+    )
+
+    def loader(rank=0, replicas=1):
+        from datasets import load_from_disk
+
+        index, _ = _prepare_train_dataset(
+            load_from_disk(str(tmp_path)), run, ModelAllocation.from_str("megatron:d2")
+        )
+        assert index.epoch_steps == (3, 2, 3, 2)
+        return create_dataloader(
+            index, rank, replicas, config, collate_fn=collate_samples_to_list
+        )
+
+    def pack_ids(batch):
+        return [item["sft_pack_indices"].flatten().tolist() for item in batch]
+
+    dl = loader()
+    stream = cycle_dataloader(dl)
+    reference = []
+    checkpoints = []
+    for epoch, count in enumerate(dl.dataset.epoch_steps):
+        rows = []
+        for step in range(count):
+            batch = pack_ids(next(stream))
+            assert len(batch) == 4 and len(dl) == count
+            assert all(pack and sum(lengths[i] for i in pack) <= 8 for pack in batch)
+            rows.extend(sum(batch, []))
+            reference.append(batch)
+            if step == 0 or step == count - 1:
+                checkpoints.append((len(reference), epoch, dl.state_dict()))
+        order = np.random.RandomState(epoch).permutation(len(rows))
+        assert sorted(rows) == list(range(len(lengths)))
+        for start in range(0, len(rows), 4):
+            assert sorted(rows[start : start + 4]) == sorted(order[start : start + 4])
+    for start, epoch, state in checkpoints:
+        restored = loader()
+        restored.load_state_dict(state)
+        _restore_sampler_epoch_for_recovery(
+            restored, SimpleNamespace(last_step_info=SimpleNamespace(epoch=epoch))
+        )
+        resumed = cycle_dataloader(restored)
+        assert [pack_ids(next(resumed)) for _ in reference[start:]] == reference[start:]
+    for rank in range(2):
+        local = cycle_dataloader(loader(rank, 2))
+        for batch in reference:
+            assert pack_ids(next(local)) == batch[rank::2]
+
+
+def test_shuffled_windows_reject_impossible_batch_counts():
+    for steps in (1, 4):
+        with pytest.raises(ValueError, match="without skipping or repeating"):
+            PackSchedule(
+                [5] * 5,
+                8,
+                1,
+                2,
+                window_size=3,
+                batches_per_epoch=steps,
+                shuffle_epochs=2,
+            )
+    with pytest.raises(ValueError, match="without skipping or repeating"):
+        PackSchedule([5] * 5, 8, 1, 2, window_size=3, shuffle_epochs=2)
+    plan = PackSchedule(
+        [2] * 8, 16, 1, 2, window_size=8, batches_per_epoch=3, shuffle_epochs=2
+    )
+    assert plan.epoch_steps == (3, 3)
+    assert len(plan.packs) == 6 and sorted(sum(plan.packs, [])) == list(range(8))
+
+
+def test_epoch_schedule_drives_optimizer_saves_and_evaluation(tmp_path):
+    from areal.api.cli_args import EvaluatorConfig, SaverConfig
+    from areal.infra.rpc.serialization import deserialize_value, serialize_value
+    from areal.utils.evaluator import Evaluator
+    from areal.utils.saver import Saver
+
+    spec = FinetuneSpec(4, 12, 4, is_sft=True, epoch_steps=(3, 2, 3, 2))
+    spec = deserialize_value(serialize_value(spec))
+    assert spec.total_train_steps == 10
+    config = dict(
+        experiment_name="exp", trial_name="trial", fileroot=str(tmp_path), freq_epochs=1
+    )
+    saver = Saver(SaverConfig(**config), spec)
+    evaluator = Evaluator(EvaluatorConfig(**config), spec)
+    saves, evaluations = [], []
+    global_step = 0
+    for epoch in range(4):
+        for step in range(spec.steps_in_epoch(epoch)):
+            if saver._should_save(epoch, step, global_step):
+                saves.append(global_step)
+            evaluator.evaluate(
+                lambda: evaluations.append(global_step), epoch, step, global_step
+            )
+            global_step += 1
+    assert evaluations == saves == [2, 4, 7, 9]
+    with pytest.raises(ValueError, match="one positive"):
+        FinetuneSpec(4, 12, 4, epoch_steps=(3, 2))
 
 
 def test_cp_vision_selects_whole_images_and_backpropagates():

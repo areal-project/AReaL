@@ -6,7 +6,7 @@ import heapq
 import math
 from collections.abc import Callable
 from dataclasses import dataclass
-from functools import lru_cache
+from functools import lru_cache, partial
 from pathlib import Path
 
 import numpy as np
@@ -117,6 +117,42 @@ def _fixed_packs(lengths, window_size, seed, token_budget, alignment, budget):
     return packs
 
 
+def _split_to_count(
+    packs: list[list[int]], lengths: list[int], count: int
+) -> list[list[int]]:
+    """Split the largest eligible packs near their token midpoint in window order."""
+    if count == len(packs):
+        return packs
+    # Key fragments by their starting position so a split stays in its window.
+    fragments = {}
+    heap = []
+
+    def add(start: int, pack: list[int]) -> None:
+        fragments[start] = pack
+        if len(pack) > 1:
+            heapq.heappush(heap, (-sum(lengths[i] for i in pack), start))
+
+    start = 0
+    for pack in packs:
+        add(start, pack)
+        start += len(pack)
+    while len(fragments) < count:
+        negative_size, start = heapq.heappop(heap)
+        total = -negative_size
+        pack = fragments[start]
+        prefix = 0
+        best = total
+        cut = 1
+        for i, row in enumerate(pack[:-1], 1):
+            prefix += lengths[row]
+            gap = abs(2 * prefix - total)
+            if gap < best:
+                best, cut = gap, i
+        add(start, pack[:cut])
+        add(start + cut, pack[cut:])
+    return [fragments[i] for i in sorted(fragments)]
+
+
 def windowed_packs(lengths, budget, alignment, window_size, seed):
     """Continuously shuffle rows per pass and best-fit within each fixed window."""
     if not lengths or min(budget, alignment, window_size, min(lengths)) <= 0:
@@ -152,14 +188,17 @@ class PackSchedule:
         batches_per_epoch: int | None = None,
         fixed_pack_token_budget: int | None = None,
         seed: int = 0,
+        shuffle_epochs: int | None = None,
     ) -> None:
         self._epoch = -1
         self._stream = None
         self._fixed = None
+        self.epoch_steps: tuple[int, ...] = ()
         if (
             window_size is None
             and batches_per_epoch is None
             and fixed_pack_token_budget is None
+            and shuffle_epochs is None
         ):
             self.packs = plan_packs(lengths, budget, alignment, batch_size)
             return
@@ -173,6 +212,42 @@ class PackSchedule:
             raise ValueError(
                 "Windowed packing requires a window and a positive batch count"
             )
+        if shuffle_epochs is not None:
+            if shuffle_epochs < 1:
+                raise ValueError("Shuffled packing requires at least one epoch")
+            sizes = lengths
+            if fixed_pack_token_budget is None:
+                sizes = [math.ceil(n / alignment) * alignment for n in lengths]
+                fixed_pack_token_budget = budget
+            self._plan = partial(
+                _fixed_packs,
+                sizes,
+                window_size,
+                token_budget=fixed_pack_token_budget,
+                alignment=alignment,
+                budget=budget,
+            )
+            self._seed = seed
+            self._batch_size = batch_size
+            self._lengths = lengths
+            # Keep only counts for future epochs. Rebuild membership from
+            # the epoch seed when the sampler advances or resumes.
+            counts = []
+            for epoch in range(shuffle_epochs):
+                packs = self._plan(seed + epoch)
+                steps = batches_per_epoch or math.ceil(len(packs) / batch_size)
+                target = steps * batch_size
+                if not len(packs) <= target <= len(lengths):
+                    raise ValueError(
+                        f"Epoch {epoch} needs {target} packs but can form "
+                        f"{len(packs)} to {len(lengths)} without skipping or repeating rows"
+                    )
+                counts.append(steps)
+                if epoch == 0:
+                    self.packs = _split_to_count(packs, lengths, target)
+                    self._epoch = 0
+            self.epoch_steps = tuple(counts)
+            return
         if fixed_pack_token_budget is not None:
             self._fixed = _fixed_packs(
                 lengths, window_size, seed, fixed_pack_token_budget, alignment, budget
@@ -196,6 +271,15 @@ class PackSchedule:
         if epoch < 0:
             raise ValueError("Epoch must be nonnegative")
         if epoch == self._epoch:
+            return
+        if self.epoch_steps:
+            if epoch >= len(self.epoch_steps):
+                raise ValueError(f"Epoch {epoch} exceeds the shuffled packing schedule")
+            target = self.epoch_steps[epoch] * self._batch_size
+            self.packs = _split_to_count(
+                self._plan(self._seed + epoch), self._lengths, target
+            )
+            self._epoch = epoch
             return
         if self._fixed is not None:
             start = epoch * self._count
@@ -232,6 +316,7 @@ class PackIndexDataset:
         batches_per_epoch: int | None = None,
         fixed_pack_token_budget: int | None = None,
         seed: int = 0,
+        shuffle_epochs: int | None = None,
     ) -> None:
         ds = _open_split(path)
         lengths = pc.list_value_length(ds.data.column("input_ids")).to_pylist()
@@ -245,7 +330,12 @@ class PackIndexDataset:
             batches_per_epoch=batches_per_epoch,
             fixed_pack_token_budget=fixed_pack_token_budget,
             seed=seed,
+            shuffle_epochs=shuffle_epochs,
         )
+
+    @property
+    def epoch_steps(self) -> tuple[int, ...]:
+        return self._schedule.epoch_steps
 
     @property
     def packs(self) -> list[list[int]]:
