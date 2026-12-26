@@ -6,13 +6,16 @@ plus utility functions from the Bridge and Gateway health endpoints.
 
 from __future__ import annotations
 
+import asyncio
 import json
+import types
 from unittest.mock import patch
 
 import pytest
 from fastapi.testclient import TestClient
 
 from areal.v2.agent_service.auth import DEFAULT_ADMIN_API_KEY, admin_headers
+from areal.v2.agent_service.data_proxy import app as data_proxy_app_module
 from areal.v2.agent_service.data_proxy.app import create_data_proxy_app
 from areal.v2.agent_service.data_proxy.config import DataProxyConfig
 from areal.v2.agent_service.gateway.app import create_gateway_app
@@ -279,6 +282,123 @@ class TestWorkerDataProxyIntegration:
                 # No history was kept on the passthrough path.
                 h = await proxy_client.get("/session/s1/history")
                 assert h.json()["history"] == []
+
+
+class _FakeClock:
+    def __init__(self) -> None:
+        self.now = 0.0
+
+    def monotonic(self) -> float:
+        return self.now
+
+
+class TestDataProxyIdleReaper:
+    """The idle reaper awaits a worker close for each stale session; the
+    session table can change while that close is in flight."""
+
+    async def _reap_while(self, during_first_close):
+        """Make two sessions (s1, s2), age both past ``session_timeout`` and run
+        one reaper pass with a slow worker close.  ``during_first_close`` runs
+        while the close of s1 is still pending.  Returns whether the reaper
+        task is still alive after the pass, plus the history of s2 and /health."""
+        worker_app = _make_worker_app(_EchoAgent)
+        worker_transport = httpx.ASGITransport(app=worker_app)
+        proxy_app = create_data_proxy_app(DataProxyConfig(worker_addr="http://worker"))
+        patched_post, patched_send = _worker_patches(worker_transport)
+        proxy_transport = httpx.ASGITransport(app=proxy_app)
+
+        clock = _FakeClock()
+        first_close_started = asyncio.Event()
+        release_first_close = asyncio.Event()
+        next_pass = asyncio.Event()
+        worker_closes = []
+        sleeps = 0
+
+        async def slow_post(self, url, **kwargs):
+            if str(url).startswith("http://worker") and str(url).endswith("/close"):
+                worker_closes.append(str(url))
+                if len(worker_closes) == 1:
+                    first_close_started.set()
+                    await release_first_close.wait()
+            return await patched_post(self, url, **kwargs)
+
+        async def fake_sleep(delay):
+            # First call returns at once (one reaper pass); the next one
+            # parks the reaper so the test can inspect it.
+            nonlocal sleeps
+            sleeps += 1
+            if sleeps > 1:
+                next_pass.set()
+                await asyncio.Event().wait()
+
+        fake_asyncio = types.SimpleNamespace(
+            sleep=fake_sleep, create_task=asyncio.create_task
+        )
+        with (
+            patch.object(httpx.AsyncClient, "post", slow_post),
+            patch.object(httpx.AsyncClient, "send", patched_send),
+            patch.object(data_proxy_app_module, "asyncio", fake_asyncio),
+            patch.object(data_proxy_app_module, "time", clock),
+        ):
+            async with httpx.AsyncClient(
+                transport=proxy_transport, base_url="http://proxy"
+            ) as proxy_client:
+                for key in ("s1", "s2"):
+                    r = await proxy_client.post(
+                        f"/session/{key}/turn",
+                        json={"message": "hi", "run_id": "r1"},
+                    )
+                    assert r.status_code == 200
+
+                clock.now = DataProxyConfig().session_timeout + 100
+                for handler in proxy_app.router.on_startup:
+                    await handler()
+                reaper = proxy_app.state.reaper_task
+                try:
+                    await asyncio.wait_for(first_close_started.wait(), timeout=5)
+                    await during_first_close(proxy_client)
+                    release_first_close.set()
+
+                    parked = asyncio.ensure_future(next_pass.wait())
+                    await asyncio.wait(
+                        {reaper, parked},
+                        timeout=5,
+                        return_when=asyncio.FIRST_COMPLETED,
+                    )
+                    parked.cancel()
+                    alive = not reaper.done()
+                    history = (await proxy_client.get("/session/s2/history")).json()
+                    health = (await proxy_client.get("/health")).json()
+                finally:
+                    reaper.cancel()
+                    await asyncio.gather(reaper, return_exceptions=True)
+        return alive, history["history"], health["active_sessions"]
+
+    @pytest.mark.asyncio
+    async def test_reaper_survives_session_closed_during_reap(self):
+        async def close_s2(client):
+            r = await client.post("/session/s2/close")
+            assert r.status_code == 200
+
+        alive, history, active = await self._reap_while(close_s2)
+        assert alive, "reaper task died after a stale session was closed mid-pass"
+        assert history == []
+        assert active == 0
+
+    @pytest.mark.asyncio
+    async def test_reaper_keeps_session_reactivated_during_reap(self):
+        async def new_turn_on_s2(client):
+            r = await client.post(
+                "/session/s2/turn", json={"message": "again", "run_id": "r2"}
+            )
+            assert r.status_code == 200
+
+        alive, history, active = await self._reap_while(new_turn_on_s2)
+        assert alive
+        # s2 got a new turn before the reaper reached it, so it is no longer
+        # idle and its history must survive.
+        assert any(m.get("content") == "again" for m in history)
+        assert active == 1
 
 
 class TestRouterIntegration:
