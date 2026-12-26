@@ -488,7 +488,10 @@ def ppo_actor_loss_fn(
         eps_clip_higher: Upper clipping factor (decoupled clipping). None = use eps_clip.
         c_clip: Dual-Clip PPO factor (Ye et al., AAAI 2020, https://arxiv.org/abs/1912.09729),
             must be > 1.0. None disables dual clipping.
-        rejection_sampling: Rejection sampling configuration. None disables filtering.
+        rejection_sampling: Rejection sampling configuration. None disables both
+            staleness filtering and the behavior-policy weight
+            ``pi_proximal / pi_behave``. The PPO ratio still uses
+            ``proximal_logprobs``. This function then ignores ``old_logprobs``.
         importance_sampling_level: Level at which to compute importance sampling ratios.
             - 'token': Per-token ratios (standard PPO)
             - 'sequence': Sequence-level geometric mean of per-token ratios (GSPO)
