@@ -46,6 +46,8 @@ class BailingV3MLASelfAttention(MLASelfAttention):
     just before ``linear_proj`` via a forward pre-hook.
     """
 
+    gate_linear_type = TEColumnParallelLinear
+
     def __init__(
         self,
         config,
@@ -73,7 +75,7 @@ class BailingV3MLASelfAttention(MLASelfAttention):
         # Head-wise gate: hidden_size -> num_attention_heads (column-parallel; the head
         # dimension is TP-sharded so the local output matches core_attn_out's local heads).
         self.linear_gate = build_module(
-            TEColumnParallelLinear,
+            self.gate_linear_type,
             config.hidden_size,
             config.num_attention_heads,
             config=config,

@@ -7,7 +7,8 @@ from omegaconf import OmegaConf
 from areal.api.cli_args import MegatronEngineConfig, TrainEngineConfig
 
 
-def test_vision_freezing_cli_overrides_survive_structured_config():
+@pytest.mark.parametrize("bridge_type", ["mbridge", "megatron-bridge"])
+def test_vision_freezing_cli_overrides_survive_structured_config(bridge_type):
     config = OmegaConf.structured(
         TrainEngineConfig(
             backend="megatron:d1",
@@ -21,7 +22,7 @@ def test_vision_freezing_cli_overrides_survive_structured_config():
             config,
             OmegaConf.from_dotlist(
                 [
-                    "megatron.bridge_type=megatron-bridge",
+                    f"megatron.bridge_type={bridge_type}",
                     "megatron.freeze_vision_model=true",
                     "megatron.freeze_vision_projection=true",
                 ]
@@ -33,11 +34,71 @@ def test_vision_freezing_cli_overrides_survive_structured_config():
     assert parsed.megatron.freeze_vision_projection is True
 
 
-@pytest.mark.parametrize("bridge_type", ["mbridge", "mcore-bridge"])
 @pytest.mark.parametrize("option", ["freeze_vision_model", "freeze_vision_projection"])
-def test_vision_freezing_unsupported_bridge_raises(bridge_type, option):
+def test_vision_freezing_unsupported_bridge_raises(option):
     with pytest.raises(ValueError, match="require bridge_type='megatron-bridge'"):
-        MegatronEngineConfig(bridge_type=bridge_type, **{option: True})
+        MegatronEngineConfig(bridge_type="mcore-bridge", **{option: True})
+
+
+@pytest.mark.parametrize("recompute", [None, "full"])
+@pytest.mark.parametrize(
+    "encoder,projection", [(False, False), (True, False), (False, True), (True, True)]
+)
+def test_ling_vision_freezing(monkeypatch, encoder, projection, recompute):
+    from types import SimpleNamespace
+
+    pytest.importorskip("megatron.core")
+    from areal.models.mcore import ling_vl_bridge as ling
+
+    class TinyVision(torch.nn.Linear):
+        dtype = torch.float32
+        config = SimpleNamespace(_attn_implementation="sdpa")
+
+        def forward(self, pixels, grid_thw):
+            return super().forward(pixels)
+
+    def init_gpt(model):
+        torch.nn.Module.__init__(model)
+        model.pre_process = True
+        model.config = SimpleNamespace(recompute_granularity=recompute)
+        model.decoder = SimpleNamespace(layers=[])
+        model.language_model = torch.nn.Linear(2, 1)
+
+    monkeypatch.setattr(ling.GPTModel, "__init__", init_gpt)
+    monkeypatch.setattr(
+        ling,
+        "load_vision_class",
+        lambda _: SimpleNamespace(_from_config=lambda _: TinyVision(2, 2)),
+    )
+    config = SimpleNamespace(
+        name_or_path="ling",
+        text_config=SimpleNamespace(hidden_size=2),
+        vision_config=SimpleNamespace(out_hidden_size=2),
+    )
+    flags = {}
+    if encoder:
+        flags["freeze_vision_model"] = True
+    if projection:
+        flags["freeze_vision_projection"] = True
+    model = ling.LingVLGPTModel(vl_config=config, **flags)
+    for param in model.parameters():
+        torch.nn.init.constant_(param, 0.25)
+    before = {name: p.detach().clone() for name, p in model.named_parameters()}
+    optimizer = torch.optim.SGD(
+        [p for p in model.parameters() if p.requires_grad], lr=0.1
+    )
+    features = model._vision_features(
+        torch.ones(3, 2), torch.tensor([[1, 1, 1], [1, 1, 2]])
+    )
+    model.language_model(features).sum().backward()
+    optimizer.step()
+    for name, param in model.named_parameters():
+        frozen = (name.startswith("visual.") and encoder) or (
+            name.startswith("linear_proj.") and projection
+        )
+        assert param.requires_grad is not frozen
+        assert (param.grad is None) == frozen
+        assert torch.equal(param, before[name]) == frozen
 
 
 @pytest.mark.parametrize("freeze_encoder", [False, True])
@@ -101,3 +162,22 @@ def test_qwen35_native_freeze_keeps_frozen_weights_out_of_optimizer(
         else:
             assert parameter.grad is not None
             assert not torch.equal(parameter, before[name])
+
+
+def test_ling_decoder_stage_skips_remote_code(monkeypatch):
+    from types import SimpleNamespace
+
+    pytest.importorskip("megatron.core")
+    from areal.models.mcore import ling_vl_bridge as ling
+
+    def init(model):
+        torch.nn.Module.__init__(model)
+        model.pre_process = False
+        model.decoder = SimpleNamespace(layers=[])
+
+    monkeypatch.setattr(ling.GPTModel, "__init__", init)
+    monkeypatch.setattr(
+        ling, "load_vision_class", lambda _: pytest.fail("loaded vision tower")
+    )
+    model = ling.LingVLGPTModel(vl_config=SimpleNamespace(text_config=None))
+    assert not hasattr(model, "visual")

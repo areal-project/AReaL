@@ -198,3 +198,57 @@ def test_critic_hf_export_wrapped_vpp_chunks(single_rank, monkeypatch, tmp_path)
     torch.testing.assert_close(shard, expected, rtol=0, atol=0)
     head = torch.load(tmp_path / "value_head.pt", weights_only=True)
     torch.testing.assert_close(head, last.output_layer.state_dict(), rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("failure", ["index", "assets"])
+def test_fast_hf_metadata_waits_for_writers(
+    single_rank, monkeypatch, tmp_path, failure
+):
+    from areal.models.mcore import hf_save
+
+    engine = _make_engine(monkeypatch, critic=False, tied=False, native=False)
+
+    def fail(*args, **kwargs):
+        hf_save.dist.barrier.assert_any_call(group=engine.cpu_group)
+        raise PermissionError(failure)
+
+    if failure == "index":
+        monkeypatch.setattr(hf_save, "json", SimpleNamespace(dump=fail))
+    else:
+        monkeypatch.setattr(hf_save, "finalize_hf_export", fail)
+    with pytest.raises(RuntimeError, match=f"PermissionError: {failure}"):
+        engine._save_model_to_hf(str(tmp_path))
+
+
+def test_fast_export_keeps_copied_assets_writable(single_rank, monkeypatch, tmp_path):
+    from transformers import Qwen2Config
+
+    from areal.models.mcore import hf_save
+    from areal.utils.hf_utils import finalize_hf_export
+
+    engine = _make_engine(monkeypatch, critic=False, tied=False, native=False)
+    engine.bridge.hf_config = Qwen2Config(tie_word_embeddings=False)
+    monkeypatch.setattr(hf_save, "finalize_hf_export", finalize_hf_export)
+    src = tmp_path / "source"
+    dest = tmp_path / "out"
+    src.mkdir()
+    engine.bridge.hf_config.save_pretrained(src)
+    names = ("tokenizer_config.json", "chat_template.jinja")
+    for name in names:
+        (src / name).write_text("{}")
+        (src / name).chmod(0o444)
+
+    def save_assets(path):
+        for name in names:
+            target = path / name
+            assert target.stat().st_mode & 0o200
+            target.write_text("runtime")
+
+    engine._save_model_to_hf(
+        dest,
+        processor=SimpleNamespace(save_pretrained=save_assets),
+        base_model_path=str(src),
+    )
+    for name in names:
+        assert (dest / name).read_text() == "runtime"
+        assert (src / name).read_text() == "{}"
