@@ -149,3 +149,42 @@ async def test_geometry3k_agent_run_uses_proxy_client_and_returns_reward(monkeyp
     assert captured["request"]["max_completion_tokens"] == 64
     assert "max_tokens" not in captured["request"]
     assert captured["request"]["messages"][0]["content"][0]["type"] == "image_url"
+
+
+@pytest.mark.parametrize(
+    ("completion", "answer", "expected"),
+    [
+        # Unit-bearing answers must be rejected per areal.reward.geometry3k.
+        (r"<think>ok</think>\boxed{5 cm}", "5", 0.0),
+        (r"<think>ok</think>\boxed{5\text{cm}}", "5", 0.0),
+        (r"<think>ok</think>\boxed{90^\circ}", "90", 0.0),
+        (r"<think>ok</think>\boxed{5 cm^2}", "5", 0.0),
+        # Nested boxes must grade the full outer expression, not the inner box.
+        (r"<think>ok</think>\boxed{5 + \boxed{2}}", "7", 1.0),
+        (r"<think>ok</think>\boxed{5 + \boxed{2}}", "2", 0.0),
+        (r"<think>ok</think>\boxed{\frac{\boxed{3}}{4}}", "0.75", 1.0),
+        # Valid mathematical equivalence and boxed-only / sentinel safety.
+        (r"<think>ok</think>\boxed{2^3}", "8", 1.0),
+        ("No boxed answer here.", "None", 0.0),
+        (r"<think>ok</think>\boxed{5", "None", 0.0),
+        (r"<think>ok</think>\boxed{x = 5}", "5", 0.0),
+        ("<think>The answer is 5.</think> So 5.", "5", 0.0),
+        (r"<think>ok</think>\boxed{5\sqrt{3}}", r"5\sqrt{3}", 1.0),
+    ],
+)
+def test_geometry3k_agent_acc_reward_uses_hardened_verifier(
+    completion: str, answer: str, expected: float
+):
+    assert geometry3k_agent.acc_reward(completion, answer) == expected
+
+
+def test_geometry3k_agent_reward_fn_rejects_unit_bearing_completion():
+    reward = geometry3k_agent.geometry3k_reward_fn(
+        prompt="prompt",
+        completions=r"<think>side is 5</think>\boxed{5 cm}",
+        prompt_ids=[1],
+        completion_ids=[2],
+        answer="5",
+    )
+    # Format is valid (0.1), accuracy must be 0.0 because units are disallowed.
+    assert reward == pytest.approx(0.1)
