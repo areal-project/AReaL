@@ -17,7 +17,8 @@ import httpx
 import numpy as np
 
 from areal.api.io_struct import HttpRequest
-from areal.utils import logging
+from areal.utils import logging, stats_tracker
+from areal.utils.generation_context import GenerationLimits
 from areal.v2.inference_service.backend import InfBridgeBackend
 
 if TYPE_CHECKING:
@@ -56,6 +57,8 @@ class InfBridge:
         Sleep duration (seconds) between pause-state polls.
     version:
         Initial weight version.
+    generation_limits:
+        Inference server limits for the prompt and the complete request.
     """
 
     def __init__(
@@ -67,14 +70,18 @@ class InfBridge:
         max_resubmit_retries: int = 20,
         resubmit_wait: float = 0.5,
         version: int = 0,
+        return_routed_experts: bool = False,
+        generation_limits: GenerationLimits | None = None,
     ) -> None:
         self.backend = backend
+        self.generation_limits = generation_limits or GenerationLimits()
         self.backend_addr = backend_addr.rstrip("/")
         self.pause_state = pause_state
         self.request_timeout = request_timeout
         self.max_resubmit_retries = max_resubmit_retries
         self.resubmit_wait = resubmit_wait
         self._version = version
+        self.return_routed_experts = return_routed_experts
         self._client = httpx.AsyncClient(timeout=request_timeout)
 
     async def aclose(self) -> None:
@@ -172,6 +179,11 @@ class InfBridge:
                 f"InfBridge only supports n_samples=1, got {req.gconfig.n_samples}"
             )
 
+        req = req.copy_for_generation(self.generation_limits)
+        if self.return_routed_experts:
+            req.metadata["return_routed_experts"] = True
+        requested_routing = bool(req.metadata.get("return_routed_experts", False))
+
         # Build the initial HTTP request via the backend
         http_req = self.backend.build_generation_request(
             req,
@@ -216,26 +228,67 @@ class InfBridge:
                 remaining,
             )
 
+            # A weight update may complete before this segment's response arrives.
+            request_version = self._version
             data = await self._send_request(http_req)
             result = self.backend.parse_generation_response(data)
 
+            if requested_routing and result.routed_experts is None:
+                if result.stop_reason != "abort":
+                    raise RuntimeError(
+                        "Requested return_routed_experts=True but the inference "
+                        "backend response did not include routed_experts. "
+                        "This usually means the SGLang server was not launched with "
+                        "enable_return_routed_experts=True or the model is not a MoE "
+                        "model."
+                    )
+
             accumulated_tokens.extend(result.output_tokens)
             accumulated_logprobs.extend(result.output_logprobs)
-            accumulated_versions.extend([self._version] * len(result.output_tokens))
+            accumulated_versions.extend([request_version] * len(result.output_tokens))
             stop_reason = cast(_StopReason, result.stop_reason)
 
             if result.routed_experts is not None:
                 if final_routed_experts is None:
                     final_routed_experts = result.routed_experts
                 else:
+                    consumed_rows = final_routed_experts.shape[0]
+                    if result.routed_experts.shape[0] < consumed_rows:
+                        raise RuntimeError(
+                            "SGLang routed_experts for a resubmitted request is "
+                            "shorter than the previously accumulated routing rows: "
+                            f"new_shape={result.routed_experts.shape}, "
+                            f"accumulated_shape={final_routed_experts.shape}."
+                        )
                     final_routed_experts = np.concatenate(
-                        [final_routed_experts, result.routed_experts], axis=0
+                        [
+                            final_routed_experts,
+                            result.routed_experts[consumed_rows:],
+                        ],
+                        axis=0,
                     )
+
+            # Record speculative-decoding acceptance metrics from SGLang
+            # meta_info. Recorded per generation segment (partial rollout may
+            # issue multiple /generate calls); exported as a segment-level mean.
+            if result.spec_accept_rate is not None:
+                stats_tracker.get("rollout").scalar(
+                    spec_accept_rate=result.spec_accept_rate
+                )
+            if result.spec_accept_length is not None:
+                stats_tracker.get("rollout").scalar(
+                    spec_accept_length=result.spec_accept_length
+                )
 
             if stop_reason in ("stop", "tool_calls", "length"):
                 break
 
-            if len(accumulated_tokens) >= ori_max_new_tokens:
+            # Count the expanded prompt, even if the HTTP payload compacts images.
+            next_prompt_len = len(req.input_ids) + len(accumulated_tokens)
+            if (
+                len(accumulated_tokens) >= ori_max_new_tokens
+                or self.generation_limits.prompt_error(next_prompt_len) is not None
+            ):
                 stop_reason = "length"
                 break
 
@@ -249,6 +302,14 @@ class InfBridge:
         # Final abort at max retries → treat as length
         if stop_reason == "abort" or stop_reason is None:
             stop_reason = "length"
+
+        if requested_routing and accumulated_tokens and final_routed_experts is None:
+            raise RuntimeError(
+                "Requested return_routed_experts=True but no routed_experts were "
+                "received after abort/resubmit. This usually means the SGLang "
+                "server was not launched with enable_return_routed_experts=True "
+                "or the model is not a MoE model."
+            )
 
         latency = time.monotonic() - t0
 

@@ -37,11 +37,19 @@ ESCAPABLE_PACKAGES: frozenset[str] = frozenset(
         "torchvision",
         "sglang",
         "vllm",
+        "flashinfer-cubin",
+        "flashinfer-python",
         "nvidia-cudnn-cu12",
         "openai",
         "soundfile",
+        # vLLM keeps a separate x86_64 Linux fastapi-sso resolution while the
+        # other platforms are pinned around the malformed 0.17.0 wheel release.
+        "fastapi-sso",
         "peft",
         "transformers",
+        "kernels",
+        "torch-memory-saver",
+        "flash-attn-4",
     }
 )
 
@@ -190,12 +198,17 @@ class _Checker:
                 )
                 continue
 
-            # Filter out backend-specific self-references before comparing.
+            # Filter backend self-references and packages whose versions are
+            # tied to the selected inference backend.
             filtered_a = sorted(
-                d for d in extras_a[extra] if not _is_backend_selfref(d)
+                d
+                for d in extras_a[extra]
+                if not _is_backend_selfref(d) and not _is_escapable(_parse_dep_name(d))
             )
             filtered_b = sorted(
-                d for d in extras_b[extra] if not _is_backend_selfref(d)
+                d
+                for d in extras_b[extra]
+                if not _is_backend_selfref(d) and not _is_escapable(_parse_dep_name(d))
             )
             if filtered_a != filtered_b:
                 self._err(
@@ -208,10 +221,24 @@ class _Checker:
     # ── [tool.uv].override-dependencies ─────────────────────────────────
 
     def check_override_deps(
-        self, overrides_a: list[str], overrides_b: list[str]
+        self, overrides_a: list[str | dict], overrides_b: list[str | dict]
     ) -> None:
-        dict_a = _dep_list_to_dict(overrides_a)
-        dict_b = _dep_list_to_dict(overrides_b)
+        scoped = []
+        for overrides in (overrides_a, overrides_b):
+            entries = {}
+            for override in overrides:
+                if not isinstance(override, dict):
+                    continue
+                package = override["package"]
+                name = _normalize_name(package["name"])
+                if _is_escapable(name):
+                    continue
+                key = (name, package.get("version", "*"))
+                entries.setdefault(key, []).append(override["dependencies"])
+            scoped.append(entries)
+        self._cmp_values("tool.uv.override-dependencies.scoped", *scoped)
+        dict_a = _dep_list_to_dict([d for d in overrides_a if isinstance(d, str)])
+        dict_b = _dep_list_to_dict([d for d in overrides_b if isinstance(d, str)])
         for name in sorted(set(dict_a) | set(dict_b)):
             if _is_escapable(name):
                 continue
@@ -240,23 +267,13 @@ class _Checker:
         self, sources_a: dict[str, Any], sources_b: dict[str, Any]
     ) -> None:
         for pkg in sorted(set(sources_a) | set(sources_b)):
+            if _is_escapable(pkg):
+                # Backend-specific packages may have their own wheel index.
+                continue
             if pkg not in sources_a:
                 self._err(f"tool.uv.sources: {pkg!r} missing in {self.file_a}")
             elif pkg not in sources_b:
                 self._err(f"tool.uv.sources: {pkg!r} missing in {self.file_b}")
-            elif _is_escapable(pkg):
-                # Just verify index names match (extra names may differ).
-                idx_a = sorted(
-                    {e.get("index", "") for e in sources_a[pkg] if isinstance(e, dict)}
-                )
-                idx_b = sorted(
-                    {e.get("index", "") for e in sources_b[pkg] if isinstance(e, dict)}
-                )
-                if idx_a != idx_b:
-                    self._err(
-                        f"tool.uv.sources.{pkg}: index names differ — "
-                        f"{self.file_a}={idx_a}, {self.file_b}={idx_b}"
-                    )
             elif sources_a[pkg] != sources_b[pkg]:
                 self._err(
                     f"tool.uv.sources.{pkg}: differs (non-escapable)\n"
@@ -264,14 +281,56 @@ class _Checker:
                     f"  {self.file_b}: {sources_b[pkg]}"
                 )
 
+    # ── [[tool.uv.index]] ──────────────────────────────────────────────
+
+    @staticmethod
+    def _escapable_only_indexes(sources: dict[str, Any]) -> set[str]:
+        """Index names referenced only by escapable packages' sources."""
+        escapable, shared = set(), set()
+        for pkg, entries in sources.items():
+            entries = entries if isinstance(entries, list) else [entries]
+            names = {
+                e["index"] for e in entries if isinstance(e, dict) and "index" in e
+            }
+            (escapable if _is_escapable(pkg) else shared).update(names)
+        return escapable - shared
+
+    def check_uv_index(
+        self,
+        index_a: list[dict],
+        index_b: list[dict],
+        sources_a: dict[str, Any],
+        sources_b: dict[str, Any],
+    ) -> None:
+        # Explicit indexes used only by escapable packages are backend-specific;
+        # all other indexes must match exactly. A non-explicit index is searched
+        # for every package, so it can never be exempt.
+        skip_a = self._escapable_only_indexes(sources_a)
+        skip_b = self._escapable_only_indexes(sources_b)
+        self._cmp_values(
+            "tool.uv.index",
+            [
+                e
+                for e in index_a
+                if not (e.get("explicit") is True and e.get("name") in skip_a)
+            ],
+            [
+                e
+                for e in index_b
+                if not (e.get("explicit") is True and e.get("name") in skip_b)
+            ],
+        )
+
     # ── [tool.uv] (top-level) ──────────────────────────────────────────
 
     def check_tool_uv(self, uv_a: dict, uv_b: dict) -> None:
         special_keys = {
             "override-dependencies",
             "sources",
+            "index",
             "conflicts",
             "dependency-metadata",
+            "prerelease",  # SGLang 0.5.20 requires a cuda-tile release candidate.
         }
 
         self.check_override_deps(
@@ -279,6 +338,12 @@ class _Checker:
             uv_b.get("override-dependencies", []),
         )
         self.check_uv_sources(
+            uv_a.get("sources", {}),
+            uv_b.get("sources", {}),
+        )
+        self.check_uv_index(
+            uv_a.get("index", []),
+            uv_b.get("index", []),
             uv_a.get("sources", {}),
             uv_b.get("sources", {}),
         )
@@ -328,11 +393,19 @@ class _Checker:
         )
 
         # 5. dependency-groups
-        self._cmp_values(
-            "dependency-groups",
-            toml_a.get("dependency-groups", {}),
-            toml_b.get("dependency-groups", {}),
-        )
+        groups_a = toml_a.get("dependency-groups", {})
+        groups_b = toml_b.get("dependency-groups", {})
+        for group in sorted(set(groups_a) | set(groups_b)):
+            if group not in groups_a or group not in groups_b:
+                self._err(f"dependency-groups.{group}: missing in one variant")
+                continue
+            if group == "transformers-default":
+                # This group preserves each inference backend's existing runtime.
+                self.check_dependencies(groups_a[group], groups_b[group])
+            else:
+                self._cmp_values(
+                    f"dependency-groups.{group}", groups_a[group], groups_b[group]
+                )
 
         # 6. tool.uv
         self.check_tool_uv(

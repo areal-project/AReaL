@@ -1,13 +1,13 @@
 import asyncio
+from concurrent.futures import ThreadPoolExecutor
 from unittest.mock import Mock
 
 import pytest
 import requests
 import torch
 
-from tests.utils import get_model_path
-
 from areal.api import (
+    LocalInfServerInfo,
     ModelRequest,
     ParamSpec,
     WeightUpdateMeta,
@@ -17,10 +17,20 @@ from areal.api.cli_args import (
     GenerationHyperparameters,
     InferenceEngineConfig,
     SchedulingSpec,
+    SchedulingStrategy,
     SGLangConfig,
 )
 from areal.infra import RolloutController
+from areal.infra.controller.rollout_controller import (
+    _merge_worker_stats,
+    _RolloutResult,
+)
+from areal.infra.scheduler.exceptions import WorkerFailedError
 from areal.infra.scheduler.local import LocalScheduler
+from areal.infra.workflow_executor import (
+    WorkflowContractError,
+    WorkflowContractFailure,
+)
 from areal.utils.hf_utils import load_hf_tokenizer
 
 
@@ -43,13 +53,16 @@ def create_test_config(backend="sglang:d2", **kwargs):
 class MockScheduler:
     def __init__(self):
         self.workers = []
+        self.jobs = []
         self.call_count = 0
         self.engine_calls = []
         self._pending_results = {}  # worker_id -> dict[task_id -> result]
         self._task_counter = 0
+        self.workflow_contract_error = None
 
     def create_workers(self, job, *args, **kwargs):
         """Create workers based on Job specification."""
+        self.jobs.append(job)
         role = job.role
         replicas = job.replicas
         worker_ids = [f"{role}/{i}" for i in range(replicas)]
@@ -57,7 +70,11 @@ class MockScheduler:
             Worker(
                 id=wid,
                 ip="127.0.0.1",
-                worker_ports=["8000", "8001"],
+                worker_ports=(
+                    ["8000", "8001"]
+                    if job.scheduling_strategy.fork
+                    else ["8000", "8001", "8002"]
+                ),
                 engine_ports=["9000", "9001"],
             )
             for wid in worker_ids
@@ -76,7 +93,9 @@ class MockScheduler:
     async def async_call_engine(self, worker_id, method, *args, **kwargs):
         self.engine_calls.append((worker_id, method, args, kwargs))
         self.call_count += 1
-        if method == "agenerate":
+        if method == "launch_server":
+            return Mock(host="127.0.0.1", port=8000)
+        elif method == "agenerate":
             return Mock()
         # Handle submit method - return a task_id and store the result
         elif method == "submit":
@@ -101,14 +120,16 @@ class MockScheduler:
             resp.raise_for_status()
             return task_id
         # Handle wait_for_task method
-        elif method == "wait_for_task":
+        elif method == "get_rollout_result":
             task_id = kwargs.get("task_id")
+            if self.workflow_contract_error is not None:
+                return WorkflowContractFailure(message=self.workflow_contract_error)
             if (
                 worker_id in self._pending_results
                 and task_id in self._pending_results[worker_id]
             ):
                 result = self._pending_results[worker_id].pop(task_id)
-                return result
+                return {"trajectory": result, "metrics": None}
             return None
         elif method == "wait":
             # Return a result from pending results if available
@@ -177,6 +198,13 @@ class MockInferenceEngine:
         return "MockInferenceEngine"
 
 
+class _CyclingDataLoader:
+    batch_size = 4
+
+    def __iter__(self):
+        return iter([[{"id": 0}]])
+
+
 class TestRolloutControllerInitialization:
     def test_constructor(self):
         config = create_test_config(consumer_batch_size=16)
@@ -215,6 +243,157 @@ class TestRolloutControllerInitialization:
         assert controller.staleness_manager is not None
 
         controller.destroy()
+
+    @pytest.mark.parametrize("nnodes", [1, 2])
+    @pytest.mark.parametrize("awex", [False, True])
+    def test_separate_workers_launch_with_unique_awex_ranks(
+        self, monkeypatch, nnodes, awex
+    ):
+        from areal.engine import sglang_remote
+        from areal.engine.awex.plugins.sglang_plugin import _resolve_transfer_rank
+
+        config = create_test_config(backend=f"sglang:d{4 * nnodes}t2")
+        scheduler = MockScheduler()
+        scheduler.n_gpus_per_node = 8
+        controller = RolloutController(
+            inf_engine=MockInferenceEngine, config=config, scheduler=scheduler
+        )
+        server_args = {"base_gpu_id": 0, "awex_colocate_mode": awex}
+        controller.initialize(role="rollout", server_args=server_args)
+        launches = [c for c in scheduler.engine_calls if c[1] == "launch_server"]
+        assert len(launches) == 4 * nnodes
+        monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "2,5")
+        for name in ("AWEX_TRANSFER_RANK", "AWEX_TRANSFER_RANK_BASE", "RANK"):
+            monkeypatch.delenv(name, raising=False)
+        commands = []
+        children = []
+        monkeypatch.setattr(
+            sglang_remote.SGLangConfig,
+            "build_cmd_from_args",
+            lambda args: commands.append(args.copy()) or ["sglang.launch_server"],
+        )
+        monkeypatch.setattr(
+            sglang_remote.subprocess,
+            "Popen",
+            lambda *args, **kwargs: children.append(kwargs["env"]) or Mock(),
+        )
+        ranks = []
+        for rank, (_, _, _, kwargs) in enumerate(launches):
+            sglang_remote.SGLangBackend().launch_server(kwargs["server_args"].copy())
+            assert commands[-1]["base_gpu_id"] == 0
+            assert "_awex_transfer_rank_base" not in commands[-1]
+            if awex:
+                base = children[-1]["AWEX_TRANSFER_RANK_BASE"]
+                assert int(base) == (rank % 4) * 2
+                monkeypatch.setenv("AWEX_TRANSFER_RANK_BASE", base)
+                ranks.extend(
+                    _resolve_transfer_rank(
+                        infer_world_size=8 * nnodes,
+                        gpu_id=gpu,
+                        node_id=rank // 4,
+                        nnodes=nnodes,
+                        instance_world_size=2,
+                    )
+                    for gpu in range(2)
+                )
+            else:
+                assert "AWEX_TRANSFER_RANK_BASE" not in children[-1]
+        if awex:
+            assert ranks == list(range(8 * nnodes))
+        assert server_args == {"base_gpu_id": 0, "awex_colocate_mode": awex}
+        controller.destroy()
+
+    def test_initialize_nonfork_colocation_uses_port_after_actor_rendezvous(self):
+        """A reused actor worker reserves port 2 for SGLang NCCL."""
+        config = create_test_config(
+            backend="sglang:d2",
+            scheduling_strategy=SchedulingStrategy(
+                type="colocation",
+                target="actor",
+                fork=False,
+            ),
+        )
+        scheduler = MockScheduler()
+        controller = RolloutController(
+            inf_engine=MockInferenceEngine,
+            config=config,
+            scheduler=scheduler,
+        )
+
+        controller.initialize(role="rollout", server_args={"dist_init_addr": None})
+
+        launch_calls = [
+            call for call in scheduler.engine_calls if call[1] == "launch_server"
+        ]
+        assert len(launch_calls) == 2
+        for _, _, _, kwargs in launch_calls:
+            server_args = kwargs["server_args"]
+            assert server_args["nccl_port"] == 8002
+            assert server_args["dist_init_addr"] is None
+
+        controller.destroy()
+
+    def test_initialize_forked_colocation_uses_owned_rendezvous_port(self):
+        """A forked rollout worker can use its own port 1 for SGLang NCCL."""
+        config = create_test_config(
+            backend="sglang:d2",
+            scheduling_strategy=SchedulingStrategy(
+                type="colocation",
+                target="actor",
+                fork=True,
+            ),
+        )
+        scheduler = MockScheduler()
+        controller = RolloutController(
+            inf_engine=MockInferenceEngine,
+            config=config,
+            scheduler=scheduler,
+        )
+
+        controller.initialize(role="rollout", server_args={})
+
+        launch_calls = [
+            call for call in scheduler.engine_calls if call[1] == "launch_server"
+        ]
+        assert len(launch_calls) == 2
+        base_gpu_ids = []
+        for _, _, _, kwargs in launch_calls:
+            server_args = kwargs["server_args"]
+            assert server_args["nccl_port"] == 8001
+            assert server_args["_awex_gpus_per_server"] == 1
+            base_gpu_ids.append(server_args["base_gpu_id"])
+        assert base_gpu_ids == [0, 1]
+
+        controller.destroy()
+
+    def test_initialize_nonfork_colocation_without_third_port_fails(self):
+        """A reused actor worker must not silently reuse its train TCPStore."""
+        config = create_test_config(
+            backend="sglang:d2",
+            scheduling_strategy=SchedulingStrategy(
+                type="colocation",
+                target="actor",
+                fork=False,
+            ),
+        )
+        scheduler = MockScheduler()
+        original_create_workers = scheduler.create_workers
+
+        def create_workers_with_two_ports(job, *args, **kwargs):
+            worker_ids = original_create_workers(job, *args, **kwargs)
+            for worker in scheduler.workers:
+                worker.worker_ports = ["8000", "8001"]
+            return worker_ids
+
+        scheduler.create_workers = create_workers_with_two_ports
+        controller = RolloutController(
+            inf_engine=MockInferenceEngine,
+            config=config,
+            scheduler=scheduler,
+        )
+
+        with pytest.raises(ValueError, match="needs at least 3 allocated ports"):
+            controller.initialize(role="rollout", server_args={})
 
     def test_initialize_creates_staleness_manager(self):
         config = create_test_config(
@@ -273,6 +452,51 @@ class TestRolloutControllerInitialization:
 
         controller.destroy()
 
+    @pytest.mark.parametrize(
+        ("role", "expected_writes"),
+        [
+            ("rollout", 1),
+            ("eval-rollout", 0),
+        ],
+    )
+    def test_initialize_with_provided_eval_servers_skips_duplicate_targets(
+        self, monkeypatch, role, expected_writes
+    ):
+        write_calls = []
+
+        def fake_write_inference_targets(**kwargs):
+            write_calls.append(kwargs)
+
+        monkeypatch.setattr(
+            "areal.infra.controller.rollout_controller.write_inference_targets",
+            fake_write_inference_targets,
+        )
+        config = create_test_config(backend="sglang:d2")
+        scheduler = MockScheduler()
+        controller = RolloutController(
+            inf_engine=MockInferenceEngine,
+            config=config,
+            scheduler=scheduler,
+        )
+        server_infos = [
+            LocalInfServerInfo(host="127.0.0.1", port=8000, process=None),
+            LocalInfServerInfo(host="127.0.0.1", port=8001, process=None),
+        ]
+
+        controller.initialize(
+            role=role,
+            server_args={},
+            server_infos=server_infos,
+        )
+
+        assert controller.server_infos == server_infos
+        assert len(write_calls) == expected_writes
+        if write_calls:
+            assert write_calls[0]["role"] == role
+            assert write_calls[0]["source"] == "provided"
+
+        controller.destroy()
+
 
 class TestRolloutControllerDestroy:
     def test_destroy_cleans_up_resources(self):
@@ -321,7 +545,8 @@ class TestRolloutControllerDestroy:
 
         controller.initialize(role="rollout", server_args={})
 
-        controller.destroy()
+        with pytest.raises(RuntimeError, match="rollout worker delete"):
+            controller.destroy()
 
 
 class TestRolloutControllerCapacity:
@@ -486,6 +711,89 @@ class TestRolloutControllerSubmitAndWait:
 
 
 class TestRolloutControllerBatchOperations:
+    @pytest.mark.parametrize(
+        "guard_exits", [False, True], ids=["callback-timeout", "guard-exit"]
+    )
+    def test_monitored_rollout_without_callback(self, monkeypatch, guard_exits):
+        from areal.infra.scheduler.exceptions import WorkerFailedError
+
+        class WatchedScheduler(MockScheduler):
+            def monitor_worker_failures(self, role, on_failure):
+                self.report_failure = on_failure
+                return lambda: None
+
+            async def async_call_engine(self, worker_id, method, *args, **kwargs):
+                if method == "submit":
+                    return kwargs["task_id"]
+                return await super().async_call_engine(
+                    worker_id, method, *args, **kwargs
+                )
+
+        scheduler = WatchedScheduler()
+        controller = RolloutController(
+            inf_engine=MockInferenceEngine,
+            scheduler=scheduler,
+            config=create_test_config(
+                request_timeout=60 if guard_exits else 0.02,
+            ),
+        )
+        monkeypatch.setattr(controller, "_start_callback_server", lambda: None)
+        controller._callback_host, controller._callback_port = "localhost", 1
+        controller.initialize(role="rollout", server_args={})
+        try:
+            task_id = controller.submit(
+                {"id": 0}, workflow="tests.utils.TestWorkflow", workflow_kwargs={}
+            )
+            if guard_exits:
+                failure = WorkerFailedError("rollout/0", -9, "Guard PID 42")
+                with ThreadPoolExecutor(max_workers=1) as pool:
+                    pending = pool.submit(controller.wait, count=1, timeout=5)
+                    with pytest.raises(TimeoutError):
+                        pending.result(timeout=0.1)
+                    scheduler.report_failure(failure)
+                    with pytest.raises(
+                        RuntimeError, match="rollout/0.*exit code -9"
+                    ) as exc:
+                        pending.result(timeout=2)
+                assert exc.value.__cause__ is failure
+            else:
+                assert controller.wait(count=1, timeout=5) == [None]
+                assert task_id not in controller._pending_futures
+        finally:
+            controller.destroy()
+
+    @pytest.mark.parametrize("dynamic_bs", [False, True])
+    def test_prepare_batch_propagates_workflow_contract_error(self, dynamic_bs):
+        config = create_test_config(
+            backend="sglang:d1",
+            consumer_batch_size=1,
+            max_concurrent_rollouts=1,
+        )
+        scheduler = MockScheduler()
+        scheduler.workflow_contract_error = "logical slot produced two members"
+        controller = RolloutController(
+            inf_engine=MockInferenceEngine,
+            config=config,
+            scheduler=scheduler,
+        )
+        controller.initialize(role="rollout", server_args={})
+
+        try:
+            with pytest.raises(
+                WorkflowContractError, match="logical slot produced two members"
+            ):
+                controller.prepare_batch(
+                    _CyclingDataLoader(),
+                    workflow="tests.utils.TestWorkflow",
+                    workflow_kwargs={},
+                    dynamic_bs=dynamic_bs,
+                )
+        finally:
+            controller.destroy()
+
+        submit_calls = [call for call in scheduler.engine_calls if call[1] == "submit"]
+        assert len(submit_calls) == 1
+
     def test_rollout_batch_returns_list_of_dicts(self):
         """Verify RolloutController returns list of regular dicts, NOT RTensors.
 
@@ -970,18 +1278,17 @@ def test_parametrized_capacity_settings(
     controller.destroy()
 
 
-QWEN3_PATH = get_model_path(
-    "/storage/openpsi/models/Qwen__Qwen3-0.6B/", "Qwen/Qwen3-0.6B"
-)
-
-
 @pytest.mark.sglang
-@pytest.mark.parametrize("model_path", [QWEN3_PATH])
 @pytest.mark.slow
 @pytest.mark.ci
-def test_rollout_controller_integration(tmp_path, model_path):
+def test_rollout_controller_integration(tmp_path):
+    from tests.utils import get_model_path
+
     from areal.engine.sglang_remote import RemoteSGLangEngine
 
+    model_path = get_model_path(
+        "/storage/openpsi/models/Qwen__Qwen3-0.6B/", "Qwen/Qwen3-0.6B"
+    )
     tokenizer = load_hf_tokenizer(model_path)
     fileroot = tmp_path / "fileroot"
     fileroot.mkdir()
@@ -1198,6 +1505,60 @@ class TestRolloutControllerRunner:
 class TestRolloutControllerExportStats:
     """Tests for export_stats method."""
 
+    def test_merge_worker_stats_preserves_reduction_semantics(self):
+        """Worker distributions retain weighted average and extrema semantics."""
+        all_raw_stats = [
+            {
+                "rollout/reward": 0.5,
+                "rollout/reward__count": 2,
+                "rollout/num_turns_count": 2,
+                "rollout/num_turns/avg": 15.0,
+                "rollout/num_turns/min": 10.0,
+                "rollout/num_turns/max": 20.0,
+                "rollout/prm_metric/turn/scorer/accepted/count": 3,
+            },
+            {
+                "rollout/reward": 0.8,
+                "rollout/reward__count": 1,
+                "rollout/num_turns_count": 1,
+                "rollout/num_turns/avg": 40.0,
+                "rollout/num_turns/min": 40.0,
+                "rollout/num_turns/max": 40.0,
+                "rollout/prm_metric/turn/scorer/accepted/count": 5,
+            },
+        ]
+
+        stats = _merge_worker_stats(all_raw_stats)
+
+        assert stats["rollout/reward"] == pytest.approx(0.6)
+        assert "rollout/reward__count" not in stats
+        assert stats["rollout/num_turns_count"] == 3
+        assert stats["rollout/num_turns/avg"] == pytest.approx(70 / 3)
+        assert stats["rollout/num_turns/min"] == 10.0
+        assert stats["rollout/num_turns/max"] == 40.0
+        assert stats["rollout/prm_metric/turn/scorer/accepted/count"] == 8
+
+    def test_merge_worker_stats_ignores_empty_distribution_workers(self):
+        """Workers without a distribution do not change its extrema or average."""
+        all_raw_stats = [
+            {},
+            {
+                "rollout/num_turns_count": 2,
+                "rollout/num_turns/avg": 12.0,
+                "rollout/num_turns/min": 5.0,
+                "rollout/num_turns/max": 19.0,
+            },
+        ]
+
+        stats = _merge_worker_stats(all_raw_stats)
+
+        assert stats == {
+            "rollout/num_turns_count": 2.0,
+            "rollout/num_turns/avg": 12.0,
+            "rollout/num_turns/min": 5.0,
+            "rollout/num_turns/max": 19.0,
+        }
+
     def test_export_stats_aggregates_from_workers(self):
         """Test export_stats correctly aggregates stats from all workers."""
         config = create_test_config(consumer_batch_size=16)
@@ -1232,6 +1593,48 @@ class TestRolloutControllerExportStats:
         assert "reward" in stats or "loss" in stats
 
         controller.destroy()
+
+    def test_export_stats_includes_consumed_rejected_samples_once(self):
+        """Controller exports the pre-filter denominator as a visible count."""
+        controller = RolloutController(
+            inf_engine=MockInferenceEngine,
+            config=create_test_config(),
+            scheduler=MockScheduler(),
+        )
+        controller._collective_rpc = Mock(return_value=[{}])
+        controller.consumed_metrics.consume(
+            _RolloutResult(0, {}, {"rollout/reward": [1.0, 1.0]})
+        )
+        controller.consumed_metrics.consume(
+            _RolloutResult(
+                1,
+                None,
+                {
+                    "rollout/reward": [0.0],
+                    "rollout/task_attempt/success": [0.0, 0.0, 0.0],
+                    "rollout/harness_success": [0.0, 0.0],
+                    "rollout/harness_error": [1.0, 0.0],
+                    "rollout/stream/a/harness_success": [0.0, 1.0],
+                    "rollout/stream/a/task_error": [1.0, 0.0],
+                    "rollout/stream/a/accepted": [0.0, 1.0],
+                    "rollout/stream/a/rejected": [1.0, 0.0],
+                    "rollout/stream/a/filter_rejected": [1.0, 0.0],
+                },
+            )
+        )
+        stats = controller.export_stats()
+        assert stats["rollout/reward"] == pytest.approx(2 / 3)
+        assert stats["rollout/reward_sample_count"] == 3
+        assert stats["rollout/task_attempt_count"] == 3
+        assert stats["rollout/task_result_count"] == 2
+        assert stats["rollout/harness_error"] == 0.5
+        assert stats["rollout/stream/a/task_result_count"] == 2
+        assert stats["rollout/stream/a/task_error"] == 0.5
+        assert stats["rollout/stream/a/group_attempt_count"] == 2
+        assert stats["rollout/stream/a/accepted_count"] == 1
+        assert stats["rollout/stream/a/rejected_count"] == 1
+        assert stats["rollout/stream/a/filter_rejected_count"] == 1
+        assert controller.export_stats() == {}
 
 
 class TestRolloutControllerRolloutStats:
@@ -1363,5 +1766,338 @@ class TestRolloutControllerCollectiveRPC:
         controller.destroy()
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("during_rpc", [False, True])
+async def test_router_collective_rpc_stops_on_confirmed_worker_exit(during_rpc):
+    scheduler = MockScheduler()
+    controller = RolloutController(
+        inf_engine=MockInferenceEngine,
+        config=create_test_config(),
+        scheduler=scheduler,
+    )
+    worker = Worker(id="rollout/0", ip="127.0.0.1", worker_ports=[], engine_ports=[])
+    controller.workers = [worker]
+    controller._worker_role = "rollout"
+    controller._backend_router = Mock()
+    controller._dispatcher = Mock()
+    controller._stop_worker_monitor = Mock()
+    started = asyncio.Event()
+    cancelled = asyncio.Event()
+
+    async def call_engine(**kwargs):
+        started.set()
+        try:
+            await asyncio.Future()
+        finally:
+            cancelled.set()
+
+    scheduler.async_call_engine = call_engine
+    failure = WorkerFailedError(worker.id, -9)
+    if not during_rpc:
+        await asyncio.to_thread(controller._on_worker_failure, failure)
+    rpc = asyncio.create_task(controller._collective_rpc_async("pause_generation"))
+    if during_rpc:
+        await asyncio.wait_for(started.wait(), timeout=2)
+        await asyncio.to_thread(controller._on_worker_failure, failure)
+
+    with pytest.raises(WorkerFailedError) as caught:
+        await asyncio.wait_for(rpc, timeout=2)
+    assert caught.value is failure
+    assert started.is_set() == during_rpc
+    assert cancelled.is_set() == during_rpc
+    controller._backend_router.fail.assert_called_once_with(failure)
+    controller._dispatcher.fail.assert_called_once_with(failure)
+    assert not controller._worker_failure_waiters
+
+
+@pytest.mark.asyncio
+async def test_router_collective_rpc_leaves_healthy_worker_call_active():
+    scheduler = MockScheduler()
+    controller = RolloutController(
+        inf_engine=MockInferenceEngine,
+        config=create_test_config(),
+        scheduler=scheduler,
+    )
+    worker = Worker(id="rollout/0", ip="127.0.0.1", worker_ports=[], engine_ports=[])
+    controller.workers = [worker]
+    controller._worker_role = "rollout"
+    controller._backend_router = Mock()
+    controller._stop_worker_monitor = Mock()
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def call_engine(**kwargs):
+        started.set()
+        await release.wait()
+        return "paused"
+
+    scheduler.async_call_engine = call_engine
+    rpc = asyncio.create_task(controller._collective_rpc_async("pause_generation"))
+    await asyncio.wait_for(started.wait(), timeout=2)
+    assert not rpc.done()
+    release.set()
+    assert await asyncio.wait_for(rpc, timeout=2) == ["paused"]
+    controller._backend_router.fail.assert_not_called()
+    assert not controller._worker_failure_waiters
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure_source", ["guard", "rpc", "both"])
+async def test_collective_rpc_drains_every_worker_on_failure(failure_source):
+    scheduler = MockScheduler()
+    controller = RolloutController(
+        inf_engine=MockInferenceEngine,
+        config=create_test_config(),
+        scheduler=scheduler,
+    )
+    controller.workers = [
+        Worker(id=f"rollout/{rank}", ip="127.0.0.1", worker_ports=[], engine_ports=[])
+        for rank in range(2)
+    ]
+    controller._worker_role = "rollout"
+    controller._stop_worker_monitor = Mock()
+    controller._dispatcher = Mock()
+    started = [asyncio.Event(), asyncio.Event()]
+    trigger_rpc_error = asyncio.Event()
+    sibling_cleaning = asyncio.Event()
+    finish_cleanup = asyncio.Event()
+    sibling_drained = asyncio.Event()
+    transport_error = OSError("control connection lost")
+    guard_error = WorkerFailedError(controller.workers[0].id, -9)
+
+    async def call_engine(worker_id, **kwargs):
+        rank = int(worker_id.rsplit("/", 1)[1])
+        started[rank].set()
+        if rank == 0:
+            await trigger_rpc_error.wait()
+            raise transport_error
+        try:
+            await asyncio.Future()
+        finally:
+            sibling_cleaning.set()
+            await finish_cleanup.wait()
+            sibling_drained.set()
+
+    scheduler.async_call_engine = call_engine
+    rpc = asyncio.create_task(controller._collective_rpc_async("pause_generation"))
+    try:
+        await asyncio.wait_for(
+            asyncio.gather(*(event.wait() for event in started)), timeout=2
+        )
+        if failure_source != "guard":
+            trigger_rpc_error.set()
+        if failure_source != "rpc":
+            controller._on_worker_failure(guard_error)
+        await asyncio.wait_for(sibling_cleaning.wait(), timeout=2)
+        assert not rpc.done()
+        finish_cleanup.set()
+
+        expected = transport_error if failure_source == "rpc" else guard_error
+        with pytest.raises(type(expected)) as caught:
+            await asyncio.wait_for(rpc, timeout=2)
+        assert caught.value is expected
+        assert sibling_drained.is_set()
+        assert not controller._worker_failure_waiters
+    finally:
+        finish_cleanup.set()
+        if not rpc.done():
+            rpc.cancel()
+        await asyncio.gather(rpc, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_weight_group_init_preserves_ranks_and_interrupts_on_worker_exit():
+    scheduler = MockScheduler()
+    controller = RolloutController(
+        inf_engine=MockInferenceEngine,
+        config=create_test_config(),
+        scheduler=scheduler,
+    )
+    controller.workers = [
+        Worker(id=f"rollout/{rank}", ip="127.0.0.1", worker_ports=[], engine_ports=[])
+        for rank in range(2)
+    ]
+    controller._worker_role = "rollout"
+    controller._backend_router = Mock()
+    controller._dispatcher = Mock()
+    controller._stop_worker_monitor = Mock()
+    started = asyncio.Event()
+    calls = {}
+    meta = WeightUpdateMeta(type="disk", path="/tmp/test")
+
+    async def call_engine(worker_id, method, **kwargs):
+        assert method == "init_weights_update_group"
+        assert kwargs["meta"] is meta
+        calls[worker_id] = kwargs["xccl_group_ranks"]
+        if len(calls) == 2:
+            started.set()
+        await asyncio.Future()
+
+    scheduler.async_call_engine = call_engine
+    rpc = asyncio.create_task(controller.init_weights_update_group(meta))
+    try:
+        await asyncio.wait_for(started.wait(), timeout=2)
+        failure = WorkerFailedError(controller.workers[0].id, -9)
+        await asyncio.to_thread(controller._on_worker_failure, failure)
+        with pytest.raises(WorkerFailedError) as caught:
+            await asyncio.wait_for(rpc, timeout=2)
+        assert caught.value is failure
+        controller._backend_router.fail.assert_called_once_with(failure)
+        assert calls == {"rollout/0": [0], "rollout/1": [1]}
+    finally:
+        if not rpc.done():
+            rpc.cancel()
+        await asyncio.gather(rpc, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_worker_failure_notifies_live_waiter_and_dispatcher_with_closed_loop():
+    controller = RolloutController(
+        inf_engine=MockInferenceEngine,
+        config=create_test_config(),
+        scheduler=MockScheduler(),
+    )
+    controller._dispatcher = Mock()
+    loop = asyncio.new_event_loop()
+    closed_waiter = loop.create_future()
+    loop.close()
+    live_waiter = asyncio.get_running_loop().create_future()
+    controller._worker_failure_waiters.update((closed_waiter, live_waiter))
+    failure = WorkerFailedError("rollout/0", -9)
+
+    await asyncio.to_thread(controller._on_worker_failure, failure)
+
+    assert await asyncio.wait_for(live_waiter, timeout=2) is failure
+    controller._dispatcher.fail.assert_called_once_with(failure)
+
+
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("version", [0, 10])
+async def test_proxy_start_inherits_current_weight_version(version):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    controller = object.__new__(RolloutController)
+    worker = SimpleNamespace(id="proxy-rollout/0", ip="127.0.0.1", worker_ports=[8000])
+    controller._worker_role = "rollout"
+    controller.inf_engine = MockInferenceEngine
+    controller.config = create_test_config()
+    controller._proxy_engine_kwargs = {}
+    controller.server_infos = [SimpleNamespace(host="127.0.0.1", port=9000)]
+    controller.proxy_addrs = []
+    controller.scheduler = Mock()
+    controller.scheduler.fork_workers.return_value = [worker.id]
+    controller.scheduler.get_workers.return_value = [worker]
+    controller.scheduler.create_engine = AsyncMock()
+    controller.scheduler.async_call_engine = AsyncMock()
+    controller.get_version = Mock(return_value=version)
+
+    async def verify_version_after_initialize(method, **kwargs):
+        controller.scheduler.async_call_engine.assert_awaited_once()
+        assert (
+            controller.scheduler.async_call_engine.await_args.kwargs["method"]
+            == "initialize"
+        )
+        assert method == "set_version"
+        assert kwargs["version"] == version
+
+    controller._proxy_collective_rpc_async = AsyncMock(
+        side_effect=verify_version_after_initialize
+    )
+    await controller._async_start_proxy()
+    controller._proxy_collective_rpc_async.assert_awaited_once()
+
+
+@pytest.mark.parametrize("as_json", [True, False])
+@pytest.mark.parametrize(
+    ("image", "expected"),
+    [
+        ({"max_pixels": 524288}, {"max_pixels": 524288}),
+        ({"min_pixels": None, "max_pixels": 524288}, {"max_pixels": 524288}),
+        ({"min_pixels": 4096, "max_pixels": None}, {"min_pixels": 4096}),
+        ({"min_pixels": None, "max_pixels": None}, {}),
+        ({"max_pixels": 0}, {"max_pixels": 0}),
+    ],
+)
+def test_proxy_receives_server_image_pixel_bounds(as_json, image, expected):
+    import json
+    from unittest.mock import AsyncMock
+
+    from areal.engine.sglang_remote import RemoteSGLangEngine
+
+    config = create_test_config(backend="sglang:d1")
+    opts = {"image": image, "video": {"fps": 2.0}}
+    server_args = {"mm_process_config": json.dumps(opts) if as_json else opts}
+    controller = RolloutController(
+        inf_engine=RemoteSGLangEngine, config=config, scheduler=MockScheduler()
+    )
+    try:
+        controller.initialize(role="rollout", server_args=server_args)
+        controller.scheduler.fork_workers = Mock(return_value=["proxy-rollout/0"])
+        controller.scheduler.create_engine = AsyncMock()
+        controller.scheduler.async_call_engine = AsyncMock()
+        controller._proxy_collective_rpc_async = AsyncMock()
+        controller.start_proxy()
+        kw = controller.scheduler.create_engine.await_args.kwargs
+        engine = RemoteSGLangEngine(
+            config=kw["config"], mm_process_config=kw["mm_process_config"]
+        )
+        assert engine.image_pixel_bounds == expected
+    finally:
+        controller.destroy()
+
+
+@pytest.mark.parametrize(("backend", "expected"), [("sglang", 60), ("vllm", 64)])
+@pytest.mark.parametrize("mm_config", [None, {"image": {"max_pixels": 524288}}])
+def test_context_limit_reaches_rollout_and_proxy_engines(backend, expected, mm_config):
+    from unittest.mock import AsyncMock
+
+    from areal.engine import RemoteSGLangEngine, RemotevLLMEngine
+
+    scheduler = MockScheduler()
+    scheduler.create_engine = AsyncMock()
+    controller = RolloutController(
+        inf_engine=RemoteSGLangEngine if backend == "sglang" else RemotevLLMEngine,
+        config=create_test_config(backend=f"{backend}:d1"),
+        scheduler=scheduler,
+    )
+    server_args = (
+        dict(
+            context_length=64,
+            speculative_algorithm="NEXTN",
+            speculative_num_steps=3,
+            speculative_eagle_topk=1,
+            speculative_num_draft_tokens=4,
+        )
+        if backend == "sglang"
+        else {"max_model_len": 64}
+    )
+    if mm_config is not None:
+        server_args["mm_process_config"] = mm_config
+    original = server_args.copy()
+    try:
+        controller.initialize(role="rollout", server_args=server_args)
+        scheduler.fork_workers = Mock(return_value=["proxy-rollout/0"])
+        scheduler.async_call_engine = AsyncMock()
+        controller._proxy_collective_rpc_async = AsyncMock()
+        controller.start_proxy()
+
+        rollout, proxy = scheduler.create_engine.await_args_list
+        for call in (rollout, proxy):
+            assert call.kwargs["config"].effective_context_length == expected
+
+        # Only explicit SGLang image preprocessing crosses as an extra argument.
+        common = {"worker_id", "engine", "engine_name", "config"}
+        assert rollout.kwargs.keys() == common
+        if backend == "sglang" and mm_config is not None:
+            assert proxy.kwargs.keys() == common | {"mm_process_config"}
+            assert proxy.kwargs["mm_process_config"] == mm_config
+        else:
+            assert proxy.kwargs.keys() == common
+        assert server_args == original
+    finally:
+        controller.destroy()

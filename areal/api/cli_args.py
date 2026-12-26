@@ -2,13 +2,17 @@
 
 import argparse
 import json
+import math
 import os
+import re
 import warnings
+from collections.abc import Mapping
+from copy import copy
 from dataclasses import MISSING as dataclass_missing
 from dataclasses import asdict, dataclass, field, fields
 from enum import Enum
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, ClassVar, TypeVar
+from typing import TYPE_CHECKING, Any, ClassVar, Literal, TypeVar
 
 import uvloop
 import yaml
@@ -23,15 +27,26 @@ from areal.engine.fsdp_utils.attn_impl import (
     is_valid_attn_impl,
 )
 from areal.utils import logging, name_resolve, pkg_version
+from areal.utils.config_utils import redact_sensitive_config
 from areal.utils.constants import (
     PROX_LOGP_METHOD_RECOMPUTE,
     PROX_LOGP_METHODS_ALL,
 )
+from areal.utils.generation_context import GenerationLimits as _GenerationLimits
+from areal.utils.generation_context import resolve_generation_limits
 from areal.utils.hf_utils import tokenizer_stop_token_ids
 from areal.utils.seqpack import PACKING_ALGORITHMS
 
 if TYPE_CHECKING:
     from transformers import PreTrainedTokenizerFast
+
+    _LossReduction = Literal[
+        "token_mean", "seq_mean", "prompt_mean", "constant", "turn_mean"
+    ]
+else:
+    # OmegaConf structured configs reject Literal annotations at runtime.
+    # TODO(agent): use the Literal directly when OmegaConf supports it.
+    _LossReduction = str
 
 uvloop.install()
 
@@ -77,6 +92,11 @@ class NormConfig:
     group_size: int = field(
         default=1, metadata={"help": "Group size for group-level normalization"}
     )
+
+    @property
+    def uses_group_statistics(self) -> bool:
+        """Whether normalization derives statistics from prompt groups."""
+        return self.mean_level == "group" or self.std_level == "group"
 
     def __post_init__(self):
         """Validate normalization configuration."""
@@ -247,10 +267,17 @@ class GenerationHyperparameters:
             "help": (
                 "If True, apply per-prompt reward normalization across the "
                 "n_samples rollouts of the same prompt inside "
-                "GroupedRolloutWorkflow. Only affects InteractionWithTokenLogpReward "
-                "workflows such as SWE agent workflows. Not supported by "
-                "RolloutControllerV2 yet."
+                "grouped rollout workflows. Only affects "
+                "InteractionWithTokenLogpReward workflows such as SWE agent "
+                "workflows."
             )
+        },
+    )
+    reward_normalization_use_std: bool = field(
+        default=True,
+        metadata={
+            "help": "Divide grouped rollout rewards by their standard deviation. "
+            "Set False to subtract only the mean when reward_normalization is enabled."
         },
     )
     drop_incomplete_group: bool = field(
@@ -260,9 +287,14 @@ class GenerationHyperparameters:
                 "If True, discard the entire group when any of the n_samples "
                 "rollouts fails or returns None. prepare_batch will automatically "
                 "retry with a new prompt. This prevents partial groups from "
-                "causing reward normalization group misalignment. Not supported by "
-                "RolloutControllerV2 yet."
+                "causing reward normalization group misalignment."
             )
+        },
+    )
+    score_centering_top_k: int = field(
+        default=0,
+        metadata={
+            "help": "SGLang sampler head width for score centering; 0 disables collection. Requires temperature=1 and untruncated sampling."
         },
     )
     # NOTE: to add new parameters, please correctly handle them in the `to_openai_args_dict` method.
@@ -302,6 +334,7 @@ class GenerationHyperparameters:
         )
 
     _OPENAI_UNSUPPORTED_ARGS: ClassVar[set[str]] = {
+        "score_centering_top_k",
         "min_new_tokens",  # Not supported by OpenAI
         "greedy",  # Not directly supported by OpenAI
         "top_k",  # Not supported by OpenAI
@@ -317,6 +350,7 @@ class GenerationHyperparameters:
     # OpenAI client kwargs even when users enable them.
     _WORKFLOW_ONLY_ARGS: ClassVar[set[str]] = {
         "reward_normalization",
+        "reward_normalization_use_std",
         "drop_incomplete_group",
     }
 
@@ -324,6 +358,10 @@ class GenerationHyperparameters:
         self, exclude_args: list[str] | None = None, api_format: str = "completions"
     ) -> dict[str, Any]:
         """Convert the generation hyperparameters to a dictionary of arguments for OpenAI client."""
+        if self.score_centering_top_k:
+            raise ValueError(
+                "Score centering requires the native SGLang RLVR workflow, not OpenAI clients."
+            )
         final_exclude_args = set(exclude_args) if exclude_args is not None else set()
         final_exclude_args.update(self._OPENAI_UNSUPPORTED_ARGS)
         # TODO: move the excluded args into extra body, so they can be passed through the client request
@@ -898,6 +936,60 @@ class FP8EngineConfig:
         },
     )
 
+    def apply_to(self, transformer_config: Any) -> None:
+        """Apply the same precision settings to MCore and Bridge providers."""
+        unprefixed = {
+            "tp_only_amax_red",
+            "first_last_layers_bf16",
+            "num_layers_at_start_in_bf16",
+            "num_layers_at_end_in_bf16",
+        }
+        for option in fields(self):
+            if option.name == "direct_convert":
+                # AReaL's export policy, not a TransformerEngine option.
+                continue
+            target = (
+                "fp8"
+                if option.name == "mode"
+                else option.name
+                if option.name in unprefixed
+                else f"fp8_{option.name}"
+            )
+            if hasattr(transformer_config, target):
+                setattr(transformer_config, target, getattr(self, option.name))
+            else:
+                logger.warning("Unknown FP8 field in TransformerConfig: %s", target)
+
+
+@dataclass
+class CPUStagedOffloadConfig:
+    """Bounded GPU staging for CPU-resident Megatron optimizer state."""
+
+    enabled: bool = field(
+        default=False,
+        metadata={
+            "help": (
+                "Keep optimizer state in pinned CPU memory and stream bounded "
+                "update units through GPU staging buffers. The optimizer algorithm "
+                "is selected independently by optimizer.type. Megatron only."
+            )
+        },
+    )
+    buffer_count: int = field(
+        default=2,
+        metadata={"help": "Number of reusable GPU optimizer staging buffers."},
+    )
+    bucket_size_mb: float = field(
+        default=128.0,
+        metadata={"help": "Maximum size in MiB of one GPU optimizer staging unit."},
+    )
+
+    def __post_init__(self) -> None:
+        if self.buffer_count < 1:
+            raise ValueError("cpu_staged_offload.buffer_count must be at least 1")
+        if self.bucket_size_mb <= 0:
+            raise ValueError("cpu_staged_offload.bucket_size_mb must be positive")
+
 
 @dataclass
 class MegatronEngineConfig:
@@ -921,6 +1013,15 @@ class MegatronEngineConfig:
             )
         },
     )
+    language_model_only: bool = field(
+        default=False,
+        metadata={
+            "help": (
+                "For multimodal ModelScope bridges, build only the language model. "
+                "Set True for text-only inputs and False for vision inputs."
+            )
+        },
+    )
     # Don't use MegatronOptimizerConfig here because OmegaConf
     # does not recognize the annotation "torch.dtype"
     overlap_param_gather_with_optimizer_step: bool = False
@@ -938,6 +1039,15 @@ class MegatronEngineConfig:
     main_params_dtype: str = "float32"
     exp_avg_dtype: str = "float32"
     exp_avg_sq_dtype: str = "float32"
+    cpu_staged_offload: CPUStagedOffloadConfig = field(
+        default_factory=CPUStagedOffloadConfig,
+        metadata={
+            "help": (
+                "Keep the selected optimizer's state CPU-resident and use bounded "
+                "GPU staging buffers for optimizer steps."
+            )
+        },
+    )
 
     # Checkpointing Configuration
     async_save: bool = field(
@@ -970,11 +1080,12 @@ class MegatronEngineConfig:
 
     # MoE
     moe_router_dtype: str | None = "fp32"
-    moe_shared_expert_overlap: bool = field(
-        default=False,
+    moe_shared_expert_overlap: bool | None = field(
+        default=None,
         metadata={
             "help": "Enable overlapping between shared expert computations and dispatcher communications. "
-            "Without this, the shared experts execute after the routed experts."
+            "Without this, the shared experts execute after the routed experts. "
+            "None keeps the model bridge's own default."
         },
     )
     moe_enable_deepep: bool = False
@@ -995,13 +1106,20 @@ class MegatronEngineConfig:
             "Requires TransformerEngine >= 2.7.0.",
         },
     )
-    moe_router_bias_update_rate: float = field(
-        default=0.0,
+    enable_router_replay: bool = field(
+        default=False,
+        metadata={
+            "help": "Enable Megatron-Core native MoE router replay for R3 training."
+        },
+    )
+    moe_router_bias_update_rate: float | None = field(
+        default=None,
         metadata={
             "help": "Update rate for auxiliary-loss-free MoE load balancing "
             "(DeepSeek V3 style). Controls how fast expert_bias adjusts. "
-            "Default 0.0 disables bias updates; set a positive value such as "
-            "1e-3 to enable.",
+            "None keeps the model bridge's own default (AReaL bridges "
+            "disable it or derive it from the checkpoint). Set 0.0 to "
+            "disable explicitly; 1e-3 matches DeepSeek V3.",
         },
     )
     moe_z_loss_coeff: float | None = field(
@@ -1037,8 +1155,9 @@ class MegatronEngineConfig:
             "help": "Sequence chunk size for AReaL's chunked LM Head loss. A "
             "positive value requires enable_chunked_logits=True and "
             "entropy_requires_grad=False, and computes LM Head logits and their "
-            "backward one chunk at a time. The chunked path only supports packed "
-            "text actor models without MTP; 0 disables it."
+            "backward one chunk at a time. Supports text actors and the "
+            "Qwen3.5 model-owned / Qwen4Exp wrapper-owned THD multimodal paths "
+            "without MTP; 0 disables it."
         },
     )
     enable_fp32_lm_head: bool = field(
@@ -1064,8 +1183,8 @@ class MegatronEngineConfig:
     bridge_type: str = field(
         default="mbridge",
         metadata={
-            "help": "Bridge backend for MegatronEngine. Choices: 'mbridge' or 'megatron-bridge'.",
-            "choices": ["mbridge", "megatron-bridge"],
+            "help": "Bridge backend for MegatronEngine. Choices: 'mbridge', 'megatron-bridge', or 'mcore-bridge'.",
+            "choices": ["mbridge", "megatron-bridge", "mcore-bridge"],
         },
     )
 
@@ -1079,10 +1198,17 @@ class MegatronEngineConfig:
     use_bridge_for_update_weights: bool = field(
         default=False,
         metadata={
-            "help": "When True and bridge_type='megatron-bridge', delegate live "
+            "help": "When True and bridge_type is 'megatron-bridge' or 'mcore-bridge', delegate live "
             "weight sync to bridge.export_hf_weights instead of the hand-rolled "
             "convert_to_hf registry. Required for models without a registry entry "
             "(e.g. Qwen3.5). FP8 paths fall back to the registry automatically.",
+        },
+    )
+
+    disable_parameter_transpose_cache: bool = field(
+        default=False,
+        metadata={
+            "help": "Requantize mbridge TE weights per microbatch to reduce GPU memory."
         },
     )
 
@@ -1104,7 +1230,138 @@ class MegatronEngineConfig:
         },
     )
 
+    freeze_vision_model: bool | None = field(
+        default=None,
+        metadata={
+            "help": (
+                "Freeze the vision encoder before DDP/optimizer construction "
+                "(megatron-bridge only). Set freeze_vision_projection=True as well "
+                "to freeze the complete visual feature path. None freezes "
+                "Qwen3-VL/Qwen3.5 vision by default and preserves other providers' "
+                "defaults. Set False explicitly to train the encoder."
+            )
+        },
+    )
+
+    freeze_vision_projection: bool | None = field(
+        default=None,
+        metadata={
+            "help": (
+                "Freeze the vision projector/merger, including deepstack mergers, "
+                "before DDP/optimizer construction (megatron-bridge only). "
+                "None freezes Qwen3-VL/Qwen3.5 mergers by default and preserves "
+                "other providers' defaults. Set False explicitly to train them."
+            )
+        },
+    )
+
+    freeze_ple_table: bool = field(
+        default=True,
+        metadata={
+            "help": (
+                "Freeze the Qwen4-Exp PLE/N-gram table while keeping the PLE "
+                "projection, norm, convolution, and token embedding trainable. "
+                "Set False to train and export the full PLE table."
+            )
+        },
+    )
+
+    enable_mtp_training: bool = field(
+        default=False,
+        metadata={
+            "help": "Train the Multi-Token-Prediction (MTP) head as an auxiliary "
+            "objective (SFT/RL). Requires enable_mtp=True. The main forward keeps "
+            "labels=None and returns logits; Megatron-Core derives MTP targets from "
+            "input_ids and isolates MTP gradients from the backbone and LM head. "
+            "bridge_type=megatron-bridge only; packed context parallel training is "
+            "supported.",
+        },
+    )
+
+    mtp_only: bool = field(
+        default=False,
+        metadata={
+            "help": "Freeze all non-MTP parameters before DDP/optimizer construction. "
+            "Requires enable_mtp_training=True, bridge_type='megatron-bridge', "
+            "and one native MTP layer. Pipeline stages without MTP stay frozen. "
+            "Shared embeddings and output weights stay frozen. "
+            "Not supported with LoRA, critic models, or FSDP wrappers. The main "
+            "loss path is retained to trigger the auxiliary MTP backward.",
+        },
+    )
+
+    mtp_loss_scaling_factor: float = field(
+        default=0.1,
+        metadata={
+            "help": "Weight of the auxiliary MTP loss relative to the main loss "
+            "when enable_mtp_training=True (DeepSeek-V3 default: 0.1).",
+        },
+    )
+
     def __post_init__(self) -> None:
+        if (
+            self.freeze_vision_model is not None
+            or self.freeze_vision_projection is not None
+        ) and self.bridge_type != "megatron-bridge":
+            raise ValueError(
+                "freeze_vision_model and freeze_vision_projection require "
+                "bridge_type='megatron-bridge'; Qwen4-Exp with mcore-bridge "
+                "already freezes its complete visual module by default"
+            )
+        if self.cpu_staged_offload.enabled and self.async_save:
+            raise ValueError(
+                "megatron.async_save is not supported with "
+                "megatron.cpu_staged_offload.enabled=true"
+            )
+        if self.enable_mtp_training and not self.enable_mtp:
+            raise ValueError("enable_mtp_training requires enable_mtp=True")
+        if self.mtp_only:
+            if not self.enable_mtp_training:
+                raise ValueError("mtp_only requires enable_mtp_training=True")
+            if self.bridge_type != "megatron-bridge":
+                raise ValueError("mtp_only requires bridge_type='megatron-bridge'")
+            if (
+                not math.isfinite(self.mtp_loss_scaling_factor)
+                or self.mtp_loss_scaling_factor <= 0
+            ):
+                raise ValueError(
+                    "mtp_only requires a finite, positive mtp_loss_scaling_factor"
+                )
+            if self.use_custom_fsdp or self.use_torch_fsdp2:
+                raise ValueError("mtp_only does not support FSDP wrappers")
+            # Check the actual runtime: package metadata alone cannot establish
+            # which cuDNN shared library PyTorch loads.
+            from importlib.metadata import PackageNotFoundError
+
+            import torch
+
+            for package, minimum in (
+                ("megatron-core", "0.19.0"),
+                ("megatron-bridge", "0.6.0"),
+            ):
+                try:
+                    installed = pkg_version.get_version(package)
+                except PackageNotFoundError as exc:
+                    raise ValueError(
+                        f"mtp_only requires {package}>={minimum}; package not installed"
+                    ) from exc
+                if pkg_version.compare_versions(installed, minimum) < 0:
+                    raise ValueError(
+                        f"mtp_only requires {package}>={minimum}; found {installed}"
+                    )
+            try:
+                cudnn_version = torch.backends.cudnn.version()
+            except RuntimeError as exc:
+                raise ValueError(
+                    "mtp_only requires loaded cuDNN>=9.19.0; "
+                    "PyTorch could not load cuDNN"
+                ) from exc
+            if cudnn_version is None or cudnn_version < 91900:
+                raise ValueError(
+                    "mtp_only requires loaded cuDNN>=9.19.0 (91900); "
+                    f"torch.backends.cudnn.version() returned {cudnn_version}. "
+                    "Ensure PyTorch loads the upgraded cuDNN shared libraries."
+                )
         if self.lm_head_loss_chunk_size < 0:
             raise ValueError(
                 "lm_head_loss_chunk_size must be non-negative, got "
@@ -1120,6 +1377,16 @@ class MegatronEngineConfig:
             )
         if self.lm_head_loss_chunk_size > 0 and self.enable_mtp:
             raise ValueError("lm_head_loss_chunk_size does not support enable_mtp=True")
+        if self.lm_head_loss_chunk_size > 0 and self.enable_mtp_training:
+            raise ValueError(
+                "lm_head_loss_chunk_size does not support enable_mtp_training=True"
+            )
+        if self.moe_enable_deepep and self.bridge_type == "megatron-bridge":
+            raise ValueError(
+                "megatron.moe_enable_deepep=True is not supported for "
+                "bridge_type='megatron-bridge' because it forces "
+                "moe_token_dispatcher_type='alltoall' (DeepEP requires 'flex')."
+            )
 
 
 class SchedulingStrategyType(str, Enum):
@@ -1183,6 +1450,17 @@ class SchedulingSpec:
         default=None,
         metadata={
             "help": "Command to execute inside the container. Defaults to AReaL's RPC server."
+        },
+    )
+    ray_runtime_env: dict[str, Any] = field(
+        default_factory=dict,
+        metadata={
+            "help": "Native Ray runtime environment for this role's launchers. "
+            "Use image_uri or container.image for OCI images; container.run_options "
+            "supplies Podman GPU and volume options. All specs in a role must "
+            "use the same runtime environment and resources. Explicit env_vars "
+            "override runtime_env.env_vars. Images must contain compatible Ray "
+            "and Python versions and make AReaL importable."
         },
     )
     # Slurm specific options
@@ -1447,6 +1725,7 @@ class TrainEngineConfig:
             "help": "Timeout (seconds) for initialize() to wait for guards to be ready."
         },
     )
+
     scheduling_strategy: SchedulingStrategy = field(
         default_factory=SchedulingStrategy,
         metadata={
@@ -1477,6 +1756,11 @@ class TrainEngineConfig:
         if self._version not in ("v1", "v2"):
             raise ValueError(
                 f"_version must be either 'v1' or 'v2', got '{self._version}'"
+            )
+        if self.weight_update_mode == "awex" and not self.megatron.wrap_with_ddp:
+            raise ValueError(
+                "weight_update_mode='awex' requires megatron.wrap_with_ddp=true "
+                "because AWEX offloads MCore DDP flat buffers"
             )
 
         # Canonicalize common aliases so getattr(torch, ...) works at runtime.
@@ -1509,6 +1793,9 @@ class RejectionSamplingConfig:
     and behavior policy exceeds a threshold, via two action modes:
     - 'mask': zero out loss_mask (rejection, exclude from gradient)
     - 'clamp': clamp importance weight to bounds (truncation, bounded gradient)
+
+    With score centering, token-ratio 'mask' instead zeros the sampled importance
+    weight while retaining the centering correction and original normalization.
 
     Supports direct ratio bounds and KL divergence estimators (K1/K2/K3),
     at both token-level and sequence-level granularity.
@@ -1546,7 +1833,8 @@ class RejectionSamplingConfig:
         metadata={
             "help": "Action to take when metric exceeds threshold. "
             "'mask': zero out loss_mask for filtered tokens/sequences (rejection, "
-            "completely excludes from gradient computation). "
+            "completely excludes from gradient computation). With score centering, only the "
+            "sampled importance weight is zeroed; the centering correction remains active. "
             "'clamp': clamp importance weight to [lower, upper] bounds (truncation, "
             "tokens still participate in gradient but with bounded weight).",
             "choices": ["mask", "clamp"],
@@ -1594,7 +1882,7 @@ class RejectionSamplingConfig:
             "help": "Lower bound for filtering (optional). "
             "None means no lower bound. "
             "For 'ratio' metric: typical value is 0.5 (filter out tokens where policy "
-            "probability dropped significantly). Must be > 0. "
+            "probability dropped significantly). Must be > 0 for masking; clamp also allows 0. "
             "For 'kl_k1' metric: can be used to filter negative KL estimates."
         },
     )
@@ -1605,7 +1893,7 @@ class RejectionSamplingConfig:
 
         _VALID_LEVELS = ("token", "sequence")
         _VALID_ACTIONS = ("mask", "clamp")
-        _VALID_METRICS = ("ratio", "kl_k1", "kl_k2", "kl_k3")
+        _VALID_METRICS = ("ratio", "kl_k1", "kl_k2", "kl_k3", "binary_kl")
         _VALID_AGGS = ("sum", "mean", "max")
 
         # Validate enum-like fields.
@@ -1637,14 +1925,16 @@ class RejectionSamplingConfig:
                     f"upper must be > 1.0 for 'ratio' metric (otherwise all non-identical "
                     f"policy tokens will be filtered), got {self.upper}"
                 )
-            if self.lower is not None and self.lower <= 0:
+            if self.lower is not None and (
+                self.lower < 0 or (self.lower == 0 and self.action != "clamp")
+            ):
                 raise ValueError(
-                    f"lower must be positive for 'ratio' metric, got {self.lower}"
+                    f"lower must be positive for 'ratio' metric (zero is allowed for clamp), got {self.lower}"
                 )
         # For KL metrics, upper must be > 0.
         # Note: kl_k1 is excluded because it is a forward KL unbiased estimator that
         # can produce negative values, so requiring upper > 0 would be too restrictive.
-        if self.metric in ("kl_k2", "kl_k3") and self.upper <= 0:
+        if self.metric in ("kl_k2", "kl_k3", "binary_kl") and self.upper <= 0:
             raise ValueError(
                 f"upper must be positive for '{self.metric}' metric, got {self.upper}"
             )
@@ -1669,8 +1959,215 @@ class RejectionSamplingConfig:
 
 
 @dataclass
+class AdvantageFunctionConfig:
+    """Reference one built-in algorithm key or a dotted Python callable path."""
+
+    implementation: str = field(
+        default="auto",
+        metadata={
+            "help": "Built-in algorithm key or trusted dotted Python callable path."
+        },
+    )
+    kwargs: dict[str, Any] = field(
+        default_factory=dict,
+        metadata={"help": "Keyword arguments forwarded to the resolved callable."},
+    )
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.implementation, str) or not self.implementation.strip():
+            raise ValueError("advantage function implementation must be non-empty")
+        self.implementation = self.implementation.strip()
+        if not isinstance(self.kwargs, (dict, DictConfig)):
+            raise TypeError("advantage function kwargs must be a mapping")
+        if isinstance(self.kwargs, DictConfig):
+            self.kwargs = OmegaConf.to_container(self.kwargs, resolve=False)
+        try:
+            json.dumps(self.kwargs)
+        except (TypeError, ValueError) as exc:
+            raise TypeError(
+                "advantage function kwargs must contain only serializable values"
+            ) from exc
+
+
+@dataclass
+class AdvantageConfig:
+    """Select the advantage function and its orthogonal built-in stages."""
+
+    compute: AdvantageFunctionConfig = field(
+        default_factory=lambda: AdvantageFunctionConfig(implementation="default"),
+        metadata={"help": "Default compute key or custom dotted compute path."},
+    )
+    outcome_reward_shaping: AdvantageFunctionConfig | None = field(
+        default=None,
+        metadata={
+            "help": "Transform task-result rewards before reward normalization; built-in key or dotted callable path."
+        },
+    )
+    estimator: AdvantageFunctionConfig | None = field(
+        default=None,
+        metadata={"help": "Optional advantage-estimator key or dotted callable path."},
+    )
+    process_adv_shaping: AdvantageFunctionConfig | None = field(
+        default=None,
+        metadata={
+            "help": "Modify estimated advantages using process rewards; additive by default, or a built-in key or dotted callable path."
+        },
+    )
+
+    def __post_init__(self) -> None:
+        def normalize(value):
+            if value is None or isinstance(value, AdvantageFunctionConfig):
+                return value
+            if isinstance(value, (dict, DictConfig)):
+                return AdvantageFunctionConfig(**dict(value))
+            raise TypeError("advantage algorithm specifications must be mappings")
+
+        self.compute = normalize(self.compute)
+        if self.compute is None:
+            raise ValueError("advantage.compute must not be None")
+        for name in (
+            "outcome_reward_shaping",
+            "estimator",
+            "process_adv_shaping",
+        ):
+            setattr(self, name, normalize(getattr(self, name)))
+
+
+@dataclass
+class LossTermConfig:
+    """One actor loss with its own support, reduction, and final coefficient.
+
+    Implementations return unreduced token-shaped tensors. ``mask_key`` refers
+    to a batch-only support mask; zero reward does not imply missing support.
+    ``reduction=None`` inherits actor.loss_aggregation. Named loss mappings replace
+    the implicit legacy objective, so include a policy term when desired.
+    """
+
+    implementation: str = field(
+        default="policy",
+        metadata={
+            "help": "Built-in key (policy, entropy, mopd, reference_kl) or trusted dotted callable path."
+        },
+    )
+    enabled: bool = field(
+        default=True,
+        metadata={
+            "help": "Disable a term without importing or evaluating its implementation."
+        },
+    )
+    coefficient: float = field(
+        default=1.0,
+        metadata={"help": "Finite nonnegative multiplier applied once to this loss."},
+    )
+    reduction: _LossReduction | None = field(
+        default=None,
+        metadata={
+            "help": "None inherits policy reduction. token_mean averages supported tokens; turn_mean averages supported turns; prompt_mean averages rollout groups equally and tokens equally within each group. prompt_mean preserves response-level optimizer scheduling and normalizes by full-update active groups. seq_mean averages active response means; constant uses actor.loss_aggregation_divisor.",
+            "choices": [
+                "token_mean",
+                "seq_mean",
+                "turn_mean",
+                "prompt_mean",
+                "constant",
+            ],
+        },
+    )
+    mask_key: str = field(
+        default="loss_mask",
+        metadata={
+            "help": "Prediction-aligned, batch-derived binary support mask key. Intersected with the post-advantage loss_mask; custom masks are not shifted automatically."
+        },
+    )
+    kwargs: dict[str, Any] = field(
+        default_factory=dict,
+        metadata={
+            "help": "JSON-serializable algorithm kwargs for loss_fn(*, outputs, batch, mask, ...). Runtime arguments cannot be overridden. Built-in kwargs override actor defaults except pipeline-owned prox_logp_method/use_decoupled_loss, which must match the actor."
+        },
+    )
+
+    @property
+    def is_active_reference_kl(self) -> bool:
+        """Plan reference scoring without importing user plugins."""
+        return (
+            self.enabled
+            and self.coefficient > 0
+            and self.implementation
+            in (
+                "reference_kl",
+                "areal.trainer.ppo.loss_functions.reference_kl_loss",
+            )
+        )
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.implementation, str) or not self.implementation.strip():
+            raise ValueError("loss implementation must be a nonempty string")
+        self.implementation = self.implementation.strip()
+        if not isinstance(self.enabled, bool):
+            raise ValueError("loss enabled must be boolean")
+        if (
+            isinstance(self.coefficient, bool)
+            or not isinstance(self.coefficient, (int, float))
+            or not math.isfinite(self.coefficient)
+            or self.coefficient < 0
+        ):
+            raise ValueError("loss coefficient must be finite and nonnegative")
+        if self.reduction not in {
+            None,
+            "token_mean",
+            "seq_mean",
+            "turn_mean",
+            "prompt_mean",
+            "constant",
+        }:
+            raise ValueError("invalid loss reduction")
+        if not isinstance(self.mask_key, str) or not self.mask_key:
+            raise ValueError("loss mask_key must be a nonempty string")
+        if isinstance(self.kwargs, DictConfig):
+            self.kwargs = OmegaConf.to_container(self.kwargs, resolve=False)
+        if not isinstance(self.kwargs, dict):
+            raise ValueError("loss kwargs must be a mapping")
+        try:
+            json.dumps(self.kwargs, allow_nan=False)
+        except (TypeError, ValueError) as exc:
+            raise ValueError("loss kwargs must be JSON-serializable") from exc
+
+
+def validate_kl_loss_options(kl_loss_type: str, kl_loss_clip: float | None) -> None:
+    """Validate the estimator and cap shared by both explicit reference KL paths."""
+    if kl_loss_type not in ("low_var_kl", "k3", "k2", "mse"):
+        raise ValueError(
+            f"Unsupported kl_loss_type: {kl_loss_type!r}. "
+            "Expected one of 'low_var_kl', 'k3', 'k2', 'mse'."
+        )
+    if kl_loss_clip is not None and (
+        isinstance(kl_loss_clip, bool)
+        or not isinstance(kl_loss_clip, int | float)
+        or not math.isfinite(kl_loss_clip)
+        or kl_loss_clip <= 0
+    ):
+        raise ValueError(
+            "kl_loss_clip must be None or a finite positive number, "
+            f"got {kl_loss_clip!r}."
+        )
+
+
+@dataclass
 class PPOActorConfig(TrainEngineConfig):
     """Configuration for PPO actor model, a subclass of a TrainEngine."""
+
+    advantage: AdvantageConfig = field(
+        default_factory=AdvantageConfig,
+        metadata={
+            "help": "Composable advantage computation; defaults preserve GAE/PRM settings."
+        },
+    )
+
+    losses: dict[str, LossTermConfig] = field(
+        default_factory=dict,
+        metadata={
+            "help": "Named losses with independent masks, reductions, and coefficients. A nonempty mapping replaces the default objective."
+        },
+    )
 
     # Core PPO/GRPO Parameters
     ppo_n_minibatches: int = field(
@@ -1692,7 +2189,7 @@ class PPOActorConfig(TrainEngineConfig):
     c_clip: float | None = field(
         default=None,
         metadata={
-            "help": "Dual clipping factor for policy ratio, must be > 1.0. None disables dual clipping."
+            "help": "Dual-Clip PPO factor for policy ratio (Ye et al., AAAI 2020, https://arxiv.org/abs/1912.09729), must be > 1.0. None disables dual clipping."
         },
     )
     # M2PO
@@ -1726,7 +2223,8 @@ class PPOActorConfig(TrainEngineConfig):
     mask_no_eos_with_zero: bool = field(
         default=False,
         metadata={
-            "help": "Mask truncated generations (no EOS token) and exclude from training"
+            "help": "Mask truncated generations (no EOS token) and exclude from "
+            "training. Incompatible with process-weighted PRM advantage shaping."
         },
     )
 
@@ -1766,12 +2264,78 @@ class PPOActorConfig(TrainEngineConfig):
     adv_norm: NormConfig | None = field(
         default=None, metadata={"help": "Normalization configuration for advantages."}
     )
+    token_rewards_as_adv: bool = field(
+        default=True,
+        metadata={
+            "help": "How per-token process rewards in 'token_rewards' enter the "
+            "objective. True (default): shape advantages after GAE and advantage "
+            "normalization according to rollout.agent.prm.advantage_shaping, "
+            "keeping process rewards out of returns. False: add one uniform "
+            "reward at each turn boundary before GAE, propagating it to preceding "
+            "tokens and critic returns; this mode is incompatible with GVPO and "
+            "process-weighted shaping."
+        },
+    )
+
+    # Partial rollout groups
+    min_usable_group_size: int | None = field(
+        default=None,
+        metadata={
+            "help": "Minimum usable rollout slots a prompt group must keep to stay "
+            "trainable when some slots fail or are filtered. None derives the "
+            "minimum from reward_norm/adv_norm: 2 when either uses group "
+            "statistics (1 for a singleton target group), else 1."
+        },
+    )
 
     # KL Control
-    kl_ctl: float = field(default=0.1, metadata={"help": "KL divergence coefficient"})
+    kl_ctl: float = field(
+        default=0.1,
+        metadata={
+            "help": "Reward-level KL coefficient. Set to 0.0 for use_kl_loss or named reference_kl."
+        },
+    )
     kl_estimator: str = field(
         default="k1",
-        metadata={"help": "KL divergence estimator", "choices": ["k1", "k2", "k3"]},
+        metadata={"help": "Reward-level KL estimator.", "choices": ["k1", "k2", "k3"]},
+    )
+    use_kl_loss: bool = field(
+        default=False,
+        metadata={
+            "help": "Add per-token reference KL directly to the actor loss. "
+            "Requires ref, kl_ctl=0.0, and empty actor.losses. For named losses, "
+            "use implementation=reference_kl."
+        },
+    )
+    kl_loss_coef: float = field(
+        default=0.0,
+        metadata={
+            "help": "Coefficient for use_kl_loss. Zero logs KL without applying a penalty. "
+            "Tune separately from kl_ctl. "
+            "Must be finite and non-negative."
+        },
+    )
+    kl_loss_type: str = field(
+        default="low_var_kl",
+        metadata={
+            "help": "Estimator for explicit reference-policy KL loss. "
+            "'low_var_kl' / 'k3': Schulman non-negative k3 estimator "
+            "(exp(r) - r - 1, r = log pi_ref - log pi_theta). "
+            "'k2' / 'mse': 0.5 * (log pi_theta - log pi_ref)^2. "
+            "For on-policy samples without clipping, the expected gradients "
+            "correspond to KL(ref ‖ policy) for k3 and KL(policy ‖ ref) for k2.",
+            "choices": ["low_var_kl", "k3", "k2", "mse"],
+        },
+    )
+    kl_loss_clip: float | None = field(
+        default=10.0,
+        metadata={
+            "help": "Upper cap applied to per-token k3/low_var_kl explicit KL loss "
+            "output before reduction (tokens exceeding the cap receive zero KL "
+            "gradient). Defaults to 10.0; set to null to disable output capping "
+            "(the internal pre-exp log-ratio clamp remains active). Ignored for "
+            "k2/mse."
+        },
     )
 
     # SAPO (Soft Adaptive Policy Optimization) - https://arxiv.org/abs/2511.20347
@@ -1794,12 +2358,40 @@ class PPOActorConfig(TrainEngineConfig):
         metadata={
             "help": "Use CISPO loss: clip the importance-sampling weight under "
             "stop-gradient and keep gradient on every token's log pi (MiniMax-M1 "
-            "Eq. 4-5). Mutually exclusive with SAPO. Token-level only. Requires "
-            "eps_clip_higher > 0; recommended eps_clip=1.0 (single-sided, lower "
-            "bound 0) with eps_clip_higher=4.0."
+            "Eq. 4-5). Mutually exclusive with SAPO. Uses token-level "
+            "importance-sampling ratios. Requires eps_clip_higher > 0; recommended "
+            "eps_clip=1.0 (single-sided, lower bound 0) with eps_clip_higher=4.0."
         },
     )
 
+    loss_aggregation: str = field(
+        default="token_mean",
+        metadata={
+            "help": "Policy-gradient loss reduction. "
+            "'token_mean': average over valid tokens. "
+            "'seq_mean': average per-response token means. "
+            "'prompt_mean': average per-prompt-group token means while preserving "
+            "the response-level optimizer schedule; groups may span steps. "
+            "'turn_mean': average token means over supported turns. "
+            "'constant': sum of masked token losses divided by "
+            "(n_active_responses * loss_aggregation_divisor). Tree-packed actor "
+            "training currently supports only 'token_mean'.",
+            "choices": [
+                "token_mean",
+                "seq_mean",
+                "prompt_mean",
+                "constant",
+                "turn_mean",
+            ],
+        },
+    )
+    loss_aggregation_divisor: float | None = field(
+        default=None,
+        metadata={
+            "help": "Positive fixed denominator L for any active constant loss reduction. "
+            "Unused by other loss aggregation modes.",
+        },
+    )
     # Asynchronous RL
     recompute_logprob: bool = field(
         default=False,
@@ -1818,7 +2410,7 @@ class PPOActorConfig(TrainEngineConfig):
         metadata={
             "help": "Rejection sampling configuration for filtering stale samples. "
             "None disables filtering (equivalent to old behave_imp_weight_mode='disabled'). "
-            "Only effective when use_decoupled_loss=True."
+            "Effective with use_decoupled_loss=True, or with score centering for token-wise ratio TIS clamping (no lower bound) or IcePop masking. Score centering retains its correction and original normalization when a sampled token is rejected."
         },
     )
     importance_sampling_level: str = field(
@@ -1858,6 +2450,47 @@ class PPOActorConfig(TrainEngineConfig):
         metadata={"help": "Maximum number of new tokens to generate"},
     )
 
+    use_score_centering: bool = field(
+        default=False,
+        metadata={
+            "help": "Use REINFORCE with head/tail score centering instead of clipped PPO. Support: SGLang, FSDP (TP/CP) or Megatron (TP/CP/PP), temperature=1, no sampling truncation."
+        },
+    )
+
+    def _uses_group_statistics(self) -> bool:
+        for normalization in (self.reward_norm, self.adv_norm):
+            if normalization is None:
+                continue
+            if isinstance(normalization, (dict, DictConfig)):
+                if (
+                    normalization.get("mean_level") == "group"
+                    or normalization.get("std_level") == "group"
+                ):
+                    return True
+            elif normalization.uses_group_statistics:
+                return True
+        return False
+
+    def resolve_min_usable_group_size(self, target_group_size: int) -> int:
+        """Minimum usable rollout slots a group must keep to stay trainable.
+
+        An explicit ``min_usable_group_size`` wins. Otherwise group-relative
+        normalization needs at least two group members before partial groups
+        become a hazard; a singleton target group is complete by definition,
+        so it keeps the minimum of one.
+        """
+        if self.min_usable_group_size is not None:
+            return self.min_usable_group_size
+        if self._uses_group_statistics():
+            return min(2, target_group_size)
+        return 1
+
+    def uses_explicit_kl_loss(self) -> bool:
+        """The standalone switch also supports logging at zero coefficient."""
+        return self.use_kl_loss or any(
+            spec.is_active_reference_kl for spec in self.losses.values()
+        )
+
     def should_compute_prox_logp(self) -> bool:
         """Determine if forward pass is needed for proximal log-probabilities.
 
@@ -1873,6 +2506,34 @@ class PPOActorConfig(TrainEngineConfig):
 
     def __post_init__(self):
         """Validate PPO actor configuration."""
+        if not isinstance(self.losses, (dict, DictConfig)):
+            raise ValueError("actor.losses must be a mapping")
+        losses = {}
+        for name, spec in self.losses.items():
+            if not isinstance(name, str) or not name.isidentifier():
+                raise ValueError("loss term names must be Python identifiers")
+            if isinstance(spec, LossTermConfig):
+                losses[name] = spec
+            elif isinstance(spec, Mapping):
+                losses[name] = LossTermConfig(**dict(spec))
+            else:
+                raise ValueError(
+                    f"actor.losses.{name} must be a loss configuration mapping"
+                )
+        self.losses = losses
+        if self.losses and self.m2_threshold is not None:
+            raise ValueError(
+                "Named losses do not support forward-dependent M2PO selection"
+            )
+        if self.losses and not any(
+            s.enabled and s.coefficient > 0 for s in self.losses.values()
+        ):
+            raise ValueError("At least one active loss term is required")
+
+        if isinstance(self.advantage, (dict, DictConfig)):
+            self.advantage = AdvantageConfig(**dict(self.advantage))
+        if not isinstance(self.advantage, AdvantageConfig):
+            raise ValueError("advantage must be an AdvantageConfig or mapping")
         if isinstance(self.gae_lambda, bool) or not isinstance(
             self.gae_lambda, int | float | str
         ):
@@ -1888,6 +2549,20 @@ class PPOActorConfig(TrainEngineConfig):
                 "gae_timestep_unit must be 'token' or 'turn', got "
                 f"{self.gae_timestep_unit!r}"
             )
+
+        if self.min_usable_group_size is not None:
+            if self.min_usable_group_size < 1:
+                raise ValueError(
+                    "min_usable_group_size must be a positive integer, "
+                    f"got {self.min_usable_group_size}"
+                )
+            if self.min_usable_group_size < 2 and self._uses_group_statistics():
+                raise ValueError(
+                    "min_usable_group_size must be at least 2 when reward_norm or "
+                    "adv_norm uses group statistics: a lone surviving rollout has "
+                    "no group peers to normalize against. Leave it unset to derive "
+                    "the minimum instead."
+                )
 
         reward_norm = self.reward_norm
         if isinstance(reward_norm, (dict, DictConfig)):
@@ -1908,8 +2583,10 @@ class PPOActorConfig(TrainEngineConfig):
 
         from areal.utils.constants import ProxLogpMethod
 
+        method = ProxLogpMethod(self.prox_logp_method)
         if (
-            ProxLogpMethod(self.prox_logp_method) == ProxLogpMethod.REUSE_TRAIN_LOGP
+            self.use_decoupled_loss
+            and method == ProxLogpMethod.REUSE_TRAIN_LOGP
             and self.ppo_n_minibatches > 1
         ):
             logger.warning(
@@ -1929,10 +2606,14 @@ class PPOActorConfig(TrainEngineConfig):
                 f"got ppo_n_minibatches={self.ppo_n_minibatches}"
             )
         # Warn if rejection_sampling is configured but use_decoupled_loss is False
-        if not self.use_decoupled_loss and self.rejection_sampling is not None:
+        if (
+            not self.use_decoupled_loss
+            and not self.use_score_centering
+            and self.rejection_sampling is not None
+        ):
             logger.warning(
                 "rejection_sampling is configured but use_decoupled_loss=False. "
-                "Filtering will be ignored. Set use_decoupled_loss=True to enable."
+                "Filtering will be ignored by the policy loss. Set use_decoupled_loss=True to enable it."
             )
         # Warn if decoupled loss is enabled but no rejection sampling configured.
         # The old default (behave_imp_weight_cap=5.0, mode=token_mask) enabled
@@ -1951,6 +2632,43 @@ class PPOActorConfig(TrainEngineConfig):
                 "    upper: 5.0"
             )
 
+        # Validate explicit KL loss configuration
+        validate_kl_loss_options(self.kl_loss_type, self.kl_loss_clip)
+        for spec in self.losses.values():
+            if spec.is_active_reference_kl:
+                validate_kl_loss_options(
+                    spec.kwargs.get("kl_loss_type", self.kl_loss_type),
+                    spec.kwargs.get("kl_loss_clip", self.kl_loss_clip),
+                )
+        if (
+            isinstance(self.kl_loss_coef, bool)
+            or not isinstance(self.kl_loss_coef, int | float)
+            or not math.isfinite(self.kl_loss_coef)
+            or self.kl_loss_coef < 0
+        ):
+            raise ValueError(
+                "kl_loss_coef must be a finite non-negative number, "
+                f"got {self.kl_loss_coef!r}."
+            )
+        if self.use_kl_loss and self.losses:
+            raise ValueError(
+                "actor.use_kl_loss=True is not supported with explicit named "
+                "actor.losses. Use implementation='reference_kl' or leave actor.losses empty."
+            )
+        if self.uses_explicit_kl_loss() and (
+            isinstance(self.kl_ctl, bool) or self.kl_ctl != 0
+        ):
+            raise ValueError(
+                "Explicit reference KL cannot be combined with "
+                f"actor.kl_ctl={self.kl_ctl!r}. Set actor.kl_ctl=0.0 to avoid "
+                "applying KL in both advantages and the actor loss."
+            )
+        if self.use_kl_loss and self.kl_loss_coef == 0:
+            logger.warning(
+                "actor.use_kl_loss=True with actor.kl_loss_coef=0.0: reference KL "
+                "will be computed and logged, but adds zero penalty to the actor loss."
+            )
+
         # Validate SAPO configuration
         if self.use_sapo_loss:
             if self.sapo_tau_pos <= 0 or self.sapo_tau_neg <= 0:
@@ -1964,6 +2682,48 @@ class PPOActorConfig(TrainEngineConfig):
                     "Please set `actor.use_decoupled_loss=false` in your configuration."
                 )
 
+        if self.loss_aggregation not in (
+            "token_mean",
+            "seq_mean",
+            "turn_mean",
+            "prompt_mean",
+            "constant",
+        ):
+            raise ValueError(
+                "loss_aggregation must be 'token_mean', 'seq_mean', "
+                f"'turn_mean', 'prompt_mean', or 'constant', got {self.loss_aggregation!r}."
+            )
+        effective_reductions = (
+            {
+                spec.reduction or self.loss_aggregation
+                for spec in self.losses.values()
+                if spec.enabled and spec.coefficient > 0
+            }
+            if self.losses
+            else {self.loss_aggregation}
+        )
+        uses_constant = "constant" in effective_reductions
+        if uses_constant:
+            if (
+                self.loss_aggregation_divisor is None
+                or not math.isfinite(self.loss_aggregation_divisor)
+                or self.loss_aggregation_divisor <= 0
+            ):
+                raise ValueError(
+                    "loss_aggregation_divisor must be a positive finite value "
+                    "when any active loss uses constant reduction."
+                )
+        elif self.loss_aggregation_divisor is not None:
+            raise ValueError(
+                "loss_aggregation_divisor is only used when "
+                "an active loss uses constant reduction."
+            )
+        if self.enable_tree_training and effective_reductions != {"token_mean"}:
+            raise ValueError(
+                f"Loss reductions {sorted(effective_reductions)} need per-sequence "
+                "boundaries, which tree-packed batches do not carry; tree "
+                "training supports only 'token_mean'."
+            )
         # Validate CISPO configuration
         if self.use_cispo_loss:
             if self.use_sapo_loss:
@@ -1984,6 +2744,40 @@ class PPOActorConfig(TrainEngineConfig):
                 )
 
         super().__post_init__()
+        if self.use_score_centering:
+            if (
+                not self.backend.startswith(("fsdp:", "megatron:"))
+                or self.enable_tree_training
+                or self.is_critic
+            ):
+                raise ValueError(
+                    "Score centering requires an ordinary FSDP or Megatron actor."
+                )
+            if self.backend.startswith("megatron:") and (
+                self.megatron.lm_head_loss_chunk_size > 0
+                or self.megatron.enable_mtp_training
+                or self.megatron.entropy_requires_grad
+            ):
+                raise ValueError(
+                    "Megatron score centering requires ordinary logits, no MTP, and diagnostic-only entropy."
+                )
+            if self.temperature != 1.0 or self.recompute_logprob:
+                raise ValueError(
+                    "Score centering requires temperature=1 and recompute_logprob=False to preserve sampler probabilities."
+                )
+            if (
+                self.use_sapo_loss
+                or self.use_cispo_loss
+                or self.use_decoupled_loss
+                or self.m2_threshold is not None
+                or self.importance_sampling_level != "token"
+            ):
+                raise ValueError(
+                    "Score centering selects token-wise REINFORCE with optional TIS or IcePop; other policy surrogates are unsupported."
+                )
+            from areal.utils.score_centering import resolve_score_centering_rejection
+
+            resolve_score_centering_rejection(self.rejection_sampling)
 
 
 @dataclass
@@ -2159,6 +2953,14 @@ class SGLangConfig:
     random_seed: int = 1
     skip_tokenizer_init: bool = False
     disable_cuda_graph: bool = False
+    disable_prefill_cuda_graph: bool | None = field(
+        default=None,
+        metadata={
+            "help": "Disable only prefill CUDA graphs while retaining decode graphs. "
+            "None omits the flag for compatibility with older SGLang versions; "
+            "requires a runtime supporting --disable-prefill-cuda-graph."
+        },
+    )
     disable_radix_cache: bool = True
     disable_cuda_graph_padding: bool = False
     enable_nccl_nvls: bool = False
@@ -2173,6 +2975,12 @@ class SGLangConfig:
     cuda_graph_max_bs: int | None = None
     cuda_graph_bs: list[int] | None = None
     torchao_config: str = ""
+    fp8_gemm_runner_backend: str | None = field(
+        default=None,
+        metadata={
+            "help": "SGLang FP8 GEMM backend. Qwen3.5 AWEX block-FP8 supports 'triton' or 'deep_gemm'; packed DeepGEMM scales are rebuilt after each weight update."
+        },
+    )
     enable_nan_detection: bool = False
     enable_p2p_check: bool = False
     triton_attention_reduce_in_fp32: bool = False
@@ -2182,8 +2990,40 @@ class SGLangConfig:
     enable_memory_saver: bool = False
     allow_auto_truncate: bool = False
     attention_backend: str | None = "fa3"
+    mm_attention_backend: str | None = None
+    linear_attn_decode_backend: str | None = field(
+        default=None,
+        kw_only=True,
+        metadata={
+            "help": "Linear attention kernel backend for decode. None lets SGLang select the backend."
+        },
+    )
+    linear_attn_prefill_backend: str | None = field(
+        default=None,
+        kw_only=True,
+        metadata={
+            "help": "Linear attention kernel backend for prefill. None lets SGLang select the backend."
+        },
+    )
     enable_deterministic_inference: bool = False
     enable_multimodal: bool = False
+    mm_process_config: dict[str, Any] | None = field(
+        default=None,
+        kw_only=True,
+        metadata={
+            "help": "SGLang multimodal preprocessing options keyed by modality "
+            "(image, video, or audio), such as min_pixels and max_pixels for "
+            "images. None uses SGLang defaults."
+        },
+    )
+    limit_mm_data_per_request: dict[str, int] | None = field(
+        default=None,
+        metadata={
+            "help": "Maximum image, video, and audio items per request. Values must "
+            "be non-negative integers; zero disallows that modality. None uses "
+            "SGLang defaults; an empty mapping disables its item-count limits.",
+        },
+    )
     sampling_backend: str | None = None
     context_length: int | None = 32768
     mem_fraction_static: float | None = 0.9
@@ -2197,6 +3037,9 @@ class SGLangConfig:
     cpu_offload_gb: int = 0
     dtype: str = "bfloat16"
     kv_cache_dtype: str = "auto"
+    mamba_scheduler_strategy: str | None = None
+    mamba_ssm_dtype: str | None = None
+    max_mamba_cache_size: int | None = None
     dp_size: int = 1  # only used for dp attention
     ep_size: int = 1
     # lora
@@ -2205,11 +3048,39 @@ class SGLangConfig:
     max_loaded_loras: int = 8  # override default
     lora_paths: list[str] | None = None  # lora_paths is automatically filled
     lora_backend: str = "triton"
+    # Speculative decoding (MTP / EAGLE / EAGLE3 / NEXTN).
+    # All None by default so get_py_cmd() emits no flag and SGLang runs standard
+    # decoding. Field names mirror SGLang ServerArgs; underscores -> CLI hyphens.
+    speculative_algorithm: str | None = field(
+        default=None,
+        metadata={
+            "help": "Speculative decoding algorithm passed to SGLang. None disables "
+            "spec decode. Use the target model's built-in MTP head via 'NEXTN'/'EAGLE', "
+            "or an external draft model with 'EAGLE'/'EAGLE3' + "
+            "speculative_draft_model_path.",
+            "choices": ["EAGLE", "EAGLE3", "NEXTN", "STANDALONE"],
+        },
+    )
+    speculative_num_steps: int | None = None
+    speculative_eagle_topk: int | None = None
+    speculative_num_draft_tokens: int | None = None
+    speculative_draft_model_path: str | None = field(
+        default=None,
+        metadata={
+            "help": "Path to an external draft model. Leave None to use the target "
+            "model's own MTP head (training side must set megatron.enable_mtp=True).",
+        },
+    )
+    # Keep a CPU backup of draft weights so the server can start/run before the
+    # MTP/draft weights are synced from training. Required for online MTP training
+    # where draft weights arrive via weight-sync after the server launches.
+    enable_draft_weights_cpu_backup: bool = False
     # logging
     log_level: str = "warning"
     log_level_http: str | None = "warning"
     log_requests: bool = False
     log_requests_level: int = 0
+    enable_cache_report: bool = False
     show_time_cost: bool = False
     enable_metrics: bool = True  # Exports Prometheus-like metrics
     # The interval (in decoding iterations) to log throughput
@@ -2222,6 +3093,24 @@ class SGLangConfig:
 
     # Internal field, not exposed to users.
     enable_return_routed_experts: bool = False
+
+    def __post_init__(self) -> None:
+        self._validate_mm_limits(self.limit_mm_data_per_request)
+
+    @staticmethod
+    def _validate_mm_limits(limits: dict[str, int] | None) -> None:
+        if limits is None:
+            return
+        if not isinstance(limits, dict) or any(
+            modality not in {"image", "video", "audio"}
+            or type(limit) is not int
+            or limit < 0
+            for modality, limit in limits.items()
+        ):
+            raise ValueError(
+                "limit_mm_data_per_request must map image, video, or audio "
+                "to non-negative integers"
+            )
 
     # Use staticmethod to make OmegaConf happy.
     @staticmethod
@@ -2252,6 +3141,31 @@ class SGLangConfig:
 
     @staticmethod
     def build_cmd_from_args(args: dict[str, Any]):
+        args = dict(args)
+        # SGLang's CLI spelling differs from its ServerArgs field name.
+        backend = args.pop("fp8_gemm_runner_backend", None)
+        if backend is not None:
+            args["fp8_gemm_backend"] = backend
+        if pkg_version.is_version_greater_or_equal("sglang", "0.5.20"):
+            if args.get("torchao_config"):
+                raise ValueError(
+                    "SGLang >= 0.5.20 removed --torchao-config; "
+                    "leave sglang.torchao_config empty."
+                )
+            if args.get("enable_nan_detection"):
+                raise ValueError(
+                    "SGLang >= 0.5.20 removed --enable-nan-detection; "
+                    "use the SGLANG_SANITIZE_NAN_LOGITS environment variable instead."
+                )
+            # SGLang split the legacy decode graph options from prefill graphs.
+            for key in ("cuda_graph_max_bs", "cuda_graph_bs"):
+                value = args.pop(key, None)
+                if value is not None:
+                    args.setdefault(f"{key}_decode", value)
+            # SGLang renamed the hybrid-Mamba radix cache strategy option.
+            mamba_strategy = args.pop("mamba_scheduler_strategy", None)
+            if mamba_strategy is not None:
+                args.setdefault("mamba_radix_cache_strategy", mamba_strategy)
         return get_py_cmd("areal.v2.inference_service.sglang.launch_server", args)
 
     @staticmethod
@@ -2281,6 +3195,20 @@ class SGLangConfig:
             )
         # Map "all-linear" to "all"
         args: dict = conf_as_dict(sglang_config)
+        if sglang_config.fp8_gemm_runner_backend is None:
+            args.pop("fp8_gemm_runner_backend")
+        # build_args also accepts DictConfig, which bypasses __post_init__.
+        limits = args.get("limit_mm_data_per_request")
+        SGLangConfig._validate_mm_limits(limits)
+        if limits is not None:
+            args["limit_mm_data_per_request"] = json.dumps(
+                limits, separators=(",", ":")
+            )
+        mm_process_config = args.get("mm_process_config")
+        if mm_process_config is not None:
+            args["mm_process_config"] = json.dumps(
+                mm_process_config, separators=(",", ":")
+            )
         if sglang_config.enable_multithread_load:
             model_loader_extra_config = dict(
                 enable_multithread_load=sglang_config.enable_multithread_load,
@@ -2315,6 +3243,132 @@ class SGLangConfig:
         if not pkg_version.is_version_greater_or_equal("sglang", "0.5.10.post1"):
             raise RuntimeError("Needs sglang>=0.5.10.post1 to run the code.")
         return args
+
+
+@dataclass
+class PRMScorerConfig:
+    """Declare one process-reward scorer loaded from a dotted Python path."""
+
+    path: str = field(
+        default="",
+        metadata={
+            "help": "Dotted path to a BaseScorer subclass, for example "
+            "'my_project.scorers.MyScorer'."
+        },
+    )
+    weight: float = field(
+        default=1.0,
+        metadata={
+            "help": "Multiplier applied to this scorer's reward contribution. "
+            "Raw scorer metrics remain unweighted."
+        },
+    )
+    enabled: bool = field(
+        default=True,
+        metadata={"help": "Skip this scorer when false."},
+    )
+    kwargs: dict = field(
+        default_factory=dict,
+        metadata={"help": "Additional keyword arguments for the scorer constructor."},
+    )
+
+
+@dataclass
+class PRMAdvantageShapingConfig:
+    """Control how direct process signals modify outcome advantages."""
+
+    mode: str = field(
+        default="additive",
+        metadata={
+            "help": "Advantage shaping strategy. 'additive' adds process rewards "
+            "after GAE and advantage normalization. 'gvpo' treats negative process "
+            "rewards as failed-token indicators and applies piecewise GVPO shaping. "
+            "'process_weighted' expects process rewards in [0, 1], scales "
+            "non-negative advantages by them, and replaces negative advantages "
+            "with a positive process reward when one is present. It is incompatible "
+            "with actor.mask_no_eos_with_zero=True.",
+            "choices": ["additive", "gvpo", "process_weighted"],
+        },
+    )
+    negative_scale: float = field(
+        default=0.2,
+        metadata={
+            "help": "GVPO multiplier b for failed tokens with negative outcome "
+            "advantage; their result is (1 + b) * advantage."
+        },
+    )
+    zero_penalty: float = field(
+        default=0.4,
+        metadata={
+            "help": "Negative magnitude assigned by GVPO to failed tokens whose "
+            "outcome advantage is approximately zero."
+        },
+    )
+    zero_eps: float = field(
+        default=1e-6,
+        metadata={
+            "help": "Absolute outcome-advantage tolerance for GVPO's zero branch."
+        },
+    )
+
+    def __post_init__(self) -> None:
+        if self.mode not in {"additive", "gvpo", "process_weighted"}:
+            raise ValueError(
+                "PRM advantage shaping mode must be 'additive', 'gvpo', or "
+                f"'process_weighted', got {self.mode!r}"
+            )
+        for name in ("negative_scale", "zero_penalty", "zero_eps"):
+            value = getattr(self, name)
+            if not math.isfinite(value) or value < 0:
+                raise ValueError(
+                    f"PRM advantage shaping {name} must be finite and non-negative, "
+                    f"got {value}"
+                )
+
+
+@dataclass
+class PRMConfig:
+    """Process-reward scoring and advantage shaping for agent rollouts."""
+
+    enabled: bool = field(
+        default=True,
+        metadata={
+            "help": "Enable process rewards when scorers are configured. An empty "
+            "scorer list is always a no-op."
+        },
+    )
+    advantage_shaping: PRMAdvantageShapingConfig = field(
+        default_factory=PRMAdvantageShapingConfig,
+        metadata={
+            "help": "How direct process signals are combined with outcome advantages."
+        },
+    )
+    scorers: list[PRMScorerConfig] = field(
+        default_factory=list,
+        metadata={"help": "Process-reward scorers whose weighted outputs are summed."},
+    )
+
+    error_policy: str = field(
+        default="reject",
+        metadata={
+            "help": "On v1 proxy PRM errors: reject the trajectory or keep pre-scoring rewards.",
+            "choices": ["reject", "keep_original"],
+        },
+    )
+
+    def __post_init__(self) -> None:
+        if self.error_policy not in {"reject", "keep_original"}:
+            raise ValueError("PRM error_policy must be reject or keep_original")
+
+
+@dataclass
+class RolloutTraceConfig:
+    """Opt-in v1 proxy session timing for step rollout breakdown."""
+
+    enabled: bool = field(
+        default=False,
+        metadata={"help": "Track v1 agent sessions for step rollout timing breakdown."},
+    )
 
 
 @dataclass
@@ -2374,9 +3428,24 @@ class AgentConfig:
         default="qwen",
         metadata={"help": "Parser for tool calls in model output."},
     )
+    tool_call_parser_allow_recovery: bool = field(
+        default=True,
+        metadata={
+            "help": "Allow permissive tool-call parsing (legacy behavior). "
+            "False currently requires tool_call_parser='qwen3_coder': validate "
+            "the complete XML call structure without tag repairs, partial-call "
+            "extraction, or SGLang/vLLM fallback. Invalid tool protocol is "
+            "cached as a model interaction and returned as non-retryable "
+            "invalid_tool_json. Argument schema validation remains with the tool."
+        },
+    )
     reasoning_parser: str = field(
         default="qwen3",
         metadata={"help": "Parser for reasoning content (<think> tags)."},
+    )
+    chat_template_kwargs: dict[str, Any] = field(
+        default_factory=dict,
+        metadata={"help": "Default chat template arguments for proxy requests."},
     )
     chat_template_type: str = field(
         default="hf",
@@ -2391,7 +3460,10 @@ class AgentConfig:
     )
     turn_discount: float = field(
         default=1.0,
-        metadata={"help": "Discount factor for multi-turn reward propagation."},
+        metadata={
+            "help": "Discount factor for reward propagation in 'individual' "
+            "export. Concat leaves keep their own branch-local outcome reward."
+        },
     )
     export_style: str = field(
         default="individual",
@@ -2399,8 +3471,9 @@ class AgentConfig:
             "help": "Export style: 'individual' (all interactions) or 'concat' (leaf nodes only). "
             "The 'individual' style exports each interaction (input-output-reward) step separately, "
             "and treats them as independent samples to train the model. "
-            "The 'concat' style exports only the final concatenated trajectory from the root. "
-            "It is only suitable for linear conversation histories without token mismatching (whether valid depends on the tokenizer).",
+            "The 'concat' style exports every leaf as a full root-to-leaf trajectory, "
+            "so branched histories produce multiple training samples. It requires "
+            "token-compatible parent/child prompts (whether valid depends on the tokenizer).",
             "choices": ["individual", "concat"],
         },
     )
@@ -2457,10 +3530,29 @@ class AgentConfig:
             "help": "Timeout in seconds to wait for additional reward updates before finalizing a session."
         },
     )
+    prm: PRMConfig = field(
+        default_factory=PRMConfig,
+        metadata={
+            "help": "Process-reward shaping applied by the v1 or v2 proxy on concat "
+            "trajectory export, before interactions are serialized."
+        },
+    )
+    rollout_trace: RolloutTraceConfig = field(
+        default_factory=RolloutTraceConfig,
+        metadata={"help": "Optional v1 session timing for step rollout breakdown."},
+    )
 
     def __post_init__(self) -> None:
         if not self.agent_cls_path:
             raise ValueError("agent_cls_path must be a non-empty import path")
+        if (
+            not self.tool_call_parser_allow_recovery
+            and self.tool_call_parser != "qwen3_coder"
+        ):
+            raise ValueError(
+                "tool_call_parser_allow_recovery=False requires "
+                "tool_call_parser='qwen3_coder'"
+            )
         if len(self.scheduling_spec) != 1:
             raise ValueError(
                 f"scheduling_spec must contain exactly 1 SchedulingSpec, got {len(self.scheduling_spec)}"
@@ -2472,6 +3564,48 @@ class AgentConfig:
                 "set_reward_finish_timeout must be non-negative, "
                 f"got {self.set_reward_finish_timeout}"
             )
+
+
+@dataclass
+class BackendRoutingConfig:
+    """Optional v1 trajectory routing through the shared v2 Router service.
+
+    Set `rollout.backend_routing.enabled: true` with SGLang in single-controller
+    mode. The controller starts a router automatically unless `router_addr` and
+    its `admin_api_key` are supplied through private configuration.
+
+    New sessions choose a healthy backend with the fewest outstanding execution
+    leases divided by capacity; ties are random. Subsequent requests retain the
+    same backend for cache locality. This score counts in-flight requests, not
+    tokens, active trajectories, or GPU utilization. Capacity normalizes the
+    score without changing native concurrency. Generation goes directly to the
+    backend; the router only handles metadata.
+
+    Pausing fences admission and drains executions before native generation is
+    paused for weight publication. An ambiguous execution fails the pool and
+    requires restarting the experiment; it is never automatically replayed.
+    """
+
+    enabled: bool = False
+    """Route each generation execution; retain existing routing when false."""
+    router_addr: str | None = None
+    """Reachable existing Router URL; None starts one on the Controller node."""
+    admin_api_key: str | None = None
+    """Existing Router credential; generated per run for an owned subprocess."""
+    capacity: int | None = None
+    """Positive normalization capacity; defaults to SGLang max_running_requests."""
+    metadata_timeout: float = 30.0
+    """Maximum seconds to resolve a metadata operation with idempotent retries."""
+    control_timeout: float = 1800.0
+    """Maximum seconds of backend unavailability or draining; excludes training pauses."""
+
+    def __post_init__(self):
+        if self.capacity is not None and self.capacity <= 0:
+            raise ValueError("backend_routing.capacity must be positive")
+        if self.metadata_timeout <= 0 or self.control_timeout <= 0:
+            raise ValueError("backend routing timeouts must be positive")
+        if self.router_addr and not self.admin_api_key:
+            raise ValueError("An existing backend Router requires admin_api_key")
 
 
 @dataclass
@@ -2505,6 +3639,14 @@ class InferenceEngineConfig:
             "help": "Maximum off-policyness for the head. "
             "If the current version is more than this many versions behind, "
             "the request will not be accepted.",
+        },
+    )
+    mask_stale_tokens: bool = field(
+        default=False,
+        metadata={
+            "help": "Mask actor loss targets whose token policy-version age exceeds "
+            "max_head_offpolicyness. Disabled by default to preserve existing "
+            "training behavior; does not reject rollouts or change scheduling."
         },
     )
     enable_rollout_tracing: bool = field(
@@ -2640,6 +3782,8 @@ class InferenceEngineConfig:
         default="round_robin",
         metadata={"help": "Routing strategy for the inference-service router."},
     )
+    backend_routing: BackendRoutingConfig = field(default_factory=BackendRoutingConfig)
+    """v1 direct generation routing; independent of DataProxy owner routing."""
     poll_interval: float = field(
         default=5.0,
         metadata={
@@ -2662,6 +3806,28 @@ class InferenceEngineConfig:
         default=None,
         metadata={"help": "API key for the external OpenAI-compatible provider."},
     )
+
+    # Derived on the controller and carried to workers by dataclass RPC.
+    generation_limits: _GenerationLimits = field(
+        default_factory=_GenerationLimits, init=False, repr=False, compare=False
+    )
+
+    @property
+    def effective_context_length(self) -> int | None:
+        return self.generation_limits.context_length
+
+    def with_server_context(
+        self, server_args: Mapping[str, Any] | None
+    ) -> "InferenceEngineConfig":
+        """Resolve the server window without changing a shared rollout config."""
+        from areal.api.alloc_mode import ModelAllocation
+
+        config = copy(self)
+        backend = None
+        if server_args and self.backend != MISSING:
+            backend = ModelAllocation.from_str(self.backend).backend
+        config.generation_limits = resolve_generation_limits(backend, server_args)
+        return config
 
     def __post_init__(self):
         """Validate scheduling_spec length."""
@@ -3061,6 +4227,42 @@ class ClusterSpecConfig:
         default=8,
         metadata={"help": "Number of GPUs per node (physical)."},
     )
+    ray_port: int = field(
+        default=6379,
+        metadata={
+            "help": "Port of the Ray head (GCS). Used by the in-package Ray "
+            "bootstrap of the Ray launcher when assembling a multi-node "
+            "cluster inside a platform job. Must be between 1 and 65535; "
+            "dynamic port selection with 0 is not supported."
+        },
+    )
+    ray_dashboard_port: int = field(
+        default=8265,
+        metadata={"help": "Port of the Ray dashboard on the head node."},
+    )
+    ray_bootstrap_timeout_seconds: int = field(
+        default=900,
+        metadata={
+            "help": "How long the Ray bootstrap head waits for all "
+            "cluster.n_nodes nodes to join before failing."
+        },
+    )
+
+    @staticmethod
+    def validate_ray_port(ray_port: int) -> None:
+        if (
+            not isinstance(ray_port, int)
+            or isinstance(ray_port, bool)
+            or not 1 <= ray_port <= 65535
+        ):
+            raise ValueError(
+                "cluster.ray_port must be an integer between 1 and 65535; "
+                "0 is unsupported because workers cannot discover a "
+                f"dynamically selected Ray head port. Got {ray_port!r}."
+            )
+
+    def __post_init__(self) -> None:
+        self.validate_ray_port(self.ray_port)
 
 
 @dataclass
@@ -3077,6 +4279,48 @@ class SchedulerConfig:
 
 
 @dataclass
+class DatasetSourceConfig:
+    """One source in a dataset mixture."""
+
+    path: str = field(
+        default=MISSING,
+        metadata={"help": "Local path or HuggingFace name for this dataset source."},
+    )
+    type: str = field(
+        default=MISSING,
+        metadata={"help": "Training data type, for example 'rl'."},
+    )
+    teacher_group: str | None = field(
+        default=None,
+        metadata={"help": "Optional MOPD teacher group applied to this entire source."},
+    )
+    split: str | None = field(
+        default=None,
+        metadata={"help": "Optional split override for this dataset source."},
+    )
+    max_length: int | None = field(
+        default=None,
+        metadata={"help": "Optional maximum sequence length for this source."},
+    )
+    dataset_kwargs: dict[str, Any] = field(
+        default_factory=dict,
+        metadata={"help": "Extra keyword arguments for this source's loader."},
+    )
+
+    def __post_init__(self) -> None:
+        for name in ("path", "type"):
+            value = getattr(self, name)
+            if not isinstance(value, str) or not value.strip() or value == MISSING:
+                raise ValueError(f"dataset source {name} must be a non-empty string")
+        if self.teacher_group is not None and (
+            not isinstance(self.teacher_group, str) or not self.teacher_group.strip()
+        ):
+            raise ValueError(
+                "dataset source teacher_group must be a non-empty string or null"
+            )
+
+
+@dataclass
 class _DatasetConfig:
     """Configuration for dataset loading and preprocessing."""
 
@@ -3084,15 +4328,33 @@ class _DatasetConfig:
         default="train",
         metadata={"help": "Dataset split to use, e.g., 'train', 'test'."},
     )
-    path: str = field(
-        default=MISSING,
+    path: str | None = field(
+        default=None,
+        metadata={"help": "Path to one dataset. Mutually exclusive with sources."},
+    )
+    type: str | None = field(
+        default=None,
         metadata={
-            "help": "Path to the dataset. Can be a local path or a HuggingFace dataset name."
+            "help": "Training data type for path. Mutually exclusive with sources."
         },
     )
-    type: str = field(
-        default=MISSING,
-        metadata={"help": "Type of training method, e.g., 'sft', 'rl', etc."},
+    sources: list[DatasetSourceConfig] = field(
+        default_factory=list,
+        metadata={
+            "help": "Dataset mixture sources. MOPD requires every source to declare "
+            "a teacher_group."
+        },
+    )
+    mixture_sampling_policy: str = field(
+        default="proportional",
+        metadata={
+            "help": (
+                "How a routed mixture represents sources in one epoch: "
+                "'proportional' preserves source-size proportions; 'uniform' "
+                "balances source counts by deterministically cycling shorter sources."
+            ),
+            "choices": ["proportional", "uniform"],
+        },
     )
     batch_size: int = field(
         default=1, metadata={"help": "Batch size for the dataloader"}
@@ -3148,6 +4410,15 @@ class _DatasetConfig:
             "(e.g. HuggingFace datasets that require downloading and preprocessing)."
         },
     )
+
+    def __post_init__(self) -> None:
+        if self.mixture_sampling_policy not in ("proportional", "uniform"):
+            raise ValueError(
+                "mixture_sampling_policy must be 'proportional' or 'uniform', "
+                f"got {self.mixture_sampling_policy!r}"
+            )
+        if self.sources and (self.path is not None or self.type is not None):
+            raise ValueError("dataset path/type cannot be combined with sources")
 
 
 @dataclass
@@ -3394,6 +4665,184 @@ class TeacherConfig:
 
 
 @dataclass
+class MOPDTeacherSpec:
+    """Checkpoint specification for one MOPD teacher."""
+
+    path: str = field(
+        default=MISSING,
+        metadata={"help": "Local or shared-filesystem teacher checkpoint path."},
+    )
+
+    def __post_init__(self):
+        if not isinstance(self.path, str) or not self.path.strip():
+            raise ValueError("MOPD teacher path must be a non-empty string")
+
+
+@dataclass
+class MOPDTeacherManagerConfig:
+    """Checkpoint provider configuration for phase-scoped MOPD teachers."""
+
+    type: str = field(
+        default="disk",
+        metadata={
+            "help": "Teacher checkpoint provider.",
+            "choices": ["disk", "local_memory"],
+        },
+    )
+    staging_root: str = field(
+        default="/dev/shm/areal-mopd",
+        metadata={"help": "Node-local staging root for local_memory providers."},
+    )
+    min_free_bytes: int | None = field(
+        default=None,
+        metadata={
+            "help": "Optional minimum free space required after staging a checkpoint."
+        },
+    )
+
+    def __post_init__(self):
+        if self.type not in ("disk", "local_memory"):
+            raise ValueError(
+                "mopd.manager.type must be either 'disk' or 'local_memory', "
+                f"got {self.type!r}"
+            )
+        if not isinstance(self.staging_root, str) or not self.staging_root.strip():
+            raise ValueError("mopd.manager.staging_root must be a non-empty string")
+        if self.min_free_bytes is not None and self.min_free_bytes < 0:
+            raise ValueError(
+                "mopd.manager.min_free_bytes must be non-negative or None, "
+                f"got {self.min_free_bytes}"
+            )
+
+
+@dataclass
+class MOPDLossConfig:
+    """Coefficients for joint RL and multi-teacher distillation training."""
+
+    rl_coefficient: float = field(
+        default=0.0,
+        metadata={"help": "Coefficient applied to the RL objective."},
+    )
+    distillation_coefficient: float = field(
+        default=1.0,
+        metadata={"help": "Coefficient applied to the MOPD objective."},
+    )
+    importance_ratio_cap: float = field(
+        default=5.0,
+        metadata={"help": "Positive cap applied to the behavior-policy ratio."},
+    )
+
+    def __post_init__(self):
+        for name in ("rl_coefficient", "distillation_coefficient"):
+            value = getattr(self, name)
+            if not isinstance(value, (int, float)) or isinstance(value, bool):
+                raise ValueError(f"mopd.loss.{name} must be a finite number")
+            if not math.isfinite(value) or value < 0:
+                raise ValueError(
+                    f"mopd.loss.{name} must be finite and non-negative, got {value}"
+                )
+        if self.rl_coefficient == 0 and self.distillation_coefficient == 0:
+            raise ValueError("MOPD loss coefficients cannot both be zero")
+        if (
+            not isinstance(self.importance_ratio_cap, (int, float))
+            or isinstance(self.importance_ratio_cap, bool)
+            or not math.isfinite(self.importance_ratio_cap)
+            or self.importance_ratio_cap <= 0
+        ):
+            raise ValueError(
+                "mopd.loss.importance_ratio_cap must be finite and positive"
+            )
+
+
+@dataclass
+class MOPDTeacherEngineConfig(TrainEngineConfig):
+    """Forward-only scoring engine configuration used by MOPD teachers."""
+
+    disable_dropout: bool = field(
+        default=True,
+        metadata={"help": "Disable dropout for deterministic teacher scoring."},
+    )
+    optimizer: OptimizerConfig | None = field(
+        default=None,
+        metadata={"help": "MOPD scoring teachers do not construct an optimizer."},
+    )
+
+    def __post_init__(self) -> None:
+        super().__post_init__()
+        if self.optimizer is not None:
+            raise ValueError("MOPDTeacherEngineConfig.optimizer must be null")
+        if not self.disable_dropout:
+            raise ValueError("MOPDTeacherEngineConfig.disable_dropout must be true")
+
+
+@dataclass
+class MOPDConfig:
+    """Configuration for multi-teacher on-policy distillation."""
+
+    teachers: dict[str, MOPDTeacherSpec] = field(default_factory=dict)
+    teacher_groups: dict[str, dict[str, float]] = field(default_factory=dict)
+    teacher_engine: MOPDTeacherEngineConfig = field(
+        default_factory=MOPDTeacherEngineConfig
+    )
+    manager: MOPDTeacherManagerConfig = field(default_factory=MOPDTeacherManagerConfig)
+    loss: MOPDLossConfig = field(default_factory=MOPDLossConfig)
+
+    def __post_init__(self):
+        if not self.teachers:
+            raise ValueError("mopd.teachers must not be empty")
+        if not self.teacher_groups:
+            raise ValueError("mopd.teacher_groups must not be empty")
+
+        for teacher_id, teacher in self.teachers.items():
+            if not isinstance(teacher_id, str) or not teacher_id.strip():
+                raise ValueError("mopd teacher ids must be non-empty strings")
+            if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", teacher_id) is None:
+                raise ValueError(
+                    "mopd teacher ids must be filename-safe and match "
+                    "[A-Za-z0-9][A-Za-z0-9_.-]*"
+                )
+            if not isinstance(teacher, MOPDTeacherSpec):
+                raise ValueError(
+                    f"mopd.teachers[{teacher_id!r}] must be an MOPDTeacherSpec"
+                )
+
+        for teacher_group, weights in self.teacher_groups.items():
+            if not isinstance(teacher_group, str) or not teacher_group.strip():
+                raise ValueError("mopd teacher group ids must be non-empty strings")
+            if not weights:
+                raise ValueError(
+                    f"mopd.teacher_groups[{teacher_group!r}] must not be empty"
+                )
+
+            has_positive_weight = False
+            for teacher_id, weight in weights.items():
+                if teacher_id not in self.teachers:
+                    raise ValueError(
+                        f"mopd.teacher_groups[{teacher_group!r}] references "
+                        f"unknown teacher {teacher_id!r}"
+                    )
+                if not isinstance(weight, (int, float)) or isinstance(weight, bool):
+                    raise ValueError(
+                        f"mopd.teacher_groups[{teacher_group!r}]"
+                        f"[{teacher_id!r}] must be a "
+                        "finite non-negative number"
+                    )
+                if not math.isfinite(weight) or weight < 0:
+                    raise ValueError(
+                        f"mopd.teacher_groups[{teacher_group!r}]"
+                        f"[{teacher_id!r}] must be finite "
+                        f"and non-negative, got {weight}"
+                    )
+                has_positive_weight = has_positive_weight or weight > 0
+
+            if not has_positive_weight:
+                raise ValueError(
+                    f"mopd.teacher_groups[{teacher_group!r}] must contain at least "
+                    "one positive weight"
+                )
+
+
+@dataclass
 class PPOConfig(BaseExperimentConfig):
     """Configuration for Proximal Policy Optimization (PPO) reinforcement learning experiments."""
 
@@ -3421,6 +4870,10 @@ class PPOConfig(BaseExperimentConfig):
             )
         },
     )
+    mopd: MOPDConfig | None = field(
+        default=None,
+        metadata={"help": "Optional multi-teacher on-policy distillation config."},
+    )
     dynamic_bs: bool = field(
         default=False,
         metadata={
@@ -3432,6 +4885,32 @@ class PPOConfig(BaseExperimentConfig):
 
     def __post_init__(self):
         """Validate the eval generation config."""
+        if self.actor.uses_explicit_kl_loss() and self.ref is None:
+            raise ValueError(
+                "Explicit reference KL requires a reference model ('ref' config)."
+            )
+        # Ordinary advantage preparation replaces behavior scores when
+        # recomputing. Pure MOPD keeps both scores and can still filter.
+        pure_mopd = self.mopd is not None and self.mopd.loss.rl_coefficient == 0
+        if not self.actor.use_decoupled_loss and not (
+            pure_mopd and self.actor.recompute_logprob
+        ):
+            for spec in self.actor.losses.values():
+                if not spec.is_active_reference_kl:
+                    continue
+                rejection = spec.kwargs.get("rejection_sampling")
+                if (
+                    isinstance(rejection, Mapping)
+                    and rejection.get("action", "mask") == "mask"
+                ):
+                    raise ValueError(
+                        "Named reference_kl rejection_sampling requires "
+                        "actor.use_decoupled_loss or pure MOPD with actor.recompute_logprob"
+                    )
+        if self.teacher is not None and self.mopd is not None:
+            raise ValueError("teacher and mopd cannot be configured at the same time")
+        if self.mopd is not None:
+            self._validate_mopd_config()
         if self.eval_gconfig is None:
             self.eval_gconfig = self.gconfig.new()
         if self.rollout.deterministic_sampling:
@@ -3461,7 +4940,180 @@ class PPOConfig(BaseExperimentConfig):
         # the engine config. Single source of truth: gconfig.lora_name.
         if self.rollout.use_lora and not self.rollout.lora_name:
             self.rollout.lora_name = self.gconfig.lora_name
+        prm = self.rollout.agent.prm
+        # TODO(agent): Define an explicit scorer contract for converting dense
+        # per-token rewards into whole-turn rewards before supporting folded PRM.
+        # A dense vector may represent either independent token signals or a
+        # normalized turn total, so the actor cannot infer the correct reduction.
+        if prm.enabled and prm.scorers and not self.actor.token_rewards_as_adv:
+            raise ValueError(
+                "rollout.agent.prm scorers currently require "
+                "actor.token_rewards_as_adv=True; folded process rewards are "
+                "not supported yet"
+            )
+        # Actor overrides own process semantics. Keep legacy validation only
+        # when the default pipeline will actually consume the legacy selection.
+        advantage = self.actor.advantage
+        process = advantage.process_adv_shaping
+        uses_legacy_process = advantage.compute.implementation in {
+            "default",
+            "areal.trainer.ppo.advantage.compute_advantages",
+        } and (process is None or process.implementation == "auto")
+        if (
+            prm.enabled
+            and uses_legacy_process
+            and prm.advantage_shaping.mode in {"gvpo", "process_weighted"}
+            and not self.actor.token_rewards_as_adv
+        ):
+            raise ValueError(
+                f"{prm.advantage_shaping.mode!r} advantage shaping requires "
+                "actor.token_rewards_as_adv=True"
+            )
+        if (
+            prm.enabled
+            and uses_legacy_process
+            and prm.advantage_shaping.mode == "process_weighted"
+            and self.actor.mask_no_eos_with_zero
+        ):
+            raise ValueError(
+                "'process_weighted' advantage shaping is incompatible with "
+                "actor.mask_no_eos_with_zero=True"
+            )
+        if prm.enabled and prm.scorers:
+            if self.rollout._version not in {"v1", "v2"}:
+                raise ValueError(
+                    "rollout.agent.prm requires rollout._version='v1' or 'v2'"
+                )
+            if self.rollout._version == "v2" and self.rollout.api_url is not None:
+                raise ValueError(
+                    "PRM scorers do not support v2 external-model mode "
+                    "(rollout.api_url); scoring requires token-backed interactions"
+                )
+            if self.rollout.agent.export_style != "concat":
+                raise ValueError(
+                    "rollout.agent.prm currently requires export_style='concat'"
+                )
+            if self.rollout.agent.chat_template_type != "concat":
+                raise ValueError(
+                    "rollout.agent.prm currently requires chat_template_type='concat'"
+                )
         super().__post_init__()
+
+    def _validate_mopd_config(self):
+        """Validate MOPD engine topology before any workers are created."""
+        from areal.api.alloc_mode import ModelAllocation, ParallelStrategy
+
+        assert self.mopd is not None
+        self._validate_mopd_dataset_sources("train_dataset", self.train_dataset)
+        if self.valid_dataset is not None:
+            self._validate_mopd_dataset_sources("valid_dataset", self.valid_dataset)
+        if self.mopd.loss.distillation_coefficient == 0:
+            # A pure-RL MOPD plan only scales the actor objective. It must not
+            # require teacher workers, checkpoint compatibility, or colocated
+            # actor/rollout infrastructure to initialize successfully.
+            return
+        teacher_engine = self.mopd.teacher_engine
+
+        if not self.actor.backend.startswith("megatron:"):
+            raise ValueError("mopd requires a Megatron actor backend")
+        if not teacher_engine.backend.startswith("megatron:"):
+            raise ValueError("mopd.teacher_engine backend must be Megatron")
+        if teacher_engine._version != "v1":
+            raise ValueError("mopd.teacher_engine currently requires _version='v1'")
+        requires_rl = self.mopd.loss.rl_coefficient > 0
+        requires_ref = self.ref is not None and (
+            (requires_rl and self.actor.kl_ctl > 0)
+            or self.actor.uses_explicit_kl_loss()
+        )
+        if requires_ref and self.ref._version != "v1":
+            raise ValueError(
+                "mopd with both teacher scoring and reference scoring currently "
+                "requires ref._version='v1'"
+            )
+        if not self.rollout.backend.startswith("sglang:"):
+            raise ValueError("mopd requires an SGLang rollout backend")
+        if self.actor.weight_update_mode != "awex":
+            raise ValueError("mopd requires actor.weight_update_mode='awex'")
+        if teacher_engine.optimizer is not None:
+            raise ValueError("mopd.teacher_engine.optimizer must be null")
+        if not teacher_engine.disable_dropout:
+            raise ValueError("mopd.teacher_engine.disable_dropout must be true")
+
+        teacher_schedule = teacher_engine.scheduling_strategy
+        if (
+            teacher_schedule.type != SchedulingStrategyType.colocation.value
+            or teacher_schedule.target != "actor"
+            or not teacher_schedule.fork
+        ):
+            raise ValueError(
+                "the current MOPD v1 runtime supports teacher colocation "
+                "target='actor' with fork=true"
+            )
+
+        rollout_schedule = self.rollout.scheduling_strategy
+        if (
+            rollout_schedule.type != SchedulingStrategyType.colocation.value
+            or rollout_schedule.target != "actor"
+            or not rollout_schedule.fork
+        ):
+            raise ValueError(
+                "the current MOPD v1 runtime supports rollout colocation "
+                "target='actor' with fork=true"
+            )
+        actor_worker_ports = self.actor.scheduling_spec[0].port_count
+        if actor_worker_ports < 2:
+            raise ValueError(
+                "the current MOPD v1 runtime requires actor.scheduling_spec[0]."
+                f"port_count >= 2, got {actor_worker_ports}"
+            )
+
+        actor_alloc = ModelAllocation.from_str(self.actor.backend, name="actor")
+        teacher_alloc = ModelAllocation.from_str(
+            teacher_engine.backend, name="mopd_teacher"
+        )
+        if not ParallelStrategy.parallelism_eq(
+            actor_alloc.parallel, teacher_alloc.parallel
+        ):
+            raise ValueError(
+                "mopd teacher and actor must use the same parallel strategy"
+            )
+        if self.mopd.manager.type == "local_memory":
+            if self.scheduler.type != "local":
+                raise ValueError(
+                    "mopd local_memory provider requires scheduler.type='local' "
+                    "so controller and teacher workers share the same host"
+                )
+            if actor_alloc.parallel.world_size > self.cluster.n_gpus_per_node:
+                raise ValueError(
+                    "mopd local_memory provider only supports a single node; use "
+                    "disk for multi-node runs"
+                )
+
+    def _validate_mopd_dataset_sources(
+        self,
+        name: str,
+        dataset_config: TrainDatasetConfig | ValidDatasetConfig,
+    ) -> None:
+        """Require one configured teacher group for every MOPD dataset source."""
+        assert self.mopd is not None
+        if not dataset_config.sources:
+            raise ValueError(f"{name}.sources must not be empty when mopd is enabled")
+        if dataset_config.path is not None or dataset_config.type is not None:
+            raise ValueError(
+                f"{name}.path/type cannot be used with {name}.sources in MOPD"
+            )
+        for index, source in enumerate(dataset_config.sources):
+            teacher_group = source.teacher_group
+            if not isinstance(teacher_group, str) or not teacher_group.strip():
+                raise ValueError(
+                    f"{name}.sources[{index}].teacher_group must be configured "
+                    "when mopd is enabled"
+                )
+            if teacher_group not in self.mopd.teacher_groups:
+                raise ValueError(
+                    f"{name}.sources[{index}].teacher_group references unknown "
+                    f"MOPD teacher group {teacher_group!r}"
+                )
 
 
 @dataclass
@@ -3569,7 +5221,7 @@ def save_config(cfg, log_dir):
     os.makedirs(log_dir, exist_ok=True)
     config_save_path = os.path.join(log_dir, "config.yaml")
     with open(config_save_path, "w") as f:
-        config_dict: dict = asdict(cfg)
+        config_dict: dict = redact_sensitive_config(asdict(cfg))
         yaml.dump(
             config_dict,
             f,

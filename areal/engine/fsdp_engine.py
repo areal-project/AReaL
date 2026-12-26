@@ -4,9 +4,12 @@ from __future__ import annotations
 
 import copy
 import dataclasses
+import functools
 import gc
+import inspect
 import math
 import os
+import re
 import time
 from collections.abc import Callable, Iterator
 from concurrent.futures import Future
@@ -58,9 +61,17 @@ from areal.api import (
 )
 from areal.api.cli_args import OptimizerConfig, PerfTracerConfig, TrainEngineConfig
 from areal.api.io_struct import DeviceRuntimeInfo
+from areal.api.loss import (
+    LossFunction,
+    LossNormalizer,
+    LossValue,
+    strip_actor_loss_inputs,
+)
 from areal.engine.core import (
     aggregate_eval_losses,
+    compute_microbatch_loss_weight,
     compute_total_loss_weight,
+    normalize_loss,
     reorder_and_pad_outputs,
 )
 from areal.engine.core.distributed import (
@@ -80,6 +91,12 @@ from areal.engine.core.model import (
 from areal.engine.fsdp_utils import (
     fsdp2_load_full_state_dict,
     get_cosine_schedule_with_warmup,
+)
+from areal.engine.fsdp_utils.attn_impl import (
+    PACKED_MASK_ATTN_IMPLS,
+    PACKED_SEQ_BOUNDS_KWARG,
+    build_packed_attention_mask,
+    register_packed_sdpa,
 )
 from areal.engine.fsdp_utils.checkpoint import DCPState
 from areal.engine.fsdp_utils.grad import fsdp2_clip_grad_norm
@@ -115,6 +132,7 @@ from areal.utils import (
 )
 from areal.utils.constants import DIST_GROUP_DEFAULT_TIMEOUT
 from areal.utils.data import (
+    TRANSPORT_DUMMY_KEY,
     MicroBatchItem,
     MicroBatchList,
     amend_position_ids,
@@ -129,10 +147,12 @@ from areal.utils.data import (
 from areal.utils.functional import gather_logprobs, gather_logprobs_entropy
 from areal.utils.hf_utils import load_hf_processor_and_tokenizer, load_hf_tokenizer
 from areal.utils.lr_scheduler import get_num_warmup_steps
+from areal.utils.moe_metrics import MoEMetrics
 from areal.utils.network import find_free_ports, format_host_for_url, gethostip
 from areal.utils.offload import is_tms_enabled, torch_memory_saver
 from areal.utils.perf_tracer import trace_perf, trace_scope
 from areal.utils.save_load import get_state_dict_from_repo_id_or_path
+from areal.utils.training_metrics import export_training_metrics, record_training_batch
 
 if TYPE_CHECKING:
     from areal.api import Scheduler
@@ -178,7 +198,12 @@ class _PendingWeightUpdateBucket:
     stream: torch.cuda.Stream | None = None
 
 
-_MULTIMODAL_FORWARD_KEYS = ("image_grid_thw", "pixel_values", "video_grid_thw")
+_MULTIMODAL_FORWARD_KEYS = (
+    "image_grid_thw",
+    "pixel_values",
+    "pixel_values_videos",
+    "video_grid_thw",
+)
 
 
 def _is_multimodal_payload_key(key: str) -> bool:
@@ -218,6 +243,17 @@ def _prepare_multimodal_forward_inputs(
 
 
 class FSDPEngine(TrainEngine):
+    # Text packing metadata that must not reach the vision tower.
+    _TEXT_PACKING_KWARGS = (
+        "cu_seqlens",
+        "max_seqlen",
+        "cu_seq_lens_q",
+        "cu_seq_lens_k",
+        "max_length_q",
+        "max_length_k",
+        PACKED_SEQ_BOUNDS_KWARG,
+    )
+
     def __init__(self, config: TrainEngineConfig):
         self.config = config
         self.optimizer_config = config.optimizer
@@ -266,6 +302,14 @@ class FSDPEngine(TrainEngine):
         self._offload_depth: int = 0
         self._per_layer_optim_wrapper: PerLayerOptimWrapper | None = None
         self.enable_tree_training: bool = self.config.enable_tree_training
+        # sdpa/eager ignore cu_seq_lens, so packed sequences would attend to each
+        # other. flash_attention_* never takes this path.
+        self._use_packed_attn_mask: bool = (
+            self.config.attn_impl in PACKED_MASK_ATTN_IMPLS
+            and not self.enable_tree_training
+        )
+        if self._use_packed_attn_mask and self.config.attn_impl == "sdpa":
+            register_packed_sdpa()
 
     @classmethod
     def from_pretrained(
@@ -346,6 +390,12 @@ class FSDPEngine(TrainEngine):
 
         parallel_strategy = self._make_parallel_strategy(parallel_strategy)
 
+        if (
+            getattr(self.config, "use_score_centering", False)
+            and parallel_strategy.tensor_parallel_size > 1
+            and self.model_config.vocab_size % parallel_strategy.tensor_parallel_size
+        ):
+            raise ValueError("FSDP score centering requires equal vocabulary shards.")
         self.parallel_helper = ParallelHelper.from_parallel_strategy(parallel_strategy)
 
         self.logger.info(
@@ -470,6 +520,24 @@ class FSDPEngine(TrainEngine):
 
         self._create_optimizer(ft_spec)
 
+        self._moe_metrics = MoEMetrics()
+        routers = []
+        for name, module in self.model.named_modules():
+            if type(module).__name__ in ("Qwen3MoeTopKRouter", "Qwen3_5MoeTopKRouter"):
+                match = re.search(r"layers\.(\d+)\.", name)
+                if match is not None:
+                    routers.append((match.group(1), module))
+        if routers:
+            num_experts = routers[0][1].num_experts
+
+            def extract_counts(output: tuple[torch.Tensor, ...]) -> torch.Tensor:
+                indices = output[2].reshape(-1)
+                return torch.zeros(
+                    num_experts, dtype=torch.int64, device=indices.device
+                ).scatter_add_(0, indices, torch.ones_like(indices, dtype=torch.int64))
+
+            self._moe_metrics.attach(self.model, routers, extract_counts)
+
         if self.config.fsdp.per_layer_optim_step:
             if self.optimizer_config.type != "adam":
                 raise ValueError(
@@ -506,6 +574,8 @@ class FSDPEngine(TrainEngine):
         return self._cpu_group
 
     def destroy(self):
+        if hasattr(self, "_moe_metrics"):
+            self._moe_metrics.close()
         self._initialized = False
         if hasattr(self, "optimizer"):
             del self.optimizer
@@ -583,6 +653,8 @@ class FSDPEngine(TrainEngine):
         group_size: int = 1,
         reward_normalization: bool = False,
         drop_incomplete_group: bool = False,
+        min_usable_group_size: int = 1,
+        reward_normalization_use_std: bool = True,
     ) -> list[dict[str, Any]]:
         self._check_rollout_engine_connected()
         return self.rollout_coordinator.rollout_batch(
@@ -590,7 +662,9 @@ class FSDPEngine(TrainEngine):
             workflow=workflow,
             workflow_kwargs=workflow_kwargs,
             group_size=group_size,
+            min_usable_group_size=min_usable_group_size,
             reward_normalization=reward_normalization,
+            reward_normalization_use_std=reward_normalization_use_std,
             drop_incomplete_group=drop_incomplete_group,
         )
 
@@ -604,6 +678,9 @@ class FSDPEngine(TrainEngine):
         dynamic_bs: bool = False,
         reward_normalization: bool = False,
         drop_incomplete_group: bool = False,
+        min_usable_group_size: int = 1,
+        reward_normalization_use_std: bool = True,
+        should_accept_kwargs: dict[str, Any] | None = None,
     ) -> list[dict[str, Any]]:
         self._check_rollout_engine_connected()
         return self.rollout_coordinator.prepare_batch(
@@ -611,9 +688,12 @@ class FSDPEngine(TrainEngine):
             workflow=workflow,
             workflow_kwargs=workflow_kwargs,
             should_accept_fn=should_accept_fn,
+            should_accept_kwargs=should_accept_kwargs,
             group_size=group_size,
+            min_usable_group_size=min_usable_group_size,
             dynamic_bs=dynamic_bs,
             reward_normalization=reward_normalization,
+            reward_normalization_use_std=reward_normalization_use_std,
             drop_incomplete_group=drop_incomplete_group,
         )
 
@@ -636,12 +716,16 @@ class FSDPEngine(TrainEngine):
 
     def save(self, meta: SaveLoadMeta):
         with self._offload_aware_context():
+            if meta.weight_format not in ("hf", "dcp"):
+                raise ValueError(f"Unknown weight format {meta.weight_format}. ")
+
+            if meta.with_optim:
+                self._save_lr_scheduler_state(meta.path)
+
             if meta.weight_format == "hf":
                 self._save_model_to_hf(meta.path, meta.tokenizer, meta.processor)
-            elif meta.weight_format == "dcp":
-                self._save_to_dcp(meta.path, meta.with_optim)
             else:
-                raise ValueError(f"Unknown weight format {meta.weight_format}. ")
+                self._save_to_dcp(meta.path, meta.with_optim)
 
             if meta.with_optim and meta.weight_format == "hf":
                 self._save_optimizer_state(meta.path)
@@ -657,6 +741,9 @@ class FSDPEngine(TrainEngine):
 
             if meta.with_optim and meta.weight_format == "hf":
                 self._load_optimizer_state(meta.path)
+
+            if meta.with_optim:
+                self._load_lr_scheduler_state(meta.path)
 
             # Checkpoint load replaces optimizer state tensor objects, losing
             # pinning and normalization established by PerLayerOptimWrapper.__init__.
@@ -738,7 +825,41 @@ class FSDPEngine(TrainEngine):
         ],
         forward_only: bool = False,
     ) -> None:
-        for mb_item in mb_list:
+        mb_items = list(mb_list)
+        n_micro_batches = len(mb_items)
+        if not self.enable_tree_training:
+            counts = torch.tensor(
+                [n_micro_batches, int(not mb_items)], dtype=torch.int64, device="cpu"
+            )
+            dist.all_reduce(counts, op=dist.ReduceOp.MAX, group=self.cpu_group)
+            if counts[1]:
+                raise ValueError("FSDP requires at least one real micro-batch per rank")
+            n_micro_batches = int(counts[0])
+
+        # Model configuration is shared by all ranks, including text-only peers.
+        if self.is_vision_model:
+            has_dummy = torch.tensor(
+                n_micro_batches > len(mb_items)
+                or any(mb.get(TRANSPORT_DUMMY_KEY) is True for mb in mb_list.mbs),
+                dtype=torch.int32,
+                device="cpu",
+            )
+            dist.all_reduce(has_dummy, op=dist.ReduceOp.MAX, group=self.cpu_group)
+            if has_dummy.item():
+                raise ValueError(
+                    "FSDP transport padding is not supported for vision-language "
+                    "models: text-only dummies can skip sharded vision layers "
+                    "and mismatch collectives. Use batches and microbatch settings "
+                    "that require no transport padding. All training ranks stopped "
+                    "before model execution."
+                )
+
+        # Preserve real packing and output metadata while short ranks participate
+        # in every FSDP forward/backward with their shortest valid input.
+        dummy_index = min(range(len(mb_items)), key=mb_list.group_lens.__getitem__)
+        for mb_index in range(n_micro_batches):
+            is_dummy = mb_index >= len(mb_items)
+            mb_item = mb_items[dummy_index if is_dummy else mb_index]
             inputs, ctx = self._prepare_mb_inputs(mb_item)
 
             # Lazily create tree attention metadata just before forward.
@@ -756,6 +877,27 @@ class FSDPEngine(TrainEngine):
                 inputs.update(tree_kwargs)
                 tree_attn_keys = list(tree_kwargs.keys())
 
+            packed_mask_applied = (
+                getattr(self, "_use_packed_attn_mask", False)
+                and self.parallel_helper.sp_size == 1
+                and isinstance(inputs.get("attention_mask"), dict)
+            )
+            if packed_mask_applied:
+                if self.config.attn_impl == "sdpa":
+                    # Llama's mask API expects a tensor or None. With None,
+                    # reset position IDs preserve packed sequence boundaries.
+                    if self.model_config.model_type == "llama":
+                        inputs["attention_mask"] = None
+                    # Normally precomputed on CPU in _prepare_mb_list, so this
+                    # loop does not sync the device. Fall back for callers that
+                    # build micro-batches themselves.
+                    if PACKED_SEQ_BOUNDS_KWARG not in inputs:
+                        inputs[PACKED_SEQ_BOUNDS_KWARG] = tuple(
+                            inputs["cu_seqlens"].tolist()
+                        )
+                else:
+                    inputs["attention_mask"] = self._packed_attention_masks(inputs)
+
             with trace_scope("fsdp_engine.forward"):
                 outputs = self.model(**inputs)
             logits = outputs.logits.squeeze(0)
@@ -763,9 +905,19 @@ class FSDPEngine(TrainEngine):
             # Release tree attention metadata after forward pass
             for key in tree_attn_keys:
                 del inputs[key]
+            if packed_mask_applied:
+                inputs.pop(PACKED_SEQ_BOUNDS_KWARG, None)
+                inputs["attention_mask"] = dict(
+                    full_attention=None, sliding_attention=None
+                )
 
-            ctx_dict = ctx.to_dict()
-            loss = process_output_fn(logits, ctx_dict)
+            if is_dummy:
+                # No output callback: dummy rows must not affect returned
+                # logprobs, loss normalization, or training statistics.
+                loss = None if forward_only else logits.mean() * 0.0
+            else:
+                ctx_dict = ctx.to_dict()
+                loss = process_output_fn(logits, ctx_dict)
 
             if not forward_only and loss is not None:
                 with trace_scope("fsdp_engine.backward"):
@@ -774,56 +926,60 @@ class FSDPEngine(TrainEngine):
     def train_batch(
         self,
         input_: list[dict[str, Any]] | dict[str, Any],
-        loss_fn: Callable[..., torch.Tensor],
-        loss_weight_fn: Callable[[dict[str, Any]], torch.Tensor],
+        loss_fn: LossFunction,
+        loss_weight_fn: LossNormalizer,
     ) -> dict[str, float]:
         self._ensure_ready()
-        self.optimizer_zero_grad()
-
         input_batched, _ = self._normalize_batch_input(input_)
+        with record_training_batch(self, input_batched, self.model_config):
+            self.optimizer_zero_grad()
 
-        # Step 1: Prepare micro-batches
-        mb_list = self._prepare_mb_list(input_batched).to(self.device)
+            # Step 1: Prepare micro-batches
+            mb_list = self._prepare_mb_list(
+                input_batched, allow_transport_padding=True
+            ).to(self.device)
 
-        # Step 2: Compute total loss weight
-        total_loss_weight = compute_total_loss_weight(
-            mb_list, loss_weight_fn, self.dp_group
-        )
-
-        # Step 3: Forward-backward using process_output_fn callback
-        def process_output(
-            logits: torch.Tensor, ctx_dict: dict[str, Any]
-        ) -> torch.Tensor:
-            ctx = FSDPTrainContext(**ctx_dict)
-            return self._compute_logprobs_and_loss(
-                logits,
-                ctx,
-                loss_fn,
-                loss_weight_fn,
-                total_loss_weight,
-                loss_multiplier=self.parallel_helper.dp_size,
+            # Step 2: Compute total loss weight
+            total_loss_weight = compute_total_loss_weight(
+                mb_list, loss_weight_fn, self.dp_group
             )
 
-        self.forward_backward_batch(mb_list, process_output, forward_only=False)
+            # Step 3: Forward-backward using process_output_fn callback
+            def process_output(
+                logits: torch.Tensor, ctx_dict: dict[str, Any]
+            ) -> torch.Tensor:
+                ctx = FSDPTrainContext(**ctx_dict)
+                return self._compute_logprobs_and_loss(
+                    logits,
+                    ctx,
+                    loss_fn,
+                    loss_weight_fn,
+                    total_loss_weight,
+                    loss_multiplier=self.parallel_helper.dp_size,
+                )
 
-        # Step 4: Optimizer step
-        stats = self.optimizer_step()
-        stats["num_micro_batches"] = len(mb_list.mbs)
-        return stats
+            self.forward_backward_batch(mb_list, process_output, forward_only=False)
+
+            # Step 4: Optimizer step
+            stats = self.optimizer_step()
+            stats["num_micro_batches"] = len(mb_list.mbs)
+            return stats
 
     @torch.no_grad()
     def eval_batch(
         self,
         input_: list[dict[str, Any]] | dict[str, Any],
-        loss_fn: Callable[..., torch.Tensor],
-        loss_weight_fn: Callable[[dict[str, Any]], torch.Tensor],
+        loss_fn: LossFunction,
+        loss_weight_fn: LossNormalizer,
     ) -> torch.Tensor | None:
         self._ensure_ready()
 
         input_batched, _ = self._normalize_batch_input(input_)
 
         # Step 1: Prepare micro-batches
-        mb_list = self._prepare_mb_list(input_batched).to(self.device)
+        mb_list = self._prepare_mb_list(input_batched, allow_transport_padding=True).to(
+            self.device
+        )
 
         # Step 2: Compute total loss weight
         total_loss_weight = compute_total_loss_weight(
@@ -874,14 +1030,20 @@ class FSDPEngine(TrainEngine):
                     f"inferred {inferred_seqlens} from attention_mask shapes."
                 )
             output_seqlens = inferred_seqlens
-        cu_seqlens = pack_tensor_dict(input_batched)["cu_seqlens"]
         if output_seqlens is None:
-            output_seqlens = (cu_seqlens[1:] - cu_seqlens[:-1]).cpu().numpy().tolist()
+            output_seqlens = (
+                input_batched["attention_mask"]
+                .sum(dim=1, dtype=torch.int64)
+                .cpu()
+                .tolist()
+            )
         assert output_seqlens is not None
         batch_size = len(output_seqlens)
 
         # Step 2: Prepare micro-batches
-        mb_list = self._prepare_mb_list(input_batched).to(self.device)
+        mb_list = self._prepare_mb_list(input_batched, allow_transport_padding=True).to(
+            self.device
+        )
 
         # Step 3: Forward using process_output_fn callback, collecting results
         outputs: list[torch.Tensor] = []
@@ -921,9 +1083,17 @@ class FSDPEngine(TrainEngine):
 
     def export_stats(self) -> dict[str, float]:
         with self._offload_aware_context():
-            return stats_tracker.export_all(
+            data = stats_tracker.export_all(
                 reduce_group=self.data_parallel_group,
             )
+            data.update(
+                self._moe_metrics.export(
+                    reduce_group=self.world_mesh["dp_sp"].get_group()
+                )
+            )
+            data.update(export_training_metrics(self))
+
+        return data
 
     def offload(self) -> None:
         """Offload model memory to CPU using torch_memory_saver.
@@ -1033,13 +1203,49 @@ class FSDPEngine(TrainEngine):
             )
         return model
 
+    @staticmethod
+    def _drop_text_packing_kwargs_hook(module, args, kwargs):
+        for key in FSDPEngine._TEXT_PACKING_KWARGS:
+            kwargs.pop(key, None)
+        return args, kwargs
+
+    @staticmethod
+    def _isolate_vision_tower_from_text_packing_kwargs(model: torch.nn.Module) -> None:
+        """Keep text packing kwargs out of the Qwen-VL vision tower.
+
+        Since transformers 5.9, Qwen-VL forwards ``**kwargs`` into the vision
+        tower, whose helpers treat ``cu_seqlens``/``max_seqlen`` as precomputed
+        vision values and whose attention passes ``max_length_q`` twice.
+        """
+        inner = getattr(model, "model", model)
+        visual = getattr(inner, "visual", None)
+        if visual is None:
+            return
+        visual.register_forward_pre_hook(
+            FSDPEngine._drop_text_packing_kwargs_hook, with_kwargs=True
+        )
+
+    @staticmethod
+    @functools.cache
+    def _mrope_takes_mm_token_type_ids(model_cls: type) -> bool:
+        """Whether Qwen-VL ``compute_3d_position_ids`` accepts ``mm_token_type_ids``.
+
+        transformers >= 5.3 locates vision tokens through ``mm_token_type_ids``;
+        earlier versions derive them from ``input_ids`` and reject the argument.
+        """
+        params = inspect.signature(model_cls.compute_3d_position_ids).parameters
+        return "mm_token_type_ids" in params
+
     def _create_device_model(self):
-        current_platform.set_device(int(os.environ["LOCAL_RANK"]))
-        current_platform.set_numa_affinity(int(os.environ["LOCAL_RANK"]))
+        device_index = current_platform.local_device_index(
+            int(os.environ["LOCAL_RANK"])
+        )
+        current_platform.set_device(device_index)
+        current_platform.set_numa_affinity(device_index)
         if current_platform.device_type == "cpu":
             self.device = torch.device("cpu")
         else:
-            self.device = torch.device(int(os.environ["LOCAL_RANK"]))
+            self.device = torch.device(device_index)
 
         # Load weights in optimizer_dtype (typically fp32) to maintain
         # master weights. FSDP2 MP casts to compute dtype on-the-fly.
@@ -1090,6 +1296,8 @@ class FSDPEngine(TrainEngine):
                 )
                 if self.config.disable_dropout:
                     disable_dropout_in_model(model)
+            if is_qwen_vl_model(self.model_config.model_type):
+                self._isolate_vision_tower_from_text_packing_kwargs(model)
         else:
             self.tokenizer = load_hf_tokenizer(self.config.path)
             self.processor = None
@@ -1314,6 +1522,28 @@ class FSDPEngine(TrainEngine):
                 yield new_name, value
         else:
             yield from name_params_iterator
+
+    def _packed_attention_masks(
+        self, inputs: dict[str, Any]
+    ) -> dict[str, torch.Tensor]:
+        """Per-layer-type masks keeping packed sequences from attending to each other."""
+        seq_len = inputs["input_ids"].shape[-1]
+        mask_kwargs = dict(
+            device=self.device,
+            dtype=self._compute_dtype(),
+            attn_impl=self.config.attn_impl,
+        )
+        full = build_packed_attention_mask(inputs["cu_seqlens"], seq_len, **mask_kwargs)
+        sliding = full
+        hf_config = getattr(self.model_config, "text_config", self.model_config)
+        if "sliding_attention" in (getattr(hf_config, "layer_types", None) or []):
+            sliding = build_packed_attention_mask(
+                inputs["cu_seqlens"],
+                seq_len,
+                sliding_window=hf_config.sliding_window,
+                **mask_kwargs,
+            )
+        return dict(full_attention=full, sliding_attention=sliding)
 
     def _compute_dtype(self) -> torch.dtype:
         """Resolve config.dtype to torch.dtype (canonicalized in TrainEngineConfig)."""
@@ -1858,6 +2088,28 @@ class FSDPEngine(TrainEngine):
             checkpoint_id=path,
         )
 
+    def _save_lr_scheduler_state(self, path: str) -> None:
+        # Write replicated state before the synchronous DCP/HF save. Its existing
+        # collectives ensure this file is ready before any rank finishes saving.
+        if dist.get_rank(self.cpu_group) == 0:
+            os.makedirs(path, exist_ok=True)
+            scheduler_path = os.path.join(path, "lr_scheduler.pt")
+            torch.save(self.lr_scheduler.state_dict(), scheduler_path + ".tmp")
+            os.replace(scheduler_path + ".tmp", scheduler_path)
+
+    def _load_lr_scheduler_state(self, path: str) -> None:
+        scheduler_path = os.path.join(path, "lr_scheduler.pt")
+        if not os.path.exists(scheduler_path):
+            self.logger.warning(
+                "Checkpoint %s has no LR scheduler state. Keeping the current "
+                "scheduler; resumed learning rates may differ from uninterrupted "
+                "training.",
+                path,
+            )
+            return
+        state_dict = torch.load(scheduler_path, map_location="cpu", weights_only=True)
+        self.lr_scheduler.load_state_dict(state_dict)
+
     def _save_optimizer_state(self, path: str):
         assert self.optimizer is not None
         assert dist.is_initialized()
@@ -1880,7 +2132,12 @@ class FSDPEngine(TrainEngine):
         self.optimizer.load_state_dict(optimizer_state_dict)
         dist.barrier(group=self.cpu_group)
 
-    def _prepare_mb_list(self, input_: dict[str, Any]) -> MicroBatchList:
+    def _prepare_mb_list(
+        self,
+        input_: dict[str, Any],
+        *,
+        allow_transport_padding: bool = False,
+    ) -> MicroBatchList:
         assert "attention_mask" in input_ and "input_ids" in input_
         input_ = input_.copy()
 
@@ -1929,21 +2186,32 @@ class FSDPEngine(TrainEngine):
                 if video_grid_thw_list:
                     video_grid_thw = torch.cat(video_grid_thw_list)
 
+            mrope_kwargs = {}
+            if self._mrope_takes_mm_token_type_ids(type(self.model.model)):
+                mrope_kwargs["mm_token_type_ids"] = input_["mm_token_type_ids"]
+            else:
+                # Unused by this transformers version; keep it out of forward().
+                input_.pop("mm_token_type_ids", None)
             position_ids = self.model.model.compute_3d_position_ids(
                 input_ids=input_ids,
                 image_grid_thw=image_grid_thw,
                 video_grid_thw=video_grid_thw,
                 attention_mask=attn_mask,
-                mm_token_type_ids=input_["mm_token_type_ids"],
                 inputs_embeds=None,
                 past_key_values=None,
+                **mrope_kwargs,
             )
             position_ids = torch.einsum("ijk->jki", position_ids)
             input_["position_ids"] = position_ids
         else:
             input_ = amend_position_ids(input_)
 
-        mb_list = split_padded_tensor_dict_into_mb_list(input_, self.config.mb_spec)
+        mb_list = split_padded_tensor_dict_into_mb_list(
+            input_,
+            self.config.mb_spec,
+            allow_transport_padding=allow_transport_padding,
+            sync_mbs=False,
+        )
         mb_list.mbs = [pack_tensor_dict(mb) for mb in mb_list.mbs]
         mb_list = pad_mb_list(
             mb_list,
@@ -1990,6 +2258,15 @@ class FSDPEngine(TrainEngine):
                 padded_mb["attention_mask"] = dict(
                     full_attention=None, sliding_attention=None
                 )
+                if (
+                    getattr(self, "_use_packed_attn_mask", False)
+                    and self.config.attn_impl == "sdpa"
+                    and self.parallel_helper.sp_size == 1
+                ):
+                    # cu_seqlens is still on CPU here, so this does not sync.
+                    padded_mb[PACKED_SEQ_BOUNDS_KWARG] = tuple(
+                        padded_mb["cu_seqlens"].tolist()
+                    )
             _prepare_multimodal_forward_inputs(mb, padded_mb)
         _drop_multimodal_payloads(mb_list.data)
         return mb_list
@@ -2044,6 +2321,10 @@ class FSDPEngine(TrainEngine):
             ulysses_pad_size = 0
 
         inputs.pop("turn_ids", None)
+        inputs.pop("is_truncated", None)
+        strip_actor_loss_inputs(inputs, getattr(self, "_loss_input_keys", ()))
+        inputs.pop("sampler_head_ids", None)
+        inputs.pop("sampler_head_logprobs", None)
 
         ctx = FSDPTrainContext(
             model_inputs=inputs,
@@ -2148,14 +2429,16 @@ class FSDPEngine(TrainEngine):
         self,
         logits: torch.Tensor,
         ctx: FSDPTrainContext,
-        loss_fn: Callable[..., torch.Tensor],
-        loss_weight_fn: Callable[[dict[str, Any]], torch.Tensor],
-        total_loss_weight: torch.Tensor,
+        loss_fn: LossFunction,
+        loss_weight_fn: LossNormalizer,
+        total_loss_weight: LossValue,
         loss_multiplier: float = 1.0,
     ) -> torch.Tensor:
         """Compute logprobs/entropy and return scaled loss."""
-        local_weight = loss_weight_fn(ctx.mb_input)
-        if local_weight == 0:
+        if ctx.mb_input.get(TRANSPORT_DUMMY_KEY) is True:
+            return logits.float().mean() * 0.0
+        local_weight = compute_microbatch_loss_weight(ctx.mb_input, loss_weight_fn)
+        if isinstance(local_weight, torch.Tensor) and local_weight == 0:
             return logits.mean() * 0.0
 
         if self.config.is_critic and self.enable_tree_training:
@@ -2163,7 +2446,65 @@ class FSDPEngine(TrainEngine):
                 "Tree training with critic model is not supported yet."
             )
         if not self.config.is_critic:
-            if self.enable_tree_training:
+            sc_correction = None
+            if getattr(self.config, "use_score_centering", False):
+                if self.enable_tree_training:
+                    raise ValueError(
+                        "Score centering requires ordinary FSDP sequences."
+                    )
+                from areal.utils.score_centering import (
+                    resolve_score_centering_rejection,
+                    score_centering_logprobs,
+                )
+
+                ids = ctx.mb_input["sampler_head_ids"]
+                q = ctx.mb_input["sampler_head_logprobs"]
+                n = ctx.mb_input["input_ids"].numel()
+                if ids.ndim != 2 or ids.shape[0] != n or ids.shape != q.shape:
+                    raise ValueError(
+                        "Packed sampler heads must have shape [real_tokens, K]."
+                    )
+                padding = ctx.pad_length + ctx.ulysses_pad_size
+                ids = torch.cat([ids, ids.new_zeros((padding, ids.shape[1]))])
+                q = torch.cat([q, q.new_full((padding, q.shape[1]), float("-inf"))])
+                if self.parallel_helper.sp_size > 1:
+                    rank = dist.get_rank(self.sp_group)
+                    ids = ids.chunk(self.parallel_helper.sp_size, dim=0)[rank]
+                    q = q.chunk(self.parallel_helper.sp_size, dim=0)[rank]
+                labels = ctx.model_inputs.get("rolled_input_ids")
+                if labels is None:
+                    labels = torch.roll(
+                        ctx.model_inputs["input_ids"], shifts=-1, dims=-1
+                    )
+                logprobs, entropy, sc_correction = score_centering_logprobs(
+                    logits,
+                    labels.reshape(-1),
+                    ids,
+                    q,
+                    chunk_size=self.config.logprobs_chunk_size,
+                    **resolve_score_centering_rejection(
+                        getattr(self.config, "rejection_sampling", None)
+                    ),
+                    tp_group=self.parallel_helper.tp_group
+                    if self.parallel_helper.tp_size > 1
+                    else None,
+                    vocab_size=self.model_config.vocab_size
+                    if self.parallel_helper.tp_size > 1
+                    else None,
+                )
+                if self.parallel_helper.sp_size > 1:
+                    logprobs = self._sp_all_gather(logprobs)
+                    entropy = self._sp_all_gather(entropy)
+                    sc_correction = self._sp_all_gather(sc_correction)
+                logprobs, entropy, sc_correction = (
+                    value[:n] for value in (logprobs, entropy, sc_correction)
+                )
+                vocab_min_logits, vocab_max_logits = self._get_vocab_min_max_logits(
+                    logits, ctx.ulysses_pad_size
+                )
+                vocab_min_logits = vocab_min_logits[:n]
+                vocab_max_logits = vocab_max_logits[:n]
+            elif self.enable_tree_training:
                 # Handle dummy trie (empty tree for DP synchronization)
                 # When trie has no sequences, return zero loss with grad connection
                 if ctx.trie_node is None or not ctx.trie_node.all_sequence_ids:
@@ -2206,6 +2547,11 @@ class FSDPEngine(TrainEngine):
                 ctx.mb_input,
                 vocab_min_logits=vocab_min_logits,
                 vocab_max_logits=vocab_max_logits,
+                **(
+                    {"sc_correction": sc_correction}
+                    if sc_correction is not None
+                    else {}
+                ),
             )
         else:
             values = self._compute_values(logits.squeeze(-1), ctx.ulysses_pad_size)
@@ -2213,8 +2559,7 @@ class FSDPEngine(TrainEngine):
                 values = values[: -ctx.pad_length]
             loss = loss_fn(values, ctx.mb_input)
 
-        loss_scale = local_weight / total_loss_weight * loss_multiplier
-        return loss * loss_scale
+        return normalize_loss(loss, local_weight, total_loss_weight, loss_multiplier)
 
     def _compute_forward_result(
         self,
@@ -2262,6 +2607,11 @@ class FSDPPPOActor(FSDPEngine):
 
         super().__init__(config)
         self.actor = PPOActor(config, self)
+        if self.actor.actor_loss is not None:
+            self._loss_input_keys = self.actor.actor_loss.loss_input_keys
+
+    def configure_mopd_loss(self, config) -> None:
+        self.actor.configure_mopd_loss(config)
 
     @torch.no_grad()
     def compute_logp(self, *args, **kwargs) -> list[torch.Tensor] | None:
@@ -2270,6 +2620,9 @@ class FSDPPPOActor(FSDPEngine):
     @torch.no_grad()
     def compute_advantages(self, *args, **kwargs) -> list[dict[str, Any]]:
         return self.actor.compute_advantages(*args, **kwargs)
+
+    def prepare_mopd_batch(self, *args, **kwargs) -> list[dict[str, Any]]:
+        return self.actor.prepare_mopd_batch(*args, **kwargs)
 
     def ppo_update(self, *args, **kwargs) -> None:
         self.actor.ppo_update(*args, **kwargs)

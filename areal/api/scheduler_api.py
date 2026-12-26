@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import abc
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -47,6 +48,12 @@ class Scheduler(abc.ABC):
     allocating resources (GPUs, ports, memory), creating and managing engine instances
     on workers, and facilitating RPC calls to engine methods.
     """
+
+    def monitor_worker_failures(
+        self, role: str, on_failure: Callable[[Exception], None]
+    ) -> Callable[[], None] | None:
+        """Watch a running role if supported. The returned function stops the watch."""
+        return None
 
     @property
     @abc.abstractmethod
@@ -147,6 +154,7 @@ class Scheduler(abc.ABC):
         role: str,
         target_role: str,
         command: str | None = None,
+        env_vars: list[dict[str, str]] | None = None,
     ) -> list[str]:
         """Fork new worker processes from existing workers.
 
@@ -163,6 +171,8 @@ class Scheduler(abc.ABC):
             Custom module path to run instead of the default rpc_server.
             If specified, the forked process runs this module (e.g.,
             "areal.experimental.openai.proxy.proxy_rollout_server").
+        env_vars : list[dict[str, str]], optional
+            Per-worker environment overrides for the forked role.
 
         Returns
         -------

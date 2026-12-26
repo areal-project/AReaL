@@ -77,6 +77,35 @@ Note: Use `+` prefix when adding keys not present in the original YAML.
 All configurations are defined in `areal/api/cli_args.py` under `PPOActorConfig` and
 `NormConfig`. See [CLI configurations](../cli_reference.md) for full details.
 
+### Policy-gradient Loss Aggregation (`actor.loss_aggregation`)
+
+`token_mean` averages valid tokens, `seq_mean` averages per-response token means,
+`prompt_mean` averages per-prompt token means, `turn_mean` averages per-turn token
+means using rollout `turn_ids`, and `constant` divides the token-loss
+sum by the active response count times `actor.loss_aggregation_divisor`.
+
+`prompt_mean` uses the same response-level optimizer schedule as the other
+modes. A physical prompt group can span optimizer steps and engine microbatches.
+Before splitting, loss preparation assigns weight $1/D_g$ to every original
+valid token in group $g$, where $D_g$ is the full group's valid-token count.
+These weights follow slicing and packing; later loss filtering changes only the
+numerator.
+
+For $G$ nonempty groups across data-parallel ranks and $K$ actual optimizer steps,
+each step's objective is $K/G$ times its weighted token-loss sum. At fixed
+parameters and masks, averaging these step objectives recovers the full-batch
+prompt mean, including its gradient. This does not imply identical optimizer
+trajectories for different schedules. Accumulation and objective metrics use each
+microbatch's response share within its step, so steps contribute equally to the
+reported average. Megatron's per-token path retains original token counts for
+auxiliary-gradient normalization and compensates the main objective separately.
+
+Empty groups contribute zero. A real step with no valid tokens retains its place
+in the schedule and contributes zero policy-gradient loss; an update with no
+valid tokens on any rank is rejected. Transport-only microbatches have zero
+accumulation weight. With the default packing granularity of one,
+`max_tokens_per_mb` only needs to fit individual responses.
+
 ### Reward and Advantage Normalization (`actor.reward_norm` and `actor.adv_norm`)
 
 The `NormConfig` dataclass controls how rewards and advantages are normalized:
@@ -127,12 +156,18 @@ backward compatibility. Users seeking Dr.GRPO-style behavior should set
 | ----------------- | ------------- | ------- | ---------------------------------------------------------------------------------- |
 | `eps_clip`        | float         | `0.2`   | Lower clipping bound: ratio clipped to `[1-eps_clip, ...]`                         |
 | `eps_clip_higher` | float \| None | `None`  | Upper clipping bound: when set, ratio clipped to `[1-eps_clip, 1+eps_clip_higher]` |
+| `c_clip`          | float \| None | `None`  | Dual-clip lower bound ($> 1.0$) for negative advantages; `None` disables it        |
 
 When `eps_clip_higher` is `None`, symmetric clipping is used: $\text{clip}(r,
 1-\epsilon, 1+\epsilon)$.
 
 When `eps_clip_higher` is set (DAPO-style), asymmetric clipping is used:
 $\text{clip}(r, 1-\epsilon_{\text{low}}, 1+\epsilon_{\text{high}})$.
+
+When `c_clip` ($c > 1.0$) is set, [Dual-Clip PPO (Ye et al., AAAI
+2020)](https://arxiv.org/abs/1912.09729) is enabled to apply an additional lower bound
+on the surrogate objective when advantages are negative, preventing excessively large
+policy updates from large importance ratios.
 
 ### Importance Sampling Level (`actor.importance_sampling_level`)
 
@@ -310,9 +345,8 @@ and then filter them. The following option controls batch sizing behavior:
 
 ### IcePop
 
-IcePop masks tokens whose importance ratio $r_{i,t} = \frac{\pi_\theta(o_{i,t} \mid q, o_{i,<t})}{\pi_{\theta_\text{old}}(o_{i,t} \mid q, o_{i,<t})}$ falls outside a configurable range $[\alpha, \beta]$ (where $\pi_\theta$ is the current training policy and $\pi_{\theta_\text{old}}$ is the behavior policy used for rollout). Tokens with too-low or too-high importance ratios are excluded from the loss.
-
-It is implemented via the `rejection_sampling` config with `metric=ratio`:
+For each token, IcePop divides its probability under the proximal policy by its
+rollout probability. It rejects the token if the ratio falls outside `[lower, upper]`.
 
 ```yaml
 actor:
@@ -331,7 +365,15 @@ actor:
 | `actor.rejection_sampling.lower`     | float       | `0.5`   | Lower bound of importance ratio |
 | `actor.rejection_sampling.upper`     | float       | `5.0`   | Upper bound of importance ratio |
 
-**Note:** IcePop requires `actor.use_decoupled_loss=true`, otherwise `rejection_sampling` has no effect.
+[IcePop Eq. (1)](https://arxiv.org/html/2510.18855v2#S2.SS3.SSS2) masks only the
+policy gradient. With the default loss path (empty `actor.losses`), AReaL keeps
+the original denominator and applies `action: mask` as follows.
+
+- **PPO and CISPO** require `actor.use_decoupled_loss: true`. Rejected tokens
+  contribute to neither the policy gradient nor explicit KL.
+- **Pure MOPD** excludes rejected tokens from both distillation and explicit KL.
+- **Score centering** zeros only the sampled weight. The correction and explicit KL
+  still apply.
 
 See `examples/math/gsm8k_icepop.yaml` for a complete configuration example.
 
@@ -397,8 +439,10 @@ $$
 
 where $\gamma$ is `actor.discount` and $\lambda$ is the resolved per-trajectory value
 configured by `actor.gae_lambda`. The reward $r_t$ contains the outcome reward increment
-and the token-level KL penalty. EOS-terminated trajectories use zero terminal bootstrap,
-while truncated trajectories without EOS bootstrap from the final value estimate.
+and the token-level KL penalty. EOS-terminated trajectories—and truncated trajectories
+whose outcome reward is kept (`actor.mask_no_eos_with_zero=False`, the default)—use zero
+terminal bootstrap; truncated trajectories bootstrap from the final value estimate only
+when `actor.mask_no_eos_with_zero=True` masks out their terminal reward.
 
 #### Turn-level GAE
 
@@ -475,15 +519,43 @@ result["turn_ids"] = torch.tensor(turn_ids, dtype=torch.int32).unsqueeze(0)
 
 ## AReaL Implementation Notes
 
-AReaL's GRPO implementation differs from the original DeepSeekMath paper in two key
-ways:
+### Length normalization
 
-**Length Normalization**: AReaL removes the per-token length normalization term from the
-original GRPO objective. This aligns with recommendations from
+AReaL removes the per-token length normalization term from the original GRPO
+objective. This aligns with recommendations from
 [Dr.GRPO](https://arxiv.org/abs/2503.20783) and eliminates bias in advantage estimation.
 
-**KL Regularization**: Instead of adding a KL divergence term directly to the objective
-function, AReaL incorporates KL regularization into actor advantages (PPO-style),
-controlled by `actor.kl_ctl`. In token mode, the `KLEstimator` penalty is added to
-per-token rewards before GAE. In turn mode, it remains a token-local actor penalty and
-is excluded from the turn recurrence and critic targets.
+### Choosing where to apply reference KL
+
+- **Reward-level KL** uses `actor.kl_ctl` and `actor.kl_estimator`. In token mode,
+  GAE accumulates later KL penalties into earlier advantages. In turn mode, the
+  penalty stays local to each token and does not affect critic targets.
+- **Loss-level KL** adds a penalty directly to the actor loss using
+  `actor.loss_aggregation`. This avoids accumulating KL over long responses.
+  Set `actor.kl_loss_type` to `k3` (`low_var_kl`) or `k2` (`mse`).
+
+To switch, keep your `ref` model and update the actor settings. Tune `kl_loss_coef`
+separately from `kl_ctl`. The value below is an example.
+
+```yaml
+actor:
+  kl_ctl: 0.0
+  use_kl_loss: true
+  kl_loss_coef: 0.001
+  kl_loss_type: k3
+```
+
+With `use_kl_loss`, each actor update logs these metrics under `ppo_actor/update/`.
+
+- `explicit_kl_loss/avg` averages the KL penalty over retained tokens.
+- `explicit_kl_clip_ratio/avg` is the fraction of retained tokens whose k3 penalty
+  exceeds `kl_loss_clip` (default `10.0`). It excludes the internal log-ratio clamp
+  and is zero for k2 or when the cap is `null`.
+- `weighted_explicit_kl_loss/avg` is the amount added to `actor_loss/avg`, including
+  the coefficient and microbatch weights.
+
+A zero coefficient keeps the diagnostics and adds no penalty. If no tokens remain,
+`n_kl_tokens` is zero and the token averages are omitted.
+
+If you already use `actor.losses`, leave `use_kl_loss` off and add a
+{ref}`named reference KL term <reference-kl>`.
