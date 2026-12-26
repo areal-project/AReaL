@@ -73,6 +73,23 @@ def _check_transport_ranks(rank: int, rendezvous: str) -> None:
         timeout=timedelta(seconds=30),
     )
     try:
+        from areal.utils.data import prepacked_microbatches
+
+        rows = 2 - rank
+        packs = prepacked_microbatches(
+            {
+                "segment_lengths": torch.ones(rows, 1, dtype=torch.long),
+                "attention_mask": torch.ones(rows, 1),
+            },
+            MicroBatchSpec(),
+            16,
+            32,
+        ).to("cpu")
+        with pytest.raises(ValueError, match="Unequal prepacked"):
+            validate_transport_padding(
+                packs, has_internal_objectives=True, cpu_group=dist.group.WORLD
+            )
+
         # The rank with the auxiliary head has no dummy. Both must still stop.
         for dummy_rank in (0, 1):
             with pytest.raises(ValueError, match="All training ranks stopped"):
@@ -144,3 +161,24 @@ def test_engine_rejects_padding_before_pipeline_execution(
         engine.forward_backward_batch(
             _microbatches(True), lambda *args: None, forward_only=forward_only
         )
+
+
+@pytest.mark.parametrize(
+    ("count", "group", "valid"),
+    [
+        (5, 4, False),
+        (8, 4, True),
+        (10, 6, True),
+        (9, 6, False),
+        (3, 4, False),
+        (8, 2, False),
+    ],
+)
+def test_prepacked_interleaved_schedule(count, group, valid):
+    from areal.engine.megatron_utils.transport import validate_interleaved_schedule
+
+    if valid:
+        validate_interleaved_schedule(count, 4, group)
+    else:
+        with pytest.raises(ValueError, match="Invalid prepacked VPP"):
+            validate_interleaved_schedule(count, 4, group)

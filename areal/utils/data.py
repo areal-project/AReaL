@@ -801,6 +801,7 @@ class MicroBatchList:
     align_to_lengths: list[int] | None = None
     old_cu_seqlens_list: list[torch.Tensor] | None = None
     transport_dummy_count: int = 0
+    prepacked: bool = False
 
     @property
     def max_seqlen(self) -> int:
@@ -872,6 +873,7 @@ class MicroBatchList:
             old_cu_seqlens_list=old_cu_seqlens_list,
             align_to_lengths=self.align_to_lengths,
             transport_dummy_count=self.transport_dummy_count,
+            prepacked=self.prepacked,
         )
 
 
@@ -934,6 +936,73 @@ def _pad_batch_to_min_groups(
         return data, 0
     dummies = [make_transport_dummy(data) for _ in range(pad_count)]
     return concat_padded_tensors([data, *dummies]), pad_count
+
+
+def prepacked_microbatches(
+    data: dict[str, Any],
+    mb_spec: MicroBatchSpec,
+    seq_alignment: int,
+    pack_alignment: int,
+) -> MicroBatchList:
+    """Keep one microbatch per row and reconstruct its independent THD segments.
+
+    The collator right-pads both tokens and segment lengths with zeros. Token
+    fields have shape [packs, tokens, ...], image payloads have one entry per pack.
+    """
+    mask = data["attention_mask"]
+    segments = data["segment_lengths"]
+    if (
+        segments.ndim != 2
+        or segments.shape[0] != mask.shape[0]
+        or segments.dtype not in (torch.int32, torch.int64)
+    ):
+        raise ValueError("Expected an integer segment_lengths matrix, one row per pack")
+    mbs = []
+    sizes = []
+    for i, row in enumerate(segments.tolist()):
+        lengths = row[: row.index(0)] if 0 in row else row
+        size = sum(lengths)
+        if (
+            not lengths
+            or min(lengths) <= 0
+            or any(row[len(lengths) :])
+            or size > mask.shape[1]
+            or not mask[i, :size].all()
+            or mask[i, size:].any()
+        ):
+            raise ValueError(
+                "Invalid segment lengths or right padding in prepacked input"
+            )
+        aligned = align(sum(align(n, seq_alignment) for n in lengths), pack_alignment)
+        if (
+            mb_spec.max_tokens_per_mb is not None
+            and aligned > mb_spec.max_tokens_per_mb
+        ):
+            raise ValueError(
+                f"Aligned pack of {aligned} tokens exceeds max_tokens_per_mb"
+            )
+        cu = segments.new_tensor([0, *lengths]).cumsum(0, dtype=torch.int32)
+        mb = {"cu_seqlens": cu, "max_seqlen": max(lengths)}
+        for key, value in data.items():
+            if key in ("attention_mask", "segment_lengths"):
+                continue
+            if is_multi_modal_key(key):
+                mb[key] = value[i : i + 1]
+            elif torch.is_tensor(value) and value.shape[:2] == mask.shape:
+                mb[key] = value[i, :size]
+            else:
+                raise ValueError(f"Unsupported field in prepacked input: {key}")
+        mbs.append(mb)
+        sizes.append(size)
+    return MicroBatchList(
+        data={},
+        mb_spec=mb_spec,
+        mbs=mbs,
+        group_lens=sizes,
+        prepacked=True,
+        forward_indices=list(range(len(mbs))),
+        backward_indices=list(range(len(mbs))),
+    )
 
 
 def split_padded_tensor_dict_into_mb_list(

@@ -4422,8 +4422,38 @@ class _DatasetConfig:
 
 
 @dataclass
+class SFTPackingConfig:
+    """Pack rows of a local Arrow SFT dataset before Megatron dispatch."""
+
+    enabled: bool = field(
+        default=False,
+        metadata={
+            "help": "Enable local SFT packing. Requires shuffle=false and num_workers=0."
+        },
+    )
+    window_size: int = field(
+        default=8,
+        metadata={"help": "Positive number of shuffled rows per packing window."},
+    )
+    fixed_token_budget: int | None = field(
+        default=None,
+        metadata={
+            "help": "Optional raw token limit for reproducible pack membership. By default placement includes padding."
+        },
+    )
+
+    def __post_init__(self):
+        if type(self.window_size) is not int or self.window_size <= 0:
+            raise ValueError("packing.window_size must be a positive integer")
+        if self.fixed_token_budget is not None and self.fixed_token_budget <= 0:
+            raise ValueError("packing.fixed_token_budget must be positive")
+
+
+@dataclass
 class TrainDatasetConfig(_DatasetConfig):
     """Configuration for training dataset loading and preprocessing."""
+
+    packing: SFTPackingConfig = field(default_factory=SFTPackingConfig)
 
 
 @dataclass

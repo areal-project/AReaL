@@ -10,6 +10,7 @@ from torchdata.stateful_dataloader import StatefulDataLoader
 from areal.api.cli_args import ValidDatasetConfig, _DatasetConfig
 from areal.dataset.arena_stream import ArenaStreamDataset
 from areal.dataset.mopd import is_remote_dataset
+from areal.dataset.packed_sft import PackedSFTDataset, PackSampler
 from areal.utils.arena_stream_dataloader import ArenaStreamDataLoader
 
 
@@ -57,7 +58,9 @@ def create_dataloader(
             dataset = dataset.streams
 
     remote_dataset = is_remote_dataset(dataset)
-    if remote_dataset and isinstance(dataset_config, ValidDatasetConfig):
+    if isinstance(dataset, PackedSFTDataset):
+        sampler_cls = PackSampler
+    elif remote_dataset and isinstance(dataset_config, ValidDatasetConfig):
         sampler_cls = _PrefetchAwareEvalSampler
     elif remote_dataset:
         sampler_cls = _PrefetchAwareSampler

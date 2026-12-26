@@ -97,6 +97,7 @@ For detailed examples, see the experiment configurations in the `examples/` dire
 - [PerfTracer Configuration](section-perf-tracer)
 - [RejectionSampling Configuration](section-rejection-sampling)
 - [RolloutTrace Configuration](section-rollout-trace)
+- [SFTPacking Configuration](section-sft-packing)
 - [Scheduler Configuration](section-scheduler)
 - [Scheduling Specification](section-scheduling)
 - [SchedulingStrategy](section-scheduling-strategy)
@@ -747,23 +748,24 @@ https://docs.vllm.ai/en/stable/api/index.html for detailed documentation.
 
 Configuration for training dataset loading and preprocessing.
 
-| Parameter                 | Type                                                    | Default          | Description                                                                                                                                                                                                                   |
-| ------------------------- | ------------------------------------------------------- | ---------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `split`                   | string                                                  | `"train"`        | Dataset split to use, e.g., 'train', 'test'.                                                                                                                                                                                  |
-| `path`                    | string \| None                                          | `None`           | Path to one dataset. Mutually exclusive with sources.                                                                                                                                                                         |
-| `type`                    | string \| None                                          | `None`           | Training data type for path. Mutually exclusive with sources.                                                                                                                                                                 |
-| `sources`                 | list of [`DatasetSourceConfig`](section-dataset-source) | `[]`             | Dataset mixture sources. MOPD requires every source to declare a teacher_group.                                                                                                                                               |
-| `mixture_sampling_policy` | string                                                  | `"proportional"` | How a routed mixture represents sources in one epoch: 'proportional' preserves source-size proportions; 'uniform' balances source counts by deterministically cycling shorter sources. **Choices:** `proportional`, `uniform` |
-| `batch_size`              | integer                                                 | `1`              | Batch size for the dataloader                                                                                                                                                                                                 |
-| `shuffle`                 | boolean                                                 | `True`           | Whether to shuffle the dataset                                                                                                                                                                                                |
-| `pin_memory`              | boolean                                                 | `False`          | Pin memory for faster data loading (set True for GPU training)                                                                                                                                                                |
-| `num_workers`             | integer                                                 | `0`              | Number of worker processes for data loading                                                                                                                                                                                   |
-| `num_dataset_workers`     | integer                                                 | `1`              | Number of remote data-service worker processes to launch when using scheduling_spec.                                                                                                                                          |
-| `drop_last`               | boolean                                                 | `True`           | Drop the last incomplete batch                                                                                                                                                                                                |
-| `max_length`              | integer \| None                                         | `None`           | Maximum token length of sequences in dataset. Longer sequences are filtered out.                                                                                                                                              |
-| `dataset_kwargs`          | `dict`                                                  | `{}`             | Additional keyword arguments for dataset loading. These are passed to the dataset loading function `get_custom_dataset`.                                                                                                      |
-| `scheduling_spec`         | [`SchedulingSpec`](section-scheduling) \| None          | *SchedulingSpec* | Scheduling spec for remote data loading workers. If set, dataset loading will be offloaded to a data service with remote workers.                                                                                             |
-| `setup_timeout`           | float                                                   | `120.0`          | Timeout in seconds for the data service to load and register a dataset. Increase this value when loading large datasets for the first time (e.g. HuggingFace datasets that require downloading and preprocessing).            |
+| Parameter                 | Type                                                    | Default            | Description                                                                                                                                                                                                                   |
+| ------------------------- | ------------------------------------------------------- | ------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `split`                   | string                                                  | `"train"`          | Dataset split to use, e.g., 'train', 'test'.                                                                                                                                                                                  |
+| `path`                    | string \| None                                          | `None`             | Path to one dataset. Mutually exclusive with sources.                                                                                                                                                                         |
+| `type`                    | string \| None                                          | `None`             | Training data type for path. Mutually exclusive with sources.                                                                                                                                                                 |
+| `sources`                 | list of [`DatasetSourceConfig`](section-dataset-source) | `[]`               | Dataset mixture sources. MOPD requires every source to declare a teacher_group.                                                                                                                                               |
+| `mixture_sampling_policy` | string                                                  | `"proportional"`   | How a routed mixture represents sources in one epoch: 'proportional' preserves source-size proportions; 'uniform' balances source counts by deterministically cycling shorter sources. **Choices:** `proportional`, `uniform` |
+| `batch_size`              | integer                                                 | `1`                | Batch size for the dataloader                                                                                                                                                                                                 |
+| `shuffle`                 | boolean                                                 | `True`             | Whether to shuffle the dataset                                                                                                                                                                                                |
+| `pin_memory`              | boolean                                                 | `False`            | Pin memory for faster data loading (set True for GPU training)                                                                                                                                                                |
+| `num_workers`             | integer                                                 | `0`                | Number of worker processes for data loading                                                                                                                                                                                   |
+| `num_dataset_workers`     | integer                                                 | `1`                | Number of remote data-service worker processes to launch when using scheduling_spec.                                                                                                                                          |
+| `drop_last`               | boolean                                                 | `True`             | Drop the last incomplete batch                                                                                                                                                                                                |
+| `max_length`              | integer \| None                                         | `None`             | Maximum token length of sequences in dataset. Longer sequences are filtered out.                                                                                                                                              |
+| `dataset_kwargs`          | `dict`                                                  | `{}`               | Additional keyword arguments for dataset loading. These are passed to the dataset loading function `get_custom_dataset`.                                                                                                      |
+| `scheduling_spec`         | [`SchedulingSpec`](section-scheduling) \| None          | *SchedulingSpec*   | Scheduling spec for remote data loading workers. If set, dataset loading will be offloaded to a data service with remote workers.                                                                                             |
+| `setup_timeout`           | float                                                   | `120.0`            | Timeout in seconds for the data service to load and register a dataset. Increase this value when loading large datasets for the first time (e.g. HuggingFace datasets that require downloading and preprocessing).            |
+| `packing`                 | [`SFTPackingConfig`](section-sft-packing)               | *SFTPackingConfig* | -                                                                                                                                                                                                                             |
 
 (section-valid-dataset)=
 
@@ -1539,6 +1541,18 @@ Opt-in v1 proxy session timing for step rollout breakdown.
 | Parameter | Type    | Default | Description                                                |
 | --------- | ------- | ------- | ---------------------------------------------------------- |
 | `enabled` | boolean | `False` | Track v1 agent sessions for step rollout timing breakdown. |
+
+(section-sft-packing)=
+
+## SFTPacking Configuration
+
+Pack rows of a local Arrow SFT dataset before Megatron dispatch.
+
+| Parameter            | Type            | Default | Description                                                                                       |
+| -------------------- | --------------- | ------- | ------------------------------------------------------------------------------------------------- |
+| `enabled`            | boolean         | `False` | Enable local SFT packing. Requires shuffle=false and num_workers=0.                               |
+| `window_size`        | integer         | `8`     | Positive number of shuffled rows per packing window.                                              |
+| `fixed_token_budget` | integer \| None | `None`  | Optional raw token limit for reproducible pack membership. By default placement includes padding. |
 
 (section-scheduler)=
 

@@ -17,6 +17,7 @@ from areal.api.cli_args import (
     TrainEngineConfig,
     ValidDatasetConfig,
 )
+from areal.dataset.packed_sft import prepare_sft_dataset
 from areal.infra import (
     LocalScheduler,
     RayScheduler,
@@ -87,6 +88,7 @@ class SFTTrainer:
 
         self.actor_alloc = ModelAllocation.from_str(config.actor.backend, name="actor")
 
+        train_dataset = prepare_sft_dataset(train_dataset, config, self.actor_alloc)
         self.actor = self._create_actor(config.actor)
 
         if is_single_controller() and isinstance(train_dataset, RDataset):
