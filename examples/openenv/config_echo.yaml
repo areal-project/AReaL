@@ -1,0 +1,154 @@
+# Export OPENENV_BASE_URL with the address of the running Echo server.
+experiment_name: openenv-e2e
+trial_name: echo_inline
+seed: 42
+enable_offload: false
+total_train_epochs: 100
+total_train_steps: 2
+tokenizer_path: ${actor.path}
+
+workflow: examples.openenv.echo_agent.EchoAgent
+task_kind: echo
+num_tasks: 16
+max_turns: 2
+reward_mode: episode
+truncation_policy: retain_zero
+
+cluster:
+  n_nodes: 1
+  n_gpus_per_node: 1
+  fileroot: ${oc.env:AREAL_FILEROOT,/tmp/areal/openenv}
+  name_resolve:
+    type: nfs
+    nfs_record_root: ${cluster.fileroot}/name_resolve
+
+scheduler:
+  type: local
+
+rollout:
+  backend: sglang:d1p1t1
+  experiment_name: ${experiment_name}
+  trial_name: ${trial_name}
+  fileroot: ${cluster.fileroot}
+  tokenizer_path: ${tokenizer_path}
+  max_concurrent_rollouts: 8
+  consumer_batch_size: ${train_dataset.batch_size}
+  max_head_offpolicyness: 0
+  scheduling_spec: ${actor.scheduling_spec}
+  dump_to_file: true
+  agent:
+    agent_cls_path: ${workflow}
+    mode: inline
+    tool_call_parser: qwen
+    reasoning_parser: ""
+    export_style: individual
+    turn_discount: 1.0
+    chat_template_type: hf
+    # For the non-loopback proxy, set AREAL_PROXY_ADMIN_KEY to a unique secret
+    # or override with rollout.agent.admin_api_key="$AREAL_PROXY_ADMIN_KEY".
+    admin_api_key: ${oc.env:AREAL_PROXY_ADMIN_KEY}
+
+gconfig:
+  n_samples: 2
+  min_new_tokens: 1
+  max_new_tokens: 24
+  max_tokens: 1024
+  greedy: false
+  temperature: 1.0
+  top_p: 1.0
+
+actor:
+  backend: fsdp:d1p1t1
+  experiment_name: ${experiment_name}
+  trial_name: ${trial_name}
+  path: Qwen/Qwen2.5-0.5B-Instruct
+  init_from_scratch: false
+  disable_dropout: true
+  gradient_checkpointing: true
+  dtype: bfloat16
+  attn_impl: sdpa
+  mb_spec:
+    max_tokens_per_mb: 1024
+  optimizer:
+    type: adam
+    lr: 5.0e-6
+    weight_decay: 0.01
+    beta1: 0.9
+    beta2: 0.999
+    eps: 1.0e-8
+    lr_scheduler_type: constant
+    gradient_clipping: 1.0
+    warmup_steps_proportion: 0.0
+  adv_norm: null
+  eps_clip: 0.2
+  temperature: ${gconfig.temperature}
+  reward_scaling: 1.0
+  reward_bias: 0.0
+  kl_ctl: 0.0
+  ppo_n_minibatches: 1
+  recompute_logprob: true
+  use_decoupled_loss: true
+  weight_update_mode: disk
+  max_new_tokens: ${gconfig.max_new_tokens}
+  scheduling_spec:
+    - task_type: worker
+      port_count: 4
+      gpu: 1
+      cmd: python3 -m areal.infra.rpc.rpc_server
+      env_vars:
+        OPENENV_BASE_URL: ${oc.env:OPENENV_BASE_URL}
+        NCCL_DEBUG: WARN
+        PYTORCH_CUDA_ALLOC_CONF: expandable_segments:True
+        LITELLM_LOCAL_MODEL_COST_MAP: "True"
+
+sglang:
+  model_path: ${actor.path}
+  random_seed: ${seed}
+  skip_tokenizer_init: false
+  disable_cuda_graph: true
+  disable_radix_cache: true
+  attention_backend: triton
+  context_length: 2048
+  mem_fraction_static: 0.25
+  chunked_prefill_size: -1
+  max_prefill_tokens: 2048
+  dtype: ${actor.dtype}
+  log_level: warning
+  log_level_http: warning
+
+train_dataset:
+  batch_size: 2
+  shuffle: true
+  pin_memory: false
+  num_workers: 0
+  path: in_memory
+  type: rl
+
+saver:
+  experiment_name: ${experiment_name}
+  trial_name: ${trial_name}
+  fileroot: ${cluster.fileroot}
+
+recover:
+  experiment_name: ${experiment_name}
+  trial_name: ${trial_name}
+  fileroot: ${cluster.fileroot}
+  mode: disabled
+
+evaluator:
+  experiment_name: ${experiment_name}
+  trial_name: ${trial_name}
+  fileroot: ${cluster.fileroot}
+
+stats_logger:
+  experiment_name: ${experiment_name}
+  trial_name: ${trial_name}
+  fileroot: ${cluster.fileroot}
+  wandb:
+    mode: disabled
+
+perf_tracer:
+  experiment_name: ${experiment_name}
+  trial_name: ${trial_name}
+  fileroot: ${cluster.fileroot}
+  enabled: false

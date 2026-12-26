@@ -57,14 +57,30 @@ from pydantic import BaseModel
 from areal.api import ModelRequest, ModelResponse
 from areal.api.cli_args import GenerationHyperparameters
 from areal.experimental.openai.cache import InteractionCache
+from areal.experimental.openai.finalization import (
+    ResponseValidator,
+    final_response_error,
+    finalize_interactions,
+)
 from areal.experimental.openai.tool_call_parser import (
+    InvalidToolCallError,
     process_tool_calls,
     split_reasoning,
 )
 from areal.experimental.openai.types import InteractionWithTokenLogpReward
 from areal.infra.processor_cache import ProcessorCallCache
+from areal.infra.utils.http import context_length_error_message
 from areal.utils import logging
+from areal.utils.errors import ContextLengthExceededError
+from areal.utils.generation_context import GenerationLimits
 from areal.utils.hf_utils import apply_chat_template
+from areal.utils.qwen_vl_image import (
+    prepare_sglang_qwen_images,
+    qwen_image_processor_defaults,
+    sglang_image_alignment_enabled,
+    sglang_qwen_image_kwargs,
+    with_qwen_image_feature_cache,
+)
 
 if TYPE_CHECKING:
     from transformers.processing_utils import ProcessorMixin
@@ -90,6 +106,23 @@ def _force_reasoning_from_chat_template_kwargs(
     return str(chat_template_kwargs.get("thinking_option", "")).lower() == "on"
 
 
+def _prompt_prefills_reasoning(
+    tokenizer: "PreTrainedTokenizerFast", prompt_token_ids: list[int]
+) -> bool:
+    """Read the actual generation prefix, including default-enabled thinking."""
+    if not prompt_token_ids:
+        return False
+    marker = "<think>"
+    suffix_len = len(marker)
+    while True:
+        suffix = tokenizer.decode(prompt_token_ids[-suffix_len:]).rstrip()
+        if len(suffix) >= len(marker) or suffix_len >= len(prompt_token_ids):
+            return suffix.endswith(marker)
+        # Usually only a few tokens are decoded. Expand only when trailing
+        # whitespace or a split marker prevents identifying the prefix yet.
+        suffix_len *= 2
+
+
 # reset OpenAI keys when using the wrapped client.
 os.environ["OPENAI_API_KEY"] = os.environ.get("OPENAI_API_KEY", "none")
 os.environ["OPENAI_BASE_URL"] = os.environ.get("OPENAI_BASE_URL", "none")
@@ -97,15 +130,12 @@ os.environ["OPENAI_BASE_URL"] = os.environ.get("OPENAI_BASE_URL", "none")
 logger = logging.getLogger("OpenAIClient")
 
 
-class ContextLengthExceededError(ValueError):
-    """Raised before generation when the prompt exhausts the context window."""
-
-
 @dataclass
 class _PreparedPrompt:
     input_ids: list[int]
     mm_token_type_ids: list[int] | None = None
     multi_modal_input: dict[str, torch.Tensor] | None = None
+    image_data: list[str] | None = None
 
     def copy_for_consumer(self) -> "_PreparedPrompt":
         """Copy mutable containers while sharing immutable processor tensors."""
@@ -121,7 +151,39 @@ class _PreparedPrompt:
                 if self.multi_modal_input is not None
                 else None
             ),
+            image_data=list(self.image_data) if self.image_data is not None else None,
         )
+
+
+def _share_multimodal_tensors(
+    prompt: _PreparedPrompt,
+    cache: ProcessorCallCache,
+    processor: Any,
+    image_data: list[str],
+) -> _PreparedPrompt:
+    """Share identical CPU vision tensors across turns without caching text output.
+
+    Called in the processor thread. Compare bytes before sharing: some processors
+    can produce different tensors for the same images in different contexts.
+    """
+    tensors = prompt.multi_modal_input
+    if not tensors or any(t.device.type != "cpu" for t in tensors.values()):
+        return prompt
+    key = cache.make_key("openai_vision_tensors", id(processor), image_data)
+    canonical = cache.get_or_compute(key, lambda: dict(tensors))
+    if tensors.keys() != canonical.keys():
+        return prompt
+    for name, tensor in tensors.items():
+        other = canonical[name]
+        if tensor.shape != other.shape or tensor.dtype != other.dtype:
+            return prompt
+        if tensor is not other and not torch.equal(
+            tensor.contiguous().reshape(-1).view(torch.uint8),
+            other.contiguous().reshape(-1).view(torch.uint8),
+        ):
+            return prompt
+    prompt.multi_modal_input = dict(canonical)
+    return prompt
 
 
 def _process_multimodal_prompt(
@@ -131,8 +193,16 @@ def _process_multimodal_prompt(
     image_data: list[str],
     tools: Iterable[ChatCompletionToolParam] | None,
     chat_template_kwargs: dict[str, Any],
+    *,
+    align_sglang_images: bool = False,
+    image_pixel_bounds: dict[str, int] | None = None,
+    processor_cache: ProcessorCallCache | None = None,
 ) -> _PreparedPrompt:
-    """Build model-ready prompt tokens and vision tensors with an HF processor."""
+    """Build prompt tokens and vision tensors from inline base64 images only.
+
+    Accept image data URIs or bare base64 payloads. URLs and filesystem paths
+    are not supported locally; URL forwarding requires a tokenizer-only client.
+    """
     import base64
     import binascii
     from io import BytesIO
@@ -140,16 +210,53 @@ def _process_multimodal_prompt(
     from PIL import Image
     from transformers.image_utils import load_image
 
-    images = []
-    for encoded_image in image_data:
+    image_kwargs = (
+        sglang_qwen_image_kwargs(processor, pixel_bounds=image_pixel_bounds)
+        if align_sglang_images
+        else None
+    )
+
+    def decode_image(encoded_image: str):
+        match = _DATA_URI_RE.match(encoded_image)
+        payload = match.group(1) if match else encoded_image
+        if not re.fullmatch(r"[A-Za-z0-9+/]+={0,2}", payload):
+            raise ValueError(
+                "Local multimodal processing only supports inline base64 image data "
+                "(data:image/<subtype>;base64,... or a bare base64 payload). "
+                "URLs and filesystem paths are not supported. "
+                "URL forwarding is only available for tokenizer-only clients."
+            )
         try:
-            image_bytes = base64.b64decode(encoded_image, validate=True)
+            image_bytes = base64.b64decode(payload, validate=True)
             with Image.open(BytesIO(image_bytes)) as image:
-                images.append(load_image(image))
+                # Match SGLang's PIL branch, including retaining raw EXIF
+                # orientation. HF load_image would transpose EXIF here.
+                return (
+                    image.convert("RGB")
+                    if image_kwargs is not None
+                    else load_image(image)
+                )
         except (binascii.Error, OSError, ValueError) as exc:
             raise ValueError(
                 "Local multimodal processing requires valid base64-encoded image data."
             ) from exc
+
+    wire_image_data = None
+    if image_kwargs is not None:
+        # Decode full-resolution history only on misses in the per-image cache.
+        aligned_images = prepare_sglang_qwen_images(
+            processor,
+            [lambda encoded=encoded: decode_image(encoded) for encoded in image_data],
+            cache=processor_cache,
+            image_keys=image_data,
+            pixel_bounds=image_pixel_bounds,
+        )
+        if aligned_images is None:
+            images = [decode_image(encoded) for encoded in image_data]
+        else:
+            images, wire_image_data = aligned_images
+    else:
+        images = [decode_image(encoded) for encoded in image_data]
 
     prompt_text = apply_chat_template(
         tokenizer,
@@ -164,11 +271,21 @@ def _process_multimodal_prompt(
             "The tokenizer chat template must return text before VLM processing."
         )
 
-    processed = processor(
+    from areal.experimental.openai.vision_tokens import protect_vision_tokens
+
+    text_processor, prompt_text, restore_ids = protect_vision_tokens(
+        processor, tokenizer, messages, tools, chat_template_kwargs, prompt_text
+    )
+    if wire_image_data is not None:
+        text_processor = with_qwen_image_feature_cache(
+            text_processor, wire_image_data, processor_cache
+        )
+    processed = text_processor(
         text=[prompt_text],
         images=images,
         padding=False,
         return_tensors="pt",
+        **({"images_kwargs": image_kwargs} if image_kwargs is not None else {}),
     )
     input_ids_tensor = processed.get("input_ids")
     if not torch.is_tensor(input_ids_tensor) or input_ids_tensor.ndim != 2:
@@ -184,7 +301,8 @@ def _process_multimodal_prompt(
     if token_type_ids is None:
         token_type_ids = processed.get("token_type_ids")
     if token_type_ids is None:
-        mm_token_type_ids = [0] * len(input_ids)
+        image_id = getattr(processor, "image_token_id", None)
+        mm_token_type_ids = [int(token == image_id) for token in input_ids]
     else:
         if not torch.is_tensor(token_type_ids) or token_type_ids.ndim != 2:
             raise ValueError("The VLM processor token type IDs must be 2D.")
@@ -194,6 +312,17 @@ def _process_multimodal_prompt(
                 "The VLM processor returned token type IDs that do not align "
                 f"with input_ids: {len(mm_token_type_ids)} != {len(input_ids)}."
             )
+
+    # Temporary escape IDs exist only inside HF preprocessing. They never enter
+    # the model context, sampled trajectory, or training tensors.
+    for marker_id in restore_ids:
+        marker = str(text_processor.tokenizer.added_tokens_decoder[marker_id])
+        if input_ids.count(marker_id) != prompt_text.count(marker):
+            raise ValueError("VLM processor did not preserve visual text escapes")
+    for index, token in enumerate(input_ids):
+        if token in restore_ids:
+            input_ids[index] = restore_ids[token]
+            mm_token_type_ids[index] = 0
 
     multi_modal_input = {
         key: processed[key].detach().cpu()
@@ -208,7 +337,26 @@ def _process_multimodal_prompt(
         input_ids=input_ids,
         mm_token_type_ids=mm_token_type_ids,
         multi_modal_input=multi_modal_input,
+        image_data=wire_image_data,
     )
+
+
+def _record_response_parse(
+    interaction: InteractionWithTokenLogpReward,
+    *,
+    output_text: str,
+    tool_calls: list | None,
+    tool_call_parse_failed: bool,
+) -> None:
+    """Record parser facts independently of the rollout's reward policy."""
+    interaction.metadata = {
+        **(interaction.metadata or {}),
+        "response_parse": {
+            "tool_call_parse_failed": tool_call_parse_failed,
+            "has_content": bool(output_text.strip()),
+            "has_tool_calls": bool(tool_calls),
+        },
+    }
 
 
 def _align_tools_with_sglang(tools_list: list) -> list[dict]:
@@ -381,8 +529,12 @@ def _extract_images_from_messages(
     """Extract image data from OpenAI-format messages.
 
     Scans message ``content`` lists for ``image_url`` content parts,
-    extracts base64 data (or raw URLs), and converts messages to a
+    preserves image data URIs (or raw URLs), and converts messages to a
     HuggingFace-compatible format for ``apply_chat_template``.
+
+    Extraction preserves sources for backend forwarding by tokenizer-only clients.
+    Local preprocessing with an HF processor accepts only inline base64 images;
+    preserving a URL here does not make it supported by local preprocessing.
 
     Args:
         messages: Normalized list of message dicts (OpenAI format).
@@ -390,8 +542,7 @@ def _extract_images_from_messages(
     Returns:
         A 3-tuple of:
 
-        - **image_data** – list of base64 image strings without data-URI prefixes
-          or raw URL strings for each image found.
+        - **image_data** – list of image data URIs or raw URL strings for each image found.
         - **messages_for_tokenizer** – deep copy of *messages* where every
           ``{"type": "image_url", ...}`` part is replaced by
           ``{"type": "image"}`` so that HuggingFace VLM tokenizers insert
@@ -432,15 +583,14 @@ def _extract_images_from_messages(
                 if not isinstance(url, str) or not url:
                     raise ValueError(
                         "image_url content part has an empty or missing URL. "
-                        "Provide a valid data URI or HTTP(S) URL in image_url.url."
+                        "Provide inline base64 image data in image_url.url. "
+                        "HTTP(S) URLs are only supported for backend forwarding "
+                        "by tokenizer-only clients."
                     )
 
-                # Extract base64 payload from data URIs; keep raw URLs as-is.
-                m = _DATA_URI_RE.match(url)
-                if m:
-                    image_data.append(m.group(1))
-                else:
-                    image_data.append(url)
+                # Preserve the URI: bare JPEG base64 starts with "/" and can
+                # otherwise be mistaken for an absolute path by the backend.
+                image_data.append(url)
 
                 tok_parts.append({"type": "image"})
 
@@ -463,6 +613,17 @@ def _extract_images_from_messages(
     return image_data, messages_for_tokenizer, vision_messages_for_vllm
 
 
+def _is_sglang_backend(engine: TRolloutEngine) -> bool:
+    """Recognize configured engines, legacy SGLang engines, and v2 bridges."""
+    backend = getattr(getattr(engine, "config", None), "backend", "")
+    if isinstance(backend, str) and backend:
+        return backend.split(":", maxsplit=1)[0].lower() == "sglang"
+    return any(
+        "sglang" in type(impl).__name__.lower()
+        for impl in (engine, getattr(engine, "backend", None))
+    )
+
+
 def _validate_multimodal_agent_backend(
     engine: TRolloutEngine,
     image_data: list[str],
@@ -478,7 +639,9 @@ def _validate_multimodal_agent_backend(
         if isinstance(backend, str) and backend
         else type(engine).__name__.lower()
     )
-    if "vllm" in backend_name:
+    # v2 InfBridge keeps the concrete backend on .backend, without engine.config.
+    backend_impl = getattr(engine, "backend", None)
+    if "vllm" in backend_name or "vllm" in type(backend_impl).__name__.lower():
         raise ValueError(
             "Multimodal agent trajectories are currently supported only with "
             "the SGLang rollout backend; vLLM support is deferred."
@@ -593,14 +756,91 @@ def _build_messages_list(item: dict) -> list[dict]:
 
 def _resolve_max_total_tokens(
     prompt_len: int,
-    max_new_tokens: int,
+    max_new_tokens: int | None,
     engine_max_tokens: int | None,
+    *,
+    context_limit: int | None = None,
+    max_total_tokens: int | None = None,
 ) -> int:
-    # Fall back to a fixed context-length ceiling when the deployment does not
-    # configure engine_max_tokens, so a large client max_tokens cannot push
-    # prompt + generation past the backend model's context window.
-    cap = engine_max_tokens or _DEFAULT_MAX_TOTAL_TOKENS
+    """Resolve the total request budget after expanding the prompt."""
+    cap = (
+        engine_max_tokens
+        if engine_max_tokens is not None
+        else _DEFAULT_MAX_TOTAL_TOKENS
+    )
+    if context_limit is not None:
+        cap = min(cap, context_limit)
+    if max_total_tokens is not None:
+        cap = min(cap, max_total_tokens)
+
+    # A server window alone must not change the default completion length.
+    if max_new_tokens is None:
+        if engine_max_tokens is not None or max_total_tokens is not None:
+            return cap
+        logger.warning("No generation length specified, defaulting to 512 tokens.")
+        max_new_tokens = 512
     return min(prompt_len + max_new_tokens, cap)
+
+
+def _engine_generation_limits(engine: TRolloutEngine) -> GenerationLimits:
+    """Read the serving engine's limits for both remote engines and v2 bridges."""
+    # Local launches may update the wrapped RemoteInfEngine's config.
+    for candidate in (getattr(engine, "_engine", None), engine):
+        config = getattr(candidate, "config", candidate)
+        limits = getattr(config, "generation_limits", None)
+        if isinstance(limits, GenerationLimits):
+            return limits
+    return GenerationLimits()
+
+
+def _prepare_generation_budget(
+    engine: TRolloutEngine,
+    *,
+    prompt_len: int,
+    engine_max_tokens: int | None,
+    max_new_tokens: int | None | NotGiven,
+    cache: dict[str, InteractionWithTokenLogpReward] | None,
+    interaction_id: str,
+    max_total_tokens: int | None | NotGiven = None,
+) -> tuple[int, int]:
+    """Return total and output limits, removing a rejected interaction before dispatch."""
+    limits = _engine_generation_limits(engine)
+    requested = None if is_omitted(max_new_tokens) else cast(int, max_new_tokens)
+    total = _resolve_max_total_tokens(
+        prompt_len,
+        requested,
+        engine_max_tokens,
+        context_limit=limits.context_length,
+        max_total_tokens=None
+        if is_omitted(max_total_tokens)
+        else cast(int, max_total_tokens),
+    )
+    error = limits.prompt_error(prompt_len)
+    if error is not None or total <= prompt_len:
+        if cache is not None:
+            cache.pop(interaction_id, None)
+        if requested is not None and requested <= 0:
+            raise ValueError("The requested output token count must be positive.")
+        raise ContextLengthExceededError(
+            error
+            or f"Prompt length {prompt_len} exhausts the usable context of {total} tokens."
+        )
+    return total, total - prompt_len
+
+
+async def _generate_for_interaction(
+    engine: TRolloutEngine,
+    request: ModelRequest,
+    cache: dict[str, InteractionWithTokenLogpReward] | None,
+    interaction_id: str,
+) -> ModelResponse:
+    """Remove only this pending turn if the server enforces a smaller window."""
+    try:
+        return await engine.agenerate(request)
+    except Exception as exc:
+        if cache is not None and context_length_error_message(exc) is not None:
+            cache.pop(interaction_id, None)
+        raise
 
 
 def _parse_tool_call_arguments(messages: list[dict]) -> list[dict]:
@@ -676,33 +916,48 @@ def _concat_prompt_token_ids_with_parent(
     parent_tokens: list[int] = []
     all_message_list: list[dict] = []
     eos_token_id = tokenizer.eos_token_id
+    # Parent and child templates must see the same tools, including iterators.
+    tools = list(tools) if tools is not None else None
 
-    # To ensure compatibility across different models, we adopted the following padding scheme:
-    # Apply the chat template to the full-text message_list of the new input, then count the number of eos tokens
-    # in the parent tokens. Locate the final index where the same number of eos tokens appears in the child_all_tokens,
-    # all tokens after this index correspond to the newly input tokens for the current round.
-
+    parent_eos_num = 0
     if parent is not None:
         if parent.model_response is None:
             raise ValueError("Parent interaction has no model_response.")
-        # TODO: (yulangz) how to handle here when stop is set?
+        # Preserve every sampled action, including PAD and repeated stop tokens:
+        # the parent's logprobs and loss mask will be inherited at these indices.
         parent_tokens = (
-            parent.model_response.input_tokens
-            + parent.model_response.output_tokens_without_stop  # without stop tokens
+            parent.model_response.input_tokens + parent.model_response.output_tokens
         )
         all_message_list += parent.messages if parent.messages is not None else []
         all_message_list += (
             parent.output_message_list if parent.output_message_list is not None else []
         )
 
-        # If the parent terminates due to output exceeding length limits or being aborted, it will not have an EOS token.
-        # We will add an extra EOS token to align with the chat template. During training, this added EOS will be treated
-        # as part of the child message's prompt rather than the parent message's output, and therefore will be masked out
-        # by the loss_mask.
-        # If the parent terminated with an EOS token, it will be removed by parent.model_response.output_tokens_without_stop, and
-        # we add it here.
-        # TODO: should we mask this extra eos token in loss_mask during training?
-        parent_tokens += [eos_token_id]
+        # Close a PAD-ended, truncated, aborted, or empty assistant turn. This
+        # synthetic token belongs to the child's prompt and receives loss_mask=0.
+        if (
+            not parent.model_response.output_tokens
+            or parent.model_response.output_tokens[-1] != eos_token_id
+        ):
+            parent_tokens.append(eos_token_id)
+
+        # Locate the new messages using canonical template boundaries, rather
+        # than raw sampled EOS counts. Multiple sampled stop tokens must not
+        # consume a later message's boundary, including in subsequent turns.
+        parent_template_tokens = apply_chat_template(
+            tokenizer,
+            _parse_tool_call_arguments(all_message_list),
+            tools=tools,
+            add_generation_prompt=False,
+            tokenize=True,
+            **extra_body.get("chat_template_kwargs", {}),
+        )
+        parent_eos_num = parent_template_tokens.count(eos_token_id)
+        if parent_eos_num == 0:
+            raise RuntimeError(
+                "Failed to align child tokens with parent tokens in concat prompt: "
+                "the parent chat template contains no EOS boundaries."
+            )
 
     all_message_list += message_list
     all_message_list = _parse_tool_call_arguments(all_message_list)
@@ -718,7 +973,6 @@ def _concat_prompt_token_ids_with_parent(
         )
     else:
         all_tokens = full_prompt_token_ids
-    parent_eos_num = parent_tokens.count(eos_token_id)
     if parent_eos_num > 0:
         child_tokens_truncate_idx = _find_kth(all_tokens, eos_token_id, parent_eos_num)
         if child_tokens_truncate_idx == -1 or child_tokens_truncate_idx + 1 >= len(
@@ -750,6 +1004,8 @@ async def _prepare_prompt(
     extra_body: Body,
     require_multimodal_processor: bool = False,
     processor_cache: ProcessorCallCache | None = None,
+    align_sglang_images: bool = False,
+    image_pixel_bounds: dict[str, int] | None = None,
 ) -> _PreparedPrompt:
     """Prepare text or multimodal prompt data for one agent interaction."""
     chat_template_kwargs = extra_body.get("chat_template_kwargs", {})
@@ -760,23 +1016,47 @@ async def _prepare_prompt(
             "available for this rollout model."
         )
     if image_data and processor is not None:
+        # Resolve the switch before looking up cached prompts so disabling
+        # alignment cannot reuse tensors produced by the SGLang policy.
+        align_sglang_images = align_sglang_images and sglang_image_alignment_enabled()
 
         def process_prompt() -> _PreparedPrompt:
-            return _process_multimodal_prompt(
+            prompt = _process_multimodal_prompt(
                 processor,
                 tokenizer,
                 tokenizer_messages,
                 image_data,
                 tools,
                 chat_template_kwargs,
+                align_sglang_images=align_sglang_images,
+                image_pixel_bounds=image_pixel_bounds,
+                processor_cache=processor_cache,
             )
+            if processor_cache is not None:
+                prompt = _share_multimodal_tensors(
+                    prompt, processor_cache, processor, image_data
+                )
+            return prompt
 
         if processor_cache is None:
             processed_prompt = await asyncio.to_thread(process_prompt)
         else:
             cache_key = processor_cache.make_key(
                 "openai_multimodal",
+                align_sglang_images,
+                (
+                    image_pixel_bounds,
+                    os.environ.get("SGLANG_VLM_QWEN_LIMIT_PIXEL", "false"),
+                    os.environ.get("SGLANG_RESIZE_RESAMPLE", ""),
+                )
+                if align_sglang_images
+                else None,
                 id(processor),
+                qwen_image_processor_defaults(
+                    getattr(processor, "image_processor", None)
+                )
+                if align_sglang_images
+                else None,
                 id(tokenizer),
                 tokenizer_messages,
                 image_data,
@@ -815,6 +1095,9 @@ async def _prepare_prompt(
                 processed_prompt.multi_modal_input
                 if processed_prompt is not None
                 else {}
+            ),
+            image_data=(
+                processed_prompt.image_data if processed_prompt is not None else None
             ),
         )
 
@@ -868,6 +1151,7 @@ async def _prepare_prompt(
         input_ids=input_ids,
         mm_token_type_ids=mm_token_type_ids,
         multi_modal_input=processed_prompt.multi_modal_input,
+        image_data=processed_prompt.image_data,
     )
 
 
@@ -891,12 +1175,14 @@ class AsyncCompletionsWithReward(BaseAsyncCompletions):
         chat_template_type: str = "hf",
         lora_name: str = "",
         require_multimodal_processor: bool = False,
+        tool_call_parser_allow_recovery: bool = True,
     ):
         super().__init__(client)
         self.engine = engine
         self.tokenizer = tokenizer
         self.processor = processor
         self.tool_call_parser = tool_call_parser
+        self.tool_call_parser_allow_recovery = tool_call_parser_allow_recovery
         self.reasoning_parser = reasoning_parser
         self._cache = cache
         self.engine_max_tokens = engine_max_tokens
@@ -1122,6 +1408,8 @@ class AsyncCompletionsWithReward(BaseAsyncCompletions):
             extra_body=extra_body,
             require_multimodal_processor=self.require_multimodal_processor,
             processor_cache=processor_cache,
+            align_sglang_images=_is_sglang_backend(self.engine),
+            image_pixel_bounds=getattr(self.engine, "image_pixel_bounds", None),
         )
         prompt_token_ids = prepared_prompt.input_ids
         if interaction is not None and self.processor is not None:
@@ -1148,42 +1436,15 @@ class AsyncCompletionsWithReward(BaseAsyncCompletions):
             # NOTE (2025-12-09): the usage of max_tokens has been changed.
             max_completion_tokens = max_tokens
 
-        max_total_tokens_final = None
-        if not is_omitted(max_total_tokens):
-            max_total_tokens_final = max_total_tokens
-        if self.engine_max_tokens is not None:
-            if max_total_tokens_final is None:
-                max_total_tokens_final = self.engine_max_tokens
-            else:
-                max_total_tokens_final = min(
-                    max_total_tokens_final, self.engine_max_tokens
-                )
-
-        max_new_tokens = None
-        if max_total_tokens_final is not None:
-            max_new_tokens = max_total_tokens_final - len(prompt_token_ids)
-            if max_new_tokens <= 0:
-                if (
-                    interaction is not None
-                    and cache is not None
-                    and completion_id in cache
-                ):
-                    # Remove the interaction from cache on failure
-                    del cache[completion_id]
-                raise ContextLengthExceededError(
-                    f"len of prompt tokens {len(prompt_token_ids)} exceeds max_total_tokens {max_total_tokens_final}"
-                )
-        if not is_omitted(max_completion_tokens):
-            if max_new_tokens is None:
-                max_new_tokens = max_completion_tokens
-            else:
-                max_new_tokens = min(max_new_tokens, max_completion_tokens)
-        if max_new_tokens is None:
-            max_new_tokens = 512  # Default value
-            logger.warning(
-                "Neither max_tokens nor max_completion_tokens is set; "
-                "defaulting max_new_tokens to 512."
-            )
+        total_tokens, max_new_tokens = _prepare_generation_budget(
+            self.engine,
+            prompt_len=len(prompt_token_ids),
+            engine_max_tokens=self.engine_max_tokens,
+            max_new_tokens=max_completion_tokens,
+            max_total_tokens=max_total_tokens,
+            cache=cache,
+            interaction_id=completion_id,
+        )
 
         top_p_val = 1.0 if is_omitted(top_p) else (top_p or 1.0)
         top_k_val = int(1e8) if is_omitted(top_k) or top_k is None else int(top_k)
@@ -1207,11 +1468,7 @@ class AsyncCompletionsWithReward(BaseAsyncCompletions):
             n_samples=n,
             temperature=temp,
             max_new_tokens=max_new_tokens,
-            max_tokens=_resolve_max_total_tokens(
-                prompt_len=len(prompt_token_ids),
-                max_new_tokens=max_new_tokens,
-                engine_max_tokens=self.engine_max_tokens,
-            ),
+            max_tokens=total_tokens,
             top_p=top_p_val,
             top_k=top_k_val,
             stop=stop_tokens,
@@ -1224,23 +1481,46 @@ class AsyncCompletionsWithReward(BaseAsyncCompletions):
             ),
         )
 
+        from areal.utils.sglang_image import image_prompt_metadata
+
+        request_metadata = image_prompt_metadata(
+            metadata if not is_omitted(metadata) else {},
+            prompt_token_ids,
+            prepared_prompt.mm_token_type_ids if has_images else None,
+            image_data
+            if has_images and sglang_qwen_image_kwargs(self.processor) is not None
+            else None,
+            self.processor,
+        )
         model_request = ModelRequest(
             input_ids=prompt_token_ids,
             gconfig=gconfig,
             rid=str(uuid.uuid4()),
-            metadata=metadata if not is_omitted(metadata) else {},
+            metadata=request_metadata,
             tokenizer=self.tokenizer,
             processor=self.processor,
-            image_data=image_data if has_images else None,
+            image_data=(prepared_prompt.image_data or image_data)
+            if has_images
+            else None,
             vision_msg_vllm=([vision_messages_for_vllm] if has_images else None),
         )
 
         # Call inference engine
-        response = await self.engine.agenerate(model_request)
+        response = await _generate_for_interaction(
+            self.engine, model_request, cache, completion_id
+        )
         output_text = self.tokenizer.decode(response.output_tokens_without_stop)
+        reasoning_prefilled = (
+            not self.tool_call_parser_allow_recovery
+            and self.tool_call_parser == "qwen3_coder"
+            and bool(self.reasoning_parser)
+            and _prompt_prefills_reasoning(self.tokenizer, prompt_token_ids)
+        )
         # Parse raw output first: prefilled Qwen thinking may enter a tool call
         # without emitting </think>. Splitting first would swallow that call.
         tool_calls = None
+        invalid_tool_call_error: InvalidToolCallError | None = None
+        tool_call_parse_failed = False
         try:
             if (is_omitted(tool_choice) or tool_choice != "none") and tools_list:
                 tool_calls, output_text, response.stop_reason = process_tool_calls(
@@ -1250,8 +1530,14 @@ class AsyncCompletionsWithReward(BaseAsyncCompletions):
                     self.reasoning_parser,
                     response.stop_reason,
                     tokenizer=self.tokenizer,
+                    tool_call_parser_allow_recovery=self.tool_call_parser_allow_recovery,
+                    reasoning_prefilled=reasoning_prefilled,
                 )
+        except InvalidToolCallError as e:
+            invalid_tool_call_error = e
+            tool_call_parse_failed = True
         except json.JSONDecodeError as e:
+            tool_call_parse_failed = True
             logger.warning(
                 f"Failed to parse tool calls from output text: {e}, output_text:\n"
                 f"{output_text}"
@@ -1260,10 +1546,18 @@ class AsyncCompletionsWithReward(BaseAsyncCompletions):
         reasoning_text, output_text = split_reasoning(
             output_text,
             self.reasoning_parser,
-            force_reasoning=_force_reasoning_from_chat_template_kwargs(
+            force_reasoning=reasoning_prefilled
+            or _force_reasoning_from_chat_template_kwargs(
                 extra_body.get("chat_template_kwargs")
             ),
         )
+        if interaction is not None:
+            _record_response_parse(
+                interaction,
+                output_text=output_text,
+                tool_calls=tool_calls,
+                tool_call_parse_failed=tool_call_parse_failed,
+            )
 
         # If streaming is requested, return an async generator
         if is_streaming:
@@ -1273,7 +1567,7 @@ class AsyncCompletionsWithReward(BaseAsyncCompletions):
             # message_start, content_block_start) before iterating the original
             # generator, so if the client disconnects early, the cache update
             # code inside the generator would never execute.
-            if cache is not None:
+            if interaction is not None:
                 chat_completion, output_message = self._build_chat_completion(
                     completion_id=completion_id,
                     current_time=current_time,
@@ -1283,11 +1577,16 @@ class AsyncCompletionsWithReward(BaseAsyncCompletions):
                     response=response,
                     reasoning_text=reasoning_text,
                 )
-                cache[completion_id].completion = chat_completion
-                cache[completion_id].model_response = response
-                cache[completion_id].output_message_list = [
+                # Retry cleanup may have removed this interaction while the
+                # generation was in flight. Finish its response without
+                # looking it up again or restoring an orphan to the cache.
+                interaction.completion = chat_completion
+                interaction.model_response = response
+                interaction.output_message_list = [
                     output_message.model_dump(exclude_none=True)
                 ]
+            if invalid_tool_call_error is not None:
+                raise invalid_tool_call_error
             return self._create_stream(
                 completion_id=completion_id,
                 current_time=current_time,
@@ -1309,12 +1608,14 @@ class AsyncCompletionsWithReward(BaseAsyncCompletions):
             reasoning_text=reasoning_text,
         )
 
-        if cache is not None:
-            cache[completion_id].completion = chat_completion
-            cache[completion_id].model_response = response
-            cache[completion_id].output_message_list = [
+        if interaction is not None:
+            interaction.completion = chat_completion
+            interaction.model_response = response
+            interaction.output_message_list = [
                 output_message.model_dump(exclude_none=True)
             ]
+        if invalid_tool_call_error is not None:
+            raise invalid_tool_call_error
         return chat_completion
 
     async def _create_stream(
@@ -1487,12 +1788,14 @@ class AsyncResponsesWithReward(BaseAsyncResponses):
         chat_template_type: str = "hf",
         lora_name: str = "",
         require_multimodal_processor: bool = False,
+        tool_call_parser_allow_recovery: bool = True,
     ):
         super().__init__(client)
         self.engine = engine
         self.tokenizer = tokenizer
         self.processor = processor
         self.tool_call_parser = tool_call_parser
+        self.tool_call_parser_allow_recovery = tool_call_parser_allow_recovery
         self.reasoning_parser = reasoning_parser
         self._cache = cache
         self.engine_max_tokens = engine_max_tokens
@@ -1616,6 +1919,8 @@ class AsyncResponsesWithReward(BaseAsyncResponses):
             extra_body=extra_body,
             require_multimodal_processor=self.require_multimodal_processor,
             processor_cache=processor_cache,
+            align_sglang_images=_is_sglang_backend(self.engine),
+            image_pixel_bounds=getattr(self.engine, "image_pixel_bounds", None),
         )
         prompt_token_ids = prepared_prompt.input_ids
         if self.processor is not None:
@@ -1626,24 +1931,14 @@ class AsyncResponsesWithReward(BaseAsyncResponses):
         # Map sampling params
         temp = 1.0 if is_omitted(temperature) else (temperature or 0.0)
         top_p_val = 1.0 if is_omitted(top_p) else (top_p or 1.0)
-        max_new_tokens = None
-        if self.engine_max_tokens is not None:
-            max_new_tokens = self.engine_max_tokens - len(prompt_token_ids)
-            if max_new_tokens <= 0:
-                if interaction is not None and cache is not None and resp_id in cache:
-                    # Remove the interaction from cache on failure
-                    del cache[resp_id]
-                raise ContextLengthExceededError(
-                    f"len of prompt tokens {len(prompt_token_ids)} exceeds engine_max_tokens {self.engine_max_tokens}"
-                )
-        if not is_omitted(max_output_tokens):
-            if max_new_tokens is None:
-                max_new_tokens = max_output_tokens
-            else:
-                max_new_tokens = min(max_new_tokens, max_output_tokens)
-        if max_new_tokens is None:
-            max_new_tokens = 512  # Default value
-            logger.warning("max_output_tokens not specified, defaulting to 512.")
+        total_tokens, max_new_tokens = _prepare_generation_budget(
+            self.engine,
+            prompt_len=len(prompt_token_ids),
+            engine_max_tokens=self.engine_max_tokens,
+            max_new_tokens=max_output_tokens,
+            cache=cache,
+            interaction_id=resp_id,
+        )
 
         stop = kwargs.get("stop", None)
         if stop is not None and self.chat_template_type == "concat":
@@ -1659,11 +1954,7 @@ class AsyncResponsesWithReward(BaseAsyncResponses):
             n_samples=1,
             temperature=temp,
             max_new_tokens=max_new_tokens,
-            max_tokens=_resolve_max_total_tokens(
-                prompt_len=len(prompt_token_ids),
-                max_new_tokens=max_new_tokens,
-                engine_max_tokens=self.engine_max_tokens,
-            ),
+            max_tokens=total_tokens,
             top_p=top_p_val,
             stop=stop,
             greedy=temp == 0,
@@ -1675,23 +1966,46 @@ class AsyncResponsesWithReward(BaseAsyncResponses):
             ),
         )
 
+        from areal.utils.sglang_image import image_prompt_metadata
+
+        request_metadata = image_prompt_metadata(
+            metadata if not is_omitted(metadata) else {},
+            prompt_token_ids,
+            prepared_prompt.mm_token_type_ids if has_images else None,
+            image_data
+            if has_images and sglang_qwen_image_kwargs(self.processor) is not None
+            else None,
+            self.processor,
+        )
         model_request = ModelRequest(
             input_ids=prompt_token_ids,
             gconfig=gconfig,
             rid=str(uuid.uuid4()),
-            metadata=metadata if not is_omitted(metadata) else {},
+            metadata=request_metadata,
             tokenizer=self.tokenizer,
             processor=self.processor,
-            image_data=image_data if has_images else None,
+            image_data=(prepared_prompt.image_data or image_data)
+            if has_images
+            else None,
             vision_msg_vllm=([vision_messages_for_vllm] if has_images else None),
         )
 
         # Call inference engine
-        engine_resp = await self.engine.agenerate(model_request)
+        engine_resp = await _generate_for_interaction(
+            self.engine, model_request, cache, resp_id
+        )
         output_text = self.tokenizer.decode(engine_resp.output_tokens_without_stop)
+        reasoning_prefilled = (
+            not self.tool_call_parser_allow_recovery
+            and self.tool_call_parser == "qwen3_coder"
+            and bool(self.reasoning_parser)
+            and _prompt_prefills_reasoning(self.tokenizer, prompt_token_ids)
+        )
 
         # Parse tool calls.
         tool_calls = None
+        invalid_tool_call_error: InvalidToolCallError | None = None
+        tool_call_parse_failed = False
         try:
             if (is_omitted(tool_choice) or tool_choice != "none") and tools_list:
                 tool_calls, output_text, engine_resp.stop_reason = process_tool_calls(
@@ -1702,12 +2016,34 @@ class AsyncResponsesWithReward(BaseAsyncResponses):
                     engine_resp.stop_reason,
                     use_responses=True,
                     tokenizer=self.tokenizer,
+                    tool_call_parser_allow_recovery=self.tool_call_parser_allow_recovery,
+                    reasoning_prefilled=reasoning_prefilled,
                 )
+        except InvalidToolCallError as e:
+            invalid_tool_call_error = e
+            tool_call_parse_failed = True
         except json.JSONDecodeError as e:
+            tool_call_parse_failed = True
             logger.warning(
                 f"Failed to parse tool calls from output text: {e}, output_text:\n"
                 f"{output_text}"
             )
+
+        # Validate visible content while preserving Responses API serialization.
+        _, visible_output_text = split_reasoning(
+            output_text,
+            self.reasoning_parser,
+            force_reasoning=reasoning_prefilled
+            or _force_reasoning_from_chat_template_kwargs(
+                extra_body.get("chat_template_kwargs")
+            ),
+        )
+        _record_response_parse(
+            interaction,
+            output_text=visible_output_text,
+            tool_calls=tool_calls,
+            tool_call_parse_failed=tool_call_parse_failed,
+        )
 
         # Extract reasoning tokens from output
         reasoning_token_count = self._count_reasoning_tokens(output_text)
@@ -1734,7 +2070,10 @@ class AsyncResponsesWithReward(BaseAsyncResponses):
 
         usage = ResponseUsage(
             input_tokens=len(engine_resp.input_tokens),
-            input_tokens_details=InputTokensDetails(cached_tokens=0),
+            # cache_write_tokens is required from openai 2.5x; older SDKs keep it as an extra field.
+            input_tokens_details=InputTokensDetails(
+                cached_tokens=0, cache_write_tokens=0
+            ),
             output_tokens=len(engine_resp.output_tokens),
             output_tokens_details=OutputTokensDetails(
                 reasoning_tokens=reasoning_token_count
@@ -1775,11 +2114,17 @@ class AsyncResponsesWithReward(BaseAsyncResponses):
             user=None,
         )
 
-        cache[resp_id].response = deepcopy(response)
-        cache[resp_id].model_response = engine_resp
-        cache[resp_id].output_message_list = [
-            o.model_dump(exclude_none=True) for o in resp_output
+        interaction.response = deepcopy(response)
+        interaction.model_response = engine_resp
+        # Cache the same representation used for incoming Responses items so a
+        # caller can return response.output and retain the sampled parent prefix.
+        interaction.output_message_list = [
+            message
+            for item in resp_output
+            for message in _build_messages_list(item.model_dump(exclude_none=True))
         ]
+        if invalid_tool_call_error is not None:
+            raise invalid_tool_call_error
         return response
 
     def _count_reasoning_tokens(
@@ -1804,6 +2149,10 @@ class ArealOpenAI(AsyncOpenAI):
     """
     Extended AsyncOpenAI client that uses AReaL's inference engine
     and supports reward setting.
+
+    ``response_validator`` controls the task-reward policy applied at rollout
+    finalization. It returns an error reason or None to accept a response;
+    passing None disables validation without changing response parsing.
     """
 
     def __init__(
@@ -1817,18 +2166,27 @@ class ArealOpenAI(AsyncOpenAI):
         lora_name: str = "",
         processor: "ProcessorMixin | None" = None,
         require_multimodal_processor: bool = False,
+        tool_call_parser_allow_recovery: bool = True,
+        response_validator: ResponseValidator | None = final_response_error,
         **kwargs,
     ):
+        if not tool_call_parser_allow_recovery and tool_call_parser != "qwen3_coder":
+            raise ValueError(
+                "tool_call_parser_allow_recovery=False requires "
+                "tool_call_parser='qwen3_coder'"
+            )
         super().__init__(**kwargs)
         self.engine = engine
         self.tokenizer = tokenizer
         self.processor = processor
         self.tool_call_parser = tool_call_parser
+        self.tool_call_parser_allow_recovery = tool_call_parser_allow_recovery
         self.reasoning_parser = reasoning_parser
         self.lora_name = lora_name
 
         # Use an ordered dict to maintain insertion order of completions/responses
         self._cache: InteractionCache = InteractionCache()
+        self.response_validator = response_validator
 
         # Override responses with our extended implementation
         self.responses = AsyncResponsesWithReward(
@@ -1838,6 +2196,7 @@ class ArealOpenAI(AsyncOpenAI):
             processor,
             self._cache,
             tool_call_parser=self.tool_call_parser,
+            tool_call_parser_allow_recovery=self.tool_call_parser_allow_recovery,
             reasoning_parser=self.reasoning_parser,
             engine_max_tokens=engine_max_tokens,
             chat_template_type=chat_template_type,
@@ -1853,6 +2212,7 @@ class ArealOpenAI(AsyncOpenAI):
             processor,
             self._cache,
             tool_call_parser=self.tool_call_parser,
+            tool_call_parser_allow_recovery=self.tool_call_parser_allow_recovery,
             reasoning_parser=self.reasoning_parser,
             engine_max_tokens=engine_max_tokens,
             chat_template_type=chat_template_type,
@@ -1876,7 +2236,9 @@ class ArealOpenAI(AsyncOpenAI):
             raise RuntimeError("No interaction in cache to set reward for")
         return self._cache.set_last_reward(reward)
 
-    def apply_reward_discount(self, turn_discount: float = 1.0) -> None:
+    def apply_reward_discount(
+        self, turn_discount: float = 1.0, *, drop_retry_orphans: bool = False
+    ) -> None:
         """Apply backward discounted rewards across cached completions/responses.
 
         This method iterates over the cached completions/responses in reverse creation
@@ -1897,6 +2259,8 @@ class ArealOpenAI(AsyncOpenAI):
         turn_discount : float, optional
             The per-turn discount factor applied when propagating reward
             backward from a later completion/response to an earlier one, by default 1.0.
+        drop_retry_orphans : bool, optional
+            Remove unused retries before applying response policy and discounting.
 
         Returns
         -------
@@ -1904,10 +2268,22 @@ class ArealOpenAI(AsyncOpenAI):
             A shallow copy of the completion/response cache after rewards have been
             updated in-place.
         """
-        return self._cache.apply_reward_discount(turn_discount)
+        if self._cache.reward_discount_applied:
+            raise RuntimeError("apply_reward_discount should only be called once.")
+        return finalize_interactions(
+            self._cache,
+            style="individual",
+            reward_discount=turn_discount,
+            drop_retry_orphans=drop_retry_orphans,
+            response_validator=self.response_validator,
+        )
 
     def export_interactions(
-        self, style: str
+        self,
+        style: str,
+        *,
+        reward_discount: float | None = None,
+        drop_retry_orphans: bool = False,
     ) -> dict[str, InteractionWithTokenLogpReward]:
         """Export cached completions/responses in different formats.
 
@@ -1917,14 +2293,20 @@ class ArealOpenAI(AsyncOpenAI):
         parent. It then returns only leaf-node completions/responses (those without
         children). No reward propagation is performed here.
 
-        When ``style='individual'``, all cached completions/responses are returned as-is
-        without constructing the tree.
+        Response policy is applied to retained concat leaves, or to each retained
+        individual response before optional backward reward discounting. Already
+        discounted returns are preserved on subsequent exports.
 
         Parameters
         ----------
         style : str, optional
             The export style, either ``'concat'`` (build tree and return leaves)
             or ``'individual'`` (return all), by default 'concat'.
+        reward_discount : float, optional
+            Apply backward discounting for individual export after validation.
+        drop_retry_orphans : bool, optional
+            Remove unused retries before validation. Cleanup must precede the
+            first discount call and should not be requested again afterward.
 
         Returns
         -------
@@ -1938,7 +2320,13 @@ class ArealOpenAI(AsyncOpenAI):
         ValueError
             If an unsupported ``style`` is provided.
         """
-        return self._cache.export_interactions(style)
+        return finalize_interactions(
+            self._cache,
+            style=style,
+            reward_discount=reward_discount,
+            drop_retry_orphans=drop_retry_orphans,
+            response_validator=self.response_validator,
+        )
 
 
 def is_omitted(value) -> bool:

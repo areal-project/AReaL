@@ -157,10 +157,12 @@ celerybeat.pid
 
 # Environments
 .env
+examples/swe/rl/qwen38_27b/site.env
 .venv
 env/
 venv/
 ENV/
+!/areal/experimental/env/
 env.bak/
 venv.bak/
 
@@ -209,3 +211,6 @@ wandb/
 outputs/
 sympy/
 !/docs/figures/*
+
+debug/
+analysis/

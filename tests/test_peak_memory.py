@@ -124,13 +124,18 @@ def test_ppo_actor_reports_one_peak_for_each_outer_phase(monkeypatch):
     actor = object.__new__(actor_module.PPOActor)
 
     assert actor.compute_logp([], peak_memory_phase="ref logp") == []
-    actor.ppo_update([], peak_memory_phase="actor ppo update")
+    monkeypatch.setattr(
+        actor_module, "concat_batch", lambda data: ({"loss_mask": None}, None)
+    )
+    monkeypatch.setattr(actor_module, "log_arena_stream_training_counts", Mock())
+    monkeypatch.setattr(actor, "_ppo_update", record_batch)
+    actor.ppo_update([], max_head_offpolicyness=2, peak_memory_phase="actor ppo update")
 
     assert events == [
         ("enter", "ref logp"),
         ("batch", {}),
         ("exit", "ref logp"),
         ("enter", "actor ppo update"),
-        ("batch", {"unpack": False, "pass_meta": True}),
+        ("batch", {"max_head_offpolicyness": 2}),
         ("exit", "actor ppo update"),
     ]

@@ -6,20 +6,28 @@ import time
 from unittest.mock import AsyncMock, MagicMock
 
 import httpx
+import numpy as np
 import pytest
 import pytest_asyncio
 
+from areal.api import ModelResponse
+from areal.experimental.openai.types import InteractionWithTokenLogpReward
+from areal.infra.rpc.serialization import deserialize_value
+from areal.utils.errors import ContextLengthExceededError
 from areal.utils.seeding import derive_deterministic_seed
 from areal.v2.inference_service.data_proxy.app import (
+    _create_inf_bridge,
     _flush_ready_trajectories,
     _remotize_trajectory,
     create_app,
 )
 from areal.v2.inference_service.data_proxy.config import DataProxyConfig
+from areal.v2.inference_service.data_proxy.pause import PauseState
 from areal.v2.inference_service.data_proxy.session import (
     SessionData,
     SessionStore,
 )
+from areal.v2.inference_service.router.state import SessionRegistry
 
 # =============================================================================
 # Fixtures
@@ -156,8 +164,24 @@ def admin_headers():
     return {"Authorization": f"Bearer {ADMIN_KEY}"}
 
 
+@pytest.fixture
+def inline_export_tensors(monkeypatch):
+    """Exercise export serialization without starting a remote tensor server."""
+    monkeypatch.setattr(
+        "areal.v2.inference_service.data_proxy.app.RTensor.remotize",
+        lambda obj, node_addr: obj,
+    )
+
+
 def session_headers(api_key: str):
     return {"Authorization": f"Bearer {api_key}"}
+
+
+def test_create_inf_bridge_requires_r3_shape_when_routing_requested(config):
+    config.return_routed_experts = True
+
+    with pytest.raises(ValueError, match="r3_num_moe_layers and r3_topk"):
+        _create_inf_bridge(config.backend_addr, PauseState(), config)
 
 
 def anthropic_headers(api_key: str):
@@ -176,7 +200,7 @@ class TestSessionStore:
     def test_start_session_returns_ids(self):
         store = SessionStore()
         session_id, api_key = store.start_session("task-1")
-        assert session_id == "task-1-0"
+        assert session_id.startswith("task-1-")
         assert isinstance(api_key, str)
         assert len(api_key) > 0
 
@@ -269,6 +293,54 @@ class TestSessionStore:
         _, interactions = session.export_trajectory(discount=1.0, style="individual")
         assert interactions["fake-id"].reward == 2.0
 
+    def test_set_rewards_applies_every_interaction_before_finalizing(self):
+        # Default timeout: the first reward would otherwise finalize the
+        # trajectory and empty the active cache, so the remaining interactions
+        # could never be rewarded.
+        session = SessionData("task-1")
+
+        from areal.experimental.openai.types import InteractionWithTokenLogpReward
+
+        for interaction_id in ("turn-1", "turn-2"):
+            interaction = InteractionWithTokenLogpReward(
+                messages=[{"role": "user", "content": "hi"}]
+            )
+            interaction.interaction_id = interaction_id
+            interaction.output_message_list = [
+                {"role": "assistant", "content": "hello"}
+            ]
+            session.active_completions[interaction_id] = interaction
+
+        result = session.set_rewards({"turn-1": -0.25, "turn-2": 1.0})
+
+        assert result.ready_transition is True
+        assert result.trajectory_id == 0
+        assert result.interaction_count == 2
+
+        ready = session._ready_trajectories[0]
+        assert ready.completions["turn-1"].reward == -0.25
+        assert ready.completions["turn-2"].reward == 1.0
+
+    def test_sequential_set_reward_cannot_reward_second_interaction(self):
+        session = SessionData("task-1")
+
+        from areal.experimental.openai.types import InteractionWithTokenLogpReward
+
+        for interaction_id in ("turn-1", "turn-2"):
+            interaction = InteractionWithTokenLogpReward(
+                messages=[{"role": "user", "content": "hi"}]
+            )
+            interaction.interaction_id = interaction_id
+            interaction.output_message_list = [
+                {"role": "assistant", "content": "hello"}
+            ]
+            session.active_completions[interaction_id] = interaction
+
+        session.set_reward(interaction_id="turn-1", reward=-0.25)
+
+        with pytest.raises(ValueError, match="No interactions in session"):
+            session.set_reward(interaction_id="turn-2", reward=1.0)
+
     def test_finish_session_not_found(self):
         store = SessionStore()
         session = store.get_session("nonexistent")
@@ -289,12 +361,27 @@ class TestSessionStore:
         assert store.get_session(session_id) is None
         assert store.get_session_by_api_key(api_key) is None
 
-    def test_duplicate_session_ids_increment(self):
+    def test_start_session_does_not_reuse_id_for_same_task(self):
+        """A new session for the same task gets a distinct ID after cleanup."""
         store = SessionStore()
         sid1, _ = store.start_session("task-1")
         sid2, _ = store.start_session("task-1")
-        assert sid1 == "task-1-0"
-        assert sid2 == "task-1-1"
+        store.remove_session(sid1)
+        sid3, _ = store.start_session("task-1")
+        assert len({sid1, sid2, sid3}) == 3
+
+    @pytest.mark.asyncio
+    async def test_late_registration_preserves_retry_route(self) -> None:
+        first_id, first_key = SessionStore().start_session("task-1")
+        retry_id, retry_key = SessionStore().start_session("task-1")
+        registry = SessionRegistry()
+
+        await registry.register_session(retry_key, retry_id, "proxy-b")
+        await registry.register_session(first_key, first_id, "proxy-a")
+
+        assert await registry.lookup_by_id(retry_id) == "proxy-b"
+        assert await registry.revoke_session(retry_id)
+        assert await registry.lookup_by_id(first_id) == "proxy-a"
 
     def test_get_or_create_hitl_session_reuses_same_session(self):
         store = SessionStore()
@@ -552,6 +639,45 @@ async def test_chat_completions_with_session_key(client, mock_areal_client):
 
 
 @pytest.mark.asyncio
+async def test_exhausted_context_returns_client_error(client, mock_areal_client):
+    mock_areal_client.chat.completions.create.side_effect = ContextLengthExceededError(
+        "No space for generation"
+    )
+    resp = await client.post(
+        "/chat/completions",
+        json={"model": "sglang", "messages": [{"role": "user", "content": "hi"}]},
+    )
+    assert resp.status_code == 400
+    assert resp.json()["detail"]["type"] == "context_length_exceeded"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", [400, 500])
+async def test_backend_prompt_limit_rejection(client, mock_areal_client, status):
+    message = (
+        "Input length (128 tokens) exceeds the maximum allowed length (64 tokens). "
+        "Use a shorter input or enable --allow-auto-truncate."
+    )
+    request = httpx.Request("POST", "http://backend.invalid/generate")
+    response = httpx.Response(
+        status, request=request, json={"error": {"message": message}}
+    )
+    mock_areal_client.chat.completions.create.side_effect = httpx.HTTPStatusError(
+        "backend error", request=request, response=response
+    )
+    resp = await client.post(
+        "/chat/completions",
+        json={"model": "sglang", "messages": [{"role": "user", "content": "hi"}]},
+    )
+    assert resp.status_code == status
+    if status == 400:
+        assert resp.json()["detail"] == {
+            "type": "context_length_exceeded",
+            "message": message,
+        }
+
+
+@pytest.mark.asyncio
 async def test_chat_completions_without_session_key(client):
     resp = await client.post(
         "/chat/completions",
@@ -620,13 +746,21 @@ async def test_chat_completions_passes_sampling_params(client, mock_areal_client
 
 
 @pytest.mark.asyncio
-async def test_chat_completions_deterministic_seed_distinguishes_group_sessions(
-    client, config, mock_areal_client
+@pytest.mark.parametrize(
+    ("task_id", "seed_identities"),
+    [
+        pytest.param("seed-test", ["seed-test:0", "seed-test:1"], id="group"),
+        pytest.param("", [""], id="empty-task-id"),
+    ],
+)
+async def test_chat_completions_deterministic_seed_uses_task_identity(
+    client, config, mock_areal_client, task_id, seed_identities
 ):
+    """Derive seeds from logical task identities independently of session IDs."""
     config.deterministic_sampling = True
     resp = await client.post(
         "/rl/start_session",
-        json={"task_id": "seed-test", "group_size": 2},
+        json={"task_id": task_id, "group_size": len(seed_identities)},
         headers=admin_headers(),
     )
     sessions = resp.json()["sessions"]
@@ -647,10 +781,9 @@ async def test_chat_completions_deterministic_seed_distinguishes_group_sessions(
         for call in mock_areal_client.chat.completions.create.call_args_list
     ]
     assert seeds == [
-        derive_deterministic_seed("seed-test:0", 0),
-        derive_deterministic_seed("seed-test:1", 0),
+        derive_deterministic_seed(identity, 0) for identity in seed_identities
     ]
-    assert seeds[0] != seeds[1]
+    assert len(set(seeds)) == len(seed_identities)
 
 
 @pytest.mark.asyncio
@@ -1137,41 +1270,62 @@ async def test_export_trajectories_normalizes_rewards_within_group(
 
 
 @pytest.mark.asyncio
-async def test_export_trajectories_drops_incomplete_normalization_group(
+async def test_export_trajectories_normalizes_selected_sessions_and_cleans_group(
     client, monkeypatch
 ):
+    import torch
+
+    from areal.infra.rpc.serialization import deserialize_value
+
     monkeypatch.setattr(
         "areal.v2.inference_service.data_proxy.app.RTensor.remotize",
         lambda obj, node_addr: obj,
     )
     start = await client.post(
         "/rl/start_session",
-        json={"task_id": "incomplete-group"},
+        json={"task_id": "incomplete-group", "group_size": 3},
         headers=admin_headers(),
     )
-    session = start.json()["sessions"][0]
-    await client.post(
-        "/chat/completions",
-        json={"model": "sglang", "messages": [{"role": "user", "content": "q"}]},
-        headers=session_headers(session["session_api_key"]),
-    )
-    await client.post(
-        "/rl/set_reward",
-        json={"reward": 1.0},
-        headers=session_headers(session["session_api_key"]),
-    )
+    sessions = start.json()["sessions"]
+    for session, reward in zip(sessions[:2], (1.0, 3.0)):
+        await client.post(
+            "/chat/completions",
+            json={
+                "model": "sglang",
+                "messages": [{"role": "user", "content": "q"}],
+            },
+            headers=session_headers(session["session_api_key"]),
+        )
+        await client.post(
+            "/rl/set_reward",
+            json={"reward": reward},
+            headers=session_headers(session["session_api_key"]),
+        )
 
     export_response = await client.post(
         "/export_trajectories",
         json={
-            "session_ids": [session["session_id"], "missing-session"],
+            "session_ids": [session["session_id"] for session in sessions],
+            "export_session_ids": [session["session_id"] for session in sessions],
+            "min_usable_group_size": 2,
             "reward_normalization": True,
         },
         headers=admin_headers(),
     )
 
     assert export_response.status_code == 200
-    assert export_response.json()["traj"] == {}
+    trajectory = deserialize_value(export_response.json()["traj"])
+    torch.testing.assert_close(
+        trajectory["rewards"].flatten(), torch.tensor([-1.0, 1.0])
+    )
+    assert trajectory["rollout_group"].validate_rows(2).row_counts == (1, 1)
+    for session in sessions:
+        response = await client.post(
+            "/rl/set_reward",
+            json={"reward": 0.0},
+            headers=session_headers(session["session_api_key"]),
+        )
+        assert response.status_code == 401
 
 
 # =============================================================================
@@ -1453,9 +1607,14 @@ async def test_online_set_reward_duplicate_is_idempotent(client):
     assert second.json()["ready_transition"] is False
 
 
-@pytest.mark.skip(reason="pending /export_trajectories traj schema migration")
 @pytest.mark.asyncio
-async def test_online_export_latest_ready_without_trajectory_id(client):
+async def test_online_export_latest_ready_without_trajectory_id(
+    client, inline_export_tensors
+):
+    import torch
+
+    from areal.infra.rpc.serialization import deserialize_value
+
     token = ADMIN_KEY
 
     await client.post(
@@ -1495,13 +1654,21 @@ async def test_online_export_latest_ready_without_trajectory_id(client):
         headers=admin_headers(),
     )
     assert export_resp.status_code == 200
-    interactions = export_resp.json()["interactions"]
-    assert list(interactions) == ["chatcmpl-test1"]
+    trajectory = deserialize_value(export_resp.json()["traj"])
+    torch.testing.assert_close(
+        trajectory["rewards"], torch.tensor([2.0]), rtol=0, atol=0
+    )
+    assert trajectory["input_ids"].shape == (1, 6)
+    health = await client.get("/health")
+    assert health.json()["sessions"] == 0
 
 
-@pytest.mark.skip(reason="pending /export_trajectories traj schema migration")
 @pytest.mark.asyncio
-async def test_online_export_explicit_trajectory_id(client):
+async def test_online_export_explicit_trajectory_id(client, inline_export_tensors):
+    import torch
+
+    from areal.infra.rpc.serialization import deserialize_value
+
     token = ADMIN_KEY
 
     await client.post(
@@ -1546,12 +1713,28 @@ async def test_online_export_explicit_trajectory_id(client):
         headers=admin_headers(),
     )
     assert export_resp.status_code == 200
-    interactions = export_resp.json()["interactions"]
-    assert list(interactions) == ["chatcmpl-test0"]
+    trajectory = deserialize_value(export_resp.json()["traj"])
+    torch.testing.assert_close(
+        trajectory["rewards"], torch.tensor([1.0]), rtol=0, atol=0
+    )
 
     health = await client.get("/health")
     assert health.status_code == 200
     assert health.json()["sessions"] == 1
+
+    # Exporting one ready trajectory must not consume the other one.
+    second_export = await client.post(
+        "/export_trajectories",
+        json={"session_ids": ["__hitl__"], "trajectory_id": 1},
+        headers=admin_headers(),
+    )
+    assert second_export.status_code == 200
+    trajectory = deserialize_value(second_export.json()["traj"])
+    torch.testing.assert_close(
+        trajectory["rewards"], torch.tensor([2.0]), rtol=0, atol=0
+    )
+    health = await client.get("/health")
+    assert health.json()["sessions"] == 0
 
 
 # =============================================================================
@@ -1586,10 +1769,13 @@ async def test_health_sessions_count_after_start(client):
 # =============================================================================
 
 
-@pytest.mark.skip(reason="pending /export_trajectories traj schema migration")
 @pytest.mark.asyncio
-async def test_full_session_lifecycle(client, mock_areal_client):
+async def test_full_session_lifecycle(client, inline_export_tensors):
     """Test the complete flow: start → chat → set_reward → export."""
+    import torch
+
+    from areal.infra.rpc.serialization import deserialize_value
+
     # 1. Start session
     resp = await client.post(
         "/rl/start_session",
@@ -1630,4 +1816,79 @@ async def test_full_session_lifecycle(client, mock_areal_client):
     )
     assert resp.status_code == 200
     data = resp.json()
-    assert "interactions" in data
+    assert set(data) == {"traj"}
+    trajectory = deserialize_value(data["traj"])
+    torch.testing.assert_close(
+        trajectory["input_ids"],
+        torch.tensor([[100, 200, 300, 1234, 5678, 2]]),
+        rtol=0,
+        atol=0,
+    )
+    torch.testing.assert_close(
+        trajectory["loss_mask"], torch.tensor([[0, 0, 0, 1, 1, 1]]), rtol=0, atol=0
+    )
+    torch.testing.assert_close(
+        trajectory["rewards"], torch.tensor([1.0]), rtol=0, atol=0
+    )
+    health = await client.get("/health")
+    assert health.json()["sessions"] == 0
+
+
+@pytest.mark.asyncio
+async def test_export_trajectories_preserves_r3_routing_rtensors(client):
+    app = client._transport.app
+    app.state.config.return_routed_experts = True
+    app.state.config.r3_num_moe_layers = 2
+    app.state.config.r3_topk = 2
+    app.state.config.serving_addr = "127.0.0.1:18082"
+
+    start = await client.post(
+        "/rl/start_session",
+        json={"task_id": "r3-export"},
+        headers=admin_headers(),
+    )
+    session_api_key = start.json()["sessions"][0]["session_api_key"]
+    session_id = start.json()["sessions"][0]["session_id"]
+
+    store: SessionStore = app.state.session_store
+    session = store.get_session(session_id)
+    assert session is not None
+
+    routed = np.arange(1, 1 + 3 * 4, dtype=np.int32).reshape(3, 4)
+    interaction = InteractionWithTokenLogpReward(
+        model_response=ModelResponse(
+            input_tokens=[1, 2],
+            output_tokens=[3, 4],
+            output_logprobs=[-0.2, -0.1],
+            output_versions=[0, 0],
+            routed_experts=routed,
+        ),
+        messages=[{"role": "user", "content": "route"}],
+        output_message_list=[{"role": "assistant", "content": "ok"}],
+    )
+    interaction.interaction_id = "r3-interaction"
+    session.active_completions["r3-interaction"] = interaction
+
+    reward_resp = await client.post(
+        "/rl/set_reward",
+        json={"interaction_id": "r3-interaction", "reward": 1.0},
+        headers=session_headers(session_api_key),
+    )
+    assert reward_resp.status_code == 200
+
+    export_resp = await client.post(
+        "/export_trajectories",
+        json={
+            "session_ids": [session_id],
+            "trajectory_id": 0,
+            "discount": 1.0,
+            "style": "individual",
+        },
+        headers=admin_headers(),
+    )
+
+    assert export_resp.status_code == 200
+    traj = deserialize_value(export_resp.json()["traj"])
+    assert set(("routed_experts", "r3_routing_valid")).issubset(traj)
+    assert traj["routed_experts"].shape == (1, 4, 2, 2)
+    assert traj["r3_routing_valid"].shape == (1,)

@@ -359,6 +359,8 @@ class GatewayTrainController:
                 "areal.v2.training_service.data_proxy",
                 "--worker-addrs",
                 ",".join(self._worker_addrs),
+                "--request-timeout",
+                str(cfg.request_timeout),
                 "--admin-api-key",
                 cfg.admin_api_key,
                 "--log-level",
@@ -1098,6 +1100,9 @@ class GatewayTrainController:
                 host=gethostip(),
                 admin_api_key=self.config.admin_api_key,
                 log_level=self.config.log_level,
+                request_timeout=self.config.request_timeout,
+                init_timeout_s=self.config.request_timeout,
+                update_timeout_s=self.config.request_timeout,
             )
         )
         ctrl.initialize()
@@ -1154,7 +1159,15 @@ class GatewayTrainController:
             f"meta.version must be a positive integer, got {meta.version}"
         )
         result = self._weight_update_ctrl.update_weights(version=meta.version)
-        self.rollout.continue_generation()
+        # Publish the version before resuming generation. Requests unblocked by
+        # continue_generation() are served by the new weights, so they must be
+        # stamped with the new version; otherwise every segment resumed during
+        # the version broadcast is recorded as pre-update policy and downstream
+        # importance ratios pick the wrong behavior policy for it.
+        try:
+            self.rollout.set_version(meta.version)
+        finally:
+            self.rollout.continue_generation()
         logger.info(
             "Weight update v%d completed (%s, %.0fms)",
             meta.version,
@@ -1172,6 +1185,8 @@ class GatewayTrainController:
         dynamic_bs: bool = False,
         reward_normalization: bool = False,
         drop_incomplete_group: bool = False,
+        min_usable_group_size: int = 1,
+        should_accept_kwargs: dict[str, Any] | None = None,
     ) -> list[dict[str, Any]]:
         if self.rollout is None:
             raise RuntimeError("connect_engine() must be called before prepare_batch()")
@@ -1180,10 +1195,12 @@ class GatewayTrainController:
             workflow=workflow,
             workflow_kwargs=workflow_kwargs,
             should_accept_fn=should_accept_fn,
+            should_accept_kwargs=should_accept_kwargs,
             group_size=group_size,
             dynamic_bs=dynamic_bs,
             reward_normalization=reward_normalization,
             drop_incomplete_group=drop_incomplete_group,
+            min_usable_group_size=min_usable_group_size,
         )
 
     def rollout_batch(
@@ -1195,6 +1212,8 @@ class GatewayTrainController:
         group_size: int = 1,
         reward_normalization: bool = False,
         drop_incomplete_group: bool = False,
+        min_usable_group_size: int = 1,
+        should_accept_kwargs: dict[str, Any] | None = None,
     ) -> list[dict[str, Any]]:
         if self.rollout is None:
             raise RuntimeError("connect_engine() must be called before rollout_batch()")
@@ -1203,9 +1222,11 @@ class GatewayTrainController:
             workflow=workflow,
             workflow_kwargs=workflow_kwargs,
             should_accept_fn=should_accept_fn,
+            should_accept_kwargs=should_accept_kwargs,
             group_size=group_size,
             reward_normalization=reward_normalization,
             drop_incomplete_group=drop_incomplete_group,
+            min_usable_group_size=min_usable_group_size,
         )
 
     def create_process_group(self, parallel_strategy: ParallelStrategy | None = None):
