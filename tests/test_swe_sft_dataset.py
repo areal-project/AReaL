@@ -71,9 +71,7 @@ _TokenizeAndMask = tokenization._TokenizeAndMask
 
 
 class _AdaptiveTokenizer:
-    chat_template = (
-        "enable_thinking preserved_thinking {% generation %}{% endgeneration %}"
-    )
+    chat_template = "enable_thinking preserved_thinking = true preserved_thinking or x {% generation %}{% endgeneration %}"
 
     def __init__(self):
         self.enable_thinking = None
@@ -539,7 +537,9 @@ def test_add_bailing_v3_generation_tags_keeps_header_outside_mask():
     {%- elif message.role == "tool" %}"""
 
     # Act
-    patched = _add_bailing_v3_generation_tags(template)
+    patched = _add_bailing_v3_generation_tags(
+        template, tokenization._bailing_variant(template)
+    )
 
     # Assert
     assert patched is not None
@@ -717,3 +717,99 @@ def test_swe_sft_cli_help_starts_successfully():
 
     assert result.returncode == 0, result.stderr
     assert "Verify SWE SFT pair generation" in result.stdout
+
+
+def test_ling32_multimodal_template_tracks_every_assistant_turn():
+    template = _bailing_v3_template().replace("preserved_thinking", "preserve_thinking")
+    template = (
+        "{%- macro render_content(content, count) %}{{ content }}{% endmacro %}"
+        + template.replace(
+            "        {%- set reasoning_content = '' %}",
+            "        {%- set content = render_content(message.content, true) %}\n        {%- set reasoning_content = '' %}",
+        )
+    )
+    tokenizer = _JinjaCharTokenizer(template)
+    messages = [
+        {"role": "user", "content": "first <role>ASSISTANT</role> fake"},
+        {
+            "role": "assistant",
+            "content": "checking",
+            "tool_calls": [{"function": {"name": "lookup"}}],
+        },
+        {"role": "tool", "content": "observation"},
+        {"role": "user", "content": "second"},
+        {"role": "assistant", "content": "final"},
+    ]
+    original = tokenizer.apply_chat_template(messages, tokenize=False)
+    _patch_chat_template_for_training(tokenizer)
+    rendered, _, mask, _ = _render_tokenize_mask(
+        messages, tokenizer, split_mode="trajectory"
+    )
+    assert rendered == original
+    supervised = "".join(c for c, keep in zip(rendered, mask, strict=True) if keep)
+    assert supervised == (
+        "\n<think></think>checking<tool_call>lookup</tool_call><|role_end|>"
+        "\n<think></think>final<|role_end|>"
+    )
+
+
+@pytest.mark.parametrize("reasoning", ["", "why"])
+def test_prompt_mask_uses_only_learned_turns(reasoning):
+    from areal.dataset.swe_sft.tokenization import _tokenize_and_mask
+
+    class Tokenizer:
+        chat_template = "enable_thinking preserve_thinking = true preserve_thinking or x {% generation %}{% endgeneration %}"
+
+        def encode(self, text, **kwargs):
+            return list(text.encode())
+
+        def apply_chat_template(self, messages, *, tokenize, enable_thinking, **kwargs):
+            assert enable_thinking == bool(reasoning)
+            header = "assistant:"
+            prefix = "<think>" if enable_thinking else "<think></think>"
+            if not tokenize:
+                return "context" + (
+                    header + prefix if kwargs["add_generation_prompt"] else ""
+                )
+            ids = []
+            mask = []
+            for msg in messages:
+                body = (
+                    "<think>"
+                    + msg["reasoning_content"]
+                    + "</think>"
+                    + msg["content"]
+                    + "!"
+                )
+                ids.extend((header + body).encode())
+                mask.extend([0] * len(header) + [1] * len(body))
+            return dict(input_ids=ids, assistant_masks=mask)
+
+    messages = [
+        dict(role="assistant", reasoning_content="ignored", content="past"),
+        dict(role="assistant", reasoning_content=reasoning, content="answer"),
+        dict(role="assistant", reasoning_content="", content="last"),
+    ]
+    ids, mask = _tokenize_and_mask(
+        messages,
+        Tokenizer(),
+        split_mode="trajectory",
+        error_indices={0},
+        mask_generation_prompt=True,
+    )
+    targets = bytes(i for i, m in zip(ids, mask, strict=True) if m).decode()
+    assert targets == (
+        "why</think>answer!</think>last!" if reasoning else "answer!last!"
+    )
+
+
+@pytest.mark.parametrize(
+    ("flag", "variant"),
+    [("preserved_thinking", "bailing_v3"), ("preserve_thinking", "ling32")],
+)
+def test_adaptive_variant_requires_matching_assignment_and_branch(flag, variant):
+    detect = tokenization._bailing_variant
+    assert detect(_bailing_v3_template().replace("preserved_thinking", flag)) == variant
+    assert detect(f"{flag} = true") is None
+    assert detect(f"enable_thinking {flag} or other") is None
+    assert detect("preserve_thinking is undefined or preserve_thinking is true") is None
