@@ -108,7 +108,14 @@ def get_clevr_count_70k_sft_dataset(
             )
 
             example["input_ids"] = processed_input["input_ids"].squeeze(0)
-            example["mm_token_type_ids"] = processed_input.get("token_type_ids", None)
+            # transformers >= 5.3 returns "mm_token_type_ids"; older versions
+            # return "token_type_ids".
+            token_types = processed_input.get("mm_token_type_ids")
+            if token_types is None:
+                token_types = processed_input.get("token_type_ids")
+            example["mm_token_type_ids"] = (
+                token_types.squeeze(0) if token_types is not None else None
+            )
             multi_modal_input = {}
             multi_modal_input["pixel_values"] = processed_input["pixel_values"]
             if "image_grid_thw" in processed_input:
