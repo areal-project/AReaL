@@ -15,6 +15,7 @@ from areal.api.cli_args import (
     SchedulingStrategy,
     SchedulingStrategyType,
 )
+from areal.infra.platforms.cuda import CudaPlatform
 from areal.infra.scheduler.exceptions import (
     EngineCallError,
     EngineCreationError,
@@ -575,6 +576,9 @@ class TestWorkerCreation:
         # Mock the platform to use CUDA_VISIBLE_DEVICES
         mock_platform = Mock()
         mock_platform.device_control_env_var = "CUDA_VISIBLE_DEVICES"
+        mock_platform.get_worker_device_env_vars = (
+            CudaPlatform.get_worker_device_env_vars
+        )
 
         with patch("areal.infra.scheduler.local.current_platform", mock_platform):
             scheduler = create_scheduler(tmp_path)
@@ -2126,7 +2130,7 @@ class TestForkColocationBehavior:
 
         alloc_resp = requests.post(
             f"http://{host}:{port}/alloc_ports",
-            json={"count": 1},
+            json={"count": 1, "role": "ref", "worker_index": 0},
             timeout=10,
         )
         assert alloc_resp.status_code == 200
@@ -2190,7 +2194,7 @@ class TestForkColocationBehavior:
 
         alloc_resp = requests.post(
             f"http://{host}:{port}/alloc_ports",
-            json={"count": 1},
+            json={"count": 1, "role": "ref", "worker_index": 0},
             timeout=10,
         )
         assert alloc_resp.status_code == 200

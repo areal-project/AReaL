@@ -23,6 +23,66 @@ if TYPE_CHECKING:
     from typing import IO
 
 
+def build_supervised_cmd(
+    command: list[str],
+    python_executable: str = "python",
+    *,
+    status_fd: int | None = None,
+    owner_fd: int | None = None,
+) -> str:
+    """Run the lightweight supervisor using the worker's installed AReaL path."""
+    # find_spec on the top-level package does not import it. Running the file
+    # directly avoids a second copy of torch/framework imports in every task.
+    bootstrap = (
+        "from importlib.util import find_spec; from pathlib import Path; "
+        "import runpy; "
+        "runpy.run_path(str(Path(find_spec('areal').origin).parent / "
+        "'infra/utils/process_supervisor.py'), run_name='__main__')"
+    )
+    options = [] if status_fd is None else ["--status-fd", str(status_fd)]
+    if owner_fd is not None:
+        options.extend(("--owner-fd", str(owner_fd)))
+    return shlex.join([python_executable, "-c", bootstrap, *options, "--", *command])
+
+
+def build_target_cmd(
+    cmd: str | list[str],
+    *,
+    env_vars: dict[str, str] | None = None,
+    use_stdbuf: bool = False,
+    target_env: dict[str, str] | None = None,
+) -> str:
+    """Build a shell command with optional environment and line buffering.
+
+    GNU ``stdbuf`` injects ``libstdbuf`` through ``LD_PRELOAD``. Avoid wrapping a
+    target whose effective environment already contains ``LD_PRELOAD`` so the
+    caller-provided preload value reaches the target unchanged. A ``None`` target
+    environment follows :class:`subprocess.Popen` semantics and inherits
+    :data:`os.environ`; an explicit empty mapping does not.
+    """
+    if isinstance(cmd, list):
+        cmd_str = " ".join(shlex.quote(str(part)) for part in cmd)
+    else:
+        cmd_str = cmd
+
+    command_parts: list[str] = []
+    if env_vars:
+        command_parts.append(
+            " ".join(
+                f"{key}={shlex.quote(str(value))}" for key, value in env_vars.items()
+            )
+        )
+
+    inherited_env = os.environ if target_env is None else target_env
+    target_has_preload = (
+        "LD_PRELOAD" in (env_vars or {}) or "LD_PRELOAD" in inherited_env
+    )
+    if use_stdbuf and not target_has_preload:
+        command_parts.append("stdbuf -oL")
+    command_parts.append(cmd_str)
+    return " ".join(command_parts)
+
+
 def build_streaming_log_cmd(
     cmd: str | list[str],
     log_file: str | Path,
@@ -30,6 +90,9 @@ def build_streaming_log_cmd(
     role: str,
     *,
     env_vars: dict[str, str] | None = None,
+    target_env: dict[str, str] | None = None,
+    status_fd: int | None = None,
+    owner_fd: int | None = None,
 ) -> str:
     """Build a shell command that streams output to stdout and log files.
 
@@ -50,32 +113,36 @@ def build_streaming_log_cmd(
         Role name for log prefix (e.g., "actor", "master")
     env_vars : dict[str, str] | None
         Optional environment variables to prefix the command with KEY=VALUE
+    target_env : dict[str, str] | None
+        Optional environment passed directly to the target process. ``None``
+        means that the target inherits :data:`os.environ`.
 
     Returns
     -------
     str
         Shell command string ready for execution with bash
     """
-    # Escape command if it's a list
-    if isinstance(cmd, list):
-        cmd_str = " ".join(shlex.quote(str(c)) for c in cmd)
-    else:
-        cmd_str = cmd
-
     # Check if stdbuf is available (not present on macOS by default)
     _has_stdbuf = shutil.which("stdbuf") is not None
 
-    # Build prefix with env vars if provided
-    prefix_parts = []
-    if env_vars:
-        prefix_parts.append(
-            " ".join(f"{k}={shlex.quote(str(v))}" for k, v in env_vars.items())
+    full_cmd = build_target_cmd(
+        cmd,
+        env_vars=env_vars,
+        use_stdbuf=_has_stdbuf,
+        target_env=target_env,
+    )
+
+    if status_fd is not None or owner_fd is not None:
+        # Ray passes an argv and an environment. exec keeps the target PID
+        # across stdbuf and the worker's entry point.
+        if not isinstance(cmd, list):
+            raise ValueError("Guard supervision requires an argument list")
+        full_cmd = build_supervised_cmd(
+            ["/bin/bash", "-c", "exec env " + full_cmd],
+            sys.executable,
+            status_fd=status_fd,
+            owner_fd=owner_fd,
         )
-    if _has_stdbuf:
-        prefix_parts.append(f"stdbuf -oL {cmd_str}")
-    else:
-        prefix_parts.append(cmd_str)
-    full_cmd = " ".join(prefix_parts)
 
     # Build log prefix for merged log
     log_prefix = f"[{role}]".ljust(LOG_PREFIX_WIDTH)
@@ -85,7 +152,7 @@ def build_streaming_log_cmd(
         sed_prefix = f"stdbuf -oL sed 's/^/{log_prefix}/'"
     else:
         sed_prefix = f"sed 's/^/{log_prefix}/'"
-    shell_cmd = f"{full_cmd} 2>&1 | tee -a {log_file} >({sed_prefix} >> {merged_log})"
+    shell_cmd = f"set -o pipefail; {full_cmd} 2>&1 | tee -a {log_file} >({sed_prefix} >> {merged_log})"
     return shell_cmd
 
 
@@ -98,6 +165,8 @@ def run_with_streaming_logs(
     env: dict[str, str] | None = None,
     env_vars_in_cmd: dict[str, str] | None = None,
     stdout: IO | None = None,
+    status_fd: int | None = None,
+    owner_fd: int | None = None,
 ) -> subprocess.Popen:
     """Run a command with streaming output to stdout and log files.
 
@@ -124,7 +193,14 @@ def run_with_streaming_logs(
         The spawned process
     """
     shell_cmd = build_streaming_log_cmd(
-        cmd, str(log_file), str(merged_log), role, env_vars=env_vars_in_cmd
+        cmd,
+        str(log_file),
+        str(merged_log),
+        role,
+        env_vars=env_vars_in_cmd,
+        target_env=env,
+        status_fd=status_fd,
+        owner_fd=owner_fd,
     )
 
     return subprocess.Popen(
@@ -134,6 +210,10 @@ def run_with_streaming_logs(
         env=env,
         stdout=stdout or sys.stdout,
         stderr=stdout or sys.stdout,
+        pass_fds=tuple(fd for fd in (status_fd, owner_fd) if fd is not None),
+        # Ray can SIGKILL the launcher's process group on exit. Keep the
+        # supervisor alive to reap even workers that left that group.
+        start_new_session=owner_fd is not None,
     )
 
 

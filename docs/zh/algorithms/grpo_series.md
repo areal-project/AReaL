@@ -71,6 +71,26 @@ python3 examples/math/gsm8k_rl.py \
 所有配置都定义在 `areal/api/cli_args.py` 中的 `PPOActorConfig` 和 `NormConfig` 下。详见
 [CLI配置](../cli_reference.md)。
 
+### 策略梯度损失聚合（`actor.loss_aggregation`）
+
+`token_mean` 对有效 token 求平均，`seq_mean` 对每条响应的 token 均值求平均，
+`prompt_mean` 对每个提示组的 token 均值求平均，`turn_mean` 根据 rollout 的 `turn_ids` 计算每轮 token 均值后再对轮次取平均，`constant` 则将 token 损失总和除以有效响应数与
+`actor.loss_aggregation_divisor` 的乘积。
+
+`prompt_mean` 与其他模式使用相同的响应级优化器调度。同一物理提示组可以跨优化器步骤和引擎微批次。
+拆分前，损失准备层为组 $g$ 中每个原始有效 token 分配权重 $1/D_g$，其中 $D_g$ 是完整组的有效 token 数。
+这些权重随张量切分和打包；后续损失过滤只改变分子。
+
+设所有数据并行 rank 共有 $G$ 个非空组，实际执行 $K$ 个优化器步骤，则每步目标为该步加权 token
+损失之和的 $K/G$ 倍。在参数和 mask 固定时，各步目标的平均值及其梯度等于完整批次的提示组均值。
+这不意味着不同调度下优化器的更新轨迹相同。梯度累积和目标指标使用微批次占该步骤响应数的比例，
+使每个步骤对报告的均值贡献相同。Megatron 的 per-token 路径保留原始 token 数用于辅助梯度归一化，
+并单独补偿主目标的权重。
+
+空组不贡献损失。没有有效 token 的真实步骤仍保留在调度中，其策略梯度损失为零；如果所有 rank
+的整个更新都没有有效 token，则拒绝该更新。仅参与通信的微批次累积权重为零。
+默认打包粒度为一时，`max_tokens_per_mb` 只需容纳单条响应。
+
 ### 奖励和优势归一化（`actor.reward_norm` 和 `actor.adv_norm`）
 
 `NormConfig` 数据类控制奖励和优势的归一化方式：
@@ -84,7 +104,9 @@ python3 examples/math/gsm8k_rl.py \
 | `eps`            | float       | -                            | 避免除零的小常数（默认：`1e-5`）   |
 | `group_size`     | int         | -                            | 分组级归一化的组大小               |
 
-"Batch"级在整个全局批次上计算均值/标准差，而"group"级在组内计算（例如，共享相同提示的轨迹）。对于分组级归一化，必须指定 `group_size`。将
+"Batch"级在整个全局批次上计算均值/标准差，而"group"级在组内计算（例如，共享相同提示的轨迹）。分组边界来自 rollout
+批次元数据（`TrajBatchMeta.traj_group_sizes`）而非
+`group_size`，因此即使各组大小不一（例如部分样本被过滤），仍会按提示逐组归一化；仅当该元数据不可用时，`group_size` 才作为固定步长的回退方案生效。将
 `mean_level` 或 `std_level` 设为 `None` 分别跳过均值减法或标准差缩放。
 
 如果整个字段被省略（例如YAML中的 `adv_norm: null`），则不执行归一化。
@@ -111,11 +133,15 @@ actor:
 | ----------------- | ------------- | ------ | ---------------------------------------------------------------- |
 | `eps_clip`        | float         | `0.2`  | 下裁剪边界：比率裁剪到 `[1-eps_clip, ...]`                       |
 | `eps_clip_higher` | float \| None | `None` | 上裁剪边界：设置时，比率裁剪到 `[1-eps_clip, 1+eps_clip_higher]` |
+| `c_clip`          | float \| None | `None` | 双重裁剪下界系数（$> 1.0$），用于负优势；为 `None` 时禁用        |
 
 当 `eps_clip_higher` 为 `None` 时，使用对称裁剪： $\text{clip}(r, 1-\epsilon, 1+\epsilon)$。
 
 当设置 `eps_clip_higher` 时（DAPO风格），使用非对称裁剪： $\text{clip}(r, 1-\epsilon_{\text{low}},
 1+\epsilon_{\text{high}})$。
+
+当设置 `c_clip`（$c > 1.0$）时，启用 [Dual-Clip PPO (Ye et al., AAAI
+2020)](https://arxiv.org/abs/1912.09729)，在优势为负时对代理目标施加额外下界，避免过大的重要性比率导致策略更新不稳定。
 
 ### 重要性采样级别（`actor.importance_sampling_level`）
 
@@ -279,9 +305,7 @@ trainer.train(
 
 ### IcePop
 
-IcePop对重要性比率 $r_{i,t} = \frac{\pi_\theta(o_{i,t} \mid q, o_{i,<t})}{\pi_{\theta_\text{old}}(o_{i,t} \mid q, o_{i,<t})}$ 超出可配置范围 $[\alpha, \beta]$ 的token进行掩码（其中 $\pi_\theta$ 为当前训练策略，$\pi_{\theta_\text{old}}$ 为采样时的行为策略）。重要性比率过低或过高的token不参与损失计算。
-
-通过 `rejection_sampling` 配置的 `metric=ratio` 实现：
+对每个 token，IcePop 用近端策略给出的概率除以采样时的概率。比值超出 `[lower, upper]` 时，就拒绝这个 token。
 
 ```yaml
 actor:
@@ -300,7 +324,11 @@ actor:
 | `actor.rejection_sampling.lower`     | float       | `0.5`  | 重要性比率下界             |
 | `actor.rejection_sampling.upper`     | float       | `5.0`  | 重要性比率上界             |
 
-**注意：** IcePop需要 `actor.use_decoupled_loss=true`，否则 `rejection_sampling` 不生效。
+[IcePop 公式（1）](https://arxiv.org/html/2510.18855v2#S2.SS3.SSS2) 只过滤策略梯度项。当 `actor.losses` 为空时，AReaL 使用 `action: mask` 会保留过滤前的分母，具体行为取决于训练方式。
+
+- **PPO 和 CISPO** 需要开启 `actor.use_decoupled_loss`。被拒绝的 token 不参与策略梯度和显式 KL 的计算。
+- **纯 MOPD** 会从蒸馏损失和显式 KL 中同时排除被拒绝的 token。
+- **Score centering** 只把采样项权重设为零，校正项和显式 KL 仍然生效。
 
 完整的配置示例见 `examples/math/gsm8k_icepop.yaml`。
 
@@ -337,14 +365,109 @@ actor:
 
 **奖励**：AReaL假设基于结果的奖励。每个可能由连接的LLM输入-输出对组成的轨迹，在序列级而非token级被分配一个标量奖励。
 
-**优势**：AReaL为轨迹中的每个输出token计算逐token优势。PPO算法将结果奖励视为最后一个token的奖励，所有前面的token奖励为0。然后AReaL通过沿token轨迹的广义优势估计（GAE）应用标准折扣和TD误差反向传播来计算每个token的优势。当折扣因子为1时，优势值等于结果奖励，并有效地广播到轨迹中的每个token。
+**优势**：AReaL为轨迹中的每个输出token计算逐token优势。PPO算法将结果奖励视为最后一个token的奖励，所有前面的token奖励为0。然后AReaL通过广义优势估计（GAE）应用标准折扣和TD误差反向传播来计算每个token的优势。使用默认的token级递推时，如果`discount=1`、`gae_lambda=1`、critic value为0且禁用KL正则化，终止结果奖励会等效广播到每个生成token。
+
+### GAE时间步单位
+
+`actor.gae_timestep_unit`用于选择GAE按生成token还是生成turn推进。Prompt、tool、padding及其他被mask的位置都不会消耗GAE时间步。
+
+#### Token级GAE
+
+`token`是默认值，并保留AReaL原有行为。对于相邻的有效生成token，AReaL计算：
+
+$$
+\delta_t = r_t + \gamma V_{t+1} - V_t, \qquad
+A_t = \delta_t + \gamma \lambda A_{t+1}, \qquad
+G_t = A_t + V_t,
+$$
+
+其中$\gamma$为`actor.discount`，$\lambda$为`actor.gae_lambda`配置解析出的逐轨迹取值。奖励$r_t$包含结果奖励增量和token级KL惩罚。以EOS结束的轨迹，以及保留终局奖励的截断轨迹（默认`actor.mask_no_eos_with_zero=False`），均使用0作为终止bootstrap；仅当`actor.mask_no_eos_with_zero=True`将截断轨迹的终局奖励置0时，才使用最后一个value估计进行bootstrap。
+
+#### Turn级GAE
+
+`turn`将每个非空生成turn视为一个宏观时间步。对于turn $u$，AReaL将其中的task reward增量求和为$r_u^{\mathrm{task}}$，并使用该turn第一个有效action token位置的value作为$V_u$，然后计算：
+
+$$
+\delta_u^{\mathrm{task}}
+= r_u^{\mathrm{task}} + \gamma V_{u+1} - V_u, \qquad
+A_u^{\mathrm{task}}
+= \delta_u^{\mathrm{task}} + \gamma \lambda A_{u+1}^{\mathrm{task}}.
+$$
+
+Task advantage $A_u^{\mathrm{task}}$和critic target $G_u=A_u^{\mathrm{task}}+V_u$会广播到该turn中的每个有效token。Token级KL不会进入turn递推和critic target；在可选的`actor.adv_norm`之前，turn $u$中token $j$的actor advantage为$A_{u,j}=A_u^{\mathrm{task}}+r_{u,j}^{\mathrm{KL}}$。这样可以避免先对一个turn的KL惩罚求和，再将总和广播回每个token。
+
+### 动态GAE lambda
+
+`actor.gae_lambda`既可以是静态float，也可以是callable的点分路径。`actor.gae_lambda_kwargs`用于向callable传递关键字参数，配置静态float时会被忽略。该函数接收包含三个`[B]`形状tensor的context：
+
+- `effective_token_lengths`：有效生成token数量，包括有效的EOS token；
+- `turn_counts`：非空生成turn数量；token模式缺少`turn_ids`时为0；
+- `timestep_lengths`：由`gae_timestep_unit`选择的长度$L$。
+
+Callable必须在相同device上返回`[B]`形状的有限浮点tensor，即每条本地轨迹一个lambda。返回的lambda会用于该轨迹的所有选定时间步。
+
+内置了两个长度自适应函数：
+
+| 函数路径 | 参数 | 定义 |
+| --- | --- | --- |
+| `areal.trainer.ppo.lambda_fn.vapo_length_adaptive_gae` | `alpha > 0` | $L>0$时$\lambda=\max(0, 1 - 1/(\alpha L))$；$L=0$时取0。 |
+| `areal.trainer.ppo.lambda_fn.relative_position_gae_lambda` | `0 < q <= 1` | $L\ge2$时$\lambda=q^{1/(L-1)}$；$L=1$时取1，$L=0$时取0。相对保留率解释假设$\gamma=1$。 |
+
+配置示例：
+
+```yaml
+actor:
+  gae_timestep_unit: turn
+  gae_lambda: areal.trainer.ppo.lambda_fn.relative_position_gae_lambda
+  gae_lambda_kwargs:
+    q: 0.5
+```
+
+### 自定义workflow的`turn_ids`约定
+
+Turn级GAE要求workflow返回原始、与token对齐的`turn_ids`；actor会在内部将其与next-token prediction mask对齐。该tensor必须满足：
+
+- 与`input_ids`和`loss_mask`形状相同（batch后为`[B, S]`）；
+- 使用整数dtype（建议使用有符号整数来表示`-1`哨兵值）；
+- 为每个有效生成token分配`[0, S)`范围内的ID；
+- 有效ID随时间单调不减，同一个assistant turn中的所有token使用相同ID；
+- prompt、user、tool、padding及其他非loss位置使用`-1`。
+
+编号允许跳跃且不会额外消耗GAE时间步，但建议从0开始连续编号。自定义workflow可以按如下方式构造该字段；不要在workflow中进行roll：
+
+```python
+turn_ids += [-1] * input_len + [turn_idx] * resp.output_len
+result["turn_ids"] = torch.tensor(turn_ids, dtype=torch.int32).unsqueeze(0)
+```
 
 ## AReaL实现说明
 
-AReaL的GRPO实现在两个关键方面与原始DeepSeekMath论文不同：
+### 长度归一化
 
-**长度归一化**：AReaL从原始GRPO目标中移除了逐token长度归一化项。这与 [Dr.GRPO](https://arxiv.org/abs/2503.20783)
+AReaL 从原始 GRPO 目标中移除了逐 token 长度归一化项。这与 [Dr.GRPO](https://arxiv.org/abs/2503.20783)
 的建议一致，并消除了优势估计中的偏差。
 
-**KL正则化**：AReaL不是将KL散度项直接添加到目标函数中，而是将KL正则化纳入优势估计（PPO风格）。KL惩罚通过 `KLEstimator`
-计算，并在GAE计算之前添加到逐token奖励中，由 `actor.kl_ctl` 参数控制。
+### KL 惩罚加在哪里
+
+- **奖励层 KL** 由 `actor.kl_ctl` 和 `actor.kl_estimator` 控制。按 token 计算时，GAE 会把后续的 KL 惩罚累加到前面 token 的优势里。按轮次计算时，惩罚只作用于当前 token，不影响 critic 的训练目标。
+- **损失层 KL** 按 `actor.loss_aggregation` 直接计入 actor loss，避免长回答中的 KL 惩罚向前累加。`actor.kl_loss_type` 可选 `k3`（`low_var_kl`）或 `k2`（`mse`）。
+
+切换到损失层 KL 时，保留参考模型 `ref`，按下面的示例修改配置。`kl_loss_coef` 需要单独调参，不能直接照搬 `kl_ctl` 的值。
+
+```yaml
+actor:
+  kl_ctl: 0.0
+  use_kl_loss: true
+  kl_loss_coef: 0.001
+  kl_loss_type: k3
+```
+
+开启 `use_kl_loss` 后，每次更新 actor 都会在 `ppo_actor/update/` 下记录以下指标。
+
+- `explicit_kl_loss/avg` 是保留 token 的平均 KL 惩罚。
+- `explicit_kl_clip_ratio/avg` 是保留 token 中 k3 惩罚超过 `kl_loss_clip`（默认 `10.0`）的比例，不计内部对数比值截断。使用 k2 或将上限设为 `null` 时，该比例为零。
+- `weighted_explicit_kl_loss/avg` 是实际计入 `actor_loss/avg` 的 KL 项，已包含系数和微批次权重。
+
+系数设为零时仍记录指标，惩罚为零。如果所有 token 都被过滤，`n_kl_tokens` 为零，不输出上述两个 token 平均值。
+
+如果已使用 `actor.losses`，请保持 `use_kl_loss` 关闭，添加 {ref}`命名的参考策略 KL 项 <reference-kl>`。
