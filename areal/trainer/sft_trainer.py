@@ -30,6 +30,7 @@ from areal.infra.data_service.rdataset import RDataset
 from areal.utils import logging, perf_tracer, seeding, stats_tracker
 from areal.utils.cleanup import run_batch_cleanups
 from areal.utils.data import (
+    blockwise_fp8_pack_alignment,
     broadcast_tensor_container,
     collate_samples_to_list,
     cycle_dataloader,
@@ -98,9 +99,13 @@ def _prepare_train_dataset(
             raise ValueError("Global SFT requires Megatron without pad_to_maximum")
         parallel = allocation.parallel
         mcore = config.actor.megatron
+        replica_size = parallel.tp_size * parallel.cp_size
+        required = blockwise_fp8_pack_alignment(mcore.fp8_config, replica_size)
+        budget = config.actor.mb_spec.max_tokens_per_mb
+        if required and budget and budget % required:
+            raise ValueError(f"Packed SFT token budget must be divisible by {required}")
         # With TP-CP-EP-DP-PP rank order, an expert group stays within one
         # attention replica only when it tiles that replica exactly.
-        replica_size = parallel.tp_size * parallel.cp_size
         expert_group_size = parallel.ep_size * parallel.etp_size
         if (
             parallel.dp_size > 1
@@ -112,7 +117,7 @@ def _prepare_train_dataset(
                 "Global SFT requires variable-size MoE dispatch across DP. "
                 "Set actor.megatron.moe_token_dispatcher_type=alltoall"
             )
-        files = shared_arrow_files(dataset)
+        files = shared_arrow_files(dataset, strict=True)
         return GlobalSFTDataset(
             dataset,
             data,
@@ -196,6 +201,25 @@ class SFTTrainer:
         train_dataset, packed_files = _prepare_train_dataset(
             train_dataset, config, self.actor_alloc
         )
+        eval_files = ()
+        if (
+            getattr(config.train_dataset, "microbatch_planner", "local") == "global"
+            and config.valid_dataset is not None
+            and valid_dataset is not None
+        ):
+            from areal.dataset.packed_sft import shared_arrow_files
+            from areal.dataset.sft_planner import GlobalSFTDataset
+
+            eval_files = shared_arrow_files(valid_dataset, strict=True)
+            valid_dataset = GlobalSFTDataset(
+                valid_dataset,
+                config.valid_dataset,
+                config.actor.mb_spec,
+                self.actor_alloc.parallel,
+                vpp_size=config.actor.megatron.virtual_pipeline_parallel_size,
+                epochs=1,
+                seed=config.seed,
+            )
         options = config.train_dataset.dataset_kwargs or {}
         supervised_lm_head = options.get("supervised_lm_head", False)
         if not isinstance(supervised_lm_head, bool):
@@ -250,6 +274,7 @@ class SFTTrainer:
             dataset_size=len(self.train_dataloader) * config.train_dataset.batch_size,
             train_batch_size=config.train_dataset.batch_size,
             packed_sft_files=packed_files,
+            packed_sft_eval_files=eval_files,
             supervised_lm_head=supervised_lm_head,
             expert_placement_csv=placement_csv_text,
             is_sft=True,

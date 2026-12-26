@@ -263,6 +263,11 @@ independently, including when shuffle is disabled. Remove `pack_batches_per_epoc
 the schedule follows the actual number of updates. Setting `drop_last: true` drops an
 incomplete final update.
 
+A fixed pack token budget counts raw tokens. Leave room in
+`actor.mb_spec.max_tokens_per_mb` for each row's TP/CP alignment and the final FP8
+alignment. For example, at TP4 CP1 with eight rows per window, a raw budget of 262144
+and an aligned limit of 262272 cover up to 15 extra tokens per row.
+
 Each DP replica receives the same number of microbatches, balanced by unpadded input
 tokens. Plain 1F1B can drain a short pipeline. The planner respects an explicit
 `n_mbs_divisor` and uses PP-sized groups for interleaving on backends supporting it.
@@ -285,6 +290,16 @@ forward pass.
 Global planning requires Megatron with model-owned THD, `pad_to_maximum: false`,
 `mb_spec.granularity: 1`, an aligned microbatch token budget and a complete disk-backed
 Arrow split shared by all workers. The JSONL preprocessing cache supplies this format.
+Workers reopen the original files by path. Materialize any custom transforms or column
+changes with `map`, `save_to_disk` and `load_from_disk` before training. With full-model
+blockwise FP8, the token budget must be divisible by `16 * TP * CP`. An optional integer
+or boolean `attention_mask` must contain a nonempty sequence of ones followed by zero or
+more zeros. Only attended tokens enter planning and training. The planner checks each
+row for at least one supervised target after the first token before dispatch. When a
+validation split is configured it uses its own shared Arrow files, batch size, shuffle
+and `drop_last` settings. Validation counts trajectories and handles short final batches
+through the same global planner.
+
 Only row indices, masks, lengths and pack counts cross the controller boundary. SPMD
 replicas reconstruct the same global plan locally. Use the default all-to-all MoE
 dispatcher when expert groups span attention replicas. Ling's current bridge supports

@@ -174,6 +174,8 @@ class FinetuneSpec:
     is_sft: bool = False
     # Empty for a fixed schedule. Shuffled windows can yield different pack counts.
     epoch_steps: tuple[int, ...] = ()
+    # Validation indices are relative to a separate split.
+    packed_sft_eval_files: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         if self.epoch_steps and (

@@ -423,3 +423,49 @@ def test_tool_calls_and_assistant_text_blocks(tmp_path):
     call["arguments"] = "bad"
     with pytest.raises(ValueError, match="Tool arguments"):
         normalize_messages(dict(messages=[msg]), tmp_path, False)
+
+
+def test_ling_global_entrypoint_accepts_right_padded_splits(tmp_path, monkeypatch):
+    from unittest.mock import MagicMock
+
+    from datasets import Dataset, DatasetDict, Features, Value
+
+    from examples.vlm.ling32_flash import sft
+
+    from areal.api.cli_args import TrainDatasetConfig, ValidDatasetConfig
+    from areal.dataset.sft_data import SFT_FEATURES, load_sft_split
+
+    features = Features({**SFT_FEATURES, "attention_mask": [Value("int8")]})
+    rows = Dataset.from_dict(
+        dict(
+            input_ids=[[1, 2, 0]],
+            loss_mask=[[0, 1, 0]],
+            mm_token_type_ids=[[0, 0, 0]],
+            multi_modal_input=[[]],
+            attention_mask=[[1, 1, 0]],
+        ),
+        features=features,
+    )
+    DatasetDict(train=rows, test=rows).save_to_disk(tmp_path)
+    train = TrainDatasetConfig(path=str(tmp_path), microbatch_planner="global")
+    cfg = SimpleNamespace(
+        train_dataset=train,
+        valid_dataset=ValidDatasetConfig(path=str(tmp_path)),
+        actor=SimpleNamespace(path="model"),
+        tokenizer_path="model",
+        cluster=SimpleNamespace(fileroot=tmp_path),
+    )
+    monkeypatch.setattr(sft, "load_expr_config", lambda *_: (cfg, None))
+    monkeypatch.setattr(
+        sft.PretrainedConfig,
+        "get_config_dict",
+        lambda *_: ({"image_token_id": 2}, None),
+    )
+    trainer = MagicMock()
+    monkeypatch.setattr(sft, "SFTTrainer", trainer)
+    sft.main([])
+    for split in trainer.call_args.args[1:]:
+        assert split[0]["attention_mask"].tolist() == [1, 1, 0]
+    train.microbatch_planner = "local"
+    with pytest.raises(ValueError, match="pretokenized"):
+        load_sft_split(train, model="model")

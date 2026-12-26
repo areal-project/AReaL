@@ -49,13 +49,23 @@ def save_sft_dataset(
         )
 
 
-def load_sft_dataset(path: str, split: str, image_token_id: int | None) -> Dataset:
+def load_sft_dataset(
+    path: str,
+    split: str,
+    image_token_id: int | None,
+    *,
+    allow_attention_mask: bool = False,
+) -> Dataset:
     dataset = load_from_disk(path)
     directory = Path(path)
     if isinstance(dataset, DatasetDict):
         dataset = dataset[split]
         directory /= split
-    if dataset.features != SFT_FEATURES:
+    features = dataset.features.copy()
+    if allow_attention_mask:
+        # The global planner validates the mask and crops the corresponding rows.
+        features.pop("attention_mask", None)
+    if features != SFT_FEATURES:
         raise ValueError(f"Expected pretokenized multimodal SFT data at {directory}")
     manifest = directory / ".areal_swe_sft.json"
     if manifest.exists():
@@ -71,13 +81,20 @@ def load_sft_split(
     model: str,
     image_token_id: int | None = None,
     cache_dir: str | Path | None = None,
+    allow_attention_mask: bool = False,
 ) -> Dataset:
     """Load a pretokenized Arrow split or ordered, local OpenAI conversation files."""
     path = config.path
     if not path:
         raise ValueError("SFT requires a dataset path")
     if isinstance(path, str) and not path.lower().endswith(".jsonl"):
-        return load_sft_dataset(path, config.split, image_token_id)
+        return load_sft_dataset(
+            path,
+            config.split,
+            image_token_id,
+            allow_attention_mask=allow_attention_mask
+            or getattr(config, "microbatch_planner", "local") == "global",
+        )
 
     return load_message_dataset(
         path,
