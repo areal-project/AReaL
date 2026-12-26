@@ -78,6 +78,7 @@ jobs:
             cp -R --no-preserve=mode "$shared/hiyouga___geometry3k" "$cache/"
           fi
           export HF_DATASETS_CACHE="$cache"
+          export MEGATRON_CONFIG_LOCK_DIR="$cache/locks"
           bash scripts/ascend_nightly_train.sh ${{ matrix.suite }}
       - uses: actions/upload-artifact@v7
         with:
