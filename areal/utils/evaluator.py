@@ -56,7 +56,7 @@ class Evaluator:
         global_step: int,
     ):
         if not self.freq_ctl.check(
-            epochs=int(step == self.ft_sepc.steps_per_epoch - 1), steps=1
+            epochs=int(step == self.ft_sepc.steps_in_epoch(epoch) - 1), steps=1
         ):
             return
         evaluate_fn()

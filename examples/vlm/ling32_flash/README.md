@@ -166,7 +166,7 @@ train_dataset:
     - /shared/data/second.jsonl
   max_length: 262144
   batch_size: 64
-  shuffle: false
+  shuffle: true
   num_workers: 0
   dataset_kwargs:
     cache_dir: /shared/cache/sft
@@ -180,10 +180,21 @@ override its source, `chat_template` to a Jinja file, and `image_size` to the im
 processor's size mapping when reproducing a particular preprocessing recipe. Use
 `preprocessing_workers: 1` for serial conversion.
 
-Windowed packing counts batch size in packs. With a fixed budget, the default step count
-is the number of packs divided by batch size, rounded up. The next shuffled pass fills
-the final batch. Set `pack_batches_per_epoch` to override the step count. For global
-packing, use only `packing: true` as the packing option.
+Windowed packing counts batch size in packs. Set `shuffle: true` and `num_workers: 0` to
+shuffle the input rows with `seed + epoch` before forming windows. Each complete epoch
+uses every retained trajectory exactly once. The last window closes at the end of the
+epoch. To make full batches, the planner splits long packs at trajectory boundaries
+within their original window. The sampler preserves the resulting order.
+
+The planner counts steps for all epochs before initializing training. Each epoch rounds
+its own pack count up to a multiple of the global batch size. The optimizer uses the sum
+of those step counts. Specify `pack_batches_per_epoch` only if every epoch can reach
+that count by splitting packs. An impossible count fails before worker creation. For
+global packing, use only `packing: true` as the packing option.
+
+For historical windowed runs keep `shuffle: false`. With a fixed budget, the same packs
+rotate across passes and the next pass fills the last batch. Without a fixed budget,
+incomplete windows continue across passes.
 
 For prepacked training, the global batch size must be divisible by the attention DP
 size. Each pack runs as one microbatch. With multiple replicas, the single controller
@@ -207,6 +218,7 @@ actor:
     max_tokens_per_mb: 262144
 train_dataset:
   batch_size: 128
+  shuffle: true
   drop_last: false
   max_length: 262144
   dataset_kwargs:

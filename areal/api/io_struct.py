@@ -172,15 +172,33 @@ class FinetuneSpec:
     expert_placement_csv: str | None = None
     # The training objective is independent of dataset prepacking.
     is_sft: bool = False
+    # Empty for a fixed schedule. Shuffled windows can yield different pack counts.
+    epoch_steps: tuple[int, ...] = ()
+
+    def __post_init__(self) -> None:
+        if self.epoch_steps and (
+            len(self.epoch_steps) != self.total_train_epochs
+            or min(self.epoch_steps) < 1
+        ):
+            raise ValueError("epoch_steps requires one positive step count per epoch")
 
     @property
     def total_train_steps(self):
-        # assuming drop_last
-        return self.total_train_epochs * (self.dataset_size // self.train_batch_size)
+        if self.epoch_steps:
+            return sum(self.epoch_steps)
+        return self.total_train_epochs * self.steps_per_epoch
 
     @property
     def steps_per_epoch(self):
+        """Nominal epoch length, using the first epoch for a variable schedule."""
+        if self.epoch_steps:
+            return self.epoch_steps[0]
         return self.dataset_size // self.train_batch_size
+
+    def steps_in_epoch(self, epoch: int) -> int:
+        if self.epoch_steps and epoch >= 0:
+            return self.epoch_steps[epoch]
+        return self.steps_per_epoch
 
 
 @dataclass
