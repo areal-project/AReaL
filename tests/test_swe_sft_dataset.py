@@ -1,7 +1,5 @@
 """Unit tests for SWE SFT thinking-mode classification."""
 
-import importlib.util
-import logging
 import subprocess
 import sys
 import types
@@ -10,64 +8,22 @@ from pathlib import Path
 import pytest
 from transformers.utils.chat_template_utils import render_jinja_template
 
+from areal.dataset import tokenization
+from areal.dataset.swe_sft import messages
 from areal.dataset.swe_sft.pipeline import _tokenize_samples
+from areal.dataset.swe_sft.tokenization import (
+    _dump_samples,
+    _render_tokenize_mask,
+    _TokenizeAndMask,
+)
 
-
-def _load_swe_modules():
-    saved_modules = {
-        name: module
-        for name, module in sys.modules.items()
-        if name == "areal" or name.startswith("areal.")
-    }
-    for name in list(sys.modules):
-        if name == "areal" or name.startswith("areal."):
-            del sys.modules[name]
-
-    areal_module = types.ModuleType("areal")
-    dataset_module = types.ModuleType("areal.dataset")
-    dataset_module.__path__ = []
-    swe_package = types.ModuleType("areal.dataset.swe_sft")
-    swe_package.__path__ = []
-    utils_module = types.ModuleType("areal.utils")
-    utils_module.logging = logging
-    areal_module.utils = utils_module
-    sys.modules.setdefault("areal", areal_module)
-    sys.modules.setdefault("areal.dataset", dataset_module)
-    sys.modules.setdefault("areal.dataset.swe_sft", swe_package)
-    sys.modules.setdefault("areal.utils", utils_module)
-
-    package_path = Path(__file__).parents[1] / "areal" / "dataset" / "swe_sft"
-    loaded = []
-    try:
-        for name in ("messages", "tokenization"):
-            full_name = f"areal.dataset.swe_sft.{name}"
-            spec = importlib.util.spec_from_file_location(
-                full_name, package_path / f"{name}.py"
-            )
-            assert spec is not None and spec.loader is not None
-            module = importlib.util.module_from_spec(spec)
-            sys.modules[full_name] = module
-            spec.loader.exec_module(module)
-            loaded.append(module)
-    finally:
-        for name in list(sys.modules):
-            if name == "areal" or name.startswith("areal."):
-                del sys.modules[name]
-        sys.modules.update(saved_modules)
-    return loaded
-
-
-messages, tokenization = _load_swe_modules()
 _clean_message = messages._clean_message
-_msg_has_thinking = messages._msg_has_thinking
+_msg_has_thinking = tokenization._msg_has_thinking
 _prepare_trajectory = messages._prepare_trajectory
 _split_and_filter = messages._split_and_filter
 _add_bailing_v3_generation_tags = tokenization._add_bailing_v3_generation_tags
-_dump_samples = tokenization._dump_samples
-_patch_chat_template_for_training = tokenization._patch_chat_template_for_training
-_render_tokenize_mask = tokenization._render_tokenize_mask
-_tokenize_and_mask = tokenization._tokenize_and_mask
-_TokenizeAndMask = tokenization._TokenizeAndMask
+_patch_chat_template_for_training = tokenization.patch_chat_template_for_training
+_tokenize_and_mask = tokenization.tokenize_and_mask
 
 
 class _AdaptiveTokenizer:
@@ -755,8 +711,6 @@ def test_ling32_multimodal_template_tracks_every_assistant_turn():
 
 @pytest.mark.parametrize("reasoning", ["", "why"])
 def test_prompt_mask_uses_only_learned_turns(reasoning):
-    from areal.dataset.swe_sft.tokenization import _tokenize_and_mask
-
     class Tokenizer:
         chat_template = "enable_thinking preserve_thinking = true preserve_thinking or x {% generation %}{% endgeneration %}"
 

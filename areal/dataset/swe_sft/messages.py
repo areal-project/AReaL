@@ -5,6 +5,7 @@
 import json
 import re
 
+from areal.dataset.tokenization import THINK_RE
 from areal.utils import logging
 
 logger = logging.getLogger("SWESFTDataset")
@@ -40,7 +41,7 @@ def _iter_jsonl_records(path):
     via ``_extract_messages``.  Records with empty messages are skipped.
 
     Reports multi-user trajectories for visibility.  These are now
-    **handled** in this pipeline: ``_patch_chat_template_for_training``
+    **handled** in this pipeline: ``patch_chat_template_for_training``
     removes the ``ns.last_query_index`` gate at tokenization time, so
     ``<think>`` renders for every assistant turn regardless of how many
     user messages precede it.  The count below only matters if the data
@@ -64,7 +65,7 @@ def _iter_jsonl_records(path):
                 if n_multi_user <= 3:
                     logger.info(
                         "Record %d has %d user messages. Handled by "
-                        "_patch_chat_template_for_training (last_query_index "
+                        "patch_chat_template_for_training (last_query_index "
                         "gate removed) so all assistant turns render <think>; "
                         "only an issue if tokenized via an unpatched template.",
                         record_idx,
@@ -91,7 +92,6 @@ def _iter_jsonl_records(path):
 # like ``<think>...</thinking>`` (seen in distillation data) are handled.
 _THINK_OPEN_RE = re.compile(r"<think(?:ing)?>")
 _THINK_CLOSE_RE = re.compile(r"</think(?:ing)?>")
-_THINK_RE = re.compile(r"<think(?:ing)?>(.*?)</think(?:ing)?>", re.DOTALL)
 
 
 def _normalize_thinking_tags(content):
@@ -120,7 +120,7 @@ def _extract_thinking(content):
     """
     if not content:
         return content
-    cleaned = _THINK_RE.sub("", content).strip()
+    cleaned = THINK_RE.sub("", content).strip()
     return cleaned if cleaned != content.strip() else content
 
 
@@ -150,7 +150,7 @@ def _clean_message(msg, strip_thinking=True, ensure_thinking=False):
             on assistant turns that lack a thinking block (either
             inline or in ``reasoning_content``).  Requires the
             patched template (Bailing / Qwen3 / other ``last_query_index``
-            families, via ``_patch_chat_template_for_training``) which
+            families, via ``patch_chat_template_for_training``) which
             detects ``had_think_tags`` and preserves empty think blocks.
     """
     cleaned = {"role": msg["role"]}
@@ -169,7 +169,7 @@ def _clean_message(msg, strip_thinking=True, ensure_thinking=False):
     if msg["role"] == "assistant":
         if content is not None:
             content = _normalize_thinking_tags(content)
-        has_inline_thinking = bool(content and _THINK_RE.search(content))
+        has_inline_thinking = bool(content and THINK_RE.search(content))
         has_separate_thinking = raw_reasoning is not None
 
         if has_inline_thinking and has_separate_thinking:
@@ -225,7 +225,7 @@ def _clean_message(msg, strip_thinking=True, ensure_thinking=False):
     # ``<think>\n\n</think>\n\n`` — identical token output to the old
     # ``reasoning_content='\n'`` approach.
     #
-    # Requires ``_patch_chat_template_for_training`` to have been called
+    # Requires ``patch_chat_template_for_training`` to have been called
     # on the tokenizer, otherwise the stock template (Bailing / Qwen3 /
     # other ``last_query_index`` families) will extract and discard the
     # empty ``<think>`` block.
@@ -297,19 +297,8 @@ def _is_bare_text_tool_call(msg):
         return False
     normalized = _THINK_OPEN_RE.sub("<think>", content)
     normalized = _THINK_CLOSE_RE.sub("</think>", normalized)
-    match = _THINK_RE.search(normalized)
+    match = THINK_RE.search(normalized)
     return not (match and match.group(1).strip())
-
-
-def _msg_has_thinking(msg):
-    """True if assistant *msg* has non-empty thinking content."""
-    if msg.get("role") != "assistant":
-        return False
-    normalized = _normalize_thinking_tags(msg.get("content") or "")
-    if any(match.group(1).strip() for match in _THINK_RE.finditer(normalized)):
-        return True
-    rc = msg.get("reasoning_content") or ""
-    return bool(rc.strip())
 
 
 # ============================================================
