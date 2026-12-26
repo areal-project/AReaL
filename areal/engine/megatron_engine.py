@@ -147,6 +147,7 @@ from areal.engine.r3.orchestration import (
 from areal.engine.r3.transport import localize_r3_tensor
 from areal.infra.dist_rollout import DistRolloutCoordinator
 from areal.infra.platforms import current_platform, is_npu_available
+from areal.models import ling32
 from areal.models.mcore.bailing_v3_bridge import BailingV3Bridge
 from areal.models.mcore.hf_load import load_weights_from_hf_with_mbridge_fast
 from areal.models.mcore.hf_save import (
@@ -679,7 +680,9 @@ class MegatronEngine(TrainEngine):
             if self.mcore_config.use_deterministic_algorithms:
                 set_deterministic_algorithms(self.tf_config, prebuild=True)
 
-            self.is_vision_model = is_valid_vision_model(self.hf_config.model_type)
+            self.is_vision_model = is_valid_vision_model(
+                self.hf_config.model_type, bridge_type=self.bridge_cls
+            )
             self.sequence_packing_mode = resolve_sequence_packing_mode(
                 self.hf_config.model_type, self.bridge_cls
             )
@@ -988,7 +991,22 @@ class MegatronEngine(TrainEngine):
                 self.config.path, trust_remote_code=True
             )
             architectures = getattr(hf_config, "architectures", None) or []
-            if "BailingMoeV3ForCausalLM" in architectures:
+            is_ling_vl = ling32.ARCH in architectures
+            freeze_vision = getattr(self.mcore_config, "freeze_vision_model", None)
+            freeze_projection = getattr(
+                self.mcore_config, "freeze_vision_projection", None
+            )
+            if not is_ling_vl and (
+                freeze_vision is not None or freeze_projection is not None
+            ):
+                raise ValueError("Vision freezing with mbridge requires Ling VL")
+            if is_ling_vl:
+                from areal.models.mcore.ling_vl_bridge import LingVLBridge
+
+                self.bridge = LingVLBridge.from_config(
+                    self.config.path, self.mcore_config
+                )
+            elif "BailingMoeV3ForCausalLM" in architectures:
                 if self.mcore_config.enable_mtp:
                     raise ValueError(
                         "BailingMoeV3 mbridge does not support enable_mtp; "
@@ -1257,6 +1275,16 @@ class MegatronEngine(TrainEngine):
         return self
 
     def connect_engine(self, engine: InferenceEngine, meta: WeightUpdateMeta):
+        # The registry converter supports Bailing text weights, not Ling VL.
+        # Reject before allocating a group or pausing the rollout engine.
+        if (
+            meta.type == "xccl"
+            and self.bridge_cls == "mbridge"
+            and getattr(self.hf_config, "model_type", None) == ling32.MODEL_TYPE
+        ):
+            raise NotImplementedError(
+                "Ling VL mbridge does not support xccl weight updates"
+            )
         if self.bridge_cls == "mcore-bridge":
             if meta.type == "awex":
                 if self.hf_config.architectures != ["Qwen4ExpForConditionalGeneration"]:
@@ -2206,6 +2234,7 @@ class MegatronEngine(TrainEngine):
                 is_vision_model=self.is_vision_model,
                 use_padded_seq=self.use_padded_seq,
                 use_model_packed_seq=self.use_model_packed_seq,
+                original_cu_seqlens=mb_input.old_cu_seqlens,
                 fp32_output=_float16_wrapper_fp32_output(
                     self.mcore_config.enable_chunked_logits,
                     self.dtype,
@@ -2955,6 +2984,20 @@ class MegatronEngine(TrainEngine):
                 f"Training fp8={train_fp8}, "
                 f"weights fp8={weights_fp8}, "
                 f"quantization_config={self.quantization_config}"
+            )
+
+        # The mbridge HF loader and exporter copy blockwise TE storage directly.
+        if (
+            train_fp8
+            and self.bridge_cls == "mbridge"
+            and self.fp8_config.param
+            and self.fp8_config.direct_convert
+            and self.fp8_config.recipe != "blockwise"
+        ):
+            raise ValueError(
+                "Direct FP8 parameter conversion with mbridge requires "
+                "recipe=blockwise. Set fp8_config.direct_convert=false "
+                f"for recipe={self.fp8_config.recipe}."
             )
 
     def get_device_stats(self) -> DeviceRuntimeInfo:
@@ -3830,6 +3873,35 @@ class MegatronEngine(TrainEngine):
         assert self.model is not None, "Model is not initialized."
         os.makedirs(path, exist_ok=True)
 
+        def run_on_rank_zero(callback, *, broadcast_result=False):
+            """Report any rank-zero I/O error before peers enter the next collective."""
+            result = None
+            status = [None, None]
+            if dist.get_rank() == 0:
+                try:
+                    result = callback()
+                    if broadcast_result:
+                        status[1] = result
+                except Exception as exc:
+                    status[0] = f"{type(exc).__name__}: {exc}"
+            dist.broadcast_object_list(status, src=0, group=self.cpu_group)
+            if status[0] is not None:
+                raise RuntimeError(f"HF export failed: {status[0]}")
+            return status[1] if broadcast_result else result
+
+        finalize_metadata = None
+        restore_draft = None
+        if self.bridge_cls == "mbridge":
+            prepare = getattr(self.bridge, "prepare_hf_export", None)
+            if prepare is not None:
+                # DCP resume may need to resolve a Hub ID. All shard writers
+                # need the same source for the mixed-precision weight index.
+                base_model_path, self.bridge.hf_source_path = run_on_rank_zero(
+                    lambda: prepare(path, base_model_path), broadcast_result=True
+                )
+                if not self.config.is_critic:
+                    restore_draft = self.bridge.restore_draft
+
         if self.bridge_cls == "megatron-bridge":
             if self.config.is_critic:
                 raise ValueError(
@@ -3882,10 +3954,9 @@ class MegatronEngine(TrainEngine):
             return
         else:
             if self.mcore_config.use_mbridge_save and not self.config.is_critic:
-                source_config = (
-                    load_hf_config_snapshot(base_model_path)
-                    if dist.get_rank() == 0
-                    else None
+                # Snapshot before native save can overwrite an in-place config.
+                source_config = run_on_rank_zero(
+                    lambda: load_hf_config_snapshot(base_model_path)
                 )
                 # when loading model using AreaL's fast hf load, the safetensor_io is never set
                 if (
@@ -3896,7 +3967,8 @@ class MegatronEngine(TrainEngine):
                         self.config.path
                     )
                 self.bridge.save_weights(models=self.model, weights_path=path)
-                if dist.get_rank() == 0:
+
+                def finalize_metadata():
                     finalize_hf_export(
                         self.bridge.hf_config,
                         path,
@@ -3910,7 +3982,7 @@ class MegatronEngine(TrainEngine):
                         "Using AReaL's fast HF exporter for the critic instead, "
                         "which may increase peak GPU memory."
                     )
-                save_weights_to_hf_with_mbridge_fast(
+                finalize_metadata = save_weights_to_hf_with_mbridge_fast(
                     bridge=self.bridge,
                     models=self.model,
                     weights_path=path,
@@ -3924,25 +3996,32 @@ class MegatronEngine(TrainEngine):
             if self.config.is_critic:
                 save_critic_value_head(self.model, path)
 
-        if dist.get_rank() == 0:
+        # PP and expert groups alone do not cover all shard writers.
+        dist.barrier(group=self.cpu_group)
+
+        def finalize():
+            if finalize_metadata is not None:
+                finalize_metadata()
             if tokenizer is not None:
                 tokenizer.save_pretrained(path)
             if processor is not None:
                 processor.save_pretrained(path)
-            if self._mtp_head_dropped and not self.config.use_lora:
+            if restore_draft is not None and not self.config.use_lora:
+                restore_draft(path, self._mtp_head_dropped)
+            elif self._mtp_head_dropped and not self.config.use_lora:
                 from areal.utils.mtp_checkpoint import restore_frozen_mtp_weights
 
-                restored = False
-                if self.bridge_cls == "megatron-bridge":
-                    # The bridge resolves Hub IDs to the actual local weights.
-                    # base_model_path controls exported assets, not provenance.
-                    restored = restore_frozen_mtp_weights(
+                restored = (
+                    self.bridge_cls == "megatron-bridge"
+                    and restore_frozen_mtp_weights(
                         str(self.bridge.hf_pretrained.state.source.path), path
                     )
+                )
                 if not restored:
                     self._scrub_mtp_from_saved_config(path)
                     self._rebuild_index_from_saved_shards(path)
 
+        run_on_rank_zero(finalize)
         current_platform.synchronize()
         dist.barrier(group=self.cpu_group)
 
