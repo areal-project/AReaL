@@ -28,3 +28,22 @@ def test_redact_sensitive_config_preserves_empty_optional_credentials():
     config = {"wandb_api_key": "", "refresh_token": None}
 
     assert redact_sensitive_config(config) == config
+
+
+def test_redact_sensitive_config_redacts_secret_access_keys():
+    """Secret keys spelled with a suffix after "secret" are credentials too."""
+    config = {
+        "env_vars": {
+            "AWS_ACCESS_KEY_ID": "AKIAEXAMPLE",
+            "AWS_SECRET_ACCESS_KEY": "aws-secret",
+            "SECRET_KEY": "app-secret",
+            "secret_name": "my-k8s-secret",
+        }
+    }
+
+    redacted = redact_sensitive_config(config)
+
+    assert redacted["env_vars"]["AWS_SECRET_ACCESS_KEY"] == REDACTED_VALUE
+    assert redacted["env_vars"]["SECRET_KEY"] == REDACTED_VALUE
+    assert redacted["env_vars"]["AWS_ACCESS_KEY_ID"] == "AKIAEXAMPLE"
+    assert redacted["env_vars"]["secret_name"] == "my-k8s-secret"
