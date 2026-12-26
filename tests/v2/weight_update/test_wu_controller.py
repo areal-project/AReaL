@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 from __future__ import annotations
 
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 import httpx
 import pytest
@@ -54,6 +54,35 @@ class TestHealthCheck:
         ctrl._session.get.side_effect = httpx.ConnectError("refused")
 
         assert ctrl.health_check() is False
+
+
+class TestInitialize:
+    @pytest.mark.parametrize("exit_code", [None, 1], ids=["timeout", "exited"])
+    def test_initialize_failure_kills_gateway_process(self, exit_code):
+        c = WeightUpdateController(
+            config=WeightUpdateControllerConfig(port=7080, setup_timeout=0.1)
+        )
+        proc = MagicMock(pid=12345)
+        proc.poll.return_value = exit_code
+        proc.returncode = exit_code
+        session = MagicMock()
+        session.headers = {}
+        session.get.side_effect = httpx.ConnectError("refused")
+        module = "areal.v2.weight_update.controller.controller"
+        with (
+            patch(f"{module}.subprocess.Popen", return_value=proc),
+            patch(f"{module}.httpx.Client", return_value=session),
+            patch(f"{module}.time.sleep"),
+            patch(f"{module}.kill_process_tree") as kill,
+        ):
+            with pytest.raises((TimeoutError, RuntimeError)):
+                c.initialize()
+
+        kill.assert_called_once_with(12345)
+        session.close.assert_called_once()
+        assert c._gateway_proc is None
+        assert c._session is None
+        assert c.gateway_url == ""
 
 
 class TestConnect:
