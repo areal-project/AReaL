@@ -1,0 +1,10 @@
+name: Ascend nightly
+on:
+  workflow_dispatch:
+
+jobs:
+  trigger:
+    if: github.repository == 'areal-project/AReaL'
+    permissions:
+      contents: read
+    uses: ./.github/workflows/ascend-nightly.yml

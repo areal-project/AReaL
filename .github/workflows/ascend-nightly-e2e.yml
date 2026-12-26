@@ -2,7 +2,7 @@ name: Ascend nightly E2E
 on: workflow_call
 
 concurrency:
-  group: ascend-nightly-e2e
+  group: ascend-nightly-test-feds
   cancel-in-progress: false
 
 defaults:
@@ -13,28 +13,21 @@ jobs:
   prepare:
     runs-on: ubuntu-latest
     permissions:
-      contents: write
+      contents: read
     outputs:
-      sha: ${{ steps.prepare.outputs.sha }}
-      baseline: ${{ steps.prepare.outputs.baseline }}
+      sha: ${{ steps.checkout.outputs.commit }}
     steps:
       - uses: actions/checkout@v6
+        id: checkout
         with:
           ref: ascend
-          fetch-depth: 0
           persist-credentials: false
-      - id: prepare
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          gh auth setup-git
-          bash scripts/ascend_nightly_state.sh prepare "$RUNNER_TEMP/results"
 
   train:
     needs: prepare
     if: needs.prepare.outputs.sha != ''
     name: Geometry3K ${{ matrix.suite }}
-    runs-on: linux-aarch64-a3-800i-16
+    runs-on: linux-aarch64-a3-800i-areal-test-feds-16
     timeout-minutes: 720
     permissions:
       contents: read
@@ -82,43 +75,4 @@ jobs:
           name: ascend-nightly-${{ matrix.suite }}
           path: nightly-output/metrics.json
           if-no-files-found: error
-          overwrite: true
-
-  publish:
-    needs: [prepare, train]
-    if: ${{ !cancelled() && needs.prepare.outputs.sha != '' && (needs.train.result == 'success' || needs.train.result == 'failure') }}
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-      actions: read
-    steps:
-      - uses: actions/checkout@v6
-        with:
-          ref: ${{ needs.prepare.outputs.sha }}
-          persist-credentials: false
-      - uses: actions/download-artifact@v5
-        with:
-          pattern: ascend-nightly-grpo
-          path: artifacts/ascend-nightly-grpo
-      - uses: actions/download-artifact@v5
-        with:
-          pattern: ascend-nightly-sft
-          path: artifacts/ascend-nightly-sft
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.12'
-      - run: python -m pip install matplotlib
-      - name: Publish performance summary
-        env:
-          GH_TOKEN: ${{ github.token }}
-          BASELINE: ${{ needs.prepare.outputs.baseline }}
-        run: |
-          gh auth setup-git
-          bash scripts/ascend_nightly_state.sh publish "$RUNNER_TEMP/results"
-      - name: Upload tables and charts
-        if: hashFiles('nightly-reports/*.md') != ''
-        uses: actions/upload-artifact@v7
-        with:
-          name: nightly-e2e-reports
-          path: nightly-reports/
           overwrite: true
