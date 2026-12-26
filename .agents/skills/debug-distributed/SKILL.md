@@ -14,9 +14,9 @@ preceding errors on other workers, including workers that exited before the time
 
 - **Hang**. Compare each rank's last completed stage and next collective, group,
   sequence, shape, dtype and source. Include empty batches and exception paths. Look for
-  blocked input, reward or RPC work before blaming communication. Inspect only the
-  affected, authorized processes. Avoid inserting a barrier or a new collective into
-  divergent code.
+  blocked input, reward or RPC work before blaming communication. Inspect stack traces
+  on the affected ranks. Avoid inserting a barrier or a new collective into divergent
+  code.
 - **Wrong results**. Check global vs local ranks, SUM vs MEAN, token or sample
   denominators, dtype and DTensor placements. Compare a small deterministic reference
   with the same padding, mask and reduction. Compare replicas only where the layout

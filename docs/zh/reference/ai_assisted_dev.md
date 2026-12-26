@@ -19,7 +19,7 @@
 | 排查丢样本、卡住、归约错误或 OOM | `debug-rollout`、`debug-distributed`        |
 | 添加回归测试和选择验证范围       | `add-unit-tests`、`verify-change`           |
 | 只读审查 PR                      | `review-pr`                                 |
-| 准备提交或发布已获授权的 PR      | `commit-conventions`、`create-pr`           |
+| 准备提交、创建或更新 PR          | `commit-conventions`、`create-pr`           |
 | 根据英文原文更新中文文档         | `translate-doc-zh`                          |
 
 例如，`review-pr --quick` 在风险分析后结束，`create-pr --draft` 用于创建草稿 PR。 发布前核对目标仓库和分支。每次提交前都要运行
