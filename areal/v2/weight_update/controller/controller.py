@@ -71,7 +71,13 @@ class WeightUpdateController:
         self._gateway_url = f"http://{cfg.host}:{port}"
         self._session = httpx.Client()
         self._session.headers["Authorization"] = f"Bearer {cfg.admin_api_key}"
-        self._wait_for_health()
+        try:
+            self._wait_for_health()
+        except BaseException:
+            # Do not leave an unhealthy gateway process running (and holding
+            # its port) when startup fails.
+            self.destroy()
+            raise
         logger.info("Gateway ready at %s", self._gateway_url)
 
     def _wait_for_health(self) -> None:
