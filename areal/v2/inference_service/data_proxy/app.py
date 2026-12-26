@@ -30,6 +30,7 @@ from areal.experimental.openai.types import (
     InteractionWithTokenLogpReward,
     concat_string_interactions,
     concat_tensor_interactions,
+    configure_r3_interactions,
     normalize_group_rewards,
 )
 from areal.infra.rpc.guard.data_blueprint import (
@@ -37,7 +38,7 @@ from areal.infra.rpc.guard.data_blueprint import (
 )
 from areal.infra.rpc.rtensor import RTensor
 from areal.infra.rpc.serialization import serialize_value
-from areal.infra.utils.http import create_httpx_client
+from areal.infra.utils.http import context_length_error_message, create_httpx_client
 from areal.utils import logging
 from areal.utils.data import is_multi_modal_key
 from areal.utils.dynamic_import import import_from_string
@@ -226,6 +227,17 @@ def _create_inf_bridge(
     config: DataProxyConfig,
 ) -> InfBridge:
     """Create an InfBridge instance from proxy config."""
+    if config.return_routed_experts and config.backend_type != "sglang":
+        raise ValueError(
+            "return_routed_experts is only supported for the SGLang data proxy backend."
+        )
+    if config.return_routed_experts and (
+        config.r3_num_moe_layers is None or config.r3_topk is None
+    ):
+        raise ValueError(
+            "return_routed_experts requires r3_num_moe_layers and r3_topk in "
+            "the data proxy config."
+        )
     if config.backend_type == "sglang":
         backend = SGLangBridgeBackend()
     elif config.backend_type == "vllm":
@@ -235,11 +247,13 @@ def _create_inf_bridge(
 
     return InfBridge(
         backend=backend,
+        generation_limits=config.generation_limits,
         backend_addr=backend_addr,
         pause_state=pause_state,
         request_timeout=config.request_timeout,
         max_resubmit_retries=config.max_resubmit_retries,
         resubmit_wait=config.resubmit_wait,
+        return_routed_experts=config.return_routed_experts,
     )
 
 
@@ -254,6 +268,7 @@ def _create_areal_client(
         tokenizer=tok._tok,
         processor=tok.processor,
         tool_call_parser=config.tool_call_parser,
+        tool_call_parser_allow_recovery=config.tool_call_parser_allow_recovery,
         reasoning_parser=config.reasoning_parser,
         engine_max_tokens=config.engine_max_tokens,
         chat_template_type=config.chat_template_type,
@@ -490,13 +505,19 @@ def create_app(config: DataProxyConfig) -> FastAPI:
                 areal_cache=areal_cache,
                 **kwargs,
             )
-        except ValueError as exc:
-            raise HTTPException(status_code=500, detail=str(exc)) from exc
         except Exception as exc:
-            raise HTTPException(
-                status_code=500,
-                detail=f"{type(exc).__name__}: {exc}",
-            ) from exc
+            message = context_length_error_message(exc)
+            if message is not None:
+                raise HTTPException(
+                    status_code=400,
+                    detail={"type": "context_length_exceeded", "message": message},
+                ) from exc
+            detail = (
+                str(exc)
+                if isinstance(exc, ValueError)
+                else f"{type(exc).__name__}: {exc}"
+            )
+            raise HTTPException(status_code=500, detail=detail) from exc
         return result, is_streaming
 
     # =========================================================================
@@ -1069,6 +1090,12 @@ def create_app(config: DataProxyConfig) -> FastAPI:
                     interaction.rollout_index = rollout_index
                     interaction.rollout_reward = last_interaction.reward
                 merged.update(interactions)
+
+            configure_r3_interactions(
+                merged,
+                num_moe_layers=config.r3_num_moe_layers,
+                topk=config.r3_topk,
+            )
 
             if not merged:
                 traj = {}

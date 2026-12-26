@@ -10,7 +10,6 @@ from __future__ import annotations
 
 import importlib.util
 import logging as stdlib_logging
-import os
 import sys
 import types
 from pathlib import Path
@@ -21,35 +20,15 @@ import pytest
 torch = pytest.importorskip("torch")
 
 _ROOT = Path(__file__).resolve().parent.parent
-_DC_PATH = _ROOT / "areal/v2/weight_update/awex/delta_config.py"
+_DC_PATH = _ROOT / "areal/engine/awex/dte/delta_config.py"
+_ENVIRON_PATH = _ROOT / "areal/utils/environ.py"
 
 
 def _make_environ_stub():
-    environ_mod = types.ModuleType("areal.utils.environ")
-
-    def get_env_var(name, default=None, *, fallback_names=(), allow_empty=False):
-        for candidate in (name, *fallback_names):
-            value = os.environ.get(candidate)
-            if value is not None and (allow_empty or value.strip() != ""):
-                return value
-        return default
-
-    def get_bool_env_var(
-        name,
-        default="false",
-        *,
-        fallback_names=(),
-        truthy_values=("true", "1"),
-        falsy_values=("false", "0"),
-        strip_value=False,
-    ):
-        del falsy_values
-        value = get_env_var(name, default, fallback_names=fallback_names)
-        value = value.strip() if strip_value else value
-        return value.lower() in truthy_values
-
-    environ_mod.get_env_var = get_env_var
-    environ_mod.get_bool_env_var = get_bool_env_var
+    spec = importlib.util.spec_from_file_location("areal.utils.environ", _ENVIRON_PATH)
+    environ_mod = importlib.util.module_from_spec(spec)
+    assert spec.loader is not None
+    spec.loader.exec_module(environ_mod)
     return environ_mod
 
 
@@ -57,11 +36,23 @@ def _load_delta_config():
     spec = importlib.util.spec_from_file_location("awex_delta_config", _DC_PATH)
     mod = importlib.util.module_from_spec(spec)
     assert spec.loader is not None
-    module_names = ("areal", "areal.utils", "areal.utils.environ")
+    module_names = (
+        "areal",
+        "areal.utils",
+        "areal.utils.logging",
+        "areal.utils.environ",
+    )
     saved_modules = {name: sys.modules.get(name) for name in module_names}
+    logging_mod = types.ModuleType("areal.utils.logging")
+    logging_mod.getLogger = stdlib_logging.getLogger
+    utils_mod = types.ModuleType("areal.utils")
+    environ_mod = _make_environ_stub()
+    utils_mod.logging = logging_mod
+    utils_mod.environ = environ_mod
     sys.modules["areal"] = types.ModuleType("areal")
-    sys.modules["areal.utils"] = types.ModuleType("areal.utils")
-    sys.modules["areal.utils.environ"] = _make_environ_stub()
+    sys.modules["areal.utils"] = utils_mod
+    sys.modules["areal.utils.logging"] = logging_mod
+    sys.modules["areal.utils.environ"] = environ_mod
     sys.modules[spec.name] = mod
     try:
         spec.loader.exec_module(mod)
@@ -279,47 +270,52 @@ def test_invert_adamw_roundtrip():
     torch.testing.assert_close(recovered, theta_prev, rtol=1e-3, atol=1e-4)
 
 
-def _stub_colocate_device(monkeypatch):
-    colocate_device_mod = types.ModuleType(
-        "areal.v2.weight_update.awex.colocate_device"
-    )
-    colocate_device_mod.device_mapping_key = lambda ip, device: f"{ip}_{device}"
-    colocate_device_mod.get_colocate_ip_address = lambda: "127.0.0.1"
-    colocate_device_mod.get_physical_cuda_device_id = lambda local_index=None: str(
-        local_index or 0
-    )
-    monkeypatch.setitem(
-        sys.modules,
-        "areal.v2.weight_update.awex.colocate_device",
-        colocate_device_mod,
-    )
-
-
 def _stub_areal_packages(monkeypatch):
     monkeypatch.setitem(sys.modules, "httpx", types.ModuleType("httpx"))
     monkeypatch.setitem(sys.modules, "areal", types.ModuleType("areal"))
-    monkeypatch.setitem(sys.modules, "areal.v2", types.ModuleType("areal.v2"))
-    monkeypatch.setitem(
-        sys.modules,
-        "areal.v2.weight_update",
-        types.ModuleType("areal.v2.weight_update"),
-    )
+    for package in (
+        "areal.engine",
+        "areal.engine.awex",
+        "areal.engine.awex.adapters",
+        "areal.engine.awex.dte",
+        "areal.engine.awex.transport",
+        "areal.engine.megatron_utils",
+    ):
+        module = types.ModuleType(package)
+        module.__path__ = []
+        monkeypatch.setitem(sys.modules, package, module)
 
-    awex_mod = types.ModuleType("areal.v2.weight_update.awex")
+    awex_mod = types.ModuleType("areal.engine.awex.transport.metadata")
     awex_mod.awex_wu_use_group = lambda: False
     awex_mod.fetch_kv_metadata = lambda *args, **kwargs: ([], [])
-    awex_mod.load_kv_metadata_file = lambda *args, **kwargs: None
-    awex_mod.resolve_physical_gpu_id = lambda *args, **kwargs: 0
-    awex_mod.__path__ = []
-    monkeypatch.setitem(sys.modules, "areal.v2.weight_update.awex", awex_mod)
-    _stub_colocate_device(monkeypatch)
+    monkeypatch.setitem(sys.modules, "areal.engine.awex.transport.metadata", awex_mod)
+
+    awex_utils_mod = types.ModuleType("areal.engine.awex.utils")
+    awex_utils_mod.resolve_physical_gpu_id = lambda relative_gpu_id: relative_gpu_id
+    awex_utils_mod.awex_colocate_timeout_s = lambda default=1800.0: default
+    monkeypatch.setitem(sys.modules, "areal.engine.awex.utils", awex_utils_mod)
+
+    memory_saver_mod = types.ModuleType("areal.engine.awex.memory_saver")
+    memory_saver_mod.patch_tms_hook_mode = lambda: None
+    monkeypatch.setitem(sys.modules, "areal.engine.awex.memory_saver", memory_saver_mod)
+
+    residency_mod = types.ModuleType("areal.engine.megatron_utils.weight_residency")
+    residency_mod.MegatronWeightResidency = lambda engine: SimpleNamespace(
+        released_tags=frozenset()
+    )
+    monkeypatch.setitem(
+        sys.modules, "areal.engine.megatron_utils.weight_residency", residency_mod
+    )
 
     logging_mod = types.ModuleType("areal.utils.logging")
     logging_mod.getLogger = stdlib_logging.getLogger
+    environ_mod = _make_environ_stub()
     utils_mod = types.ModuleType("areal.utils")
     utils_mod.logging = logging_mod
+    utils_mod.environ = environ_mod
     monkeypatch.setitem(sys.modules, "areal.utils", utils_mod)
     monkeypatch.setitem(sys.modules, "areal.utils.logging", logging_mod)
+    monkeypatch.setitem(sys.modules, "areal.utils.environ", environ_mod)
 
     infra_mod = types.ModuleType("areal.infra")
     platforms_mod = types.ModuleType("areal.infra.platforms")
@@ -327,35 +323,31 @@ def _stub_areal_packages(monkeypatch):
     monkeypatch.setitem(sys.modules, "areal.infra", infra_mod)
     monkeypatch.setitem(sys.modules, "areal.infra.platforms", platforms_mod)
 
-    weight_digest_mod = types.ModuleType("areal.v2.weight_update.awex.weight_digest")
-    weight_digest_mod.log_tensor_digest = lambda *args, **kwargs: None
-    monkeypatch.setitem(
-        sys.modules,
-        "areal.v2.weight_update.awex.weight_digest",
-        weight_digest_mod,
-    )
-
 
 def _load_delta_detect(monkeypatch):
     """Load delta_detect.py without the full AReaL runtime."""
     fake = types.ModuleType("areal.utils.logging")
     fake.getLogger = stdlib_logging.getLogger
+    environ_mod = _make_environ_stub()
+    utils_mod = types.ModuleType("areal.utils")
+    utils_mod.logging = fake
+    utils_mod.environ = environ_mod
     monkeypatch.setitem(sys.modules, "areal", types.ModuleType("areal"))
-    monkeypatch.setitem(sys.modules, "areal.utils", types.ModuleType("areal.utils"))
+    monkeypatch.setitem(sys.modules, "areal.utils", utils_mod)
     monkeypatch.setitem(sys.modules, "areal.utils.logging", fake)
-    monkeypatch.setitem(sys.modules, "areal.utils.environ", _make_environ_stub())
+    monkeypatch.setitem(sys.modules, "areal.utils.environ", environ_mod)
     for package in (
-        "areal.v2",
-        "areal.v2.weight_update",
-        "areal.v2.weight_update.awex",
+        "areal.engine",
+        "areal.engine.awex",
+        "areal.engine.awex.dte",
     ):
         monkeypatch.setitem(sys.modules, package, types.ModuleType(package))
     monkeypatch.setitem(
         sys.modules,
-        "areal.v2.weight_update.awex.delta_config",
+        "areal.engine.awex.dte.delta_config",
         _load_delta_config(),
     )
-    path = _ROOT / "areal/v2/weight_update/awex/delta_detect.py"
+    path = _ROOT / "areal/engine/awex/dte/delta_detect.py"
     spec = importlib.util.spec_from_file_location("awex_delta_detect", path)
     mod = importlib.util.module_from_spec(spec)
     assert spec.loader is not None
@@ -454,7 +446,7 @@ def _load_sglang_adapter(monkeypatch):
 
     _stub_areal_packages(monkeypatch)
 
-    delta_config_mod = types.ModuleType("areal.v2.weight_update.awex.delta_config")
+    delta_config_mod = types.ModuleType("areal.engine.awex.dte.delta_config")
 
     class _DTERuntimeConfig:
         @classmethod
@@ -466,11 +458,13 @@ def _load_sglang_adapter(monkeypatch):
     delta_config_mod.validate_dte_world_size = lambda *args, **kwargs: None
     monkeypatch.setitem(
         sys.modules,
-        "areal.v2.weight_update.awex.delta_config",
+        "areal.engine.awex.dte.delta_config",
         delta_config_mod,
     )
 
-    inference_adapter_mod = types.ModuleType("areal.v2.weight_update.inference_adapter")
+    inference_adapter_mod = types.ModuleType(
+        "areal.engine.awex.adapters.inference_adapter"
+    )
 
     class _AwexInferenceAdapter:
         pass
@@ -478,20 +472,20 @@ def _load_sglang_adapter(monkeypatch):
     inference_adapter_mod.AwexInferenceAdapter = _AwexInferenceAdapter
     monkeypatch.setitem(
         sys.modules,
-        "areal.v2.weight_update.inference_adapter",
+        "areal.engine.awex.adapters.inference_adapter",
         inference_adapter_mod,
     )
 
-    nccl_group_mod = types.ModuleType("areal.v2.weight_update.nccl_group")
+    nccl_group_mod = types.ModuleType("areal.engine.awex.transport.nccl_group")
     nccl_group_mod.init_weights_update_group = lambda *args, **kwargs: None
     nccl_group_mod.setup_batch_isend_irecv = lambda *args, **kwargs: None
     monkeypatch.setitem(
         sys.modules,
-        "areal.v2.weight_update.nccl_group",
+        "areal.engine.awex.transport.nccl_group",
         nccl_group_mod,
     )
 
-    path = _ROOT / "areal/v2/weight_update/awex/sglang_adapter.py"
+    path = _ROOT / "areal/engine/awex/adapters/sglang_adapter.py"
     spec = importlib.util.spec_from_file_location("awex_sglang_adapter_test", path)
     mod = importlib.util.module_from_spec(spec)
     assert spec.loader is not None
@@ -508,7 +502,7 @@ def _load_megatron_adapter(monkeypatch):
 
     _stub_areal_packages(monkeypatch)
 
-    delta_config_mod = types.ModuleType("areal.v2.weight_update.awex.delta_config")
+    delta_config_mod = types.ModuleType("areal.engine.awex.dte.delta_config")
 
     class _DTERuntimeConfig:
         @classmethod
@@ -523,28 +517,30 @@ def _load_megatron_adapter(monkeypatch):
     delta_config_mod.validate_dte_world_size = lambda *args, **kwargs: None
     monkeypatch.setitem(
         sys.modules,
-        "areal.v2.weight_update.awex.delta_config",
+        "areal.engine.awex.dte.delta_config",
         delta_config_mod,
     )
 
-    delta_detect_mod = types.ModuleType("areal.v2.weight_update.awex.delta_detect")
+    delta_detect_mod = types.ModuleType("areal.engine.awex.dte.delta_detect")
     delta_detect_mod.AdamWInversionDetector = lambda *args, **kwargs: None
     monkeypatch.setitem(
         sys.modules,
-        "areal.v2.weight_update.awex.delta_detect",
+        "areal.engine.awex.dte.delta_detect",
         delta_detect_mod,
     )
 
-    nccl_group_mod = types.ModuleType("areal.v2.weight_update.nccl_group")
+    nccl_group_mod = types.ModuleType("areal.engine.awex.transport.nccl_group")
     nccl_group_mod.init_weights_update_group = lambda *args, **kwargs: None
     nccl_group_mod.setup_batch_isend_irecv = lambda *args, **kwargs: None
     monkeypatch.setitem(
         sys.modules,
-        "areal.v2.weight_update.nccl_group",
+        "areal.engine.awex.transport.nccl_group",
         nccl_group_mod,
     )
 
-    training_adapter_mod = types.ModuleType("areal.v2.weight_update.training_adapter")
+    training_adapter_mod = types.ModuleType(
+        "areal.engine.awex.adapters.training_adapter"
+    )
 
     class _AwexTrainingAdapter:
         pass
@@ -552,11 +548,11 @@ def _load_megatron_adapter(monkeypatch):
     training_adapter_mod.AwexTrainingAdapter = _AwexTrainingAdapter
     monkeypatch.setitem(
         sys.modules,
-        "areal.v2.weight_update.training_adapter",
+        "areal.engine.awex.adapters.training_adapter",
         training_adapter_mod,
     )
 
-    path = _ROOT / "areal/v2/weight_update/awex/megatron_adapter.py"
+    path = _ROOT / "areal/engine/awex/adapters/megatron_adapter.py"
     spec = importlib.util.spec_from_file_location("awex_megatron_adapter_test", path)
     mod = importlib.util.module_from_spec(spec)
     assert spec.loader is not None

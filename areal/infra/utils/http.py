@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import asyncio
-import os
+from collections.abc import Callable
 from http import HTTPStatus
 from typing import Any
 
@@ -15,6 +15,9 @@ from tenacity import (
 )
 
 from areal.utils import logging
+from areal.utils.environ import envs
+from areal.utils.errors import ContextLengthExceededError
+from areal.utils.generation_context import backend_context_length_message
 from areal.utils.network import format_hostport, gethostip, split_hostport
 
 DEFAULT_RETRIES = 1
@@ -86,7 +89,7 @@ def validate_admin_api_key(
     if host in ("0.0.0.0", "::"):
         resolved_host = gethostip()
 
-    allow_override = os.environ.get("AREAL_ALLOW_DEFAULT_ADMIN_KEY", "0") == "1"
+    allow_override = envs.AREAL_ALLOW_DEFAULT_ADMIN_KEY.get() == "1"
     if resolved_host in _LOOPBACK_HOSTS or allow_override:
         logger.warning(
             "Using default admin API key. Change '%s' before exposing this "
@@ -149,6 +152,34 @@ async def _read_http_error_body(response: aiohttp.ClientResponse) -> str:
     return (excerpt or "<empty>") + read_error
 
 
+def context_length_error_message(error: Exception) -> str | None:
+    """Recognize confirmed context overflows without matching outer exception text."""
+    if isinstance(error, ContextLengthExceededError):
+        return str(error)
+    seen: set[int] = set()
+    cause: BaseException | None = error
+    while cause is not None and id(cause) not in seen:
+        seen.add(id(cause))
+        if isinstance(cause, aiohttp.ClientResponseError):
+            # arequest_with_retry retains the bounded body on the chained error.
+            _, separator, body = cause.message.partition("Response body: ")
+            if not separator:
+                return None
+            return backend_context_length_message(cause.status, body)
+        if isinstance(cause, httpx.HTTPStatusError):
+            response = cause.response
+            if response.status_code != 400:
+                return None
+            try:
+                return backend_context_length_message(
+                    response.status_code, response.text
+                )
+            except httpx.ResponseNotRead:
+                return None
+        cause = cause.__cause__
+    return None
+
+
 async def arequest_with_retry(
     addr: str,
     endpoint: str,
@@ -159,6 +190,9 @@ async def arequest_with_retry(
     timeout: float | None = None,
     retry_delay: float = 1.0,
     verbose=False,
+    generation_error: Callable[[int, str], Exception | None] | None = None,
+    on_retry_error: Callable[[Exception], None] | None = None,
+    payload_factory: Callable[[], dict[str, Any]] | None = None,
 ) -> dict | str | bytes:
     if timeout is None:
         timeout = DEFAULT_REQUEST_TIMEOUT
@@ -185,73 +219,90 @@ async def arequest_with_retry(
     else:
         _session = session
 
-    for attempt in range(max_retries):
-        try:
-            if verbose:
-                logger.info("enter client session, start sending requests")
-            if method.upper() == "GET":
-                ctx = _session.get(url, timeout=timeo)
-            elif method.upper() == "POST":
-                ctx = _session.post(url, json=payload, timeout=timeo)
-            elif method.upper() == "PUT":
-                ctx = _session.put(url, json=payload, timeout=timeo)
-            elif method.upper() == "DELETE":
-                ctx = _session.delete(url, json=payload, timeout=timeo)
-            else:
-                raise ValueError(f"Unsupported HTTP method: {method}")
-            async with ctx as response:
+    try:
+        for attempt in range(max_retries):
+            try:
+                attempt_payload = (
+                    payload_factory() if payload_factory is not None else payload
+                )
                 if verbose:
-                    logger.info("http requests return")
-                if response.status >= 400:
-                    error_body = await _read_http_error_body(response)
-                    try:
-                        response.raise_for_status()
-                    except aiohttp.ClientResponseError as exc:
-                        exc.message = f"{exc.message}. Response body: {error_body}"
-                        raise
-                ctype = response.content_type or ""
-                if ctype == "application/json":
-                    res = await response.json()
-                elif ctype.startswith("text/"):
-                    res = await response.text()
+                    logger.info("enter client session, start sending requests")
+                if method.upper() == "GET":
+                    ctx = _session.get(url, timeout=timeo)
+                elif method.upper() == "POST":
+                    ctx = _session.post(url, json=attempt_payload, timeout=timeo)
+                elif method.upper() == "PUT":
+                    ctx = _session.put(url, json=attempt_payload, timeout=timeo)
+                elif method.upper() == "DELETE":
+                    ctx = _session.delete(url, json=attempt_payload, timeout=timeo)
                 else:
-                    res = await response.read()
-                if verbose:
-                    logger.info("get http result")
-                if session is None:
-                    await _session.close()
-                return res
-        except (TimeoutError, aiohttp.ClientError, aiohttp.ClientResponseError) as e:
-            if isinstance(e, asyncio.TimeoutError):
-                logger.warning(
-                    "HTTP request to %s%s timed out after %.2fs (attempt %d/%d)",
-                    addr,
-                    endpoint,
-                    timeout,
-                    attempt + 1,
-                    max_retries,
-                )
-            else:
-                logger.warning(
-                    "HTTP request to %s%s failed with %s: %s (attempt %d/%d)",
-                    addr,
-                    endpoint,
-                    e.__class__.__name__,
-                    str(e),
-                    attempt + 1,
-                    max_retries,
-                )
-            last_exception = e
-            if attempt < max_retries - 1:
-                await asyncio.sleep(retry_delay)
-            continue
-    if session is None:
-        await _session.close()
-    raise RuntimeError(
-        f"Failed after {max_retries} retries each. "
-        f"Method: {method.upper()}. Addr: {addr}. Endpoint: {endpoint}. "
-        f"Last error: {last_exception}"
-    ) from last_exception
+                    raise ValueError(f"Unsupported HTTP method: {method}")
+                async with ctx as response:
+                    if verbose:
+                        logger.info("http requests return")
+                    if response.status >= 400:
+                        error_body = await _read_http_error_body(response)
+                        # A previous failed POST may still be executing. A
+                        # later timeout cannot prove that attempt terminated.
+                        if generation_error is not None and attempt == 0:
+                            terminal_error = generation_error(
+                                response.status, error_body
+                            )
+                            if terminal_error is not None:
+                                raise terminal_error
+                        try:
+                            response.raise_for_status()
+                        except aiohttp.ClientResponseError as exc:
+                            exc.message = f"{exc.message}. Response body: {error_body}"
+                            raise
+                    ctype = response.content_type or ""
+                    if ctype == "application/json":
+                        res = await response.json()
+                    elif ctype.startswith("text/"):
+                        res = await response.text()
+                    else:
+                        res = await response.read()
+                    if verbose:
+                        logger.info("get http result")
+                    return res
+            except (
+                TimeoutError,
+                aiohttp.ClientError,
+                aiohttp.ClientResponseError,
+            ) as e:
+                if on_retry_error is not None:
+                    on_retry_error(e)
+                if isinstance(e, asyncio.TimeoutError):
+                    logger.warning(
+                        "HTTP request to %s%s timed out after %.2fs (attempt %d/%d)",
+                        addr,
+                        endpoint,
+                        timeout,
+                        attempt + 1,
+                        max_retries,
+                    )
+                else:
+                    logger.warning(
+                        "HTTP request to %s%s failed with %s: %s (attempt %d/%d)",
+                        addr,
+                        endpoint,
+                        e.__class__.__name__,
+                        str(e),
+                        attempt + 1,
+                        max_retries,
+                    )
+                last_exception = e
+                if attempt < max_retries - 1:
+                    await asyncio.sleep(retry_delay)
+                continue
+        raise RuntimeError(
+            f"Failed after {max_retries} retries each. "
+            f"Method: {method.upper()}. Addr: {addr}. Endpoint: {endpoint}. "
+            f"Last error: {last_exception}"
+        ) from last_exception
+    finally:
+        if session is None:
+            await _session.close()
 
 
 def response_ok(http_code: int) -> bool:

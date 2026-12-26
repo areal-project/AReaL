@@ -12,6 +12,7 @@ import torch.distributed as dist
 
 from areal.infra.platforms import current_platform
 from areal.utils import logging
+from areal.utils.rollout_metrics import capture_scalar
 from areal.utils.seqpack import flat2d
 
 logger = logging.getLogger("StatsTracker")
@@ -94,8 +95,10 @@ class DistributedStatsTracker:
     def disable_scope(self):
         tmp = self.scope_stack
         self.scope_stack = []
-        yield
-        self.scope_stack = tmp
+        try:
+            yield
+        finally:
+            self.scope_stack = tmp
 
     @contextmanager
     def record_timing(self, key):
@@ -128,6 +131,8 @@ class DistributedStatsTracker:
         with self.lock:
             for key, value in kwargs.items():
                 full_key = self._get_full_key(key)
+                if reduce_group is None and capture_scalar(full_key, value):
+                    continue
                 self._set_reduce_type(full_key, ReduceType.SCALAR)
                 self.stats[full_key].append(float(value))
                 if reduce_group is not None:
@@ -726,7 +731,7 @@ class DistributedStatsTracker:
             x = self._placeholder_scalar(fill=float("inf"), group=effective_group)
             if effective_group is not None:
                 x = self._all_reduce(x, group=effective_group, op=dist.ReduceOp.MIN)
-            if torch.isinf(x):
+            if torch.isposinf(x):
                 return None
             return float(x)
 
@@ -742,7 +747,7 @@ class DistributedStatsTracker:
         )
         if effective_group is not None:
             x = self._all_reduce(x, group=effective_group, op=dist.ReduceOp.MIN)
-        if torch.isinf(x):
+        if torch.isposinf(x):
             return None
         return float(x)
 
@@ -761,7 +766,7 @@ class DistributedStatsTracker:
             x = self._placeholder_scalar(fill=-float("inf"), group=effective_group)
             if effective_group is not None:
                 x = self._all_reduce(x, group=effective_group, op=dist.ReduceOp.MAX)
-            if torch.isinf(x):
+            if torch.isneginf(x):
                 return None
             return float(x)
 
@@ -777,7 +782,7 @@ class DistributedStatsTracker:
         )
         if effective_group is not None:
             x = self._all_reduce(x, group=effective_group, op=dist.ReduceOp.MAX)
-        if torch.isinf(x):
+        if torch.isneginf(x):
             return None
         return float(x)
 

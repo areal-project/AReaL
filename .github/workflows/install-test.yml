@@ -9,6 +9,7 @@ on:
       - 'uv.lock'
       - 'uv.vllm.lock'
       - 'areal/**'
+      - 'packages/areal-cli/**'
       - '.github/workflows/install-test.yml'
   push:
     branches: [main]
@@ -18,6 +19,7 @@ on:
       - 'uv.lock'
       - 'uv.vllm.lock'
       - 'areal/**'
+      - 'packages/areal-cli/**'
       - '.github/workflows/install-test.yml'
   workflow_dispatch:
 
@@ -30,7 +32,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        # GitHub-hosted macOS arm64 runners frequently hit capacity cancellations
+        # on PRs; run macOS install verification on push to main and manual dispatch.
+        os: ${{ fromJson(github.event_name == 'pull_request' && '["ubuntu-latest"]' || '["ubuntu-latest", "macos-latest"]') }}
         python-version: ['3.12']
     runs-on: ${{ matrix.os }}
     name: Install test (${{ matrix.os }}, Python ${{ matrix.python-version }})
@@ -78,6 +82,33 @@ jobs:
         run: |
           ls -la dist/
           python -m zipfile -l dist/*.whl | head -20
+
+  test-areal-cli:
+    runs-on: ubuntu-latest
+    name: Pure-CPU areal-cli install & unit tests
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v7
+        with:
+          enable-cache: true
+
+      - name: Set up Python
+        run: uv python install 3.12
+
+      - name: Install areal-cli (pure-CPU) and run unit tests
+        run: |
+          uv venv --python 3.12 .venv-cli
+          uv pip install --python .venv-cli/bin/python ./packages/areal-cli pytest
+          .venv-cli/bin/areal --help
+          .venv-cli/bin/areal train --help
+          .venv-cli/bin/pytest packages/areal-cli/tests/
+
+      - name: Build areal-cli wheel
+        run: uv build --wheel packages/areal-cli
 
   install-test-cuda-extras:
     # Test CUDA extras installation on Linux only (CUDA packages have Linux-only wheels)

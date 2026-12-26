@@ -8,7 +8,7 @@ from omegaconf import OmegaConf
 
 from tests.test_prompt_mean_actor import _actor
 
-from areal.api.cli_args import MOPDLossConfig, PPOActorConfig
+from areal.api.cli_args import LossTermConfig, MOPDLossConfig, PPOActorConfig
 from areal.infra.dist_rollout import _pack_gathered_trajectories
 from areal.infra.rpc.serialization import deserialize_value, serialize_value
 from areal.trainer.ppo.actor import PPOActor, _group_training_metrics
@@ -108,7 +108,8 @@ def test_actor_trajectory_mean_preserves_frozen_objective_and_response_schedule(
                 mb = pack_tensor_dict(mb)
                 retained = retained.flatten()
             with patch(
-                "areal.trainer.ppo.actor._apply_m2po_masking", return_value=retained
+                "areal.trainer.ppo.actor.policy_loss._apply_m2po_masking",
+                return_value=retained,
             ):
                 loss = loss_fn(
                     logprobs=parameter.expand_as(mb["logprobs"]),
@@ -214,7 +215,7 @@ def test_trajectory_group_metrics_count_active_rollouts_not_export_rows():
         meta.traj_group_sizes,
         meta.logical_group_sizes,
         "traj_mean",
-        data[PG_TOKEN_WEIGHTS],
+        token_weights=data[PG_TOKEN_WEIGHTS],
     )
     torch.testing.assert_close(
         weights[starts], torch.tensor([2.0, 1.0]), rtol=1e-6, atol=1e-6
@@ -249,6 +250,11 @@ def test_trajectory_mean_config_and_unsupported_objectives():
     assert config.loss_aggregation == "traj_mean"
     with pytest.raises(ValueError, match="only used"):
         PPOActorConfig(loss_aggregation="traj_mean", loss_aggregation_divisor=4)
+    with pytest.raises(ValueError, match="named actor losses"):
+        PPOActorConfig(
+            loss_aggregation="traj_mean",
+            losses={"policy": LossTermConfig(implementation="ppo")},
+        )
     with pytest.raises(ValueError, match="tree"):
         PPOActorConfig(loss_aggregation="traj_mean", enable_tree_training=True)
     actor = _actor("traj_mean", 1, MagicMock())

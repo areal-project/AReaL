@@ -37,6 +37,7 @@ if TYPE_CHECKING:
 from areal.api.cli_args import InferenceEngineConfig
 from areal.api.io_struct import LocalInfServerInfo
 from areal.utils import logging, stats_tracker
+from areal.utils.dynamic_import import bind_filter_kwargs
 from areal.utils.network import format_hostport
 
 logger = logging.getLogger("RolloutControllerV2")
@@ -205,6 +206,8 @@ class RolloutControllerV2:
         role: str,
         server_args: dict[str, Any] | None = None,
         server_infos: list[LocalInfServerInfo] | None = None,
+        r3_num_moe_layers: int | None = None,
+        r3_topk: int | None = None,
         *args: Any,
         wait: bool = False,
         **kwargs: Any,
@@ -222,7 +225,13 @@ class RolloutControllerV2:
         self._workers_ready.clear()
         self._shutdown_requested.clear()
         self._init_future = get_executor("ctrl_init").submit(
-            self._guarded_bg_initialize, server_args, server_infos, *args, **kwargs
+            self._guarded_bg_initialize,
+            server_args,
+            server_infos,
+            r3_num_moe_layers,
+            r3_topk,
+            *args,
+            **kwargs,
         )
 
         ready_timeout = self.config.workers_ready_timeout
@@ -248,13 +257,21 @@ class RolloutControllerV2:
         self,
         server_args: dict[str, Any] | None,
         server_infos: list[LocalInfServerInfo] | None = None,
+        r3_num_moe_layers: int | None = None,
+        r3_topk: int | None = None,
         *args: Any,
         **kwargs: Any,
     ) -> None:
         from areal.infra.utils.concurrent import run_async_task
 
         run_async_task(
-            self._async_initialize, server_args, server_infos, *args, **kwargs
+            self._async_initialize,
+            server_args,
+            server_infos,
+            r3_num_moe_layers,
+            r3_topk,
+            *args,
+            **kwargs,
         )
 
         if self._shutdown_requested.is_set():
@@ -321,6 +338,8 @@ class RolloutControllerV2:
         self,
         server_args: dict[str, Any] | None,
         server_infos: list[LocalInfServerInfo] | None = None,
+        r3_num_moe_layers: int | None = None,
+        r3_topk: int | None = None,
         *args: Any,
         **kwargs: Any,
     ) -> None:
@@ -329,8 +348,10 @@ class RolloutControllerV2:
         from areal.api.cli_args import SchedulingSpec, SchedulingStrategy
         from areal.api.scheduler_api import Job
 
-        cfg = self.config
-        admin_api_key = self.config.admin_api_key
+        cfg = self.config.with_server_context(
+            None if self.external_mode else server_args
+        )
+        admin_api_key = cfg.admin_api_key
         agent_cfg = self._agent_config
 
         if self.external_mode:
@@ -484,11 +505,25 @@ class RolloutControllerV2:
             "--chat-template-type",
             agent_cfg.chat_template_type,
         ]
+        if cfg.effective_context_length is not None:
+            data_proxy_base_cmd += [
+                "--generation-limits",
+                json.dumps(asdict(cfg.generation_limits)),
+            ]
         if agent_cfg.engine_max_tokens is not None:
             data_proxy_base_cmd += [
                 "--engine-max-tokens",
                 str(agent_cfg.engine_max_tokens),
             ]
+        if cfg.return_routed_experts:
+            data_proxy_base_cmd.append("--return-routed-experts")
+            if r3_num_moe_layers is not None:
+                data_proxy_base_cmd += [
+                    "--r3-num-moe-layers",
+                    str(r3_num_moe_layers),
+                ]
+            if r3_topk is not None:
+                data_proxy_base_cmd += ["--r3-topk", str(r3_topk)]
         if cfg.deterministic_sampling:
             data_proxy_base_cmd.append("--deterministic-sampling")
         for preprocessor_path in agent_cfg.message_preprocessors:
@@ -1230,6 +1265,7 @@ class RolloutControllerV2:
         reward_normalization: bool = False,
         drop_incomplete_group: bool = False,
         min_usable_group_size: int = 1,
+        should_accept_kwargs: dict[str, Any] | None = None,
     ) -> int:
         self._ensure_initialized()
         validate_rollout_group_sizes(group_size, min_usable_group_size)
@@ -1241,7 +1277,9 @@ class RolloutControllerV2:
             drop_incomplete_group,
             min_usable_group_size,
         )
-        resolved_accept_fn = self._resolve_should_accept_fn(should_accept_fn)
+        resolved_accept_fn = bind_filter_kwargs(
+            self._resolve_should_accept_fn(should_accept_fn), should_accept_kwargs
+        )
         return self.workflow_executor.submit(
             data,
             workflow=resolved_workflow,
@@ -1284,6 +1322,7 @@ class RolloutControllerV2:
         reward_normalization: bool = False,
         drop_incomplete_group: bool = False,
         min_usable_group_size: int = 1,
+        should_accept_kwargs: dict[str, Any] | None = None,
     ) -> list[dict[str, Any]]:
         """Submit a batch of data items and wait for all results.
 
@@ -1337,7 +1376,9 @@ class RolloutControllerV2:
             drop_incomplete_group,
             min_usable_group_size,
         )
-        resolved_accept_fn = self._resolve_should_accept_fn(should_accept_fn)
+        resolved_accept_fn = bind_filter_kwargs(
+            self._resolve_should_accept_fn(should_accept_fn), should_accept_kwargs
+        )
         for item in data:
             self.workflow_executor.submit(
                 data=item,
@@ -1360,6 +1401,7 @@ class RolloutControllerV2:
         reward_normalization: bool = False,
         drop_incomplete_group: bool = False,
         min_usable_group_size: int = 1,
+        should_accept_kwargs: dict[str, Any] | None = None,
     ) -> list[dict[str, Any]]:
         """Prepare a full training batch by consuming data from a dataloader.
 
@@ -1411,7 +1453,9 @@ class RolloutControllerV2:
             drop_incomplete_group,
             min_usable_group_size,
         )
-        resolved_accept_fn = self._resolve_should_accept_fn(should_accept_fn)
+        resolved_accept_fn = bind_filter_kwargs(
+            self._resolve_should_accept_fn(should_accept_fn), should_accept_kwargs
+        )
         results = self.workflow_executor.prepare_batch(
             dataloader=dataloader,
             workflow=resolved_workflow,
@@ -1642,7 +1686,10 @@ class RolloutControllerV2:
 
     def export_stats(self) -> dict[str, float]:
         """Export and reset statistics recorded by the local workflow executor."""
-        return stats_tracker.export_all()
+        stats = stats_tracker.export_all()
+        if self._workflow_executor is not None:
+            stats.update(self._workflow_executor.consumed_metrics.export())
+        return stats
 
     def config_perf_tracer(self, config: Any = None, role: str = "") -> None:
         """No-op — gateway does not have per-worker perf tracing."""

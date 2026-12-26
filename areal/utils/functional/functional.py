@@ -186,6 +186,184 @@ def _check_bounds(
         return metric <= config.upper
 
 
+def _rejection_log_ratio(proximal: torch.Tensor, old: torch.Tensor) -> torch.Tensor:
+    # Upcast before subtraction and neutralize e.g. -inf - (-inf).
+    log_ratio = proximal.float() - old.float()
+    return torch.where(torch.isfinite(log_ratio), log_ratio, 0.0)
+
+
+def _sequence_rejection_bounds(
+    values: torch.Tensor,
+    loss_mask: torch.Tensor,
+    cu_seqlens: torch.Tensor | None,
+    config: RejectionSamplingConfig,
+    *,
+    compute_weight: bool,
+) -> tuple[torch.Tensor, torch.Tensor | None]:
+    """Compare sequence metrics to bounds and optionally return geometric weights."""
+    valid = loss_mask.bool()
+    sequence_idx = None
+    batch_size = loss_mask.shape[0]
+    if loss_mask.ndim == 1:
+        if cu_seqlens is None:
+            raise ValueError(
+                "cu_seqlens is required for 1D packed tensors "
+                "in sequence-level filtering."
+            )
+        batch_size = cu_seqlens.shape[0] - 1
+        seq_lengths = cu_seqlens[1:] - cu_seqlens[:-1]
+        sequence_idx = torch.arange(batch_size, device=values.device).repeat_interleave(
+            seq_lengths, output_size=loss_mask.numel()
+        )
+
+    def broadcast(per_seq: torch.Tensor) -> torch.Tensor:
+        if sequence_idx is None:
+            return per_seq.expand_as(loss_mask)
+        return per_seq[sequence_idx]
+
+    def masked_sum() -> torch.Tensor:
+        masked = torch.where(valid, values, 0.0)
+        if sequence_idx is None:
+            return masked.sum(dim=-1, keepdim=True)
+        return values.new_zeros(batch_size).scatter_add_(0, sequence_idx, masked)
+
+    if config.agg == "max":
+        masked = values.masked_fill(~valid, float("-inf"))
+        if sequence_idx is None:
+            aggregate = masked.max(dim=-1, keepdim=True).values
+        else:
+            aggregate = values.new_full((batch_size,), float("-inf")).scatter_reduce_(
+                0, sequence_idx, masked, reduce="amax"
+            )
+    elif config.agg in ("sum", "mean"):
+        aggregate = masked_sum()
+    else:
+        raise ValueError(f"Unknown agg method: {config.agg}")
+
+    # Ratio thresholds use the configured aggregation in log space. PG always
+    # weights by the geometric mean, even for sum and max thresholds.
+    weight = None
+    need_mean = config.agg == "mean" or compute_weight
+    if need_mean or config.agg == "max":
+        if sequence_idx is None:
+            count = loss_mask.sum(dim=-1, keepdim=True)
+        else:
+            count = loss_mask.new_zeros(batch_size, dtype=torch.int32).scatter_add_(
+                0, sequence_idx, loss_mask.int()
+            )
+        if config.agg == "max":
+            # All-masked sequences have no valid maximum.
+            aggregate = torch.where(count == 0, 0.0, aggregate)
+        if need_mean:
+            total = masked_sum() if config.agg == "max" else aggregate
+            mean = total / count.clamp(min=1)
+            if config.agg == "mean":
+                aggregate = mean
+            if compute_weight:
+                weight = torch.exp(mean)
+
+    if config.metric == "ratio":
+        metric = (
+            weight
+            if config.agg == "mean" and weight is not None
+            else torch.exp(aggregate)
+        )
+    else:
+        metric = aggregate
+    in_bounds = broadcast(_check_bounds(metric, config))
+    return in_bounds, broadcast(weight) if weight is not None else None
+
+
+def _rejection_bounds(
+    proximal_logprobs: torch.Tensor,
+    old_logprobs: torch.Tensor,
+    loss_mask: torch.Tensor,
+    cu_seqlens: torch.Tensor | None,
+    config: RejectionSamplingConfig,
+    *,
+    compute_weight: bool,
+) -> tuple[torch.Tensor | None, torch.Tensor | None]:
+    """Return the bounds decision and optional PG weights. Token clamping needs no decision."""
+    if proximal_logprobs.shape != old_logprobs.shape:
+        raise ValueError(
+            f"proximal_logprobs shape {proximal_logprobs.shape} != "
+            f"old_logprobs shape {old_logprobs.shape}"
+        )
+    if proximal_logprobs.shape != loss_mask.shape:
+        raise ValueError(
+            f"proximal_logprobs shape {proximal_logprobs.shape} != "
+            f"loss_mask shape {loss_mask.shape}"
+        )
+    if proximal_logprobs.ndim not in (1, 2):
+        raise ValueError(
+            f"Expected 1D (packed) or 2D (padded) tensors, "
+            f"got ndim={proximal_logprobs.ndim}"
+        )
+
+    proximal = proximal_logprobs.detach()
+    old = old_logprobs.detach()
+    if config.metric == "ratio":
+        values = _rejection_log_ratio(proximal, old)
+        if config.level == "token":
+            ratio = torch.exp(values)
+            if config.action == "clamp":
+                return None, ratio
+            return _check_bounds(ratio, config), ratio if compute_weight else None
+    elif config.metric in ("kl_k1", "kl_k2", "kl_k3"):
+        values = KLEstimator._compute_approx_kl(
+            log_probs=proximal,
+            log_probs_base=old,
+            kl_estimator=config.metric.removeprefix("kl_"),
+            apply_clamp=False,
+        )
+    elif config.metric == "binary_kl":
+        # KPop rejects a token when either direction exceeds the threshold.
+        values = torch.maximum(
+            compute_binary_kl_divergence(proximal, old),
+            compute_binary_kl_divergence(old, proximal),
+        )
+    else:
+        raise ValueError(f"Unknown metric: {config.metric}")
+
+    if config.level == "sequence":
+        in_bounds, weight = _sequence_rejection_bounds(
+            values,
+            loss_mask,
+            cu_seqlens,
+            config,
+            compute_weight=compute_weight and config.metric == "ratio",
+        )
+    else:
+        in_bounds = _check_bounds(values, config)
+        weight = None
+    # KL thresholds never change the granularity of PG weights.
+    if compute_weight and config.metric != "ratio":
+        weight = torch.exp(_rejection_log_ratio(proximal, old))
+    return in_bounds, weight
+
+
+def compute_rejection_mask(
+    proximal_logprobs: torch.Tensor,
+    old_logprobs: torch.Tensor,
+    loss_mask: torch.Tensor,
+    cu_seqlens: torch.Tensor | None,
+    config: RejectionSamplingConfig,
+) -> torch.Tensor:
+    """Filter a loss mask without computing PG weights or reading host scalars."""
+    if config.action != "mask":
+        return loss_mask
+    in_bounds, _ = _rejection_bounds(
+        proximal_logprobs,
+        old_logprobs,
+        loss_mask,
+        cu_seqlens,
+        config,
+        compute_weight=False,
+    )
+    assert in_bounds is not None
+    return (loss_mask.bool() & in_bounds).to(loss_mask.dtype)
+
+
 def apply_rejection_sampling(
     proximal_logprobs: torch.Tensor,
     old_logprobs: torch.Tensor,
@@ -213,230 +391,38 @@ def apply_rejection_sampling(
     Returns:
         RejectionSamplingResult with updated loss_mask, behave_imp_weight, and filtered_fraction.
     """
-    # Step 0: Validate input shapes.
-    if proximal_logprobs.shape != old_logprobs.shape:
-        raise ValueError(
-            f"proximal_logprobs shape {proximal_logprobs.shape} != "
-            f"old_logprobs shape {old_logprobs.shape}"
-        )
-    if proximal_logprobs.shape != loss_mask.shape:
-        raise ValueError(
-            f"proximal_logprobs shape {proximal_logprobs.shape} != "
-            f"loss_mask shape {loss_mask.shape}"
-        )
-    if proximal_logprobs.ndim not in (1, 2):
-        raise ValueError(
-            f"Expected 1D (packed) or 2D (padded) tensors, "
-            f"got ndim={proximal_logprobs.ndim}"
-        )
-
-    # Step 1: Compute log ratio = log(π_proximal / π_behave)
-    # Upcast operands to fp32 before subtraction to avoid precision loss in bf16/fp16.
-    log_ratio = proximal_logprobs.detach().float() - old_logprobs.detach().float()
-    # Sanitize non-finite values (e.g. -inf - (-inf) = NaN) to prevent NaN propagation.
-    log_ratio = torch.where(torch.isfinite(log_ratio), log_ratio, 0.0)
-
-    # Step 2: Compute metric value (reuse existing KLEstimator sign conventions)
-    if config.metric == "ratio":
-        # Direct ratio π_proximal / π_behave
-        metric = torch.exp(log_ratio)
-    elif config.metric in ("kl_k1", "kl_k2", "kl_k3"):
-        # Use existing KLEstimator (note: _compute_approx_kl takes log_probs, log_probs_base)
-        estimator_name = config.metric.replace("kl_", "")  # "k1", "k2", "k3"
-        metric = KLEstimator._compute_approx_kl(
-            log_probs=proximal_logprobs.detach(),
-            log_probs_base=old_logprobs.detach(),
-            kl_estimator=estimator_name,
-            apply_clamp=False,  # Don't clamp; threshold check handles bounds
-        )
-    elif config.metric == "binary_kl":
-        # Bidirectional binary KL divergence (KPop): mask tokens where
-        # KL(proximal || behave) > upper OR KL(behave || proximal) > upper.
-        kl_fwd = compute_binary_kl_divergence(
-            proximal_logprobs.detach(), old_logprobs.detach()
-        )
-        kl_rev = compute_binary_kl_divergence(
-            old_logprobs.detach(), proximal_logprobs.detach()
-        )
-        # Use max of forward and reverse as the metric; upper bound applies to both.
-        metric = torch.maximum(kl_fwd, kl_rev)
-    else:
-        raise ValueError(f"Unknown metric: {config.metric}")
-
-    # Step 3: Compute behave_imp_weight (needed for both modes)
-    behave_imp_weight = torch.exp(log_ratio)
-    # Save original weight before any clamping, to compute clamped fraction later.
-    original_weight = behave_imp_weight
-
-    # Step 4: Aggregate and filter
-    #
-    # For ratio metric, aggregate in log space (geometric mean) to match GSPO
-    # semantics and avoid the "length trap" where arithmetic mean inflates
-    # sequence-level ratios. For KL metrics, aggregate in metric space
-    # (arithmetic) since KL divergence is additive.
-    _use_log_agg = config.metric == "ratio"
-
-    if config.level == "sequence":
-        # Pre-compute sequence indexing (shared by filtering and weight broadcast).
-        if loss_mask.ndim == 1:
-            # 1D packed format: use cu_seqlens
-            if cu_seqlens is None:
-                raise ValueError(
-                    "cu_seqlens is required for 1D packed tensors "
-                    "in sequence-level filtering."
-                )
-            batch_size = cu_seqlens.shape[0] - 1
-            seq_lengths = cu_seqlens[1:] - cu_seqlens[:-1]
-            sequence_idx = torch.arange(
-                batch_size, device=metric.device
-            ).repeat_interleave(seq_lengths)
-
-            # For ratio metric: aggregate log_ratio (geometric); else: aggregate metric (arithmetic).
-            agg_values = log_ratio if _use_log_agg else metric
-            masked_agg = torch.where(loss_mask.bool(), agg_values, 0.0)
-            valid_count_per_seq = (
-                torch.zeros(batch_size, device=loss_mask.device, dtype=torch.int32)
-                .scatter_add_(0, sequence_idx, loss_mask.int())
-                .clamp(min=1)
-            )
-
-            # Ratio metric + sequence level: use geometric mean as uniform weight
-            # for all tokens (matches old sequence_mask/sequence_truncate semantics).
-            if _use_log_agg:
-                # masked_agg is already log_ratio masked by loss_mask (computed above).
-                seq_log_sum = torch.zeros(
-                    batch_size, device=log_ratio.device, dtype=log_ratio.dtype
-                ).scatter_add_(0, sequence_idx, masked_agg)
-                seq_log_mean = seq_log_sum / valid_count_per_seq.to(log_ratio.dtype)
-                behave_imp_weight = torch.exp(seq_log_mean)[sequence_idx]
-                original_weight = behave_imp_weight
-
-            if config.agg == "sum":
-                seq_agg = torch.zeros(
-                    batch_size, device=metric.device, dtype=agg_values.dtype
-                ).scatter_add_(0, sequence_idx, masked_agg)
-            elif config.agg == "mean":
-                seq_agg_sum = torch.zeros(
-                    batch_size, device=metric.device, dtype=agg_values.dtype
-                ).scatter_add_(0, sequence_idx, masked_agg)
-                seq_agg = seq_agg_sum / valid_count_per_seq.to(agg_values.dtype)
-            elif config.agg == "max":
-                agg_for_max = agg_values.masked_fill(~loss_mask.bool(), float("-inf"))
-                seq_agg = torch.full(
-                    (batch_size,),
-                    float("-inf"),
-                    device=metric.device,
-                    dtype=agg_values.dtype,
-                ).scatter_reduce_(0, sequence_idx, agg_for_max, reduce="amax")
-                # All-masked sequences stay -inf; treat them as in-bounds (no valid
-                # tokens to filter, and their loss_mask is already all-zero).
-                # Recompute from raw counts to detect true zero.
-                raw_valid = torch.zeros(
-                    batch_size, device=loss_mask.device, dtype=torch.int32
-                ).scatter_add_(0, sequence_idx, loss_mask.int())
-                all_masked = raw_valid == 0
-                seq_agg = torch.where(all_masked, torch.zeros_like(seq_agg), seq_agg)
-            else:
-                raise ValueError(f"Unknown agg method: {config.agg}")
-
-            # Convert back to metric space for threshold comparison.
-            seq_metric = torch.exp(seq_agg) if _use_log_agg else seq_agg
-
-            # Check each sequence against bounds
-            in_bounds_per_seq = _check_bounds(seq_metric, config)
-
-            if config.action == "mask":
-                # Broadcast back to token level, filter entire sequence
-                in_bounds = in_bounds_per_seq[sequence_idx]
-            else:
-                # clamp mode: clamp tokens in out-of-bounds sequences
-                out_of_bounds = (~in_bounds_per_seq)[sequence_idx]
-                behave_imp_weight = torch.where(
-                    out_of_bounds,
-                    behave_imp_weight.clamp(
-                        min=config.lower if config.lower is not None else 0.0,
-                        max=config.upper,
-                    ),
-                    behave_imp_weight,
-                )
-        else:
-            # 2D padded format
-            agg_values = log_ratio if _use_log_agg else metric
-            masked_agg = torch.where(loss_mask.bool(), agg_values, 0.0)
-            valid_count = loss_mask.sum(dim=-1, keepdim=True).clamp(min=1)
-
-            # Ratio metric + sequence level: geometric mean as uniform weight.
-            if _use_log_agg:
-                seq_log_mean = masked_agg.sum(dim=-1, keepdim=True) / valid_count
-                behave_imp_weight = torch.exp(seq_log_mean).expand_as(log_ratio)
-                original_weight = behave_imp_weight
-
-            if config.agg == "sum":
-                seq_agg = masked_agg.sum(dim=-1, keepdim=True)
-            elif config.agg == "mean":
-                seq_agg = masked_agg.sum(dim=-1, keepdim=True) / valid_count
-            elif config.agg == "max":
-                agg_for_max = agg_values.masked_fill(~loss_mask.bool(), float("-inf"))
-                seq_agg = agg_for_max.max(dim=-1, keepdim=True)[0]
-                # All-masked sequences stay -inf; treat them as in-bounds (no valid
-                # tokens to filter, and their loss_mask is already all-zero).
-                all_masked = loss_mask.sum(dim=-1, keepdim=True) == 0
-                seq_agg = torch.where(all_masked, torch.zeros_like(seq_agg), seq_agg)
-            else:
-                raise ValueError(f"Unknown agg method: {config.agg}")
-
-            # Convert back to metric space for threshold comparison.
-            seq_metric = torch.exp(seq_agg) if _use_log_agg else seq_agg
-
-            if config.action == "mask":
-                in_bounds = _check_bounds(seq_metric, config).expand_as(loss_mask)
-            else:
-                # clamp mode: clamp tokens in out-of-bounds sequences
-                out_of_bounds = (~_check_bounds(seq_metric, config)).expand_as(
-                    loss_mask
-                )
-                behave_imp_weight = torch.where(
-                    out_of_bounds,
-                    behave_imp_weight.clamp(
-                        min=config.lower if config.lower is not None else 0.0,
-                        max=config.upper,
-                    ),
-                    behave_imp_weight,
-                )
-    else:
-        # Token level
-        if config.action == "mask":
-            in_bounds = _check_bounds(metric, config)
-        else:
-            # clamp mode: directly clamp importance weight
-            behave_imp_weight = behave_imp_weight.clamp(
-                min=config.lower if config.lower is not None else 0.0,
-                max=config.upper,
-            )
-
-    # Step 5: Update loss_mask or keep it based on action mode
+    in_bounds, original_weight = _rejection_bounds(
+        proximal_logprobs,
+        old_logprobs,
+        loss_mask,
+        cu_seqlens,
+        config,
+        compute_weight=True,
+    )
+    assert original_weight is not None
+    candidates = loss_mask.bool()
     if config.action == "mask":
-        candidates = loss_mask.bool()
+        assert in_bounds is not None
         updated_mask = (candidates & in_bounds).to(loss_mask.dtype)
-        filtered_count = (candidates & ~in_bounds).sum().item()
-        total_count = candidates.sum().item()
-        filtered_fraction = filtered_count / max(total_count, 1)
+        behave_imp_weight = original_weight
+        filtered = candidates & ~in_bounds
     else:
-        # clamp mode: loss_mask unchanged
         updated_mask = loss_mask
-        # Report fraction of clamped tokens (for logging)
-        clamped_count = (
-            (loss_mask.bool() & (original_weight != behave_imp_weight)).sum().item()
+        clamped = original_weight.clamp(
+            min=config.lower if config.lower is not None else 0.0, max=config.upper
         )
-        total_count = loss_mask.bool().sum().item()
-        filtered_fraction = clamped_count / max(total_count, 1)
+        behave_imp_weight = (
+            clamped
+            if in_bounds is None
+            else torch.where(in_bounds, original_weight, clamped)
+        )
+        # Count only weights that actually changed, even for sequence thresholds.
+        filtered = candidates & (original_weight != behave_imp_weight)
 
-    # Apply loss_mask to behave_imp_weight
-    behave_imp_weight = torch.where(updated_mask.bool(), behave_imp_weight, 0.0)
-
+    filtered_fraction = filtered.sum().item() / max(candidates.sum().item(), 1)
     return RejectionSamplingResult(
         loss_mask=updated_mask,
-        behave_imp_weight=behave_imp_weight,
+        behave_imp_weight=torch.where(updated_mask.bool(), behave_imp_weight, 0.0),
         filtered_fraction=filtered_fraction,
     )
 
@@ -450,7 +436,13 @@ def compute_binary_kl_divergence(
     """
     p = torch.clamp(torch.exp(log_p), eps, 1.0 - eps)
     q = torch.clamp(torch.exp(log_q), eps, 1.0 - eps)
-    return p * torch.log(p / q) + (1 - p) * torch.log((1 - p) / (1 - q))
+    # The upper clamp can round to one; use the zero-mass convention 0*log(0)=0.
+    return (
+        torch.special.xlogy(p, p)
+        - torch.special.xlogy(p, q)
+        + torch.special.xlog1py(1 - p, -p)
+        - torch.special.xlog1py(1 - p, -q)
+    )
 
 
 def ppo_actor_loss_fn(
@@ -494,7 +486,8 @@ def ppo_actor_loss_fn(
         eps_clip: PPO clipping factor for policy ratio.
         loss_mask: Mask for valid tokens (1 = valid).
         eps_clip_higher: Upper clipping factor (decoupled clipping). None = use eps_clip.
-        c_clip: Dual clipping factor, must be > 1.0. None disables dual clipping.
+        c_clip: Dual-Clip PPO factor (Ye et al., AAAI 2020, https://arxiv.org/abs/1912.09729),
+            must be > 1.0. None disables dual clipping.
         rejection_sampling: Rejection sampling configuration. None disables filtering.
         importance_sampling_level: Level at which to compute importance sampling ratios.
             - 'token': Per-token ratios (standard PPO)
@@ -539,7 +532,8 @@ def ppo_actor_loss_fn(
         )
     elif importance_sampling_level == "token":
         # Standard PPO: per-token ratio
-        ratio = torch.where(stat_loss_mask, torch.exp(logprobs - proximal_logprobs), 0)
+        log_ratio = torch.where(stat_loss_mask, logprobs - proximal_logprobs, 0.0)
+        ratio = torch.where(stat_loss_mask, log_ratio.exp(), 0.0)
     else:
         raise ValueError(
             f"Invalid importance_sampling_level: {importance_sampling_level}. "
@@ -596,6 +590,7 @@ def ppo_actor_loss_fn(
             behave_approx_kl=behave_approx_kl.detach(),
             behave_imp_weight=behave_imp_weight.detach(),
             behave_mask=behave_mask,
+            rejection_loss_mask=loss_mask,
             filtered_fraction=filtered_fraction,
         )
     return pg_loss, stat
@@ -799,6 +794,7 @@ def cispo_loss_fn(
             behave_approx_kl=behave_approx_kl.detach(),
             behave_imp_weight=behave_imp_weight.detach(),
             behave_mask=behave_mask,
+            rejection_loss_mask=loss_mask,
             filtered_fraction=filtered_fraction,
         )
     return pg_loss, stat

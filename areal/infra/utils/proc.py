@@ -23,7 +23,13 @@ if TYPE_CHECKING:
     from typing import IO
 
 
-def build_supervised_cmd(command: list[str], python_executable: str = "python") -> str:
+def build_supervised_cmd(
+    command: list[str],
+    python_executable: str = "python",
+    *,
+    status_fd: int | None = None,
+    owner_fd: int | None = None,
+) -> str:
     """Run the lightweight supervisor using the worker's installed AReaL path."""
     # find_spec on the top-level package does not import it. Running the file
     # directly avoids a second copy of torch/framework imports in every task.
@@ -33,7 +39,10 @@ def build_supervised_cmd(command: list[str], python_executable: str = "python") 
         "runpy.run_path(str(Path(find_spec('areal').origin).parent / "
         "'infra/utils/process_supervisor.py'), run_name='__main__')"
     )
-    return shlex.join([python_executable, "-c", bootstrap, "--", *command])
+    options = [] if status_fd is None else ["--status-fd", str(status_fd)]
+    if owner_fd is not None:
+        options.extend(("--owner-fd", str(owner_fd)))
+    return shlex.join([python_executable, "-c", bootstrap, *options, "--", *command])
 
 
 def build_target_cmd(
@@ -82,6 +91,8 @@ def build_streaming_log_cmd(
     *,
     env_vars: dict[str, str] | None = None,
     target_env: dict[str, str] | None = None,
+    status_fd: int | None = None,
+    owner_fd: int | None = None,
 ) -> str:
     """Build a shell command that streams output to stdout and log files.
 
@@ -121,6 +132,18 @@ def build_streaming_log_cmd(
         target_env=target_env,
     )
 
+    if status_fd is not None or owner_fd is not None:
+        # Ray passes an argv and an environment. exec keeps the target PID
+        # across stdbuf and the worker's entry point.
+        if not isinstance(cmd, list):
+            raise ValueError("Guard supervision requires an argument list")
+        full_cmd = build_supervised_cmd(
+            ["/bin/bash", "-c", "exec env " + full_cmd],
+            sys.executable,
+            status_fd=status_fd,
+            owner_fd=owner_fd,
+        )
+
     # Build log prefix for merged log
     log_prefix = f"[{role}]".ljust(LOG_PREFIX_WIDTH)
 
@@ -129,7 +152,7 @@ def build_streaming_log_cmd(
         sed_prefix = f"stdbuf -oL sed 's/^/{log_prefix}/'"
     else:
         sed_prefix = f"sed 's/^/{log_prefix}/'"
-    shell_cmd = f"{full_cmd} 2>&1 | tee -a {log_file} >({sed_prefix} >> {merged_log})"
+    shell_cmd = f"set -o pipefail; {full_cmd} 2>&1 | tee -a {log_file} >({sed_prefix} >> {merged_log})"
     return shell_cmd
 
 
@@ -142,6 +165,8 @@ def run_with_streaming_logs(
     env: dict[str, str] | None = None,
     env_vars_in_cmd: dict[str, str] | None = None,
     stdout: IO | None = None,
+    status_fd: int | None = None,
+    owner_fd: int | None = None,
 ) -> subprocess.Popen:
     """Run a command with streaming output to stdout and log files.
 
@@ -174,6 +199,8 @@ def run_with_streaming_logs(
         role,
         env_vars=env_vars_in_cmd,
         target_env=env,
+        status_fd=status_fd,
+        owner_fd=owner_fd,
     )
 
     return subprocess.Popen(
@@ -183,6 +210,10 @@ def run_with_streaming_logs(
         env=env,
         stdout=stdout or sys.stdout,
         stderr=stdout or sys.stdout,
+        pass_fds=tuple(fd for fd in (status_fd, owner_fd) if fd is not None),
+        # Ray can SIGKILL the launcher's process group on exit. Keep the
+        # supervisor alive to reap even workers that left that group.
+        start_new_session=owner_fd is not None,
     )
 
 

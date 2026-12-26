@@ -353,6 +353,86 @@ class TestPPBridgeModule:
         # Should not raise
         bridge.bind()
 
+    def test_pp_bridge_wraps_frozen_slotted_weight_updater(self):
+        """PPSchedulerBridge must work with SGLang 0.5.20's frozen slotted WeightUpdater."""
+        from dataclasses import dataclass, field
+        from types import SimpleNamespace
+
+        from areal.v2.inference_service.sglang.pp_bridge import PPSchedulerBridge
+
+        calls = []
+
+        @dataclass(frozen=True, slots=True, kw_only=True)
+        class FrozenWeightUpdater:
+            _model_update_group: dict = field(default_factory=dict)
+
+            def update_weights_from_distributed(
+                self, names, dtypes, shapes, group_name, load_format=None
+            ):
+                calls.append(("update", group_name, load_format))
+                return True, "updated"
+
+            def destroy_weights_update_group(self, group_name):
+                calls.append(("destroy", group_name))
+                self._model_update_group.pop(group_name, None)
+                return True, "destroyed"
+
+            def update_weights_from_tensor(self, named_tensors, load_format=None):
+                return True, "tensor_updated"
+
+        updater = FrozenWeightUpdater()
+
+        def init_group(req):
+            calls.append(("init", req.group_name))
+            updater._model_update_group[req.group_name] = object()
+            return True, "initialized"
+
+        runner = SimpleNamespace(
+            ps=SimpleNamespace(pp_rank=1, tp_rank=0),
+            weight_updater=updater,
+        )
+        worker = SimpleNamespace(
+            model_runner=runner,
+            init_weights_update_group=init_group,
+        )
+        scheduler = SimpleNamespace(tp_worker=worker)
+
+        PPSchedulerBridge(scheduler, SimpleNamespace(pp_size=2)).bind()
+
+        # Non-matching stage stores None sentinel and short-circuits update/destroy.
+        assert worker.init_weights_update_group(
+            SimpleNamespace(group_name="update_weight_group_0")
+        )[0]
+        assert updater._model_update_group["update_weight_group_0"] is None
+        assert runner.weight_updater.update_weights_from_distributed(
+            [], [], [], "update_weight_group_0"
+        )[0]
+        assert runner.weight_updater.destroy_weights_update_group(
+            "update_weight_group_0"
+        )[0]
+        assert "update_weight_group_0" not in updater._model_update_group
+        assert calls == []
+
+        # Matching stage delegates through to the underlying frozen WeightUpdater.
+        assert worker.init_weights_update_group(
+            SimpleNamespace(group_name="update_weight_group_1")
+        )[0]
+        assert runner.weight_updater.update_weights_from_distributed(
+            ["w"], ["bfloat16"], [(1,)], "update_weight_group_1", "flattened_bucket"
+        )[0]
+        assert runner.weight_updater.destroy_weights_update_group(
+            "update_weight_group_1"
+        )[0]
+        assert runner.weight_updater.update_weights_from_tensor([]) == (
+            True,
+            "tensor_updated",
+        )
+        assert calls == [
+            ("init", "update_weight_group_1"),
+            ("update", "update_weight_group_1", "flattened_bucket"),
+            ("destroy", "update_weight_group_1"),
+        ]
+
 
 @pytest.mark.skipif(
     not __import__("areal.utils.pkg_version", fromlist=["is_available"]).is_available(

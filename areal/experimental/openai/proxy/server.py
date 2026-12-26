@@ -7,11 +7,20 @@ import hashlib
 import hmac
 import threading
 import time
-from typing import TYPE_CHECKING, Any
+import uuid
+from typing import TYPE_CHECKING, Any, Literal
 
 from pydantic import BaseModel, Field
 
-from areal.experimental.openai.cache import InteractionCache
+from areal.experimental.openai.cache import ExportValidationError, InteractionCache
+from areal.experimental.openai.finalization import (
+    EpisodeRewardError,
+    ResponseValidationPolicy,
+    finalize_interactions,
+    response_validator_for_policy,
+)
+from areal.utils.errors import ModelExecutionTimeoutError
+from areal.utils.session_request_ids import SessionRequestIds
 
 if TYPE_CHECKING:
     from areal.experimental.openai.types import InteractionWithTokenLogpReward
@@ -62,6 +71,7 @@ class StartSessionRequest(BaseModel):
     processor_cache_group_id: str | None = None
     processor_cache_group_size: int = 1
     metadata: dict[str, Any] | None = None
+    sampling_seed_identity: str | None = None
 
 
 class StartSessionResponse(BaseModel):
@@ -75,6 +85,8 @@ class ProcessorCacheGroupRequest(BaseModel):
     """Request to discard one completed or aborted processor-cache group."""
 
     group_id: str
+    retire_sessions: bool = False
+    discard_sessions: bool = False
 
 
 class FetchSharedTensorsRequest(BaseModel):
@@ -95,6 +107,8 @@ class SetRewardRequest(BaseModel):
 
     interaction_id: str | None = None
     reward: float
+    # Only a workflow's final scalar result identifies the task boundary.
+    final_task_reward: bool = False
 
 
 class ExportTrajectoriesRequest(BaseModel):
@@ -102,12 +116,16 @@ class ExportTrajectoriesRequest(BaseModel):
 
     session_id: str
     discount: float = 1.0
-    style: str = "individual"
+    style: Literal["individual", "concat"] = "individual"
     drop_retry_orphans: bool = False
     supports_shared_tensor_references: bool = False
     is_eval: bool = False
-    # Explicit agent opt-in; applied before serialization when PRM is disabled.
+    # Explicit agent opt-in for episode rewards, applied before PRM scoring.
     episode_reward: float | None = Field(default=None, allow_inf_nan=False)
+    response_validation_policy: ResponseValidationPolicy = "final_response"
+    reset_task_reward: bool = False
+    # Consume a rejected session without finalizing or scoring its rows.
+    discard: bool = False
 
 
 class ExportTrajectoriesResponse(BaseModel):
@@ -115,11 +133,16 @@ class ExportTrajectoriesResponse(BaseModel):
 
     interactions: dict[str, Any]
     tensor_reference_group_id: str | None = None
+    task_reward_reset: bool = False
 
 
 # =============================================================================
 # Session Data
 # =============================================================================
+
+
+class SessionExportStarted(RuntimeError):
+    """An export already owns the session's rewards."""
 
 
 class SessionData:
@@ -135,12 +158,17 @@ class SessionData:
         metadata: dict[str, Any] | None = None,
     ):
         self.session_id = session_id
+        # Public task/session names may be reused after export. Backend CLOSED
+        # tombstones are run-long, so each physical trajectory needs a nonce.
+        self.backend_session_id = uuid.uuid4().hex
+        self.sglang_request_ids = SessionRequestIds()
         self.sampling_seed_identity = sampling_seed_identity or session_id
         self.processor_cache = processor_cache
         self.processor_cache_group_id = processor_cache_group_id
         self.metadata = dict(metadata or {})
 
         self._completed = False
+        self._export_started = False
         self._completions = InteractionCache(
             session_id=session_id,
             prefix_matcher=prefix_matcher,
@@ -155,6 +183,10 @@ class SessionData:
         self.context_overflow_message = ""
         self.system_error = False
         self.system_error_message = ""
+        self.model_execution_timeout = False
+        self._active_model_requests = 0
+        self._concurrent_model_requests = False
+        self._cancelled_model_request = False
         self._next_sampling_request_index = 0
         self._processor_cache_released = False
 
@@ -191,9 +223,13 @@ class SessionData:
             return time.time() - self._last_access_time > timeout_seconds
 
     def finish(self):
-        self._completed = True
-        self._end_time = time.time()
-        self._completed_event.set()
+        with self._lock:
+            if self._completed:
+                return
+            self.completions.freeze_task_interactions()
+            self._completed = True
+            self._end_time = time.time()
+            self._completed_event.set()
 
     def mark_context_overflow(self, message: str) -> None:
         """Mark the session as recoverable after a context-length failure."""
@@ -208,6 +244,39 @@ class SessionData:
             if not self.system_error_message:
                 self.system_error_message = message
 
+    def begin_model_request(self) -> None:
+        """Fence retries after a confirmed model timeout and track ambiguity."""
+        with self._lock:
+            if self.model_execution_timeout:
+                raise ModelExecutionTimeoutError()
+            if self._active_model_requests:
+                self._concurrent_model_requests = True
+            self._active_model_requests += 1
+
+    def end_model_request(self) -> None:
+        with self._lock:
+            self._active_model_requests -= 1
+
+    def mark_model_execution_timeout(self) -> None:
+        with self._lock:
+            self.model_execution_timeout = True
+
+    def mark_model_request_cancelled(self) -> None:
+        """Cancellation does not prove a dispatched backend request terminated."""
+        with self._lock:
+            self._cancelled_model_request = True
+
+    @property
+    def recoverable_model_execution_timeout(self) -> bool:
+        """Concurrent or cancelled requests leave the terminal cause ambiguous."""
+        with self._lock:
+            return (
+                self.model_execution_timeout
+                and not self._concurrent_model_requests
+                and not self._cancelled_model_request
+                and self._active_model_requests == 0
+            )
+
     @property
     def is_completed(self) -> bool:
         """Whether this session has been completed via ``finish()``."""
@@ -216,6 +285,38 @@ class SessionData:
     @property
     def completions(self):
         return self._completions
+
+    def set_reward(
+        self,
+        interaction_id: str | None,
+        reward: float,
+        *,
+        final_task_reward: bool = False,
+    ) -> None:
+        """Serialize external writes with the start of export, including retries."""
+        with self._lock:
+            if self._export_started:
+                raise SessionExportStarted("Session export already started")
+            self._last_access_time = time.time()
+            if interaction_id is None:
+                try:
+                    self.completions.set_last_reward(
+                        reward, final_task_reward=final_task_reward
+                    )
+                except StopIteration as exc:
+                    raise ValueError("No interactions in session") from exc
+                return
+            if final_task_reward:
+                raise ValueError("A final task reward requires interaction_id=null")
+            target = interaction_id
+            if target not in self.completions:
+                target = self.stream_completion_aliases.get(
+                    interaction_id, interaction_id
+                )
+            try:
+                self.completions.set_reward(target, reward)
+            except KeyError as exc:
+                raise ValueError(f"Interaction {interaction_id} not found") from exc
 
     async def wait_for_finish(self, timeout: float | None = None) -> bool:
         loop = asyncio.get_running_loop()
@@ -229,15 +330,54 @@ class SessionData:
         return True
 
     def export_interactions(
-        self, discount: float, style: str, drop_retry_orphans: bool = False
+        self,
+        discount: float,
+        style: str,
+        drop_retry_orphans: bool = False,
+        *,
+        episode_reward: float | None = None,
+        response_validation_policy: ResponseValidationPolicy = "final_response",
+        reset_task_reward: bool = False,
+        discard: bool = False,
     ) -> dict[str, InteractionWithTokenLogpReward]:
-        if len(self.completions) == 0:
+        if response_validation_policy == "artifact_reward" and (
+            episode_reward is None or style != "concat"
+        ):
+            raise EpisodeRewardError(
+                "Artifact reward policy requires a concat episode reward"
+            )
+        if response_validation_policy == "all_leaves" and (
+            episode_reward is None or style != "concat"
+        ):
+            raise EpisodeRewardError(
+                "All-leaves policy requires a concat episode reward"
+            )
+        response_validator = response_validator_for_policy(response_validation_policy)
+        # Group recovery can still submit a score after finish(). Claim the
+        # rewards only at export, before reset and any asynchronous PRM work.
+        with self._lock:
+            if self._export_started:
+                raise SessionExportStarted("Session export already started")
+            self._export_started = True
+        if discard:
             return {}
-        interactions = self.completions.export_interactions(
-            style=style,
-            reward_discount=discount,
-            drop_retry_orphans=drop_retry_orphans,
-        )
+        try:
+            interactions = finalize_interactions(
+                self.completions,
+                style=style,
+                scope_to_task=True,
+                reward_discount=discount,
+                episode_reward=episode_reward,
+                reset_task_reward=reset_task_reward,
+                response_validator=response_validator,
+                validate_all_leaves=response_validation_policy == "all_leaves",
+                drop_retry_orphans=drop_retry_orphans,
+            )
+        except ExportValidationError:
+            # A rejected request can be corrected before scoring starts.
+            with self._lock:
+                self._export_started = False
+            raise
         for interaction in interactions.values():
             # Interaction-specific values override session defaults.
             interaction.metadata = {**self.metadata, **interaction.metadata}
@@ -252,9 +392,19 @@ class SessionData:
 def serialize_interactions(
     interactions: dict[str, InteractionWithTokenLogpReward],
     tensor_store: GroupTensorStore | None = None,
+    *,
+    r3_num_moe_layers: int | None = None,
+    r3_topk: int | None = None,
 ) -> dict[str, Any]:
     """Serialize interactions into a json-compatible format for HTTP transport."""
+    from areal.experimental.openai.types import configure_r3_interactions
     from areal.infra.rpc.serialization import serialize_value
+
+    configure_r3_interactions(
+        interactions,
+        num_moe_layers=r3_num_moe_layers,
+        topk=r3_topk,
+    )
 
     result = {}
     for key, interaction in interactions.items():

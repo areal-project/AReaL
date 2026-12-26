@@ -792,13 +792,12 @@ class LocalScheduler(Scheduler):
                         role, f"Resource allocation failed for worker {idx}", str(e)
                     ) from e
 
-                env = get_env_vars(
-                    ",".join([f"{k}={v}" for k, v in scheduling.env_vars.items()]),
-                )
-                if current_platform.device_control_env_var:
-                    env[current_platform.device_control_env_var] = ",".join(
-                        map(str, gpu_devices)
+                env = get_env_vars(scheduling.env_vars)
+                env.update(
+                    current_platform.get_worker_device_env_vars(
+                        gpu_devices, self.gpu_devices
                     )
+                )
 
                 thread_env = get_thread_env_vars(
                     cpus_per_task=scheduling.cpu,

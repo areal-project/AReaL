@@ -9,6 +9,8 @@ parts:
     chapters:
     - file: tutorial/installation
     - file: tutorial/installation_npu
+    - file: tutorial/installation_rocm
+    - file: tutorial/installation_xpu
     - file: tutorial/quickstart
     - file: tutorial/agentic_rl
     - file: tutorial/online_proxy
@@ -26,10 +28,14 @@ parts:
     - file: best_practices/debugging
     - file: best_practices/handling_oom
     - file: best_practices/perf_profiling
+    - file: best_practices/fsdp_train_step_benchmark
   - caption: Customization
     chapters:
     - file: customization/dataset
+    - file: customization/data_engineering
     - file: customization/agent
+    - file: customization/actor_losses
+    - file: customization/advantage
   - caption: Algorithms
     chapters:
     - file: algorithms/async
@@ -43,6 +49,7 @@ parts:
     chapters:
     - file: reference/checkpointing
     - file: reference/metrics_tracking
+    - file: reference/environment_variables
     - file: reference/moe_visualization
     - file: reference/alloc_mode
     - file: reference/lora
