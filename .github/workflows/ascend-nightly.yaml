@@ -1,6 +1,9 @@
 name: Ascend nightly
 on:
   workflow_dispatch:
+  push:
+    branches: [ci/ascend-nightly-test-feds]
+    paths: [.github/workflows/ascend-nightly-e2e.yml]
 
 jobs:
   trigger:

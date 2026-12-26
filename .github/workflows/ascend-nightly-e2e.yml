@@ -69,7 +69,16 @@ jobs:
           GRPO_MODEL_PATH: ${{ vars.ASCEND_NIGHTLY_GRPO_MODEL }}
           SFT_MODEL_PATH: ${{ vars.ASCEND_NIGHTLY_SFT_MODEL }}
           DATASET_PATH: ${{ vars.ASCEND_NIGHTLY_GEOMETRY3K }}
-        run: bash scripts/ascend_nightly_train.sh ${{ matrix.suite }}
+        run: |
+          # datasets creates lock files even when loading cached splits offline.
+          shared=${HF_DATASETS_CACHE:-${HF_HOME:-${XDG_CACHE_HOME:-$HOME/.cache}/huggingface}/datasets}
+          cache=$(mktemp -d "${RUNNER_TEMP:-/tmp}/geometry3k-XXXXXXXX")
+          trap 'rm -rf -- "$cache"' EXIT
+          if [[ -d "$shared/hiyouga___geometry3k" ]]; then
+            cp -R --no-preserve=mode "$shared/hiyouga___geometry3k" "$cache/"
+          fi
+          export HF_DATASETS_CACHE="$cache"
+          bash scripts/ascend_nightly_train.sh ${{ matrix.suite }}
       - uses: actions/upload-artifact@v7
         with:
           name: ascend-nightly-${{ matrix.suite }}
