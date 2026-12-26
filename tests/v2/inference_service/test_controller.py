@@ -7,7 +7,9 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, call, patch
 
 import httpx
+import numpy as np
 import pytest
+import torch
 
 from areal.api.cli_args import AgentConfig, InferenceEngineConfig
 from areal.utils import stats_tracker
@@ -1067,6 +1069,85 @@ class TestInferenceServiceWorkflow:
                 rewards={"turn-1": -0.25, "turn-2": 1.0},
             ),
         ]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "make_reward",
+        [
+            lambda: np.float32(0.5),
+            lambda: np.float64(0.5),
+            lambda: np.array(0.5),
+            lambda: torch.tensor(0.5),
+        ],
+        ids=["np.float32", "np.float64", "np.ndarray-0d", "torch-0d"],
+    )
+    async def test_offline_mode_accepts_numpy_and_tensor_scalar_rewards(
+        self, make_reward
+    ):
+        class ScalarRewardAgent:
+            async def run(self, data, **kwargs):
+                return make_reward()
+
+        workflow = InferenceServiceWorkflow(
+            controller=MagicMock(),
+            agent=ScalarRewardAgent(),
+            gateway_addr="http://test:8080",
+            admin_api_key="test-key",
+        )
+        workflow._start_session = AsyncMock(
+            return_value=("grp-test-1", [("sess-1", "sess-api-key-1")])
+        )
+        workflow._set_last_reward = AsyncMock(return_value=None)
+        workflow._export_interactions = AsyncMock(
+            return_value={"chatcmpl-1": MagicMock()}
+        )
+
+        with (
+            patch(
+                "areal.v2.inference_service.controller.workflow.workflow_context"
+            ) as context,
+            patch("areal.v2.inference_service.controller.workflow.stats_tracker"),
+        ):
+            context.get_aiohttp_session = AsyncMock(return_value=AsyncMock())
+            context.get.return_value = MagicMock(task_id=42)
+            context.get_httpx_client = AsyncMock(return_value=MagicMock())
+            context.stat_scope.return_value = "rollout"
+
+            result = await workflow.arun_episode(engine=MagicMock(), data={})
+
+        assert result is not None
+        workflow._set_last_reward.assert_awaited_once()
+        reward = workflow._set_last_reward.await_args.args[1]
+        assert type(reward) is float
+        assert reward == 0.5
+
+    @pytest.mark.asyncio
+    async def test_offline_mode_rejects_non_scalar_reward(self):
+        class ListRewardAgent:
+            async def run(self, data, **kwargs):
+                return np.array([0.5, 1.0])
+
+        workflow = InferenceServiceWorkflow(
+            controller=MagicMock(),
+            agent=ListRewardAgent(),
+            gateway_addr="http://test:8080",
+            admin_api_key="test-key",
+        )
+        workflow._start_session = AsyncMock(
+            return_value=("grp-test-1", [("sess-1", "sess-api-key-1")])
+        )
+        workflow._set_last_reward = AsyncMock(return_value=None)
+        workflow._export_interactions = AsyncMock(return_value={})
+
+        with patch(
+            "areal.v2.inference_service.controller.workflow.workflow_context"
+        ) as context:
+            context.get_aiohttp_session = AsyncMock(return_value=AsyncMock())
+            context.get.return_value = MagicMock(task_id=42)
+            context.get_httpx_client = AsyncMock(return_value=MagicMock())
+            await workflow.arun_episode(engine=MagicMock(), data={})
+
+        workflow._set_last_reward.assert_not_awaited()
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("error_type", [RuntimeError, httpx.ConnectError])
