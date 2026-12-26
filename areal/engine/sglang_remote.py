@@ -664,6 +664,11 @@ class SGLangBackend:
         cmd = SGLangConfig.build_cmd_from_args(server_args)
         _env = self.build_server_env(os.environ)
         _env.setdefault("PYTHONFAULTHANDLER", "1")
+        if server_args.get("enable_memory_saver"):
+            # SGLang's /health generates a token by default, which a server with
+            # released memory cannot do. Agent proxies start after the initial
+            # offload and would wait on it until setup_timeout.
+            _env.setdefault("SGLANG_ENABLE_HEALTH_ENDPOINT_GENERATION", "false")
         if awex_transfer_rank_base is not None:
             _env[envs.AWEX_TRANSFER_RANK_BASE.name] = str(awex_transfer_rank_base)
 
