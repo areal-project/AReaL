@@ -3,7 +3,7 @@ set -euo pipefail
 suite=$1
 work=$(mktemp -d "${RUNNER_TEMP:-/tmp}/ascend-nightly-XXXXXXXX")
 trap 'rm -rf -- "$work"' EXIT
-# Keep model and dataset downloads shared while giving SwanLab a private cache.
+# Keep the shared model cache visible when isolating SwanLab's cache.
 export HF_HOME="${HF_HOME:-${XDG_CACHE_HOME:-$HOME/.cache}/huggingface}"
 export XDG_CACHE_HOME="$work/cache"
 mkdir -m 700 "$XDG_CACHE_HOME"
@@ -36,6 +36,7 @@ case "$suite" in
     *) exit 2 ;;
 esac
 source scripts/ascend_ci_inputs.sh
+configure_nightly_cache "$work"
 model=$(resolve_cached_qwen_model "$model_name" "$override")
 export HF_ENDPOINT="${HF_ENDPOINT:-https://hf-mirror.com}"
 export HF_HUB_DISABLE_XET=1
