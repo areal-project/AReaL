@@ -24,6 +24,18 @@ resolve_cached_qwen_model() {
     return 1
 }
 
+configure_nightly_cache() {
+    local work=$1
+    local shared=${HF_DATASETS_CACHE:-$HF_HOME/datasets}
+    # Both datasets and Megatron Bridge create locks even for offline loads.
+    export HF_DATASETS_CACHE="$work/datasets"
+    export MEGATRON_CONFIG_LOCK_DIR="$work/locks"
+    mkdir -p "$HF_DATASETS_CACHE" "$MEGATRON_CONFIG_LOCK_DIR"
+    if [[ -d "$shared/hiyouga___geometry3k" ]]; then
+        cp -R --no-preserve=mode "$shared/hiyouga___geometry3k" "$HF_DATASETS_CACHE/"
+    fi
+}
+
 check_geometry3k_splits() {
     python - "$@" <<'PY'
 import sys
