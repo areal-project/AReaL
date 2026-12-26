@@ -109,6 +109,20 @@ def create_gateway_app(config: GatewayConfig) -> FastAPI:
         data_proxy_addr = await _route(session_key)
         resp = await http_client.post(f"{data_proxy_addr}/session/{session_key}/close")
         resp.raise_for_status()
+        # Drop the Router's affinity entry too, otherwise every closed session
+        # stays in the Router's session map for the lifetime of the service.
+        try:
+            resp = await http_client.post(
+                f"{config.router_addr}/remove_session",
+                json={"session_key": session_key},
+                headers=_auth_headers,
+                timeout=config.router_timeout,
+            )
+            resp.raise_for_status()
+        except httpx.HTTPError as exc:
+            logger.warning(
+                "Failed to remove session %s from router: %s", session_key, exc
+            )
         return {"status": "ok"}
 
     @app.websocket("/ws")
