@@ -853,3 +853,21 @@ def test_get_swe_sft_dataset_worker_rejects_mismatched_cache(tmp_path, monkeypat
             )
     finally:
         writer.join()
+
+
+def test_masked_thinking_invalidates_version_three_cache(tmp_path, monkeypatch):
+    with monkeypatch.context() as old:
+        old.setattr(swe_sft, "_CACHE_SCHEMA_VERSION", 3)
+        old_entry = _write_cache(tmp_path, [[1, 2]])
+    monkeypatch.setenv("RANK", "0")
+    monkeypatch.setenv("WORLD_SIZE", "2")
+    monkeypatch.setattr(
+        swe_sft,
+        "_process_swe_sft",
+        lambda *args, **kw: Dataset.from_dict({"input_ids": [[1]], "loss_mask": [[1]]}),
+    )
+    rows = swe_sft.get_swe_sft_dataset(
+        "unused.jsonl", tokenizer=object(), cache_dir=str(tmp_path), max_length=2
+    )
+    assert _entry_for(tmp_path) != old_entry
+    assert list(rows[0]["input_ids"]) == [1]
