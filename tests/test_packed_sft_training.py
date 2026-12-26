@@ -6,16 +6,24 @@ import pytest
 import torch
 from datasets import Dataset
 
+from areal.api.cli_args import MicroBatchSpec, TrainDatasetConfig
 from areal.dataset.packed_sft import (
+    PackedSFTReader,
     PackIndexDataset,
     packed_sft_microbatches,
     plan_packs,
 )
+from areal.infra.controller.train_controller import _dispatch_tensors, _item_weight
+from areal.infra.rpc.rtensor import RTensor, TensorShardInfo
+from areal.trainer.sft_trainer import _restore_sampler_epoch_for_recovery
 from areal.utils.data import (
     align_mb_list_sequences,
     collate_samples_to_list,
     concat_batch,
+    cycle_dataloader,
 )
+from areal.utils.dataloader import create_dataloader
+from areal.utils.training_metrics import TrainingMetrics
 
 
 @pytest.mark.parametrize("controller", [True, False])
@@ -62,13 +70,123 @@ def test_ordinary_sft_counts_trajectories_with_model_options(
     assert spec.expert_placement_csv == csv.read_text()
     assert broadcast.call_count == int(not controller)
     assert spec.steps_per_epoch == 3 and spec.total_train_steps == 15
-    assert run._packed_dataset is None
+    assert run.train_dataloader.dataset is dataset
     for _ in range(2):
         batches = list(run.train_dataloader)
         assert list(map(len, batches)) == [4, 4, 2]
         assert [int(x["input_ids"][0, 0]) for b in batches for x in b] == list(
             range(10)
         )
+
+
+def test_prepacked_trainer_checks_actual_dp_before_creating_workers(monkeypatch):
+    from areal.trainer import sft_trainer as trainer
+
+    config = Mock(
+        actor=SimpleNamespace(
+            backend="megatron:(attn:d2p4t4c1|ffn:d1p4t1e8)",
+            mb_spec=MicroBatchSpec(max_tokens_per_mb=256),
+        ),
+        train_dataset=SimpleNamespace(batch_size=3, dataset_kwargs={"packing": True}),
+    )
+    monkeypatch.setattr(trainer, "is_single_controller", lambda: True)
+    monkeypatch.setattr(trainer.logging, "setup_file_logging", Mock())
+    monkeypatch.setattr(trainer.StatsLogger, "get_log_path", Mock())
+    monkeypatch.setattr(trainer.seeding, "set_random_seed", Mock())
+    monkeypatch.setattr(
+        trainer, "load_hf_processor_and_tokenizer", lambda _: (None, None)
+    )
+    monkeypatch.setattr(trainer.SFTTrainer, "_init_scheduler", Mock())
+    create_actor = Mock()
+    monkeypatch.setattr(trainer.SFTTrainer, "_create_actor", create_actor)
+    with pytest.raises(ValueError, match=r"batch size \(3\).*DP size \(2\)"):
+        trainer.SFTTrainer(config, [])
+    create_actor.assert_not_called()
+
+
+def test_packed_dispatch_balances_tokens_and_preserves_single_replica_order():
+    # Row 1 deliberately occurs twice. Dispatch must preserve every
+    # occurrence, even when the row IDs happen to match a different pack.
+    items = collate_samples_to_list(
+        [
+            dict(sft_pack_indices=[0], sft_row_lengths=[96]),
+            dict(sft_pack_indices=[1, 2], sft_row_lengths=[6, 10]),
+            dict(sft_pack_indices=[3], sft_row_lengths=[80]),
+            dict(sft_pack_indices=[1, 4], sft_row_lengths=[6, 26]),
+        ]
+    )
+    assert [_item_weight(item) for item in items] == [96, 16, 80, 32]
+    assert _dispatch_tensors(items, 1)[1] == [[1, 3, 0, 2]]
+    shards, indices = _dispatch_tensors(items, 2)
+    assert indices == [[0, 1], [2, 3]]
+    for shard in shards:
+        batch, _ = concat_batch(shard)
+        batch["sft_row_lengths"][~batch["attention_mask"]] = 999
+        assert _item_weight(batch) == 112
+        metrics = TrainingMetrics(lambda n: n * n)
+        with metrics.measure(batch, lambda: None):
+            pass
+        result = metrics.export(dp_group=None, timing_group=None)
+        assert result["train_perf/tokens"] == 112
+        assert result["train_perf/estimated_flops"] == sum(
+            int(n) ** 2 for item in shard for n in item["sft_row_lengths"][0]
+        )
+    with pytest.raises(ValueError, match="divisible by DP"):
+        _dispatch_tensors(items[:3], 2)
+
+
+def test_pack_dispatch_checks_local_lengths_and_never_fetches_remote_tensors():
+    item = dict(
+        sft_pack_indices=torch.tensor([[0, 1]]), attention_mask=torch.tensor([[1, 0]])
+    )
+    with pytest.raises(ValueError, match="sft_row_lengths"):
+        _item_weight(item)
+    item["sft_row_lengths"] = torch.tensor([[96]])
+    with pytest.raises(ValueError, match="same shape"):
+        _item_weight(item)
+    remote = RTensor(
+        shard=TensorShardInfo(shard_id="lengths", node_addr="node:1"),
+        data=torch.empty(1, 2, device="meta"),
+    )
+    item["sft_row_lengths"] = remote
+    assert _item_weight(item) == 1
+    item["attention_mask"] = remote
+    assert _item_weight(item) == 2
+
+
+def test_reader_keeps_images_lazy_and_row_zero_valid(tmp_path, monkeypatch):
+    from areal.dataset import packed_sft
+
+    Dataset.from_dict(
+        dict(input_ids=[[1, 2, 3], [4, 5]], loss_mask=[[0, 1, 1], [0, 1]])
+    ).save_to_disk(str(tmp_path))
+    files = tuple(str(p) for p in tmp_path.glob("*.arrow"))
+    reader = PackedSFTReader(files, alignment=4)
+    load = Mock(return_value={"image_grid_thw": torch.tensor([[1, 2, 2]])})
+    monkeypatch.setattr(packed_sft, "load_pack_vision", load)
+    batch = dict(
+        sft_pack_indices=torch.tensor([[1, 0, 0]]),
+        attention_mask=torch.tensor([[1, 1, 0]]),
+    )
+    batches = reader.microbatches(
+        batch,
+        MicroBatchSpec(max_tokens_per_mb=16),
+        pack_align_to=8,
+        preferred_pack_align_to=None,
+    )
+    source = next(iter(batches))
+    assert source.orig_mb["input_ids"].tolist() == [4, 5, 1, 2, 3]
+    assert source.padded_mb["cu_seqlens"].tolist() == [0, 4, 8]
+    assert "sft_pack_indices" not in source.orig_mb
+    load.assert_not_called()
+    for pixels in (False, True):
+        planner = Mock() if pixels else None
+        item = reader.prepare_vision(source, pixels=pixels, plan_vision=planner)
+        load.assert_called_with(files, [1, 0], pixels=pixels, plan_vision=planner)
+        assert "sft_pack_indices" not in item.padded_mb
+        assert "image_grid_thw" in item.padded_mb
+        assert "image_grid_thw" not in source.padded_mb
+        assert source.padded_mb["sft_pack_indices"] == [1, 0]
 
 
 def test_full_batches_keep_each_row_once(tmp_path):
@@ -164,6 +282,9 @@ def test_fixed_windows_shuffle_packs_not_rows(tmp_path):
     assert ds.packs == [[1], [3], [4], [0], [2], [3]]
     ds.set_epoch(1)
     assert ds.packs[:4] == [[4], [0], [1], [2]]
+    first_plan = ds.packs
+    ds.set_epoch(1)
+    assert ds.packs is first_plan
     ds.set_epoch(8)
     resumed = ds.packs
     ds.set_epoch(0)
@@ -201,6 +322,79 @@ def test_implicit_epoch_size_matches_explicit_across_wraparound(tmp_path):
         assert implicit.packs == explicit.packs
     with pytest.raises(ValueError, match="positive"):
         PackIndexDataset(str(tmp_path), 8, 4, 3, batches_per_epoch=0, **opts)
+
+
+@pytest.mark.parametrize("fixed_budget", [None, 8])
+@pytest.mark.parametrize("checkpoint_step", [1, 2, 3, 4])
+def test_packed_loader_recovery_replays_dp_shards(
+    tmp_path, fixed_budget, checkpoint_step
+):
+    # Seven single-row packs cross a pass boundary in a two-step epoch.
+    rows = [[i] * n for i, n in enumerate([5, 6, 7, 8, 6, 7, 8])]
+    Dataset.from_dict(dict(input_ids=rows)).save_to_disk(str(tmp_path))
+
+    def make_loader():
+        index = PackIndexDataset(
+            str(tmp_path),
+            8,
+            4,
+            4,
+            window_size=4,
+            batches_per_epoch=2,
+            fixed_pack_token_budget=fixed_budget,
+            seed=12345,
+        )
+        config = TrainDatasetConfig(
+            batch_size=4, shuffle=False, num_workers=0, drop_last=False
+        )
+        return create_dataloader(
+            index, 0, 1, config, collate_fn=collate_samples_to_list
+        )
+
+    def dispatch(batch):
+        rows = [item["sft_pack_indices"].flatten().tolist() for item in batch]
+        return rows, _dispatch_tensors(batch, 2)[1]
+
+    loader = make_loader()
+    stream = cycle_dataloader(loader)
+    prefix = [dispatch(next(stream)) for _ in range(checkpoint_step)]
+    state = loader.state_dict()
+    epoch = loader.sampler.epoch
+    expected = [dispatch(next(stream)) for _ in range(6 - checkpoint_step)]
+    # Guard against replaying epoch zero on both sides.
+    all_steps = prefix + expected
+    assert all_steps[:2] != all_steps[2:4]
+
+    restored = make_loader()
+    restored.load_state_dict(state)
+    _restore_sampler_epoch_for_recovery(
+        restored, SimpleNamespace(last_step_info=SimpleNamespace(epoch=epoch))
+    )
+    resumed = cycle_dataloader(restored)
+    assert [dispatch(next(resumed)) for _ in expected] == expected
+
+
+def test_packed_spmd_samplers_keep_strided_shards_across_epochs(tmp_path):
+    Dataset.from_dict(dict(input_ids=[[i] * 5 for i in range(7)])).save_to_disk(
+        str(tmp_path)
+    )
+    config = TrainDatasetConfig(batch_size=4, shuffle=False, num_workers=0)
+    options = dict(window_size=4, fixed_pack_token_budget=8, seed=12345)
+    reference = PackIndexDataset(str(tmp_path), 8, 4, 4, **options)
+    for rank in range(2):
+        local = PackIndexDataset(str(tmp_path), 8, 4, 4, **options)
+        loader = create_dataloader(
+            local, rank, 2, config, collate_fn=collate_samples_to_list
+        )
+        stream = cycle_dataloader(loader)
+        for epoch in range(3):
+            reference.set_epoch(epoch)
+            rows = [
+                item["sft_pack_indices"].flatten().tolist()
+                for _ in range(len(loader))
+                for item in next(stream)
+            ]
+            assert rows == reference.packs[rank::2]
 
 
 def test_preferred_fp8_alignment_respects_short_packs_and_budget(tmp_path):

@@ -28,6 +28,52 @@ logger = logging.getLogger("DataUtils")
 TRANSPORT_DUMMY_KEY = "_transport_dummy"
 
 
+def is_prepacked_batch(batch: dict[str, Any]) -> bool:
+    """Each item is one preplanned microbatch of row references."""
+    return "sft_pack_indices" in batch
+
+
+def packed_row_lengths(batch: dict[str, Any]) -> torch.Tensor | None:
+    """Return real sequence lengths for an indexed batch, excluding empty slots.
+
+    The index mask is over rows, so summing it counts trajectories. Keep the
+    individual lengths for FLOP estimates and sum them for DP assignment.
+    """
+    lengths = batch.get("sft_row_lengths")
+    if lengths is None:
+        if is_prepacked_batch(batch):
+            raise ValueError(
+                "Prepacked batches require sft_row_lengths for token counts"
+            )
+        return None
+    if not isinstance(lengths, torch.Tensor):
+        # A controller may only have a remote reference. Partitioning must
+        # never fetch the remote payload to read its length values.
+        from areal.infra.rpc.rtensor import RTensor
+
+        if isinstance(lengths, RTensor):
+            return None
+        raise TypeError("sft_row_lengths must be a tensor")
+    mask = batch["attention_mask"]
+    indices = batch.get("sft_pack_indices")
+    if lengths.shape != mask.shape or (
+        indices is not None and indices.shape != mask.shape
+    ):
+        raise ValueError(
+            "Packed row indices, lengths and mask must have the same shape"
+        )
+    return lengths[mask.bool()]
+
+
+def validate_pack_count(count: int, dp_size: int) -> None:
+    """One pack is one pipeline microbatch. All replicas must run equally often."""
+    if count % dp_size:
+        raise ValueError(
+            f"Prepacked batch size ({count}) must be divisible by DP size ({dp_size}) "
+            "so all replicas execute the same number of microbatches"
+        )
+
+
 def get_batch_size(data: dict[str, Any]) -> int:
     if not data:
         return 0

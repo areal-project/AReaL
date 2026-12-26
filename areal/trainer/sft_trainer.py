@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import math
 import os
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -35,6 +34,7 @@ from areal.utils.data import (
     collate_samples_to_list,
     cycle_dataloader,
     tensor_container_to,
+    validate_pack_count,
 )
 from areal.utils.dataloader import create_dataloader
 from areal.utils.environ import envs, is_single_controller
@@ -48,6 +48,7 @@ from areal.utils.stats_logger import StatsLogger
 if TYPE_CHECKING:
     from datasets import Dataset
 
+    from areal.dataset.packed_sft import PackIndexDataset
     from areal.engine import FSDPLMEngine, MegatronLMEngine
     from areal.experimental.engine.archon_engine import ArchonLMEngine
     from areal.trainer.sft.lm_engine import LMController
@@ -83,6 +84,52 @@ def _restore_sampler_epoch_for_recovery(
         dataloader.sampler.set_epoch(recover_info.last_step_info.epoch)
 
 
+def _prepare_train_dataset(
+    dataset: Dataset, config: SFTConfig, allocation: ModelAllocation
+) -> tuple[Dataset | PackIndexDataset, tuple[str, ...]]:
+    """Choose the batch unit before creating workers or a distributed sampler."""
+    data = config.train_dataset
+    options = data.dataset_kwargs or {}
+    window = options.get("pack_window_size")
+    steps = options.get("pack_batches_per_epoch")
+    fixed_budget = options.get("fixed_pack_token_budget")
+    if (
+        not options.get("packing")
+        and window is None
+        and steps is None
+        and fixed_budget is None
+    ):
+        return dataset, ()
+
+    from areal.dataset.packed_sft import (
+        PackIndexDataset,
+        pack_alignment,
+        shared_arrow_files,
+    )
+
+    budget = config.actor.mb_spec.max_tokens_per_mb
+    if allocation.backend != "megatron" or not budget:
+        raise ValueError("Packed SFT requires Megatron and max_tokens_per_mb")
+    if window is not None and (data.shuffle or data.num_workers):
+        raise ValueError("Windowed packing requires shuffle=false and num_workers=0")
+    # Single controllers load a global batch with sampler world size one.
+    # Validate against attention DP before launching workers.
+    parallel = allocation.parallel
+    validate_pack_count(data.batch_size, parallel.dp_size)
+    files = shared_arrow_files(dataset)
+    index = PackIndexDataset(
+        files,
+        budget,
+        pack_alignment(parallel.tp_size, parallel.cp_size),
+        data.batch_size,
+        window_size=window,
+        batches_per_epoch=steps,
+        fixed_pack_token_budget=fixed_budget,
+        seed=config.seed,
+    )
+    return index, files
+
+
 class SFTTrainer:
     def __init__(
         self,
@@ -109,47 +156,10 @@ class SFTTrainer:
 
         self.actor_alloc = ModelAllocation.from_str(config.actor.backend, name="actor")
 
+        train_dataset, packed_files = _prepare_train_dataset(
+            train_dataset, config, self.actor_alloc
+        )
         options = config.train_dataset.dataset_kwargs or {}
-        packed_files = ()
-        self._packed_dataset = None
-        if options.get("packing") or any(
-            options.get(k) is not None
-            for k in (
-                "pack_window_size",
-                "pack_batches_per_epoch",
-                "fixed_pack_token_budget",
-            )
-        ):
-            from areal.dataset.packed_sft import PackIndexDataset, shared_arrow_files
-
-            parallel = self.actor_alloc.parallel
-            if (
-                self.actor_alloc.backend != "megatron"
-                or not config.actor.mb_spec.max_tokens_per_mb
-            ):
-                raise ValueError("Packed SFT requires Megatron and max_tokens_per_mb")
-            packed_files = shared_arrow_files(train_dataset)
-            window_size = options.get("pack_window_size")
-            if window_size is not None and (
-                config.train_dataset.shuffle or config.train_dataset.num_workers
-            ):
-                raise ValueError(
-                    "Windowed packing requires shuffle=false and num_workers=0"
-                )
-            train_dataset = PackIndexDataset(
-                packed_files,
-                config.actor.mb_spec.max_tokens_per_mb,
-                math.lcm(
-                    2 * parallel.context_parallel_size * parallel.tensor_parallel_size,
-                    16,
-                ),
-                config.train_dataset.batch_size,
-                window_size=window_size,
-                batches_per_epoch=options.get("pack_batches_per_epoch"),
-                fixed_pack_token_budget=options.get("fixed_pack_token_budget"),
-                seed=config.seed,
-            )
-            self._packed_dataset = train_dataset
         supervised_lm_head = options.get("supervised_lm_head", False)
         if not isinstance(supervised_lm_head, bool):
             raise ValueError("supervised_lm_head must be a boolean")
@@ -279,8 +289,6 @@ class SFTTrainer:
                 break
             epoch = global_step // steps_per_epoch
             step = global_step % steps_per_epoch
-            if self._packed_dataset is not None:
-                self._packed_dataset.set_epoch(epoch)
 
             with (
                 stats_tracker.record_timing("load_bcast"),

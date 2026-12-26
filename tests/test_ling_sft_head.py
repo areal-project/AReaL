@@ -58,7 +58,7 @@ def test_packed_sft_scalar_unpad_preserves_loss_and_vocab_stats(
     engine._ensure_ready = lambda: None
     engine._r3_enabled = False
     engine._r3_pending_routed_experts = engine._r3_pending_valid = None
-    engine._packed_sft_files = ()
+    engine._pack_reader = packed_sft.PackedSFTReader((), alignment=4)
     engine._packed_sft_adapter = LingPackedSFT() if ling else PackedSFTAdapter()
     engine.tf_config = SimpleNamespace(num_moe_experts=8)
     engine.config = SimpleNamespace(

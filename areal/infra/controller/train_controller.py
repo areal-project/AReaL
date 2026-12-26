@@ -2,6 +2,7 @@
 
 import asyncio
 import math
+from collections.abc import Sequence
 from threading import Lock
 from typing import Any
 
@@ -25,7 +26,12 @@ from areal.api.cli_args import PerfTracerConfig, TrainEngineConfig
 from areal.infra.rpc.rtensor import RTensor, RTensorDrainReceipt
 from areal.infra.utils.concurrent import run_async_task
 from areal.utils import logging, stats_tracker
-from areal.utils.data import make_dummy_eval_item
+from areal.utils.data import (
+    is_prepacked_batch,
+    make_dummy_eval_item,
+    packed_row_lengths,
+    validate_pack_count,
+)
 from areal.utils.network import find_free_ports
 from areal.utils.seqpack import balanced_greedy_partition
 
@@ -62,9 +68,12 @@ def _is_tensor_like(obj: Any) -> bool:
     )
 
 
-def _item_weight(d: dict[str, Any]) -> int:
+def _item_weight(d: dict[str, Any], *, balance_tokens: bool = True) -> int:
     attn_mask = d.get("attention_mask")
     if isinstance(attn_mask, torch.Tensor):
+        lengths = packed_row_lengths(d) if balance_tokens else None
+        if lengths is not None:
+            return int(lengths.sum().item())
         return int(attn_mask.sum().item())
     if isinstance(attn_mask, RTensor):
         return attn_mask.data.numel()
@@ -96,13 +105,17 @@ def _dispatch_tensors(
             f"item count ({n}) must be divisible by group_size ({group_size})"
         )
 
-    token_weights = [_item_weight(d) for d in item_list]
     n_groups = n // group_size
     if n_groups < dp_size:
         raise ValueError(
             f"item group count ({n_groups}) must be at least dp_size ({dp_size})"
         )
 
+    if is_prepacked_batch(item_list[0]):
+        validate_pack_count(n_groups, dp_size)
+    # The partitioner sorts even a single replica. Keep its historical
+    # row-count order for DP1 so that checkpoint replay stays deterministic.
+    token_weights = [_item_weight(d, balance_tokens=dp_size > 1) for d in item_list]
     group_weights = [
         sum(token_weights[g * group_size + k] for k in range(group_size))
         for g in range(n_groups)
@@ -130,6 +143,32 @@ def _dispatch_tensors(
     return splits, group_indices
 
 
+def partition_tensor_inputs(
+    args: Sequence[Any],
+    kwargs: dict[str, Any],
+    *,
+    dp_size: int,
+    group_size: int,
+) -> tuple[list[list[Any]], dict[str, list[Any]], list[list[int]]]:
+    """Apply one DP assignment to all aligned arguments in a training request."""
+    group_indices: list[list[int]] | None = None
+
+    def split(item: Any) -> list[Any]:
+        nonlocal group_indices
+        if not _is_tensor_like(item):
+            return [item] * dp_size
+        if group_indices is None:
+            shards, group_indices = _dispatch_tensors(item, dp_size, group_size)
+            return shards
+        return [[item[i] for i in indices] for indices in group_indices]
+
+    dp_args = [split(arg) for arg in args]
+    dp_kwargs = {k: split(v) for k, v in kwargs.items()}
+    if group_indices is None:
+        raise RuntimeError("No tensor-like argument found during partitioning")
+    return dp_args, dp_kwargs, group_indices
+
+
 def _pad_eval_batch(
     args: tuple[Any, ...],
     dp_size: int,
@@ -141,11 +180,11 @@ def _pad_eval_batch(
 ) -> tuple[Any, ...]:
     """Pad the first tensor-like arg evenly across all DP replicas.
 
-    Evaluation padding gives each DP rank at least one complete group;
-    training dispatch instead permits ragged shards and delegates execution
-    padding to engines. ``min_items_per_dp`` can reserve enough inputs for
-    pipeline microbatches. Active dummies contain one attended token to keep
-    pipeline forwards valid; their outputs must be discarded by the caller.
+    Evaluation padding gives each DP rank at least one complete group.
+    Training dispatch permits ragged shards for dynamically batched inputs
+    and delegates execution padding to engines. ``min_items_per_dp`` reserves
+    inputs for pipeline microbatches. Active dummies contain one attended
+    token to keep pipeline forwards valid. Discard their outputs at the caller.
     """
     if min_items_per_dp < 1:
         raise ValueError("min_items_per_dp must be positive")
@@ -570,31 +609,13 @@ class TrainController:
         """
         group_size = kwargs.pop("group_size", 1)
         if _is_tensor_like(args) or _is_tensor_like(kwargs):
-            return self._partition_inputs(group_size, *args, **kwargs)
+            return partition_tensor_inputs(
+                args,
+                kwargs,
+                dp_size=self.parallel_strategy.dp_size,
+                group_size=group_size,
+            )
         return self._replicate_inputs(*args, **kwargs)
-
-    def _partition_inputs(
-        self, group_size: int, /, *args, **kwargs
-    ) -> tuple[list[list[Any]], dict[str, list[Any]], list[list[int]]]:
-        """Partition tensor args across DP groups; replicate others."""
-        dp_size = self.parallel_strategy.dp_size
-        group_indices: list[list[int]] | None = None
-
-        def _split(item: Any) -> list[Any]:
-            nonlocal group_indices
-            if _is_tensor_like(item):
-                if group_indices is None:
-                    splits, group_indices = _dispatch_tensors(
-                        item, dp_size, group_size=group_size
-                    )
-                    return splits
-                return [[item[i] for i in idxs] for idxs in group_indices]
-            return [item] * dp_size
-
-        dp_args = [_split(a) for a in args]
-        dp_kwargs = {k: _split(v) for k, v in kwargs.items()}
-        assert group_indices is not None
-        return dp_args, dp_kwargs, group_indices
 
     def _replicate_inputs(
         self, *args, **kwargs

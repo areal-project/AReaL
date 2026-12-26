@@ -9,7 +9,7 @@ from areal.engine.core import stage_batch_for_engine
 from areal.infra import TrainController
 from areal.infra.rpc.serialization import serialize_value
 from areal.utils import stats_tracker
-from areal.utils.data import batched_call
+from areal.utils.data import batched_call, is_prepacked_batch
 from areal.utils.perf_tracer import trace_perf
 from areal.v2.training_service.controller.controller import (
     GatewayTrainController,
@@ -36,7 +36,7 @@ class LMEngine:
 
     def _train_lm(self, data: dict[str, Any]) -> None:
         self.engine.train()
-        if "sft_pack_indices" not in data:
+        if not is_prepacked_batch(data):
             _align_loss_mask(data)
         stage_batch_for_engine(data, self.engine)
         stats = self.engine.train_batch(

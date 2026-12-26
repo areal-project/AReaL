@@ -193,6 +193,7 @@ from areal.utils.data import (
     broadcast_tensor,
     concat_batch,
     has_multi_modal_tensors,
+    is_prepacked_batch,
     pack_tensor_dict,
     split_batch,
     split_padded_tensor_dict_into_mb_list,
@@ -226,6 +227,7 @@ if TYPE_CHECKING:
         PPOActorConfig,
         PPOCriticConfig,
     )
+    from areal.dataset.packed_sft import PackedSFTReader
     from areal.engine.awex.adapters.megatron_adapter import AwexMegatronAdapter
     from areal.engine.megatron_utils.weight_residency import MegatronWeightResidency
 
@@ -434,6 +436,7 @@ class MegatronEngine(TrainEngine):
         self.lr_scheduler = None
         self.bridge = None
         self._packed_sft_adapter: PackedSFTAdapter | None = None
+        self._pack_reader: PackedSFTReader | None = None
         self.process_group_initialized = False
         self._initialized = False
         self._has_finalized_model_grads = False
@@ -586,7 +589,7 @@ class MegatronEngine(TrainEngine):
         )
 
     def initialize(self, addr: str | None, ft_spec: FinetuneSpec, *args, **kwargs):
-        self._packed_sft_files = tuple(ft_spec.packed_sft_files)
+        packed_files = tuple(ft_spec.packed_sft_files)
         try:
             self.seed = get_seed()
         except ValueError:
@@ -656,6 +659,19 @@ class MegatronEngine(TrainEngine):
             self.use_model_packed_seq = (
                 self.sequence_packing_mode == SequencePackingMode.MODEL_THD
             )
+            if packed_files:
+                from areal.dataset.packed_sft import PackedSFTReader, pack_alignment
+
+                if not self.use_model_packed_seq or self.config.pad_to_maximum:
+                    raise ValueError(
+                        "Packed SFT requires model-owned THD without pad_to_maximum"
+                    )
+                self._pack_reader = PackedSFTReader(
+                    packed_files,
+                    pack_alignment(
+                        self.parallel_strategy.tp_size, self.parallel_strategy.cp_size
+                    ),
+                )
             self._packed_sft_adapter, self.mcore_config = configure_packed_sft(
                 self.bridge,
                 ft_spec,
@@ -837,7 +853,7 @@ class MegatronEngine(TrainEngine):
         model_config = get_model_config(primary_model)
         if self._packed_sft_adapter is not None:
             self._packed_sft_adapter.on_model_built(
-                primary_model, self._packed_sft_files, self.mcore_config
+                primary_model, packed_files, self.mcore_config
             )
 
         # NOTE: It is recommended to set this option to True for RL training on MoE models for stability.
@@ -2057,22 +2073,15 @@ class MegatronEngine(TrainEngine):
             source_mb: MicroBatchItem = next(batch_iter)
             adapter = getattr(self, "_packed_sft_adapter", None)
             forward_plan = None
-            if "sft_pack_indices" in source_mb.padded_mb:
-                from areal.dataset.packed_sft import load_pack_vision
-
-                padded = dict(source_mb.padded_mb)
-                data_rows = padded.pop("sft_pack_indices")
-                padded.update(
-                    load_pack_vision(
-                        self._packed_sft_files,
-                        data_rows,
-                        pixels=mpu.is_pipeline_first_stage(),
-                        plan_vision=adapter.plan_images(padded)
-                        if adapter is not None
-                        else None,
-                    )
+            if is_prepacked_batch(source_mb.padded_mb):
+                assert self._pack_reader is not None
+                source_mb = self._pack_reader.prepare_vision(
+                    source_mb,
+                    pixels=mpu.is_pipeline_first_stage(),
+                    plan_vision=adapter.plan_images(source_mb.padded_mb)
+                    if adapter is not None
+                    else None,
                 )
-                source_mb = source_mb._replace(padded_mb=padded)
             elif (
                 self.is_vision_model
                 and not self.enable_tree_training
@@ -4109,38 +4118,15 @@ class MegatronEngine(TrainEngine):
             and self.tf_config.sequence_parallel
         ):
             preferred_pack_align_to = adapter.preferred_fp8_rows_per_shard * shards
-        if "sft_pack_indices" in input_:
-            from areal.dataset.packed_sft import packed_sft_microbatches
-
-            if (
-                self.sequence_packing_mode != SequencePackingMode.MODEL_THD
-                or self.config.pad_to_maximum
-            ):
-                raise ValueError(
-                    "Packed SFT requires model-owned THD without pad_to_maximum"
-                )
-            alignment = math.lcm(16, 2 * shards)
-            batches, groups = packed_sft_microbatches(
+        if is_prepacked_batch(input_):
+            if self._pack_reader is None:
+                raise ValueError("Prepacked training requires a configured pack reader")
+            batches = self._pack_reader.microbatches(
                 input_,
-                self._packed_sft_files,
                 self.config.mb_spec,
-                alignment,
-            )
-            pack_alignment = 16 * shards if blockwise else alignment
-            if self.config.mb_spec.max_tokens_per_mb % pack_alignment:
-                raise ValueError(
-                    f"Packed SFT token budget must be divisible by {pack_alignment}"
-                )
-            batches = prepare_microbatches_for_sequence_layout(
-                batches,
-                self.sequence_packing_mode,
-                False,
-                alignment,
-                pack_align_to=pack_alignment,
+                pack_align_to=16 * shards if blockwise else None,
                 preferred_pack_align_to=preferred_pack_align_to,
             )
-            for batch, rows in zip(batches.padded_mbs, groups, strict=True):
-                batch["sft_pack_indices"] = rows
             if adapter is not None:
                 adapter.prepare_padding(batches, self.tf_config.sequence_parallel)
             return batches

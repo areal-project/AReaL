@@ -4,6 +4,8 @@
 import bisect
 import heapq
 import math
+from collections.abc import Callable
+from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
 
@@ -12,7 +14,8 @@ import pyarrow.compute as pc
 import torch
 from datasets import Dataset, concatenate_datasets, load_from_disk
 
-from areal.utils.data import MicroBatchList
+from areal.api.cli_args import MicroBatchSpec
+from areal.utils.data import MicroBatchItem, MicroBatchList, align_mb_list_sequences
 
 
 def plan_packs(lengths, budget, alignment, batch_size):
@@ -135,24 +138,22 @@ def windowed_packs(lengths, budget, alignment, window_size, seed):
         epoch += 1
 
 
-class PackIndexDataset:
-    """Only row IDs cross the controller boundary, never a step of image tensors."""
+class PackSchedule:
+    """Plan row membership and replay epochs from lengths alone."""
 
     def __init__(
         self,
-        path,
-        budget,
-        alignment,
-        batch_size,
+        lengths: list[int],
+        budget: int,
+        alignment: int,
+        batch_size: int,
         *,
-        window_size=None,
-        batches_per_epoch=None,
-        fixed_pack_token_budget=None,
-        seed=0,
-    ):
-        ds = _open_split(path)
-        lengths = pc.list_value_length(ds.data.column("input_ids")).to_pylist()
-        self.lengths = lengths
+        window_size: int | None = None,
+        batches_per_epoch: int | None = None,
+        fixed_pack_token_budget: int | None = None,
+        seed: int = 0,
+    ) -> None:
+        self._epoch = -1
         self._stream = None
         self._fixed = None
         if (
@@ -188,14 +189,15 @@ class PackIndexDataset:
                 first_pass = _fixed_packs(aligned, window_size, seed, budget, 1, budget)
                 batches_per_epoch = math.ceil(len(first_pass) / batch_size)
         self._count = batch_size * batches_per_epoch
-        self._epoch = -1
         self.set_epoch(0)
 
-    def set_epoch(self, epoch):
+    def set_epoch(self, epoch: int) -> None:
         """Reconstruct the same stream on resume, including incomplete windows."""
+        if epoch < 0:
+            raise ValueError("Epoch must be nonnegative")
+        if epoch == self._epoch:
+            return
         if self._fixed is not None:
-            if epoch < 0:
-                raise ValueError("Epoch must be nonnegative")
             start = epoch * self._count
             self.packs = []
             for offset in range(start, start + self._count):
@@ -204,11 +206,10 @@ class PackIndexDataset:
                 if cycle:
                     idx = _permuted_index(idx, len(self._fixed), self._seed + cycle)
                 self.packs.append(self._fixed[idx])
+            self._epoch = epoch
             return
-        if self._stream is None or self._epoch == epoch:
+        if self._stream is None:
             return
-        if epoch < 0:
-            raise ValueError("Epoch must be nonnegative")
         if self._epoch < 0 or epoch < self._epoch:
             self._iterator = windowed_packs(*self._stream)
             self._epoch = -1
@@ -216,16 +217,57 @@ class PackIndexDataset:
             self.packs = [next(self._iterator) for _ in range(self._count)]
             self._epoch += 1
 
-    def __len__(self):
+
+class PackIndexDataset:
+    """Only row IDs cross the controller boundary, never a step of image tensors."""
+
+    def __init__(
+        self,
+        path: str | Path | tuple[str, ...],
+        budget: int,
+        alignment: int,
+        batch_size: int,
+        *,
+        window_size: int | None = None,
+        batches_per_epoch: int | None = None,
+        fixed_pack_token_budget: int | None = None,
+        seed: int = 0,
+    ) -> None:
+        ds = _open_split(path)
+        lengths = pc.list_value_length(ds.data.column("input_ids")).to_pylist()
+        self.lengths = lengths
+        self._schedule = PackSchedule(
+            lengths,
+            budget,
+            alignment,
+            batch_size,
+            window_size=window_size,
+            batches_per_epoch=batches_per_epoch,
+            fixed_pack_token_budget=fixed_pack_token_budget,
+            seed=seed,
+        )
+
+    @property
+    def packs(self) -> list[list[int]]:
+        return self._schedule.packs
+
+    def set_epoch(self, epoch: int) -> None:
+        self._schedule.set_epoch(epoch)
+
+    def __len__(self) -> int:
         return len(self.packs)
 
-    def __getitem__(self, index):
+    def __getitem__(self, index: int) -> dict[str, torch.Tensor]:
+        rows = self.packs[index]
         return {
-            "sft_row_lengths": torch.tensor(
-                [self.lengths[i] for i in self.packs[index]]
-            ),
-            "sft_pack_indices": torch.tensor(self.packs[index], dtype=torch.long),
+            "sft_row_lengths": torch.tensor([self.lengths[i] for i in rows]),
+            "sft_pack_indices": torch.tensor(rows, dtype=torch.long),
         }
+
+
+def pack_alignment(tp: int, cp: int) -> int:
+    """Use the same per-row alignment when planning and reading a pack."""
+    return math.lcm(16, 2 * tp * cp)
 
 
 def packed_sft_microbatches(data, path, mb_spec, alignment):
@@ -328,3 +370,54 @@ def load_pack_vision(path, rows, *, pixels, plan_vision=None):
     else:
         result["pixel_values"] = torch.cat(values) if len(values) > 1 else values[0]
     return result
+
+
+@dataclass(frozen=True)
+class PackedSFTReader:
+    """Read indexed training batches in two stages on each worker.
+
+    Load token rows before loss normalization. Keep only their row IDs on
+    the forward side until the pipeline consumes each aligned microbatch.
+    """
+
+    files: tuple[str, ...]
+    alignment: int
+
+    def microbatches(
+        self,
+        batch: dict[str, torch.Tensor],
+        spec: MicroBatchSpec,
+        *,
+        pack_align_to: int | None,
+        preferred_pack_align_to: int | None,
+    ) -> MicroBatchList:
+        required = pack_align_to or self.alignment
+        if not spec.max_tokens_per_mb or spec.max_tokens_per_mb % required:
+            raise ValueError(f"Packed SFT token budget must be divisible by {required}")
+        batches, groups = packed_sft_microbatches(
+            batch, self.files, spec, self.alignment
+        )
+        align_mb_list_sequences(
+            batches,
+            seq_align_to=self.alignment,
+            pack_align_to=required,
+            preferred_pack_align_to=preferred_pack_align_to,
+        )
+        for item, rows in zip(batches, groups, strict=True):
+            item.padded_mb["sft_pack_indices"] = rows
+        return batches
+
+    def prepare_vision(
+        self,
+        source: MicroBatchItem,
+        *,
+        pixels: bool,
+        plan_vision: Callable | None,
+    ) -> MicroBatchItem:
+        """Materialize this forward's vision inputs without mutating the source."""
+        padded = dict(source.padded_mb)
+        rows = padded.pop("sft_pack_indices")
+        padded.update(
+            load_pack_vision(self.files, rows, pixels=pixels, plan_vision=plan_vision)
+        )
+        return source._replace(padded_mb=padded)

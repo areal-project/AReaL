@@ -185,6 +185,12 @@ is the number of packs divided by batch size, rounded up. The next shuffled pass
 the final batch. Set `pack_batches_per_epoch` to override the step count. For global
 packing, use only `packing: true` as the packing option.
 
+For prepacked training, the global batch size must be divisible by the attention DP
+size. Each pack runs as one microbatch. With multiple replicas, the single controller
+assigns equal numbers of whole packs to replicas and balances their input token counts,
+including prompts and excluding padding. With one replica it preserves the original
+ordering by row count. SPMD keeps its distributed sampler.
+
 ### Batching by trajectory
 
 To count original conversations in the global batch, remove `packing`,

@@ -2,7 +2,7 @@
 
 """Partitioned HTTP dispatcher for one 5D-parallel worker group.
 
-Replicates the dispatch semantics of
+Shares tensor partitioning with
 :class:`~areal.infra.controller.train_controller.TrainController`:
 
 - Detect tensor vs scalar inputs.
@@ -15,7 +15,8 @@ Replicates the dispatch semantics of
   trajectory order.
 - Pad eval-route batches (``pad_eval_batch=True``) to a multiple of
   ``dp_size * group_size`` (eval-padding behaviour from PR 1109); training
-  routes dispatch ragged shards whose cardinalities differ by at most one.
+  routes allow shard sizes to differ by one except for preplanned microbatches,
+  which require an equal count on every replica.
 
 Usage::
 
@@ -36,10 +37,10 @@ import aiohttp
 import orjson
 
 from areal.infra.controller.train_controller import (
-    _dispatch_tensors,
     _is_tensor_like,
     _merge_tensors,
     _pad_eval_batch,
+    partition_tensor_inputs,
 )
 from areal.infra.rpc.serialization import deserialize_value, serialize_value
 from areal.utils import logging
@@ -252,7 +253,7 @@ class DispatchRequest:
         return orjson.dumps({"status": "success", "result": serialize_value(merged)})
 
     # ------------------------------------------------------------------
-    # Partitioning (mirrors TrainController._partition_inputs)
+    # Partitioning
     # ------------------------------------------------------------------
 
     def _partition_inputs(
@@ -261,30 +262,12 @@ class DispatchRequest:
         kwargs: dict[str, Any],
         group_size: int,
     ) -> tuple[list[list[Any]], dict[str, list[Any]], list[list[int]]]:
-        dp_size = self._dispatcher._topology.dp_size
-        group_indices: list[list[int]] | None = None
-
-        def _split(item: Any) -> list[Any]:
-            nonlocal group_indices
-            if _is_tensor_like(item):
-                if group_indices is None:
-                    splits, group_indices = _dispatch_tensors(
-                        item, dp_size, group_size=group_size
-                    )
-                    return splits
-                return [[item[i] for i in idxs] for idxs in group_indices]
-            return [item] * dp_size
-
-        dp_args = [_split(a) for a in args]
-        dp_kwargs = {k: _split(v) for k, v in kwargs.items()}
-
-        if group_indices is None:
-            raise RuntimeError(
-                "dispatch_compute called with tensor detection but no "
-                "tensor-like arg was found during partitioning"
-            )
-
-        return dp_args, dp_kwargs, group_indices
+        return partition_tensor_inputs(
+            args,
+            kwargs,
+            dp_size=self._dispatcher._topology.dp_size,
+            group_size=group_size,
+        )
 
     # ------------------------------------------------------------------
     # Fan-out to workers (DP heads get partition, others get empty)
