@@ -120,6 +120,7 @@ from areal.engine.megatron_utils.pipeline_parallel import (
 )
 from areal.engine.megatron_utils.transport import (
     nonempty_microbatch_target,
+    validate_interleaved_schedule,
     validate_transport_padding,
 )
 from areal.engine.r3.asserts import r3_error
@@ -175,7 +176,9 @@ from areal.models.tree_attn.module import (
 )
 from areal.models.tree_attn.tree import build_packed_tree_batch
 from areal.utils import logging, name_resolve, names, perf_tracer, stats_tracker
-from areal.utils.constants import DIST_GROUP_DEFAULT_TIMEOUT
+from areal.utils.constants import (
+    DIST_GROUP_DEFAULT_TIMEOUT,
+)
 from areal.utils.data import (
     TRANSPORT_DUMMY_KEY,
     MicroBatchItem,
@@ -186,6 +189,7 @@ from areal.utils.data import (
     concat_batch,
     has_multi_modal_tensors,
     pack_tensor_dict,
+    prepacked_microbatches,
     split_batch,
     split_padded_tensor_dict_into_mb_list,
     tensor_container_to,
@@ -2000,6 +2004,16 @@ class MegatronEngine(TrainEngine):
             or self.mcore_config.enable_mtp_training,
             cpu_group=self.cpu_group,
         )
+
+        if (
+            mb_list.prepacked
+            and (self.tf_config.virtual_pipeline_model_parallel_size or 1) > 1
+        ):
+            validate_interleaved_schedule(
+                len(mb_list),
+                self.tf_config.pipeline_model_parallel_size,
+                self.tf_config.microbatch_group_size_per_vp_stage,
+            )
 
         r3_context: dict[str, Any] | None = None
         r3_mb_counters: dict[int, int] = {}
@@ -4023,6 +4037,15 @@ class MegatronEngine(TrainEngine):
         pp_size = self.parallel_strategy.pipeline_parallel_size
         cp_size = self.parallel_strategy.context_parallel_size
         tp_size = self.parallel_strategy.tensor_parallel_size
+        prepacked = "segment_lengths" in input_
+        if prepacked and (
+            self.sequence_packing_mode != SequencePackingMode.MODEL_THD
+            or self.config.pad_to_maximum
+            or self.enable_tree_training
+        ):
+            raise ValueError(
+                "Prepacked input requires model-owned THD without tree or fixed padding"
+            )
         if self.enable_tree_training:
             assert cp_size == 1, (
                 "Context parallelism is not supported in tree training."
@@ -4070,7 +4093,7 @@ class MegatronEngine(TrainEngine):
                 raise ValueError(
                     "Qwen4Exp vision inputs require mrope in the Megatron model config."
                 )
-        elif not self.is_vision_model:
+        elif not self.is_vision_model and not prepacked:
             input_ = amend_position_ids(input_)
         # Split the input into micro-batches
         # NOTE: Here we use 2*pp_size in forward to align logprob precision
@@ -4113,6 +4136,7 @@ class MegatronEngine(TrainEngine):
             tp_size,
             cp_size,
             fp8=self.fp8_config if self.enable_fp8 else None,
+            prepacked=prepacked,
             padded=self.sequence_packing_mode == SequencePackingMode.PADDED,
         )
         if budget != mb_spec.max_tokens_per_mb:
@@ -4121,15 +4145,23 @@ class MegatronEngine(TrainEngine):
                     f"pad_to_maximum requires max_tokens_per_mb to be a multiple of {pack_align_to}"
                 )
             mb_spec = MicroBatchSpec.new(mb_spec, max_tokens_per_mb=budget)
-        mb_list = split_padded_tensor_dict_into_mb_list(
-            input_,
-            mb_spec,
-            group=mpu.get_data_parallel_group(),
-            seq_align_to=align_to_multiple_of,
-            padded=self.sequence_packing_mode == SequencePackingMode.PADDED,
-            allow_transport_padding=allow_transport_padding,
-        )
-        mb_list.mbs = [pack_tensor_dict(mb) for mb in mb_list.mbs]
+        if prepacked:
+            mb_list = prepacked_microbatches(
+                input_,
+                mb_spec,
+                align_to_multiple_of,
+                pack_align_to,
+            )
+        else:
+            mb_list = split_padded_tensor_dict_into_mb_list(
+                input_,
+                mb_spec,
+                group=mpu.get_data_parallel_group(),
+                seq_align_to=align_to_multiple_of,
+                padded=self.sequence_packing_mode == SequencePackingMode.PADDED,
+                allow_transport_padding=allow_transport_padding,
+            )
+            mb_list.mbs = [pack_tensor_dict(mb) for mb in mb_list.mbs]
         # Project each micro-batch to the model's sequence layout. Wrapper-owned
         # THD can use a trailing padding segment to reduce memory fragmentation;
         # The default BSHD/model-owned THD path cannot, because reconstruction

@@ -63,6 +63,10 @@ def _is_tensor_like(obj: Any) -> bool:
 
 
 def _item_weight(d: dict[str, Any]) -> int:
+    # Planned packs are atomic, ordered microbatches. Equal weights give the
+    # same round-robin assignment as DistributedSampler, even for uneven lengths.
+    if "segment_lengths" in d:
+        return 1
     attn_mask = d.get("attention_mask")
     if isinstance(attn_mask, torch.Tensor):
         return int(attn_mask.sum().item())

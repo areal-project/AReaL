@@ -10,6 +10,7 @@ import torch
 from datasets import Dataset
 from torch.utils.data import DistributedSampler
 
+from areal.engine.megatron_utils.layout import packed_token_budget
 from areal.utils.math import align
 
 _DEFAULT_PACK_WINDOW_SIZE = 8
@@ -228,3 +229,43 @@ def _pack_images(column, rows):
         "image_grid_thw": torch.cat(grids),
         "pixel_values": torch.from_numpy(np.concatenate(pixels)),
     }
+
+
+def prepare_sft_dataset(dataset, config, allocation):
+    """Opt in before constructing the loader so batch size and epochs count packs."""
+    train = config.train_dataset
+    opts = train.packing
+    if not opts.enabled:
+        return dataset
+    if not isinstance(dataset, Dataset):
+        raise ValueError(
+            "Packing requires a local Arrow SFT dataset. Disable remote loading with train_dataset.scheduling_spec=null."
+        )
+    budget = config.actor.mb_spec.max_tokens_per_mb
+    if allocation.backend != "megatron" or not budget:
+        raise ValueError("Packed SFT requires Megatron and max_tokens_per_mb")
+    if train.shuffle or train.num_workers:
+        raise ValueError("Packed SFT requires shuffle=false and num_workers=0")
+    parallel = allocation.parallel
+    dp = parallel.data_parallel_size
+    if train.batch_size % dp:
+        raise ValueError(
+            f"Packed SFT batch_size={train.batch_size} must be divisible by DP={dp}"
+        )
+    fp8 = config.actor.megatron.fp8_config
+    budget, alignment, _ = packed_token_budget(
+        budget,
+        parallel.tensor_parallel_size,
+        parallel.context_parallel_size,
+        fp8=fp8,
+        prepacked=True,
+    )
+    return PackedSFTDataset(
+        dataset.flatten_indices() if dataset._indices is not None else dataset,
+        budget,
+        alignment,
+        train.batch_size,
+        window_size=opts.window_size,
+        fixed_pack_token_budget=opts.fixed_token_budget,
+        seed=config.seed,
+    )

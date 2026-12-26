@@ -5,7 +5,7 @@ import json
 import os
 import sys
 from collections.abc import Callable
-from dataclasses import asdict
+from dataclasses import asdict, fields
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -184,9 +184,14 @@ def configure_evaluation_only(config, task_count):
     config.actor.mb_spec.n_mbs_divisor = 8
     config.actor.optimizer.lr = 0.0
     config.train_dataset.batch_size = task_count
-    config.valid_dataset = ValidDatasetConfig(
-        **{**asdict(config.train_dataset), "shuffle": False, "drop_last": False}
-    )
+    train = asdict(config.train_dataset)
+    valid = {
+        f.name: train[f.name]
+        for f in fields(ValidDatasetConfig)
+        if f.init and f.name in train
+    }
+    valid.update(shuffle=False, drop_last=False)
+    config.valid_dataset = ValidDatasetConfig(**valid)
 
 
 def prepare_arena_training_dataset(
