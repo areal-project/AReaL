@@ -70,10 +70,10 @@ changes follow the [backend index](../../references/training-backends.md) or
 [launcher checklist](../../references/launcher.md). For changes to RL semantics, use the
 [algorithm audit](../../experts/algorithm-expert.md).
 
-When delegation is available and authorized, use `algorithm-expert` for an independent
-numerical audit or a general subagent for a focused second pass. Otherwise perform the
-checks locally. Verify findings against the diff and exclude pre-existing issues and
-unsupported suspicions.
+When delegation is available, use `algorithm-expert` for an independent numerical audit
+or a general subagent for a focused second pass. Otherwise perform the checks locally.
+Verify findings against the diff and exclude pre-existing issues and unsupported
+suspicions.
 
 ### Phase 5: Final review
 
