@@ -540,6 +540,11 @@ def test_shared_mm_recipe_evaluation_disables_training_and_keeps_all_tasks(task_
     assert config.actor.mb_spec.n_mbs % config.actor.mb_spec.n_mbs_divisor == 0
     assert config.valid_dataset is not config.train_dataset
     assert config.train_dataset.drop_last  # Only validation must keep the final batch.
-    assert not config.valid_dataset.drop_last
+    assert not config.valid_dataset.drop_last and not config.valid_dataset.shuffle
+    assert config.valid_dataset.scheduling_spec == config.train_dataset.scheduling_spec
+    assert (
+        config.valid_dataset.scheduling_spec is not config.train_dataset.scheduling_spec
+    )
+    assert not hasattr(config.valid_dataset, "microbatch_planner")
     with pytest.raises(ValueError, match="nonempty"):
         configure_evaluation_only(config, 0)

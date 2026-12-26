@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 from collections.abc import Callable
+from functools import partial
 from typing import Any
 
 from datasets import Dataset
@@ -11,6 +12,7 @@ from areal.api.cli_args import ValidDatasetConfig, _DatasetConfig
 from areal.dataset.arena_stream import ArenaStreamDataset
 from areal.dataset.mopd import is_remote_dataset
 from areal.dataset.packed_sft import PackIndexDataset
+from areal.dataset.sft_planner import GlobalSFTDataset
 from areal.utils.arena_stream_dataloader import ArenaStreamDataLoader
 
 
@@ -30,6 +32,15 @@ def create_dataloader(
         dataset_config: The dataset config.
         collate_fn: The collate function to use.
     """
+    sampler_seed = 0  # DistributedSampler's historical default
+    if isinstance(dataset, GlobalSFTDataset):
+        # SPMD replicas plan identical row IDs and keep just their shard.
+        # A single controller dispatches the whole plan via the usual RPC.
+        if world_size not in (1, dataset.planner.parallel.dp_size):
+            raise ValueError("Global SFT loader must match attention DP size")
+        sampler_seed = dataset.seed
+        collate_fn = partial(dataset.collate, rank=rank if world_size > 1 else None)
+        rank, world_size = 0, 1
     if dataset_config.batch_size % world_size != 0:
         raise ValueError(
             f"batch size({dataset_config.batch_size}) must be divisible by world_size({world_size})!"
@@ -65,7 +76,7 @@ def create_dataloader(
         sampler_cls = _PrefetchAwareSampler
     elif isinstance(dataset_config, ValidDatasetConfig):
         sampler_cls = EvalDistributedSampler
-    elif isinstance(dataset, PackIndexDataset):
+    elif isinstance(dataset, (PackIndexDataset, GlobalSFTDataset)):
         sampler_cls = _PackIndexSampler
         # Shuffled windows already permuted trajectories before packing.
         if dataset.epoch_steps:
@@ -81,6 +92,7 @@ def create_dataloader(
             world_size,
             rank,
             shuffle=shuffle,
+            seed=sampler_seed,
             drop_last=drop_sampler_last,
         ),
         drop_last=dataset_config.drop_last,

@@ -180,6 +180,9 @@ override its source, `chat_template` to a Jinja file, and `image_size` to the im
 processor's size mapping when reproducing a particular preprocessing recipe. Use
 `preprocessing_workers: 1` for serial conversion.
 
+### Default local planner
+
+The default `train_dataset.microbatch_planner: local` preserves existing recipes.
 Windowed packing counts batch size in packs. Set `shuffle: true` and `num_workers: 0` to
 shuffle the input rows with `seed + epoch` before forming windows. Each complete epoch
 uses every retained trajectory exactly once. The last window closes at the end of the
@@ -236,6 +239,57 @@ The final batch must still supply enough real microbatches per DP replica for th
 pipeline. MoE training rejects dummy microbatches. SPMD uses a distributed sampler that
 can drop rows when the split size is uneven across replicas.
 
+### Global microbatch planner
+
+To plan each update before DP dispatch, merge these keys into the training recipe.
+
+```yaml
+train_dataset:
+  microbatch_planner: global
+  shuffle: true
+  drop_last: false
+```
+
+Both global modes use `seed + epoch` for shuffling. Without packing, the sampler selects
+`batch_size` trajectories and the planner groups them using aligned token lengths, the
+configured packing algorithm and the microbatch token limit. When a greedy allocation
+needs empty slots, the planner tries a compact allocation and then a bounded search over
+the shortest rows. This search is deterministic and can still leave empty slots if it
+reaches its limit.
+
+With windowed packing, shuffle precedes window formation and `batch_size` counts natural
+packs. With `packing: true` alone the window spans the split. Each epoch closes
+independently, including when shuffle is disabled. Remove `pack_batches_per_epoch` so
+the schedule follows the actual number of updates. Setting `drop_last: true` drops an
+incomplete final update.
+
+Each DP replica receives the same number of microbatches, balanced by unpadded input
+tokens. Plain 1F1B can drain a short pipeline. The planner respects an explicit
+`n_mbs_divisor` and uses PP-sized groups for interleaving on backends supporting it.
+Packs split only at trajectory boundaries for that alignment. When full batches already
+align, the planner prefers to split within the final window. It compares DP token loads
+in the last two updates and can move the two fragments to the end of the same window. If
+the final window cannot supply enough splits, earlier windows in that epoch can
+contribute. For example, 257 natural packs at BS32 and DP2 can become 258 packs in nine
+updates. The last update then runs one microbatch per replica.
+
+If too few trajectories can be separated, empty slots participate in communication and
+backward with zero training weight. At DP2 a single 256 Ki-token trajectory uses one
+real slot and one empty slot. Ling excludes those empty slots from expert counts, bias
+updates and z-loss, and compensates for averaging over the scheduled slots. The MoE
+fallback requires Ling's SFT adapter, load balancing type `none`, no expert capacity
+limit, no MTP, no router replay, no selective recomputation and no overlapped MoE expert
+parallel communication. Other MoE or MTP configurations reject empty slots before the
+forward pass.
+
+Global planning requires Megatron with model-owned THD, `pad_to_maximum: false`,
+`mb_spec.granularity: 1`, an aligned microbatch token budget and a complete disk-backed
+Arrow split shared by all workers. The JSONL preprocessing cache supplies this format.
+Only row indices, masks, lengths and pack counts cross the controller boundary. SPMD
+replicas reconstruct the same global plan locally. Use the default all-to-all MoE
+dispatcher when expert groups span attention replicas. Ling's current bridge supports
+plain pipeline parallelism only.
+
 ### SFT alignment and routing
 
 Both batching modes use the same Ling SFT adapter. With full-model blockwise FP8 and TP
@@ -249,7 +303,8 @@ and response tokens all contribute. The default reduction uses the number of rea
 in the pack across TP and CP. Full activation recomputation reuses that count. Selective
 MoE-only recomputation can require a scalar reduction to recover it. Per-token training
 keeps Megatron's final loss normalization. Expert-bias updates exclude padding. The
-dispatch map and the expert-load metrics still include executed padding.
+dispatch map and the expert-load metrics still include alignment padding within real
+packs.
 
 ### SFT output projection
 

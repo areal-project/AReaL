@@ -4401,6 +4401,20 @@ class _DatasetConfig:
 class TrainDatasetConfig(_DatasetConfig):
     """Configuration for training dataset loading and preprocessing."""
 
+    microbatch_planner: str = field(
+        default="local",
+        metadata={
+            "choices": ["local", "global"],
+            "help": "Megatron SFT microbatch planning. Local preserves the existing "
+            "recipe. Global plans each update from shared Arrow rows before DP dispatch.",
+        },
+    )
+
+    def __post_init__(self) -> None:
+        super().__post_init__()
+        if self.microbatch_planner not in ("local", "global"):
+            raise ValueError("microbatch_planner must be 'local' or 'global'")
+
 
 @dataclass
 class ValidDatasetConfig(_DatasetConfig):

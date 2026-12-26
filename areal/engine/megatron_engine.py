@@ -911,13 +911,18 @@ class MegatronEngine(TrainEngine):
         from megatron.core.transformer.moe.router import TopKRouter
 
         self._moe_metrics = MoEMetrics()
+        routing_counts = (
+            self._packed_sft_adapter.routing_counts
+            if self._packed_sft_adapter is not None
+            else PackedSFTAdapter.routing_counts
+        )
         for part in self.model:
             routers = [
                 (str(module.layer_number - 1), module)
                 for module in part.modules()
                 if isinstance(module, TopKRouter) and not module.is_mtp_layer
             ]
-            self._moe_metrics.attach(part, routers, lambda output: output[1].sum(dim=0))
+            self._moe_metrics.attach(part, routers, routing_counts)
         self._initialized = True
 
     def _finalize_model_grads(self, *args: Any, **kwargs: Any) -> None:
@@ -2058,9 +2063,15 @@ class MegatronEngine(TrainEngine):
         gather_cp_output: bool = False,
     ) -> None:
         self._ensure_ready()
+        adapter = getattr(self, "_packed_sft_adapter", None)
+        # Every rank votes on unsupported objectives, including ranks that
+        # received only real work. MTP never opts into transport padding.
+        masks_moe = adapter is not None and adapter.masks_transport_padding(mb_list)
         validate_transport_padding(
             mb_list,
-            has_internal_objectives=bool(self.tf_config.num_moe_experts)
+            has_internal_objectives=(
+                bool(self.tf_config.num_moe_experts) and not masks_moe
+            )
             or self.mcore_config.enable_mtp_training,
             cpu_group=self.cpu_group,
         )
@@ -2071,7 +2082,6 @@ class MegatronEngine(TrainEngine):
 
         def forward_step(batch_iter, model):
             source_mb: MicroBatchItem = next(batch_iter)
-            adapter = getattr(self, "_packed_sft_adapter", None)
             forward_plan = None
             if is_prepacked_batch(source_mb.padded_mb):
                 assert self._pack_reader is not None

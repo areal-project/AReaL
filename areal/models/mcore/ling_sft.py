@@ -74,6 +74,7 @@ class LingPackedSFT(PackedSFTAdapter):
         self.placement: ExpertPlacement | None = None
         self._disable_grad_overlap_after_wrap = False
         self._fla_kernel_updates = None
+        self._can_mask_transport = False
 
     def prepare_training(
         self, models: list[torch.nn.Module], device: torch.device, dtype: torch.dtype
@@ -112,6 +113,15 @@ class LingPackedSFT(PackedSFTAdapter):
     ) -> MegatronEngineConfig:
         mcore = config.megatron
         self.configure_projection(spec, config, tf, parallel)
+        self._can_mask_transport = (
+            getattr(tf, "moe_router_load_balancing_type", None) == "none"
+            and getattr(tf, "moe_expert_capacity_factor", None) is None
+            and not getattr(tf, "mtp_num_layers", None)
+            # Selective MLP replay may run outside the packed layer scope.
+            and getattr(tf, "recompute_granularity", None) != "selective"
+            and not getattr(tf, "overlap_moe_expert_parallel_comm", False)
+            and not getattr(tf, "moe_enable_routing_replay", False)
+        )
         if spec.expert_placement_csv is not None:
             if not tf.moe_grouped_gemm:
                 raise ValueError("expert_placement requires grouped experts")
@@ -192,8 +202,20 @@ class LingPackedSFT(PackedSFTAdapter):
     def prepare_padding(batches: MicroBatchList, sequence_parallel: bool) -> None:
         from areal.models.mcore.ling_moe import prepare_ling_padding
 
+        real, scheduled = batches.data.get("sft_pack_counts", (1, 1))
         for item in batches:
-            prepare_ling_padding(item, sequence_parallel=sequence_parallel)
+            prepare_ling_padding(
+                item, sequence_parallel=sequence_parallel, z_loss_scale=scheduled / real
+            )
+
+    def masks_transport_padding(self, batches: MicroBatchList) -> bool:
+        return self._can_mask_transport and "sft_pack_counts" in batches.data
+
+    @staticmethod
+    def routing_counts(output) -> torch.Tensor:
+        from areal.models.mcore.ling_moe import routing_counts
+
+        return routing_counts(output)
 
     def _prepare_images(self, batch: dict) -> None:
         """Select local CPU patches unless the loader already did so."""
@@ -231,6 +253,8 @@ class LingPackedSFT(PackedSFTAdapter):
         if "router_padding_mask" in batch:
             kwargs["padding_mask"] = batch.pop("router_padding_mask")
             kwargs["pack_nonpad_token_count"] = batch.pop("pack_nonpad_token_count")
+        if "pack_z_loss_scale" in batch:
+            kwargs["pack_z_loss_scale"] = batch.pop("pack_z_loss_scale")
         if not self.options.packed_rope:
             return plan
         kwargs["flat_packed_positions"] = True

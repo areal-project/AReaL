@@ -261,12 +261,15 @@ class LingVLGPTModel(GPTModel):
         packed_image_plan=None,
         flat_packed_positions: bool = False,
         pack_nonpad_token_count: int | None = None,
+        pack_z_loss_scale: float = 1.0,
         packed_seq_params=None,
         **kwargs,
     ):
         if pack_nonpad_token_count is not None:
             # Keep the denominator with this microbatch across layer replay.
             packed_seq_params.pack_nonpad_token_count = pack_nonpad_token_count
+        if pack_z_loss_scale != 1.0:
+            packed_seq_params.pack_z_loss_scale = pack_z_loss_scale
         image_mask = input_ids == self._vl_config.image_token_id
         video_mask = input_ids == self._vl_config.video_token_id
         if flat_packed_positions:

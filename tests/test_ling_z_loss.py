@@ -249,11 +249,12 @@ def test_full_recompute_keeps_each_pack_denominator(monkeypatch):
         ),
     )
     pending = []
-    for n in (13, 10):
+    for n, scale in ((13, 1.0), (10, 4 / 3)):
         x = torch.randn(8, 8, requires_grad=True)
         mask = torch.arange(8) >= n - 8
         params = PackedSeqParams()
         params.pack_nonpad_token_count = n
+        params.pack_z_loss_scale = scale
         out = recompute.checkpointed_forward(
             block,
             x,
@@ -266,14 +267,18 @@ def test_full_recompute_keeps_each_pack_denominator(monkeypatch):
             False,
             padding_mask=mask.unsqueeze(0),
         )
-        pending.append((x, mask, n, out))
-    for x, mask, n, out in reversed(pending):
+        pending.append((x, mask, n, scale, out))
+    for x, mask, n, scale, out in reversed(pending):
         (out.sum() * 0).backward()
         target = (
-            x[~mask].logsumexp(-1).square().sum() * router.config.moe_z_loss_coeff / n
+            x[~mask].logsumexp(-1).square().sum()
+            * router.config.moe_z_loss_coeff
+            * scale
+            / n
         )
         torch.testing.assert_close(x.grad, torch.autograd.grad(target, x)[0])
         assert ling_moe._PACK_NONPAD_TOKENS.get() is None
+        assert ling_moe._PACK_Z_LOSS_SCALE.get() == 1.0
 
 
 def test_selective_moe_replay_and_disabled_loss(monkeypatch):
@@ -348,3 +353,69 @@ def test_placed_router_preserves_logical_metrics_and_gradients():
         strict=True,
     ):
         torch.testing.assert_close(actual, expected)
+
+
+@pytest.mark.parametrize("per_token", [False, True])
+def test_planned_padding_preserves_router_gradients_and_counts(monkeypatch, per_token):
+    from areal.models.mcore.ling_sft import LingPackedSFT
+    from areal.utils.data import TRANSPORT_DUMMY_KEY
+
+    monkeypatch.setattr(ling_moe.mpu, "get_context_parallel_world_size", lambda: 1)
+    monkeypatch.setattr(ling_moe.mpu, "get_context_parallel_rank", lambda: 0)
+    monkeypatch.setattr(ling_moe.mpu, "is_pipeline_last_stage", lambda: False)
+    router = _router(1, per_token)
+    adapter = LingPackedSFT()
+    observed = []
+
+    def mlp(self, hidden, inference_context, padding_mask, packed_seq_params):
+        output = router.routing(hidden, padding_mask.transpose(0, 1))
+        observed.append(adapter.routing_counts(output))
+        return output
+
+    monkeypatch.setattr(TransformerLayer, "_forward_mlp", mlp)
+    layer = ling_moe.LingMoETransformerLayer.__new__(ling_moe.LingMoETransformerLayer)
+    # One completely aligned pack on DP0 and an empty slot on DP1.
+    for dummy in (False, True):
+        item = _pack([1 if dummy else 16], 16, 16)
+        if dummy:
+            item.orig_mb[TRANSPORT_DUMMY_KEY] = True
+        batches = MicroBatchList(
+            data={"sft_pack_counts": (1, 2)},
+            mb_spec=None,
+            mbs=[item.orig_mb],
+            group_lens=[item.orig_mb["input_ids"].numel()],
+            padded_mbs=[item.padded_mb],
+            padding_lengths=[0],
+        )
+        adapter.prepare_padding(batches, sequence_parallel=False)
+        plan = adapter.plan_forward(item, training=True, gather_cp_output=False)
+        params = SimpleNamespace(**plan.model_kwargs)
+        assert params.pack_nonpad_token_count == (0 if dummy else 16)
+        assert params.pack_z_loss_scale == 2
+        assert params.padding_mask.eq(dummy).all()
+        scores = torch.randn(16, 1, 8, requires_grad=True)
+        probs, routes = layer._forward_mlp(
+            scores, padding_mask=params.padding_mask, packed_seq_params=params
+        )
+        assert (routes.sum(1) == 2).all()
+        (probs.sum() * 0).backward()
+        if dummy:
+            assert not scores.grad.any()
+            assert not observed[-1].any()
+        else:
+            reference = scores.logsumexp(-1).square()
+            expected_loss = (
+                reference.sum() if per_token else reference.mean()
+            ) * router.config.moe_z_loss_coeff
+            gradient = torch.autograd.grad(expected_loss, scores)[0]
+            torch.testing.assert_close(
+                scores.grad if per_token else scores.grad / 2,
+                gradient,
+                rtol=2e-5,
+                atol=1e-9,
+            )
+            assert observed[-1].sum() == 32
+        assert ling_moe._PACK_Z_LOSS_SCALE.get() == 1.0
+    assert router.local_tokens_per_expert.sum() == 32
+    z = moe_logging.get_moe_metrics_tracker().metrics["z_loss"].values[0] / 2
+    torch.testing.assert_close(z, reference.mean(), rtol=2e-5, atol=1e-7)

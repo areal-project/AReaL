@@ -86,6 +86,14 @@ class PackedSFTAdapter:
         self.supervised_only = False
         self._can_plan_dense = True
 
+    def masks_transport_padding(self, batches: MicroBatchList) -> bool:
+        """Whether router state, auxiliary losses and metrics ignore empty slots."""
+        return False
+
+    @staticmethod
+    def routing_counts(output) -> torch.Tensor:
+        return output[1].sum(dim=0)
+
     def configure(
         self,
         spec: FinetuneSpec,
