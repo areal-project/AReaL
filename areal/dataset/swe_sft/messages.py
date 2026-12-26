@@ -136,7 +136,7 @@ def _clean_message(msg, strip_thinking=True, ensure_thinking=False):
     - Inline ``<think>...</think>`` tags in ``content``
     - Separate ``reasoning_content`` field (DeepSeek, Qwen3 API style)
 
-    If both are present, inline tags take priority and
+    If both are present, nonempty inline tags take priority and
     ``reasoning_content`` is dropped with a warning to avoid double
     thinking blocks in the rendered template.
 
@@ -169,7 +169,17 @@ def _clean_message(msg, strip_thinking=True, ensure_thinking=False):
     if msg["role"] == "assistant":
         if content is not None:
             content = _normalize_thinking_tags(content)
-        has_inline_thinking = bool(content and _THINK_RE.search(content))
+        inline = _THINK_RE.search(content) if content else None
+        # A leading empty block is a placeholder for explicit reasoning.
+        if (
+            raw_reasoning
+            and inline
+            and not inline.group(1).strip()
+            and not content[: inline.start()].strip()
+        ):
+            content = content[inline.end() :].lstrip("\n")
+            inline = None
+        has_inline_thinking = inline is not None
         has_separate_thinking = raw_reasoning is not None
 
         if has_inline_thinking and has_separate_thinking:
