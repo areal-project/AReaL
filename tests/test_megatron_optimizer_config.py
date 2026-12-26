@@ -440,7 +440,7 @@ def test_dte_records_optimizer_step_lr_before_scheduler_advances() -> None:
     engine = megatron_engine_module.MegatronEngine.__new__(
         megatron_engine_module.MegatronEngine
     )
-    param_groups = [{"lr": 3e-6}, {"lr": 4e-6}]
+    param_groups = [{"lr": 3e-6}, {"lr": 0.0, "default_config": True}]
 
     class _Optimizer:
         def __init__(self):
@@ -459,13 +459,13 @@ def test_dte_records_optimizer_step_lr_before_scheduler_advances() -> None:
     engine.lr_scheduler = _Scheduler()
     engine._dte_runtime_config = SimpleNamespace(enabled=True)
 
-    engine.optimizer_step()
+    assert engine.optimizer_step()["lr"] == 0.0
     engine.lr_scheduler_step()
 
     assert param_groups[0]["lr"] == 2e-6
     assert param_groups[1]["lr"] == 1e-6
     assert param_groups[0]["_areal_last_step_lr"] == 3e-6
-    assert param_groups[1]["_areal_last_step_lr"] == 4e-6
+    assert param_groups[1]["_areal_last_step_lr"] == 0.0
 
 
 @pytest.mark.parametrize(
@@ -512,3 +512,194 @@ def test_scheduler_rejects_megatron_only_boundaries_before_optimizer_creation(
 
     with pytest.raises(ValueError, match=match):
         engine._create_optimizer(ft_spec)
+
+
+@pytest.mark.parametrize("scale", [True, False, -1, float("inf"), float("nan")])
+def test_invalid_lr_scale(scale):
+    """Reject invalid multipliers before the distributed setup."""
+    with pytest.raises(ValueError, match="lr_scale"):
+        OptimizerConfig(lr_scale=scale, lr_scale_patterns=["*visual.*"])
+
+
+def test_lr_scale_requires_patterns():
+    """Never silently apply a multiplier to an empty pattern list."""
+    with pytest.raises(ValueError, match="lr_scale_patterns"):
+        OptimizerConfig(lr_scale=0.1)
+
+
+@pytest.mark.parametrize(
+    "patterns", ["*visual.*", [" "], [" *visual.* "], [1], [None], {"*": True}]
+)
+def test_invalid_lr_scale_patterns(patterns):
+    with pytest.raises(ValueError, match="lr_scale_patterns"):
+        OptimizerConfig(lr_scale=0.1, lr_scale_patterns=patterns)
+
+
+def test_lr_scale_reports_partial_matches(monkeypatch):
+    config = OptimizerConfig(
+        lr_scale=0.1, lr_scale_patterns=["*weight", "*bias", "*typo"]
+    )
+    cfg = SimpleNamespace(lr=0.01, min_lr=0.0)
+    model = [torch.nn.Linear(2, 2, bias=False)]
+    reductions = []
+
+    def reduce(counts, group):
+        reductions.append(counts.tolist())
+        counts[1] += 1
+
+    monkeypatch.setattr(torch.distributed, "is_initialized", lambda: True)
+    monkeypatch.setattr(torch.distributed, "get_rank", lambda group: 0)
+    monkeypatch.setattr(torch.distributed, "all_reduce", reduce)
+    with pytest.warns(UserWarning, match="typo") as emitted:
+        overrides = megatron_engine_module._lr_scale_overrides(
+            cfg, config, model, object(), {}
+        )
+    assert reductions == [[1, 0, 0]]
+    assert "*bias" not in str(emitted[0].message)
+    assert len(overrides) == 1
+
+
+@pytest.fixture
+def lr_scale_model(monkeypatch):
+    module = torch.nn.Module()
+    module.visual = torch.nn.Linear(2, 2)
+    module.linear_proj = torch.nn.Sequential(
+        torch.nn.Linear(2, 2), torch.nn.GELU(), torch.nn.Linear(2, 2)
+    )
+    module.self_attention = torch.nn.Module()
+    module.self_attention.linear_proj = torch.nn.Linear(2, 2)
+    module.visual.weight.no_weight_decay = True
+    monkeypatch.setattr(torch.distributed, "get_world_size", lambda: 1)
+    monkeypatch.setattr(
+        torch.distributed,
+        "all_gather_object",
+        lambda result, obj: result.__setitem__(0, obj),
+    )
+
+    return module
+
+
+def _vision_optimizer(scale):
+    return OptimizerConfig(
+        lr=1.5e-5,
+        min_lr_ratio=0.2,
+        lr_scale=scale,
+        lr_scale_patterns=["*visual.*", "*linear_proj.0.*", "*linear_proj.2.*"],
+    )
+
+
+@pytest.mark.parametrize(
+    ("qwen4", "scale"), [(False, 0.1), (True, 0.0), (True, 0.1), (True, 1.0)]
+)
+def test_lr_scale_preserves_weight_decay(lr_scale_model, qwen4, scale):
+    from megatron.core.optimizer import _get_param_groups
+
+    from areal.models.mcore.mcore_bridge_adapter import qwen4_exp_optimizer_overrides
+
+    module = lr_scale_model
+    config = megatron_engine_module.MCoreOptimizerConfig(lr=1.5e-5, min_lr=3e-6)
+    overrides = megatron_engine_module._lr_scale_overrides(
+        config,
+        _vision_optimizer(scale),
+        [module],
+        None,
+        qwen4_exp_optimizer_overrides(config) if qwen4 else None,
+    )
+    groups = {
+        p: g
+        for g in _get_param_groups([module], config, overrides)
+        for p in g["params"]
+    }
+    for name, param in module.named_parameters():
+        factor = 1.0 if name.startswith("self_attention.") else scale
+        assert groups[param]["max_lr"] == pytest.approx(1.5e-5 * factor)
+        assert groups[param]["min_lr"] == pytest.approx(3e-6 * factor)
+        no_decay = name.endswith(".bias") or (qwen4 and name == "visual.weight")
+        assert groups[param]["wd_mult"] == (0.0 if no_decay else 1.0)
+
+
+@pytest.mark.parametrize("staged", [False, True])
+@pytest.mark.parametrize("scale", [0.0, 0.1, 1.0])
+def test_engine_wires_lr_scale(monkeypatch, lr_scale_model, staged, scale):
+    from megatron.core.optimizer import _get_param_groups
+
+    engine = _make_test_engine(_vision_optimizer(scale))
+    engine.mcore_config.cpu_staged_offload = CPUStagedOffloadConfig(enabled=staged)
+    engine.bridge_cls = "mcore-bridge"
+    engine.hf_config = SimpleNamespace(model_type="qwen4_exp")
+    module = lr_scale_model
+    engine.model = [module]
+
+    def capture(config, model, *args, **kwargs):
+        groups = _get_param_groups(model, config, kwargs["config_overrides"])
+        return SimpleNamespace(param_groups=groups)
+
+    factory = (
+        "get_megatron_optimizer_with_gpu_staged_adamw"
+        if staged
+        else "get_megatron_optimizer"
+    )
+    monkeypatch.setattr(megatron_engine_module, factory, capture)
+    monkeypatch.setattr(
+        megatron_engine_module, "MegatronCheckpointManager", lambda **kw: object()
+    )
+    engine._create_optimizer(
+        FinetuneSpec(total_train_epochs=1, dataset_size=70, train_batch_size=1)
+    )
+    engine.lr_scheduler.step(increment=10)
+    groups = {p: g for g in engine.optimizer.param_groups for p in g["params"]}
+    base_lr = groups[module.self_attention.linear_proj.weight]["lr"]
+    assert base_lr > 0
+    assert groups[module.visual.weight]["lr"] == pytest.approx(base_lr * scale)
+    assert groups[module.visual.weight]["wd_mult"] == 0.0
+
+
+def test_lr_scale_checks_global_trainable_matches(monkeypatch):
+    config = OptimizerConfig(lr_scale=0.1, lr_scale_patterns=["*weight"])
+    model = [torch.nn.Linear(2, 2).requires_grad_(False)]
+    group = object()
+    monkeypatch.setattr(torch.distributed, "is_initialized", lambda: True)
+
+    def reduce(count, group):
+        count.add_(remote)
+
+    monkeypatch.setattr(torch.distributed, "all_reduce", reduce)
+    remote = 0
+    with pytest.raises(ValueError, match="matched no trainable"):
+        megatron_engine_module._lr_scale_overrides(config, config, model, group, {})
+    remote = 1
+    cfg = SimpleNamespace(lr=0.01, min_lr=0.0)
+    assert megatron_engine_module._lr_scale_overrides(cfg, config, model, group, {})
+
+
+@pytest.mark.parametrize(
+    "backend",
+    ["fsdp:d2", "archon:d2", "megatron:d2", "megatron[actor]:d4t2p2", "megatron :d4"],
+)
+def test_lr_scale_requires_megatron(backend):
+    from areal.api.cli_args import OptimizerConfig, TrainEngineConfig
+
+    config = OptimizerConfig(lr_scale=0.1, lr_scale_patterns=["*visual.*"])
+    TrainEngineConfig(backend=backend, optimizer=OptimizerConfig())
+    if backend.startswith("megatron"):
+        TrainEngineConfig(backend=backend, optimizer=config)
+    else:
+        with pytest.raises(ValueError, match="lr_scale requires"):
+            TrainEngineConfig(backend=backend, optimizer=config)
+
+
+def test_resume_missing_optimizer_group_explains_lr_scale(monkeypatch, tmp_path):
+    from unittest.mock import Mock
+
+    from areal.engine.megatron_utils import checkpointer
+
+    manager = Mock()
+    manager.optimizer.load_state_dict.side_effect = KeyError((0.1, 1e-5))
+    monkeypatch.setattr(
+        checkpointer, "load_dist_checkpointing", lambda **kw: {"optimizer": {}}
+    )
+    with pytest.raises(KeyError) as error:
+        checkpointer.MegatronCheckpointManager._load_checkpoint(
+            manager, str(tmp_path), with_model=False, with_rng=False
+        )
+    assert "lr_scale_patterns" in error.value.__notes__[0]
