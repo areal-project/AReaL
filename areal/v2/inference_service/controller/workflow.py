@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import numbers
 from typing import TYPE_CHECKING, Any
 
 import aiohttp
@@ -28,6 +29,23 @@ logger = logging.getLogger("InferenceServiceWorkflow")
 _RL_START_SESSION_PATHNAME = "rl/start_session"
 _RL_SET_REWARD_PATHNAME = "rl/set_reward"
 _EXPORT_TRAJECTORIES_PATHNAME = "export_trajectories"
+
+
+def _as_scalar_reward(value: Any) -> float | None:
+    """Return ``value`` as a float if it is a scalar reward, else ``None``.
+
+    Besides Python numbers this accepts NumPy scalars (e.g. ``np.float32``)
+    and 0-d arrays/tensors, which reward functions computed with NumPy or
+    PyTorch commonly return.
+    """
+    if isinstance(value, numbers.Real):
+        return float(value)
+    if getattr(value, "ndim", None) == 0 and hasattr(value, "item"):
+        item = value.item()
+        if isinstance(item, numbers.Real):
+            return float(item)
+    return None
+
 
 _CONNECTION_ERROR_TYPES: tuple[type[BaseException], ...] = (
     httpx.ConnectError,
@@ -236,8 +254,8 @@ class InferenceServiceWorkflow(RolloutWorkflow):
                         final_reward = float(next(reversed(rewards.values())))
                     else:
                         final_reward = 0.0
-                elif isinstance(rewards, (int, float)):
-                    final_reward = float(rewards)
+                elif (scalar_reward := _as_scalar_reward(rewards)) is not None:
+                    final_reward = scalar_reward
                 else:
                     raise ValueError(f"Invalid reward type: {type(rewards)}")
 
