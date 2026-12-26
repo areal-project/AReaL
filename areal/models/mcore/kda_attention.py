@@ -363,6 +363,28 @@ class KimiDeltaAttention(MegatronModule):
     bf16 bring-up; the numerical chain is preserved.
     """
 
+    def _apply(self, fn, recurse=True):
+        """Keep FP32 decay parameters intact through recursive low-precision casts."""
+        protected = set()
+        for name in ("A_log", "dt_bias"):
+            param = self._parameters.get(name)
+            if param is not None and param.dtype == torch.float32:
+                protected.add(id(param))
+                if param.grad is not None:
+                    protected.add(id(param.grad))
+
+        def apply(tensor):
+            result = fn(tensor)
+            if id(tensor) in protected and result.dtype in (
+                torch.float16,
+                torch.bfloat16,
+            ):
+                # Use the original values, never a round trip through BF16.
+                return tensor.to(device=result.device)
+            return result
+
+        return super()._apply(apply, recurse=recurse)
+
     def __init__(
         self,
         config: TransformerConfig,

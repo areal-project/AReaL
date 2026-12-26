@@ -679,6 +679,22 @@ def make_filename_bins(
     return grouped_local_names, grouped_filenames
 
 
+def hf_weight_map(weights_path: str) -> dict[str, str]:
+    """Read a sharded index or discover keys from safetensors headers."""
+    index_file = os.path.join(weights_path, "model.safetensors.index.json")
+    if os.path.exists(index_file):
+        with open(index_file, encoding="utf-8") as f:
+            return json.load(f)["weight_map"]
+    filenames = glob(os.path.join(weights_path, "*.safetensors"))
+    if not filenames:
+        raise FileNotFoundError(f"No safetensors found in {weights_path}")
+    index = {}
+    for filename in filenames:
+        with safe_open(filename, framework="pt", device="cpu") as f:
+            index.update(dict.fromkeys(f.keys(), os.path.basename(filename)))
+    return index
+
+
 def load_weights_from_hf_with_mbridge_fast(
     bridge: Bridge,
     models: list[torch.nn.Module],
@@ -688,24 +704,10 @@ def load_weights_from_hf_with_mbridge_fast(
     fp8_direct_convert: bool = False,
 ) -> None:
     weights_path = bridge._get_actual_hf_path(weights_path)
-    index_file = os.path.join(weights_path, "model.safetensors.index.json")
+    index = hf_weight_map(weights_path)
+    if hasattr(bridge, "bind_hf_source"):
+        bridge.bind_hf_source(weights_path, index)
     manual_tie_word_embedding = False
-    index = {}
-    if os.path.exists(index_file):
-        with open(index_file, encoding="utf-8") as f:
-            index = json.load(f)["weight_map"]
-    else:
-        # Search all safetensors files
-        safetensor_files = glob(os.path.join(weights_path, "*.safetensors"))
-        # If there are safetensors files
-        if safetensor_files:
-            # Iterate through each safetensors file
-            for safetensor_file in safetensor_files:
-                with safe_open(safetensor_file, framework="pt", device="cpu") as f:
-                    for k in f.keys():
-                        index[k] = safetensor_file
-        else:
-            raise FileNotFoundError("No safetensors found in the model path to load.")
     if "model.embed_tokens.weight" in index and "lm_head.weight" not in index:
         manual_tie_word_embedding = True
         index["lm_head.weight"] = index["model.embed_tokens.weight"]

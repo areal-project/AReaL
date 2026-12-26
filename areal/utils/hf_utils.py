@@ -18,11 +18,13 @@ import transformers
 from filelock import FileLock
 
 import areal.utils.logging as logging
+from areal.models import ling32
 from areal.utils import pkg_version
 
 logger = logging.getLogger("HFUtils")
 
 HF_MODEL_ASSET_FILES = (
+    "preprocessor_config.json",
     "generation_config.json",
     "tokenizer_config.json",
     "vocab.json",
@@ -35,6 +37,8 @@ HF_MODEL_ASSET_FILES = (
 def copy_hf_model_assets(
     source_model_path: str | os.PathLike[str],
     save_directory: str | os.PathLike[str],
+    *,
+    extra_code_prefixes: tuple[str, ...] = (),
 ) -> None:
     """Copy tokenizer, generation, chat-template, and remote-code assets."""
     source_model_path = os.fspath(source_model_path)
@@ -43,7 +47,7 @@ def copy_hf_model_assets(
         source = os.path.join(source_model_path, filename)
         destination = os.path.join(save_directory, filename)
         try:
-            shutil.copy(source, destination)
+            shutil.copyfile(source, destination)
             logger.info(
                 "Copied %s from %s to %s", filename, source_model_path, save_directory
             )
@@ -54,10 +58,18 @@ def copy_hf_model_assets(
 
     for filename in os.listdir(source_model_path):
         is_remote_code = filename.endswith(".py") and filename.startswith(
-            ("chat_format", "configuration_", "modeling_", "tokenization_")
+            (
+                "chat_format",
+                "configuration_",
+                "modeling_",
+                "tokenization_",
+                "processing_",
+                "image_processing_",
+                *extra_code_prefixes,
+            )
         )
         if is_remote_code or filename.startswith("chat_template"):
-            shutil.copy(
+            shutil.copyfile(
                 os.path.join(source_model_path, filename),
                 os.path.join(save_directory, filename),
             )
@@ -75,6 +87,7 @@ def save_hf_config(
     *,
     source_model_path: str | os.PathLike[str] | None = None,
     source_config: Mapping[str, Any] | None = None,
+    weight_map: Mapping[str, str] | None = None,
 ) -> None:
     """Save a Hugging Face config without losing its runtime ``model_type``.
 
@@ -117,6 +130,13 @@ def save_hf_config(
         saved_config["torch_dtype"] = source_config["torch_dtype"]
         patched_fields.append(f"torch_dtype={source_config['torch_dtype']}")
 
+    if expected_model_type == ling32.MODEL_TYPE:
+        patched_fields.extend(
+            ling32.patch_export_config(
+                saved_config, source_config, saved_config_path.parent, weight_map
+            )
+        )
+
     if patched_fields:
         with tempfile.NamedTemporaryFile(
             mode="w",
@@ -149,6 +169,7 @@ def finalize_hf_export(
     *,
     source_model_path: str | os.PathLike[str] | None = None,
     source_config: Mapping[str, Any] | None = None,
+    weight_map: Mapping[str, str] | None = None,
 ) -> None:
     """Finalize an HF export with source assets and a validated config."""
     save_directory = os.fspath(save_directory)
@@ -171,13 +192,24 @@ def finalize_hf_export(
                     save_directory,
                 )
             else:
-                copy_hf_model_assets(candidate, save_directory)
+                model_type = getattr(config, "model_type", None) or (
+                    source_config or {}
+                ).get("model_type")
+                extra = (
+                    ling32.REMOTE_CODE_PREFIXES
+                    if model_type == ling32.MODEL_TYPE
+                    else ()
+                )
+                copy_hf_model_assets(
+                    candidate, save_directory, extra_code_prefixes=extra
+                )
 
     save_hf_config(
         config,
         save_directory,
         source_model_path=local_source_path,
         source_config=source_config,
+        weight_map=weight_map,
     )
 
 

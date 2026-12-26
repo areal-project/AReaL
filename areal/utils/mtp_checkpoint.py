@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 
-"""Preserve frozen Qwen MTP tensors without materializing a training-side head."""
+"""Preserve frozen MTP tensors without materializing a training-side head."""
 
 from __future__ import annotations
 
@@ -83,40 +83,51 @@ def _restore_mtp_config(source: dict, destination: dict) -> None:
             _restore_mtp_config(value, destination[key])
 
 
-def restore_frozen_mtp_weights(source_path: str, output_path: str) -> bool:
-    """Complete a Qwen HF export with the original frozen ``mtp.*`` tensors.
+def restore_frozen_mtp_weights(
+    source_path: str,
+    output_path: str,
+    *,
+    prefix: str | None = None,
+    required: bool = True,
+) -> bool:
+    """Complete an HF export with the original frozen draft tensors.
 
     Call on rank zero after the bridge finishes exporting the trained backbone.
     ``source_path`` must be the resolved local directory used to initialize the
     bridge, not a different config/assets directory supplied to the exporter.
-    Unsupported model families return False and retain their existing export
-    policy. A supported model with missing/partial MTP weights raises instead of
-    silently producing an incomplete deployment checkpoint. No CUDA or model
-    construction is involved; DCP training-state serialization is unchanged.
+    Without a prefix, only known Qwen checkpoints are handled. Optional drafts
+    may be absent, but all entries declared in a source index must exist.
     """
     source = Path(source_path)
     output = Path(output_path)
     source_config = json.loads((source / "config.json").read_text())
-    if source_config.get("model_type") not in _QWEN_TYPES:
-        return False
+    if prefix is None:
+        if source_config.get("model_type") not in _QWEN_TYPES:
+            return False
+        prefix = "mtp."
+    if not prefix:
+        raise ValueError("Expected a nonempty draft tensor prefix")
     if source.resolve() == output.resolve():
         raise ValueError("Frozen MTP source and HF export directory must differ")
 
     source_tensors = _inventory(source)
     mtp = {
-        name: value for name, value in source_tensors.items() if name.startswith("mtp.")
+        name: value for name, value in source_tensors.items() if name.startswith(prefix)
     }
-    if not mtp:
-        raise ValueError(f"No frozen MTP tensors found in {source}")
     # An index can refer to an absent shard even when other MTP tensors exist.
     source_index = source / "model.safetensors.index.json"
     if source_index.exists():
         weight_map = json.loads(source_index.read_text())["weight_map"]
         for name, filename in weight_map.items():
-            if name.startswith("mtp.") and (
+            if name.startswith(prefix) and (
                 name not in mtp or mtp[name][0].name != filename
             ):
                 raise ValueError(f"Missing or misplaced frozen MTP tensor: {name}")
+
+    if not mtp:
+        if required:
+            raise ValueError(f"No frozen MTP tensors found in {source}")
+        return False
 
     single = output / "model.safetensors"
     backbone = output / "model-backbone.safetensors"
@@ -130,14 +141,14 @@ def restore_frozen_mtp_weights(source_path: str, output_path: str) -> bool:
             raise ValueError(f"Conflicting single-file HF export: {backbone}")
         previous_backbone = backbone
     saved = _inventory(output, exclude=previous_backbone)
-    present = {name for name in saved if name.startswith("mtp.")}
+    present = {name for name in saved if name.startswith(prefix)}
     if present and present != mtp.keys():
         raise ValueError("HF export contains partial or unexpected MTP weights")
     for name in present:
         for field in ("dtype", "shape"):
             if saved[name][1][field] != mtp[name][1][field]:
                 raise ValueError(f"Incompatible saved MTP tensor: {name}")
-    if not any(not name.startswith("mtp.") for name in saved):
+    if not any(not name.startswith(prefix) for name in saved):
         raise ValueError("Cannot add frozen MTP to an empty backbone export")
 
     config = json.loads((output / "config.json").read_text())
