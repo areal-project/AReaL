@@ -11,6 +11,7 @@ from typing import Any
 import torch
 import torch.distributed as dist
 
+from areal.utils.data import packed_row_lengths
 from areal.utils.flops import FlopsEstimator
 
 
@@ -31,9 +32,8 @@ class TrainingMetrics:
         device: torch.device | None = None,
     ) -> Iterator[None]:
         # Keep lengths on their existing device; transfer once at export.
-        if "sft_row_lengths" in batch:
-            lengths = batch["sft_row_lengths"][batch["attention_mask"].bool()]
-        else:
+        lengths = packed_row_lengths(batch)
+        if lengths is None:
             lengths = batch["attention_mask"].detach().bool().sum(dim=-1)
         device = lengths.device if device is None else device
         if device.type == "cuda":

@@ -10,6 +10,7 @@ from torchdata.stateful_dataloader import StatefulDataLoader
 from areal.api.cli_args import ValidDatasetConfig, _DatasetConfig
 from areal.dataset.arena_stream import ArenaStreamDataset
 from areal.dataset.mopd import is_remote_dataset
+from areal.dataset.packed_sft import PackIndexDataset
 from areal.utils.arena_stream_dataloader import ArenaStreamDataLoader
 
 
@@ -63,6 +64,8 @@ def create_dataloader(
         sampler_cls = _PrefetchAwareSampler
     elif isinstance(dataset_config, ValidDatasetConfig):
         sampler_cls = EvalDistributedSampler
+    elif isinstance(dataset, PackIndexDataset):
+        sampler_cls = _PackIndexSampler
     else:
         sampler_cls = DistributedSampler
 
@@ -85,6 +88,14 @@ def create_dataloader(
             arena_stream_dataset, dataloader, shuffle=dataset_config.shuffle
         )
     return dataloader
+
+
+class _PackIndexSampler(DistributedSampler):
+    """Keep pack membership in sync with the sampler on iteration and restore."""
+
+    def set_epoch(self, epoch: int) -> None:
+        super().set_epoch(epoch)
+        self.dataset.set_epoch(epoch)
 
 
 class EvalDistributedSampler(DistributedSampler):

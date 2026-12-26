@@ -325,6 +325,29 @@ def _make_tensor_item(seq_len: int) -> dict[str, torch.Tensor]:
 
 
 class TestDispatcherParityWithTrainController:
+    @pytest.mark.asyncio
+    async def test_sft_dispatch_balances_prepacked_token_counts(self):
+        session = _CapturingSession(
+            post_handler=lambda *_: orjson.dumps({"status": "success", "result": None})
+        )
+        dispatcher = _make_dispatcher(
+            dp_size=2, dp_heads=[0, 1], dp_ranks=[0, 1], session=session
+        )
+        batch = [
+            dict(
+                sft_pack_indices=torch.tensor([[i]]),
+                sft_row_lengths=torch.tensor([[length]]),
+                attention_mask=torch.ones((1, 1), dtype=torch.bool),
+            )
+            for i, length in enumerate((96, 16, 80, 32))
+        ]
+        body = orjson.dumps({"args": serialize_value([batch]), "kwargs": {}})
+        await dispatcher.dispatch("/sft/train").post(body)
+        assert [
+            [int(x["sft_pack_indices"][0, 0]) for x in request["args"][0]]
+            for request in session.captured_payloads
+        ] == [[0, 1], [2, 3]]
+
     def test_partition_inputs_matches_train_controller_dispatch(self):
         dispatcher = _make_dispatcher(dp_size=2, dp_heads=[0, 1], dp_ranks=[0, 1])
         req = dispatcher.dispatch("/any")
@@ -336,7 +359,10 @@ class TestDispatcherParityWithTrainController:
             _make_tensor_item(10),
         ]
         args = [batch]
-        kwargs: dict[str, object] = {"tag": "x"}
+        # A second aligned argument has different lengths. It must follow
+        # the batch assignment rather than receive its own permutation.
+        targets = [_make_tensor_item(i) for i in (1, 2, 3, 4)]
+        kwargs: dict[str, object] = {"tag": "x", "targets": targets}
 
         dp_args, dp_kwargs, group_indices = req._partition_inputs(
             args=args,
@@ -348,6 +374,10 @@ class TestDispatcherParityWithTrainController:
         assert group_indices == expected_indices
         assert dp_args[0] == expected_splits
         assert dp_kwargs["tag"] == ["x", "x"]
+        for shard, indices in zip(dp_kwargs["targets"], expected_indices, strict=True):
+            assert all(
+                item is targets[i] for item, i in zip(shard, indices, strict=True)
+            )
 
     def test_partition_inputs_respects_group_size_atomicity(self):
         dispatcher = _make_dispatcher(dp_size=2, dp_heads=[0, 1], dp_ranks=[0, 1])
