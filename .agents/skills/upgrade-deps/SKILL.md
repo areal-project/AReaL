@@ -56,8 +56,7 @@ not require changing both variants or making their pins identical.
 
 For an ambiguous target with different backend constraints, clarify the intended variant
 before changing pins. Preserve the Intel macOS Torch exception. For a package outside
-the table inspect its actual declaration, consumers and upstream constraints. Ask before
-adding dependencies.
+the table inspect its actual declaration, consumers and upstream constraints.
 
 ## Check compatibility and apply the change
 

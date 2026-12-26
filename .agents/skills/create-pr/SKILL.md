@@ -12,17 +12,13 @@ description alone ends after preparing the text.
    repository context. Resolve the intended base repo, push remote and head owner,
    especially for forks. Never publish from a detached HEAD, main or master. Check for
    an existing PR and preserve its target, draft state and user edits.
-1. Compare the intended merge base, commits and diff with the requested scope. Keep
-   uncommitted or unrelated work out of the PR. If it is required, clarify how to
-   include it. Never silently stage, stash or discard it.
-1. Compare the live PR head with the last reviewed tip before any rewrite. If another
-   contributor has pushed, preserve their commits and resolve the divergence with the
-   user. A cleanup request alone does not authorize rewriting shared commits. Squash
-   local WIP commits before publication. Rebase or squash only with authorization on a
-   clean branch, after recording the original tip and checking for shared commits. If
-   conflicts cannot be resolved safely, abort only the operation you started and report
-   affected files. Follow `commit-conventions` and the full pre-commit gate in
-   `AGENTS.md` before committing. Verify the final diff again.
+1. Compare the merge base, commits and diff with the requested scope. Include only
+   changes that belong to the PR. Leave unrelated work and staging intact.
+1. Squash local WIP commits before publication. Before rebasing or squashing, start from
+   a clean working tree, record the original tip and check for shared commits. Preserve
+   other contributors' commits. If conflicts cannot be resolved safely, abort only the
+   operation you started and report the affected files. Follow `commit-conventions` and
+   the full pre-commit gate in `AGENTS.md` before committing. Verify the final diff.
 1. Choose a title following [commit conventions](../commit-conventions/SKILL.md). Follow
    `.github/PULL_REQUEST_TEMPLATE.md`. Include related issues, risk areas, actual test
    commands/results and skipped coverage. Leave unverified checklist items unchecked.
@@ -32,10 +28,10 @@ description alone ends after preparing the text.
      and tooling changes.
    - For `fix`, fill in both **Symptoms / Manifestation** and **How It Was Discovered &
      Reproduced** in the bug section.
-1. Push only the intended branch with authorization. Use a normal push by default. For a
-   necessary authorized history rewrite, verify the previously reviewed remote tip and
-   use an explicit `--force-with-lease=<ref>:<expected-oid>`. Stop on a moved tip. Never
-   retry with unconditional force.
+1. Push the intended branch normally. If rewriting published history requires a force
+   push, confirm it with the user unless already agreed. Use
+   `--force-with-lease=<ref>:<expected-oid>` with the previously reviewed remote tip. If
+   the tip has moved, inspect the new commits before retrying.
 1. Use `gh pr create` with the resolved base and head and `--draft` when requested, or
    `gh pr edit` for the matching PR. Do not create a duplicate. Verify the URL, target
    and head SHA and report any incomplete steps.

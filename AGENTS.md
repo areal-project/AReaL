@@ -15,9 +15,8 @@ V1 or V2 before applying a recipe.
 
 ## Required safeguards
 
-- Preserve unrelated edits, staged files and untracked work. Check `git status --short`
-  first. Get authorization before discarding work, rewriting history, pushing or
-  publishing. Never force-push unconditionally.
+- Check `git status --short` first. Preserve unrelated edits, staged files, untracked
+  work and other contributors' commits. Never force-push unconditionally.
 - Keep secrets, machine paths and deployment endpoints out of source and logs. Never
   guess cluster settings or rebuild driver/CUDA stacks.
 - Ask before adding dependencies, deleting or renaming public APIs, breaking config
@@ -93,13 +92,13 @@ the current code.
 - Use the [local review checklist](.agents/references/local-review.md) for uncommitted
   or branch changes. Use [review-pr](.agents/skills/review-pr/SKILL.md) for a GitHub PR,
   [commit-conventions](.agents/skills/commit-conventions/SKILL.md) before committing and
-  [create-pr](.agents/skills/create-pr/SKILL.md) for requested publication.
+  [create-pr](.agents/skills/create-pr/SKILL.md) to create or update a PR.
 
 For an independent audit of reward, advantage, policy version or loss semantics, consult
-[algorithm-expert](.agents/experts/algorithm-expert.md) when delegation is available and
-authorized. Otherwise use the guide locally. For other tasks use the relevant reference
-directly. When a second perspective is useful, a general subagent can follow the same
-guide on a scoped question.
+[algorithm-expert](.agents/experts/algorithm-expert.md) when delegation is available.
+Otherwise use the guide locally. For other tasks use the relevant reference directly.
+When a second perspective is useful, a general subagent can follow the same guide on a
+scoped question.
 
 See the [harness guide](docs/en/reference/ai_assisted_dev.md) for platform adapters and
 maintenance checks.

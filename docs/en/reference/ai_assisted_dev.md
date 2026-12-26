@@ -21,7 +21,7 @@ the client to read `.agents/skills/debug-rollout/SKILL.md`.
 | Trace missing samples, hangs, wrong reductions or OOMs | `debug-rollout`, `debug-distributed`        |
 | Add regression tests and select checks                 | `add-unit-tests`, `verify-change`           |
 | Review a PR without modifying it                       | `review-pr`                                 |
-| Prepare a commit or publish an authorized PR           | `commit-conventions`, `create-pr`           |
+| Prepare commits and create or update PRs               | `commit-conventions`, `create-pr`           |
 | Update the Chinese counterpart of an English page      | `translate-doc-zh`                          |
 
 For example, `review-pr --quick` stops after risk analysis. `create-pr --draft` requests
