@@ -523,6 +523,10 @@ class ArchonEngine(TrainEngine):
         else:
             self.optimizer.step()
             update_successful = True
+            # Invalidate cached FP8 expert weight quantizations after the update.
+            for module in self.model.modules():
+                if hasattr(module, "_fp8_weight_version"):
+                    module._fp8_weight_version += 1
 
         current_lr = self.lr_scheduler.get_last_lr()[0]
         return dict(
