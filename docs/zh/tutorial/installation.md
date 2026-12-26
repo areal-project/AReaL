@@ -19,12 +19,12 @@
 | 组件                     |                                                                                  版本                                                                                  |
 | ------------------------ | :--------------------------------------------------------------------------------------------------------------------------------------------------------------------: |
 | 操作系统                 |                                                            CentOS 7 / Ubuntu 22.04 或满足以下要求的任何系统                                                            |
-| NVIDIA 驱动              |                                                                               550.127.08                                                                               |
-| CUDA                     |                                                                                  12.8                                                                                  |
+| NVIDIA 驱动              |                                  ≥ 580（CUDA 13，SGLang 与 vLLM）；SGLang Docker 镜像还可通过 `cuda-compat-13-0` 在 R535–R575 上运行                                   |
+| CUDA                     |                                                                         13.0（SGLang 与 vLLM）                                                                         |
 | Git LFS                  | 用于下载模型、数据集和 AReaL 代码。请参阅[安装指南](https://docs.github.com/en/repositories/working-with-files/managing-large-files/installing-git-large-file-storage) |
 | Docker                   |                                                                                 27.5.1                                                                                 |
 | NVIDIA Container Toolkit |                             请参阅[安装指南](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/install-guide.html)                              |
-| AReaL 镜像               |                                `ghcr.io/areal-project/areal-runtime:v2.0.0-sglang`（默认）或 `v2.0.0-vllm`。包含运行时依赖和 Ray 组件。                                |
+| AReaL 镜像               |                                `ghcr.io/areal-project/areal-runtime:v2.1.2-sglang`（默认）或 `v2.1.2-vllm`。包含运行时依赖和 Ray 组件。                                |
 
 **注意**：本教程不涵盖 NVIDIA 驱动、CUDA 或共享存储挂载的安装，因为这些取决于您具体的节点配置和系统版本。请独立完成这些安装。
 
@@ -34,21 +34,22 @@
 
 ### 方式 1：Docker（推荐）
 
-我们推荐使用 Docker 和提供的镜像。Dockerfile 位于 AReaL 仓库的顶级目录。
+我们推荐使用 Docker 和提供的镜像。AReaL 仓库根目录中的 `Dockerfile` 用于构建两种镜像。默认构建 SGLang 0.5.20，传入
+`--build-arg VARIANT=vllm` 可构建 vLLM 镜像。
 
 ```bash
-docker pull ghcr.io/areal-project/areal-runtime:v2.0.0-sglang
+docker pull ghcr.io/areal-project/areal-runtime:v2.1.2-sglang
 docker run -it --name areal-node1 \
    --privileged --gpus all --network host \
    --shm-size 700g -v /path/to/mount:/path/to/mount \
-   ghcr.io/areal-project/areal-runtime:v2.0.0-sglang \
+   ghcr.io/areal-project/areal-runtime:v2.1.2-sglang \
    /bin/bash
 git clone https://github.com/areal-project/AReaL /path/to/mount/AReaL
 cd /path/to/mount/AReaL
 uv pip install -e . --no-deps
 ```
 
-vLLM 变体的 Docker 镜像也可使用： `ghcr.io/areal-project/areal-runtime:v2.0.0-vllm`。如果您偏好使用 vLLM
+vLLM 变体的 Docker 镜像也可使用： `ghcr.io/areal-project/areal-runtime:v2.1.2-vllm`。如果您偏好使用 vLLM
 作为推理后端，请将上述命令中的镜像标签替换为该变体。
 
 ### 方式 2：自定义环境安装
@@ -85,13 +86,16 @@ uv sync --extra cuda
 # uv sync --group dev
 ```
 
-这将安装 CUDA 依赖的训练包（Megatron、Torch Memory Saver）以及 **SGLang** 作为默认推理后端。这些包需要 Linux x86_64 和
-CUDA 12.x 及兼容的 NVIDIA 驱动。
+这将安装 CUDA 依赖的训练包（Megatron、Torch Memory Saver）以及 **SGLang** 作为默认推理后端。这些包需要 Linux x86_64、
+CUDA 13 及 NVIDIA 驱动 **580 或更高版本**：SGLang 0.5.20 使用 torch 2.13，vLLM 0.33 使用 torch
+2.14，二者均基于 CUDA 13 （`+cu130`）构建。仅 SGLang Docker 镜像可通过 `cuda-compat-13-0` 额外支持较旧的
+R535–R575 主机驱动。
 
 #### 使用 vLLM 替代 SGLang
 
 SGLang 和 vLLM 锁定了互不兼容的 `torch` / `torchao` 版本，因此它们位于独立的 pyproject 文件中。默认的
-`pyproject.toml` 使用 SGLang；若需使用 vLLM，请使用 `pyproject.vllm.toml`：
+`pyproject.toml` 使用 SGLang；若需使用 vLLM，请使用 `pyproject.vllm.toml`。它会安装 vLLM 0.33 及基于 CUDA
+13 （`+cu130`）构建的 torch 2.14，因此主机需要 NVIDIA 驱动 580 或更高版本：
 
 ```bash
 cp pyproject.vllm.toml pyproject.toml
@@ -107,33 +111,36 @@ uv pip install -r pyproject.vllm.toml --extra cuda
 
 #### Flash Attention 预编译 Wheel
 
-Flash Attention v2 包含在 `--extra cuda` 中，但 PyPI 仅提供源码分发包，从源码编译耗时约 30 分钟。为跳过编译，请在运行
-`uv sync` **之前**安装**预编译 wheel**。
+SGLang 0.5.20（默认 `pyproject.toml`）使用 **torch 2.13 / CUDA 13**，并通过锁文件安装 Flash Attention
+4（`flash-attn-4`）。SGLang Docker 镜像还会从
+`mjun0812/flash-attention-prebuild-wheels`（`v0.9.47`） 安装预编译的 Flash Attention
+2（`flash-attn` 2.8.3，不包含 `flash_attn/cute` 以完整保留 `flash-attn-4`）和 Flash Attention
+3（`flash-attn-3` 3.0.0）wheel，从而开箱同时支持 `flash_attention_2`、`flash_attention_3` 和
+`flash_attention_4`。
 
-Flash Attention wheel 在编译时与特定 PyTorch 版本绑定。SGLang（默认 `pyproject.toml`）使用 **torch
-2.9**，vLLM（`pyproject.vllm.toml`）使用 **torch 2.10**，请选择对应的 wheel。将 `cpXYZ` 替换为您的 Python
-版本（3.11 对应 `cp311`，3.12 对应 `cp312`）。
-
-**SGLang**（默认，torch 2.9）：
+在非 Docker 的 torch 2.13 / CUDA 13 环境中，先安装锁文件中的依赖，再使用 `--no-deps` 安装对应的预编译 FA2 / FA3
+wheel：
 
 ```bash
-# Python 3.12
-uv pip install "https://github.com/mjun0812/flash-attention-prebuild-wheels/releases/download/v0.7.16/flash_attn-2.8.3+cu128torch2.9-cp312-cp312-linux_x86_64.whl"
-# Python 3.11
-# uv pip install "https://github.com/mjun0812/flash-attention-prebuild-wheels/releases/download/v0.7.16/flash_attn-2.8.3+cu128torch2.9-cp311-cp311-linux_x86_64.whl"
-
 uv sync --extra cuda
+# Python 3.12（在锁定的 FA4 基础上补充安装 FA2 和 FA3）
+uv pip install --no-deps \
+  "https://github.com/mjun0812/flash-attention-prebuild-wheels/releases/download/v0.9.47/flash_attn-2.8.3+cu130torch2.13-cp312-cp312-linux_x86_64.whl" \
+  "https://github.com/mjun0812/flash-attention-prebuild-wheels/releases/download/v0.9.47/flash_attn_3-3.0.0+cu130torch2.13gite2743ab-cp39-abi3-linux_x86_64.whl"
 ```
 
-**vLLM**（torch 2.10，需要 `pyproject.vllm.toml`）：
+独立的 vLLM 环境使用 Flash Attention v2。其 wheel 在编译时与特定 PyTorch 版本绑定。为避免从源码编译， 请在运行 `uv sync`
+**之前**安装对应的预编译 wheel。将 `cpXYZ` 替换为 Python 版本（3.11 对应 `cp311`， 3.12 对应 `cp312`）。
+
+**vLLM**（torch 2.14，CUDA 13，需要 `pyproject.vllm.toml`）：
 
 ```bash
 cp pyproject.vllm.toml pyproject.toml
 cp uv.vllm.lock uv.lock
 # Python 3.12
-uv pip install "https://github.com/mjun0812/flash-attention-prebuild-wheels/releases/download/v0.7.16/flash_attn-2.8.3+cu128torch2.10-cp312-cp312-linux_x86_64.whl"
+uv pip install "https://github.com/mjun0812/flash-attention-prebuild-wheels/releases/download/v0.10.0/flash_attn-2.8.3+cu130torch2.14-cp312-cp312-linux_x86_64.whl"
 # Python 3.11
-# uv pip install "https://github.com/mjun0812/flash-attention-prebuild-wheels/releases/download/v0.7.16/flash_attn-2.8.3+cu128torch2.10-cp311-cp311-linux_x86_64.whl"
+# uv pip install "https://github.com/mjun0812/flash-attention-prebuild-wheels/releases/download/v0.10.0/flash_attn-2.8.3+cu130torch2.14-cp311-cp311-linux_x86_64.whl"
 
 uv sync --extra cuda
 ```
@@ -149,10 +156,9 @@ CUDA 的训练和推理功能将不可用。此配置仅适用于开发、测试
 - `vllm`：vLLM 推理引擎（在 `pyproject.vllm.toml` 中）
 - `megatron`：Megatron 训练后端
 - `tms`：Torch Memory Saver
-- `flash-attn`：Flash Attention v2
 - `kernels`：Hugging Face Kernels 运行时
-- `cuda-train`：仅训练包（megatron + tms + kernels，不含推理后端）
-- `cuda`：cuda-train + 推理后端 + flash-attn
+- `cuda-train`：仅训练包（megatron + tms + kernels + torchao，不含推理后端）
+- `cuda`：cuda-train + SGLang 推理后端（包括 Flash Attention 4）
 
 ### 在训练中使用 Hugging Face Kernels
 
@@ -181,12 +187,12 @@ actor:
 Docker 镜像包含 `pyproject.toml` 中没有的额外编译包。这些包需要 CUDA，必须从源码编译。如果使用自定义环境（非
 Docker）且需要这些包的优化（例如 FP8 训练、融合 Adam 内核），请在运行 `uv sync --extra cuda` 后手动安装：
 
-| 包                | 用途                              | 安装命令                                                                                                                                                          |
-| ----------------- | --------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| grouped_gemm      | Megatron 中的 MoE 模型支持        | `uv pip install --no-build-isolation git+https://github.com/fanshiqing/grouped_gemm@v1.1.4`                                                                       |
-| NVIDIA apex       | Megatron 中的融合 Adam 等         | `NVCC_APPEND_FLAGS="--threads 4" APEX_PARALLEL_BUILD=8 APEX_CPP_EXT=1 APEX_CUDA_EXT=1 uv pip install --no-build-isolation git+https://github.com/NVIDIA/apex.git` |
-| TransformerEngine | Megatron 中的 FP8 训练、优化 GEMM | `uv pip install --no-build-isolation git+https://github.com/NVIDIA/TransformerEngine.git@stable`                                                                  |
-| flash-attn-3      | Flash Attention v3（Hopper）      | 从源码构建，请参阅 [Dockerfile](https://github.com/areal-project/AReaL/blob/main/Dockerfile)                                                                      |
+| 包                | 用途                                  | 安装命令                                                                                                                                                          |
+| ----------------- | ------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| grouped_gemm      | Megatron 中的 MoE 模型支持            | `uv pip install --no-build-isolation git+https://github.com/fanshiqing/grouped_gemm@v1.1.4`                                                                       |
+| NVIDIA apex       | Megatron 中的融合 Adam 等             | `NVCC_APPEND_FLAGS="--threads 4" APEX_PARALLEL_BUILD=8 APEX_CPP_EXT=1 APEX_CUDA_EXT=1 uv pip install --no-build-isolation git+https://github.com/NVIDIA/apex.git` |
+| TransformerEngine | Megatron 中的 FP8 训练、优化 GEMM     | `uv pip install --no-build-isolation git+https://github.com/NVIDIA/TransformerEngine.git@stable`                                                                  |
+| flash-attn-3      | Flash Attention v3（Ampere / Hopper） | 预编译 wheel，请参阅 [Dockerfile](https://github.com/areal-project/AReaL/blob/main/Dockerfile)                                                                    |
 
 **重要**：这些包需要 `--no-build-isolation`，因为它们需要访问已安装的 PyTorch 进行 CUDA 编译。先通过
 `uv sync --extra cuda` 安装 PyTorch，然后再尝试安装这些包。
@@ -208,7 +214,7 @@ Docker）且需要这些包的优化（例如 FP8 训练、融合 Adam 内核）
 **注意**：
 
 - FlashMLA 和 DeepGEMM 需要 Hopper（H100/H800）或更新的 GPU。
-- DeepEP 需要 NVSHMEM 用于节点间和低延迟功能。Docker 镜像通过 pip 安装 `nvidia-nvshmem-cu12`，DeepEP 会自动检测。
+- DeepEP 需要 NVSHMEM 用于节点间和低延迟功能。SGLang 镜像通过锁文件安装 `nvidia-nvshmem-cu13`，DeepEP 会自动检测。
 - flash-linear-attention 使用纯 Triton 内核，可在任意 GPU 上运行。
 - 这些包在 Docker 构建期间从 GitHub 克隆和编译。手动安装时，确保为 FlashMLA 和 DeepGEMM 初始化 git
   子模块（`git submodule update --init --recursive`），因为它们依赖 CUTLASS。

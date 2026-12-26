@@ -295,6 +295,12 @@ class CamelRLVRWorkflow(RolloutWorkflow):
         return client.export_interactions(style="individual")
 ```
 
+> **Note**: `style="individual"` exports several samples per episode. On grouped
+> rollouts (`n_samples >= 2`) this is incompatible with group-relative normalization
+> (`mean_level: group` / `std_level: group`) and raises a non-retryable
+> `WorkflowContractError`; use `style="concat"` or batch-level normalization there. See
+> the [grouped-rollout contract](../reference/rollout_workflow.md#grouped-rollout).
+
 **Key points:**
 
 - **Parallel episode execution**: AReaL's training loop calls `arun_episode` in parallel
@@ -335,6 +341,18 @@ frameworks and SDKs:
   the
   [LangChain example](https://github.com/areal-project/AReaL/blob/main/areal/workflow/langchain/math_agent.py)
   for details.
+
+- The
+  **[OpenEnv examples](https://github.com/areal-project/AReaL/tree/main/examples/openenv)**
+  include a single-step Echo check that runs without model inference. The Echo training
+  example returns zero rewards. For per-turn rewards, use GridWorld. It sets
+  `reward_mode` to `dense` and `rollout.agent.export_style` to `individual` so each
+  completion receives its own discounted return.
+
+- **[Harbor](https://github.com/areal-project/AReaL/tree/main/examples/harbor)** runs
+  built-in agents such as Terminus-2 on sandboxed tasks. The separate
+  [Terminal-Bench 1.0 recipe](https://github.com/areal-project/AReaL/tree/main/examples/terminal_bench/harbor)
+  trains a CAMEL agent with Qwen3.5-4B on one GPU and evaluates it on held-out tasks.
 
 ## Online Mode
 

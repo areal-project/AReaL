@@ -14,11 +14,44 @@ import aiohttp
 import orjson
 import torch
 
+from areal.infra.rpc import rdma_tensor_batch as transport
 from areal.infra.utils.concurrent import run_async_task
-from areal.infra.utils.http import DEFAULT_REQUEST_TIMEOUT, get_default_connector
+from areal.infra.utils.http import (
+    DEFAULT_REQUEST_TIMEOUT,
+    arequest_with_retry,
+    get_default_connector,
+)
 from areal.utils import logging
 
 logger = logging.getLogger("HttpRTensor")
+
+
+@dataclass(frozen=True)
+class RTensorDrainReceipt:
+    """Typed proof that one controller drained its registered consumers.
+
+    This receipt describes one controller fan-out. Cross-role lease ownership
+    remains with the caller until the runtime has a dynamic consumer registry;
+    callers must collect a receipt from every role that localized the batch
+    before releasing its storage owner.
+    """
+
+    consumer_role: str
+    shard_count: int
+    source_node_count: int
+    consumer_dp_head_count: int
+
+    def __post_init__(self) -> None:
+        if not self.consumer_role:
+            raise ValueError("consumer_role must be a non-empty string")
+        for name in (
+            "shard_count",
+            "source_node_count",
+            "consumer_dp_head_count",
+        ):
+            value = getattr(self, name)
+            if value < 0:
+                raise ValueError(f"{name} must be non-negative, got {value}")
 
 
 class RTensorBackend(Protocol):
@@ -52,7 +85,9 @@ class RTensorBackend(Protocol):
         """
         ...
 
-    async def delete(self, node_addr: str, shard_ids: list[Any]) -> None:
+    async def delete(
+        self, node_addr: str, shard_ids: list[Any]
+    ) -> dict[str, Any] | None:
         """Delete shards from storage.
 
         Parameters
@@ -61,6 +96,11 @@ class RTensorBackend(Protocol):
             The node address where shards are stored
         shard_ids : list[Any]
             List of shard IDs to delete
+
+        Returns
+        -------
+        dict[str, Any] | None
+            Storage-node cleanup statistics when provided by the backend.
         """
         ...
 
@@ -161,15 +201,64 @@ class HttpRTensorBackend:
         max_retries: int = 3,
         retry_delay: float = 1.0,
     ) -> list[torch.Tensor]:
+        shard_ids = [shard.shard_id for _, shard in grouped]
+        if not transport.enabled():
+            return await self._fetch_http(
+                session, node_addr, shard_ids, max_retries, retry_delay
+            )
+
+        try:
+            return await transport.fetch(session, node_addr, shard_ids)
+        except (
+            OSError,
+            aiohttp.ClientError,
+            transport.RTensorTransportUnavailableError,
+        ) as exc:
+            reason = (
+                str(exc)
+                if isinstance(exc, transport.RTensorTransportUnavailableError)
+                else type(exc).__name__
+            )
+            logger.warning("RTENSOR_HTTP_FALLBACK peer=%s reason=%s", node_addr, reason)
+        async with transport.runtime.inflight_limit("http"):
+            # Preserve the old JSON protocol for mixed deployments. Bound the
+            # amplification from encoding and decoding by fetching one at a time.
+            result = []
+            for sid in shard_ids:
+                (tensor,) = await self._fetch_http(
+                    session, node_addr, [sid], max_retries, retry_delay
+                )
+                transport.runtime.record("http", tensor.nbytes, reason=reason)
+                logger.info(
+                    "RTENSOR_TRANSFER mode=http peer=%s bytes=%d reason=%s",
+                    node_addr,
+                    tensor.nbytes,
+                    reason,
+                )
+                result.append(tensor)
+            return result
+
+    async def _fetch_http(
+        self,
+        session: aiohttp.ClientSession,
+        node_addr: str,
+        shard_ids: list[str],
+        max_retries: int,
+        retry_delay: float,
+    ) -> list[torch.Tensor]:
         from areal.infra.rpc.serialization import deserialize_value
 
-        shard_ids = [shard.shard_id for _, shard in grouped]
+        payload: dict[str, Any] = {"shard_ids": shard_ids}
+        limit = None
+        if transport.enabled():
+            limit = transport.HTTP_MAX_BYTES
+            payload["max_response_bytes"] = limit
         url = f"http://{node_addr}/data/batch"
         last_exception = None
 
         for attempt in range(max_retries):
             try:
-                async with session.post(url, json={"shard_ids": shard_ids}) as resp:
+                async with session.post(url, json=payload) as resp:
                     if resp.status != 200:
                         error_body = (await resp.text()).strip()
                         detail = f" body={error_body}" if error_body else ""
@@ -177,14 +266,18 @@ class HttpRTensorBackend:
                             f"Failed to fetch shard batch from {url}: {resp.status}{detail}"
                         )
 
+                    if limit is not None and (
+                        resp.content_length is None or resp.content_length > limit
+                    ):
+                        raise MemoryError("RTensor fallback exceeds wire budget")
                     data_bytes = await resp.read()
                     serialized_data = orjson.loads(data_bytes)
                     tensors = cast(
                         list[torch.Tensor], deserialize_value(serialized_data)
                     )
-                    if len(tensors) != len(grouped):
+                    if len(tensors) != len(shard_ids):
                         raise RuntimeError(
-                            f"Batch fetch from {url} returned {len(tensors)} shards for {len(grouped)} requested"
+                            f"Batch fetch from {url} returned {len(tensors)} shards for {len(shard_ids)} requested"
                         )
                     return tensors
             except (TimeoutError, aiohttp.ClientError) as e:
@@ -206,7 +299,7 @@ class HttpRTensorBackend:
         )
 
     def fetch(self, shards: list[TensorShardInfo]) -> list[torch.Tensor]:
-        """Fetch multiple shards concurrently via HTTP using a single session."""
+        """Fetch shards by peer using HTTP control and the selected data plane."""
         if not shards:
             return []
 
@@ -225,8 +318,11 @@ class HttpRTensorBackend:
                 async def _fetch_node(
                     node_addr: str, grouped: list[tuple[int, TensorShardInfo]]
                 ) -> None:
-                    for start in range(0, len(grouped), self.max_shards_per_request):
-                        chunk = grouped[start : start + self.max_shards_per_request]
+                    limit = self.max_shards_per_request
+                    if transport.enabled():
+                        limit = min(limit, transport.MAX_SHARDS)
+                    for start in range(0, len(grouped), limit):
+                        chunk = grouped[start : start + limit]
                         tensors = await self._fetch_shard_group(
                             session, node_addr, chunk
                         )
@@ -252,21 +348,24 @@ class HttpRTensorBackend:
         _store_local(shard_id, tensor)
         return shard_id
 
-    async def delete(self, node_addr: str, shard_ids: list[str]) -> None:
-        """Delete shards via HTTP DELETE request."""
-        from areal.utils.network import format_hostport, split_hostport
-
-        try:
-            host, port = split_hostport(node_addr)
-            base = format_hostport(host, port)
-        except ValueError:
-            base = node_addr
+    async def delete(self, node_addr: str, shard_ids: list[str]) -> dict[str, Any]:
+        """Delete shards with retries and return storage-node cleanup statistics."""
         async with self._create_session() as session:
-            async with session.delete(
-                f"http://{base}/data/clear", json={"shard_ids": shard_ids}
-            ) as resp:
-                if resp.status == 200:
-                    await resp.json()
+            result = await arequest_with_retry(
+                node_addr,
+                "/data/clear",
+                payload={"shard_ids": shard_ids},
+                session=session,
+                method="DELETE",
+                max_retries=3,
+                timeout=10,
+            )
+        if not isinstance(result, dict) or result.get("status") != "ok":
+            raise RuntimeError(
+                f"Invalid response while clearing RTensor shards on {node_addr}: "
+                f"{result!r}"
+            )
+        return result
 
 
 _backend: RTensorBackend | None = None
@@ -329,6 +428,16 @@ def fetch_buffer_stats() -> dict[str, int]:
         return {"num_entries": len(_fetch_buffer)}
 
 
+def fetch_buffer_matching_stats(shard_ids: Iterable[Any]) -> dict[str, int]:
+    """Return total and requested-shard counts for strict drain verification."""
+    requested = set(shard_ids)
+    with _fetch_buffer_lock:
+        return {
+            "num_entries": len(_fetch_buffer),
+            "matching_entries": sum(sid in _fetch_buffer for sid in requested),
+        }
+
+
 def flatten_shard_ids(obj: Any) -> list[Any]:
     """Collect all RTensor shard IDs from a nested structure as a flat list.
 
@@ -369,11 +478,15 @@ class RTensor:
         return self.data
 
     @staticmethod
-    def remotize(obj: Any, node_addr: str) -> Any:
+    def remotize(
+        obj: Any, node_addr: str, *, preserve_tensor_aliases: bool = False
+    ) -> Any:
         """Convert tensors to RTensors in nested structures.
 
         For dict objects that look like trajectory dicts (contain attention_mask),
         trailing padding is trimmed before storage to keep each RTensor compact.
+        When ``preserve_tensor_aliases`` is enabled, repeated references to the
+        same tensor object share one stored shard for this root call.
 
         Parameters
         ----------
@@ -381,59 +494,108 @@ class RTensor:
             Object potentially containing tensors
         node_addr : str
             Node address for shard storage
+        preserve_tensor_aliases : bool, default=False
+            Preserve tensor object aliases as shared RTensor shards. Distinct
+            tensor objects are never merged, even when their values match.
 
         Returns
         -------
         Any
             Object with tensors converted to RTensors
         """
+        tensor_memo = {} if preserve_tensor_aliases else None
+        return RTensor._remotize_recursive(obj, node_addr, tensor_memo)
+
+    @staticmethod
+    def _remotize_recursive(
+        obj: Any,
+        node_addr: str,
+        tensor_memo: dict[int, tuple[torch.Tensor, RTensor]] | None,
+    ) -> Any:
         if obj is None:
             return None
 
         if isinstance(obj, torch.Tensor):
+            tensor_id = id(obj)
+            if tensor_memo is not None and tensor_id in tensor_memo:
+                return tensor_memo[tensor_id][1]
+
             tensor = obj.detach().cpu()
             shard_id = get_backend().store(tensor)
             shard = TensorShardInfo(
                 shard_id=shard_id,
                 node_addr=node_addr,
             )
-            return RTensor(shard=shard, data=tensor.to("meta"))
+            remote_tensor = RTensor(shard=shard, data=tensor.to("meta"))
+            if tensor_memo is not None:
+                # Compaction creates temporary tensor objects. Keep them alive
+                # until this root call ends so their Python IDs cannot be reused.
+                tensor_memo[tensor_id] = (obj, remote_tensor)
+            return remote_tensor
 
         if isinstance(obj, dict):
             # Compact trajectory dicts by trimming padding before storage.
             # split_and_unpad_tensor auto-derives trim lengths from attention_mask.
             attn_mask = obj.get("attention_mask")
             if isinstance(attn_mask, torch.Tensor) and attn_mask.ndim >= 2:
-                from areal.utils.data import split_and_unpad_tensor
+                from areal.utils.data import is_multi_modal_key, split_and_unpad_tensor
+
+                # Compaction trims token padding, but split_and_unpad_tensor
+                # deep-copies non-tensor fields. Keep immutable vision tensors
+                # out of that copy so aliases across trajectories still reach
+                # the root call's tensor memo.
+                shared_multimodal = (
+                    {k: v for k, v in obj.items() if is_multi_modal_key(k)}
+                    if tensor_memo is not None
+                    else {}
+                )
+                compact_input = {
+                    k: v for k, v in obj.items() if k not in shared_multimodal
+                }
 
                 compacted = split_and_unpad_tensor(
-                    obj,
+                    compact_input,
                     n_trajs=1,
                     traj_group_sizes=[attn_mask.shape[0]],
                 )
                 if compacted is not None:
                     obj = compacted[0]
-            return {k: RTensor.remotize(v, node_addr=node_addr) for k, v in obj.items()}
+                    obj.update(shared_multimodal)
+            return {
+                k: RTensor._remotize_recursive(v, node_addr, tensor_memo)
+                for k, v in obj.items()
+            }
 
         if isinstance(obj, list):
-            return [RTensor.remotize(item, node_addr=node_addr) for item in obj]
+            return [
+                RTensor._remotize_recursive(item, node_addr, tensor_memo)
+                for item in obj
+            ]
 
         if isinstance(obj, tuple):
-            return tuple(RTensor.remotize(item, node_addr=node_addr) for item in obj)
+            return tuple(
+                RTensor._remotize_recursive(item, node_addr, tensor_memo)
+                for item in obj
+            )
 
         return obj
 
     @staticmethod
-    def localize(obj: Any) -> Any:
+    def localize(obj: Any, *, preserve_tensor_aliases: bool = False) -> Any:
         """Convert RTensors to local tensors in nested structures.
 
         Inverse of remotize() - fetches remote data and converts to local tensors.
         All remote fetches are batched concurrently for performance.
+        When ``preserve_tensor_aliases`` is enabled, RTensors that reference the
+        same shard are fetched once and resolve to the same local tensor object.
 
         Parameters
         ----------
         obj : Any
             Object potentially containing RTensors
+        preserve_tensor_aliases : bool, default=False
+            Preserve aliases represented by repeated shard IDs within this root
+            call. The default retains the existing localization behavior.
 
         Returns
         -------
@@ -443,6 +605,10 @@ class RTensor:
         # Pre-fetch all remote tensors concurrently
         rtensors: list[RTensor] = []
         RTensor._collect_all(obj, rtensors)
+        if preserve_tensor_aliases:
+            RTensor._localize_preserving_aliases(rtensors)
+            return RTensor._localize_recursive(obj)
+
         meta_rtensors = [rt for rt in rtensors if rt.data.is_meta]
         if meta_rtensors:
             # Resolve as many as possible from the client-side fetch buffer.
@@ -466,6 +632,46 @@ class RTensor:
 
         # Recursively replace RTensors with local tensors (all buffer hits now)
         return RTensor._localize_recursive(obj)
+
+    @staticmethod
+    def _localize_preserving_aliases(rtensors: list[RTensor]) -> None:
+        """Resolve each shard once and assign its tensor to every reference."""
+        references_by_shard: dict[Any, list[RTensor]] = {}
+        for rtensor in rtensors:
+            references_by_shard.setdefault(rtensor.shard.shard_id, []).append(rtensor)
+
+        misses: dict[Any, list[RTensor]] = {}
+
+        with _fetch_buffer_lock:
+            for shard_id, references in references_by_shard.items():
+                tensor = next(
+                    (
+                        rtensor.data
+                        for rtensor in references
+                        if not rtensor.data.is_meta
+                    ),
+                    None,
+                )
+                if tensor is None:
+                    tensor = _fetch_buffer.get(shard_id)
+
+                if tensor is not None:
+                    for rtensor in references:
+                        rtensor.data = tensor
+                else:
+                    misses[shard_id] = references
+
+        if not misses:
+            return
+
+        representatives = [references[0] for references in misses.values()]
+        results = get_backend().fetch([rtensor.shard for rtensor in representatives])
+        with _fetch_buffer_lock:
+            for references, tensor in zip(misses.values(), results, strict=True):
+                shard_id = references[0].shard.shard_id
+                _fetch_buffer[shard_id] = tensor
+                for rtensor in references:
+                    rtensor.data = tensor
 
     @staticmethod
     def _collect_all(obj: Any, result: list[RTensor]) -> None:
@@ -528,7 +734,7 @@ class RTensor:
         return shards_by_node
 
     @staticmethod
-    async def clear_node(node_addr: str, shard_ids: list[Any]) -> None:
+    async def clear_node(node_addr: str, shard_ids: list[Any]) -> dict[str, Any] | None:
         """Clear shards from a node and evict them from the fetch buffer.
 
         Parameters
@@ -537,11 +743,16 @@ class RTensor:
             The node address
         shard_ids : list[Any]
             List of shard IDs to delete
+
+        Returns
+        -------
+        dict[str, Any] | None
+            Storage-node cleanup statistics when provided by the backend.
         """
         with _fetch_buffer_lock:
             for sid in shard_ids:
                 _fetch_buffer.pop(sid, None)
-        await get_backend().delete(node_addr, shard_ids)
+        return await get_backend().delete(node_addr, shard_ids)
 
     @property
     def shape(self) -> torch.Size:
@@ -569,8 +780,8 @@ class RTensor:
 # =============================================================================
 
 # Global tensor data storage for distributed batch
-# Storage: shard_id -> Tensor
-_storage: dict[str, torch.Tensor] = {}
+# A new generation on every store also covers remove followed by reuse of an ID.
+_storage: dict[str, tuple[torch.Tensor, str]] = {}
 _storage_lock = Lock()
 _storage_stats: dict[str, int] = defaultdict(int)
 
@@ -579,7 +790,7 @@ def _store_local(shard_id: str, tensor: torch.Tensor) -> None:
     """Store a tensor shard in local storage (internal use)."""
     global _storage, _storage_lock, _storage_stats
     with _storage_lock:
-        _storage[shard_id] = tensor
+        _storage[shard_id] = (tensor, uuid.uuid4().hex)
         _storage_stats[shard_id] = tensor.nbytes
 
 
@@ -592,10 +803,17 @@ def fetch(shard_id: str) -> torch.Tensor:
     """Retrieve a tensor shard from global storage."""
     global _storage, _storage_lock
     with _storage_lock:
-        tensor = _storage.get(shard_id)
-        if tensor is None:
+        entry = _storage.get(shard_id)
+        if entry is None:
             raise KeyError(f"Shard {shard_id} not found in storage")
-        return tensor
+        return entry[0]
+
+
+def fetch_versioned(shard_ids: list[str]) -> tuple[list[torch.Tensor], list[str]]:
+    """Capture immutable shard references and their generations under one lock."""
+    with _storage_lock:
+        entries = [_storage[sid] for sid in shard_ids]
+    return [t for t, _ in entries], [version for _, version in entries]
 
 
 def remove(shard_id: str) -> int:

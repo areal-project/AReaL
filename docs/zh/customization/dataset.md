@@ -111,6 +111,8 @@ class RLVRWorkflow(RolloutWorkflow):
 ```python
 from datasets import load_dataset
 
+from areal.utils.hf_utils import apply_chat_template
+
 def get_gsm8k_rl_dataset(
     path: str,
     split: str,
@@ -135,10 +137,10 @@ def get_gsm8k_rl_dataset(
     if max_length is not None:
 
         def filter_length(sample):
-            # Tokenize the user content to check length
-            content = sample["messages"][0]["content"]
-            tokens = tokenizer.encode(content)
-            return len(tokens) <= max_length
+            prompt_ids = apply_chat_template(
+                tokenizer, sample["messages"], add_generation_prompt=True, tokenize=True
+            )
+            return len(prompt_ids) <= max_length
 
         dataset = dataset.filter(filter_length)
 

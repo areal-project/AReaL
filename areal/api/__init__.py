@@ -24,6 +24,11 @@ __all__ = [
     "LocalInfServerInfo",
     "WorkflowLike",
     "AgentWorkflow",
+    "ProxyEndpoint",
+    "EpisodeOutcome",
+    "EnvBackend",
+    "EnvRegistry",
+    "ENV_REGISTRY",
 ]
 
 _LAZY_IMPORTS = {
@@ -50,6 +55,11 @@ _LAZY_IMPORTS = {
     "AgentWorkflow": "areal.api.workflow_api",
     "AsyncRewardWrapper": "areal.api.reward_api",
     "RolloutWorkflow": "areal.api.workflow_api",
+    "ProxyEndpoint": "areal.api.env_api",
+    "EpisodeOutcome": "areal.api.env_api",
+    "EnvBackend": "areal.api.env_api",
+    "EnvRegistry": "areal.api.env_api",
+    "ENV_REGISTRY": "areal.api.env_api",
 }
 
 
