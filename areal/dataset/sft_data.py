@@ -63,7 +63,7 @@ def load_sft_dataset(
         directory /= split
     features = dataset.features.copy()
     if allow_attention_mask:
-        # The global planner validates the mask and crops the corresponding rows.
+        # The indexed loader validates the mask and crops the corresponding rows.
         features.pop("attention_mask", None)
     if features != SFT_FEATURES:
         raise ValueError(f"Expected pretokenized multimodal SFT data at {directory}")
@@ -73,6 +73,15 @@ def load_sft_dataset(
         if image_token_id is not None and info["image_token_id"] != image_token_id:
             raise ValueError("SFT image token ID does not match the model")
     return dataset.with_format("torch")
+
+
+def uses_indexed_sft(config) -> bool:
+    """Whether both training and validation read the planned Arrow rows."""
+    return (
+        getattr(config, "microbatch_planner", "local") == "global"
+        or (getattr(config, "dataset_kwargs", None) or {}).get("pack_tail_policy")
+        is not None
+    )
 
 
 def load_sft_split(
@@ -92,8 +101,7 @@ def load_sft_split(
             path,
             config.split,
             image_token_id,
-            allow_attention_mask=allow_attention_mask
-            or getattr(config, "microbatch_planner", "local") == "global",
+            allow_attention_mask=allow_attention_mask or uses_indexed_sft(config),
         )
 
     return load_message_dataset(

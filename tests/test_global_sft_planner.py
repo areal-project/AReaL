@@ -75,16 +75,18 @@ def _loader(
     dataset,
     *,
     batch_size=4,
+    planner="global",
     rank=None,
     shuffle=False,
     drop_last=False,
     seed=17,
+    num_workers=0,
     **options,
 ):
     config = TrainDatasetConfig(
-        microbatch_planner="global",
+        microbatch_planner=planner,
         batch_size=batch_size,
-        num_workers=0,
+        num_workers=num_workers,
         shuffle=shuffle,
         drop_last=drop_last,
         dataset_kwargs=options,
@@ -711,3 +713,195 @@ def test_megatron_eval_reads_both_tokens_and_images_from_validation(tmp_path):
         )
         assert item.orig_mb["input_ids"].tolist() == [1, expected, 2]
         assert item.padded_mb["pixel_values"].item() == expected
+
+
+@pytest.mark.parametrize("policy", ["keep", "drop", "split", "rollover"])
+@pytest.mark.parametrize("shuffle", [False, True])
+@pytest.mark.parametrize("window", [None, 4])
+def test_pack_tail_policy_is_independent_of_planner(tmp_path, policy, shuffle, window):
+    # Nine long rows and 24 short rows. Even the tightest split has enough
+    # trajectories for a full batch without ever cutting a trajectory.
+    ds = _data(tmp_path, [64, 16, 16, 16] * 8 + [64])
+    opts = dict(packing=True, pack_tail_policy=policy)
+    if window:
+        opts["pack_window_size"] = window
+
+    def make(planner, rank=None):
+        return _loader(
+            ds,
+            planner=planner,
+            rank=rank,
+            shuffle=shuffle,
+            drop_last=policy == "keep",
+            **opts,
+        )[0]
+
+    local, glob = make("local"), make("global")
+    assert local.dataset.epoch_steps == glob.dataset.epoch_steps
+    loaders = [local, glob]
+    streams = [cycle_dataloader(dl) for dl in loaders]
+    replicas = [
+        [cycle_dataloader(make(p, r)) for r in [0, 1]] for p in ["local", "global"]
+    ]
+    for epoch in range(3):
+        seen = []
+        for _ in range(glob.dataset.epoch_steps[epoch]):
+            a, b = [next(it) for it in streams]
+            assert _ids(a) == _ids(b)
+            assert [x["sft_pack_indices"].tolist() for x in a] == [
+                x["sft_pack_indices"].tolist() for x in b
+            ]
+            for ranks in replicas:
+                assert sorted(r for it in ranks for r in _ids(next(it))) == sorted(
+                    _ids(a)
+                )
+            real = sum(bool(x["attention_mask"].any()) for x in a)
+            assert real == 4 or policy == "keep"
+            seen.extend(_ids(a))
+        if policy in ("keep", "split"):
+            assert sorted(seen) == list(range(len(ds)))
+        elif policy == "drop":
+            assert len(set(seen)) == len(seen) <= len(ds)
+        assert glob.sampler.epoch == local.sampler.epoch == epoch
+
+
+@pytest.mark.parametrize("planner", ["local", "global"])
+@pytest.mark.parametrize("workers", [0, 1])
+def test_explicit_rollover_preserves_antllm_stream_and_recovery(
+    tmp_path, planner, workers
+):
+    ds = _data(tmp_path, [64] * 5)
+    # Seed 17, five physical packs. Each training epoch consumes eight packs.
+    expected = [
+        [3, 2, 0, 4, 1, 0, 2, 4],
+        [3, 1, 4, 1, 0, 2, 3, 1],
+        [2, 4, 0, 3, 2, 1, 0, 4],
+    ]
+
+    def make():
+        return _loader(
+            ds,
+            planner=planner,
+            pack_window_size=4,
+            fixed_pack_token_budget=64,
+            num_workers=workers,
+            pack_tail_policy="rollover",
+        )[0]
+
+    dl = make()
+    stream = cycle_dataloader(dl)
+    for ep in range(3):
+        assert len(dl) == 2
+        for offset in [0, 4]:
+            if ep == 1:
+                state = dl.state_dict()
+                new = make()
+                new.load_state_dict(state)
+                _restore_sampler_epoch_for_recovery(
+                    new,
+                    SimpleNamespace(
+                        last_step_info=SimpleNamespace(epoch=dl.sampler.epoch)
+                    ),
+                )
+                dl = new
+                stream = cycle_dataloader(new)
+            assert _ids(next(stream)) == expected[ep][offset : offset + 4]
+
+
+@pytest.mark.parametrize("planner", ["local", "global"])
+def test_explicit_keep_preserves_natural_packs_on_short_tail(tmp_path, planner):
+    ds = _data(tmp_path, [32, 32, 64, 64, 64, 64])
+    loader, reader, spec = _loader(
+        ds, planner=planner, pack_window_size=2, pack_tail_policy="keep"
+    )
+    batches = list(loader)
+    assert len(batches) == 2
+    # Best fit pops the last row first on equal lengths.
+    assert sorted(_ids(batches[0])) == [0, 1, 2, 3, 5]
+    assert _ids(batches[1]) == [4]
+    mbs = reader.microbatches(
+        concat_batch(batches[1])[0],
+        spec,
+        pack_align_to=64,
+        preferred_pack_align_to=None,
+    )
+    assert mbs.data["sft_pack_counts"] == (1, 2)
+    assert mbs.transport_dummy_count == 1
+
+
+@pytest.mark.parametrize("planner", ["local", "global"])
+@pytest.mark.parametrize(
+    "options",
+    [
+        {"packing": True, "pack_tail_policy": "unknown"},
+        {"pack_window_size": 2, "fixed_pack_token_budget": 63.5},
+        {"pack_window_size": 2, "fixed_pack_token_budget": True},
+        {"pack_tail_policy": "split"},
+        {"packing": True, "pack_tail_policy": "keep", "pack_batches_per_epoch": 2},
+        {"pack_window_size": 1, "pack_tail_policy": "split"},
+        {"pack_window_size": 0, "pack_tail_policy": "drop"},
+    ],
+)
+def test_pack_tail_policy_rejects_invalid_recipe(tmp_path, planner, options):
+    ds = _data(tmp_path, [64] * 5)
+    with pytest.raises(ValueError):
+        _loader(ds, planner=planner, **options)
+
+
+@pytest.mark.parametrize("planner", ["local", "global"])
+def test_explicit_drop_overrides_loader_and_split_honors_batch_count(tmp_path, planner):
+    ds = _data(tmp_path, [16] * 20)
+    options = dict(planner=planner, pack_window_size=4, drop_last=False)
+    dropped, _, _ = _loader(ds, pack_tail_policy="drop", **options)
+    assert dropped.dataset.epoch_steps == (1, 1, 1)
+    assert len(dropped) == 1
+    assert sorted(_ids(next(iter(dropped)))) == list(range(16))
+    split, _, _ = _loader(
+        ds, pack_tail_policy="split", pack_batches_per_epoch=3, **options
+    )
+    assert split.dataset.epoch_steps == (3, 3, 3)
+    assert sorted(row for batch in split for row in _ids(batch)) == list(range(20))
+
+
+def test_shuffled_rollover_slices_consecutive_passes():
+    from areal.dataset.sft_packing import PackSchedule
+
+    lengths = [64, 33, 19, 18, 16, 16, 16, 15, 15, 15, 15]
+    options = dict(window_size=4, seed=17, shuffle=True)
+    natural = PackSchedule(lengths, 64, 16, 4, policy="keep", epochs=10, **options)
+    stream = []
+    for ep in range(10):
+        natural.set_epoch(ep)
+        stream.extend(natural.packs)
+    schedule = PackSchedule(
+        lengths, 64, 16, 4, policy="rollover", epochs=5, batches_per_epoch=2, **options
+    )
+    assert schedule.epoch_steps == (2,) * 5
+    for ep in [0, 4, 2, 1, 3, 0]:
+        schedule.set_epoch(ep)
+        assert schedule.packs == stream[ep * 8 : ep * 8 + 8]
+
+
+@pytest.mark.parametrize("planner", ["local", "global"])
+def test_legacy_pack_budget_accepts_integral_yaml_float(tmp_path, planner):
+    ds = _data(tmp_path, [32, 32, 64, 64, 64])
+
+    def batches(budget):
+        loader, _, _ = _loader(
+            ds,
+            planner=planner,
+            batch_size=2,
+            pack_window_size=2,
+            fixed_pack_token_budget=budget,
+        )
+        return [
+            [item["sft_pack_indices"].tolist() for item in batch] for batch in loader
+        ]
+
+    assert batches(64.0) == batches(64)
+
+
+def test_global_trajectory_dataset_has_no_precomputed_packs(tmp_path):
+    loader, _, _ = _loader(_data(tmp_path, [32, 64, 64]))
+    assert loader.dataset.packs == []
+    assert not loader.dataset.prepacked and loader.dataset.epoch_steps == ()

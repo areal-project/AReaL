@@ -180,7 +180,57 @@ override its source, `chat_template` to a Jinja file, and `image_size` to the im
 processor's size mapping when reproducing a particular preprocessing recipe. Use
 `preprocessing_workers: 1` for serial conversion.
 
-### Default local planner
+### Choosing a pack tail policy
+
+Set `train_dataset.dataset_kwargs.pack_tail_policy` to keep the same training examples
+in each optimizer update when switching between `local` and `global`. For example, this
+recipe shuffles trajectories before forming windows and keeps a short final update.
+
+```yaml
+train_dataset:
+  microbatch_planner: local  # or global
+  batch_size: 32
+  shuffle: true
+  dataset_kwargs:
+    pack_window_size: 8
+    fixed_pack_token_budget: 262144
+    pack_tail_policy: keep
+```
+
+Use a positive `pack_window_size` or set `packing: true` alone for a split-wide window.
+The training batch size counts real packs. An explicit policy overrides training
+`drop_last`. Only `split` and `rollover` accept `pack_batches_per_epoch`.
+
+| Policy     | Treatment of the final update                                                                                              |
+| ---------- | -------------------------------------------------------------------------------------------------------------------------- |
+| `keep`     | Keep all natural packs. Only the last update may be short.                                                                 |
+| `drop`     | Discard an incomplete update. An empty epoch is an error.                                                                  |
+| `split`    | Split packs within their windows at trajectory boundaries to reach full batches. Reject impossible counts before training. |
+| `rollover` | Fill batches from a continuous pack stream. An epoch can include repeated trajectories or end before a full pass.          |
+
+With `keep`, `drop` or `split`, each epoch starts from the input order and optionally
+shuffles rows with `seed + epoch`. Both `keep` and `split` use each retained trajectory
+once. The default step count for `split` rounds the natural pack count up to full
+batches each epoch. For `rollover`, the first pass determines a constant step count
+unless overridden. With `shuffle: true` it reshuffles and repacks at each pass boundary.
+To replay the AntLLM recipe, use `rollover`, `shuffle: false`, top-level `seed: 12345`,
+window size 8 and a fixed token budget of 262144. This recipe forms seeded windows once
+and permutes the fixed packs on subsequent passes.
+
+Each scheduled pack runs as one microbatch. A single controller balances whole packs by
+input tokens across multiple DP replicas. With one replica, it retains the historical
+row-count sort. SPMD uses strided assignment for `local` and token balancing for
+`global`. If the pack count fails to align with DP or pipeline requirements, masked
+slots complete the schedule without changing the pack membership or batch boundaries.
+Both planners use the shared Arrow reader and the empty-slot restrictions described
+below. Validation uses the global planner on original trajectories with its own
+`drop_last` setting.
+
+Omit `pack_tail_policy` to replay older configurations. The historical local and global
+defaults differ, so switching only the planner in those recipes may change the data seen
+by an update.
+
+### Legacy local packing defaults
 
 The default `train_dataset.microbatch_planner: local` preserves existing recipes.
 Windowed packing counts batch size in packs. Set `shuffle: true` and `num_workers: 0` to
@@ -193,7 +243,7 @@ The planner counts steps for all epochs before initializing training. Each epoch
 its own pack count up to a multiple of the global batch size. The optimizer uses the sum
 of those step counts. Specify `pack_batches_per_epoch` only if every epoch can reach
 that count by splitting packs. An impossible count fails before worker creation. For
-global packing, use only `packing: true` as the packing option.
+split-wide packing, use only `packing: true` as the packing option.
 
 For historical windowed runs keep `shuffle: false`. With a fixed budget, the same packs
 rotate across passes and the next pass fills the last batch. Without a fixed budget,
@@ -208,11 +258,12 @@ ordering by row count. SPMD keeps its distributed sampler.
 ### Batching by trajectory
 
 To count original conversations in the global batch, remove `packing`,
-`pack_window_size`, `fixed_pack_token_budget` and `pack_batches_per_epoch` from
-`train_dataset.dataset_kwargs`. Setting only `packing: false` leaves windowed packing
-active if the other keys still have values. Keep the same model, input files and worker
-options. The following settings give a global batch of 128 trajectories and a 256
-Ki-token limit per microbatch including alignment padding.
+`pack_tail_policy`, `pack_window_size`, `fixed_pack_token_budget` and
+`pack_batches_per_epoch` from `train_dataset.dataset_kwargs`. Setting only
+`packing: false` leaves windowed packing active if the other keys still have values.
+Keep the same model, input files and worker options. The following settings give a
+global batch of 128 trajectories and a 256 Ki-token limit per microbatch including
+alignment padding.
 
 ```yaml
 actor:
@@ -229,15 +280,15 @@ train_dataset:
     # expert_placement: /shared/placement.csv
 ```
 
-For a finite JSONL split, the single controller visits every retained row once per
-complete epoch. With 1,302 rows this gives ten full updates and a final update of 22
-rows. Check the learning rate schedule and any step limit after switching batch units.
-The controller balances DP shards by input token count, including prompts. Megatron
-dynamically groups each shard into microbatches and synchronizes the count across DP.
-Each trajectory keeps its own attention, position and label boundaries in THD layout.
-The final batch must still supply enough real microbatches per DP replica for the
-pipeline. MoE training rejects dummy microbatches. SPMD uses a distributed sampler that
-can drop rows when the split size is uneven across replicas.
+With the local planner and a finite JSONL split, the single controller visits every
+retained row once per complete epoch. With 1,302 rows this gives ten full updates and a
+final update of 22 rows. Check the learning rate schedule and any step limit after
+switching batch units. The controller balances DP shards by input token count, including
+prompts. Megatron dynamically groups each shard into microbatches and synchronizes the
+count across DP. Each trajectory keeps its own attention, position and label boundaries
+in THD layout. The final batch must still supply enough real microbatches per DP replica
+for the pipeline. MoE training rejects dummy microbatches. SPMD uses a distributed
+sampler that can drop rows when the split size is uneven across replicas.
 
 ### Global microbatch planner
 
@@ -250,18 +301,18 @@ train_dataset:
   drop_last: false
 ```
 
-Both global modes use `seed + epoch` for shuffling. Without packing, the sampler selects
-`batch_size` trajectories and the planner groups them using aligned token lengths, the
-configured packing algorithm and the microbatch token limit. When a greedy allocation
-needs empty slots, the planner tries a compact allocation and then a bounded search over
-the shortest rows. This search is deterministic and can still leave empty slots if it
-reaches its limit.
+Global planning uses `seed + epoch` for ordinary trajectory shuffling. Without packing,
+the sampler selects `batch_size` trajectories and the planner groups them using aligned
+token lengths, the configured packing algorithm and the microbatch token limit. When a
+greedy allocation needs empty slots, the planner tries a compact allocation and then a
+bounded search over the shortest rows. This search is deterministic and can still leave
+empty slots if it reaches its limit.
 
-With windowed packing, shuffle precedes window formation and `batch_size` counts natural
-packs. With `packing: true` alone the window spans the split. Each epoch closes
-independently, including when shuffle is disabled. Remove `pack_batches_per_epoch` so
-the schedule follows the actual number of updates. Setting `drop_last: true` drops an
-incomplete final update.
+Without an explicit tail policy, global windowed packing shuffles before window
+formation when enabled and `batch_size` counts natural packs. With `packing: true` alone
+the window spans the split. Each epoch closes independently, including when shuffle is
+disabled. Remove `pack_batches_per_epoch` so the schedule follows the actual number of
+updates. Setting `drop_last: true` drops an incomplete final update.
 
 A fixed pack token budget counts raw tokens. Leave room in
 `actor.mb_spec.max_tokens_per_mb` for each row's TP/CP alignment and the final FP8
@@ -271,12 +322,13 @@ and an aligned limit of 262272 cover up to 15 extra tokens per row.
 Each DP replica receives the same number of microbatches, balanced by unpadded input
 tokens. Plain 1F1B can drain a short pipeline. The planner respects an explicit
 `n_mbs_divisor` and uses PP-sized groups for interleaving on backends supporting it.
-Packs split only at trajectory boundaries for that alignment. When full batches already
-align, the planner prefers to split within the final window. It compares DP token loads
-in the last two updates and can move the two fragments to the end of the same window. If
-the final window cannot supply enough splits, earlier windows in that epoch can
-contribute. For example, 257 natural packs at BS32 and DP2 can become 258 packs in nine
-updates. The last update then runs one microbatch per replica.
+Only the legacy global packing default can split existing packs for that alignment, at
+trajectory boundaries. When full batches already align, the planner prefers to split
+within the final window. It compares DP token loads in the last two updates and can move
+the two fragments to the end of the same window. If the final window cannot supply
+enough splits, earlier windows in that epoch can contribute. For example, 257 natural
+packs at BS32 and DP2 can become 258 packs in nine updates. The last update then runs
+one microbatch per replica.
 
 If too few trajectories can be separated, empty slots participate in communication and
 backward with zero training weight. At DP2 a single 256 Ki-token trajectory uses one

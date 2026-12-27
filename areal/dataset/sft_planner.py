@@ -4,21 +4,23 @@
 import math
 from dataclasses import dataclass
 
-import numpy as np
 import torch
 from datasets import Dataset
 
 from areal.api.alloc_mode import ParallelStrategy
 from areal.api.cli_args import MicroBatchSpec, TrainDatasetConfig, ValidDatasetConfig
 from areal.dataset.packed_sft import (
-    _fixed_packs,
-    _pack_window,
-    _split_to_count,
     pack_alignment,
     sft_row_length,
 )
+from areal.dataset.sft_packing import (
+    PackingOptions,
+    PackSchedule,
+    _pack_window,
+    _split_to_count,
+)
 from areal.utils.data import collate_samples_to_list
-from areal.utils.math import align, ceil_div
+from areal.utils.math import align
 from areal.utils.seqpack import balanced_greedy_partition, get_allocate_fn
 
 
@@ -154,7 +156,9 @@ class GlobalMicrobatchPlanner:
                 best, best_score = candidate, candidate_score
         return packs[:start] + best
 
-    def plan(self, items: list[list[int]], *, prepacked: bool) -> list[list[int]]:
+    def plan(
+        self, items: list[list[int]], *, prepacked: bool, preserve_packs: bool = False
+    ) -> list[list[int]]:
         """Prefer real pipeline work and retry compact packing before adding slots."""
         dp, pp = self.parallel.dp_size, self.parallel.pp_size
         unit = self.schedule_unit
@@ -185,12 +189,14 @@ class GlobalMicrobatchPlanner:
         target = align(len(packs), unit)
         if target == len(packs):
             return packs
-        available = sum(map(len, packs))
-        packs = _split_to_count(packs, self.lengths, min(target, available))
+        # Explicit pack schedules own membership, including short tails.
+        if not preserve_packs:
+            available = sum(map(len, packs))
+            packs = _split_to_count(packs, self.lengths, min(target, available))
         return packs + [[] for _ in range(target - len(packs))]
 
 
-class GlobalSFTDataset:
+class IndexedSFTDataset:
     """One item per trajectory or natural pack. Epoch boundaries precede DP alignment."""
 
     def __init__(
@@ -203,35 +209,24 @@ class GlobalSFTDataset:
         vpp_size: int,
         epochs: int,
         seed: int,
+        packing: PackingOptions | None = None,
     ) -> None:
         budget = spec.max_tokens_per_mb
         if not budget or budget <= 0 or config.batch_size <= 0:
             raise ValueError(
-                "Global SFT requires positive batch and microbatch budgets"
+                "Indexed SFT requires positive batch and microbatch budgets"
             )
         if spec.n_mbs_divisor < 1:
-            raise ValueError("Global SFT requires a positive n_mbs_divisor")
+            raise ValueError("Indexed SFT requires a positive n_mbs_divisor")
         if spec.granularity != 1:
-            raise ValueError("Global SFT requires trajectory granularity 1")
-        # Validation continues to count original trajectories and has its
-        # own shuffle/drop_last settings, independent of training windows.
-        options = (
-            {}
-            if isinstance(config, ValidDatasetConfig)
-            else (config.dataset_kwargs or {})
-        )
-        window = options.get("pack_window_size")
-        fixed = options.get("fixed_pack_token_budget")
-        if options.get("pack_batches_per_epoch") is not None:
-            raise ValueError(
-                "Global SFT derives step counts. Remove pack_batches_per_epoch"
-            )
-        if fixed is not None and window is None:
-            raise ValueError("fixed_pack_token_budget requires pack_window_size")
-        if window is not None and window < 1:
-            raise ValueError("pack_window_size must be positive")
+            raise ValueError("Indexed SFT requires trajectory granularity 1")
+        if isinstance(config, ValidDatasetConfig):
+            # Validation counts trajectories even when training uses windows.
+            packing = None
+        elif packing is None:
+            packing = PackingOptions.from_kwargs(config.dataset_kwargs or {})
         if not {"input_ids", "loss_mask"}.issubset(dataset.column_names):
-            raise ValueError("Global SFT requires input_ids and loss_mask columns")
+            raise ValueError("Indexed SFT requires input_ids and loss_mask columns")
         self.lengths = _row_lengths(dataset)
         self.planner = GlobalMicrobatchPlanner(self.lengths, spec, parallel, vpp_size)
         alignment = self.planner.alignment
@@ -242,73 +237,70 @@ class GlobalSFTDataset:
             or budget % alignment
         ):
             raise ValueError(
-                "Global SFT needs nonempty rows within the aligned token budget"
+                "Indexed SFT needs nonempty rows within the aligned token budget"
             )
-        self.prepacked = bool(options.get("packing") or window is not None)
-        # When full updates already align, splitting before batching lets a
-        # singleton tail benefit from a splittable pack in an earlier window.
-        # Never promote an intentionally dropped tail to a complete batch.
-        self._batch_size = config.batch_size
-        self._align_epoch = (
-            not config.drop_last and config.batch_size % self.planner.schedule_unit == 0
-        )
-        self._epoch = -1
         self.seed = seed
-        self._shuffle = config.shuffle
-        self._window = window
-        self._budget = budget
-        self._token_budget = budget if fixed is None else fixed
+        self.drop_last = config.drop_last
+        self._batch_size = config.batch_size
         self.packs: list[list[int]] = []
-        self.epoch_steps: tuple[int, ...] = ()
-        if self.prepacked:
-            self._sizes = (
-                self.lengths
-                if fixed is not None
-                else [align(n, alignment) for n in self.lengths]
+        self._schedule: PackSchedule | None = None
+        self._preserve_packs = packing is not None and packing.policy is not None
+        self._stride = (
+            self._preserve_packs
+            and getattr(config, "microbatch_planner", "local") == "local"
+        )
+        self._legacy_alignment = False
+        if packing is not None:
+            policy = packing.policy
+            if policy is None:
+                # Historical global recipes aligned real packs before batching.
+                if packing.batches is not None:
+                    raise ValueError(
+                        "Global SFT derives step counts. Remove pack_batches_per_epoch"
+                    )
+                policy = "drop" if config.drop_last else "keep"
+                self._legacy_alignment = (
+                    not config.drop_last
+                    and config.batch_size % self.planner.schedule_unit == 0
+                )
+            self.drop_last = policy == "drop"
+            self._schedule = PackSchedule(
+                self.lengths,
+                budget,
+                alignment,
+                config.batch_size,
+                window_size=packing.window,
+                batches_per_epoch=packing.batches,
+                fixed_pack_token_budget=packing.token_budget,
+                seed=seed,
+                epochs=epochs,
+                shuffle=config.shuffle,
+                policy=policy,
             )
+            self._epoch = -1
             self.set_epoch(0)
-            # Alignment only adds slots within an existing update. Future
-            # step counts need natural packs, not the DP balance search.
-            counts = (
-                len(self.packs)
-                if epoch == 0 or not self._shuffle
-                else len(self._natural_packs(epoch))
-                for epoch in range(epochs)
-            )
-            self.epoch_steps = tuple(
-                n // config.batch_size
-                if config.drop_last
-                else ceil_div(n, config.batch_size)
-                for n in counts
-            )
-        if config.drop_last and (
-            len(self) < config.batch_size or not all(self.epoch_steps)
-        ):
+        elif self.drop_last and len(self.lengths) < config.batch_size:
             raise ValueError("drop_last leaves an empty SFT epoch")
 
-    def _natural_packs(self, epoch: int) -> list[list[int]]:
-        return _fixed_packs(
-            self._sizes,
-            self._window or len(self._sizes),
-            self.seed + epoch if self._shuffle else None,
-            self._token_budget,
-            self.planner.alignment,
-            self._budget,
-        )
+    @property
+    def prepacked(self) -> bool:
+        return self._schedule is not None
+
+    @property
+    def epoch_steps(self) -> tuple[int, ...]:
+        return self._schedule.epoch_steps if self._schedule is not None else ()
 
     def set_epoch(self, epoch: int) -> None:
-        if not self.prepacked or self._epoch == epoch:
+        if self._schedule is None or epoch == self._epoch:
             return
-        if self._epoch < 0 or self._shuffle:
-            packs = self._natural_packs(epoch)
-            if self._window is None and self._shuffle:
-                # Whole-split length sorting otherwise orders updates by size.
-                np.random.RandomState(self.seed + epoch).shuffle(packs)
-            if self._align_epoch:
-                packs = self.planner.align_epoch(
-                    packs, self._batch_size, self._window or len(self._sizes)
-                )
-            self.packs = packs
+        self._schedule.set_epoch(epoch)
+        self.packs = self._schedule.packs
+        if self._legacy_alignment:
+            self.packs = self.planner.align_epoch(
+                self.packs,
+                self._batch_size,
+                self._schedule.window_size or len(self.lengths),
+            )
         self._epoch = epoch
 
     def __len__(self) -> int:
@@ -320,10 +312,14 @@ class GlobalSFTDataset:
     def collate(
         self, items: list[list[int]], *, rank: int | None = None
     ) -> list[dict[str, torch.Tensor]]:
-        packs = self.planner.plan(items, prepacked=self.prepacked)
+        packs = self.planner.plan(
+            items, prepacked=self.prepacked, preserve_packs=self._preserve_packs
+        )
         scheduled = len(packs)
         real = sum(bool(pack) for pack in packs)
-        if rank is not None:
+        if rank is not None and self._stride:
+            packs = packs[rank :: self.planner.parallel.dp_size]
+        elif rank is not None:
             weights = [sum(self.lengths[i] for i in pack) for pack in packs]
             shards = balanced_greedy_partition(weights, self.planner.parallel.dp_size)
             packs = [packs[i] for i in shards[rank]]
@@ -342,3 +338,7 @@ class GlobalSFTDataset:
                 for pack in packs
             ]
         )
+
+
+# Backwards-compatible name for the original global dataset constructor.
+GlobalSFTDataset = IndexedSFTDataset

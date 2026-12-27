@@ -12,7 +12,7 @@ from areal.api.cli_args import ValidDatasetConfig, _DatasetConfig
 from areal.dataset.arena_stream import ArenaStreamDataset
 from areal.dataset.mopd import is_remote_dataset
 from areal.dataset.packed_sft import PackIndexDataset
-from areal.dataset.sft_planner import GlobalSFTDataset
+from areal.dataset.sft_planner import IndexedSFTDataset
 from areal.utils.arena_stream_dataloader import ArenaStreamDataLoader
 
 
@@ -33,12 +33,14 @@ def create_dataloader(
         collate_fn: The collate function to use.
     """
     sampler_seed = 0  # DistributedSampler's historical default
-    if isinstance(dataset, GlobalSFTDataset):
+    drop_last = dataset_config.drop_last
+    if isinstance(dataset, IndexedSFTDataset):
         # SPMD replicas plan identical row IDs and keep just their shard.
         # A single controller dispatches the whole plan via the usual RPC.
         if world_size not in (1, dataset.planner.parallel.dp_size):
-            raise ValueError("Global SFT loader must match attention DP size")
+            raise ValueError("Indexed SFT loader must match attention DP size")
         sampler_seed = dataset.seed
+        drop_last = dataset.drop_last
         collate_fn = partial(dataset.collate, rank=rank if world_size > 1 else None)
         rank, world_size = 0, 1
     if dataset_config.batch_size % world_size != 0:
@@ -76,9 +78,9 @@ def create_dataloader(
         sampler_cls = _PrefetchAwareSampler
     elif isinstance(dataset_config, ValidDatasetConfig):
         sampler_cls = EvalDistributedSampler
-    elif isinstance(dataset, (PackIndexDataset, GlobalSFTDataset)):
+    elif isinstance(dataset, (PackIndexDataset, IndexedSFTDataset)):
         sampler_cls = _PackIndexSampler
-        # Shuffled windows already permuted trajectories before packing.
+        # A finite pack schedule already owns the order of each epoch.
         if dataset.epoch_steps:
             shuffle = False
     else:
@@ -95,7 +97,7 @@ def create_dataloader(
             seed=sampler_seed,
             drop_last=drop_sampler_last,
         ),
-        drop_last=dataset_config.drop_last,
+        drop_last=drop_last,
         num_workers=dataset_config.num_workers,
         collate_fn=collate_fn or (lambda x: x),
     )

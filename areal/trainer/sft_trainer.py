@@ -18,6 +18,7 @@ from areal.api.cli_args import (
     TrainEngineConfig,
     ValidDatasetConfig,
 )
+from areal.dataset.sft_data import uses_indexed_sft
 from areal.infra import (
     LocalScheduler,
     RayScheduler,
@@ -50,7 +51,7 @@ if TYPE_CHECKING:
     from datasets import Dataset
 
     from areal.dataset.packed_sft import PackIndexDataset
-    from areal.dataset.sft_planner import GlobalSFTDataset
+    from areal.dataset.sft_planner import IndexedSFTDataset
     from areal.engine import FSDPLMEngine, MegatronLMEngine
     from areal.experimental.engine.archon_engine import ArchonLMEngine
     from areal.trainer.sft.lm_engine import LMController
@@ -88,15 +89,21 @@ def _restore_sampler_epoch_for_recovery(
 
 def _prepare_train_dataset(
     dataset: Dataset, config: SFTConfig, allocation: ModelAllocation
-) -> tuple[Dataset | PackIndexDataset | GlobalSFTDataset, tuple[str, ...]]:
+) -> tuple[Dataset | PackIndexDataset | IndexedSFTDataset, tuple[str, ...]]:
     """Choose the batch unit before creating workers or a distributed sampler."""
-    data = config.train_dataset
-    if getattr(data, "microbatch_planner", "local") == "global":
-        from areal.dataset.packed_sft import shared_arrow_files
-        from areal.dataset.sft_planner import GlobalSFTDataset
+    from areal.dataset.packed_sft import (
+        PackIndexDataset,
+        pack_alignment,
+        shared_arrow_files,
+    )
+    from areal.dataset.sft_packing import PackingOptions
+    from areal.dataset.sft_planner import IndexedSFTDataset
 
+    data = config.train_dataset
+    packing = PackingOptions.from_kwargs(data.dataset_kwargs or {})
+    if uses_indexed_sft(data):
         if allocation.backend != "megatron" or config.actor.pad_to_maximum:
-            raise ValueError("Global SFT requires Megatron without pad_to_maximum")
+            raise ValueError("Indexed SFT requires Megatron without pad_to_maximum")
         parallel = allocation.parallel
         mcore = config.actor.megatron
         replica_size = parallel.tp_size * parallel.cp_size
@@ -114,11 +121,11 @@ def _prepare_train_dataset(
             and mcore.bridge_type != "megatron-bridge"  # Provider forces alltoall.
         ):
             raise ValueError(
-                "Global SFT requires variable-size MoE dispatch across DP. "
+                "Indexed SFT requires variable-size MoE dispatch across DP. "
                 "Set actor.megatron.moe_token_dispatcher_type=alltoall"
             )
         files = shared_arrow_files(dataset, strict=True)
-        return GlobalSFTDataset(
+        return IndexedSFTDataset(
             dataset,
             data,
             config.actor.mb_spec,
@@ -126,30 +133,17 @@ def _prepare_train_dataset(
             vpp_size=mcore.virtual_pipeline_parallel_size,
             epochs=config.total_train_epochs,
             seed=config.seed,
+            packing=packing,
         ), files
 
-    options = data.dataset_kwargs or {}
-    window = options.get("pack_window_size")
-    steps = options.get("pack_batches_per_epoch")
-    fixed_budget = options.get("fixed_pack_token_budget")
-    if (
-        not options.get("packing")
-        and window is None
-        and steps is None
-        and fixed_budget is None
-    ):
+    if packing is None:
         return dataset, ()
 
-    from areal.dataset.packed_sft import (
-        PackIndexDataset,
-        pack_alignment,
-        shared_arrow_files,
-    )
-
+    # Only pre-policy local recipes use the historical sampler and wire format.
     budget = config.actor.mb_spec.max_tokens_per_mb
     if allocation.backend != "megatron" or not budget:
         raise ValueError("Packed SFT requires Megatron and max_tokens_per_mb")
-    if window is not None and data.num_workers:
+    if packing.window is not None and data.num_workers:
         raise ValueError("Windowed packing requires num_workers=0")
     # Single controllers load a global batch with sampler world size one.
     # Validate against attention DP before launching workers.
@@ -161,12 +155,12 @@ def _prepare_train_dataset(
         budget,
         pack_alignment(parallel.tp_size, parallel.cp_size),
         data.batch_size,
-        window_size=window,
-        batches_per_epoch=steps,
-        fixed_pack_token_budget=fixed_budget,
+        window_size=packing.window,
+        batches_per_epoch=packing.batches,
+        fixed_pack_token_budget=packing.token_budget,
         seed=config.seed,
         shuffle_epochs=config.total_train_epochs
-        if window is not None and data.shuffle
+        if packing.window is not None and data.shuffle
         else None,
     )
     return index, files
@@ -203,15 +197,15 @@ class SFTTrainer:
         )
         eval_files = ()
         if (
-            getattr(config.train_dataset, "microbatch_planner", "local") == "global"
+            uses_indexed_sft(config.train_dataset)
             and config.valid_dataset is not None
             and valid_dataset is not None
         ):
             from areal.dataset.packed_sft import shared_arrow_files
-            from areal.dataset.sft_planner import GlobalSFTDataset
+            from areal.dataset.sft_planner import IndexedSFTDataset
 
             eval_files = shared_arrow_files(valid_dataset, strict=True)
-            valid_dataset = GlobalSFTDataset(
+            valid_dataset = IndexedSFTDataset(
                 valid_dataset,
                 config.valid_dataset,
                 config.actor.mb_spec,

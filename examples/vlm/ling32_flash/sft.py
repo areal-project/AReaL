@@ -9,7 +9,7 @@ from transformers import PretrainedConfig
 
 from areal import SFTTrainer
 from areal.api.cli_args import SFTConfig, load_expr_config
-from areal.dataset.sft_data import load_sft_split
+from areal.dataset.sft_data import load_sft_split, uses_indexed_sft
 
 
 def main(args):
@@ -25,7 +25,7 @@ def main(args):
     if config.valid_dataset is not None:
         valid_dataset = load_sft_split(
             config.valid_dataset,
-            allow_attention_mask=config.train_dataset.microbatch_planner == "global",
+            allow_attention_mask=uses_indexed_sft(config.train_dataset),
             **settings,
         )
     with SFTTrainer(config, train_dataset, valid_dataset) as trainer:

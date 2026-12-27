@@ -425,7 +425,10 @@ def test_tool_calls_and_assistant_text_blocks(tmp_path):
         normalize_messages(dict(messages=[msg]), tmp_path, False)
 
 
-def test_ling_global_entrypoint_accepts_right_padded_splits(tmp_path, monkeypatch):
+@pytest.mark.parametrize("planner", ["local", "global"])
+def test_ling_indexed_entrypoint_accepts_right_padded_splits(
+    tmp_path, monkeypatch, planner
+):
     from unittest.mock import MagicMock
 
     from datasets import Dataset, DatasetDict, Features, Value
@@ -447,7 +450,9 @@ def test_ling_global_entrypoint_accepts_right_padded_splits(tmp_path, monkeypatc
         features=features,
     )
     DatasetDict(train=rows, test=rows).save_to_disk(tmp_path)
-    train = TrainDatasetConfig(path=str(tmp_path), microbatch_planner="global")
+    train = TrainDatasetConfig(path=str(tmp_path), microbatch_planner=planner)
+    if planner == "local":
+        train.dataset_kwargs = dict(pack_window_size=4, pack_tail_policy="keep")
     cfg = SimpleNamespace(
         train_dataset=train,
         valid_dataset=ValidDatasetConfig(path=str(tmp_path)),
@@ -467,5 +472,6 @@ def test_ling_global_entrypoint_accepts_right_padded_splits(tmp_path, monkeypatc
     for split in trainer.call_args.args[1:]:
         assert split[0]["attention_mask"].tolist() == [1, 1, 0]
     train.microbatch_planner = "local"
+    train.dataset_kwargs = {}
     with pytest.raises(ValueError, match="pretokenized"):
         load_sft_split(train, model="model")

@@ -1,12 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Plan fixed-count batches of variable-length sequences on shared Arrow storage."""
+"""Read indexed SFT batches from shared Arrow storage."""
 
-import bisect
-import heapq
 import math
 from collections.abc import Callable
 from dataclasses import dataclass
-from functools import lru_cache, partial
+from functools import lru_cache
 from pathlib import Path
 
 import numpy as np
@@ -17,6 +15,7 @@ from datasets import Dataset, concatenate_datasets, load_from_disk
 from datasets.table import ConcatenationTable, MemoryMappedTable, Table
 
 from areal.api.cli_args import MicroBatchSpec
+from areal.dataset.sft_packing import PackSchedule, plan_packs, windowed_packs
 from areal.utils.data import (
     TRANSPORT_DUMMY_KEY,
     MicroBatchItem,
@@ -24,31 +23,20 @@ from areal.utils.data import (
     align_mb_list_sequences,
 )
 
-
-def plan_packs(lengths, budget, alignment, batch_size):
-    """Fit whole rows into full global batches, without dropping or repeating rows."""
-    if not lengths or min(budget, alignment, batch_size, min(lengths)) <= 0:
-        raise ValueError("Positive lengths, budget, alignment and batch size required")
-    sizes = [math.ceil(n / alignment) * alignment for n in lengths]
-    if max(sizes) > budget:
-        raise ValueError("An aligned sequence exceeds the microbatch budget")
-    order = sorted(range(len(sizes)), key=sizes.__getitem__, reverse=True)
-    # Start from the capacity lower bound. Distribute the longest rows first
-    # and grow by one global batch if the shortest bin has no room.
-    count = math.ceil(sum(sizes) / (batch_size * budget)) * batch_size
-    while count <= len(sizes):
-        heap = [(0, i) for i in range(count)]
-        packs = [[] for _ in heap]
-        for row in order:
-            used, idx = heap[0]
-            if used + sizes[row] > budget:
-                break
-            packs[idx].append(row)
-            heapq.heapreplace(heap, (used + sizes[row], idx))
-        else:
-            return packs
-        count += batch_size
-    raise ValueError("Cannot produce full batches of nonempty packs")
+# Preserve the original public packing imports alongside the Arrow reader.
+__all__ = [
+    "PackIndexDataset",
+    "PackSchedule",
+    "PackedSFTReader",
+    "load_pack_vision",
+    "pack_alignment",
+    "packed_sft_has_images",
+    "packed_sft_microbatches",
+    "plan_packs",
+    "sft_row_length",
+    "shared_arrow_files",
+    "windowed_packs",
+]
 
 
 def _is_file_backed_view(table: Table) -> bool:
@@ -90,7 +78,7 @@ def shared_arrow_files(dataset: Dataset, *, strict: bool = False) -> tuple[str, 
             or not _is_file_backed_view(dataset.data)
         ):
             raise ValueError(
-                "Global SFT workers reopen original Arrow files. Materialize transforms "
+                "Indexed SFT workers reopen original Arrow files. Materialize transforms "
                 "with map, save_to_disk and reload the split before training"
             )
     return files
@@ -106,244 +94,6 @@ def _open_split(path):
     if not isinstance(ds, Dataset):
         raise ValueError("Expected an Arrow split directory for packed SFT")
     return ds
-
-
-def _pack_window(window, lengths, sizes, budget):
-    """Consume the window, taking the longest row that still fits."""
-    window.sort(key=lengths.__getitem__)
-    while window:
-        remaining = budget
-        pack = []
-        while pos := bisect.bisect_right(window, remaining, key=sizes.__getitem__):
-            row_id = window.pop(pos - 1)
-            pack.append(row_id)
-            remaining -= sizes[row_id]
-        yield pack
-
-
-def _permuted_index(index, size, seed):
-    """Six-round Feistel permutation with cycle walking for non-power-of-two sizes."""
-    bits = (size - 1).bit_length()
-    low = bits // 2
-    masks = ((1 << (bits - low)) - 1, (1 << low) - 1)
-    u64 = (1 << 64) - 1
-    while True:
-        left, right = index >> low, index & masks[1]
-        for rnd in range(6):
-            h = ((right ^ seed) * 0x9E3779B97F4A7C15) & u64
-            h = ((h ^ (h >> 27)) * 0x94D049BB133111EB) & u64
-            h = ((h ^ rnd) * 0xBF58476D1CE4E5B9) & u64
-            left, right = right, (left ^ h ^ (h >> 31)) & masks[rnd % 2]
-        index = (left << low) | right
-        if index < size:
-            return index
-
-
-def _fixed_packs(lengths, window_size, seed, token_budget, alignment, budget):
-    """Seal the final partial window. Runtime CP padding never changes membership."""
-    if not lengths or min(lengths) < 1 or max(lengths) > token_budget:
-        raise ValueError("Row lengths must fit the fixed pack token budget")
-    order = (
-        list(range(len(lengths)))
-        if seed is None
-        else np.random.RandomState(seed).permutation(len(lengths)).tolist()
-    )
-    packs = []
-    for start in range(0, len(order), window_size):
-        window = order[start : start + window_size]
-        for pack in _pack_window(window, lengths, lengths, token_budget):
-            padded = sum(math.ceil(lengths[i] / alignment) * alignment for i in pack)
-            if padded > budget:
-                raise ValueError(
-                    f"Fixed pack requires {padded} aligned tokens, exceeding max_tokens_per_mb={budget}"
-                )
-            packs.append(pack)
-    return packs
-
-
-def _split_to_count(
-    packs: list[list[int]], lengths: list[int], count: int
-) -> list[list[int]]:
-    """Split the largest eligible packs near their token midpoint in window order."""
-    if count == len(packs):
-        return packs
-    # Key fragments by their starting position so a split stays in its window.
-    fragments = {}
-    heap = []
-
-    def add(start: int, pack: list[int]) -> None:
-        fragments[start] = pack
-        if len(pack) > 1:
-            heapq.heappush(heap, (-sum(lengths[i] for i in pack), start))
-
-    start = 0
-    for pack in packs:
-        add(start, pack)
-        start += len(pack)
-    while len(fragments) < count:
-        negative_size, start = heapq.heappop(heap)
-        total = -negative_size
-        pack = fragments[start]
-        prefix = 0
-        best = total
-        cut = 1
-        for i, row in enumerate(pack[:-1], 1):
-            prefix += lengths[row]
-            gap = abs(2 * prefix - total)
-            if gap < best:
-                best, cut = gap, i
-        add(start, pack[:cut])
-        add(start + cut, pack[cut:])
-    return [fragments[i] for i in sorted(fragments)]
-
-
-def windowed_packs(lengths, budget, alignment, window_size, seed):
-    """Continuously shuffle rows per pass and best-fit within each fixed window."""
-    if not lengths or min(budget, alignment, window_size, min(lengths)) <= 0:
-        raise ValueError("Window, budget, alignment and row lengths must be positive")
-    sizes = [math.ceil(n / alignment) * alignment for n in lengths]
-    if max(sizes) > budget:
-        raise ValueError("An aligned sequence exceeds the microbatch budget")
-
-    window = []
-    epoch = 0
-    while True:
-        # Match pandas sample(frac=1, random_state=seed + epoch).
-        order = np.random.RandomState(seed + epoch).permutation(len(lengths))
-        for row in order.tolist():
-            window.append(row)
-            if len(window) < window_size:
-                continue
-            yield from _pack_window(window, lengths, sizes, budget)
-        epoch += 1
-
-
-class PackSchedule:
-    """Plan row membership and replay epochs from lengths alone."""
-
-    def __init__(
-        self,
-        lengths: list[int],
-        budget: int,
-        alignment: int,
-        batch_size: int,
-        *,
-        window_size: int | None = None,
-        batches_per_epoch: int | None = None,
-        fixed_pack_token_budget: int | None = None,
-        seed: int = 0,
-        shuffle_epochs: int | None = None,
-    ) -> None:
-        self._epoch = -1
-        self._stream = None
-        self._fixed = None
-        self.epoch_steps: tuple[int, ...] = ()
-        if (
-            window_size is None
-            and batches_per_epoch is None
-            and fixed_pack_token_budget is None
-            and shuffle_epochs is None
-        ):
-            self.packs = plan_packs(lengths, budget, alignment, batch_size)
-            return
-        if (
-            not window_size
-            or window_size < 1
-            or alignment < 1
-            or (batches_per_epoch is not None and batches_per_epoch < 1)
-            or batch_size < 1
-        ):
-            raise ValueError(
-                "Windowed packing requires a window and a positive batch count"
-            )
-        if shuffle_epochs is not None:
-            if shuffle_epochs < 1:
-                raise ValueError("Shuffled packing requires at least one epoch")
-            sizes = lengths
-            if fixed_pack_token_budget is None:
-                sizes = [math.ceil(n / alignment) * alignment for n in lengths]
-                fixed_pack_token_budget = budget
-            self._plan = partial(
-                _fixed_packs,
-                sizes,
-                window_size,
-                token_budget=fixed_pack_token_budget,
-                alignment=alignment,
-                budget=budget,
-            )
-            self._seed = seed
-            self._batch_size = batch_size
-            self._lengths = lengths
-            # Keep only counts for future epochs. Rebuild membership from
-            # the epoch seed when the sampler advances or resumes.
-            counts = []
-            for epoch in range(shuffle_epochs):
-                packs = self._plan(seed + epoch)
-                steps = batches_per_epoch or math.ceil(len(packs) / batch_size)
-                target = steps * batch_size
-                if not len(packs) <= target <= len(lengths):
-                    raise ValueError(
-                        f"Epoch {epoch} needs {target} packs but can form "
-                        f"{len(packs)} to {len(lengths)} without skipping or repeating rows"
-                    )
-                counts.append(steps)
-                if epoch == 0:
-                    self.packs = _split_to_count(packs, lengths, target)
-                    self._epoch = 0
-            self.epoch_steps = tuple(counts)
-            return
-        if fixed_pack_token_budget is not None:
-            self._fixed = _fixed_packs(
-                lengths, window_size, seed, fixed_pack_token_budget, alignment, budget
-            )
-            self._seed = seed
-            if batches_per_epoch is None:
-                batches_per_epoch = math.ceil(len(self._fixed) / batch_size)
-        else:
-            self._stream = (lengths, budget, alignment, window_size, seed)
-            if batches_per_epoch is None:
-                # Budget one shuffled pass, including its tail. The live stream
-                # still carries incomplete windows into the next pass.
-                aligned = [math.ceil(n / alignment) * alignment for n in lengths]
-                first_pass = _fixed_packs(aligned, window_size, seed, budget, 1, budget)
-                batches_per_epoch = math.ceil(len(first_pass) / batch_size)
-        self._count = batch_size * batches_per_epoch
-        self.set_epoch(0)
-
-    def set_epoch(self, epoch: int) -> None:
-        """Reconstruct the same stream on resume, including incomplete windows."""
-        if epoch < 0:
-            raise ValueError("Epoch must be nonnegative")
-        if epoch == self._epoch:
-            return
-        if self.epoch_steps:
-            if epoch >= len(self.epoch_steps):
-                raise ValueError(f"Epoch {epoch} exceeds the shuffled packing schedule")
-            target = self.epoch_steps[epoch] * self._batch_size
-            self.packs = _split_to_count(
-                self._plan(self._seed + epoch), self._lengths, target
-            )
-            self._epoch = epoch
-            return
-        if self._fixed is not None:
-            start = epoch * self._count
-            self.packs = []
-            for offset in range(start, start + self._count):
-                # A training epoch can end partway through a pass over the packs.
-                cycle, idx = divmod(offset, len(self._fixed))
-                if cycle:
-                    idx = _permuted_index(idx, len(self._fixed), self._seed + cycle)
-                self.packs.append(self._fixed[idx])
-            self._epoch = epoch
-            return
-        if self._stream is None:
-            return
-        if self._epoch < 0 or epoch < self._epoch:
-            self._iterator = windowed_packs(*self._stream)
-            self._epoch = -1
-        while self._epoch < epoch:
-            self.packs = [next(self._iterator) for _ in range(self._count)]
-            self._epoch += 1
 
 
 class PackIndexDataset:
