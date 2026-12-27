@@ -149,8 +149,13 @@ def fsdp2_load_full_state_dict(
     if tie_word_embeddings:
         model.tie_weights()
 
-    # rotary_emb is not in state_dict, so we need to broadcast it manually
-    for name, buf in model.named_buffers():
+    # rotary_emb is not in state_dict, so we need to broadcast it manually.
+    # Broadcasts are paired by call order, so sort by name: registration order can differ
+    # between ranks (e.g. transformers' Gemma 3 iterates a set of layer types, whose order
+    # depends on PYTHONHASHSEED).
+    # Aliases are kept because which name survives deduplication also depends on that order.
+    buffers = model.named_buffers(remove_duplicate=False)
+    for _, buf in sorted(buffers, key=lambda item: item[0]):
         dist.broadcast(buf, src=0)
 
     if cpu_offload:
