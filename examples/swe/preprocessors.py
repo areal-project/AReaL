@@ -31,6 +31,56 @@ class StripAnthropicBillingHeader:
         return messages
 
 
+def _is_text_part(part: object) -> bool:
+    return (
+        isinstance(part, dict)
+        and part.get("type") == "text"
+        and isinstance(part.get("text"), str)
+    )
+
+
+def _rewrite_list_text_runs(
+    content: list,
+    pattern: re.Pattern[str],
+    needle: str,
+    *,
+    drop_empty: bool = True,
+) -> list | None:
+    """Apply ``pattern`` across each contiguous run of text blocks in ``content``.
+
+    Non-text blocks (such as ``image_url``) stay in place, while adjacent text
+    blocks are joined with newlines so reminders split across blocks still match.
+    """
+    new_parts: list = []
+    changed = False
+    i = 0
+    n = len(content)
+    while i < n:
+        if not _is_text_part(content[i]):
+            new_parts.append(content[i])
+            i += 1
+            continue
+        j = i
+        while j < n and _is_text_part(content[j]):
+            j += 1
+        run = content[i:j]
+        joined = "\n".join(part["text"] for part in run)
+        if needle in joined:
+            cleaned = pattern.sub("", joined)
+            if cleaned != joined:
+                changed = True
+                if cleaned or not drop_empty:
+                    if len(run) == 1:
+                        new_parts.append({**run[0], "text": cleaned})
+                    else:
+                        new_parts.append({"type": "text", "text": cleaned})
+                i = j
+                continue
+        new_parts.extend(run)
+        i = j
+    return new_parts if changed else None
+
+
 class NormalizeSystemReminder:
     """Remove volatile ``currentDate`` lines from system reminders."""
 
@@ -44,14 +94,11 @@ class NormalizeSystemReminder:
             if isinstance(content, str) and "currentDate" in content:
                 msg["content"] = self._PATTERN.sub("", content)
             elif isinstance(content, list):
-                for part in content:
-                    if (
-                        isinstance(part, dict)
-                        and part.get("type") == "text"
-                        and isinstance(part.get("text"), str)
-                        and "currentDate" in part["text"]
-                    ):
-                        part["text"] = self._PATTERN.sub("", part["text"])
+                rewritten = _rewrite_list_text_runs(
+                    content, self._PATTERN, "currentDate"
+                )
+                if rewritten is not None:
+                    msg["content"] = rewritten
         return messages
 
 
@@ -66,23 +113,11 @@ class StripAllSystemReminders:
             if isinstance(content, str) and "<system-reminder>" in content:
                 msg["content"] = self._PATTERN.sub("", content)
             elif isinstance(content, list):
-                new_parts = []
-                changed = False
-                for part in content:
-                    if (
-                        isinstance(part, dict)
-                        and part.get("type") == "text"
-                        and isinstance(part.get("text"), str)
-                        and "<system-reminder>" in part["text"]
-                    ):
-                        cleaned = self._PATTERN.sub("", part["text"])
-                        changed = True
-                        if cleaned:
-                            new_parts.append({**part, "text": cleaned})
-                    else:
-                        new_parts.append(part)
-                if changed:
-                    msg["content"] = new_parts
+                rewritten = _rewrite_list_text_runs(
+                    content, self._PATTERN, "<system-reminder>"
+                )
+                if rewritten is not None:
+                    msg["content"] = rewritten
         return messages
 
 

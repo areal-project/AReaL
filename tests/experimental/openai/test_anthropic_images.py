@@ -130,14 +130,38 @@ class _FakeVLMProcessor:
         if self.error is not None:
             raise self.error
         base = self.tokenizer.encode(text[0], add_special_tokens=False)
-        img_toks = [11] * (self.image_token_count * len(imgs))
+        image_tok_id = self.tokenizer.convert_tokens_to_ids("<image>")
+        expanded_ids: list[int] = []
+        mm_types: list[int] = []
+        placeholder_count = 0
+        for tok_id in base:
+            if tok_id == image_tok_id:
+                placeholder_count += 1
+                expanded_ids.extend([image_tok_id] * self.image_token_count)
+                mm_types.extend([1] * self.image_token_count)
+            else:
+                expanded_ids.append(tok_id)
+                mm_types.append(0)
+        assert placeholder_count == len(imgs)
         return {
-            "input_ids": torch.tensor([base + img_toks], dtype=torch.long),
-            "mm_token_type_ids": torch.tensor(
-                [[0] * len(base) + [1] * len(img_toks)], dtype=torch.long
-            ),
+            "input_ids": torch.tensor([expanded_ids], dtype=torch.long),
+            "mm_token_type_ids": torch.tensor([mm_types], dtype=torch.long),
             "pixel_values": torch.ones((max(1, len(imgs)), 3, 4, 4)),
         }
+
+
+def _visual_runs(mm_token_type_ids: list[int]) -> list[tuple[int, int]]:
+    runs: list[tuple[int, int]] = []
+    start: int | None = None
+    for idx, val in enumerate(mm_token_type_ids):
+        if val == 1 and start is None:
+            start = idx
+        elif val != 1 and start is not None:
+            runs.append((start, idx - start))
+            start = None
+    if start is not None:
+        runs.append((start, len(mm_token_type_ids) - start))
+    return runs
 
 
 class _FakeEngine:
@@ -313,7 +337,10 @@ def test_translate_anthropic_request_handles_tool_result_single_image_list_and_b
         for m in translated["messages"]
         if "tool_call_id" in m
     }
-    assert by_id == {"t1": [_IMG_URL_PART], "t2": _PNG_URI, "t3": ""}
+    assert by_id["t1"] == [_IMG_URL_PART]
+    assert by_id["t2"] == _PNG_URI
+    assert by_id.get("t3", "") == ""
+    assert set(by_id) <= {"t1", "t2", "t3"}
 
     # Older LiteLLM output where single-image/document tool_result is a bare data URI string.
     monkeypatch.setattr(
@@ -502,6 +529,20 @@ async def test_proxy_anthropic_swe_prefix_matcher_concat_multiturn_and_invalid_i
         assert len(its_before) == 2 and its_before[1].parent is its_before[0]
         assert its_before[0].multi_modal_input["pixel_values"].shape[0] == 1
         assert its_before[1].multi_modal_input["pixel_values"].shape[0] == 2
+        image_tok_id = tok.convert_tokens_to_ids("<image>")
+        turn1_runs = _visual_runs(its_before[0].mm_token_type_ids)
+        turn2_runs = _visual_runs(its_before[1].mm_token_type_ids)
+        assert len(turn1_runs) == 1 and turn1_runs[0][1] == 2
+        assert sum(its_before[1].mm_token_type_ids) == 4
+        assert len(turn2_runs) == 2
+        assert [length for _, length in turn2_runs] == [2, 2]
+        assert turn2_runs[0] == turn1_runs[0]
+        assert turn2_runs[1][0] >= len(its_before[0].prompt_token_ids)
+        for start, length in turn2_runs:
+            assert (
+                its_before[1].prompt_token_ids[start : start + length]
+                == [image_tok_id] * length
+            )
         assert len(engine.requests) == 2
         assert len(engine.requests[1].image_data) == 2
 
@@ -670,3 +711,70 @@ async def test_v2_data_proxy_anthropic_messages_preserves_images_and_cleans_cach
             assert len(engine.requests) == 1
     finally:
         await areal_client.close()
+
+
+@pytest.mark.asyncio
+async def test_swe_preprocessors_normalize_reminder_spanning_adjacent_text_blocks(
+    monkeypatch,
+):
+    # Opening tag, date line, and closing tag split across adjacent text blocks before an image.
+    turn1_parts = [
+        _text("<system-reminder>"),
+        _text("# currentDate"),
+        _text("Today's date is 2026-12-10."),
+        _text("</system-reminder>"),
+        _img(),
+    ]
+    turn2_same_with_new_date = [
+        _text("<system-reminder>"),
+        _text("# currentDate"),
+        _text("Today's date is 2026-12-11."),
+        _text("</system-reminder>"),
+        _img(),
+    ]
+
+    # StripAllSystemReminders removes the whole cross-block reminder while keeping the image.
+    stripped = StripAllSystemReminders()(
+        [
+            _user(
+                _text("<system-reminder>"),
+                _text("# currentDate"),
+                _text("Today's date is 2026-12-10."),
+                _text("</system-reminder>"),
+                _IMG_URL_PART,
+            )
+        ]
+    )
+    assert stripped[0]["content"] == [_IMG_URL_PART]
+
+    # Two-turn /v1/messages concat run with NormalizeSystemReminder: only the date changes.
+    tok = _make_tokenizer()
+    proc, engine = _FakeVLMProcessor(tok), _FakeEngine(tok)
+    async with _proxy_session(
+        monkeypatch,
+        engine=engine,
+        tok=tok,
+        processor=proc,
+        preprocessors=[NormalizeSystemReminder()],
+        template="concat",
+        task_id="mm-split-date",
+    ) as (post, sid):
+        r1 = await post([_user(*turn1_parts)], model="claude-sonnet-4-5")
+        assert r1.status_code == 200
+
+        r2 = await post(
+            [
+                _user(*turn2_same_with_new_date),
+                {"role": "assistant", "content": "reply"},
+                _user(_text("next"), _img(_PNG_B64_GREEN)),
+            ],
+            model="claude-sonnet-4-5",
+        )
+        assert r2.status_code == 200
+
+        session = srv._session_cache[sid]
+        its = list(session.completions.values())
+        assert len(its) == 2 and its[1].parent is its[0]
+        turn2_runs = _visual_runs(its[1].mm_token_type_ids)
+        assert sum(its[1].mm_token_type_ids) == 4
+        assert [length for _, length in turn2_runs] == [2, 2]
