@@ -32,7 +32,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        # GitHub-hosted macOS arm64 runners frequently hit capacity cancellations
+        # on PRs; run macOS install verification on push to main and manual dispatch.
+        os: ${{ fromJson(github.event_name == 'pull_request' && '["ubuntu-latest"]' || '["ubuntu-latest", "macos-latest"]') }}
         python-version: ['3.12']
     runs-on: ${{ matrix.os }}
     name: Install test (${{ matrix.os }}, Python ${{ matrix.python-version }})

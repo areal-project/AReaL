@@ -24,24 +24,24 @@ gfx950 architecture.
 
 ### Software Requirements
 
-`Dockerfile.rocm` builds on `rocm/primus:v26.5` and keeps the base image's ROCm build of
-PyTorch.
+`Dockerfile.rocm` builds on `rocm/primus:v26.11` and keeps the base image's ROCm build
+of PyTorch.
 
 | Component          | Version                                                        |
 | ------------------ | -------------------------------------------------------------- |
 | Operating System   | Ubuntu 24.04 or any system meeting the requirements below      |
-| AMD GPU driver     | amdgpu 6.16.13                                                 |
-| Docker             | 29.1.3                                                         |
-| Base image         | `rocm/primus:v26.5`                                            |
-| ROCm               | 7.15                                                           |
-| PyTorch            | 2.12.0                                                         |
-| Transformer Engine | 2.15 ([ROCm build](https://github.com/ROCm/TransformerEngine)) |
-| SGLang             | 0.5.10.post1, built from source (`sglang` variant)             |
-| vLLM               | 0.19.1, built from source (`vllm` variant)                     |
+| AMD GPU driver     | amdgpu 6.19.14                                                 |
+| Docker             | 28.3.2                                                         |
+| Base image         | `rocm/primus:v26.11`                                           |
+| ROCm               | 10.3 (PyTorch built for `rocm10.3.0rc0`, HIP 7.18)             |
+| PyTorch            | 2.15.0                                                         |
+| Transformer Engine | 2.21 ([ROCm build](https://github.com/ROCm/TransformerEngine)) |
+| SGLang             | 0.5.20, built from source (`sglang` variant)                   |
+| vLLM               | 0.33.0, built from source (`vllm` variant)                     |
 | Megatron-Core      | core_v0.19.0                                                   |
-| Transformers       | 5.3.0                                                          |
+| Transformers       | 5.12.1                                                         |
 | Ray                | 2.59.0                                                         |
-| aiter              | 0.1.14.post1 (from the base image)                             |
+| aiter              | 0.1.31.post1 (from the base image)                             |
 
 **Note**: This tutorial does not cover the installation of the AMD GPU driver or of
 shared storage. See the
@@ -145,19 +145,26 @@ We recommend the image. To install AReaL into your own ROCm environment instead:
   - Set `LD_LIBRARY_PATH` in the Dockerfile's order so the ROCm SDK libraries come
     first. If two copies of LLVM are loaded, `torch_memory_saver` and Transformer Engine
     exit with `Option spirv-expand-step registered more than once`.
-  - With Megatron, set `NVTE_FLASH_ATTN=1` and `NVTE_FUSED_ATTN=1`. If either is `0`,
-    Megatron's `attention_backend=auto` fails an assertion at startup.
+  - With Megatron, unset `NVTE_FLASH_ATTN`, `NVTE_FUSED_ATTN` and `NVTE_UNFUSED_ATTN`.
+    Megatron asserts that they agree with `attention_backend` and sets them itself, so
+    the base image's `NVTE_FLASH_ATTN=0` makes the default `attention_backend=auto` fail
+    at startup. The image's entrypoint unsets them; a shell opened with `docker exec`
+    keeps the `1`/`1` fallback, which only `attention_backend=auto` accepts.
   - With aiter, set `OPUS_FP32_to_BF16_DEFAULT=0` and
-    `CK_TILE_FLOAT_TO_BFLOAT16_DEFAULT=0`. On gfx942, aiter 0.1.14 truncates fp32 to
-    bf16 by default, which roughly doubles the train-vs-rollout logprob difference; `0`
-    rounds to nearest even instead. They only affect kernels compiled after they are
-    set, so delete any existing builds under `~/.aiter/build/` and run again.
+    `CK_TILE_FLOAT_TO_BFLOAT16_DEFAULT=0`. The base image sets
+    `CK_TILE_FLOAT_TO_BFLOAT16_DEFAULT=2`, which truncates fp32 to bf16 in aiter kernels
+    and on gfx942 roughly doubles the train-vs-rollout logprob difference; `0` rounds to
+    nearest even instead. They only affect kernels compiled after they are set, so
+    delete any existing builds under `~/.aiter/build/` and run again.
 
-- If you install SGLang yourself and plan to set `SGLANG_USE_AITER=1`, run the command
-  below once after installing it and before training. It patches SGLang 0.5.10.post1,
-  the version AReaL currently pairs with, so MoE weights keep the layout aiter expects
-  after online weight updates; it refuses to run on any other SGLang version. Without
-  aiter the patch is not needed:
+- If you install the environment yourself, set `SGLANG_USE_AITER=1` or
+  `VLLM_ROCM_USE_AITER=1` for your inference backend.
+
+- If you install SGLang yourself and set `SGLANG_USE_AITER=1`, run the command below
+  once after installing it and before training. It patches SGLang 0.5.20, the version
+  AReaL currently pairs with, so MoE weights keep the layout aiter expects after online
+  weight updates, including updates from disk; it refuses to run on any other SGLang
+  version. Without aiter the patch is not needed:
 
   ```bash
   python -m areal.engine.sglang_aiter_moe_layout
@@ -195,10 +202,9 @@ Qwen3-30B-A3B with SGLang on 8 × MI308X, **rollout is about 3× faster with ait
 train-vs-rollout consistency is not affected.
 
 Images built from `Dockerfile.rocm` already include the MoE layout patch and the
-rounding variables. Before training, export `SGLANG_USE_AITER=1` or
-`VLLM_ROCM_USE_AITER=1` for your inference backend. With vLLM, also add
-`+rollout.setup_timeout=1200`, because compiling the aiter kernels on the first start
-can exceed the default 300 s setup timeout.
+rounding variables, and set both `SGLANG_USE_AITER=1` and `VLLM_ROCM_USE_AITER=1`. On
+the first start, add `+rollout.setup_timeout=1200` with either backend: compiling the
+aiter kernels and loading the model can exceed the default 300 s setup timeout.
 
 If you install the environment yourself instead of using the image, check the following
 before training:
@@ -218,10 +224,10 @@ are not needed. If the image environment already sets
 
 | Variable                          | Purpose                                                                                                                                                                                                 |
 | --------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `SGLANG_USE_AITER=1`              | Recommended, off by default. Uses aiter kernels for SGLang's MoE, LayerNorm and other operators. See [Accelerate Rollout with aiter](#accelerate-rollout-with-aiter).                                   |
-| `VLLM_ROCM_USE_AITER=1`           | Recommended, off by default. Uses aiter kernels in vLLM. See [Accelerate Rollout with aiter](#accelerate-rollout-with-aiter).                                                                           |
+| `SGLANG_USE_AITER=1`              | Set by `Dockerfile.rocm`; set it yourself otherwise. Uses aiter kernels for SGLang's MoE, LayerNorm and other operators. See [Accelerate Rollout with aiter](#accelerate-rollout-with-aiter).           |
+| `VLLM_ROCM_USE_AITER=1`           | Set by `Dockerfile.rocm`; set it yourself otherwise. Uses aiter kernels in vLLM. See [Accelerate Rollout with aiter](#accelerate-rollout-with-aiter).                                                   |
 | `AREAL_ALLOW_DEFAULT_ADMIN_KEY=1` | Required when a service starts on a non-loopback address without a custom `admin_api_key`; otherwise AReaL refuses to start. Use it only on a trusted network.                                          |
-| `VLLM_SERVER_DEV_MODE=1`          | Optional, needed only for vLLM colocation; export it before training. vLLM 0.19.1 serves the `/sleep` and `/wake_up` endpoints colocation needs only in dev mode. Separated deployments do not need it. |
+| `VLLM_SERVER_DEV_MODE=1`          | Optional, needed only for vLLM colocation; export it before training. vLLM 0.33.0 serves the `/sleep` and `/wake_up` endpoints colocation needs only in dev mode. Separated deployments do not need it. |
 
 **Notes**:
 
