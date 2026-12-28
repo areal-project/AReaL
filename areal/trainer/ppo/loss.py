@@ -13,7 +13,12 @@ from typing import Any
 import torch
 from omegaconf import DictConfig, OmegaConf
 
-from areal.api.cli_args import LossTermConfig, PPOActorConfig, RejectionSamplingConfig
+from areal.api.cli_args import (
+    LossTermConfig,
+    PPOActorConfig,
+    RejectionSamplingConfig,
+    validate_kl_loss_options,
+)
 from areal.api.loss import named_loss_normalizer
 from areal.trainer.mopd.loss import validate_importance_ratio_cap
 from areal.trainer.ppo.loss_functions import (
@@ -21,6 +26,7 @@ from areal.trainer.ppo.loss_functions import (
     entropy_loss,
     mopd_loss,
     policy_loss,
+    reference_kl_loss,
 )
 from areal.trainer.ppo.loss_reduction import (
     PG_TOKEN_WEIGHTS,
@@ -64,19 +70,24 @@ def _bind_loss_function(
                 "use_score_centering",
             )
         }
-    elif function is mopd_loss:
-        if config.use_score_centering:
+    elif function in (mopd_loss, reference_kl_loss):
+        if function is mopd_loss and config.use_score_centering:
             raise ValueError("Score centering with distillation is not supported")
         defaults = {
-            # Legacy SAPO does not narrow its teacher support via rejection.
-            # Explicit per-term kwargs may still opt into independent filtering.
+            # SAPO and score centering do not drop rejected tokens from KL.
             "rejection_sampling": None
-            if config.use_sapo_loss
+            if config.use_sapo_loss or config.use_score_centering
             else config.rejection_sampling,
             "prox_logp_method": config.prox_logp_method,
         }
+        if function is reference_kl_loss:
+            if not config.use_decoupled_loss:
+                defaults["rejection_sampling"] = None
+            defaults.update(
+                kl_loss_type=config.kl_loss_type, kl_loss_clip=config.kl_loss_clip
+            )
     options = defaults | kwargs
-    if function in {policy_loss, mopd_loss}:
+    if function in {policy_loss, mopd_loss, reference_kl_loss}:
         # These options also control actor-side preprocessing/forward passes.
         # A per-term override cannot silently change the meaning of batch data.
         for name in ("prox_logp_method", "use_decoupled_loss", "use_score_centering"):
@@ -110,16 +121,23 @@ def _bind_loss_function(
             rejection, RejectionSamplingConfig
         ):
             raise ValueError("Loss rejection_sampling must be a config mapping or None")
-    if function is mopd_loss:
-        if "importance_ratio_cap" in options:
-            validate_importance_ratio_cap(options["importance_ratio_cap"])
+    if function is reference_kl_loss:
+        validate_kl_loss_options(options["kl_loss_type"], options["kl_loss_clip"])
+    if function is mopd_loss and "importance_ratio_cap" in options:
+        validate_importance_ratio_cap(options["importance_ratio_cap"])
+    if function in (mopd_loss, reference_kl_loss):
+        # Clamping affects policy weights only. These terms use just the mask.
+        rejection = options["rejection_sampling"]
+        if rejection is not None and rejection.action == "clamp":
+            options["rejection_sampling"] = None
         if (
             options["rejection_sampling"] is not None
             and not config.use_decoupled_loss
             and not config.recompute_logprob
         ):
+            name = "MOPD" if function is mopd_loss else "reference_kl"
             raise ValueError(
-                "Named MOPD rejection_sampling requires actor.use_decoupled_loss "
+                f"Named {name} rejection_sampling requires actor.use_decoupled_loss "
                 "or actor.recompute_logprob"
             )
     if function is entropy_loss and config.use_score_centering:
@@ -379,6 +397,11 @@ class ActorLoss:
                         f"Unknown loss implementation {spec.implementation!r}"
                     )
                 function = import_from_string(spec.implementation)
+                # Scoring is planned before workers resolve plugin imports.
+                if function is reference_kl_loss and not spec.is_active_reference_kl:
+                    raise ValueError(
+                        "Use implementation='reference_kl' to request reference scoring"
+                    )
             if not callable(function):
                 raise ValueError("Loss implementation must be callable")
             mode = spec.reduction or config.loss_aggregation
@@ -433,6 +456,33 @@ class ActorLoss:
                 "Use separate batch fields for masks and advantages."
             )
         self.loss_input_keys = frozenset(loss_input_keys)
+
+    def bind_pure_mopd_rejection(self) -> None:
+        """Pure distillation preserves rollout scores even when recomputing."""
+        cfg = self.config
+        if (
+            cfg.use_decoupled_loss
+            or not cfg.recompute_logprob
+            or cfg.use_sapo_loss
+            or cfg.rejection_sampling is None
+        ):
+            return
+
+        def bind(term: ResolvedLoss) -> ResolvedLoss:
+            if term.function.func is not reference_kl_loss:
+                return term
+            kwargs = cfg.losses[term.name].kwargs
+            if "rejection_sampling" in kwargs:
+                return term
+            # Use the same mapping validation and clamp handling as explicit terms.
+            function = _bind_loss_function(
+                reference_kl_loss,
+                {**kwargs, "rejection_sampling": cfg.rejection_sampling},
+                cfg,
+            )
+            return replace(term, function=function)
+
+        self.terms = tuple(bind(term) for term in self.terms)
 
     def bind_mopd_importance_cap(self, cap: float) -> None:
         """Use the actor's MOPD cap for terms without an explicit override."""

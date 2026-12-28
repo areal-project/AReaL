@@ -1,8 +1,11 @@
+from unittest.mock import patch
+
 import pytest
 import torch
 
 from areal.api.cli_args import RejectionSamplingConfig
 from areal.utils.functional import apply_rejection_sampling
+from areal.utils.functional.functional import compute_rejection_mask
 
 
 class TestRejectionSamplingConfig:
@@ -39,6 +42,32 @@ class TestRejectionSamplingConfig:
         """action='clamp' without explicit lower should default to 0.0."""
         config = RejectionSamplingConfig(action="clamp", metric="ratio", upper=5.0)
         assert config.lower == 0.0
+
+
+@pytest.mark.parametrize("packed", [False, True])
+@pytest.mark.parametrize("metric", ["ratio", "kl_k1", "kl_k2", "kl_k3", "binary_kl"])
+@pytest.mark.parametrize("agg", [None, "sum", "mean", "max"])
+def test_rejection_mask_matches_full_filter(packed, metric, agg):
+    config = RejectionSamplingConfig(
+        metric=metric,
+        level="token" if agg is None else "sequence",
+        agg=agg or "mean",
+        upper=2.0 if metric == "ratio" else 0.3,
+        lower=0.5 if metric == "ratio" else None,
+    )
+    proximal = torch.tensor([[-2.0, -2.0, -0.1], [-0.1, -3.0, -2.0], [-1.0] * 3])
+    mask = torch.tensor([[1, 1, 0], [1, 1, 1], [0, 0, 0]], dtype=torch.float32)
+    cu_seqlens = None
+    if packed:
+        proximal, mask = proximal.flatten(), mask.flatten()
+        cu_seqlens = torch.tensor([0, 3, 6, 9], dtype=torch.int32)
+    args = (proximal, torch.full_like(proximal, -2.0), mask, cu_seqlens, config)
+    expected = apply_rejection_sampling(*args).loss_mask
+    with patch.object(
+        torch.Tensor, "item", side_effect=AssertionError("unexpected item()")
+    ):
+        actual = compute_rejection_mask(*args)
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
 
 class TestRejectionSamplingMask:
@@ -545,6 +574,25 @@ class TestKLK3Metric:
 
 class TestAggregationMethods:
     """Tests for sum and max aggregation methods (Issue 10)."""
+
+    def test_sequence_sum_filters_by_product_but_clamps_geometric_mean(self):
+        # The product exceeds 2, but the PG weight of 1.5 needs no clamping.
+        proximal = torch.tensor([[1.5, 1.5]]).log()
+        mask = torch.ones_like(proximal, dtype=torch.bool)
+        args = (proximal, torch.zeros_like(proximal), mask, None)
+        config = RejectionSamplingConfig(level="sequence", agg="sum", upper=2.0)
+        assert not compute_rejection_mask(*args, config).any()
+        clamping = RejectionSamplingConfig(
+            level="sequence", agg="sum", upper=2.0, action="clamp"
+        )
+        result = apply_rejection_sampling(*args, clamping)
+        torch.testing.assert_close(
+            result.behave_imp_weight, torch.full_like(proximal, 1.5), rtol=1e-6, atol=0
+        )
+        assert result.filtered_fraction == 0.0
+        torch.testing.assert_close(
+            compute_rejection_mask(*args, clamping), mask, rtol=0, atol=0
+        )
 
     def test_sequence_sum_is_length_sensitive(self):
         """Sum aggregation should be sensitive to sequence length."""

@@ -345,9 +345,8 @@ and then filter them. The following option controls batch sizing behavior:
 
 ### IcePop
 
-IcePop masks tokens whose importance ratio $r_{i,t} = \frac{\pi_\theta(o_{i,t} \mid q, o_{i,<t})}{\pi_{\theta_\text{old}}(o_{i,t} \mid q, o_{i,<t})}$ falls outside a configurable range $[\alpha, \beta]$ (where $\pi_\theta$ is the current training policy and $\pi_{\theta_\text{old}}$ is the behavior policy used for rollout). Tokens with too-low or too-high importance ratios are excluded from the loss.
-
-It is implemented via the `rejection_sampling` config with `metric=ratio`:
+For each token, IcePop divides its probability under the proximal policy by its
+rollout probability. It rejects the token if the ratio falls outside `[lower, upper]`.
 
 ```yaml
 actor:
@@ -366,7 +365,15 @@ actor:
 | `actor.rejection_sampling.lower`     | float       | `0.5`   | Lower bound of importance ratio |
 | `actor.rejection_sampling.upper`     | float       | `5.0`   | Upper bound of importance ratio |
 
-**Note:** IcePop requires `actor.use_decoupled_loss=true`, otherwise `rejection_sampling` has no effect.
+[IcePop Eq. (1)](https://arxiv.org/html/2510.18855v2#S2.SS3.SSS2) masks only the
+policy gradient. With the default loss path (empty `actor.losses`), AReaL keeps
+the original denominator and applies `action: mask` as follows.
+
+- **PPO and CISPO** require `actor.use_decoupled_loss: true`. Rejected tokens
+  contribute to neither the policy gradient nor explicit KL.
+- **Pure MOPD** excludes rejected tokens from both distillation and explicit KL.
+- **Score centering** zeros only the sampled weight. The correction and explicit KL
+  still apply.
 
 See `examples/math/gsm8k_icepop.yaml` for a complete configuration example.
 
@@ -512,15 +519,43 @@ result["turn_ids"] = torch.tensor(turn_ids, dtype=torch.int32).unsqueeze(0)
 
 ## AReaL Implementation Notes
 
-AReaL's GRPO implementation differs from the original DeepSeekMath paper in two key
-ways:
+### Length normalization
 
-**Length Normalization**: AReaL removes the per-token length normalization term from the
-original GRPO objective. This aligns with recommendations from
+AReaL removes the per-token length normalization term from the original GRPO
+objective. This aligns with recommendations from
 [Dr.GRPO](https://arxiv.org/abs/2503.20783) and eliminates bias in advantage estimation.
 
-**KL Regularization**: Instead of adding a KL divergence term directly to the objective
-function, AReaL incorporates KL regularization into actor advantages (PPO-style),
-controlled by `actor.kl_ctl`. In token mode, the `KLEstimator` penalty is added to
-per-token rewards before GAE. In turn mode, it remains a token-local actor penalty and
-is excluded from the turn recurrence and critic targets.
+### Choosing where to apply reference KL
+
+- **Reward-level KL** uses `actor.kl_ctl` and `actor.kl_estimator`. In token mode,
+  GAE accumulates later KL penalties into earlier advantages. In turn mode, the
+  penalty stays local to each token and does not affect critic targets.
+- **Loss-level KL** adds a penalty directly to the actor loss using
+  `actor.loss_aggregation`. This avoids accumulating KL over long responses.
+  Set `actor.kl_loss_type` to `k3` (`low_var_kl`) or `k2` (`mse`).
+
+To switch, keep your `ref` model and update the actor settings. Tune `kl_loss_coef`
+separately from `kl_ctl`. The value below is an example.
+
+```yaml
+actor:
+  kl_ctl: 0.0
+  use_kl_loss: true
+  kl_loss_coef: 0.001
+  kl_loss_type: k3
+```
+
+With `use_kl_loss`, each actor update logs these metrics under `ppo_actor/update/`.
+
+- `explicit_kl_loss/avg` averages the KL penalty over retained tokens.
+- `explicit_kl_clip_ratio/avg` is the fraction of retained tokens whose k3 penalty
+  exceeds `kl_loss_clip` (default `10.0`). It excludes the internal log-ratio clamp
+  and is zero for k2 or when the cap is `null`.
+- `weighted_explicit_kl_loss/avg` is the amount added to `actor_loss/avg`, including
+  the coefficient and microbatch weights.
+
+A zero coefficient keeps the diagnostics and adds no penalty. If no tokens remain,
+`n_kl_tokens` is zero and the token averages are omitted.
+
+If you already use `actor.losses`, leave `use_kl_loss` off and add a
+{ref}`named reference KL term <reference-kl>`.

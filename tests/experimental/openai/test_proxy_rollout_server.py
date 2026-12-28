@@ -2031,7 +2031,8 @@ class TestEndSessionInteractionCount:
         assert ended.json()["invalid_tool_json"] is True
 
 
-def test_setup_openai_client_loads_and_passes_vlm_processor(monkeypatch):
+@pytest.mark.asyncio
+async def test_setup_openai_client_loads_and_passes_vlm_processor(monkeypatch):
     """The v1 proxy should reuse the model processor for trajectory export."""
     processor = SimpleNamespace(image_processor=object())
     tokenizer = object()
@@ -2061,7 +2062,7 @@ def test_setup_openai_client_loads_and_passes_vlm_processor(monkeypatch):
     monkeypatch.setattr(srv, "ArealOpenAI", client_cls)
     monkeypatch.setattr(srv, "validate_admin_api_key", lambda *_args, **_kwargs: None)
 
-    srv._setup_openai_client()
+    await srv._setup_openai_client()
 
     assert client_cls.call_args.kwargs["processor"] is processor
     assert client_cls.call_args.kwargs["tokenizer"] is tokenizer

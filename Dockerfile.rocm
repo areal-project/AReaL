@@ -3,12 +3,14 @@
 # Usage:
 #   docker build -f Dockerfile.rocm -t areal-runtime:dev-rocm-sglang .                        # default (sglang)
 #   docker build -f Dockerfile.rocm --build-arg VARIANT=vllm -t areal-runtime:dev-rocm-vllm .  # vllm variant
+#   Add --build-arg GPU_ARCH=gfx950 for MI350X/MI355X (default gfx942: MI300X/MI308X/MI325X).
+#   sgl-kernel compiles for exactly one architecture, so GPU_ARCH takes a single value.
 #
 # Unlike Dockerfile, both variants keep the base image's ROCm torch: PyPI torch wheels are
 # CUDA-only, so every package below is installed --no-deps or compiled against that torch.
-# Validated on 8 x MI308X (gfx942), ROCm 7.15.
+# Validated on 8 x MI308X (gfx942) and 8 x MI350X (gfx950), torch 2.15.0+rocm10.3.0rc0.
 
-FROM rocm/primus:v26.5
+FROM rocm/primus:v26.11
 
 SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 
@@ -49,7 +51,9 @@ RUN pip install --no-deps --no-build-isolation --no-cache-dir \
 # Inference backend (variant-specific, built from source for ROCm)
 ##############################################################
 
-# sglang: sgl-kernel via setup_rocm.py, then SGLang with its ROCm pyproject.
+# sglang: sgl-kernel via setup_rocm.py, then SGLang with its ROCm pyproject. torch 2.15 headers
+# need C++20, which setup_rocm.py does not request; the grep fails the build if the sed misses.
+# SGLANG_BUILD_RUST_EXTS=none skips the Rust extensions, which need a cargo toolchain.
 RUN if [ "$VARIANT" = "sglang" ]; then \
       pip install --no-deps --no-cache-dir \
         airportsdata==20260905 asttokens==3.0.2 blobfile==3.0.0 executing==2.3.0 \
@@ -59,17 +63,25 @@ RUN if [ "$VARIANT" = "sglang" ]; then \
         petit_kernel==0.0.2 pexpect==4.9.0 ptyprocess==0.7.0 pure_eval==0.2.4 \
         smg-grpc-proto==0.4.26 smg-grpc-servicer==0.13.6 stack-data==0.6.3 traitlets==5.16.1 \
         wave-lang==3.8.2 \
-      && git clone --depth 1 -b v0.5.10.post1 https://github.com/sgl-project/sglang.git /sglang \
-      && cd /sglang/sgl-kernel && python setup_rocm.py install \
+      && git clone --depth 1 -b v0.5.20 https://github.com/sgl-project/sglang.git /sglang \
+      && sed -i 's/cxx_flags = \["-O3"\]/cxx_flags = ["-O3", "-std=c++20"]/; s/"-std=c++17"/"-std=c++20"/' \
+         /sglang/python/sglang/kernels/aot/setup_rocm.py \
+      && grep -q '"-O3", "-std=c++20"' /sglang/python/sglang/kernels/aot/setup_rocm.py \
+      && ! grep -q 'std=c++17' /sglang/python/sglang/kernels/aot/setup_rocm.py \
+      && cp /sglang/python/sglang/kernels/aot/pyproject_rocm.toml /sglang/python/sglang/kernels/aot/pyproject.toml \
+      && cd /sglang/python/sglang/kernels/aot && python3 setup_rocm.py install \
       && cp /sglang/python/pyproject_other.toml /sglang/python/pyproject.toml \
-      && pip install --no-deps --no-build-isolation --no-cache-dir /sglang/python \
+      && SGLANG_BUILD_RUST_EXTS=none pip install --no-deps --no-build-isolation --no-cache-dir /sglang/python \
       && rm -rf /sglang; \
     fi
 
-# vllm: built against the base torch. vllm#41802 (released in v0.21.0) fixes the ambiguous GPTQ
-# atomicAdd on ROCm >= 7.13; drop the cherry-pick once AReaL pins vllm >= 0.21.0.
+# vllm: built from v0.33.0 against the base ROCm torch. requirements-rocm.txt follows uv.lock
+# (SGLang); the first two pin lines move the packages vLLM 0.33 constrains to their uv.vllm.lock
+# versions, as pyproject.vllm.toml does for the CUDA image.
 RUN if [ "$VARIANT" = "vllm" ]; then \
       pip install --no-deps --no-cache-dir \
+        transformers==5.20.2 tokenizers==0.23.3 xgrammar==0.2.8 llguidance==1.7.6 \
+        outlines_core==0.2.14 compressed-tensors==0.17.0 mcp==2.3.0 \
         astor==0.8.1 blake3==1.0.11 cbor2==6.1.5 depyf==0.20.0 ijson==3.5.1 \
         lm-format-enforcer==0.11.3 model-hosting-container-standards==0.1.16 \
         opencv-python-headless==5.0.0.93 opentelemetry-exporter-http-transport==0.66b1 \
@@ -78,13 +90,8 @@ RUN if [ "$VARIANT" = "vllm" ]; then \
         opentelemetry-exporter-otlp==1.45.1 opentelemetry-semantic-conventions-ai==0.5.1 \
         prometheus-fastapi-instrumentator==8.1.0 python-json-logger==4.2.0 supervisor==4.3.0 \
         watchfiles==1.3.0 \
-      && git clone --depth 1 -b v0.19.1 https://github.com/vllm-project/vllm.git /vllm \
-      && cd /vllm \
-      && git fetch --depth 2 origin 6881c754e1ce4b154ad48e8532d4680e3a54096c \
-      && git cherry-pick --no-commit 6881c754e1ce4b154ad48e8532d4680e3a54096c \
-      && cd / \
-      && VLLM_TARGET_DEVICE=rocm SETUPTOOLS_SCM_PRETEND_VERSION=0.19.1 \
-         pip install --no-deps --no-build-isolation --no-cache-dir /vllm \
+      && git clone --depth 1 -b v0.33.0 https://github.com/vllm-project/vllm.git /vllm \
+      && VLLM_TARGET_DEVICE=rocm pip install --no-deps --no-build-isolation --no-cache-dir /vllm \
       && rm -rf /vllm; \
     fi
 
@@ -95,14 +102,29 @@ RUN if [ "$VARIANT" = "vllm" ]; then \
 # One libLLVM: loading torch_memory_saver or transformer_engine otherwise aborts with
 # "spirv-expand-step registered more than once".
 ENV LD_LIBRARY_PATH=${SITE_PACKAGES}/_rocm_sdk_core/lib:${SITE_PACKAGES}/_rocm_sdk_core/lib/llvm/lib:${SITE_PACKAGES}/_rocm_sdk_core/lib/host-math/lib:${SITE_PACKAGES}/_rocm_sdk_core/lib/rocm_sysdeps/lib:${SITE_PACKAGES}/_rocm_sdk_libraries/lib:/opt/openmpi/lib
-# The base sets NVTE_FLASH_ATTN=0; megatron-core's attention_backend=auto requires both on.
+# The base sets NVTE_FLASH_ATTN=0 and NVTE_FUSED_ATTN=1. megatron-core asserts that these agree
+# with attention_backend and then sets them itself, so they must be absent, not empty: TE reads
+# them as int(os.getenv(name, "1")). The entrypoint unsets them for every process started by
+# `docker run`, which leaves auto, fused and flash all usable. `docker exec` bypasses the
+# entrypoint and falls back to 1/1 here, which only attention_backend=auto accepts.
 ENV NVTE_FLASH_ATTN=1 NVTE_FUSED_ATTN=1
-# aiter 0.1.14 truncates fp32 to bf16 in its RMSNorm and CK attention kernels. On gfx942 this
-# doubles the train-vs-rollout logprob difference with aiter on; 0 rounds to nearest even instead.
-# gfx950 converts in hardware, so both archs use the same value. Only kernels JIT-compiled after
-# these are set are affected. Do not use 3 (fused-add RMSNorm returns inf). Remove at aiter >= v0.1.28.
+RUN printf '%s\n' \
+      '#!/bin/bash' \
+      'unset NVTE_FLASH_ATTN NVTE_FUSED_ATTN NVTE_UNFUSED_ATTN' \
+      'exec "$@"' \
+      > /usr/local/bin/areal-entrypoint.sh \
+    && chmod +x /usr/local/bin/areal-entrypoint.sh
+# The base sets CK_TILE_FLOAT_TO_BFLOAT16_DEFAULT=2, which truncates fp32 to bf16 in aiter's RMSNorm
+# and CK attention kernels. On gfx942 this doubles the train-vs-rollout logprob difference with
+# aiter on; 0 rounds to nearest even instead. gfx950 converts in hardware, so both archs use the
+# same value. Only kernels JIT-compiled after these are set are affected. Do not use 3 (fused-add
+# RMSNorm returns inf).
 ENV OPUS_FP32_to_BF16_DEFAULT=0 \
     CK_TILE_FLOAT_TO_BFLOAT16_DEFAULT=0
+# Both inference backends run with aiter on ROCm: the MoE layout patch and the rounding variables
+# above are for it, and it is the validated configuration. Each backend reads only its own variable.
+ENV SGLANG_USE_AITER=1 \
+    VLLM_ROCM_USE_AITER=1
 
 ##############################################################
 # Install AReaL from local source (last for fast iteration)
@@ -111,13 +133,19 @@ ENV OPUS_FP32_to_BF16_DEFAULT=0 \
 COPY . /AReaL
 RUN pip install --no-deps --no-build-isolation --no-cache-dir -e /AReaL
 
-# SGLang 0.5.10.post1 ROCm fix (aiter MoE layout on weight update); refuses any other SGLang source.
+# SGLang 0.5.20 ROCm fix (aiter MoE layout on weight update); refuses any other SGLang source.
 RUN if [ "$VARIANT" = "sglang" ]; then cd / && python -m areal.engine.sglang_aiter_moe_layout; fi
 
 # Fail the build if the ROCm torch was replaced or a backend does not import.
-RUN cd / && python -c "import torch, areal, torch_memory_saver, megatron.core, mbridge, ${VARIANT}; \
-    assert torch.version.hip, torch.__version__; print('OK', torch.__version__, ${VARIANT}.__version__)"
+# Note: on rocm/primus:v26.11, importing megatron.core or mbridge without a GPU fails because
+# fla pulls mamba_ssm whose triton layer_norm queries the GPU at import; verify their presence
+# via importlib.util.find_spec at build time and import them at GPU runtime.
+RUN cd / && python -c "import importlib.util, torch, areal, torch_memory_saver, ${VARIANT}; \
+    assert torch.version.hip, torch.__version__; \
+    assert importlib.util.find_spec('megatron.core') is not None; \
+    assert importlib.util.find_spec('mbridge') is not None; \
+    print('OK', torch.__version__, ${VARIANT}.__version__)"
 
 WORKDIR /AReaL
-ENTRYPOINT []
+ENTRYPOINT ["/usr/local/bin/areal-entrypoint.sh"]
 CMD ["/bin/bash"]

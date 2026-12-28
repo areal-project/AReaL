@@ -6,10 +6,10 @@ import dataclasses
 import functools
 import gc
 import json
-import math
 import os
 import re
 import struct
+import warnings
 from collections.abc import Callable, Iterator
 from concurrent.futures import Future
 from contextlib import contextmanager, nullcontext
@@ -25,7 +25,10 @@ from megatron.core.distributed import DistributedDataParallel as DDP
 from megatron.core.distributed import finalize_model_grads
 from megatron.core.optimizer import OptimizerConfig as MCoreOptimizerConfig
 from megatron.core.optimizer import get_megatron_optimizer
-from megatron.core.optimizer_param_scheduler import OptimizerParamScheduler
+from megatron.core.optimizer_param_scheduler import (
+    OptimizerParamScheduler,
+    get_canonical_lr_for_logging,
+)
 from megatron.core.pipeline_parallel import get_forward_backward_func
 from megatron.core.transformer import TransformerConfig
 from megatron.core.transformer.transformer_block import get_num_layers_to_build
@@ -94,6 +97,7 @@ from areal.engine.megatron_utils.gpu_staged_optimizer import (
     GPUStagedAdamWConfig,
     get_megatron_optimizer_with_gpu_staged_adamw,
 )
+from areal.engine.megatron_utils.layout import packed_token_budget
 from areal.engine.megatron_utils.loss import (
     compute_global_token_count,
     scale_named_loss_for_native,
@@ -175,10 +179,7 @@ from areal.models.tree_attn.module import (
 )
 from areal.models.tree_attn.tree import build_packed_tree_batch
 from areal.utils import logging, name_resolve, names, perf_tracer, stats_tracker
-from areal.utils.constants import (
-    DEFAULT_VECTORIZED_ALIGNMENT_BYTES,
-    DIST_GROUP_DEFAULT_TIMEOUT,
-)
+from areal.utils.constants import DIST_GROUP_DEFAULT_TIMEOUT
 from areal.utils.data import (
     TRANSPORT_DUMMY_KEY,
     MicroBatchItem,
@@ -197,6 +198,7 @@ from areal.utils.data import (
 from areal.utils.functional import gather_logprobs, gather_logprobs_entropy
 from areal.utils.hf_utils import (
     finalize_hf_export,
+    hf_module_lock,
     load_hf_config_snapshot,
     load_hf_processor_and_tokenizer,
     load_hf_tokenizer,
@@ -217,6 +219,7 @@ if TYPE_CHECKING:
     from areal.api.cli_args import (
         DPOEngineConfig,
         MOPDTeacherEngineConfig,
+        OptimizerConfig,
         PPOActorConfig,
         PPOCriticConfig,
     )
@@ -232,6 +235,52 @@ if TYPE_CHECKING:
 # rewriting) collapse to the same canonical form.
 _LAYER_IDX_RE = re.compile(r"\.layers\.\d+\.")
 _EXPERT_NUM_RE = re.compile(r"\.(weight|bias)\d+$")
+
+
+def _lr_scale_overrides(
+    config: MCoreOptimizerConfig,
+    optimizer_config: OptimizerConfig,
+    model: list[nn.Module],
+    cpu_group: dist.ProcessGroup,
+    overrides: dict | None = None,
+) -> dict:
+    """Compose LR scaling with MCore defaults or model-specific overrides."""
+    from megatron.core.optimizer import get_standard_config_overrides
+    from megatron.core.optimizer.optimizer_config import ParamKey
+    from megatron.core.optimizer_param_scheduler import ParamGroupOverride
+
+    scale = optimizer_config.lr_scale
+    patterns = tuple(optimizer_config.lr_scale_patterns)
+    keys = [ParamKey(name=pattern) for pattern in patterns]
+    # One collective for all patterns. A PP stage can own none of them.
+    counts = [0] * len(keys)
+    for chunk in model:
+        for name, param in chunk.named_parameters():
+            if param.requires_grad:
+                for i, key in enumerate(keys):
+                    counts[i] += key.matches(param, name)
+    if dist.is_initialized():
+        totals = torch.tensor(counts, dtype=torch.int64, device="cpu")
+        dist.all_reduce(totals, group=cpu_group)
+        counts = totals.tolist()
+    missing = [p for p, n in zip(patterns, counts, strict=True) if not n]
+    if missing:
+        message = (
+            f"lr_scale_patterns {missing} matched no trainable parameters across ranks. "
+            "Check wrapper prefixes, local indices and frozen modules."
+        )
+        if len(missing) == len(patterns):
+            raise ValueError(message)
+        if not dist.is_initialized() or dist.get_rank(cpu_group) == 0:
+            warnings.warn(message, stacklevel=2)
+    if overrides is None:
+        overrides = get_standard_config_overrides(config)
+    return {
+        **overrides,
+        ParamKey(name=patterns): ParamGroupOverride(
+            max_lr=config.lr * scale, min_lr=config.min_lr * scale
+        ),
+    }
 
 
 def _normalize_glu_param_name(name: str) -> str:
@@ -956,10 +1005,13 @@ class MegatronEngine(TrainEngine):
                 # architecture so KDA + gated-MLA weights use the v3 bridge.
                 self.bridge = BailingV3Bridge(hf_config)
             else:
-                self.bridge = mbridge.AutoBridge.from_pretrained(
-                    self.config.path, trust_remote_code=True
-                )
+                with hf_module_lock():
+                    self.bridge = mbridge.AutoBridge.from_pretrained(
+                        self.config.path, trust_remote_code=True
+                    )
             self.bridge.dtype = self.dtype
+            if self.mcore_config.disable_parameter_transpose_cache:
+                self.bridge.set_extra_args(disable_parameter_transpose_cache=True)
             if self.config.gradient_checkpointing:
                 self.bridge.set_extra_args(
                     recompute_granularity=self.mcore_config.recompute_granularity,
@@ -1036,11 +1088,12 @@ class MegatronEngine(TrainEngine):
                 raise NotImplementedError(
                     "Tree training is not supported with bridge_type='megatron-bridge'."
                 )
-            self.bridge = MegatronBridgeAutoBridge.from_hf_pretrained(
-                self.config.path,
-                trust_remote_code=True,
-                dtype=self.config.dtype,
-            )
+            with hf_module_lock():
+                self.bridge = MegatronBridgeAutoBridge.from_hf_pretrained(
+                    self.config.path,
+                    trust_remote_code=True,
+                    dtype=self.config.dtype,
+                )
             self.logger.info(
                 "Using megatron-bridge to create models and hf model save/load in MegatronEngine."
             )
@@ -1513,11 +1566,10 @@ class MegatronEngine(TrainEngine):
             update_successful, grad_norm, _ = self.optimizer.step()
         # MTP-only pipeline stages without an MTP block have no parameter
         # groups. Their stub optimizer must still step for global grad stats.
-        current_lr = (
-            self.optimizer.param_groups[0]["lr"]
-            if self.optimizer.param_groups
-            else self.lr_scheduler.get_lr({})
-        )
+        groups = self.optimizer.param_groups
+        current_lr = get_canonical_lr_for_logging(groups)
+        if current_lr is None:
+            current_lr = groups[0]["lr"] if groups else self.lr_scheduler.get_lr({})
 
         return dict(
             update_successful=float(update_successful),
@@ -2983,6 +3035,9 @@ class MegatronEngine(TrainEngine):
         staged_settings = self.mcore_config.cpu_staged_offload
         staged = staged_settings.enabled
         optimizer_type = self.optimizer_config.type
+        if staged and self.enable_fp8 and self.fp8_config.param:
+            # Reject on every PP stage, including BF16-only and frozen stages.
+            raise ValueError("CPU-staged AdamW does not support FP8 parameter storage")
         if staged and optimizer_type != "adam":
             raise ValueError(
                 "CPU-staged offload supports optimizer.type='adam', "
@@ -3049,7 +3104,12 @@ class MegatronEngine(TrainEngine):
             use_distributed_optimizer=use_distributed_optimizer,
             params_dtype=self.dtype,
             clip_grad=self.optimizer_config.gradient_clipping,
-            fp8_recipe=(self.fp8_config.recipe if self.enable_fp8 else None),
+            # MCore uses this optimizer field to select FP8 parameter storage
+            # and allocate GPU master shards. Compute-only FP8 leaves staged
+            # AdamW owning the FP32 master and receiving BF16 shard gradients.
+            fp8_recipe=self.fp8_config.recipe
+            if self.enable_fp8 and not staged
+            else None,
             overlap_param_gather_with_optimizer_step=(
                 self.mcore_config.overlap_param_gather_with_optimizer_step
             ),
@@ -3063,19 +3123,11 @@ class MegatronEngine(TrainEngine):
                 if staged_adamw_config is not None
                 else getattr(torch, self.mcore_config.main_params_dtype)
             ),
-            exp_avg_dtype=(
-                torch.float32
-                if staged_adamw_config is not None
-                else getattr(torch, self.mcore_config.exp_avg_dtype)
-            ),
-            exp_avg_sq_dtype=(
-                torch.float32
-                if staged_adamw_config is not None
-                else getattr(torch, self.mcore_config.exp_avg_sq_dtype)
-            ),
+            exp_avg_dtype=getattr(torch, self.mcore_config.exp_avg_dtype),
+            exp_avg_sq_dtype=getattr(torch, self.mcore_config.exp_avg_sq_dtype),
         )
 
-        optimizer_kwargs = {}
+        overrides = None
         if (
             self.bridge_cls == "mcore-bridge"
             and self.hf_config.model_type == "qwen4_exp"
@@ -3084,9 +3136,18 @@ class MegatronEngine(TrainEngine):
                 qwen4_exp_optimizer_overrides,
             )
 
-            optimizer_kwargs["config_overrides"] = qwen4_exp_optimizer_overrides(
-                mcore_opt_config
+            overrides = qwen4_exp_optimizer_overrides(mcore_opt_config)
+        if self.optimizer_config.lr_scale != 1.0:
+            overrides = _lr_scale_overrides(
+                mcore_opt_config,
+                self.optimizer_config,
+                self.model,
+                self.cpu_group,
+                overrides,
             )
+        optimizer_kwargs = (
+            {"config_overrides": overrides} if overrides is not None else {}
+        )
         if staged_adamw_config is None:
             self.optimizer = get_megatron_optimizer(
                 mcore_opt_config, self.model, **optimizer_kwargs
@@ -3095,6 +3156,7 @@ class MegatronEngine(TrainEngine):
             self.optimizer = get_megatron_optimizer_with_gpu_staged_adamw(
                 mcore_opt_config, self.model, staged_adamw_config, **optimizer_kwargs
             )
+
         if mcore_opt_config.optimizer_cpu_offload:
             from areal.engine.megatron_utils.hybrid_optimizer import (
                 install_hybrid_optimizer_checkpoint_compat,
@@ -4106,12 +4168,19 @@ class MegatronEngine(TrainEngine):
         # Account for the per-sequence padding required by context/sequence
         # parallelism while allocating micro-batches. Otherwise a group that is
         # within max_tokens_per_mb before alignment can exceed it in the forward.
-        align_to_multiple_of = tp_size * cp_size * 2 if cp_size > 1 else tp_size
-        align_to_multiple_of = (
-            math.lcm(align_to_multiple_of, DEFAULT_VECTORIZED_ALIGNMENT_BYTES)
-            if self.enable_fp8
-            else align_to_multiple_of
+        budget, align_to_multiple_of, pack_align_to = packed_token_budget(
+            mb_spec.max_tokens_per_mb,
+            tp_size,
+            cp_size,
+            fp8=self.fp8_config if self.enable_fp8 else None,
+            padded=self.sequence_packing_mode == SequencePackingMode.PADDED,
         )
+        if budget != mb_spec.max_tokens_per_mb:
+            if self.config.pad_to_maximum:
+                raise ValueError(
+                    f"pad_to_maximum requires max_tokens_per_mb to be a multiple of {pack_align_to}"
+                )
+            mb_spec = MicroBatchSpec.new(mb_spec, max_tokens_per_mb=budget)
         mb_list = split_padded_tensor_dict_into_mb_list(
             input_,
             mb_spec,
@@ -4132,6 +4201,7 @@ class MegatronEngine(TrainEngine):
             sequence_packing_mode=self.sequence_packing_mode,
             pad_to_maximum=self.config.pad_to_maximum,
             seq_align_to=align_to_multiple_of,
+            pack_align_to=pack_align_to,
         )
         self.logger.info(
             f"#microbatch: {len(mb_list.group_lens)}, microbatch #tokens: {mb_list.group_lens}, "

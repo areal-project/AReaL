@@ -4,6 +4,9 @@ Train agents on [Harbor](https://github.com/harbor-framework/harbor) tasks
 (CodeContests, Terminal-Bench 2.0, SWE-bench Verified, etc.) through AReaL's unified
 `EnvBackend` protocol (`areal.experimental.env.harbor:HarborBackend`).
 
+For a host-side CAMEL agent on Terminal-Bench 1.0, see the separate
+[Harbor recipe](../terminal_bench/harbor/README.md).
+
 ## Setup
 
 Install `harbor` into your AReaL training environment:
@@ -24,6 +27,18 @@ export AREAL_PROXY_ADMIN_KEY="$(python3 -c 'import secrets; print(secrets.token_
 ```
 
 ## GRPO training
+
+For a single 80 GB GPU, use the [Qwen3.5-4B recipe](configs/harbor_1gpu.yaml) with
+Harbor's built-in Terminus-2 agent. It runs two updates by default.
+
+```bash
+python -m examples.harbor.train --config examples/harbor/configs/harbor_1gpu.yaml
+```
+
+For tasks with multiple verifier metrics, select one with `+reward_key=correctness` or
+supply a weighted sum such as
+`+reward_weights.correctness=0.7 +reward_weights.performance=0.3`. Weights take
+precedence over the key. Each selected metric must be present and finite.
 
 Run the single-node 8-GPU Qwen3-8B colocated AWEX recipe:
 

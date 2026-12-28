@@ -312,6 +312,11 @@ workflow = CamelRLVRWorkflow(
   `reward_mode` 设为 `dense`，并将 `rollout.agent.export_style` 设为
   `individual`，使每次模型回复都能获得各自的折扣回报。
 
+- **[Harbor](https://github.com/areal-project/AReaL/tree/main/examples/harbor)** 使用
+  Terminus-2 等内置智能体在沙箱中执行任务。独立的
+  [Terminal-Bench 1.0 示例](https://github.com/areal-project/AReaL/tree/main/examples/terminal_bench/harbor)
+  展示如何在单张 GPU 上使用 Qwen3.5-4B 训练 CAMEL 智能体，并在独立的任务集上评估其表现。
+
 ## 底层原理
 
 有关 AReaL 智能体训练基础设施的详细解释，包括代理服务器架构、会话生命周期、token

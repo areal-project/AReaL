@@ -15,6 +15,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from typing import Any
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 import yaml
@@ -22,7 +23,7 @@ import yaml
 from examples.harbor.train import HarborTrainConfig
 
 from areal.api.cli_args import TrainDatasetConfig
-from areal.api.env_api import EnvBackend, ProxyEndpoint
+from areal.api.env_api import EnvBackend, EpisodeOutcome, ProxyEndpoint
 from areal.dataset import get_custom_dataset
 from areal.dataset.harbor import HarborDatasetLoader, get_harbor_rl_dataset
 from areal.experimental.env.harbor import HarborBackend
@@ -216,7 +217,7 @@ def _create_valid_harbor_task(task_dir: Path, *, docker_image: str = "") -> None
             encoding="utf-8",
         )
     else:
-        (task_dir / "task.toml").write_text("[task]\n", encoding="utf-8")
+        (task_dir / "task.toml").write_text('version = "1.0"\n', encoding="utf-8")
         (task_dir / "environment").mkdir(exist_ok=True)
         (task_dir / "environment" / "Dockerfile").write_text(
             "FROM python:3.12-slim\n", encoding="utf-8"
@@ -275,7 +276,11 @@ def test_harbor_backend_terminus2_keeps_secret_out_of_config_and_sandbox_env(
 
     outcome = asyncio.run(
         backend.run_episode(
-            {"task_id": "chess-best-move", "task_path": str(tmp_path / "task1")},
+            {
+                "task_id": "chess-alias",
+                "task_path": str(tmp_path / "task1"),
+                "manifest_index": 0,
+            },
             _make_proxy(),
         )
     )
@@ -315,6 +320,8 @@ def test_harbor_backend_terminus2_keeps_secret_out_of_config_and_sandbox_env(
     assert outcome.metrics["harbor_verifier_seconds"] == pytest.approx(2.5)
     assert outcome.metadata["harbor_agent"] == "terminus-2"
     assert outcome.metadata["harbor_environment"] == "daytona"
+    assert outcome.metadata["harbor_task_id"] == "chess-alias"
+    assert outcome.metadata["harbor_manifest_index"] == 0
 
 
 def test_harbor_backend_codex_ignores_terminus_kwargs_and_templates_env_secret(
@@ -547,7 +554,9 @@ def test_load_harbor_tasks_validates_structure_ignores_stray_root_instruction(
     # Incomplete child directory (missing tests/ and environment/) must be skipped
     # before applying `limit`.
     (tmp_path / "00-incomplete").mkdir()
-    (tmp_path / "00-incomplete" / "task.toml").write_text("[task]\n", encoding="utf-8")
+    (tmp_path / "00-incomplete" / "task.toml").write_text(
+        'version = "1.0"\n', encoding="utf-8"
+    )
     (tmp_path / "00-incomplete" / "instruction.md").write_text(
         "no tests\n", encoding="utf-8"
     )
@@ -725,6 +734,65 @@ def test_harbor_backend_rejects_invalid_primary_reward_and_ambiguous_multi_metri
     mean_outcome = asyncio.run(backend_mean.run_episode(task, _make_proxy()))
     assert mean_outcome.status == "ok"
     assert mean_outcome.reward == pytest.approx(6.4)
+
+
+def test_harbor_backend_weighted_rewards() -> None:
+    """Explicit weights override the primary reward and require every metric."""
+    rewards = {"reward": 0.0, "accuracy": 0.8, "latency": 12.0}
+    result = _FakeTrialResult(verifier_result=SimpleNamespace(rewards=rewards))
+    assert HarborBackend()._result_to_outcome(result).reward == 0.0
+    backend = HarborBackend(reward_weights={"accuracy": 2.0, "latency": -0.05})
+    outcome = backend._result_to_outcome(result)
+    assert outcome.reward == pytest.approx(1.0)
+    assert outcome.metrics["harbor_reward_latency"] == 12.0
+
+    del rewards["latency"]
+    assert backend._result_to_outcome(result).status == "env_error"
+    rewards["latency"] = float("nan")
+    assert backend._result_to_outcome(result).status == "env_error"
+    with pytest.raises(ValueError, match="reward_weights"):
+        HarborBackend(reward_weights={"accuracy": float("inf")})
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["default", "opt_in", "timeout", "invalid_tool"])
+async def test_harbor_overflow_reward_requires_explicit_opt_in(
+    monkeypatch: pytest.MonkeyPatch, case: str
+) -> None:
+    """Preserve a grade only for an isolated overflow with backend approval."""
+    from areal.experimental.openai.proxy import workflow as proxy
+
+    class GradedBackend(HarborBackend):
+        preserve_reward_on_context_overflow = Mock(return_value=True)
+
+    backend = HarborBackend() if case == "default" else GradedBackend()
+    grade = EpisodeOutcome(reward=1.0)
+    workflow = proxy.OpenAIProxyWorkflow(
+        mode="inline", agent=backend, export_style="concat"
+    )
+    client = AsyncMock(
+        context_overflow=True,
+        interaction_count=1,
+        system_error=False,
+        invalid_tool_json=case == "invalid_tool",
+        model_execution_timeout=case == "timeout",
+    )
+    client.export_interactions.return_value = {}
+    monkeypatch.setattr(proxy, "OpenAIProxyClient", lambda **kwargs: client)
+    monkeypatch.setattr(proxy, "stats_tracker", Mock())
+    monkeypatch.setattr(proxy.workflow_context, "get_aiohttp_session", AsyncMock())
+    monkeypatch.setattr(workflow, "_grant_capacity", AsyncMock())
+    monkeypatch.setattr(workflow, "_run_agent", AsyncMock(return_value=grade))
+
+    await workflow.arun_episode(None, {})
+
+    client.set_last_reward.assert_awaited_once_with(1.0, final_task_reward=True)
+    options = client.export_interactions.await_args.kwargs
+    assert options.get("reset_task_reward", False) == (case != "opt_in")
+    if case == "opt_in":
+        GradedBackend.preserve_reward_on_context_overflow.assert_called_once_with(
+            grade, export_style="concat"
+        )
 
 
 def test_harbor_backend_infra_exception_after_timeout_vetoes_model_error(
