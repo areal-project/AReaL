@@ -15,7 +15,7 @@ from megatron.core.distributed import DistributedDataParallelConfig as MCoreDDPC
 from megatron.core.models.gpt.gpt_model import GPTModel
 from megatron.core.transformer import TransformerConfig
 from megatron.core.transformer.multi_token_prediction import mtp_on_this_rank
-from transformers import AutoConfig, PretrainedConfig
+from transformers import PretrainedConfig
 
 from areal.api.cli_args import MegatronEngineConfig
 from areal.engine.megatron_utils.deterministic import set_deterministic_algorithms
@@ -37,6 +37,7 @@ from areal.models.mcore.vocab_parallel_head import (
     replace_output_layer_with_areal_lm_head,
 )
 from areal.utils import logging
+from areal.utils.hf_utils import load_hf_config
 
 logger = logging.getLogger("MCoreRegistry")
 
@@ -363,10 +364,7 @@ def make_hf_and_mcore_config(
     elif bridge is not None and bridge_type == "mcore-bridge":
         return bridge.hf_config, bridge.config
     else:
-        hf_config: PretrainedConfig = AutoConfig.from_pretrained(
-            pretrained_model_name_or_path=hf_path,
-            trust_remote_code=True,
-        )
+        hf_config = load_hf_config(hf_path)
         assert len(hf_config.architectures) == 1
         architecture = hf_config.architectures[0]
         if architecture == "Qwen3ForCausalLM":
