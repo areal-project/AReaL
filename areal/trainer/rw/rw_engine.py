@@ -19,7 +19,10 @@ logger = logging.getLogger("RWEngine")
 
 
 def _rw_valid_pairs(x: dict[str, Any]) -> torch.Tensor:
-    seqlens = x["cu_seqlens"][1:] - x["cu_seqlens"][:-1]
+    if "cu_seqlens" in x:
+        seqlens = x["cu_seqlens"][1:] - x["cu_seqlens"][:-1]
+    else:
+        seqlens = x["attention_mask"].sum(dim=-1, dtype=torch.int32)
     return seqlens.view(-1, 2).ne(0).all(dim=1)
 
 
@@ -47,7 +50,9 @@ class RWEngine:
         engine_device = getattr(self.engine, "device", None)
         if engine_device is not None:
             return engine_device
-        return data["cu_seqlens"].device
+        if "cu_seqlens" in data:
+            return data["cu_seqlens"].device
+        return data["attention_mask"].device
 
     @trace_perf("rw_engine.train_rw", category="compute")
     @stats_tracker.scope_func_wrapper("rw")
@@ -86,6 +91,10 @@ class RWEngine:
 
 class RWController(TrainController):
     def train_rw(self, *args, **kwargs):
+        # rw_modeling_collate_fn produces 2 sequences (chosen + rejected) per
+        # example; group_size=2 keeps each pair on the same DP rank.
+        kwargs = dict(kwargs)
+        kwargs.setdefault("group_size", 2)
         self._custom_function_call(
             "train_rw", *args, rpc_meta={"broadcast": True}, **kwargs
         )
@@ -105,6 +114,8 @@ class RWController(TrainController):
 
 class RWControllerV2(GatewayTrainController):
     def train_rw(self, *args, **kwargs):
+        kwargs = dict(kwargs)
+        kwargs.setdefault("group_size", 2)
         payload = {
             "args": serialize_value(list(args)),
             "kwargs": serialize_value(kwargs),

@@ -14,12 +14,16 @@ from areal.infra.controller.train_controller import (
     _pad_eval_batch,
 )
 from areal.infra.rpc.rtensor import RTensor, TensorShardInfo
+from areal.infra.rpc.serialization import deserialize_value
+from areal.trainer.dpo.dpo_engine import DPOControllerV2
 from areal.trainer.rw.rw_engine import (
     RWController,
+    RWControllerV2,
     RWEngine,
     _rw_loss_weight,
     compute_rw_loss,
 )
+from areal.trainer.rw_trainer import rw_modeling_collate_fn
 from areal.trainer.sft.lm_engine import LMController
 from areal.utils.data import (
     MicroBatchList,
@@ -548,3 +552,166 @@ class TestExplicitEvalDispatchControllers:
             method(_make_rw_input([0, 0]))
 
         log_empty_stats.assert_called_once_with(engine_device)
+
+    def test_rw_loss_weight_supports_padded_attention_mask(self):
+        padded = {
+            "attention_mask": torch.tensor(
+                [
+                    [1, 1, 1],
+                    [1, 1, 0],
+                    [0, 0, 0],
+                    [0, 0, 0],
+                    [1, 1, 0],
+                    [0, 0, 0],
+                ],
+                dtype=torch.bool,
+            )
+        }
+
+        loss_weight = _rw_loss_weight(padded)
+
+        torch.testing.assert_close(loss_weight, torch.tensor(1.0), rtol=0.0, atol=0.0)
+
+    @pytest.mark.parametrize("method_name", ["train_rw", "evaluate_rw"])
+    def test_rw_engine_accepts_padded_batches_from_collate(self, method_name: str):
+        captured: dict[str, Any] = {}
+
+        class _DummyEngine:
+            def train(self) -> None:
+                return None
+
+            def eval(self) -> None:
+                return None
+
+            def train_batch(self, **kwargs) -> dict[str, float]:
+                captured["input_"] = kwargs["input_"]
+                return {}
+
+            def eval_batch(self, **kwargs) -> None:
+                captured["input_"] = kwargs["input_"]
+                return None
+
+        batch = rw_modeling_collate_fn(
+            [{"chosen_ids": [1, 2, 3], "rejected_ids": [1, 4]}]
+        )
+
+        with patch("areal.trainer.rw.rw_engine._log_empty_rw_stats") as log_empty_stats:
+            getattr(RWEngine(_DummyEngine()), method_name)(batch)
+
+        log_empty_stats.assert_not_called()
+        assert "attention_mask" in captured["input_"]
+        assert "cu_seqlens" not in captured["input_"]
+        assert captured["input_"]["input_ids"].shape == (2, 3)
+
+    @pytest.mark.parametrize("method_name", ["train_rw", "evaluate_rw"])
+    def test_rw_engine_padded_all_dummy_batch_logs_empty_stats_without_engine_device(
+        self, method_name: str
+    ):
+        tracker = DistributedStatsTracker()
+
+        class _DummyEngine:
+            def train(self) -> None:
+                return None
+
+            def eval(self) -> None:
+                return None
+
+            def train_batch(self, **kwargs) -> dict[str, float]:
+                del kwargs
+                return {}
+
+            def eval_batch(self, **kwargs) -> None:
+                del kwargs
+                return None
+
+        template = rw_modeling_collate_fn(
+            [{"chosen_ids": [1, 2], "rejected_ids": [3]}]
+        )[0]
+        dummy_pair = [make_dummy_eval_item(template), make_dummy_eval_item(template)]
+
+        with patch("areal.trainer.rw.rw_engine.stats_tracker", tracker):
+            getattr(RWEngine(_DummyEngine()), method_name)(dummy_pair)
+
+        stats = tracker.export(reset=True)
+        assert stats["n_pairs"] == 0.0
+        assert "loss/avg" not in stats
+
+    @pytest.mark.parametrize(
+        "pair_lens",
+        [
+            [(10, 9), (2, 1)],
+            [(10, 9), (6, 5), (2, 1)],
+        ],
+    )
+    def test_rw_controller_train_rw_preserves_pair_grouping(
+        self, pair_lens: list[tuple[int, int]]
+    ):
+        controller = RWController.__new__(RWController)
+        cast(Any, controller).train_alloc = SimpleNamespace(
+            parallel=SimpleNamespace(dp_size=2)
+        )
+        captured: dict[str, Any] = {}
+
+        def _capture_call(self, method: str, *args, **kwargs):
+            captured["method"] = method
+            captured["args"] = args
+            captured["kwargs"] = kwargs
+            return None
+
+        controller._custom_function_call = MethodType(_capture_call, controller)
+
+        items = [
+            seq
+            for pair_idx, (chosen_len, rejected_len) in enumerate(pair_lens)
+            for seq in _make_rw_pair(
+                pair_idx, chosen_len=chosen_len, rejected_len=rejected_len
+            )
+        ]
+        controller.train_rw(items)
+
+        assert captured["method"] == "train_rw"
+        assert captured["kwargs"]["group_size"] == 2
+
+        dispatch_kwargs = {
+            k: v for k, v in captured["kwargs"].items() if k != "rpc_meta"
+        }
+        dp_args, _, _ = controller._prepare_dispatch(
+            *captured["args"], **dispatch_kwargs
+        )
+        shards = dp_args[0]
+        assert len(shards) == 2
+        for shard in shards:
+            assert len(shard) % 2 == 0
+            for idx in range(0, len(shard), 2):
+                chosen_meta = cast(dict[str, object], shard[idx]["meta"])
+                rejected_meta = cast(dict[str, object], shard[idx + 1]["meta"])
+                assert chosen_meta["pair"] == rejected_meta["pair"]
+                assert chosen_meta["role"] == "chosen"
+                assert rejected_meta["role"] == "rejected"
+
+    @pytest.mark.parametrize(
+        ("controller_cls", "method_name", "expected_path"),
+        [
+            (RWControllerV2, "train_rw", "/rw/train"),
+            (DPOControllerV2, "train_dpo", "/dpo/train"),
+        ],
+    )
+    def test_v2_preference_train_controllers_set_pair_group_size(
+        self, controller_cls: type, method_name: str, expected_path: str
+    ):
+        controller = controller_cls.__new__(controller_cls)
+        captured: dict[str, Any] = {}
+
+        def _capture_post(self, path: str, payload: dict[str, Any]):
+            captured["path"] = path
+            captured["payload"] = payload
+            return None
+
+        controller._gateway_post_result = MethodType(_capture_post, controller)
+        items = _build_rw_batch(n_pairs=2)
+
+        getattr(controller, method_name)(items)
+
+        assert captured["path"] == expected_path
+        deserialized_kwargs = deserialize_value(captured["payload"]["kwargs"])
+        assert deserialized_kwargs["group_size"] == 2
