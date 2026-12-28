@@ -795,7 +795,7 @@ class TestPackedContextParallelForward:
         assert seq_lens.tolist() == [14_010]
         assert reconstructed.shape == expected_bshd_shape
 
-    def test_bshd_pad_to_maximum_preserves_legacy_packed_axis_behavior(self):
+    def test_bshd_pad_to_maximum_preserves_real_rows(self):
         from areal.api.cli_args import MicroBatchSpec
         from areal.engine.core.model import SequencePackingMode
         from areal.engine.megatron_utils.packed_context_parallel import (
@@ -824,7 +824,8 @@ class TestPackedContextParallelForward:
         )
 
         assert prepared.padded_mbs is not None
-        assert prepared.padded_mbs[0]["cu_seqlens"].tolist() == [0, 14_010, 14_080]
+        assert prepared.padded_mbs[0]["cu_seqlens"].tolist() == [0, 14_010]
+        assert prepared.padded_mbs[0]["max_seqlen"] == 14_080
 
     @pytest.mark.parametrize(
         ("use_padded_seq", "expected_mask"),
@@ -2655,3 +2656,168 @@ class TestRemovePaddingVLM:
             151936,
         )
         assert result is param
+
+
+def _blockwise_engine(
+    monkeypatch, tp, cp, limit, mode="MODEL_THD", fixed=False, granularity=1
+):
+    from areal.engine import megatron_engine as module
+    from areal.engine.core.model import SequencePackingMode
+    from areal.utils.data import MicroBatchSpec, split_padded_tensor_dict_into_mb_list
+
+    engine = module.MegatronEngine.__new__(module.MegatronEngine)
+    engine.parallel_strategy = SimpleNamespace(
+        pipeline_parallel_size=1, context_parallel_size=cp, tensor_parallel_size=tp
+    )
+    engine.config = SimpleNamespace(
+        mb_spec=MicroBatchSpec(max_tokens_per_mb=limit, granularity=granularity),
+        pad_to_maximum=fixed,
+    )
+    engine.fp8_config = SimpleNamespace(recipe="blockwise")
+    engine.enable_fp8 = True
+    engine.bridge_cls = "mbridge"
+    engine.enable_tree_training = False
+    engine.is_vision_model = False
+    engine.sequence_packing_mode = SequencePackingMode[mode]
+    engine.logger = MagicMock()
+    monkeypatch.setattr(module.mpu, "get_data_parallel_group", lambda: None)
+    monkeypatch.setattr(
+        module,
+        "split_padded_tensor_dict_into_mb_list",
+        lambda *a, **kw: split_padded_tensor_dict_into_mb_list(
+            *a, **kw, sync_mbs=False
+        ),
+    )
+    return engine
+
+
+@pytest.mark.parametrize(
+    ("tp", "cp"),
+    [(t, c) for t in (1, 2, 4, 8) for c in (1, 2, 4, 8) if t * c <= 8] + [(1, 16)],
+)
+@pytest.mark.parametrize("limit", [2560, 4096, 2559])
+def test_blockwise_model_thd_local_rows_and_mask(monkeypatch, tp, cp, limit):
+    engine = _blockwise_engine(monkeypatch, tp, cp, limit)
+    lengths = torch.tensor([519, 521, 1501])
+    mask = torch.arange(1501)[None, :] < lengths[:, None]
+    ids = torch.arange(mask.numel()).reshape_as(mask) + 1
+    batch = engine._prepare_mb_list(
+        dict(input_ids=ids, attention_mask=mask, loss_mask=mask.clone())
+    )
+    tokens = []
+    seq_align = tp * cp * (2 if cp > 1 else 1)
+    for mb, old in zip(batch.padded_mbs, batch.old_cu_seqlens_list, strict=True):
+        cu = mb["cu_seqlens"]
+        assert cu.numel() == old.numel()
+        assert (cu.diff() % seq_align == 0).all()
+        assert (cu.diff() >= old.diff()).all()
+        total = int(cu[-1])
+        assert total <= limit and total % (16 * tp * cp) == 0
+        if tp > 1 and limit == 4096:
+            assert total % (128 * tp * cp) == 0
+        tokens.extend(mb["input_ids"][mb["loss_mask"].bool()].tolist())
+    assert sorted(tokens) == ids[mask].tolist()
+
+
+@pytest.mark.parametrize(
+    ("mode", "fixed"),
+    [("WRAPPER_THD", False), ("WRAPPER_THD", True), ("MODEL_THD", True)],
+)
+def test_blockwise_pair_fits_after_alignment(monkeypatch, mode, fixed):
+    engine = _blockwise_engine(monkeypatch, 4, 8, 4096, mode, fixed, granularity=2)
+    mask = torch.arange(2060)[None, :] < torch.tensor([[2060], [1950]])
+    batch = engine._prepare_mb_list(dict(input_ids=mask.long(), attention_mask=mask))
+    assert len(batch.mbs) == 1
+    assert sorted(batch.padded_mbs[0]["cu_seqlens"].diff().tolist()) == [1984, 2112]
+
+
+@pytest.mark.parametrize(
+    ("mode", "limit", "expected"),
+    [
+        ("PADDED", 4096, 512),
+        ("WRAPPER_THD", None, 4096),
+        ("MODEL_THD", None, 4096),
+        ("WRAPPER_THD", 4096, 4096),
+    ],
+)
+def test_blockwise_layout_alignment(monkeypatch, mode, limit, expected):
+    engine = _blockwise_engine(monkeypatch, 4, 8, limit, mode)
+    mask = torch.ones(1, 65, dtype=torch.bool)
+    batch = engine._prepare_mb_list(dict(input_ids=mask.long(), attention_mask=mask))
+    assert batch.padded_mbs[0]["input_ids"].numel() == expected
+
+
+@pytest.mark.parametrize("limit", [0, 256])
+def test_blockwise_too_small(monkeypatch, limit):
+    engine = _blockwise_engine(monkeypatch, 4, 8, limit)
+    mask = torch.ones(1, 65, dtype=torch.bool)
+    with pytest.raises(ValueError, match="alignment"):
+        engine._prepare_mb_list(dict(input_ids=mask.long(), attention_mask=mask))
+
+
+@pytest.mark.parametrize(("mode", "width"), [("MODEL_THD", 512), ("PADDED", 256)])
+def test_fixed_padding_respects_rectangular_budget(monkeypatch, mode, width):
+    from areal.engine.megatron_utils.packed_context_parallel import (
+        _reconstruct_padded_2d,
+    )
+    from areal.utils.data import unpad_logits
+
+    engine = _blockwise_engine(monkeypatch, 4, 4, 16384, mode, fixed=True)
+    ids = torch.arange(33 * 64).view(33, 64)
+    mask = torch.ones_like(ids, dtype=torch.bool)
+    batches = engine._prepare_mb_list(
+        dict(input_ids=ids, attention_mask=mask, loss_mask=mask.clone())
+    )
+    assert len(batches.mbs) == 1
+    item = next(iter(batches))
+    mb = item.padded_mb
+    cu = mb["cu_seqlens"]
+    dense, valid, _, _ = _reconstruct_padded_2d(mb["input_ids"], cu, mb["max_seqlen"])
+    assert dense.shape == (33, width)
+    assert item.padding_length == 0
+    assert int(cu[-1]) == (16384 if mode == "MODEL_THD" else 33 * 256)
+    assert mb["loss_mask"].sum() == ids.numel()
+    restored = unpad_logits(dense[valid], item.padding_length, cu, item.old_cu_seqlens)
+    torch.testing.assert_close(restored, item.orig_mb["input_ids"])
+
+
+@pytest.mark.parametrize(
+    ("recipe", "tile"),
+    [("mxfp8", 32), ("delayed", 16), ("tensorwise", 16), ("blockwise", 16)],
+)
+@pytest.mark.parametrize("mode", ["MODEL_THD", "WRAPPER_THD", "PADDED"])
+def test_fp8_local_row_alignment(monkeypatch, recipe, tile, mode):
+    engine = _blockwise_engine(monkeypatch, 2, 2, 4096, mode)
+    engine.fp8_config.recipe = recipe
+    mask = torch.ones(1, 47, dtype=torch.bool)
+    batch = engine._prepare_mb_list(dict(input_ids=mask.long(), attention_mask=mask))
+    assert batch.padded_mbs[0]["input_ids"].numel() % (tile * 2 * 2) == 0
+
+
+@pytest.mark.parametrize("mode", ["MODEL_THD", "WRAPPER_THD"])
+@pytest.mark.parametrize("fixed", [True, False])
+def test_fp8_non_page_budget(monkeypatch, mode, fixed):
+    # 1040 satisfies the local FP8 tile. Page rounding must not require 1280.
+    engine = _blockwise_engine(monkeypatch, 1, 1, 1040, mode, fixed)
+    ids = torch.arange(1031).unsqueeze(0)
+    mask = torch.ones_like(ids, dtype=torch.bool)
+    batch = engine._prepare_mb_list(dict(input_ids=ids, attention_mask=mask))
+    padded = batch.padded_mbs[0]["input_ids"].flatten()
+    assert padded.numel() == 1040
+    torch.testing.assert_close(padded[:1031], ids[0])
+
+
+def test_wrapper_fixed_budget_rejects_incomplete_fp8_tile(monkeypatch):
+    engine = _blockwise_engine(monkeypatch, 1, 1, 1041, "WRAPPER_THD", fixed=True)
+    mask = torch.ones(1, 1000, dtype=torch.bool)
+    with pytest.raises(ValueError, match="multiple of 16"):
+        engine._prepare_mb_list(dict(input_ids=mask.long(), attention_mask=mask))
+
+
+@pytest.mark.parametrize("fp8", [False, True])
+def test_wrapper_keeps_dynamic_page_padding(monkeypatch, fp8):
+    engine = _blockwise_engine(monkeypatch, 1, 1, 2048, "WRAPPER_THD")
+    engine.enable_fp8 = fp8
+    mask = torch.ones(1, 1031, dtype=torch.bool)
+    batch = engine._prepare_mb_list(dict(input_ids=mask.long(), attention_mask=mask))
+    assert batch.padded_to_lengths == [1280]
