@@ -69,11 +69,11 @@ class MultiTurnMathAgent:
         http_client = extra_kwargs.get("http_client", None)
         base_url = extra_kwargs.get("base_url", None) or os.getenv("OPENAI_BASE_URL")
         api_key = extra_kwargs.get("api_key", None) or os.getenv("OPENAI_API_KEY")
-        messages = list(data.get("messages_chat") or data["messages"])
+        messages = data.get("messages_chat") or data["messages"]
         if isinstance(messages, str):
             messages = [{"role": "user", "content": messages}]
         else:
-            messages = [m for m in messages]
+            messages = list(messages)
         rewards = {}
         client = AsyncOpenAI(
             base_url=base_url, api_key=api_key, http_client=http_client, max_retries=0
