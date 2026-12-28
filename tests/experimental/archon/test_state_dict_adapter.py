@@ -10,9 +10,18 @@ Note: For E2E weight sync tests with real models, see test_weight_sync.py
 and test_checkpoint_e2e.py.
 """
 
+import json
+from types import SimpleNamespace
+
 import pytest
 import torch
+import torch.distributed as dist
+import torch.distributed.checkpoint as dcp
+from safetensors.torch import save_file
+from torch.distributed.device_mesh import init_device_mesh
+from torch.distributed.tensor import DTensor, Shard
 from torch.testing import assert_close
+from torch.testing._internal.distributed.fake_pg import FakeStore
 
 from areal.experimental.models.archon.qwen3 import Qwen3StateDictAdapter
 
@@ -708,3 +717,184 @@ class TestQwen3_5StateDictRoundtrip:
                 **_QWEN3_5_EXACT,
                 msg=f"Tensor mismatch for key: {key}",
             )
+
+
+def _to_composite_hf_keys(sd: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
+    return {
+        (
+            "model.language_model." + k.removeprefix("model.")
+            if k.startswith("model.")
+            else k
+        ): v
+        for k, v in sd.items()
+    }
+
+
+@_requires_qwen3_5
+class TestQwen3_5CompositeNamespace:
+    """Composite multimodal checkpoint namespace (model.language_model.*) handling."""
+
+    def test_composite_moe_sharded_roundtrip_and_dcp_load(self, tmp_path):
+        """Composite MoE to_hf, convert_single_to_hf, and DCP load preserve prefix."""
+        config = SimpleNamespace(
+            model_type="qwen3_5_moe", text_config=_Qwen3_5MoEConfig()
+        )
+        hf_sd = _to_composite_hf_keys(
+            _generate_qwen3_5_hf_state_dict(config.text_config)
+        )
+
+        shard_name = "model-00001-of-00001.safetensors"
+        save_file(hf_sd, tmp_path / shard_name)
+        (tmp_path / "model.safetensors.index.json").write_text(
+            json.dumps(
+                {
+                    "metadata": {},
+                    "weight_map": {k: shard_name for k in hf_sd},
+                }
+            )
+        )
+
+        adapter = Qwen3_5StateDictAdapter(config, hf_assets_path=str(tmp_path))
+        assert adapter._use_composite_text_namespace is True
+
+        archon_sd = adapter.from_hf(hf_sd)
+        roundtrip_sd = adapter.to_hf(archon_sd)
+        assert set(roundtrip_sd.keys()) == set(hf_sd.keys())
+        for key in hf_sd:
+            assert_close(roundtrip_sd[key], hf_sd[key], **_QWEN3_5_EXACT)
+
+        # Incremental weight sync must emit composite keys for MoE experts too
+        single_pairs = adapter.convert_single_to_hf(
+            "layers.0._checkpoint_wrapped_module.moe.experts.w1",
+            archon_sd["layers.0.moe.experts.w1"],
+        )
+        assert [k for k, _ in single_pairs] == [
+            f"model.language_model.layers.0.mlp.experts.{e}.gate_proj.weight"
+            for e in range(config.text_config.num_experts)
+        ]
+
+        # Real DCP load against the composite safetensors shard
+        placeholders = {k: torch.empty_like(v) for k, v in roundtrip_sd.items()}
+        dcp.load(
+            placeholders,
+            storage_reader=adapter.get_hf_storage_reader(str(tmp_path)),
+        )
+        loaded_archon = adapter.from_hf(placeholders)
+        assert set(loaded_archon.keys()) == set(archon_sd.keys())
+        for key in archon_sd:
+            assert_close(loaded_archon[key], archon_sd[key], **_QWEN3_5_EXACT)
+
+    def test_composite_moe_dtensor_roundtrip_preserves_prefix(self, tmp_path):
+        """Distributed DTensor MoE split/concat preserves composite text prefix."""
+        config = SimpleNamespace(
+            model_type="qwen3_5_moe", text_config=_Qwen3_5MoEConfig()
+        )
+        (tmp_path / "model.safetensors.index.json").write_text(
+            json.dumps(
+                {
+                    "metadata": {},
+                    "weight_map": {
+                        "model.language_model.embed_tokens.weight": (
+                            "model-00001-of-00001.safetensors"
+                        )
+                    },
+                }
+            )
+        )
+        adapter = Qwen3_5StateDictAdapter(config, hf_assets_path=str(tmp_path))
+        assert adapter._use_composite_text_namespace is True
+
+        store = FakeStore()
+        dist.init_process_group(backend="fake", rank=0, world_size=2, store=store)
+        try:
+            mesh = init_device_mesh("cpu", (2,), mesh_dim_names=("ep",))
+            # 4 experts sharded across 2 EP ranks -> rank 0 owns experts 0 and 1
+            local_w1 = torch.randn(2, 128, 256)
+            dt_w1 = DTensor.from_local(local_w1, mesh, (Shard(0),), run_check=False)
+
+            hf_dt = adapter.to_hf({"layers.0.moe.experts.w1": dt_w1})
+            assert sorted(hf_dt.keys()) == [
+                "model.language_model.layers.0.mlp.experts.0.gate_proj.weight",
+                "model.language_model.layers.0.mlp.experts.1.gate_proj.weight",
+            ]
+
+            restored = adapter.from_hf(hf_dt)
+            assert "layers.0.moe.experts.w1" in restored
+            assert isinstance(restored["layers.0.moe.experts.w1"], DTensor)
+            assert_close(
+                restored["layers.0.moe.experts.w1"].to_local(),
+                local_w1,
+                **_QWEN3_5_EXACT,
+            )
+        finally:
+            dist.destroy_process_group()
+
+    def test_single_file_safetensors_namespace_detection_and_dcp_load(self, tmp_path):
+        """Single-file model.safetensors detects composite vs text-only namespace."""
+        # Composite single-file checkpoint (no model.safetensors.index.json)
+        composite_dir = tmp_path / "composite"
+        composite_dir.mkdir()
+        config = SimpleNamespace(
+            model_type="qwen3_5", text_config=_Qwen3_5DenseConfig()
+        )
+        hf_sd = {
+            "model.language_model.embed_tokens.weight": torch.randn(16, 8),
+            "model.language_model.norm.weight": torch.randn(8),
+            "lm_head.weight": torch.randn(16, 8),
+        }
+        save_file(hf_sd, composite_dir / "model.safetensors")
+
+        adapter = Qwen3_5StateDictAdapter(config, hf_assets_path=str(composite_dir))
+        assert adapter._use_composite_text_namespace is True
+
+        archon_sd = adapter.from_hf(hf_sd)
+        roundtrip_sd = adapter.to_hf(archon_sd)
+        assert set(roundtrip_sd.keys()) == set(hf_sd.keys())
+
+        placeholders = {k: torch.empty_like(v) for k, v in roundtrip_sd.items()}
+        dcp.load(
+            placeholders,
+            storage_reader=adapter.get_hf_storage_reader(str(composite_dir)),
+        )
+        for key in hf_sd:
+            assert_close(placeholders[key], hf_sd[key], **_QWEN3_5_EXACT)
+
+        # Text-only single-file checkpoint must remain non-composite
+        text_only_dir = tmp_path / "text_only"
+        text_only_dir.mkdir()
+        text_sd = {
+            "model.embed_tokens.weight": torch.randn(16, 8),
+            "model.norm.weight": torch.randn(8),
+            "lm_head.weight": torch.randn(16, 8),
+        }
+        save_file(text_sd, text_only_dir / "model.safetensors")
+
+        text_adapter = Qwen3_5StateDictAdapter(
+            _Qwen3_5DenseConfig(), hf_assets_path=str(text_only_dir)
+        )
+        assert text_adapter._use_composite_text_namespace is False
+
+    def test_composite_config_weight_tying_fallback(self):
+        """Fallback to text_config.tie_word_embeddings only when outer config omits it."""
+        tied_text = SimpleNamespace(tie_word_embeddings=True)
+        # Outer config omits tie_word_embeddings -> inherits from text_config
+        cfg_fallback = SimpleNamespace(model_type="qwen3_5", text_config=tied_text)
+        adapter_tied = Qwen3_5StateDictAdapter(cfg_fallback)
+        assert adapter_tied.enable_weight_tying is True
+
+        embed = torch.randn(16, 8)
+        archon_sd = adapter_tied.from_hf(
+            {"model.language_model.embed_tokens.weight": embed}
+        )
+        assert "output.weight" in archon_sd
+        assert_close(archon_sd["output.weight"], embed, **_QWEN3_5_EXACT)
+        assert "lm_head.weight" not in adapter_tied.to_hf(archon_sd)
+
+        # Explicit top-level tie_word_embeddings=False takes precedence over text_config
+        cfg_explicit_false = SimpleNamespace(
+            model_type="qwen3_5",
+            tie_word_embeddings=False,
+            text_config=tied_text,
+        )
+        adapter_untied = Qwen3_5StateDictAdapter(cfg_explicit_false)
+        assert adapter_untied.enable_weight_tying is False
