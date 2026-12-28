@@ -15,7 +15,7 @@
 # This file is a part of the AReaL project.
 #
 
-FROM swr.cn-north-12.myhuaweicloud.com/atlas_inference/cann:9.3.0_20261222201300-a3-ubuntu22.04-py3.12
+FROM swr.cn-north-12.myhuaweicloud.com/atlas_inference/cann:9.3.0_20261224174000-a3-ubuntu22.04-py3.12
 
 ARG MEGATRON_BRANCH=core_r0.18.0
 ARG MEGATRON_COMMIT=dc0ee41ada177d4c74ba46bb501bba5967264815
@@ -30,11 +30,9 @@ ARG MEGATRON_BRIDGE_COMMIT=5cb3444c43f7499cf3872b2d46870cf8bc2e00ce
 
 ARG VLLM_TAG=v0.34.0
 ARG VLLM_ASCEND_BRANCH=releases/v0.34.0
-ARG VLLM_ASCEND_COMMIT=d10a1ff47d7ddc62627d3913524b2a49c0dcda46
-ARG TORCH_NPU_VERSION=2.13.0.post1
-ARG TORCH_NPU_WHL=torch_npu-${TORCH_NPU_VERSION}-cp312-cp312-manylinux_2_28_aarch64.whl
-ARG TORCH_NPU_SHA256=5486ddd8826e73e7ba22b0fe88e353647f6b5f7e379062f729e09ef88def9b4d
-ARG TRITON_ASCEND_PACKAGE_VERSION=3.6.0+dev20261215
+ARG VLLM_ASCEND_COMMIT=3a0a5311555df3cbafedfb9fbb2496161adc2d97
+ARG TORCH_NPU_VERSION=2.13.0.post2
+ARG TRITON_ASCEND_PACKAGE_VERSION=3.6.0.post3
 
 ARG MOONCAKE_VERSION=0.3.14.post1
 ARG FLA_VERSION=26.11.0
@@ -78,18 +76,11 @@ RUN export PIP_EXTRA_INDEX_URL="https://download.pytorch.org/whl/cpu" && \
     cd /areal-workspace/vllm-ascend && \
     # Record the vLLM-Ascend version before editing its dependencies.
     VLLM_ASCEND_VERSION=$(python3 -m setuptools_scm) && \
-    # Pin the released torch-npu wheel and omit the optional MindIE coordinator,
-    # whose protobuf 7 requirement conflicts with SwanLab.
-    sed -i -e "s/torch-npu==2\.13\.0\.post1+dev20261216/torch-npu===${TORCH_NPU_VERSION}/" \
-        -e '/mindie-motor-coord==/d' requirements.txt pyproject.toml && \
-    (pip download --no-deps --retries 1 -d /tmp \
-        "https://gitcode.com/Ascend/pytorch/releases/download/v26.3.0-pytorch2.13.0/${TORCH_NPU_WHL}#sha256=${TORCH_NPU_SHA256}" || \
-     pip download --no-deps -d /tmp "torch-npu===${TORCH_NPU_VERSION}") && \
-    echo "${TORCH_NPU_SHA256}  /tmp/${TORCH_NPU_WHL}" | sha256sum --check && \
-    # vLLM-Ascend pins nightly builds of triton-ascend, memfabric-hybrid and memcache-hybrid.
+    # The optional MindIE coordinator requires protobuf 7, which conflicts with SwanLab.
+    sed -i '/mindie-motor-coord==/d' requirements.txt pyproject.toml && \
+    # MemFabric and MemCache still require the Ascend nightly index.
     export PIP_EXTRA_INDEX_URL="$PIP_EXTRA_INDEX_URL ${ASCEND_INDEX_URL} ${ASCEND_INDEX_URL}/nightly" && \
-    pip install -r requirements.txt "/tmp/${TORCH_NPU_WHL}" && \
-    rm "/tmp/${TORCH_NPU_WHL}" && \
+    pip install -r requirements.txt && \
     CMAKE_TLS_VERIFY=0 SETUPTOOLS_SCM_PRETEND_VERSION="${VLLM_ASCEND_VERSION}" \
         VLLM_BATCH_INVARIANT=1 COMPILE_CUSTOM_KERNELS=1 \
         pip install --no-build-isolation --no-deps -v -e . && \
