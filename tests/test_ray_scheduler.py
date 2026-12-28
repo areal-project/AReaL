@@ -825,6 +825,98 @@ def test_native_separation_passes_runtime_env_before_launcher_import(
     assert "env_vars" not in job.tasks[0].ray_runtime_env
 
 
+def test_tms_offload_leaves_hook_path_to_role_launcher(tmp_path, monkeypatch):
+    """Test that the driver does not send its own TMS hook path to a role image."""
+    from types import SimpleNamespace
+
+    scheduler = _scheduler(tmp_path)
+    scheduler.enable_tms_offload = True
+    launches = []
+    node = dict(host="node-a", node_id="a" * 56, visible_devices=["0"])
+    launcher = SimpleNamespace(
+        get_node_info=SimpleNamespace(remote=lambda: node),
+        start_workers=SimpleNamespace(remote=lambda batch: None),
+    )
+
+    def options(**kwargs):
+        def remote(*args):
+            launches.append((kwargs["runtime_env"], args))
+            return launcher
+
+        return SimpleNamespace(remote=remote)
+
+    monkeypatch.setattr(
+        ray_scheduler, "RayWorkerProcessLauncher", SimpleNamespace(options=options)
+    )
+    monkeypatch.setattr(ray_scheduler.ray, "get", lambda refs, **kwargs: refs)
+    monkeypatch.setattr(scheduler, "_create_placement_group", lambda *args: object())
+    monkeypatch.setattr(
+        ray_scheduler, "PlacementGroupSchedulingStrategy", lambda **kwargs: kwargs
+    )
+    spec = SchedulingSpec(
+        cpu=1,
+        gpu=1,
+        mem=1,
+        env_vars={"TMS_INIT_ENABLE": "0"},
+        ray_runtime_env={"image_uri": "train:test"},
+    )
+
+    scheduler.create_workers(Job(role="actor", replicas=1, tasks=[spec]))
+
+    ((runtime_env, init_args),) = launches
+    env_vars, enable_tms_offload = init_args[-2:]
+    assert enable_tms_offload is True
+    assert "LD_PRELOAD" not in env_vars
+    assert env_vars["TMS_INIT_ENABLE"] == "0"
+    assert env_vars["TMS_INIT_ENABLE_CPU_BACKUP"] == "1"
+    assert runtime_env["env_vars"] == env_vars
+
+
+@pytest.mark.parametrize(
+    "enable_tms_offload,env_vars,expected",
+    [
+        (True, {}, "/role/tms_hook.so"),
+        (True, {"LD_PRELOAD": "/user/hook.so"}, "/user/hook.so"),
+        (False, {}, None),
+    ],
+)
+def test_launcher_resolves_tms_hook_for_its_workers(
+    tmp_path, monkeypatch, enable_tms_offload, env_vars, expected
+):
+    """Test that workers preload the hook found where the launcher runs."""
+    monkeypatch.delenv("LD_PRELOAD", raising=False)
+    monkeypatch.setattr(
+        ray_scheduler, "get_tms_preload_path", lambda: "/role/tms_hook.so"
+    )
+    launcher_cls = (
+        ray_scheduler.RayWorkerProcessLauncher.__ray_metadata__.modified_class
+    )
+    launcher = launcher_cls(
+        "actor",
+        str(tmp_path / "actor.log"),
+        str(tmp_path / "merged.log"),
+        "GPU",
+        "CUDA_VISIBLE_DEVICES",
+        env_vars,
+        enable_tms_offload,
+    )
+
+    worker = launcher._build_worker_spec(
+        role="actor",
+        worker_index=0,
+        gpu_devices=["0"],
+        cmd=None,
+        experiment_name="exp",
+        trial_name="trial",
+        name_resolve_type="nfs",
+        nfs_record_root=str(tmp_path / "name_resolve"),
+        etcd3_addr="localhost:2379",
+        fileroot=None,
+    )
+
+    assert worker["env"].get("LD_PRELOAD") == expected
+
+
 def test_native_cpu_colocation_fails_before_launch(tmp_path):
     scheduler = _scheduler(tmp_path)
     scheduler._workers["actor"] = [_worker_info("actor/0")]

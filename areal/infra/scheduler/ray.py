@@ -71,7 +71,7 @@ from areal.utils.network import (
     gethostip,
     split_hostport,
 )
-from areal.utils.offload import get_tms_env_vars
+from areal.utils.offload import TMS_INIT_ENV_VARS, get_tms_preload_path
 
 logger = logging.getLogger("RayScheduler")
 
@@ -188,6 +188,7 @@ class RayWorkerProcessLauncher:
         ray_device_resource: str,
         device_control_env_var: str,
         env_vars: dict[str, str] | None = None,
+        enable_tms_offload: bool = False,
     ):
         self.role = role
         self.log_file = log_file
@@ -195,6 +196,10 @@ class RayWorkerProcessLauncher:
         self.ray_device_resource = ray_device_resource
         self.device_control_env_var = device_control_env_var
         self.env_vars = env_vars or {}
+        if enable_tms_offload:
+            # The launcher runs in the role's runtime environment, so this picks
+            # the hook for the worker's CUDA version, not the driver's.
+            self.env_vars = {"LD_PRELOAD": get_tms_preload_path(), **self.env_vars}
         self.host = gethostip()
         self.worker_processes: dict[str, Any] = {}
         self._guard_status_files = {}
@@ -1200,7 +1205,8 @@ class RayScheduler(Scheduler):
                 # into another image silently mixes torch/CUDA installations.
                 defaults.pop("PYTHONPATH", None)
             if self.enable_tms_offload:
-                defaults.update(get_tms_env_vars())
+                # LD_PRELOAD is left to the launcher, which runs in the role's image.
+                defaults.update(TMS_INIT_ENV_VARS)
             sch.env_vars = {**defaults, **runtime_vars, **sch.env_vars}
             sch.env_vars.update(
                 get_thread_env_vars(
@@ -1914,6 +1920,7 @@ class RayScheduler(Scheduler):
                     self.ray_device_resource,
                     self.device_control_env_var,
                     spec.env_vars,
+                    self.enable_tms_offload,
                 )
                 launchers.append((item, launcher))
 
@@ -2123,6 +2130,7 @@ class RayScheduler(Scheduler):
                     self.ray_device_resource,
                     self.device_control_env_var,
                     spec.env_vars,
+                    self.enable_tms_offload,
                 )
                 launchers.append(launcher)
 
