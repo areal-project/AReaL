@@ -2264,6 +2264,13 @@ class PPOTrainer:
                     "weight_update_mode='awex' requires an SGLang or vLLM rollout "
                     f"backend, got {rollout_backend!r}."
                 )
+            if self.config.actor.use_lora:
+                raise ValueError(
+                    "weight_update_mode='awex' does not support LoRA: AWEX "
+                    "transfers full model weights and cannot map adapter-wrapped "
+                    "parameters. Use another actor.weight_update_mode, or disable "
+                    "actor.use_lora."
+                )
 
         if rollout_backend == "vllm" and self.config.rollout.return_routed_experts:
             raise ValueError(

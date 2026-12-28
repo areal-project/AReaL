@@ -337,7 +337,19 @@ class VLLMBackend:
             _env["AWEX_TRANSFER_RANK_BASE"] = str(awex_transfer_rank_base or 0)
             # AWEX hands the GPU over through /sleep and /wake_up, which vLLM
             # only registers with its development endpoints enabled.
-            _env.setdefault("VLLM_SERVER_DEV_MODE", "1")
+            if _env.get("VLLM_SERVER_DEV_MODE", "1").strip() in ("", "0"):
+                raise ValueError(
+                    "AWEX with a vLLM rollout needs VLLM_SERVER_DEV_MODE=1 for "
+                    "/sleep and /wake_up, but it is set to 0. Unset it or set it "
+                    "to 1."
+                )
+            _env["VLLM_SERVER_DEV_MODE"] = "1"
+            logger.warning(
+                "AWEX colocation enables VLLM_SERVER_DEV_MODE on the vLLM server. "
+                "This also serves vLLM's unauthenticated development routes "
+                "(/collective_rpc, /server_info, ...); do not expose the server "
+                "port to untrusted networks."
+            )
 
         logger.info(f"Launching vLLM server with command: {' '.join(cmd)}")
         return subprocess.Popen(
