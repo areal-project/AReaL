@@ -120,6 +120,7 @@ from areal.models.tree_attn.functional import (
 from areal.models.tree_attn.module import (
     build_tree_attn_kwargs,
     patch_fsdp_for_tree_training,
+    resolve_tree_attn_impl,
 )
 from areal.models.tree_attn.tree import TrieNode, build_packed_tree_batch
 from areal.utils import (
@@ -1171,6 +1172,11 @@ class FSDPEngine(TrainEngine):
             **dataclasses.asdict(parallel_strategy),
         )
 
+    def _model_attn_impl(self) -> str:
+        if self.enable_tree_training:
+            return resolve_tree_attn_impl(self.config.attn_impl)
+        return self.config.attn_impl
+
     def _create_llm_actor_or_critic(self):
         # Storage dtype = optimizer_dtype. FSDP2 MixedPrecisionPolicy
         # (configured in parallelize_model) will cast to self.config.dtype
@@ -1186,7 +1192,7 @@ class FSDPEngine(TrainEngine):
 
         common_kwargs = {
             "dtype": dtype,
-            "attn_implementation": self.config.attn_impl,
+            "attn_implementation": self._model_attn_impl(),
         }
         model_kwargs.update(common_kwargs)
 
@@ -1292,7 +1298,7 @@ class FSDPEngine(TrainEngine):
                     pretrained_model_name_or_path=self.config.path,
                     trust_remote_code=True,
                     dtype=dtype,
-                    attn_implementation=self.config.attn_impl,
+                    attn_implementation=self._model_attn_impl(),
                 )
                 if self.config.disable_dropout:
                     disable_dropout_in_model(model)

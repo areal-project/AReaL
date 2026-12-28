@@ -47,6 +47,9 @@ actor:
 
 注意：启用树训练时，`max_tokens_per_mb` 必须是 `BLOCK_SIZE`（128）的倍数。
 
+使用 FSDP 时，`attn_impl` 可保持 `flash_attention_2`。若设为 `sdpa`、`eager` 或
+`flex_attention`，引擎会给出警告并将模型切换到树注意力路径，因此无需安装 flash-attn。
+
 ## 实现
 
 ### 树构建过程

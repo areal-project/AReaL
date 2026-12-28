@@ -53,6 +53,10 @@ actor:
 NOTE: When tree training is enabled `max_tokens_per_mb` must be a multiple of
 `BLOCK_SIZE` (128).
 
+On FSDP, `attn_impl` can stay at `flash_attention_2`. With `sdpa`, `eager` or
+`flex_attention` the engine logs a warning and switches the model to the tree attention
+path, so flash-attn does not need to be installed.
+
 ## Implementation
 
 ### Tree Building Process

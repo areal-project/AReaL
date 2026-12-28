@@ -147,6 +147,37 @@ def _tree_attn_fwd_func(
         return output
 
 
+# transformers attention name for tree training with a backend that would ignore
+# the tree mask.
+TREE_ATTN_IMPL = "areal_tree"
+_TREE_UNAWARE_ATTN_IMPLS = ("sdpa", "eager", "flex_attention")
+
+
+def resolve_tree_attn_impl(attn_impl: str) -> str:
+    """Return the attention backend to build a tree-training model with.
+
+    ``patch_fsdp_for_tree_training`` replaces the function behind transformers'
+    flash attention path. sdpa, eager and flex_attention never call it and drop
+    the tree mask, so sibling branches of a packed tree attend to each other.
+    Send them down the patched path under a separate name, which does not need
+    flash-attn to be installed.
+    """
+    if attn_impl not in _TREE_UNAWARE_ATTN_IMPLS:
+        return attn_impl
+
+    from transformers import AttentionInterface, AttentionMaskInterface
+    from transformers.integrations.flash_attention import flash_attention_forward
+    from transformers.masking_utils import flash_attention_mask
+
+    AttentionInterface.register(TREE_ATTN_IMPL, flash_attention_forward)
+    AttentionMaskInterface.register(TREE_ATTN_IMPL, flash_attention_mask)
+    logger.warning(
+        f"Tree training enabled, overriding attn_impl '{attn_impl}' -> "
+        f"'{TREE_ATTN_IMPL}'"
+    )
+    return TREE_ATTN_IMPL
+
+
 ORIGINAL_FLASH_ATTENTION_FORWARD = None
 
 
