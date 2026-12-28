@@ -462,20 +462,11 @@ class PerLayerOptimWrapper:
 
         ``load_state_dict`` / DCP ``set_state_dict`` replace optimizer state
         tensor objects, so pinning established by ``_pin_states`` is lost and
-        checkpoint formats may need normalization.  Call this after any
-        external mutation of ``self.optimizer.state``.
+        checkpoint formats may need normalization. A parameter that had no
+        gradient before the save has no state in the checkpoint and gets a fresh
+        one. Call this after any external mutation of ``self.optimizer.state``.
         """
-        for group in self._layer_param_groups:
-            for param in group:
-                state = self.optimizer.state[param]
-                if len(state) == 0:
-                    continue
-                for key in self.kernel.state_keys:
-                    if key in state:
-                        local = _get_local_tensor(state[key])
-                        if local.device.type != "cpu":
-                            state[key] = local.to("cpu")
-                self.kernel.normalize_state(state)
+        self._init_states()
         self._pin_states()
 
     def _init_streams_and_events(self) -> None:

@@ -16,6 +16,7 @@ import pytest
 import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
+from torch.distributed.checkpoint.api import CheckpointException
 
 from areal.api import FinetuneSpec, SaveLoadMeta
 from areal.api.cli_args import OptimizerConfig
@@ -59,7 +60,10 @@ def checkpoint_format(
 
 
 def _engine(
-    group: dist.ProcessGroup, schedule: str = "cosine", warmup_steps: int = 0
+    group: dist.ProcessGroup,
+    schedule: str = "cosine",
+    warmup_steps: int = 0,
+    optimizer: str = "adam",
 ) -> FSDPEngine:
     engine = FSDPEngine.__new__(FSDPEngine)
     engine._initialized = True
@@ -70,6 +74,7 @@ def _engine(
     engine.is_vision_model = False
     engine.config = SimpleNamespace(optimizer_dtype="float32")
     engine.optimizer_config = OptimizerConfig(
+        type=optimizer,
         lr=1e-3,
         weight_decay=0.0,
         lr_scheduler_type=schedule,
@@ -125,6 +130,120 @@ def test_fsdp_resume_preserves_scheduler_and_following_updates(
             resumed.model.weight, original.model.weight, rtol=0, atol=0
         )
         assert resumed.lr_scheduler.state_dict() == original.lr_scheduler.state_dict()
+
+
+class _TextVisionModel(torch.nn.Module):
+    """Stand-in for a VLM: text-only batches never reach the vision weight."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.text = torch.nn.Linear(2, 1, bias=False)
+        self.visual = torch.nn.Linear(2, 1, bias=False)
+
+    def forward(self, x: torch.Tensor, with_image: bool) -> torch.Tensor:
+        out = self.text(x)
+        return out + self.visual(x) if with_image else out
+
+
+def _vlm_engine(group: dist.ProcessGroup) -> FSDPEngine:
+    engine = _engine(group)
+    torch.manual_seed(0)
+    engine.model = _TextVisionModel()
+    engine._create_optimizer(
+        FinetuneSpec(total_train_epochs=1, dataset_size=100, train_batch_size=1)
+    )
+    return engine
+
+
+def _advance_vlm(engine: FSDPEngine, with_image: bool) -> None:
+    engine.optimizer.zero_grad()
+    engine.model(torch.ones((1, 2)), with_image).sum().backward()
+    engine.optimizer.step()
+    engine.lr_scheduler_step()
+
+
+@pytest.mark.parametrize("fresh_engine", [True, False])
+def test_fsdp_resume_with_params_that_never_had_gradients(
+    cpu_group: dist.ProcessGroup,
+    checkpoint_format: str,
+    tmp_path: Path,
+    fresh_engine: bool,
+) -> None:
+    """Text-only training of a VLM resumes, and matches once images show up."""
+    original = _vlm_engine(cpu_group)
+    for _ in range(3):
+        _advance_vlm(original, with_image=False)
+    meta = SaveLoadMeta(
+        str(tmp_path / "checkpoint"), checkpoint_format, with_optim=True
+    )
+    original.save(meta)
+
+    resumed = _vlm_engine(cpu_group)
+    if not fresh_engine:
+        # Load over an engine that has already trained on text.
+        _advance_vlm(resumed, with_image=False)
+    resumed.load(meta)
+
+    assert resumed.model.text.weight in resumed.optimizer.state
+    assert resumed.model.visual.weight not in resumed.optimizer.state
+    if checkpoint_format == "dcp":
+        resumed.logger.warning.assert_called_once()
+        assert resumed.logger.warning.call_args.args[2:] == (1, "visual.weight")
+    for with_image in (False, True, True):
+        _advance_vlm(original, with_image)
+        _advance_vlm(resumed, with_image)
+        for name, param in original.model.named_parameters():
+            torch.testing.assert_close(
+                resumed.model.get_parameter(name), param, rtol=0, atol=0
+            )
+
+
+def test_fsdp_resume_with_stateless_optimizer_does_not_warn(
+    cpu_group: dist.ProcessGroup, tmp_path: Path
+) -> None:
+    """SGD never has state, which says nothing about missing gradients."""
+    original = _engine(cpu_group, optimizer="sgd")
+    _advance(original)
+    meta = SaveLoadMeta(str(tmp_path / "checkpoint"), "dcp", with_optim=True)
+    original.save(meta)
+
+    resumed = _engine(cpu_group, optimizer="sgd")
+    resumed.load(meta)
+
+    torch.testing.assert_close(
+        resumed.model.weight, original.model.weight, rtol=0, atol=0
+    )
+    assert not any(
+        "optimizer state" in str(call.args[0])
+        for call in resumed.logger.warning.call_args_list
+    )
+
+
+def test_fsdp_load_reports_missing_dcp_metadata(
+    cpu_group: dist.ProcessGroup, tmp_path: Path
+) -> None:
+    """A broken payload must not look like FileNotFoundError, i.e. no checkpoint."""
+    original = _engine(cpu_group)
+    _advance(original)
+    meta = SaveLoadMeta(str(tmp_path / "checkpoint"), "dcp", with_optim=True)
+    original.save(meta)
+    (Path(meta.path) / ".metadata").unlink()
+
+    with pytest.raises(CheckpointException):
+        _engine(cpu_group).load(meta)
+
+
+def test_fsdp_load_rejects_checkpoint_saved_without_optimizer(
+    cpu_group: dist.ProcessGroup, tmp_path: Path
+) -> None:
+    """A checkpoint with no optimizer at all is still an error."""
+    original = _engine(cpu_group)
+    _advance(original)
+    path = str(tmp_path / "checkpoint")
+    original.save(SaveLoadMeta(path, "dcp", with_optim=False))
+
+    with pytest.raises(CheckpointException, match="Missing key"):
+        _engine(cpu_group).load(SaveLoadMeta(path, "dcp", with_optim=True))
 
 
 def test_fsdp_legacy_checkpoint_warns_and_keeps_scheduler(

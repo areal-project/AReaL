@@ -98,7 +98,7 @@ from areal.engine.fsdp_utils.attn_impl import (
     build_packed_attention_mask,
     register_packed_sdpa,
 )
-from areal.engine.fsdp_utils.checkpoint import DCPState
+from areal.engine.fsdp_utils.checkpoint import DCPState, SavedOptimStatePlanner
 from areal.engine.fsdp_utils.grad import fsdp2_clip_grad_norm
 from areal.engine.fsdp_utils.optimizer import AnyPrecisionAdamW, PerLayerOptimWrapper
 from areal.engine.fsdp_utils.parallel import ParallelHelper, parallelize_model
@@ -2086,7 +2086,17 @@ class FSDPEngine(TrainEngine):
         dcp.load(
             state_dict=state_dict,
             checkpoint_id=path,
+            planner=SavedOptimStatePlanner(dcp_state),
         )
+        if skipped := dcp_state.params_without_state:
+            self.logger.warning(
+                "Checkpoint %s has no optimizer state for %d trainable parameters "
+                "(e.g. %s). They had no gradient before the save and start with "
+                "fresh optimizer state.",
+                path,
+                len(skipped),
+                skipped[0],
+            )
 
     def _save_lr_scheduler_state(self, path: str) -> None:
         # Write replicated state before the synchronous DCP/HF save. Its existing
