@@ -46,14 +46,15 @@ The current `ascend` branch's `Dockerfile.a2` and `Dockerfile.a3` target the sta
 below. Rebuild from these Dockerfiles to use it; the published `v1.0.5` images in the
 next section do not contain this upgrade.
 
-| Component                       | Version                                                      |
-| ------------------------------- | ------------------------------------------------------------ |
-| CANN / Python                   | 9.1.0 / 3.12                                                 |
-| PyTorch / torch_npu             | 2.10.0 / 2.10.0.post4                                        |
-| vLLM                            | 0.26.0 with content-parts and exact-token-validation patches |
-| vLLM-Ascend                     | `releases/v0.26.0rc` at `fb2820b9b659`                       |
-| Transformers                    | 5.14.1                                                       |
-| Megatron-Core / Megatron-Bridge | `dc0ee41ada17` (0.18) / v0.5.1                               |
+| Component                       | Version                                      |
+| ------------------------------- | -------------------------------------------- |
+| CANN / Python                   | `9.3.0_20261224174000` / 3.12                |
+| PyTorch / torch_npu             | 2.13.0 / 2.13.0.post2                        |
+| Triton-Ascend                   | 3.6.0.post3                                  |
+| vLLM                            | 0.34.0 with the exact-token-validation patch |
+| vLLM-Ascend                     | `releases/v0.34.0` at `3a0a5311555d`         |
+| Transformers                    | `>=5.14.1,<6`                                |
+| Megatron-Core / Megatron-Bridge | `dc0ee41ada17` (0.18) / v0.5.1               |
 
 The Dockerfiles pin the training-stack source revisions. Python dependency ranges are
 resolved during the build, not installed from `uv.npu.lock`. Transformers 5.14.1

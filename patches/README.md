@@ -52,7 +52,7 @@ Run `pytest tests/test_fla_npu_l2norm.py` on each device before retiring this pa
 ## Runtime shims with PyTorch 2.13
 
 - The
-  [torch-npu 2.13.0.post1 source](https://github.com/Ascend/pytorch/blob/fde4fe8bce960a2bcb96cafec0d39f8fd0ed72e3/torch_npu/csrc/distributed/ProcessGroupHCCL.cpp)
+  [torch-npu 2.13.0.post2 source](https://github.com/Ascend/pytorch/blob/92de852d2b4072094870221f4492b3bc814eb4a1/torch_npu/csrc/distributed/ProcessGroupHCCL.cpp)
   still indexes a static rank vector in the **HCCL** coalescing path. Keep the fused P2P
   fallback in `torch_npu_compat.py` until mixed-size root groups pass on A2 and A3. The
   object gather workaround in Megatron addresses a separate serialization issue.
@@ -107,11 +107,11 @@ checkout. Install vLLM in editable mode before patching it so the generated
 checks the recorded tag after applying the patch.
 
 The vllm-ascend build captures the clean version before editing its requirements and
-passes it to setuptools-scm during installation. Both build and runtime requirements use
-the released `torch-npu==2.13.0.post1` wheel. The images omit the standalone
-`mindie-motor-coord` package for disaggregated prefill because it requires protobuf 7
-and SwanLab requires protobuf below 7. The build checks the installed vllm-ascend
-version against the clean version.
+passes it to setuptools-scm during installation. Upstream pins `torch-npu==2.13.0.post2`
+and `triton-ascend==3.6.0.post3` in both build and runtime requirements. The images omit
+the standalone `mindie-motor-coord` package for disaggregated prefill because it
+requires protobuf 7 and SwanLab requires protobuf below 7. The build checks the
+installed vllm-ascend version against the clean version.
 
 ## Bumping vLLM
 
