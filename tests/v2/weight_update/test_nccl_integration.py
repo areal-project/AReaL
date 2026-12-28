@@ -244,16 +244,21 @@ def _validate_weight_update_correctness(
         else:
             full_train = train_shards[0][name]
 
+        # FSDPEngine keeps float32 master weights, while the inference server
+        # holds the model dtype (e.g. bfloat16). Compare in the inference
+        # dtype; the values must still match bit for bit.
+        infer_param = infer_params[name]
         torch.testing.assert_close(
-            full_train,
-            infer_params[name],
+            full_train.to(infer_param.dtype),
+            infer_param,
             rtol=0,
             atol=0,
             msg=f"Parameter mismatch after weight update: {name}",
         )
         print(
             f"[weight-validation]   {name}: OK "
-            f"(shape={list(full_train.shape)}, dtype={full_train.dtype})"
+            f"(shape={list(full_train.shape)}, train dtype={full_train.dtype}, "
+            f"inference dtype={infer_param.dtype})"
         )
 
     print(
