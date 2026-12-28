@@ -108,6 +108,73 @@ def test_sbatch_worker_runs_supervisor_with_selected_python(tmp_path, container_
     assert failed_step.returncode == 17, failed_step.stderr
 
 
+@pytest.mark.parametrize(
+    "container_type,env_vars,expected",
+    [
+        ("apptainer", {}, "/image/tms_hook.so"),
+        ("apptainer", {"LD_PRELOAD": "/user/hook.so"}, "unset"),
+        ("native", {}, "unset"),
+    ],
+)
+def test_sbatch_worker_looks_up_tms_hook_with_its_own_python(
+    tmp_path, monkeypatch, container_type, env_vars, expected
+):
+    """Test that the hook comes from the role's image, not from the driver."""
+    monkeypatch.delenv("LD_PRELOAD", raising=False)
+    # Stands in for the image's Python: `-c` is the lookup, `-m` is the worker.
+    python = tmp_path / "python3"
+    python.write_text(
+        "#!/bin/sh\n"
+        'if [ "$1" = -c ]; then echo /image/tms_hook.so; '
+        'else echo "${LD_PRELOAD-unset}"; fi\n'
+    )
+    python.chmod(0o755)
+    scheduler = object.__new__(SlurmScheduler)
+    scheduler._n_gpus_per_node = 8
+    scheduler.experiment_name = "exp"
+    scheduler.trial_name = "trial"
+    scheduler.fileroot = str(tmp_path)
+    scheduler._slurm_name = lambda role: f"exp-trial-{role}"
+    scheduler.name_resolve_config = NameResolveConfig()
+    scheduler.container_type = container_type
+    scheduler.container_mounts = ""
+    scheduler.srun_additional_args = "--mpi=none"
+    scheduler.enable_tms_offload = True
+    spec = SchedulingSpec(
+        gpu=0,
+        cpu=1,
+        mem=1,
+        image="role.sif",
+        cmd=f"{python} -m areal.infra.rpc.rpc_server",
+        env_vars=dict(env_vars),
+    )
+    (spec,) = scheduler._prepare_worker_specs("actor", 1, [spec])
+    assert spec.env_vars["TMS_INIT_ENABLE"] == "1"
+    assert spec.env_vars.get("LD_PRELOAD") == env_vars.get("LD_PRELOAD")
+
+    script = scheduler._generate_sbatch_script(
+        role="actor",
+        replicas=1,
+        nodes=1,
+        total_gpus=0,
+        cpus_per_task=1,
+        mem_per_task=1024,
+        schedulings=[spec],
+        nodelist=None,
+        exclude=None,
+        preload_tms=True,
+    )
+    tokens = shlex.split(script[script.index("srun ") :])
+    setup = tokens[tokens.index("bash") + 2]
+    worker = shlex.split(setup.split(";\n")[-1])[-1]
+
+    result = subprocess.run(
+        ["bash", "-c", worker], capture_output=True, text=True, timeout=10
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == expected
+
+
 @pytest.mark.parametrize("with_env", [False, True])
 @pytest.mark.parametrize("interpreter", ["absolute", "variable", "quoted_variable"])
 def test_supervision_preserves_python_script_and_env_wrapper(

@@ -33,6 +33,14 @@ TMS_INIT_ENV_VARS = {
 }
 
 
+# Prints what get_tms_preload_path() returns, for a shell inside a container.
+# It skips areal's own imports, which take much longer.
+TMS_PRELOAD_PATH_SCRIPT = (
+    "from torch_memory_saver.utils import get_binary_path_from_package as get; "
+    "print(get('torch_memory_saver_hook_mode_preload'))"
+)
+
+
 def get_tms_preload_path() -> str:
     """Get the path of the TMS LD_PRELOAD hook built for the installed torch.
 

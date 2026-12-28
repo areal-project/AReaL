@@ -53,7 +53,7 @@ from areal.infra.utils.slurm import (
 from areal.utils import logging, name_resolve, names
 from areal.utils.fs import validate_shared_path
 from areal.utils.network import format_hostport, split_hostport
-from areal.utils.offload import get_tms_env_vars
+from areal.utils.offload import TMS_INIT_ENV_VARS, TMS_PRELOAD_PATH_SCRIPT
 
 logger = logging.getLogger("SlurmScheduler")
 
@@ -79,8 +79,12 @@ def _resolve_fork_python_executable(spec: SchedulingSpec | None) -> str:
     return sys.executable
 
 
-def _supervise_rpc_command(command: str) -> str:
-    """Retain an explicit Python interpreter and leading env wrapper verbatim."""
+def _supervise_rpc_command(command: str, preload_tms: bool = False) -> str:
+    """Retain an explicit Python interpreter and leading env wrapper verbatim.
+
+    With ``preload_tms``, the worker's own interpreter looks up the TMS hook to
+    put in ``LD_PRELOAD``.
+    """
     lexer = shlex.shlex(command, posix=True)
     lexer.whitespace_split = True
     lexer.commenters = ""
@@ -108,6 +112,11 @@ def _supervise_rpc_command(command: str) -> str:
     elif first and re.fullmatch(r"python(?:\d+(?:\.\d+)*)?", Path(first).name):
         python_executable = first
         python_token = command[: lexer.instream.tell()].strip()
+    if preload_tms:
+        worker_command = (
+            f'LD_PRELOAD="$({python_token} -c {shlex.quote(TMS_PRELOAD_PATH_SCRIPT)})"'
+            f" && export LD_PRELOAD && {worker_command}"
+        )
     supervised = build_supervised_cmd(["bash", "-c", worker_command], python_executable)
     # Keep the original shell token: re-quoting a decoded "$VIRTUAL_ENV/bin/python"
     # would prevent the expansion that worked before supervision was added.
@@ -478,7 +487,9 @@ class SlurmScheduler(Scheduler):
 
             # AReaL env var forwarding
             if self.enable_tms_offload:
-                sch.env_vars.update(get_tms_env_vars())
+                # LD_PRELOAD is looked up in the worker's container, whose CUDA
+                # version can differ from the driver's.
+                sch.env_vars.update(TMS_INIT_ENV_VARS)
             sch.env_vars.update(get_env_vars())
             thread_env = get_thread_env_vars(
                 cpus_per_task=sch.cpu,
@@ -922,6 +933,7 @@ class SlurmScheduler(Scheduler):
         schedulings: list[SchedulingSpec],
         nodelist: str | None,
         exclude: str | None,
+        preload_tms: bool = False,
     ) -> str:
         """Generate sbatch script for worker job with single srun command."""
         ntasks_per_node = replicas // nodes if nodes > 0 else replicas
@@ -1023,7 +1035,13 @@ class SlurmScheduler(Scheduler):
 
         # Retain detached worker descendants under a subreaper even on clusters
         # whose Slurm proctrack plugin cannot follow reparented processes.
-        supervised_cmd = _supervise_rpc_command(rpc_cmd)
+        supervised_cmd = _supervise_rpc_command(
+            rpc_cmd,
+            # Only containers get env_vars, so only they have TMS_INIT_*.
+            preload_tms=preload_tms
+            and self.container_type == "apptainer"
+            and "LD_PRELOAD" not in env_vars_dict,
+        )
         bash_cmds.append(f"exec {supervised_cmd}")
         bash_cmds_str = ";\n".join(bash_cmds)
         cmd = f"bash -c {shlex.quote(bash_cmds_str)}"
@@ -1218,6 +1236,7 @@ set -o pipefail
             schedulings=schedulings,
             nodelist=nodelist,
             exclude=spec.exclude,
+            preload_tms=self.enable_tms_offload,
         )
 
         # Write and submit sbatch script
