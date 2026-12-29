@@ -60,28 +60,82 @@ class StripAllSystemReminders:
 
 
 class MergeSystemMessages:
-    """Merge all system messages into one leading message.
+    """Merge leading system messages and demote mid-conversation ones in place.
 
-    Anthropic requests may contain multiple system content blocks.  Some
-    adapters translate those blocks into separate OpenAI system messages,
-    while Qwen chat templates accept exactly one system message at index zero.
-    Coalescing the translated blocks preserves their order and keeps the
-    remaining conversation unchanged.
+    Anthropic requests may contain multiple leading system content blocks.
+    Some adapters translate those blocks into separate OpenAI system messages,
+    while Qwen chat templates accept at most one system message at index zero.
+
+    Only consecutive leading ``role == "system"`` messages are coalesced into
+    ``messages[0]``. Mid-conversation ``role == "system"`` messages (appearing
+    after the first non-system message, such as agent reminders or background
+    task notifications) are kept in their original chronological position and
+    converted to ``role == "user"`` (or dropped when empty). This satisfies
+    chat templates that reject mid-conversation system roles without mutating
+    ``messages[0]`` and breaking prefix matching or KV-cache reuse.
     """
 
+    @staticmethod
+    def _is_empty_content(content: object) -> bool:
+        return content is None or content == "" or content == []
+
+    @classmethod
+    def _merge_leading_system(cls, leading: list[dict]) -> dict:
+        merged = dict(leading[0])
+        if len(leading) == 1:
+            content = leading[0].get("content")
+            if isinstance(content, list):
+                merged["content"] = list(content)
+            elif content is None:
+                merged["content"] = ""
+            return merged
+
+        has_list_content = any(isinstance(msg.get("content"), list) for msg in leading)
+        if not has_list_content:
+            contents = [
+                content
+                for msg in leading
+                if isinstance((content := msg.get("content")), str) and content
+            ]
+            merged["content"] = "\n\n".join(contents)
+            return merged
+
+        blocks: list[object] = []
+        for msg in leading:
+            content = msg.get("content")
+            if isinstance(content, list):
+                blocks.extend(content)
+            elif isinstance(content, str) and content:
+                blocks.append({"type": "text", "text": content})
+        merged["content"] = blocks if blocks else ""
+        return merged
+
     def __call__(self, messages: list[dict]) -> list[dict]:
-        system_messages = [msg for msg in messages if msg.get("role") == "system"]
-        if not system_messages:
+        if not messages or not any(msg.get("role") == "system" for msg in messages):
             return messages
 
-        merged = dict(system_messages[0])
-        contents = [
-            content
-            for msg in system_messages
-            if isinstance((content := msg.get("content")), str) and content
-        ]
-        merged["content"] = "\n\n".join(contents)
-        return [merged, *(msg for msg in messages if msg.get("role") != "system")]
+        lead_end = 0
+        while lead_end < len(messages) and messages[lead_end].get("role") == "system":
+            lead_end += 1
+
+        result: list[dict] = []
+        if lead_end > 0:
+            result.append(self._merge_leading_system(messages[:lead_end]))
+
+        for msg in messages[lead_end:]:
+            if msg.get("role") == "system":
+                content = msg.get("content")
+                if self._is_empty_content(content):
+                    continue
+                demoted = dict(msg)
+                demoted["role"] = "user"
+                if isinstance(content, list):
+                    demoted["content"] = list(content)
+                result.append(demoted)
+            else:
+                result.append(msg)
+
+        return result
 
 
 class StripAnthropicCacheFields:
