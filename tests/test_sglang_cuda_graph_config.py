@@ -240,3 +240,28 @@ def test_sglang_0520_parser_accepts_translated_cli_args(tmp_path):
     assert parsed.mamba_radix_cache_strategy == "extra_buffer"
     assert parsed.cuda_graph_max_bs_decode == 48
     assert parsed.cuda_graph_bs_decode == [1, 2, 4]
+
+
+def test_decode_limit_emits_explicit_flag_and_preserves_legacy_behavior(
+    build_command, monkeypatch
+):
+    monkeypatch.setattr(
+        cli_args.pkg_version,
+        "is_version_greater_or_equal",
+        lambda package, version: Version("0.5.19") >= Version(version),
+    )
+    assert "--cuda-graph-max-bs-decode" not in build_command()
+    legacy_cmd = build_command(cuda_graph_max_bs=16)
+    assert legacy_cmd[legacy_cmd.index("--cuda-graph-max-bs") + 1] == "16"
+    assert "--cuda-graph-max-bs-decode" not in legacy_cmd
+
+    explicit_cmd = build_command(cuda_graph_max_bs_decode=64)
+    assert explicit_cmd[explicit_cmd.index("--cuda-graph-max-bs-decode") + 1] == "64"
+    assert "--cuda-graph-max-bs" not in explicit_cmd
+
+
+def test_conflicting_graph_limits_are_rejected(build_command):
+    with pytest.raises(
+        ValueError, match="cuda_graph_max_bs and cuda_graph_max_bs_decode"
+    ):
+        build_command(cuda_graph_max_bs=16, cuda_graph_max_bs_decode=64)
