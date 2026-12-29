@@ -45,8 +45,8 @@ _TILELANG_SMALL_HEADS = SparseAttentionConfig(
     forward_backend="tilelang", forward_threads=128
 )
 
-# Measured per layer at 16k / 64k tokens on H200 (9) and B300 / GB300 (10, identical winners) for GLM-5
-# (RoPE tail 64, topk 2048) and DeepSeek-V4.1 (no tail, topk 640). FlashMLA pads heads to 64.
+# Measured per layer at 16k and 64k tokens for GLM-5 (RoPE tail 64, topk 2048)
+# and DeepSeek-V4.1 (no tail, topk 640). FlashMLA pads heads to 64.
 _TUNED = {
     (10, True, 8): SparseAttentionConfig(backward_stages=2, backward_split_store=1),
     (10, True, 16): SparseAttentionConfig(backward_stages=2, backward_split_store=1),

@@ -105,8 +105,8 @@ def _bwd_postprocess_kernel(
         tilelang.PassConfigKey.TL_DISABLE_TMA_LOWER: True,
         tilelang.PassConfigKey.TL_DISABLE_WARP_SPECIALIZED: True,
         # Aggressive smem merge aliases buffers that are still live, giving NaN
-        # dQ/dKV. Hopper's scheduling happens to hide it; that is luck, not
-        # safety, so keep it off everywhere. Costs ~5% on this kernel.
+        # dQ/dKV. Scheduling can mask the bug, so keep the merge disabled
+        # everywhere despite the ~5% performance cost for this kernel.
         tilelang.PassConfigKey.TL_ENABLE_AGGRESSIVE_SHARED_MEMORY_MERGE: False,
     },
 )
