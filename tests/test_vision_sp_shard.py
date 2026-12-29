@@ -16,6 +16,7 @@ from areal.models.transformers.vision_sp_shard import (
     _get_image_patch_counts,
     _patch_vision_class,
     _prepare_local_vision_inputs,
+    _resolve_output_dtype,
     _unpack_deepstack,
     apply_vision_sp_shard_patch,
     create_dp_vision_forward,
@@ -354,6 +355,122 @@ class TestUnpackDeepstack:
         assert len(unpacked_ds) == 2
         for ds_tensor in unpacked_ds:
             assert ds_tensor.shape == (0, 64)
-            assert ds_tensor.dtype == hidden.dtype
-            assert ds_tensor.device == hidden.device
+            assert ds_tensor.dtype == emb.dtype
+            assert ds_tensor.device == emb.device
             assert ds_tensor.requires_grad
+
+    def test_unpack_empty_rank_inherits_bf16_embedding_dtype_not_fp32_input(self):
+        """Empty rank deepstack tensors must follow local_embeddings.dtype (e.g. bf16)."""
+
+        class FakeModel:
+            deepstack_merger_list = [None, None]
+
+        emb = torch.empty(0, 64, dtype=torch.bfloat16)
+        hidden_fp32 = torch.randn(100, 64, dtype=torch.float32)
+
+        result = _unpack_deepstack(FakeModel(), emb, hidden_fp32)
+        assert result is not None
+        _, unpacked_ds = result
+        assert all(ds.dtype == torch.bfloat16 for ds in unpacked_ds)
+
+
+def _gloo_vision_sp_worker(rank: int, world_size: int, init_file: str, queue) -> None:
+    import torch.distributed as dist
+    from torch import nn
+
+    from areal.models.fsdp.ulysses import set_ulysses_sequence_parallel_group
+
+    class FakeMixedPrecisionVision(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.config = type("Cfg", (), {"out_hidden_size": 8, "hidden_size": 4})()
+            self.spatial_merge_size = 2
+            self.proj = nn.Linear(4, 8, dtype=torch.bfloat16)
+            self.deepstack_merger_list = nn.ModuleList(
+                [nn.Linear(4, 8, dtype=torch.bfloat16)]
+            )
+
+        @property
+        def dtype(self):
+            return self.proj.weight.dtype
+
+        def forward(self, hidden_states, grid_thw):
+            del grid_thw
+            x = hidden_states.to(self.dtype)
+            merged = x.view(-1, 4, 4).mean(dim=1)
+            return self.proj(merged), [self.deepstack_merger_list[0](merged)]
+
+    dist.init_process_group(
+        "gloo", init_method=f"file://{init_file}", rank=rank, world_size=world_size
+    )
+    try:
+        pg = dist.new_group(ranks=list(range(world_size)))
+        set_ulysses_sequence_parallel_group(pg)
+        torch.manual_seed(0)
+        vit = FakeMixedPrecisionVision()
+        wrapped = create_dp_vision_forward(FakeMixedPrecisionVision.forward)
+
+        # Single image across 2 SP ranks -> rank 0 is empty, rank 1 encodes in bf16
+        # while input pixel_values arrives in float32.
+        pixel_values = torch.randn(4, 4, dtype=torch.float32)
+        grid_thw = torch.tensor([[1, 2, 2]], dtype=torch.long)
+
+        with torch.no_grad():
+            ref_emb, ref_ds = FakeMixedPrecisionVision.forward(
+                vit, pixel_values, grid_thw
+            )
+        all_emb, all_ds = wrapped(vit, pixel_values, grid_thw)
+
+        loss = all_emb.float().sum() + all_ds[0].float().sum()
+        loss.backward()
+
+        queue.put(
+            (
+                rank,
+                str(all_emb.dtype),
+                str(all_ds[0].dtype),
+                torch.allclose(all_emb.detach(), ref_emb),
+                torch.allclose(all_ds[0].detach(), ref_ds[0]),
+                vit.proj.weight.grad is not None,
+            )
+        )
+    finally:
+        set_ulysses_sequence_parallel_group(None)
+        dist.destroy_process_group()
+
+
+class TestEmptyRankMixedPrecisionGather:
+    def test_resolve_output_dtype_uses_model_dtype_and_autocast(self):
+        model = torch.nn.Linear(4, 8, dtype=torch.bfloat16)
+        fp32_pixels = torch.randn(4, 4, dtype=torch.float32)
+
+        assert _resolve_output_dtype(model, fp32_pixels) == torch.bfloat16
+        with torch.autocast(device_type="cpu", dtype=torch.bfloat16):
+            fp32_model = torch.nn.Linear(4, 8, dtype=torch.float32)
+            assert _resolve_output_dtype(fp32_model, fp32_pixels) == torch.bfloat16
+
+    def test_empty_rank_bf16_vision_forward_and_backward_in_2rank_gloo(self, tmp_path):
+        import torch.multiprocessing as mp
+
+        init_file = str(tmp_path / "gloo_init")
+        ctx = mp.get_context("spawn")
+        queue = ctx.Queue()
+        procs = [
+            ctx.Process(target=_gloo_vision_sp_worker, args=(r, 2, init_file, queue))
+            for r in range(2)
+        ]
+        for proc in procs:
+            proc.start()
+        for proc in procs:
+            proc.join(timeout=30)
+            assert proc.exitcode == 0, f"Worker exited with code {proc.exitcode}"
+
+        results = sorted(queue.get(timeout=5) for _ in range(2))
+        assert len(results) == 2
+        for rank, emb_dtype, ds_dtype, emb_ok, ds_ok, has_grad in results:
+            assert emb_dtype == "torch.bfloat16"
+            assert ds_dtype == "torch.bfloat16"
+            assert emb_ok is True
+            assert ds_ok is True
+            if rank == 1:
+                assert has_grad is True

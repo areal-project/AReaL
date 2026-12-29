@@ -232,6 +232,21 @@ def _gather_vision_embeddings(
     return GatherVisionEmbeddings.apply(local_embeddings, dp_group, all_counts)
 
 
+def _resolve_output_dtype(model, hidden_states: torch.Tensor) -> torch.dtype:
+    """Resolve the dtype produced by the vision encoder for empty-rank placeholders."""
+    device_type = hidden_states.device.type
+    if torch.is_autocast_enabled(device_type):
+        return torch.get_autocast_dtype(device_type)
+    model_dtype = getattr(model, "dtype", None)
+    if isinstance(model_dtype, torch.dtype):
+        return model_dtype
+    if isinstance(model, torch.nn.Module):
+        first_param = next(model.parameters(), None)
+        if first_param is not None:
+            return first_param.dtype
+    return hidden_states.dtype
+
+
 def _unpack_deepstack(
     model,
     local_embeddings: torch.Tensor | tuple,
@@ -244,12 +259,12 @@ def _unpack_deepstack(
     if isinstance(local_embeddings, tuple):
         return local_embeddings[0], local_embeddings[1]
 
-    # Empty rank: create matching empty deepstack tensors
+    # Empty rank: create matching empty deepstack tensors using local_embeddings' dtype
     num_deepstack = len(model.deepstack_merger_list)
     h = local_embeddings.shape[1]
     deepstack = [
         torch.empty(
-            (0, h), dtype=hidden_states.dtype, device=hidden_states.device
+            (0, h), dtype=local_embeddings.dtype, device=local_embeddings.device
         ).requires_grad_()
         for _ in range(num_deepstack)
     ]
@@ -320,7 +335,8 @@ def create_dp_vision_forward(original_forward):
                 self, local_pixels, local_grid_thw, **kwargs
             )
         else:
-            # This rank has no images, create empty tensor with correct hidden size
+            # This rank has no images, create empty tensor with the vision model's
+            # actual output dtype (not raw pixel_values dtype) so all_gather matches.
             cfg = getattr(self, "config", None)
             hidden_size = getattr(cfg, "out_hidden_size", None) or getattr(
                 cfg, "hidden_size", None
@@ -331,9 +347,10 @@ def create_dp_vision_forward(original_forward):
                     f"Model type: {type(self).__name__}"
                 )
 
+            output_dtype = _resolve_output_dtype(self, hidden_states)
             local_embeddings = torch.empty(
                 (0, hidden_size),
-                dtype=hidden_states.dtype,
+                dtype=output_dtype,
                 device=hidden_states.device,
             )
             # Empty rank must participate in autograd for backward all_reduce
