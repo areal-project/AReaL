@@ -36,7 +36,7 @@ case "$suite" in
     *) exit 2 ;;
 esac
 source scripts/ascend_ci_inputs.sh
-configure_nightly_cache "$work"
+configure_training_cache "$work"
 model=$(resolve_cached_qwen_model "$model_name" "$override")
 export HF_ENDPOINT="${HF_ENDPOINT:-https://hf-mirror.com}"
 export HF_HUB_DISABLE_XET=1
