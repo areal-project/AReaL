@@ -1,0 +1,19 @@
+ray_bootstrap.py
+  s_e597c6ffa97881::t_ac20e3db8a4dce 1-215
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.4",
+  "base_commit_sha": "f6f81655c1b67b8f7bb44a9d502aace57b096e71",
+  "prompts": {},
+  "sessions": {
+    "s_e597c6ffa97881": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a1e856-f5a8-78e0-9289-bdd188400587",
+        "model": "gpt-6.2-sol"
+      },
+      "human_author": "Ran <ran@U-0266R2HC-2254.local>"
+    }
+  }
+}

@@ -1,0 +1,14 @@
+tests/test_qwen_flash_next_training.py
+  h_0f206e897c097a 40
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.8.1",
+  "base_commit_sha": "16a52824977d699d3fda160138e2d2c2a9a541f1",
+  "prompts": {},
+  "humans": {
+    "h_0f206e897c097a": {
+      "author": "sitabulaixizawaluduo <ljl2020110773@gmail.com>"
+    }
+  }
+}

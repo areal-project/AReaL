@@ -1,0 +1,43 @@
+tests/test_actor_loss_plugins.py
+  s_934202a3c46b79::t_f49342dae9dffb 821,825-839,841,845-853
+  s_934202a3c46b79::t_5d83976b22c123 822-824,840,842-844
+tests/test_policy_version_mask.py
+  s_934202a3c46b79::t_afe46252cc71d1 71
+tests/test_reuse_train_logp.py
+  s_934202a3c46b79::t_5d83976b22c123 37-39,70
+  s_934202a3c46b79::t_766d563db623be 3-4,7-15,35-36,40,43-44,46-47,49,51-64,71-93,95-114
+  s_934202a3c46b79::t_64cb351d7ed766 65-69
+  s_934202a3c46b79::t_5c0a10a83a4bdc 94
+areal/trainer/ppo/loss.py
+  s_934202a3c46b79::t_afe46252cc71d1 87-90
+areal/api/cli_args.py
+  s_934202a3c46b79::t_afe46252cc71d1 2495,2497-2498
+areal/trainer/ppo/policy_loss.py
+  s_934202a3c46b79::t_afe46252cc71d1 53
+  s_934202a3c46b79::t_5d83976b22c123 54-55
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.9",
+  "base_commit_sha": "de422b47672a20c3a9399957c738c652b5c055e5",
+  "prompts": {},
+  "sessions": {
+    "s_934202a3c46b79": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a27876-8e1a-7150-89d6-f455fa863d28",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "Xujie Shen <shenxujie.sxj@antgroup.com>"
+    }
+  },
+  "trace_turns": {
+    "t_5d83976b22c123": 1,
+    "t_64cb351d7ed766": 1,
+    "t_6cc42ec7b01460": 1,
+    "t_766d563db623be": 1,
+    "t_afe46252cc71d1": 1,
+    "t_d76c59d0786538": 1,
+    "t_f49342dae9dffb": 1
+  }
+}

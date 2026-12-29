@@ -1,0 +1,24 @@
+areal/api/cli_args.py
+  h_0f206e897c097a 2490-2498,2548-2558
+areal/infra/controller/train_controller.py
+  h_0f206e897c097a 24,616-629,650
+docs/en/cli_reference.md
+  h_0f206e897c097a 455
+docs/zh/cli_reference.md
+  h_0f206e897c097a 453
+tests/test_ray_scheduler.py
+  h_0f206e897c097a 9,11,18,21,26,28,88-145
+tests/test_train_controller.py
+  h_0f206e897c097a 22,181-212
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.8.1",
+  "base_commit_sha": "3e67033070ebc216d982433c6867aafd28873a71",
+  "prompts": {},
+  "humans": {
+    "h_0f206e897c097a": {
+      "author": "sitabulaixizawaluduo <ljl2020110773@gmail.com>"
+    }
+  }
+}

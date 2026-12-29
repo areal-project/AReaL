@@ -1,0 +1,29 @@
+areal/v2/cli/data/commands/__init__.py
+  s_54de4fd373a2a7::t_4bfee861d4ab39 1
+packages/areal-cli/src/areal_cli/cli.py
+  s_54de4fd373a2a7::t_4bfee861d4ab39 76
+areal/v2/cli/data/__init__.py
+  s_54de4fd373a2a7::t_4bfee861d4ab39 1-14
+areal/v2/cli/data/commands/run.py
+  s_54de4fd373a2a7::t_4bfee861d4ab39 1-49
+areal/v2/cli/data/commands/inspect.py
+  s_54de4fd373a2a7::t_4bfee861d4ab39 1-22
+areal/v2/cli/cli.py
+  s_54de4fd373a2a7::t_4bfee861d4ab39 8,31
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.8.1",
+  "base_commit_sha": "bf5c2c4842d9eba61019bbd1316c843bcd5d5f95",
+  "prompts": {},
+  "sessions": {
+    "s_54de4fd373a2a7": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a29d3a-9a02-70c0-96f5-c7adbf146bfb",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "sitabulaixizawaluduo <ljl2020110773@gmail.com>"
+    }
+  }
+}

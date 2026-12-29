@@ -1,0 +1,16 @@
+examples/swe/preprocessors.py
+  h_0f206e897c097a 63-75,78-112,114,117-138
+tests/test_swe_preprocessors.py
+  h_0f206e897c097a 3-5,8-11,47-331
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.8.1",
+  "base_commit_sha": "405e3f49e2de3c0df869354e0f2222e3c9db30f8",
+  "prompts": {},
+  "humans": {
+    "h_0f206e897c097a": {
+      "author": "sitabulaixizawaluduo <ljl2020110773@gmail.com>"
+    }
+  }
+}

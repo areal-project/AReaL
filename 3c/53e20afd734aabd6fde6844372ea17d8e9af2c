@@ -1,0 +1,44 @@
+tests/test_qwen27_arena_cleanup.py
+  s_b6e91874cc6835::t_d089ec226898fb 1-2,11-12,35,37,58,114,119-127,139,142,145,147-149,158-166,178-179
+examples/swe/rl/qwen38_27b/train.sbatch
+  s_b6e91874cc6835::t_8fb26424233a74 75
+tests/test_qwen_flash_next_recovery.py
+  s_b6e91874cc6835::t_acb3ccf23c1077 71-73,75,102-103
+tests/test_arena_efficiency_recipe.py
+  s_b6e91874cc6835::t_acb3ccf23c1077 10,32,157-172,182-189,201,211,213,215-224
+examples/swe/rl/qwen38_27b/qwen27_train_rl.py
+  s_b6e91874cc6835::t_225db452d4af9c 20,27-28,34-39
+examples/swe/rl/qwen38_27b/cleanup_arena.py
+  s_b6e91874cc6835::t_8fb26424233a74 1-13,16-25,30-39,50,52-54,56-59,73,86,88-96,105-106,108-111,114-115,117,119-130,132-139,141-147
+  s_b6e91874cc6835::t_67ae97e71a2ab5 14-15,29,55,60,87
+  s_b6e91874cc6835::t_4e3ff52a21b5b2 26-28,40-49,51,61-70,72,74-85,97-104,112-113,116,118,131,140
+  s_b6e91874cc6835::t_1203715165e1a1 71
+  s_b6e91874cc6835::t_39e5f812381638 107
+examples/swe/qwen38_flash_next/train_rl.py
+  s_b6e91874cc6835::t_225db452d4af9c 18,34-37,229-231,310,312,331
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "3c53e20afd734aabd6fde6844372ea17d8e9af2c",
+  "prompts": {},
+  "sessions": {
+    "s_b6e91874cc6835": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a12f64-6fa9-7d40-99c2-67c53ed9c724",
+        "model": "gpt-6.2-sol"
+      },
+      "human_author": "Xujie Shen <shenxujie.sxj@antgroup.com>"
+    }
+  },
+  "trace_turns": {
+    "t_1cdaeb74b4c092": 196,
+    "t_225db452d4af9c": 196,
+    "t_4e3ff52a21b5b2": 196,
+    "t_67ae97e71a2ab5": 196,
+    "t_8fb26424233a74": 196,
+    "t_acb3ccf23c1077": 196,
+    "t_d089ec226898fb": 196
+  }
+}

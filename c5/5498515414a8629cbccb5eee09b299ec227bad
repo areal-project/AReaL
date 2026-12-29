@@ -1,0 +1,16 @@
+areal/v2/data_engineering/join.py
+  h_0f206e897c097a 2,23,34-53,58-62,100-291,302-304
+areal/v2/data_engineering/operators/join_op.py
+  h_0f206e897c097a 1-185
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.8.1",
+  "base_commit_sha": "c55498515414a8629cbccb5eee09b299ec227bad",
+  "prompts": {},
+  "humans": {
+    "h_0f206e897c097a": {
+      "author": "sitabulaixizawaluduo <ljl2020110773@gmail.com>"
+    }
+  }
+}

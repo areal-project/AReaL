@@ -1,0 +1,28 @@
+examples/math/qwen38_27b_ray_32gpu/run_ais_roce16.sh
+  s_e597c6ffa97881::t_282280d1ddfbfb 5-8,10,33
+  s_e597c6ffa97881::t_ac20e3db8a4dce 1-4,9,11-32,34-146
+examples/math/qwen38_27b_ray_32gpu/train.yaml
+  s_e597c6ffa97881::t_ac20e3db8a4dce 1-232
+examples/math/qwen38_27b_ray_32gpu/README.md
+  s_e597c6ffa97881::t_ac20e3db8a4dce 1-2,6-7,14-16
+  s_e597c6ffa97881::t_fc7e23547ead03 4-5,17-21
+  s_e597c6ffa97881::t_282280d1ddfbfb 3,8-13
+examples/math/qwen38_27b_ray_32gpu/nautilus-swg-ca.crt
+  s_e597c6ffa97881::t_ac20e3db8a4dce 1-22
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.4",
+  "base_commit_sha": "49cfdbe2add09c84eb1a9f59339cdd8ee0e5c0d2",
+  "prompts": {},
+  "sessions": {
+    "s_e597c6ffa97881": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a1e856-f5a8-78e0-9289-bdd188400587",
+        "model": "gpt-6.2-sol"
+      },
+      "human_author": "Ran <ran@U-0266R2HC-2254.local>"
+    }
+  }
+}

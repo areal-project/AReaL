@@ -1,0 +1,30 @@
+examples/camel/BenchCAD/README.md
+  h_0f206e897c097a 1-158
+examples/camel/BenchCAD/docker/agent.Dockerfile
+  h_0f206e897c097a 1-41
+examples/camel/BenchCAD/docker/stage_case.sh
+  h_0f206e897c097a 1-42
+examples/camel/BenchCAD/docker/verifier.Dockerfile
+  h_0f206e897c097a 1-57
+examples/camel/BenchCAD/launch.sh
+  h_0f206e897c097a 1-110
+examples/camel/BenchCAD/prepare_tasks.py
+  h_0f206e897c097a 1-333
+examples/camel/BenchCAD/qwen35_9b_harbor_smoke.yaml
+  h_0f206e897c097a 1-324
+examples/camel/BenchCAD/qwen4_35b_a3b_harbor_grpo.yaml
+  h_0f206e897c097a 1-327
+tests/test_camel_benchcad_example.py
+  h_0f206e897c097a 1-136
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.8.1",
+  "base_commit_sha": "bf5870e26d17cf2926e11144b3e44307be32b384",
+  "prompts": {},
+  "humans": {
+    "h_0f206e897c097a": {
+      "author": "sitabulaixizawaluduo <ljl2020110773@gmail.com>"
+    }
+  }
+}

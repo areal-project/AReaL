@@ -1,0 +1,27 @@
+examples/swe/efficiency.py
+  s_b6e91874cc6835::t_07e68ce7d9ffbe 164-166,244-246,322,427
+  s_b6e91874cc6835::t_7ea2a0057a7fa7 29,114-115,163,168,227,238,311-312,314-317,319-320,325,407,422,578,596
+tests/test_efficiency_composition.py
+  s_b6e91874cc6835::t_38f1773aef1fe7 12,117-121,132,142-145,147-151,158-179,213,215,218,221,227,244,247,252,276-278,281
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "cef4643c1b4d50c0b252a43f75a5d12da843202d",
+  "prompts": {},
+  "sessions": {
+    "s_b6e91874cc6835": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a12f64-6fa9-7d40-99c2-67c53ed9c724",
+        "model": "gpt-6.2-sol"
+      },
+      "human_author": "Xujie Shen <shenxujie.sxj@antgroup.com>"
+    }
+  },
+  "trace_turns": {
+    "t_07e68ce7d9ffbe": 194,
+    "t_38f1773aef1fe7": 194,
+    "t_7ea2a0057a7fa7": 194
+  }
+}

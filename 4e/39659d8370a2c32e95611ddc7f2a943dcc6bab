@@ -1,0 +1,20 @@
+areal/engine/awex/plugins/sglang_plugin.py
+  h_0f206e897c097a 67,76
+areal/utils/hf_utils.py
+  h_0f206e897c097a 223,225
+tests/experimental/openai/test_concat_template_return.py
+  h_0f206e897c097a 1-30
+tests/test_awex_sglang_plugin.py
+  h_0f206e897c097a 275-278
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.8.1",
+  "base_commit_sha": "4e39659d8370a2c32e95611ddc7f2a943dcc6bab",
+  "prompts": {},
+  "humans": {
+    "h_0f206e897c097a": {
+      "author": "sitabulaixizawaluduo <ljl2020110773@gmail.com>"
+    }
+  }
+}

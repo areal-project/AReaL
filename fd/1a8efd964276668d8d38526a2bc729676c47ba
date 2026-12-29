@@ -1,0 +1,23 @@
+areal/v2/data_engineering/README.md
+  s_54de4fd373a2a7::t_9dae75a939c405 1-61,63-132
+  s_54de4fd373a2a7::t_8e7cbfafd8d8b1 62
+examples/data_engineering/harbor_resume.py
+  s_54de4fd373a2a7::t_124bae983ffe92 1-17,19-59,61-89
+  s_54de4fd373a2a7::t_e04e28c3a679df 18,60
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.8.1",
+  "base_commit_sha": "fd1a8efd964276668d8d38526a2bc729676c47ba",
+  "prompts": {},
+  "sessions": {
+    "s_54de4fd373a2a7": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a29d3a-9a02-70c0-96f5-c7adbf146bfb",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "sitabulaixizawaluduo <ljl2020110773@gmail.com>"
+    }
+  }
+}

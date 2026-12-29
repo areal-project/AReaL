@@ -1,0 +1,52 @@
+examples/swe/rl/qwen38_27b/README.md
+  s_b6e91874cc6835::t_965587c02db76c 83-88
+  s_b6e91874cc6835::t_98722d06e8431a 89-107
+tests/test_qwen27_arena_cleanup.py
+  s_b6e91874cc6835::t_07244a36e214f1 2-4,11,15-19,27,29-34,38,41,44,47-48,57,86-89,118-122,127-128,132,135,141-175
+  s_b6e91874cc6835::t_80156eeda534a3 26,28,35-37,39-40,42-43,45-46,50-54,103,109
+tests/test_arena_efficiency_recipe.py
+  s_b6e91874cc6835::t_67cff29c9773d9 1-4,6-61,68-71,73-85,89-136,138-148,154-159,163-180,182-235
+  s_b6e91874cc6835::t_8cd778fb96958f 5,62-67,72,137,149-153,160-162,181
+  s_b6e91874cc6835::t_4b4d8226b1a01c 86-88
+examples/swe/rollout_efficiency.md
+  s_b6e91874cc6835::t_4b4d8226b1a01c 94-97
+  s_b6e91874cc6835::t_de45080d7a7dd5 1-59,68-92,98-103
+  s_b6e91874cc6835::t_fcda36466b7eed 60-67
+  s_b6e91874cc6835::t_1fa30a68340d9d 93
+examples/swe/rl/qwen38_27b/validate_recover_preflight.py
+  s_b6e91874cc6835::t_712d8aca8cd223 10-13,134-145,174
+examples/swe/rl/qwen38_27b/qwen27_train_rl.py
+  s_b6e91874cc6835::t_9e54c8f8c0d2f9 3,5,29-42
+examples/swe/rl/qwen38_27b/train.sbatch
+  s_b6e91874cc6835::t_0e00dacc4ad572 88-91,95
+  s_b6e91874cc6835::t_d3f4bc9bbaeeb5 61-70,99-109,180-183,188,196,200-201,206-207,210,212-213,217-224,258,279
+examples/swe/rollout_efficiency_zh.md
+  s_b6e91874cc6835::t_9a5366487ba5e9 1-50,56-78,81-83
+  s_b6e91874cc6835::t_fcda36466b7eed 51-55
+  s_b6e91874cc6835::t_1fa30a68340d9d 79-80
+examples/swe/rl/qwen38_27b/train_efficiency.yaml
+  s_b6e91874cc6835::t_b5c36b49e6d347 1-53
+examples/swe/qwen38_flash_next/train_rl.py
+  s_b6e91874cc6835::t_110632298f4b3a 7,220-225,267-268
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "d0f2061fd76fc0a30950d99d405e3665ee15b1af",
+  "prompts": {},
+  "sessions": {
+    "s_b6e91874cc6835": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a12f64-6fa9-7d40-99c2-67c53ed9c724",
+        "model": "gpt-6.2-sol"
+      },
+      "human_author": null
+    }
+  },
+  "trace_turns": {
+    "t_1fa30a68340d9d": 194,
+    "t_4b4d8226b1a01c": 194,
+    "t_fcda36466b7eed": 192
+  }
+}

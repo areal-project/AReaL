@@ -1,0 +1,18 @@
+areal/experimental/env/harbor.py
+  h_0f206e897c097a 15,19-21,56-69,150-153,172,195-203,235-238,240-252,293-301,332-406,658,670,685-686,688-694,771-774,791-822,855,930-932,989-992,994,996,1001,1010-1011,1015-1033,1035-1074,1088-1116,1118-1124
+examples/harbor/train.py
+  h_0f206e897c097a 25-26,28-31,42,44,47-48,53-55,66,68,71-73,84,86-88
+tests/experimental/test_harbor_backend.py
+  h_0f206e897c097a 71,1011-1248
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.8.1",
+  "base_commit_sha": "78edd5fc1468147b39c3321c2c32655abc76942e",
+  "prompts": {},
+  "humans": {
+    "h_0f206e897c097a": {
+      "author": "sitabulaixizawaluduo <ljl2020110773@gmail.com>"
+    }
+  }
+}

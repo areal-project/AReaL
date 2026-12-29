@@ -1,0 +1,20 @@
+areal/api/cli_args.py
+  h_0f206e897c097a 3026-3034,3265-3270
+docs/en/cli_reference.md
+  h_0f206e897c097a 657
+docs/zh/cli_reference.md
+  h_0f206e897c097a 655
+tests/test_sglang_cuda_graph_config.py
+  h_0f206e897c097a 243-267
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.8.1",
+  "base_commit_sha": "d121891955dec8f5794b3ab864e70082aa964016",
+  "prompts": {},
+  "humans": {
+    "h_0f206e897c097a": {
+      "author": "sitabulaixizawaluduo <ljl2020110773@gmail.com>"
+    }
+  }
+}

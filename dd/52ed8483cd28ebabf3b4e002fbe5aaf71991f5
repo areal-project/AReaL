@@ -1,0 +1,18 @@
+areal/v2/data_engineering/operators/calibrate.py
+  h_0f206e897c097a 2,14,23-24,34-45,63-65,78-86,96,115
+areal/v2/data_engineering/operators/group_by.py
+  h_0f206e897c097a 1-279
+areal/v2/data_engineering/operators/map.py
+  h_0f206e897c097a 2,21-33,37-39,47-56,63,66,69-75,78,86-121,123
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.8.1",
+  "base_commit_sha": "dd52ed8483cd28ebabf3b4e002fbe5aaf71991f5",
+  "prompts": {},
+  "humans": {
+    "h_0f206e897c097a": {
+      "author": "sitabulaixizawaluduo <ljl2020110773@gmail.com>"
+    }
+  }
+}

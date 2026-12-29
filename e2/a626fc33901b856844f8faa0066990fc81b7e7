@@ -1,0 +1,20 @@
+examples/vlm/pixel_reasoner.py
+  h_0f206e897c097a 46-50,64,82-86,102-106,113-117
+examples/vlm/pixel_reasoner_config.yaml
+  h_0f206e897c097a 8-9,33,44,46-47,71,74,77,82-84,86-87,95,98,100,133,144
+examples/vlm/pixel_reasoner_workflow.py
+  h_0f206e897c097a 3,13,96,105,109-114,119-122,224-249,254-259,261-266,269,272-274,291-409,411,413,415-418,458-470,472,474-478,512-519,539,576,595-599,749-751,756,764-818,867-875,878-880,899-900,941-942,944-950,956-968,976
+tests/test_pixel_reasoner_workflow.py
+  h_0f206e897c097a 1-304
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.8.1",
+  "base_commit_sha": "e2a626fc33901b856844f8faa0066990fc81b7e7",
+  "prompts": {},
+  "humans": {
+    "h_0f206e897c097a": {
+      "author": "sitabulaixizawaluduo <ljl2020110773@gmail.com>"
+    }
+  }
+}

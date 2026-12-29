@@ -1,0 +1,51 @@
+tests/test_efficiency_composition.py
+  s_b6e91874cc6835::t_27003cc200717f 1-330
+tests/experimental/openai/test_arena_episode_reward.py
+  s_b6e91874cc6835::t_8e32c9fcffdddb 13,785,809-814
+tests/test_swe_arena_stream_dispatch.py
+  s_b6e91874cc6835::t_27003cc200717f 12,33
+docs/en/customization/advantage.md
+  s_b6e91874cc6835::t_27003cc200717f 73-77
+examples/swe/efficiency.py
+  s_b6e91874cc6835::t_27003cc200717f 1-611
+examples/swe/train_swe_rl.py
+  s_b6e91874cc6835::t_27003cc200717f 28,349-351,411
+docs/zh/customization/advantage.md
+  s_b6e91874cc6835::t_27003cc200717f 65-68
+areal/experimental/openai/proxy/workflow.py
+  s_b6e91874cc6835::t_8e32c9fcffdddb 999-1001
+tests/test_qwen_flash_next_recovery.py
+  s_b6e91874cc6835::t_27003cc200717f 4,8,10,12-14,42,45,49-51,76-83
+tests/test_efficiency_shaping.py
+  s_b6e91874cc6835::t_ef2b120c7bc07b 371-374,496-500
+  s_b6e91874cc6835::t_1fd8452ed49fff 503-508
+  s_b6e91874cc6835::t_27003cc200717f 1-370,375-495,501-502
+examples/swe/qwen38_flash_next/train_rl.py
+  s_b6e91874cc6835::t_27003cc200717f 223,233,278
+examples/swe/agent.py
+  s_b6e91874cc6835::t_27003cc200717f 12,16,20-22,127-128,136-138,145-146,152-183
+  s_b6e91874cc6835::t_4488bb56d4ec29 184
+examples/swe/arena_agent.py
+  s_b6e91874cc6835::t_42ee5263e6e1d2 1819
+  s_b6e91874cc6835::t_27003cc200717f 20,54-56,551,556,1811-1818
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.9",
+  "base_commit_sha": "dff20ea483920907a27e7ea25a6e7455537b64d9",
+  "prompts": {},
+  "sessions": {
+    "s_b6e91874cc6835": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a12f64-6fa9-7d40-99c2-67c53ed9c724",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": null
+    }
+  },
+  "trace_turns": {
+    "t_1fd8452ed49fff": 208,
+    "t_ef2b120c7bc07b": 208
+  }
+}

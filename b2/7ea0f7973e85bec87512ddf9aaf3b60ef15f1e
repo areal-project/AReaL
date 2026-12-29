@@ -1,0 +1,28 @@
+areal/api/io_struct.py
+  h_0f206e897c097a 8,55-57,76,119-120,359-360
+areal/engine/r3/preprocess.py
+  h_0f206e897c097a 66-82
+areal/engine/sglang_remote.py
+  h_0f206e897c097a 10,34-37,248-249,259-265,268,284-294,296-304,307,311-312
+areal/experimental/openai/client.py
+  h_0f206e897c097a 630-658,1528-1530,2024-2026
+areal/experimental/openai/types.py
+  h_0f206e897c097a 9,164-208,239-249,367
+areal/infra/remote_inf_engine.py
+  h_0f206e897c097a 1413-1417,1471-1475,1605-1607
+tests/test_openai_r3_interaction.py
+  h_0f206e897c097a 319-431
+tests/test_remote_inf_engine_r3.py
+  h_0f206e897c097a 155-239
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.8.1",
+  "base_commit_sha": "b27ea0f7973e85bec87512ddf9aaf3b60ef15f1e",
+  "prompts": {},
+  "humans": {
+    "h_0f206e897c097a": {
+      "author": "sitabulaixizawaluduo <ljl2020110773@gmail.com>"
+    }
+  }
+}

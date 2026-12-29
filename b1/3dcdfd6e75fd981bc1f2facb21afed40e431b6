@@ -1,0 +1,31 @@
+tests/test_data_engineering.py
+  s_54de4fd373a2a7::t_acd960aaa8c8ad 138,153-155,176-177,190,203,215-216,218-224,229,238,240,262,326,356-357,360,368,370,372-373,376,387-388,394-572,574,576,594,606,608,627,637,642
+  s_54de4fd373a2a7::t_b82681c2b39247 178
+  s_54de4fd373a2a7::t_998ab4cd7925d7 263-264
+  s_54de4fd373a2a7::t_381dc5e020d7d6 325
+  s_54de4fd373a2a7::t_8bee27d298ae6d 573
+  s_54de4fd373a2a7::t_71aebcb8174870 575
+  s_54de4fd373a2a7::t_2e8731154051a7 577-579,591-593
+  s_54de4fd373a2a7::t_d839bbb1c245c6 595-597,603-605
+  s_54de4fd373a2a7::t_783089ff2016e2 607
+  s_54de4fd373a2a7::t_0671907a1a7be1 609-611,624-626
+  s_54de4fd373a2a7::t_b76c4a73a7e73a 628-630,634-636
+  s_54de4fd373a2a7::t_d4d6d35faa8a1c 638-641
+  s_54de4fd373a2a7::t_61581682f82611 643-645
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.8.1",
+  "base_commit_sha": "b13dcdfd6e75fd981bc1f2facb21afed40e431b6",
+  "prompts": {},
+  "sessions": {
+    "s_54de4fd373a2a7": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a29d3a-9a02-70c0-96f5-c7adbf146bfb",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "sitabulaixizawaluduo <ljl2020110773@gmail.com>"
+    }
+  }
+}

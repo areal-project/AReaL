@@ -1,0 +1,16 @@
+tests/experimental/openai/test_qwen4_parser.py
+  h_0f206e897c097a 191
+tests/test_qwen_flash_next_training.py
+  h_0f206e897c097a 42
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.8.1",
+  "base_commit_sha": "abb6c8ec0b58d4c9a7344a3ea370e5c9848f5444",
+  "prompts": {},
+  "humans": {
+    "h_0f206e897c097a": {
+      "author": "sitabulaixizawaluduo <ljl2020110773@gmail.com>"
+    }
+  }
+}

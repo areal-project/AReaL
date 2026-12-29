@@ -1,0 +1,37 @@
+docs/en/customization/actor_losses.md
+  s_b6e91874cc6835::t_080baae8e11894 106-107
+  s_b6e91874cc6835::t_afcf9708c32d66 108-110
+areal/trainer/ppo/loss_functions.py
+  s_b6e91874cc6835::t_0f01795d794253 37,41,59-61,79-80,90-93
+tests/test_score_centering.py
+  s_b6e91874cc6835::t_2a2422a85ca813 10,403,428,458-475,517-519
+  s_b6e91874cc6835::t_24a107758430bc 401
+areal/trainer/ppo/loss.py
+  s_b6e91874cc6835::t_05e2f9def04e54 143-148
+  s_b6e91874cc6835::t_dcda4691c428a5 29,42,57,61-62,75,98,104-109,113-119,364-367
+  s_b6e91874cc6835::t_ee3cf001670008 110-112
+tests/test_actor_loss_plugins.py
+  s_b6e91874cc6835::t_fe355e9ad5f417 9,557-560,565-571,573-578,597-598,600-621,623-628,633-639,643-646,657-662
+  s_b6e91874cc6835::t_ee3cf001670008 561-564,629-632,640-642,647-656,663-668
+  s_b6e91874cc6835::t_49a8a229f19fb0 582-596
+  s_b6e91874cc6835::t_224cb290986597 572,599,622
+  s_b6e91874cc6835::t_e565832bf84691 669-670
+docs/zh/customization/actor_losses.md
+  s_b6e91874cc6835::t_6f6825a156dc44 81-83
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "db36a8ed769a10fc90320b5665080d8e367533d7",
+  "prompts": {},
+  "sessions": {
+    "s_b6e91874cc6835": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a12f64-6fa9-7d40-99c2-67c53ed9c724",
+        "model": "gpt-6.2-sol"
+      },
+      "human_author": "Xujie Shen <shenxujie.sxj@antgroup.com>"
+    }
+  }
+}

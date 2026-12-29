@@ -1,0 +1,24 @@
+tests/test_efficiency_shaping.py
+  s_b6e91874cc6835::t_ba9f2bda32554d 371-372,410-411,439-444,495-496
+  s_b6e91874cc6835::t_08a46ad14136ee 497-499
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.9",
+  "base_commit_sha": "fc5bbe6690dc5d304449d92ed1719dbdbdba5bed",
+  "prompts": {},
+  "sessions": {
+    "s_b6e91874cc6835": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a12f64-6fa9-7d40-99c2-67c53ed9c724",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "Xujie Shen <shenxujie.sxj@antgroup.com>"
+    }
+  },
+  "trace_turns": {
+    "t_08a46ad14136ee": 202,
+    "t_ba9f2bda32554d": 202
+  }
+}

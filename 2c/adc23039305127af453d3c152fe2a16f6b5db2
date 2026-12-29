@@ -1,0 +1,281 @@
+.agents/skills/add-algorithm/SKILL.md
+  s_407ac213a5002b::t_1358629577a163 1-20
+  s_407ac213a5002b::t_e885bc8af7ffa3 21-24
+  s_407ac213a5002b::t_802032e1ed913b 25-30
+.agents/skills/upgrade-deps/checklists/torchao.md
+  s_407ac213a5002b::t_206be0747851b2 10,12,14,22-26,35-37,54
+  s_407ac213a5002b::t_e885bc8af7ffa3 15-18,27-34,38-50,55-59
+.agents/skills/upgrade-deps/checklists/megatron-bridge.md
+  s_407ac213a5002b::t_e885bc8af7ffa3 18-23,29-34,38-46,50-59,63-68,72-78
+  s_407ac213a5002b::t_1ebb930524a6ec 3,10-11,14,16,27-28,35-37,47-49,60-62
+.agents/skills/upgrade-deps/CHECKLIST_MAINTENANCE.md
+  s_407ac213a5002b::t_e885bc8af7ffa3 5-13,15-25,29-34,36-38,49-65,69-74
+  s_407ac213a5002b::t_651a258db0bb66 1-4,14,26-28,35,39-44,47-48,66-68
+.agents/rules/api-config.md
+  s_407ac213a5002b::t_9a6426598e66fa 68-69
+  s_407ac213a5002b::t_37dafe7b910d6c 1-67
+tests/test_agent_harness.py
+  s_407ac213a5002b::t_a7dc6f14cfe9d2 5-6,9-10,53-58,65,79,81,86-95,97-100,103,178-179,199-200
+  s_407ac213a5002b::t_1922ff2742461c 45,49,74-77,180-183,186-198,227,231,233,244-255,257-259
+  s_407ac213a5002b::t_ef8331907bc400 184
+  s_407ac213a5002b::t_f3ba73dd5b735a 50-52,82-83,85
+  s_407ac213a5002b::t_77abd408933eac 1-4,7,13-20,23-37,39-44,104-122,132-133,145
+  s_407ac213a5002b::t_3e9ebbd720fe9c 8,11,21-22,148-159,177,201-205,209-211,217-221,226,234-238,242-243,260-263,277-292
+  s_407ac213a5002b::t_e885bc8af7ffa3 206-208,212-216,222-225,239-241,264-276
+  s_407ac213a5002b::t_8355d20b93a075 12,38,59-64,66-69,72-73,78,80,84,96,101-102,123-131,134-144,161-174,176
+  s_407ac213a5002b::t_ee112ca1ada4b8 70-71,175
+  s_407ac213a5002b::t_3e9e5c3686d8ad 46-48,146-147,160,185,228-230,232,256
+.agents/skills/upgrade-deps/checklists/sglang.md
+  s_407ac213a5002b::t_e885bc8af7ffa3 39-40,43-44,50-51,53-54,56-68,72-87,91-101,103-105,107-110,112-118,120-121,125-127,130-135,139-144,147-149
+  s_407ac213a5002b::t_42eba70c9f2474 6-32,35,37,41-42,48-49,52,55,69-71,88-90,102,106,111,119,122-124,128-129,145-146
+.agents/skills/commit-conventions/SKILL.md
+  s_407ac213a5002b::t_e885bc8af7ffa3 58-72,74
+  s_407ac213a5002b::t_9b52585a7e7264 73
+  s_407ac213a5002b::t_6fa9e2b41922bf 19-21
+CLAUDE.md
+  s_407ac213a5002b::t_37dafe7b910d6c 1
+.agents/rules/distributed.md
+  s_407ac213a5002b::t_c18e9169f3a506 18
+  s_407ac213a5002b::t_e81b59630c536e 19-22
+  s_407ac213a5002b::t_9a6426598e66fa 14-15,17,30-31
+  s_407ac213a5002b::t_37dafe7b910d6c 1-3,5-13,16,23-29
+  s_407ac213a5002b::t_474b5b0882ec59 4
+.agents/skills/debug-rollout/SKILL.md
+  s_407ac213a5002b::t_b1b39cbc982f0f 1-7,11,15,19,22-24,27
+  s_407ac213a5002b::t_9a6426598e66fa 8-10,12-14,16-18,20-21,25-26
+  s_407ac213a5002b::t_85af2f4291ac55 28
+.claude/hooks/check-expert-update.sh
+  s_407ac213a5002b::t_b7d0f71ebbe6c0 2-6,8,14-17,24-26,28-29,31-32
+  s_407ac213a5002b::t_7d3215dcc74037 7,9-13,18-23,27,30
+.agents/skills/add-archon-model/SKILL.md
+  s_407ac213a5002b::t_e885bc8af7ffa3 9-11,15-18,21-24,28-39,43-58,62-63,66-74
+  s_407ac213a5002b::t_9b52585a7e7264 3,6-8,12-14,19-20,25-27,40-42,59-61,64-65
+.codex/agents/algorithm-expert.toml
+  s_407ac213a5002b::t_b98af3e0e77f54 2
+.agents/skills/upgrade-deps/scripts/inspect_deps.py
+  s_407ac213a5002b::t_e885bc8af7ffa3 13-15,19-21,79-81
+  s_407ac213a5002b::t_79f2f1c0f35472 1-12,16-18,22-78,82-107
+.github/workflows/pre-commit.yml
+  s_407ac213a5002b::t_77abd408933eac 37-39
+.agents/skills/debug-distributed/SKILL.md
+  s_407ac213a5002b::t_9a6426598e66fa 16-19,21-23,25-30,37-38
+  s_407ac213a5002b::t_ee112ca1ada4b8 8-13
+  s_407ac213a5002b::t_b1b39cbc982f0f 3,6-7,14-15,20,24,31,36
+  s_407ac213a5002b::t_85af2f4291ac55 32-35
+.agents/skills/add-dataset/SKILL.md
+  s_407ac213a5002b::t_9a6426598e66fa 11,15-24
+  s_407ac213a5002b::t_54aaa19d5865dc 12-14
+  s_407ac213a5002b::t_b1b39cbc982f0f 3,6-10
+.agents/rules/testing.md
+  s_407ac213a5002b::t_9a6426598e66fa 12-13,15-20
+  s_407ac213a5002b::t_37dafe7b910d6c 1-11,14,21-23
+.agents/rules/code-style.md
+  s_407ac213a5002b::t_9a6426598e66fa 59-60,62-64
+  s_407ac213a5002b::t_e885bc8af7ffa3 52-53,61
+  s_407ac213a5002b::t_37dafe7b910d6c 1-16,18-34,37-39,49-51,54-58,65-76
+  s_407ac213a5002b::t_54aaa19d5865dc 35-36,40-48
+  s_407ac213a5002b::t_1b671c8c9250e3 17
+.agents/skills/translate-doc-zh/SKILL.md
+  s_407ac213a5002b::t_9b52585a7e7264 19
+  s_407ac213a5002b::t_e885bc8af7ffa3 26-28,42-43
+.agents/skills/upgrade-deps/checklists/mbridge.md
+  s_407ac213a5002b::t_e885bc8af7ffa3 20-23,30-31,33-38,42-49,55-57,61-66,68-70,74-79
+  s_407ac213a5002b::t_1ebb930524a6ec 11-12,15,17,19,27-29,32,39-41,50-54,58-60,67
+.agents/skills/upgrade-deps/checklists/transformers.md
+  s_407ac213a5002b::t_e885bc8af7ffa3 30-33,39-48,52-61,67-74,82-83,85-91,96-100,106-112
+  s_407ac213a5002b::t_62886ddee04176 6-22,25,27,29,37-38,49-51,62-66,75-81,84,92-95,104-105
+.agents/references/fsdp.md
+  s_407ac213a5002b::t_5ccefb85f2e42c 1-2,5-6,10,13-14,17
+  s_407ac213a5002b::t_ee112ca1ada4b8 3-4,7-9,11-12,15-16,18-20
+.claude/agents/algorithm-expert.md
+  s_407ac213a5002b::t_7d3215dcc74037 3,12-13
+.agents/skills/add-unit-tests/SKILL.md
+  s_407ac213a5002b::t_b1b39cbc982f0f 3,6-7,18-19
+  s_407ac213a5002b::t_9a6426598e66fa 8-17
+.agents/skills/debug-training/SKILL.md
+  s_407ac213a5002b::t_85af2f4291ac55 25
+  s_407ac213a5002b::t_1358629577a163 1-24
+.claude/settings.json
+  s_407ac213a5002b::t_b7d0f71ebbe6c0 9
+docs/zh/reference/ai_assisted_dev.md
+  s_407ac213a5002b::t_77e33c83776b70 3,6,28,61,65
+  s_407ac213a5002b::t_f3ba73dd5b735a 73,75,77-78,82,84-85,88-89,96,98,100-104
+  s_407ac213a5002b::t_1358629577a163 15-17
+  s_407ac213a5002b::t_5c57e1c5b78ebb 67,79
+  s_407ac213a5002b::t_9a6426598e66fa 8-10,12-14,18-23,25-26,30-35,37-38,63-64,66
+  s_407ac213a5002b::t_ee112ca1ada4b8 4,40,42-44,46-47,49,51-56,58-59,70-71,80,92-94
+  s_407ac213a5002b::t_54aaa19d5865dc 68-69
+.agents/skills/verify-change/SKILL.md
+  s_407ac213a5002b::t_b1b39cbc982f0f 2-3,6-11,22-24,28-29
+  s_407ac213a5002b::t_9a6426598e66fa 12-17,25-27,30-32
+  s_407ac213a5002b::t_e885bc8af7ffa3 18,20-21
+  s_407ac213a5002b::t_cf52c3372dbd4f 19
+.agents/skills/create-pr/SKILL.md
+  s_407ac213a5002b::t_e885bc8af7ffa3 26-29,39-41
+  s_407ac213a5002b::t_b7d0f71ebbe6c0 30
+  s_407ac213a5002b::t_9a6426598e66fa 11-17,22-25,35-38
+  s_407ac213a5002b::t_6fa9e2b41922bf 6-10
+  s_407ac213a5002b::t_f3ba73dd5b735a 31-34
+  s_407ac213a5002b::t_1358629577a163 3,18-21
+.agents/experts/algorithm-expert.md
+  s_407ac213a5002b::t_b98af3e0e77f54 1-3,6,10
+  s_407ac213a5002b::t_ee112ca1ada4b8 22-26
+  s_407ac213a5002b::t_9a6426598e66fa 4-5,7-9,11-21,27-32
+.agents/skills/review-pr/SKILL.md
+  s_407ac213a5002b::t_cf52c3372dbd4f 28-29,60,79,106-110
+  s_407ac213a5002b::t_5c57e1c5b78ebb 41
+  s_407ac213a5002b::t_7d3215dcc74037 3,65
+  s_407ac213a5002b::t_9b52585a7e7264 35,39-40
+  s_407ac213a5002b::t_e885bc8af7ffa3 16-17,36-38,61-63
+  s_407ac213a5002b::t_54aaa19d5865dc 102-103
+  s_407ac213a5002b::t_ee112ca1ada4b8 9-10,67-70,72-75
+.agents/skills/upgrade-deps/SKILL.md
+  s_407ac213a5002b::t_651a258db0bb66 3,6,8,11,13,15,18-19,29,34,38-41,61-63,73,89-93
+  s_407ac213a5002b::t_5c57e1c5b78ebb 22
+  s_407ac213a5002b::t_e885bc8af7ffa3 9-10,30-33,35-37,42-60,64-72,74-88,94-97
+  s_407ac213a5002b::t_54aaa19d5865dc 23-28
+tests/agent_clients.py
+  s_407ac213a5002b::t_330357eca7db28 8,38-40,42-49
+  s_407ac213a5002b::t_f3ba73dd5b735a 30-32,84-88,102-104,110-112,114-116
+  s_407ac213a5002b::t_ee112ca1ada4b8 62-78,81,117-118
+  s_407ac213a5002b::t_e810aca659034c 1-7,9-27,33-36,50-52,60-61,79-80,82-83,89-101,105-109,113,119-125
+  s_407ac213a5002b::t_8d24540e346db7 28-29,37,41,53-59
+AGENTS.md
+  s_407ac213a5002b::t_85af2f4291ac55 13,26-27
+  s_407ac213a5002b::t_6c58980eed39ec 65-66
+  s_407ac213a5002b::t_7d3215dcc74037 62,83-84,94
+  s_407ac213a5002b::t_474b5b0882ec59 54,58
+  s_407ac213a5002b::t_9a6426598e66fa 4-5,12,19-20,46-49,59
+  s_407ac213a5002b::t_ee112ca1ada4b8 64,68-82,85-87,89-93,95-96
+  s_407ac213a5002b::t_37dafe7b910d6c 1-3,6-11,14-18,21-25,28-32,43-45,55-57,60-61,63,67,88
+  s_407ac213a5002b::t_ef8331907bc400 33,35-36,38-42,50-53
+  s_407ac213a5002b::t_5f457c8d56dd1e 34,37
+.agents/skills/review-pr/references/review-pr-domains-and-signals.md
+  s_407ac213a5002b::t_e885bc8af7ffa3 23-33,39-41,49-52,54,58-59,61,65-69,74-78,83-85,87-89,93-95,97,101-106,112,120-121,128,143
+  s_407ac213a5002b::t_7d3215dcc74037 233
+  s_407ac213a5002b::t_cf52c3372dbd4f 3-6,53,60,70,79,86,96
+  s_407ac213a5002b::t_ee112ca1ada4b8 118-119,122
+.agents/skills/upgrade-deps/checklists/_TEMPLATE.md
+  s_407ac213a5002b::t_651a258db0bb66 1-4,6-7,9,21
+  s_407ac213a5002b::t_e885bc8af7ffa3 11-12,16-17,23-25,29-30
+.agents/references/archon.md
+  s_407ac213a5002b::t_5ccefb85f2e42c 1-6,10-17,21
+  s_407ac213a5002b::t_ee112ca1ada4b8 7-9,18-20
+.agents/skills/upgrade-deps/checklists/peft.md
+  s_407ac213a5002b::t_e885bc8af7ffa3 17-20,26-35,41-48,52-55,57-63,68-70
+  s_407ac213a5002b::t_206be0747851b2 6-10,13,15,24-25,36-40,49-51,56,67
+.agents/skills/review-pr/references/review-pr-templates.md
+  s_407ac213a5002b::t_cf52c3372dbd4f 23,47-48,70,123,163,195-196,206,209-210,299,322-323
+  s_407ac213a5002b::t_7d3215dcc74037 174-177
+  s_407ac213a5002b::t_e885bc8af7ffa3 3-4,12-13
+.agents/references/local-review.md
+  s_407ac213a5002b::t_5ccefb85f2e42c 1-2,6-7,16
+  s_407ac213a5002b::t_ee112ca1ada4b8 3-5,8-15,17-19
+.agents/skills/upgrade-deps/checklists/megatron-core.md
+  s_407ac213a5002b::t_e885bc8af7ffa3 38-43,49-52,54-61,65-73,77-81,83-85,90-96,98-102,106-107,109-116,120-129,133-146
+  s_407ac213a5002b::t_62886ddee04176 29-31,34,36,47-48,53,62-64,74-76,82,86-89,97,103-105,108,117-119
+.claude/commands/gen-commit-msg.md
+  s_407ac213a5002b::t_37dafe7b910d6c 3-4
+  s_407ac213a5002b::t_9a6426598e66fa 7-10
+.agents/skills/v2-development/SKILL.md
+  s_407ac213a5002b::t_1358629577a163 1-12,16-29
+  s_407ac213a5002b::t_54aaa19d5865dc 14-15
+  s_407ac213a5002b::t_1aaa513a1d03c0 13
+.agents/skills/debug-oom/SKILL.md
+  s_407ac213a5002b::t_1358629577a163 2-3,6-14,21-22
+  s_407ac213a5002b::t_e885bc8af7ffa3 23-26
+  s_407ac213a5002b::t_028967cf1a9765 15-20
+.agents/skills/upgrade-deps/checklists/vllm.md
+  s_407ac213a5002b::t_206be0747851b2 17-21,24,26,35-37,41,45,48,52-54,57-59,74-78,81,87
+  s_407ac213a5002b::t_e885bc8af7ffa3 28-31,38-40,42-44,46-47,49-51,55-56,60-73,79-80,82-86,88-93,97-106
+docs/en/reference/ai_assisted_dev.md
+  s_407ac213a5002b::t_9a6426598e66fa 3-4,9-16,20-29,33-45,76-80
+  s_407ac213a5002b::t_54aaa19d5865dc 82-83,94-97
+  s_407ac213a5002b::t_f3ba73dd5b735a 87-93,98-103,106-107,117,119-121,123-127
+  s_407ac213a5002b::t_77e33c83776b70 1-2,6-8,30-32,73-75
+  s_407ac213a5002b::t_ee112ca1ada4b8 5,46-72,84-86,110-115
+  s_407ac213a5002b::t_1358629577a163 17-19
+  s_407ac213a5002b::t_5c57e1c5b78ebb 81
+.opencode/agents/algorithm-expert.md
+  s_407ac213a5002b::t_7d3215dcc74037 2,10-11
+.codex/config.toml
+  s_407ac213a5002b::t_7d3215dcc74037 2
+.agents/references/launcher.md
+  s_407ac213a5002b::t_ee112ca1ada4b8 3-5,8-22
+  s_407ac213a5002b::t_5ccefb85f2e42c 1-2,6-7
+.agents/skills/modify-config/SKILL.md
+  s_407ac213a5002b::t_1358629577a163 1-21
+  s_407ac213a5002b::t_474b5b0882ec59 22-23
+.agents/references/training-backends.md
+  s_407ac213a5002b::t_ee112ca1ada4b8 5-6,8-12,16-17,21-22
+  s_407ac213a5002b::t_5ccefb85f2e42c 1-4,7,13-15,18-20,23-29
+.agents/skills/add-reward/SKILL.md
+  s_407ac213a5002b::t_9a6426598e66fa 12-14,16-17,19-20
+  s_407ac213a5002b::t_b1b39cbc982f0f 3,6-11,15,18,21-23
+.agents/references/megatron.md
+  s_407ac213a5002b::t_ee112ca1ada4b8 7-10,12-14,16-22
+  s_407ac213a5002b::t_7d3215dcc74037 6
+  s_407ac213a5002b::t_5ccefb85f2e42c 1-5,11,15
+.agents/skills/add-workflow/SKILL.md
+  s_407ac213a5002b::t_9a6426598e66fa 9-12,15-16,19-26,28-29,32-33
+  s_407ac213a5002b::t_b1b39cbc982f0f 3,6-8,13-14,17-18,27,30-31
+.claude/rules
+  s_407ac213a5002b::t_f8a2d458dcb648 1
+.claude/skills
+  s_407ac213a5002b::t_7cc98c7550e886 1
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.8.2",
+  "base_commit_sha": "2cadc23039305127af453d3c152fe2a16f6b5db2",
+  "prompts": {},
+  "sessions": {
+    "s_407ac213a5002b": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2a39c-69d0-7e71-8a5f-5c5b2fe47ffa",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "Xujie Shen <shenxujie.sxj@antgroup.com>"
+    }
+  },
+  "trace_turns": {
+    "t_00c5e03b0f3368": 21,
+    "t_1358629577a163": 2,
+    "t_1922ff2742461c": 20,
+    "t_1ebb930524a6ec": 16,
+    "t_206be0747851b2": 16,
+    "t_330357eca7db28": 8,
+    "t_37dafe7b910d6c": 2,
+    "t_3e9ebbd720fe9c": 16,
+    "t_42eba70c9f2474": 16,
+    "t_474b5b0882ec59": 20,
+    "t_54aaa19d5865dc": 16,
+    "t_5c57e1c5b78ebb": 16,
+    "t_5ccefb85f2e42c": 13,
+    "t_62886ddee04176": 16,
+    "t_651a258db0bb66": 16,
+    "t_6c58980eed39ec": 17,
+    "t_6fa9e2b41922bf": 2,
+    "t_77abd408933eac": 2,
+    "t_77e33c83776b70": 2,
+    "t_79f2f1c0f35472": 16,
+    "t_7d3215dcc74037": 13,
+    "t_8355d20b93a075": 13,
+    "t_85af2f4291ac55": 7,
+    "t_9a6426598e66fa": 2,
+    "t_9b52585a7e7264": 16,
+    "t_a7dc6f14cfe9d2": 8,
+    "t_b1b39cbc982f0f": 2,
+    "t_b7d0f71ebbe6c0": 8,
+    "t_b98af3e0e77f54": 2,
+    "t_c18e9169f3a506": 11,
+    "t_cf52c3372dbd4f": 16,
+    "t_e810aca659034c": 8,
+    "t_e81b59630c536e": 11,
+    "t_e885bc8af7ffa3": 16,
+    "t_ee112ca1ada4b8": 13,
+    "t_ef8331907bc400": 20,
+    "t_f3ba73dd5b735a": 8
+  }
+}

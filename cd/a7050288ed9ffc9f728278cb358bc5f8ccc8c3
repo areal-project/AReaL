@@ -1,0 +1,22 @@
+areal/engine/megatron_engine.py
+  h_0f206e897c097a 161,3832-3835
+areal/models/mcore/mcore_bridge_checkpoint.py
+  h_0f206e897c097a 7-8,38-117,174
+areal/utils/saver.py
+  h_0f206e897c097a 78-79,84-85,94-95,98,101-102,118-120,190-202,211
+tests/test_qwen4_hf_weights_root.py
+  h_0f206e897c097a 1-392
+tests/test_saver.py
+  h_0f206e897c097a 221-264
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.8.1",
+  "base_commit_sha": "cda7050288ed9ffc9f728278cb358bc5f8ccc8c3",
+  "prompts": {},
+  "humans": {
+    "h_0f206e897c097a": {
+      "author": "sitabulaixizawaluduo <ljl2020110773@gmail.com>"
+    }
+  }
+}

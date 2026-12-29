@@ -1,0 +1,55 @@
+examples/arena/tests/test_stream_training_metrics.py
+  s_c5c6f277b42edb::t_98e68aaf8ef653 5,14,17-18,35-41,47-49,67-80,101-141,162-163,175-176,199-201,217-218
+  s_c5c6f277b42edb::t_e60a0bb91b8c1d 12-13
+  s_c5c6f277b42edb::t_0aac9473e46b46 3,81-100
+tests/test_rollout_controller.py
+  s_c5c6f277b42edb::t_e60a0bb91b8c1d 1619,1632
+  s_c5c6f277b42edb::t_98e68aaf8ef653 1617-1618,1620-1622,1633-1638
+areal/infra/workflow_executor.py
+  s_c5c6f277b42edb::t_0aac9473e46b46 1076,1496
+  s_c5c6f277b42edb::t_e60a0bb91b8c1d 1368-1371,1376,1383-1384,1470-1471
+  s_c5c6f277b42edb::t_e115563e1f7ca6 1199-1203
+areal/utils/rollout_metrics.py
+  s_c5c6f277b42edb::t_e60a0bb91b8c1d 91-99
+examples/arena/arena_agent.py
+  s_c5c6f277b42edb::t_0aac9473e46b46 558
+  s_c5c6f277b42edb::t_e60a0bb91b8c1d 42,559
+examples/arena/arena_stream.py
+  s_c5c6f277b42edb::t_e60a0bb91b8c1d 14-18,79-129,143,157
+  s_c5c6f277b42edb::t_a39aaaf41040e9 7,9,12-13,130-142,144-156
+examples/arena/README.md
+  s_c5c6f277b42edb::t_0aac9473e46b46 41-42
+areal/trainer/ppo/actor.py
+  s_c5c6f277b42edb::t_e0f4f0e0e84100 58,500-504
+areal/utils/data.py
+  s_c5c6f277b42edb::t_aaacc8211c6e51 9,472
+examples/arena/tests/test_arena_harness_priority.py
+  s_c5c6f277b42edb::t_9a901e43d62b48 160
+examples/swe/filter_function.py
+  s_c5c6f277b42edb::t_1c7da72aaa0e6e 138-140
+tests/test_filter_function.py
+  s_c5c6f277b42edb::t_f3536bf6c7e356 182,186-187
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.8.1",
+  "base_commit_sha": "a4d49fa533ef75e909a30aeb98a2e98e6dc813a2",
+  "prompts": {},
+  "sessions": {
+    "s_c5c6f277b42edb": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2a219-603d-79f3-aa0b-3912543a2c68",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "sitabulaixizawaluduo <ljl2020110773@gmail.com>"
+    }
+  },
+  "trace_turns": {
+    "t_0aac9473e46b46": 11,
+    "t_8ce89175c25d6a": 11,
+    "t_98e68aaf8ef653": 11,
+    "t_e115563e1f7ca6": 11,
+    "t_e60a0bb91b8c1d": 11
+  }
+}
