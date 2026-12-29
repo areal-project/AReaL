@@ -273,9 +273,11 @@ class AwexVLLMColocateDriver:
             "device_backend": device_util.get_device_type(),
         }
         if self._engine_rank == 0:
-            self._client.put_object("infer_conf", self._infer_conf)
             self._client.put_object("num_infer_engines", self._num_engines)
             self._client.put_object("infer_params_meta", self._parameters_meta)
+            # Last: the writer waits for it first, so a failure above can still be
+            # reported under this key.
+            self._client.put_object("infer_conf", self._infer_conf)
         logger.info(
             "AWEX vLLM published infer_conf: infer_world_size=%d, num_engines=%d, "
             "params=%d",
@@ -352,13 +354,19 @@ class AwexVLLMColocateDriver:
 
         The Megatron writer waits on ``weights_update_finished_*`` and raises on
         ``{"ok": False}``; without it a failed reader costs the whole AWEX
-        timeout before anything surfaces.
+        timeout before anything surfaces. If startup fails, engine 0 reports the
+        error under ``infer_conf`` instead.
         """
         from awex.util.common import get_ip_address
 
-        if version is None:
-            version = self._next_version()
         error = f"{type(exc).__name__}: {exc}"
+        if version is None:
+            if self._engine_rank == 0:
+                # Startup failed. The writer needs infer_conf before it can
+                # publish a version, so report the error there.
+                self._client.put_object("infer_conf", {"ok": False, "error": error})
+                return
+            version = self._next_version()
         ip_address = get_ip_address()
         for local_rank in range(self._instance_world_size):
             gpu = resolve_physical_gpu_id(local_rank)

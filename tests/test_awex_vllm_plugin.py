@@ -211,6 +211,7 @@ def test_a_failed_reader_rejects_the_update_on_every_gpu(monkeypatch):
 
     driver = object.__new__(vllm_plugin.AwexVLLMColocateDriver)
     driver._client = _Client()
+    driver._engine_rank = 1
     driver._instance_world_size = 2
     driver._next_version = lambda: 3
 

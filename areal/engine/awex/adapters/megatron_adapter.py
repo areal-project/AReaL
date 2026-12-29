@@ -323,6 +323,10 @@ class AwexMegatronAdapter(AwexTrainingAdapter):
             "infer_conf", timeout=self._legacy_timeout_s
         )
         logger.info("Got infer_conf from MetaServer: %s", infer_conf)
+        if not infer_conf.get("ok", True):
+            raise RuntimeError(
+                f"Inference side failed to set up AWEX colocation: {infer_conf['error']}"
+            )
         self.configure_model_converter(infer_conf)
         assert self._parameters_meta is not None
         assert self._rank_info is not None
