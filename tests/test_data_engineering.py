@@ -944,3 +944,538 @@ def test_multi_sink_hf_arrow_swe_sft_and_harbor_extra_dirs(tmp_path):
     ).to_list()
     assert rows_a == [{"input_ids": [10, 20, 30], "loss_mask": [0, 0, 1]}]
     assert rows_b == [{"input_ids": [10, 20, 30], "loss_mask": [0, 1, 1]}]
+
+
+def test_ingest_table_glob_shards_and_harbor_trials_atif(tmp_path):
+    """Sharded table globs and harbor_trials ATIF v1/v2 ingest preserve clean contracts."""
+    shards = tmp_path / "shards"
+    shards.mkdir()
+    (shards / "part_02.jsonl").write_text('{"task_id":"b","val":2}\n')
+    (shards / "part_01.jsonl").write_text('{"task_id":"a","val":1}\n')
+    cfg_glob = DataPipelineConfig.from_dict(
+        {
+            "steps": [
+                {
+                    "id": "src",
+                    "name": "ingest",
+                    "params": {
+                        "path": "shards/*.jsonl",
+                        "source_path_field": "source_shard",
+                    },
+                },
+                {"id": "out", "name": "export", "params": {"format": "jsonl"}},
+            ]
+        },
+        base_dir=tmp_path,
+    )
+    res_glob = Pipeline(cfg_glob).run(tmp_path / "run_glob")
+    assert load_snapshot(res_glob.root).rows() == [
+        {"task_id": "a", "val": 1, "source_shard": "shards/part_01.jsonl"},
+        {"task_id": "b", "val": 2, "source_shard": "shards/part_02.jsonl"},
+    ]
+
+    # Harbor Job directory with a job-level aggregate result.json plus 3 trials.
+    job_dir = tmp_path / "harbor_job"
+    job_dir.mkdir()
+    (job_dir / "result.json").write_text(
+        json.dumps({"job_name": "tb_run_1", "n_total_trials": 3, "stats": {}})
+    )
+
+    t_pass = job_dir / "task_a__pass"
+    (t_pass / "agent").mkdir(parents=True)
+    (t_pass / "result.json").write_text(
+        json.dumps(
+            {
+                "trial_name": "task_a__pass",
+                "task_name": "task_a",
+                "agent_info": {
+                    "name": "areal-harness",
+                    "version": "0.2.0",
+                    "model_info": {"name": "frontier-model"},
+                },
+                "verifier_result": {"rewards": {"reward": 1.0}},
+            }
+        )
+    )
+    (t_pass / "agent" / "trajectory.json").write_text(
+        json.dumps(
+            {
+                "schema_version": "ATIF-v2.0",
+                "session_id": "sess-pass",
+                "tools": [{"type": "function", "function": {"name": "bash"}}],
+                "steps": [
+                    {"source": "user", "message": "Fix bug"},
+                    {
+                        "source": "agent",
+                        "message": "Checking files",
+                        "reasoning": {
+                            "type": "encrypted_reasoning",
+                            "encrypted_content": "cipher",
+                        },
+                        "tool_calls": [
+                            {
+                                "tool_call_id": "c1",
+                                "function_name": "bash",
+                                "arguments": {"cmd": "ls"},
+                            }
+                        ],
+                        "observation": {
+                            "results": [{"source_call_id": "c1", "content": "ok.py"}]
+                        },
+                    },
+                    {"source": "agent", "message": "Done"},
+                ],
+                "final_metrics": {
+                    "total_tokens": {"prompt": 120, "completion": 45, "cached": 20},
+                    "cost_usd": 0.01,
+                },
+            }
+        )
+    )
+
+    t_zero = job_dir / "task_a__zero"
+    (t_zero / "agent").mkdir(parents=True)
+    (t_zero / "result.json").write_text(
+        json.dumps(
+            {
+                "trial_name": "task_a__zero",
+                "task_name": "task_a",
+                "verifier_result": {"rewards": {"reward": 0.0}},
+            }
+        )
+    )
+    (t_zero / "agent" / "trajectory.json").write_text(
+        json.dumps(
+            {
+                "schema_version": "ATIF-v1.6",
+                "session_id": "sess-zero",
+                "steps": [
+                    {"role": "user", "content": "Fix bug"},
+                    {"role": "assistant", "content": "Wrong answer"},
+                ],
+            }
+        )
+    )
+
+    t_timeout = job_dir / "task_b__timeout"
+    (t_timeout / "agent").mkdir(parents=True)
+    (t_timeout / "result.json").write_text(
+        json.dumps(
+            {
+                "trial_name": "task_b__timeout",
+                "task_name": "task_b",
+                "exception_info": "AgentTimeoutError: exceeded 600s",
+                "verifier_result": {"rewards": {"reward": 0.0}},
+            }
+        )
+    )
+    (t_timeout / "agent" / "trajectory.atif.jsonl").write_text(
+        json.dumps(
+            {"type": "header", "schema_version": "ATIF-v2.0", "session_id": "s3"}
+        )
+        + "\n"
+        + json.dumps({"source": "user", "message": "Solve task_b"})
+        + "\n"
+    )
+
+    cfg_trials = DataPipelineConfig.from_dict(
+        {
+            "steps": [
+                {
+                    "id": "trials",
+                    "name": "ingest",
+                    "params": {
+                        "path": "harbor_job",
+                        "format": "harbor_trials",
+                        "source_path_field": "trial_dir",
+                    },
+                },
+                {"id": "out", "name": "export", "params": {"format": "jsonl"}},
+            ]
+        },
+        base_dir=tmp_path,
+    )
+    res_trials = Pipeline(cfg_trials).run(tmp_path / "run_trials")
+    rows = {r["task_id"]: r for r in load_snapshot(res_trials.root).rows()}
+    assert set(rows) == {"task_a__pass", "task_a__zero", "task_b__timeout"}
+
+    pass_row = rows["task_a__pass"]
+    assert pass_row["source_task_id"] == "task_a"
+    assert pass_row["reward"] == 1.0
+    assert pass_row["passed"] is True
+    assert pass_row["failure_class"] == "none"
+    assert pass_row["agent_name"] == "areal-harness"
+    assert pass_row["model"] == "frontier-model"
+    assert pass_row["usage"] == {
+        "prompt_tokens": 120,
+        "completion_tokens": 45,
+        "cached_tokens": 20,
+        "cost_usd": 0.01,
+    }
+    assert "token_ids" not in pass_row
+    assert [m["role"] for m in pass_row["messages"]] == [
+        "user",
+        "assistant",
+        "tool",
+        "assistant",
+    ]
+    assert pass_row["messages"][2]["tool_call_id"] == "c1"
+    assert "reasoning_content" not in pass_row["messages"][1]
+
+    # Valid zero reward is distinct from execution failure/timeout.
+    zero_row = rows["task_a__zero"]
+    assert zero_row["reward"] == 0.0
+    assert zero_row["passed"] is False
+    assert zero_row["failure_class"] == "none"
+
+    timeout_row = rows["task_b__timeout"]
+    assert timeout_row["reward"] is None
+    assert timeout_row["passed"] is False
+    assert timeout_row["failure_class"] == "timeout"
+
+
+def test_foreign_key_n_to_1_join_and_join_operator(tmp_path):
+    """JoinConfig.on and JoinOperator support N-to-1 foreign-key joins and fail-closed conflicts."""
+    (tmp_path / "tasks.jsonl").write_text(
+        '{"task_id":"task_a","instruction":"Solve A","tag":"from_task"}\n'
+        '{"task_id":"task_b","instruction":"Solve B","tag":"from_task"}\n'
+    )
+    (tmp_path / "trials.jsonl").write_text(
+        '{"task_id":"tr_1","source_task_id":"task_a","reward":1.0,"tag":"from_trial"}\n'
+        '{"task_id":"tr_2","source_task_id":"task_a","reward":0.0,"tag":"from_trial"}\n'
+        '{"task_id":"tr_3","source_task_id":"task_missing","reward":1.0,"tag":"from_trial"}\n'
+    )
+
+    def _run_join(strategy: str, *, on_conflict: str = "anchor", prefixes=None):
+        cfg = DataPipelineConfig.from_dict(
+            {
+                "steps": [
+                    {
+                        "id": "tasks",
+                        "name": "ingest",
+                        "params": {"path": "tasks.jsonl"},
+                    },
+                    {
+                        "id": "trials",
+                        "name": "ingest",
+                        "params": {"path": "trials.jsonl"},
+                    },
+                    {
+                        "id": "joined",
+                        "name": "join",
+                        "inputs": {"trials": "trials", "tasks": "tasks"},
+                        "params": {
+                            "join": {
+                                "strategy": strategy,
+                                "anchor": "trials",
+                                "on": {"trials": "source_task_id", "tasks": "task_id"},
+                            },
+                            "fields": {
+                                "trials": ["source_task_id", "reward", "tag"],
+                                "tasks": ["instruction", "tag"],
+                            },
+                            "prefixes": prefixes,
+                            "on_conflict": on_conflict,
+                        },
+                    },
+                    {"id": "out", "name": "export", "params": {"format": "jsonl"}},
+                ]
+            },
+            base_dir=tmp_path,
+        )
+        return Pipeline(cfg).run(
+            tmp_path / f"run_join_{strategy}_{on_conflict}_{bool(prefixes)}"
+        )
+
+    res_inner = _run_join("inner")
+    inner_rows = load_snapshot(res_inner.root).rows()
+    assert [r["task_id"] for r in inner_rows] == ["tr_1", "tr_2"]
+    assert inner_rows[0]["instruction"] == "Solve A"
+    assert inner_rows[0]["tag"] == "from_trial"
+
+    res_left = _run_join("left", on_conflict="error", prefixes={"tasks": "task_"})
+    left_rows = {r["task_id"]: r for r in load_snapshot(res_left.root).rows()}
+    assert set(left_rows) == {"tr_1", "tr_2", "tr_3"}
+    assert left_rows["tr_1"]["task_tag"] == "from_task"
+    assert left_rows["tr_1"]["tag"] == "from_trial"
+    assert "task_instruction" not in left_rows["tr_3"]
+
+    with pytest.raises(ValueError, match="Field collision"):
+        _run_join("inner", on_conflict="error")
+
+    with pytest.raises(ValueError, match="Missing gated join key"):
+        _run_join("gate")
+
+    # Many-to-many lookup keys fail closed.
+    (tmp_path / "dup_tasks.jsonl").write_text(
+        '{"task_id":"d1","ref":"task_a","instruction":"A1"}\n'
+        '{"task_id":"d2","ref":"task_a","instruction":"A2"}\n'
+    )
+    cfg_m2m = DataPipelineConfig.from_dict(
+        {
+            "steps": [
+                {
+                    "id": "tasks",
+                    "name": "ingest",
+                    "params": {"path": "dup_tasks.jsonl"},
+                },
+                {"id": "trials", "name": "ingest", "params": {"path": "trials.jsonl"}},
+                {
+                    "id": "joined",
+                    "name": "join",
+                    "inputs": {"trials": "trials", "tasks": "tasks"},
+                    "params": {
+                        "join": {
+                            "strategy": "inner",
+                            "anchor": "trials",
+                            "on": {"trials": "source_task_id", "tasks": "ref"},
+                        }
+                    },
+                },
+                {"id": "out", "name": "export", "params": {"format": "jsonl"}},
+            ]
+        },
+        base_dir=tmp_path,
+    )
+    with pytest.raises(ValueError, match="many-to-many"):
+        Pipeline(cfg_m2m).run(tmp_path / "run_m2m")
+
+
+class _TinySFTChatTokenizer:
+    """Deterministic offline tokenizer covering both native generation-tag and ChatML fallback paths."""
+
+    def __init__(self, *, native_generation: bool, name_or_path: str):
+        self.name_or_path = name_or_path
+        self.vocab_size = 128
+        self.special_tokens_map = {"eos_token": "<|im_end|>"}
+        self.init_kwargs = {"native_generation": native_generation}
+        self._native = native_generation
+        self.chat_template = (
+            "<|im_start|>{% generation %}{% endgeneration %}<|im_end|>"
+            if native_generation
+            else "last_query_index <|im_start|> <|im_end|>"
+        )
+
+    def get_vocab(self) -> dict[str, int]:
+        return {chr(i): i for i in range(32, 127)}
+
+    def _render(
+        self, messages: list[dict], *, add_generation_prompt: bool = False
+    ) -> tuple[str, list[int]]:
+        parts: list[str] = []
+        mask: list[int] = []
+        last_idx = len(messages) - 1
+        for idx, msg in enumerate(messages):
+            role = msg["role"]
+            content = msg.get("content") or ""
+            if role == "assistant":
+                header = "<|im_start|>assistant\n"
+                prefix = (
+                    "<think>\n\n</think>\n\n"
+                    if (not self._native and idx == last_idx)
+                    else ""
+                )
+                body = f"{prefix}{content}<|im_end|>\n"
+                parts.append(header + body)
+                mask.extend([0] * len(header) + [1] * len(body))
+            else:
+                chunk = f"<|im_start|>{role}\n{content}<|im_end|>\n"
+                parts.append(chunk)
+                mask.extend([0] * len(chunk))
+        if add_generation_prompt:
+            prompt_hdr = "<|im_start|>assistant\n"
+            parts.append(prompt_hdr)
+            mask.extend([0] * len(prompt_hdr))
+        return "".join(parts), mask
+
+    def apply_chat_template(
+        self,
+        messages: list[dict],
+        *,
+        tokenize: bool = False,
+        add_generation_prompt: bool = False,
+        return_dict: bool = False,
+        return_assistant_tokens_mask: bool = False,
+        **kwargs,
+    ):
+        text, mask = self._render(messages, add_generation_prompt=add_generation_prompt)
+        if not tokenize:
+            return text
+        assert return_dict and return_assistant_tokens_mask
+        return {"input_ids": [ord(ch) for ch in text], "assistant_masks": mask}
+
+    def __call__(
+        self,
+        text: str,
+        *,
+        add_special_tokens: bool = False,
+        return_offsets_mapping: bool = True,
+    ) -> dict:
+        assert add_special_tokens is False and return_offsets_mapping is True
+        return {
+            "input_ids": [ord(ch) for ch in text],
+            "offset_mapping": [(idx, idx + 1) for idx in range(len(text))],
+        }
+
+
+def test_pack_sft_compaction_thinking_mask_and_hf_arrow_export(tmp_path, monkeypatch):
+    """pack_sft splits compactions, strips encrypted/plain thinking, builds A/B masks, and caches."""
+    from transformers import AutoTokenizer
+
+    from areal.dataset import get_custom_dataset
+    from areal.v2.data_engineering.operators import pack_sft as pack_sft_mod
+
+    tok_native = f"mock/native-{tmp_path.name}"
+    tok_fallback = f"mock/fallback-{tmp_path.name}"
+    tokenizers = {
+        tok_native: _TinySFTChatTokenizer(
+            native_generation=True, name_or_path=tok_native
+        ),
+        tok_fallback: _TinySFTChatTokenizer(
+            native_generation=False, name_or_path=tok_fallback
+        ),
+    }
+    monkeypatch.setattr(
+        AutoTokenizer,
+        "from_pretrained",
+        staticmethod(lambda path, **kwargs: tokenizers[path]),
+    )
+    pack_sft_mod._TOKENIZER_CACHE.clear()
+
+    # Record 1: 3 assistant turns split across a compaction marker (turns 0,1 in seg0; turn 2 in seg1).
+    # Record 2: overlength record dropped by max_length.
+    rows_in = [
+        {
+            "task_id": "traj_1",
+            "supervised_turns": {"A": [0, 2], "B": [0, 1, 2]},
+            "steps": [
+                {"source": "user", "message": "Q1"},
+                {
+                    "source": "agent",
+                    "message": "<think>secret_thought</think>Ans0",
+                    "reasoning": {
+                        "type": "encrypted_reasoning",
+                        "encrypted_content": "ENCRYPTED_BLOB",
+                    },
+                },
+                {"source": "user", "message": "Followup"},
+                {"source": "agent", "message": "Ans1"},
+                {"type": "compaction", "summary": "Compacted summary"},
+                {"source": "agent", "message": "Ans2"},
+            ],
+        },
+        {
+            "task_id": "traj_long",
+            "supervised_turns": {"A": [0], "B": [0]},
+            "steps": [
+                {"source": "user", "message": "X" * 300},
+                {"source": "agent", "message": "Y" * 300},
+            ],
+        },
+    ]
+    (tmp_path / "trajs.jsonl").write_text(
+        "\n".join(json.dumps(r) for r in rows_in) + "\n"
+    )
+
+    def _build_cfg(tok_id: str) -> DataPipelineConfig:
+        return DataPipelineConfig.from_dict(
+            {
+                "store": {"root": "shared_store"},
+                "steps": [
+                    {"id": "src", "name": "ingest", "params": {"path": "trajs.jsonl"}},
+                    {
+                        "id": "pack_a",
+                        "name": "pack_sft",
+                        "inputs": {"data": "src"},
+                        "params": {
+                            "tokenizer_path": tok_id,
+                            "steps_field": "steps",
+                            "supervised_turns_field": "supervised_turns.A",
+                            "strip_thinking": True,
+                            "split_compaction": True,
+                            "max_length": 256,
+                        },
+                    },
+                    {
+                        "id": "pack_b",
+                        "name": "pack_sft",
+                        "inputs": {"data": "src"},
+                        "params": {
+                            "tokenizer_path": tok_id,
+                            "steps_field": "steps",
+                            "supervised_turns_field": "supervised_turns.B",
+                            "strip_thinking": True,
+                            "split_compaction": True,
+                            "max_length": 256,
+                        },
+                    },
+                    {
+                        "id": "export_a",
+                        "name": "export",
+                        "inputs": {"data": "pack_a"},
+                        "params": {
+                            "format": "hf_arrow",
+                            "fields": ["input_ids", "loss_mask"],
+                            "include_task_id": False,
+                        },
+                    },
+                    {
+                        "id": "export_b",
+                        "name": "export",
+                        "inputs": {"data": "pack_b"},
+                        "params": {
+                            "format": "hf_arrow",
+                            "fields": ["input_ids", "loss_mask"],
+                            "include_task_id": False,
+                        },
+                    },
+                ],
+            },
+            base_dir=tmp_path,
+        )
+
+    res_native = Pipeline(_build_cfg(tok_native)).run(tmp_path / "run_native")
+    ds_a = get_custom_dataset(
+        path=str(res_native.outputs["export_a"].root), type="sft"
+    ).to_list()
+    ds_b = get_custom_dataset(
+        path=str(res_native.outputs["export_b"].root), type="sft"
+    ).to_list()
+    # traj_1 splits into 2 compaction segments; traj_long is excluded by max_length.
+    assert len(ds_a) == 2 and len(ds_b) == 2
+    assert [row["input_ids"] for row in ds_a] == [row["input_ids"] for row in ds_b]
+    # Segment 0: Track A supervises turn 0 only; Track B supervises turns 0 and 1.
+    assert sum(ds_a[0]["loss_mask"]) < sum(ds_b[0]["loss_mask"])
+    # Segment 1: Both tracks supervise turn 2 identically.
+    assert ds_a[1]["loss_mask"] == ds_b[1]["loss_mask"]
+    rendered_seg0 = "".join(chr(tok) for tok in ds_a[0]["input_ids"])
+    assert "secret_thought" not in rendered_seg0
+    assert "ENCRYPTED_BLOB" not in rendered_seg0
+    assert "Ans0" in rendered_seg0 and "Ans1" in rendered_seg0
+
+    # Re-running with shared store hits RequestCache.
+    res_cached = Pipeline(_build_cfg(tok_native)).run(tmp_path / "run_native_cached")
+    pack_a_stat = next(s for s in res_cached.stats if s["id"] == "pack_a")
+    assert pack_a_stat["cache_hits"] == 3
+
+    # Fallback ChatML path (no {% generation %} tags, non-monotonic empty <think> prefix).
+    res_fallback = Pipeline(_build_cfg(tok_fallback)).run(tmp_path / "run_fallback")
+    fb_a = get_custom_dataset(
+        path=str(res_fallback.outputs["export_a"].root), type="sft"
+    ).to_list()
+    fb_b = get_custom_dataset(
+        path=str(res_fallback.outputs["export_b"].root), type="sft"
+    ).to_list()
+    assert len(fb_a) == 2 and len(fb_b) == 2
+    assert [row["input_ids"] for row in fb_a] == [row["input_ids"] for row in fb_b]
+    assert sum(fb_a[0]["loss_mask"]) < sum(fb_b[0]["loss_mask"])
+    # Empty boilerplate "<think>\n\n</think>\n\n" injected by unpatched ChatML is excluded from loss_mask.
+    fb_seg1_text = "".join(chr(tok) for tok in fb_a[1]["input_ids"])
+    supervised_seg1 = "".join(
+        chr(tok)
+        for tok, m in zip(fb_a[1]["input_ids"], fb_a[1]["loss_mask"], strict=True)
+        if m
+    )
+    assert "<think>\n\n</think>\n\n" in fb_seg1_text
+    assert "<think>" not in supervised_seg1
+    assert supervised_seg1 == "Ans2<|im_end|>\n"
