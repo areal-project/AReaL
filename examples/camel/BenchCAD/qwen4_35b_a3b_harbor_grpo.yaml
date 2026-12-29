@@ -1,0 +1,325 @@
+# BenchCAD 2.1 RL Training — Qwen4-35B-A3B + Harbor (`claude-code`) on Docker
+#
+# Topology : 1 node x 8 GPUs (Megatron D2T4 + EP8, SGLang d8t1 AWEX colocate)
+# Agent    : Harbor built-in `claude-code` talking to AReaL's local Anthropic /v1/messages proxy
+# Sandbox  : Local Docker (`environment_type: docker`) with separate offline verifier per task.toml
+#
+# Required env vars:
+#   QWEN4_MODEL_PATH      - Local path to Qwen4-35B-A3B HF checkpoint (or 1 MP processor view)
+#   BENCHCAD_TASKS_DIR    - Directory of Harbor BenchCAD 2.1 tasks from prepare_tasks.py
+#   AREAL_PROXY_ADMIN_KEY - Random secret for the local OpenAI/Anthropic proxy control plane
+# Optional env vars:
+#   AREAL_OUTPUT_ROOT     - Output root for logs, trials, and checkpoints (default: /tmp/areal/benchcad)
+#   QWEN4_TRIAL_NAME      - Trial name (default: qwen4-35b-a3b-d2t4)
+#   WANDB_MODE            - online | offline | disabled (default: disabled)
+
+experiment_name: benchcad21-qwen4-35b-a3b-harbor
+trial_name: ${oc.env:QWEN4_TRIAL_NAME,qwen4-35b-a3b-d2t4}
+trials_dir: ${cluster.fileroot}/${experiment_name}/${trial_name}/harbor_trials
+
+seed: 42
+enable_offload: false
+total_train_epochs: 100
+total_train_steps: 200
+tokenizer_path: ${actor.path}
+
+workflow: areal.experimental.env.harbor.HarborBackend
+agent_name: claude-code
+agent_import_path: null
+harbor_model: anthropic/default
+environment_type: docker
+environment_import_path: null
+proxy_bridge_import_path: null
+proxy_bridge_kwargs: {}
+timeout_multiplier: 1.0
+override_timeout_sec: 3600.0
+# Keep per-case [environment] and [verifier.environment] limits from each task.toml.
+override_cpus: null
+override_memory_mb: null
+override_storage_mb: null
+delete_environment: true
+inject_proxy_env: true
+inject_extra_allowed_hosts: true
+agent_kwargs:
+  version: "2.1.220"
+  reasoning_effort: high
+  max_turns: 150
+agent_env:
+  CLAUDE_CODE_MAX_OUTPUT_TOKENS: "32768"
+  CLAUDE_CODE_AUTO_COMPACT_WINDOW: "200000"
+environment_kwargs: {}
+environment_env: {}
+reward_key: reward
+reward_weights: {}
+
+cluster:
+  n_nodes: 1
+  n_gpus_per_node: 8
+  fileroot: ${oc.env:AREAL_OUTPUT_ROOT,/tmp/areal/benchcad}
+  name_resolve:
+    type: nfs
+    nfs_record_root: ${cluster.fileroot}/name_resolve/${experiment_name}/${trial_name}
+
+scheduler:
+  type: local
+
+gconfig:
+  n_samples: 8
+  min_new_tokens: 0
+  max_new_tokens: 65536
+  max_tokens: 262144
+  skip_special_tokens: true
+  greedy: false
+  temperature: 1.0
+  top_p: 1.0
+  top_k: 1000000
+
+rollout:
+  _version: v1
+  backend: sglang:d8t1
+  experiment_name: ${experiment_name}
+  trial_name: ${trial_name}
+  fileroot: ${cluster.fileroot}
+  tokenizer_path: ${tokenizer_path}
+  setup_timeout: 7200.0
+  max_concurrent_rollouts: 64
+  queue_size: 128
+  consumer_batch_size: ${train_dataset.batch_size}
+  max_head_offpolicyness: 1
+  enable_rollout_tracing: false
+  dump_to_file: true
+  request_timeout: 20000.0
+  request_retries: 0
+  return_routed_experts: false
+  scheduling_strategy:
+    type: colocation
+    target: actor
+    fork: true
+  scheduling_spec:
+    - task_type: worker
+      port_count: 2
+      gpu: 1
+      cpu: 4
+      mem: 64
+      cmd: python3 -m areal.infra.rpc.rpc_server
+      env_vars:
+        # Enable dev554 suffix-only route capture whenever router replay is turned on.
+        AREAL_QWEN4_R3_COMPACT: "1"
+        # Forked rollout workers must disable expandable segments for SGLang's memory saver.
+        PYTORCH_ALLOC_CONF: expandable_segments:False
+        PYTORCH_CUDA_ALLOC_CONF: expandable_segments:False
+        PLE_CPU_OFFLOAD: "0"
+        AREAL_DISABLE_QWEN4_KV_FP4_QUANT: "1"
+        TOKENIZERS_PARALLELISM: "false"
+        CUDA_DEVICE_MAX_CONNECTIONS: "1"
+        SGLANG_VLM_QWEN_LIMIT_PIXEL: "false"
+        AREAL_VLM_ALIGN_SGLANG: "true"
+        SGLANG_EXTERNAL_MM_PROCESSOR_PACKAGE: "areal.engine.sglang_processors"
+        AREAL_SGLANG_CACHE_CPU_IMAGE_FEATURES: "false"
+        AREAL_SGLANG_CACHE_DECODED_IMAGES: "true"
+        AREAL_VLM_CACHE_IMAGE_FEATURES: "true"
+        SGLANG_VLM_CACHE_SIZE_MB: "256"
+  agent:
+    agent_cls_path: ${workflow}
+    admin_api_key: ${oc.env:AREAL_PROXY_ADMIN_KEY}
+    mode: inline
+    tool_call_parser: qwen4
+    reasoning_parser: qwen4
+    chat_template_type: concat
+    chat_template_kwargs:
+      reasoning_effort: high
+    export_style: concat
+    turn_discount: 1.0
+    message_preprocessors:
+      - examples.swe.preprocessors.MergeSystemMessages
+      - examples.swe.preprocessors.StripAnthropicBillingHeader
+      - examples.swe.preprocessors.StripAllSystemReminders
+      - examples.swe.preprocessors.StripAnthropicCacheFields
+      - examples.swe.preprocessors.NormalizeToolCallArguments
+    prefix_matcher: examples.swe.prefix_matchers.swe_prefix_matcher
+    drop_retry_orphans: true
+    engine_max_tokens: ${gconfig.max_tokens}
+    session_timeout_seconds: 15600
+
+actor:
+  _version: v1
+  # Eight GPUs: TP4 sequence-parallel attention (2 DP replicas) + EP8 MoE.
+  backend: megatron:(attn:d2p1t4c1|ffn:d1p1t1e8)
+  experiment_name: ${experiment_name}
+  trial_name: ${trial_name}
+  path: ${oc.env:QWEN4_MODEL_PATH}
+  init_from_scratch: false
+  disable_dropout: true
+  gradient_checkpointing: true
+  dtype: bfloat16
+  weight_update_mode: awex
+  # Allow six hours for a single long-context optimizer step without RPC retry.
+  ppo_update_rpc_timeout: 21600.0
+  mb_spec:
+    max_tokens_per_mb: 262144
+    packing_algorithm: ffd
+  optimizer:
+    type: adam
+    lr: 3.0e-6
+    weight_decay: 0.01
+    beta1: 0.9
+    beta2: 0.95
+    eps: 1.0e-8
+    lr_scheduler_type: constant
+    gradient_clipping: 1.0
+    warmup_steps_proportion: 0.001
+    warmup_steps: 2
+  eps_clip: 0.20
+  eps_clip_higher: 0.28
+  temperature: ${gconfig.temperature}
+  reward_scaling: 1.0
+  reward_bias: 0.0
+  kl_ctl: 0.0
+  ppo_n_minibatches: 1
+  recompute_logprob: false
+  prox_logp_method: reuse_train_logp
+  loss_aggregation: token_mean
+  gae_timestep_unit: turn
+  gae_lambda: areal.trainer.ppo.lambda_fn.vapo_length_adaptive_gae
+  gae_lambda_kwargs:
+    alpha: 1.5
+  use_decoupled_loss: true
+  rejection_sampling:
+    level: token
+    action: mask
+    metric: ratio
+    lower: 0.5
+    upper: 5.0
+  reward_norm:
+    mean_level: group
+    std_level: null
+    group_size: ${gconfig.n_samples}
+  adv_norm: null
+  megatron:
+    bridge_type: mcore-bridge
+    freeze_ple_table: true
+    language_model_only: false
+    use_bridge_for_update_weights: false
+    enable_mtp: false
+    enable_chunked_logits: true
+    lm_head_loss_chunk_size: 1024
+    recompute_granularity: full
+    recompute_method: uniform
+    recompute_num_layers: 1
+    moe_token_dispatcher_type: alltoall
+    moe_permute_fusion: true
+    moe_router_dtype: null
+    enable_router_replay: false
+    async_save: false
+    cpu_staged_offload:
+      enabled: true
+      buffer_count: 2
+      bucket_size_mb: 128.0
+  max_new_tokens: ${gconfig.max_new_tokens}
+  scheduling_spec:
+    - task_type: worker
+      port_count: 2
+      gpu: 1
+      cpu: 4
+      mem: 64
+      cmd: python3 -m areal.infra.rpc.rpc_server
+      env_vars:
+        PYTORCH_ALLOC_CONF: expandable_segments:True
+        PLE_CPU_OFFLOAD: "0"
+        QWEN4_ACTOR_COMPACT_QSA: "1"
+        QWEN4_ACTOR_PACKED_GDN_FLASHQLA: "1"
+        AREAL_DISABLE_QWEN4_KV_FP4_QUANT: "1"
+        CUDA_DEVICE_MAX_CONNECTIONS: "1"
+        TOKENIZERS_PARALLELISM: "false"
+        SGLANG_VLM_QWEN_LIMIT_PIXEL: "false"
+        AREAL_VLM_ALIGN_SGLANG: "true"
+        SGLANG_EXTERNAL_MM_PROCESSOR_PACKAGE: "areal.engine.sglang_processors"
+  use_lora: false
+
+ref: null
+critic: null
+
+sglang:
+  model_path: ${actor.path}
+  random_seed: ${seed}
+  skip_tokenizer_init: true
+  enable_memory_saver: true
+  dtype: ${actor.dtype}
+  kv_cache_dtype: bfloat16
+  mamba_ssm_dtype: bfloat16
+  max_running_requests: 64
+  context_length: ${gconfig.max_tokens}
+  mem_fraction_static: 0.70
+  enable_multimodal: true
+  disable_radix_cache: false
+  cuda_graph_max_bs_decode: 64
+  linear_attn_prefill_backend: flashinfer
+  linear_attn_decode_backend: flashinfer
+  enable_return_routed_experts: false
+  speculative_algorithm: null
+  speculative_draft_model_path: null
+  chunked_prefill_size: 32768
+  max_prefill_tokens: 32768
+  mm_process_config:
+    image:
+      min_pixels: 65536
+      max_pixels: 1048576
+  limit_mm_data_per_request:
+    image: 64
+    video: 1
+    audio: 5
+
+train_dataset:
+  batch_size: 16
+  shuffle: true
+  pin_memory: true
+  num_workers: 0
+  drop_last: false
+  path: ${oc.env:BENCHCAD_TASKS_DIR}
+  type: rl
+  max_length: ${gconfig.max_tokens}
+  scheduling_spec: null
+
+valid_dataset: null
+
+saver:
+  experiment_name: ${experiment_name}
+  trial_name: ${trial_name}
+  fileroot: ${cluster.fileroot}
+  freq_epochs: null
+  freq_steps: 20
+  freq_secs: null
+
+recover:
+  mode: auto
+  experiment_name: ${experiment_name}
+  trial_name: ${trial_name}
+  fileroot: ${cluster.fileroot}
+  freq_epochs: null
+  freq_steps: null
+  freq_secs: 3600
+
+evaluator:
+  experiment_name: ${experiment_name}
+  trial_name: ${trial_name}
+  fileroot: ${cluster.fileroot}
+  freq_epochs: null
+  freq_steps: null
+  freq_secs: null
+
+stats_logger:
+  experiment_name: ${experiment_name}
+  trial_name: ${trial_name}
+  fileroot: ${cluster.fileroot}
+  wandb:
+    mode: ${oc.env:WANDB_MODE,disabled}
+    project: ${experiment_name}
+    name: ${trial_name}
+
+perf_tracer:
+  experiment_name: ${experiment_name}
+  trial_name: ${trial_name}
+  fileroot: ${cluster.fileroot}
+  enabled: false
+  session_tracer:
+    enabled: false
