@@ -171,6 +171,78 @@ def pad_sequences_to_tensors(
     return result
 
 
+def validate_image_patch_count(
+    grid: torch.Tensor, count: int | None, row: int, *, video: bool = False
+) -> None:
+    """Validate the grid and, for flattened patches, its expected row count."""
+    if (
+        grid.ndim != 2
+        or grid.size(1) != 3
+        or grid.is_floating_point()
+        or grid.is_complex()
+        or grid.dtype == torch.bool
+        or (grid <= 0).any()
+        or (count is not None and grid.prod(dim=1).sum() != count)
+    ):
+        if video:
+            raise ValueError(
+                f"video_grid_thw and pixel_values_videos disagree in row {row}"
+            )
+        raise ValueError(f"image_grid_thw and pixel_values disagree in row {row}")
+
+
+def _collate_media(
+    records: list[dict[str, Any]], row: int, grid_modes: dict[str, bool]
+) -> dict[str, Any]:
+    """Keep one media slot per sample, including text-only rows."""
+    if not records:
+        return {}
+    for record in records:
+        if not isinstance(record, dict):
+            raise TypeError(
+                f"Expected multi_modal_input records to be dicts in row {row}"
+            )
+        for grid_key, pixel_key in (
+            ("image_grid_thw", "pixel_values"),
+            ("video_grid_thw", "pixel_values_videos"),
+        ):
+            grid, pixels = record.get(grid_key), record.get(pixel_key)
+            if grid is None and pixels is None:
+                continue
+            # Grid-free processors are valid, but each modality must be
+            # consistent across all records and rows in the batch.
+            has_grid = grid is not None
+            if pixels is None or grid_modes.setdefault(grid_key, has_grid) != has_grid:
+                raise ValueError(
+                    f"Inconsistent {grid_key} and {pixel_key} in row {row}"
+                )
+            if grid is not None:
+                validate_image_patch_count(
+                    grid,
+                    len(pixels) if pixels.ndim == 2 else None,
+                    row,
+                    video=grid_key == "video_grid_thw",
+                )
+    if len(records) == 1:
+        return records[0]
+
+    # Only image/video inputs share an axis. Keep other metadata in record order.
+    result: dict[str, Any] = {}
+    for name in dict.fromkeys(key for record in records for key in record):
+        if name in (
+            "pixel_values",
+            "image_grid_thw",
+            "pixel_values_videos",
+            "video_grid_thw",
+        ):
+            result[name] = torch.cat(
+                [record[name] for record in records if name in record]
+            )
+        else:
+            result[name] = [record.get(name) for record in records]
+    return result
+
+
 def collate_samples_to_list(
     sequence_list: list[dict[str, Any]],
 ) -> list[dict[str, Any]]:
@@ -182,18 +254,25 @@ def collate_samples_to_list(
     :func:`concat_batch`.
     """
     result: list[dict[str, Any]] = []
-    for item in sequence_list:
+    grid_modes: dict[str, bool] = {}
+    for row, item in enumerate(sequence_list):
         sample: dict[str, Any] = {}
         seqlen: int | None = None
         for key, value in item.items():
             if is_multi_modal_key(key):
-                if isinstance(value, list):
-                    for v in value:
-                        if isinstance(v, dict):
-                            for k, t in v.items():
-                                if not torch.is_tensor(t):
-                                    v[k] = torch.tensor(t)
-                sample[key] = value if isinstance(value, list) else [value]
+                if not isinstance(value, list):
+                    value = [value]
+                records = [
+                    {k: torch.as_tensor(v) for k, v in record.items() if v is not None}
+                    if isinstance(record, dict)
+                    else record
+                    for record in value
+                    if record is not None
+                ]
+                if key == "multi_modal_input":
+                    sample[key] = [_collate_media(records, row, grid_modes)]
+                else:
+                    sample[key] = records or [{}]
                 continue
             if not torch.is_tensor(value):
                 value = torch.tensor(value)
