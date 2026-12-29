@@ -26,4 +26,4 @@ Assistant:
 
 TORL_PROMPT = "A conversation between User and Assistant. The user asks a question, and the Assistant solves it.\nUser:Please integrate natural language reasoning with programs to solve the problem blow, and put your final answer within \\boxed{{}}..\n{prompt}\nAssistant:"
 
-ANSWER = r"\boxed{.*?}"
+ANSWER = r"\\boxed\{.*?\}"
