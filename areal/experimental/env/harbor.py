@@ -12,10 +12,13 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import importlib
 import math
 import os
 import re
-from collections.abc import Mapping
+import sys
+from collections.abc import AsyncIterator, Mapping
+from contextlib import asynccontextmanager
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Literal
@@ -50,7 +53,20 @@ class HarborBackend:
         ``"default"`` for CLI agents).
     environment_type:
         Harbor sandbox runtime (``"docker"``, ``"daytona"``, ``"modal"``,
-        ``"e2b"``, ``"opensandbox"``, ``"gke"``, etc.).
+        ``"e2b"``, ``"opensandbox"``, ``"gke"``, etc.). Mutually exclusive with
+        ``environment_import_path``.
+    environment_import_path:
+        Optional custom Harbor ``BaseEnvironment`` import path
+        (``pkg.mod:ClassName``).
+    proxy_bridge_import_path:
+        Optional per-episode proxy bridge import path (``pkg.mod:ClassName`` or
+        ``pkg.mod.ClassName``). When configured, the instantiated bridge must
+        expose ``bind(proxy, *, model=None)`` returning an async context manager
+        that yields ``(effective_proxy, effective_model)`` and cleans up any
+        ephemeral route on exit, plus an optional ``aclose()`` coroutine.
+    proxy_bridge_kwargs:
+        Optional keyword arguments forwarded when instantiating
+        ``proxy_bridge_import_path``.
     trials_dir:
         Directory where Harbor writes per-trial logs and artifacts.
     timeout_multiplier:
@@ -131,7 +147,10 @@ class HarborBackend:
         agent_name: str | None = _UNSET,
         agent_import_path: str | None = None,
         model: str | None = None,
-        environment_type: str = _UNSET,
+        environment_type: str | None = _UNSET,
+        environment_import_path: str | None = None,
+        proxy_bridge_import_path: str | None = None,
+        proxy_bridge_kwargs: Mapping[str, Any] | None = None,
         trials_dir: str | Path = _UNSET,
         timeout_multiplier: float = _UNSET,
         override_timeout_sec: float | None = None,
@@ -150,6 +169,7 @@ class HarborBackend:
         reward_weights: Mapping[str, float] | None = None,
         reward_aggregation: Literal["strict", "mean"] = "strict",
         inject_proxy_env: bool = True,
+        inject_extra_allowed_hosts: bool = True,
     ) -> None:
         if override_cpus is not None and (
             isinstance(override_cpus, bool)
@@ -170,6 +190,15 @@ class HarborBackend:
             raise ValueError(
                 "Cannot specify both 'agent_name' and 'agent_import_path'; "
                 "provide only one agent selector."
+            )
+
+        explicit_env_type = (
+            environment_type is not self._UNSET and environment_type is not None
+        )
+        if explicit_env_type and environment_import_path is not None:
+            raise ValueError(
+                "Cannot specify both 'environment_type' and 'environment_import_path'; "
+                "provide only one environment selector."
             )
 
         self.trial_config_path = (
@@ -203,12 +232,24 @@ class HarborBackend:
             resolved_agent_name = self._DEFAULT_AGENT_NAME
             resolved_agent_import_path = None
 
-        if environment_type is self._UNSET:
-            resolved_env_type = str(
-                base_env.get("type") or self._DEFAULT_ENVIRONMENT_TYPE
-            )
-        else:
+        if environment_import_path is not None:
+            resolved_env_type: str | None = None
+            resolved_env_import_path: str | None = environment_import_path
+        elif explicit_env_type:
             resolved_env_type = str(environment_type)
+            resolved_env_import_path = None
+        elif environment_type is None:
+            resolved_env_type = None
+            resolved_env_import_path = base_env.get("import_path")
+        elif base_env.get("type") is not None:
+            resolved_env_type = str(base_env["type"])
+            resolved_env_import_path = None
+        elif base_env.get("import_path") is not None:
+            resolved_env_type = None
+            resolved_env_import_path = base_env["import_path"]
+        else:
+            resolved_env_type = self._DEFAULT_ENVIRONMENT_TYPE
+            resolved_env_import_path = None
 
         if trials_dir is self._UNSET:
             resolved_trials_dir = str(
@@ -249,6 +290,15 @@ class HarborBackend:
         self.agent_import_path = resolved_agent_import_path
         self.model = model
         self.environment_type = resolved_env_type
+        self.environment_import_path = resolved_env_import_path
+        self.proxy_bridge_import_path = (
+            str(proxy_bridge_import_path).strip()
+            if proxy_bridge_import_path is not None
+            and str(proxy_bridge_import_path).strip()
+            else None
+        )
+        self.proxy_bridge_kwargs = copy.deepcopy(dict(proxy_bridge_kwargs or {}))
+        self._proxy_bridge: Any = None
         self.trials_dir = resolved_trials_dir
         self.timeout_multiplier = resolved_timeout_multiplier
         self.override_timeout_sec = override_timeout_sec
@@ -279,6 +329,81 @@ class HarborBackend:
         self.reward_key = reward_key
         self.reward_aggregation = reward_aggregation
         self.inject_proxy_env = bool(inject_proxy_env)
+        self.inject_extra_allowed_hosts = bool(inject_extra_allowed_hosts)
+
+    def __getstate__(self) -> dict[str, Any]:
+        state = dict(self.__dict__)
+        state["_proxy_bridge"] = None
+        return state
+
+    @staticmethod
+    def _import_object(import_path: str) -> Any:
+        raw = import_path.strip()
+        if ":" in raw:
+            module_name, attr_name = raw.split(":", 1)
+        elif "." in raw:
+            module_name, attr_name = raw.rsplit(".", 1)
+        else:
+            raise ValueError(
+                f"Invalid import path {import_path!r}; expected 'pkg.mod:ClassName' or 'pkg.mod.ClassName'."
+            )
+        module = importlib.import_module(module_name)
+        obj: Any = module
+        for part in attr_name.split("."):
+            obj = getattr(obj, part)
+        return obj
+
+    def _get_proxy_bridge(self) -> Any:
+        if self._proxy_bridge is None:
+            assert self.proxy_bridge_import_path is not None
+            bridge_cls = self._import_object(self.proxy_bridge_import_path)
+            self._proxy_bridge = bridge_cls(**copy.deepcopy(self.proxy_bridge_kwargs))
+        return self._proxy_bridge
+
+    def _resolve_agent_selector(
+        self, task: Mapping[str, Any]
+    ) -> tuple[str | None, str | None]:
+        task_agent_name = task.get("agent_name")
+        task_agent_import_path = task.get("agent_import_path")
+        if task_agent_name is not None and task_agent_import_path is not None:
+            raise ValueError(
+                "Harbor task dict cannot specify both 'agent_name' and "
+                "'agent_import_path'."
+            )
+        if task_agent_name is not None:
+            return str(task_agent_name), None
+        if task_agent_import_path is not None:
+            return None, str(task_agent_import_path)
+        return self.agent_name, self.agent_import_path
+
+    def _resolve_requested_model(self, task: Mapping[str, Any]) -> str | None:
+        if task.get("model") is not None:
+            return str(task["model"])
+        if self.model is not None:
+            return str(self.model)
+        base_agent = self._base_trial_config.get("agent") or {}
+        base_model = base_agent.get("model_name")
+        return str(base_model) if base_model is not None else None
+
+    @asynccontextmanager
+    async def _bind_proxy(
+        self,
+        task: Mapping[str, Any],
+        proxy: ProxyEndpoint,
+    ) -> AsyncIterator[tuple[ProxyEndpoint, str | None]]:
+        effective_agent_name, _ = self._resolve_agent_selector(task)
+        is_non_llm = (
+            isinstance(effective_agent_name, str)
+            and effective_agent_name.lower() in self._NON_LLM_AGENTS
+        )
+        if self.proxy_bridge_import_path is None or is_non_llm:
+            yield proxy, None
+            return
+        bridge = self._get_proxy_bridge()
+        requested_model = self._resolve_requested_model(task)
+        async with bridge.bind(proxy, model=requested_model) as bound:
+            effective_proxy, bridged_model = bound
+            yield effective_proxy, bridged_model
 
     @classmethod
     def is_terminus_agent(cls, agent_name: str | None) -> bool:
@@ -530,6 +655,7 @@ class HarborBackend:
         agent_config_cls: Any,
         env_config_cls: Any,
         task_config_cls: Any,
+        model_override: str | None = None,
     ) -> tuple[Any, str | None, bool, str | None, str]:
         base_cfg = copy.deepcopy(self._base_trial_config)
         task_dict, task_label = self._build_task_dict(task)
@@ -541,22 +667,7 @@ class HarborBackend:
 
         # ---- AgentConfig ----
         agent_dict = copy.deepcopy(base_cfg.get("agent") or {})
-        task_agent_name = task.get("agent_name")
-        task_agent_import_path = task.get("agent_import_path")
-        if task_agent_name is not None and task_agent_import_path is not None:
-            raise ValueError(
-                "Harbor task dict cannot specify both 'agent_name' and "
-                "'agent_import_path'."
-            )
-        if task_agent_name is not None:
-            effective_agent_name = task_agent_name
-            effective_import_path = None
-        elif task_agent_import_path is not None:
-            effective_agent_name = None
-            effective_import_path = task_agent_import_path
-        else:
-            effective_agent_name = self.agent_name
-            effective_import_path = self.agent_import_path
+        effective_agent_name, effective_import_path = self._resolve_agent_selector(task)
 
         if effective_agent_name is not None:
             agent_dict["name"] = effective_agent_name
@@ -571,10 +682,16 @@ class HarborBackend:
             agent_dict["override_timeout_sec"] = self.override_timeout_sec
 
         effective_model = (
-            task.get("model")
-            if task.get("model") is not None
+            model_override
+            if model_override is not None
             else (
-                self.model if self.model is not None else agent_dict.get("model_name")
+                task.get("model")
+                if task.get("model") is not None
+                else (
+                    self.model
+                    if self.model is not None
+                    else agent_dict.get("model_name")
+                )
             )
         )
         is_non_llm = (
@@ -651,7 +768,10 @@ class HarborBackend:
                 elif explicit_agent_env:
                     agent_dict["env"] = explicit_agent_env
 
-            if "extra_allowed_hosts" in agent_fields:
+            if (
+                self.inject_extra_allowed_hosts
+                and "extra_allowed_hosts" in agent_fields
+            ):
                 host = self._extract_host(proxy.base_url)
                 if host:
                     allowed = list(agent_dict.get("extra_allowed_hosts") or [])
@@ -668,8 +788,38 @@ class HarborBackend:
 
         # ---- EnvironmentConfig ----
         env_dict = copy.deepcopy(base_cfg.get("environment") or {})
-        effective_env_type = str(task.get("environment_type") or self.environment_type)
-        env_dict["type"] = effective_env_type
+        task_env_type = task.get("environment_type")
+        task_env_import_path = task.get("environment_import_path")
+        if task_env_type is not None and task_env_import_path is not None:
+            raise ValueError(
+                "Harbor task dict cannot specify both 'environment_type' and "
+                "'environment_import_path'."
+            )
+        if task_env_type is not None:
+            effective_env_type: str | None = str(task_env_type)
+            effective_env_import_path: str | None = None
+        elif task_env_import_path is not None:
+            effective_env_type = None
+            effective_env_import_path = str(task_env_import_path)
+        else:
+            effective_env_type = self.environment_type
+            effective_env_import_path = self.environment_import_path
+
+        if effective_env_import_path is not None:
+            env_dict.pop("type", None)
+            env_dict["import_path"] = effective_env_import_path
+        elif effective_env_type is not None:
+            env_dict["type"] = effective_env_type
+            env_dict.pop("import_path", None)
+        else:
+            env_dict.pop("type", None)
+            env_dict.pop("import_path", None)
+
+        effective_env_label = (
+            effective_env_type
+            or effective_env_import_path
+            or self._DEFAULT_ENVIRONMENT_TYPE
+        )
         env_dict["delete"] = self.delete_environment
         env_dict["force_build"] = self.force_build
         if self.override_cpus is not None:
@@ -702,7 +852,7 @@ class HarborBackend:
             scoped_api_key_env_var,
             is_terminus,
             effective_agent_name or effective_import_path,
-            effective_env_type,
+            effective_env_label,
         )
 
     def _result_to_outcome(
@@ -777,7 +927,9 @@ class HarborBackend:
             "harbor_agent": effective_agent
             or self.agent_name
             or self.agent_import_path,
-            "harbor_environment": effective_environment or self.environment_type,
+            "harbor_environment": effective_environment
+            or self.environment_type
+            or self.environment_import_path,
         }
         if exc_type is not None:
             metadata["harbor_exception_type"] = exc_type
@@ -834,39 +986,19 @@ class HarborBackend:
         trial_cls, trial_cfg_cls, agent_cfg_cls, env_cfg_cls, task_cfg_cls = (
             self._import_harbor()
         )
-        (
-            config,
-            scoped_api_key_env_var,
-            is_terminus,
-            effective_agent,
-            effective_environment,
-        ) = self._build_trial_config(
-            task,
-            proxy,
-            trial_config_cls=trial_cfg_cls,
-            agent_config_cls=agent_cfg_cls,
-            env_config_cls=env_cfg_cls,
-            task_config_cls=task_cfg_cls,
+        config: Any = None
+        effective_agent: str | None = self.agent_name or self.agent_import_path
+        effective_environment: str | None = (
+            self.environment_type or self.environment_import_path
         )
-
-        if scoped_api_key_env_var is not None:
-            os.environ[scoped_api_key_env_var] = proxy.api_key
-
+        bridge_cm = self._bind_proxy(task, proxy)
         try:
-            create_fn = getattr(trial_cls, "create", None)
-            if callable(create_fn):
-                trial = await create_fn(config)
-            else:
-                trial = trial_cls(config)
-            if is_terminus:
-                self._bind_host_llm_api_key(trial, proxy.api_key)
-            result = await trial.run()
+            effective_proxy, bridged_model = await bridge_cm.__aenter__()
         except asyncio.CancelledError:
             raise
         except Exception as exc:
             logger.warning(
-                "Harbor trial %s failed before producing a TrialResult: %s",
-                getattr(config, "trial_name", "<unknown>"),
+                "Harbor proxy bridge bind failed before starting trial: %s",
                 exc,
                 exc_info=True,
             )
@@ -875,16 +1007,71 @@ class HarborBackend:
                 reward=None,
                 reason=f"{type(exc).__name__}: {exc}",
                 metadata={
-                    "harbor_trial_name": getattr(config, "trial_name", None),
-                    "harbor_agent": effective_agent
-                    or self.agent_name
-                    or self.agent_import_path,
+                    "harbor_trial_name": None,
+                    "harbor_agent": effective_agent,
                     "harbor_environment": effective_environment,
                 },
             )
-        finally:
+
+        exc_info: tuple[Any, Any, Any] = (None, None, None)
+        try:
+            (
+                config,
+                scoped_api_key_env_var,
+                is_terminus,
+                effective_agent,
+                effective_environment,
+            ) = self._build_trial_config(
+                task,
+                effective_proxy,
+                trial_config_cls=trial_cfg_cls,
+                agent_config_cls=agent_cfg_cls,
+                env_config_cls=env_cfg_cls,
+                task_config_cls=task_cfg_cls,
+                model_override=bridged_model,
+            )
+
             if scoped_api_key_env_var is not None:
-                os.environ.pop(scoped_api_key_env_var, None)
+                os.environ[scoped_api_key_env_var] = effective_proxy.api_key
+
+            try:
+                create_fn = getattr(trial_cls, "create", None)
+                if callable(create_fn):
+                    trial = await create_fn(config)
+                else:
+                    trial = trial_cls(config)
+                if is_terminus:
+                    self._bind_host_llm_api_key(trial, effective_proxy.api_key)
+                result = await trial.run()
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.warning(
+                    "Harbor trial %s failed before producing a TrialResult: %s",
+                    getattr(config, "trial_name", "<unknown>"),
+                    exc,
+                    exc_info=True,
+                )
+                return EpisodeOutcome(
+                    status="env_error",
+                    reward=None,
+                    reason=f"{type(exc).__name__}: {exc}",
+                    metadata={
+                        "harbor_trial_name": getattr(config, "trial_name", None),
+                        "harbor_agent": effective_agent
+                        or self.agent_name
+                        or self.agent_import_path,
+                        "harbor_environment": effective_environment,
+                    },
+                )
+            finally:
+                if scoped_api_key_env_var is not None:
+                    os.environ.pop(scoped_api_key_env_var, None)
+        except BaseException:
+            exc_info = sys.exc_info()
+            raise
+        finally:
+            await bridge_cm.__aexit__(*exc_info)
 
         outcome = self._result_to_outcome(
             result,
@@ -898,5 +1085,40 @@ class HarborBackend:
             outcome.metadata["harbor_manifest_index"] = int(task["manifest_index"])
         return outcome
 
+    def get_episode_reward_for_export(
+        self, data: dict[str, Any], reward: float, *, export_style: str
+    ) -> float | None:
+        """Opt concat exports into episode-level reward propagation.
+
+        Harbor grades the workspace once at episode end; propagating the
+        terminal reward keeps every split concat segment (for example, across
+        context compaction or auxiliary requests) and its normalization
+        reference consistent.
+        """
+        return reward if export_style == "concat" and math.isfinite(reward) else None
+
+    def get_failure_reward_for_export(
+        self, data: dict[str, Any], *, export_style: str
+    ) -> float | None:
+        """Propagate zero reward across concat segments on recovered model failures."""
+        return 0.0 if export_style == "concat" else None
+
+    def get_response_validation_policy_for_export(
+        self, data: dict[str, Any], reward: float, *, export_style: str
+    ) -> Literal["artifact_reward", "final_response"]:
+        """Trust graded workspace artifacts even if the final turn has no text."""
+        if (
+            self.get_episode_reward_for_export(data, reward, export_style=export_style)
+            is not None
+        ):
+            return "artifact_reward"
+        return "final_response"
+
     async def aclose(self) -> None:
-        """Each Harbor trial manages and tears down its own sandbox."""
+        """Close any shared proxy bridge; each Harbor trial tears down its own sandbox."""
+        bridge = self._proxy_bridge
+        self._proxy_bridge = None
+        if bridge is not None:
+            aclose_fn = getattr(bridge, "aclose", None)
+            if callable(aclose_fn):
+                await aclose_fn()

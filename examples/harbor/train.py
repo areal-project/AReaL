@@ -22,9 +22,13 @@ class HarborTrainConfig(PPOConfig):
     """Configure Harbor backend and trial execution for an RL training run."""
 
     workflow: str = "areal.experimental.env.harbor.HarborBackend"
-    agent_name: str = "terminus-2"
+    agent_name: str | None = "terminus-2"
+    agent_import_path: str | None = None
     harbor_model: str = "openai/default"
-    environment_type: str = "docker"
+    environment_type: str | None = "docker"
+    environment_import_path: str | None = None
+    proxy_bridge_import_path: str | None = None
+    proxy_bridge_kwargs: dict[str, Any] = field(default_factory=dict)
     trials_dir: str = "${cluster.fileroot}/harbor_trials"
     timeout_multiplier: float = 1.0
     override_timeout_sec: float | None = 600.0
@@ -35,14 +39,20 @@ class HarborTrainConfig(PPOConfig):
     max_turns: int = 32
     trial_config_path: str | None = None
     agent_kwargs: dict[str, Any] = field(default_factory=dict)
+    agent_env: dict[str, str] = field(default_factory=dict)
     environment_kwargs: dict[str, Any] = field(default_factory=dict)
+    environment_env: dict[str, str] = field(default_factory=dict)
     reward_key: str = "reward"
     reward_weights: dict[str, float] = field(default_factory=dict)
+    inject_proxy_env: bool = True
+    inject_extra_allowed_hosts: bool = True
 
     def build_workflow_kwargs(self) -> dict[str, Any]:
         """Build ``HarborBackend`` constructor kwargs from this config."""
         terminus_kwargs: dict[str, Any] = {}
-        if HarborBackend.is_terminus_agent(self.agent_name):
+        if self.agent_import_path is None and HarborBackend.is_terminus_agent(
+            self.agent_name
+        ):
             terminus_kwargs = {
                 "max_turns": self.max_turns,
                 "temperature": self.gconfig.temperature,
@@ -53,10 +63,14 @@ class HarborTrainConfig(PPOConfig):
                 },
             }
 
-        kwargs = {
+        kwargs: dict[str, Any] = {
             "agent_name": self.agent_name,
+            "agent_import_path": self.agent_import_path,
             "model": self.harbor_model,
             "environment_type": self.environment_type,
+            "environment_import_path": self.environment_import_path,
+            "proxy_bridge_import_path": self.proxy_bridge_import_path,
+            "proxy_bridge_kwargs": dict(self.proxy_bridge_kwargs or {}),
             "trials_dir": self.trials_dir,
             "timeout_multiplier": self.timeout_multiplier,
             "override_timeout_sec": self.override_timeout_sec,
@@ -67,7 +81,11 @@ class HarborTrainConfig(PPOConfig):
             "trial_config_path": self.trial_config_path,
             "terminus_kwargs": terminus_kwargs,
             "agent_kwargs": dict(self.agent_kwargs or {}),
+            "agent_env": dict(self.agent_env or {}),
             "environment_kwargs": dict(self.environment_kwargs or {}),
+            "environment_env": dict(self.environment_env or {}),
+            "inject_proxy_env": self.inject_proxy_env,
+            "inject_extra_allowed_hosts": self.inject_extra_allowed_hosts,
         }
         if self.reward_key != "reward":
             kwargs["reward_key"] = self.reward_key

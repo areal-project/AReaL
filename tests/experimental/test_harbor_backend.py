@@ -68,6 +68,7 @@ class _FakeAgentConfig(_FakeModel):
 class _FakeEnvironmentConfig(_FakeModel):
     model_fields = {
         "type": None,
+        "import_path": None,
         "delete": None,
         "force_build": None,
         "override_cpus": None,
@@ -1007,3 +1008,241 @@ def test_harbor_backend_agent_import_path_overrides_inherited_name_and_rejects_c
     assert not hasattr(cfg.agent, "name")
     assert cfg.agent.kwargs == {"parser_name": "xml"}
     assert cfg.agent.env["OPENAI_BASE_URL"] == "http://10.0.0.5:8080/v1"
+
+
+def test_harbor_backend_environment_import_path_and_proxy_bridge(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from contextlib import asynccontextmanager
+    from dataclasses import replace
+
+    task_dir = tmp_path / "task-custom-env-bridge"
+    _create_valid_harbor_task(task_dir)
+    task = {"task_id": "t-bridge", "task_path": str(task_dir)}
+
+    with pytest.raises(ValueError, match="environment_type"):
+        HarborBackend(
+            environment_type="docker",
+            environment_import_path="custom.env:RemoteEnv",
+        )
+
+    bridge_events: list[tuple[str, Any]] = []
+
+    class _FakeProxyBridge:
+        def __init__(self, *, gateway_url: str, fail_bind: bool = False) -> None:
+            self.gateway_url = gateway_url
+            self.fail_bind = fail_bind
+            bridge_events.append(("init", gateway_url))
+
+        @asynccontextmanager
+        async def bind(self, proxy: ProxyEndpoint, *, model: str | None = None):
+            bridge_events.append(("enter", (proxy.base_url, proxy.api_key, model)))
+            if self.fail_bind:
+                raise RuntimeError("bridge register failed")
+            bridged = replace(
+                proxy,
+                base_url=self.gateway_url,
+                api_key="bridged-gateway-secret",
+            )
+            try:
+                yield bridged, "bridged-model-alias-1"
+            finally:
+                bridge_events.append(("exit", proxy.session_id))
+
+        async def aclose(self) -> None:
+            bridge_events.append(("aclose", None))
+
+    bridge_mod = ModuleType("_test_proxy_bridge_mod")
+    bridge_mod.FakeBridge = _FakeProxyBridge  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "_test_proxy_bridge_mod", bridge_mod)
+
+    observed_env_key: list[str | None] = []
+
+    def _on_run(trial: Any) -> None:
+        key_var = getattr(trial.config.agent, "model_api_key_name", None)
+        observed_env_key.append(os.environ.get(key_var or ""))
+
+    seen_configs, _ = _install_fake_harbor(
+        monkeypatch,
+        result_factory=lambda cfg: _FakeTrialResult(
+            trial_name=cfg.trial_name,
+            verifier_result=SimpleNamespace(rewards={"reward": 1.0}),
+            reward_valid=True,
+        ),
+        on_run=_on_run,
+    )
+
+    backend = HarborBackend(
+        trials_dir=tmp_path,
+        agent_import_path="custom.agent:CustomHarborAgent",
+        model="default",
+        environment_import_path="custom.env:RemoteEnv",
+        proxy_bridge_import_path="_test_proxy_bridge_mod:FakeBridge",
+        proxy_bridge_kwargs={"gateway_url": "https://gateway.example/api/v1"},
+        inject_extra_allowed_hosts=False,
+    )
+
+    # Backend must remain picklable across RPC worker serialization.
+    restored = pickle.loads(pickle.dumps(backend))
+    assert restored.environment_import_path == "custom.env:RemoteEnv"
+    assert restored.environment_type is None
+    assert restored.proxy_bridge_import_path == "_test_proxy_bridge_mod:FakeBridge"
+
+    outcome = asyncio.run(restored.run_episode(task, _make_proxy()))
+    assert outcome.status == "ok"
+    assert outcome.reward == 1.0
+    assert outcome.metadata["harbor_environment"] == "custom.env:RemoteEnv"
+
+    cfg = seen_configs[-1]
+    assert cfg.environment.import_path == "custom.env:RemoteEnv"
+    assert not hasattr(cfg.environment, "type")
+    assert cfg.agent.model_name == "bridged-model-alias-1"
+    assert cfg.agent.base_url == "https://gateway.example/api/v1"
+    assert cfg.agent.env["OPENAI_BASE_URL"] == "https://gateway.example/api/v1"
+    assert not hasattr(cfg.agent, "extra_allowed_hosts")
+    # Secret must live only in the scoped env var during the trial, never in lock.json.
+    assert "bridged-gateway-secret" not in cfg.model_dump_json()
+    assert observed_env_key == ["bridged-gateway-secret"]
+    assert os.environ.get(cfg.agent.model_api_key_name) is None
+
+    # Non-LLM oracle skips the proxy bridge cleanly.
+    oracle_outcome = asyncio.run(
+        restored.run_episode({**task, "agent_name": "oracle"}, _make_proxy())
+    )
+    assert oracle_outcome.status == "ok"
+    assert len([e for e in bridge_events if e[0] == "enter"]) == 1
+
+    asyncio.run(restored.aclose())
+    assert ("exit", "eval-session-42") in bridge_events
+    assert ("aclose", None) in bridge_events
+
+    # Bridge bind failure returns env_error without crashing the rollout worker.
+    failing = HarborBackend(
+        trials_dir=tmp_path,
+        agent_import_path="custom.agent:Agent",
+        environment_import_path="custom.env:RemoteEnv",
+        proxy_bridge_import_path="_test_proxy_bridge_mod:FakeBridge",
+        proxy_bridge_kwargs={
+            "gateway_url": "https://gateway.example/api/v1",
+            "fail_bind": True,
+        },
+    )
+    failed_outcome = asyncio.run(failing.run_episode(task, _make_proxy()))
+    assert failed_outcome.status == "env_error"
+    assert failed_outcome.reward is None
+    assert "bridge register failed" in (failed_outcome.reason or "")
+
+
+def test_harbor_train_config_custom_import_paths() -> None:
+    cfg = HarborTrainConfig(
+        agent_name=None,
+        agent_import_path="custom.agent:CustomHarborAgent",
+        harbor_model="default",
+        environment_type=None,
+        environment_import_path="custom.env:RemoteEnv",
+        proxy_bridge_import_path="custom.bridge:GatewayBridge",
+        proxy_bridge_kwargs={"renew_interval_sec": 90},
+        agent_env={"EXTRA_A": "1"},
+        environment_env={"EXTRA_E": "2"},
+        inject_extra_allowed_hosts=False,
+    )
+    wf_kwargs = cfg.build_workflow_kwargs()
+    assert wf_kwargs["agent_name"] is None
+    assert wf_kwargs["agent_import_path"] == "custom.agent:CustomHarborAgent"
+    assert wf_kwargs["environment_type"] is None
+    assert wf_kwargs["environment_import_path"] == "custom.env:RemoteEnv"
+    assert wf_kwargs["proxy_bridge_import_path"] == "custom.bridge:GatewayBridge"
+    assert wf_kwargs["proxy_bridge_kwargs"] == {"renew_interval_sec": 90}
+    assert wf_kwargs["agent_env"] == {"EXTRA_A": "1"}
+    assert wf_kwargs["environment_env"] == {"EXTRA_E": "2"}
+    assert wf_kwargs["inject_extra_allowed_hosts"] is False
+    assert wf_kwargs["terminus_kwargs"] == {}
+
+    # Constructed HarborBackend validates cleanly.
+    backend = HarborBackend(**wf_kwargs)
+    assert backend.agent_name is None
+    assert backend.environment_type is None
+    assert backend.environment_import_path == "custom.env:RemoteEnv"
+    assert backend.inject_proxy_env is True
+
+
+def test_harbor_train_config_inject_proxy_env_false_preserves_claude_code_bearer_auth(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    task = {"task_id": "t1-case011", "task_path": str(tmp_path / "t1-case011")}
+    seen_configs, _ = _install_fake_harbor(
+        monkeypatch,
+        result_factory=lambda cfg: _FakeTrialResult(
+            trial_name=cfg.trial_name,
+            verifier_result=SimpleNamespace(rewards={"reward": 0.5}),
+            reward_valid=True,
+        ),
+    )
+    cfg = HarborTrainConfig(
+        agent_name="claude-code",
+        harbor_model="hosted_vllm/default",
+        environment_type=None,
+        environment_import_path="custom.env:RemoteEnv",
+        agent_env={"CLAUDE_CODE_MAX_OUTPUT_TOKENS": "16384"},
+        inject_proxy_env=False,
+        inject_extra_allowed_hosts=False,
+        trials_dir=str(tmp_path),
+    )
+    wf_kwargs = cfg.build_workflow_kwargs()
+    assert wf_kwargs["inject_proxy_env"] is False
+
+    backend = HarborBackend(**wf_kwargs)
+    proxy = ProxyEndpoint(
+        base_url="https://gateway.example/api",
+        api_key="gateway-bearer-secret",
+        session_id="sess-cc-1",
+    )
+    outcome = asyncio.run(backend.run_episode(task, proxy))
+    assert outcome.status == "ok"
+    assert outcome.reward == 0.5
+
+    trial_cfg = seen_configs[-1]
+    assert trial_cfg.agent.base_url == "https://gateway.example/api"
+    assert trial_cfg.agent.model_api_key_name.startswith("AREAL_HARBOR_API_KEY_")
+    # Custom agent_env is preserved without injecting conflicting ANTHROPIC_API_KEY.
+    assert trial_cfg.agent.env == {"CLAUDE_CODE_MAX_OUTPUT_TOKENS": "16384"}
+    assert "gateway-bearer-secret" not in trial_cfg.model_dump_json()
+
+
+def test_harbor_backend_export_reward_hooks_for_split_concat_rollouts() -> None:
+    backend = HarborBackend(agent_name="claude-code")
+
+    assert (
+        backend.get_episode_reward_for_export({}, 0.25, export_style="concat") == 0.25
+    )
+    assert backend.get_episode_reward_for_export({}, 0.0, export_style="concat") == 0.0
+    assert (
+        backend.get_episode_reward_for_export({}, float("nan"), export_style="concat")
+        is None
+    )
+    assert (
+        backend.get_episode_reward_for_export({}, 0.25, export_style="individual")
+        is None
+    )
+
+    assert backend.get_failure_reward_for_export({}, export_style="concat") == 0.0
+    assert backend.get_failure_reward_for_export({}, export_style="individual") is None
+
+    assert (
+        backend.get_response_validation_policy_for_export(
+            {}, 0.25, export_style="concat"
+        )
+        == "artifact_reward"
+    )
+    assert (
+        backend.get_response_validation_policy_for_export(
+            {}, 0.25, export_style="individual"
+        )
+        == "final_response"
+    )
+    assert (
+        backend.get_response_validation_policy_for_export(
+            {}, float("inf"), export_style="concat"
+        )
+        == "final_response"
+    )
