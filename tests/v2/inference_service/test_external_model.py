@@ -157,6 +157,55 @@ class TestRouterExternalEndpoints:
         assert resp.status_code == 404
 
     @pytest.mark.asyncio
+    async def test_route_removed_or_unknown_model_404_with_other_model_registered(
+        self, router_client
+    ):
+        await router_client.post(
+            "/register",
+            json={"worker_addr": WORKER_ADDR},
+            headers=admin_headers(),
+        )
+        await router_client.post(
+            "/register_model",
+            json={
+                "model": "ext-1",
+                "url": "http://ext-api-1",
+                "data_proxy_addrs": [WORKER_ADDR],
+            },
+            headers=admin_headers(),
+        )
+        await router_client.post(
+            "/register_model",
+            json={
+                "model": "ext-2",
+                "url": "http://ext-api-2",
+                "data_proxy_addrs": [WORKER_ADDR],
+            },
+            headers=admin_headers(),
+        )
+        await router_client.post(
+            "/remove_model",
+            json={"name": "ext-2"},
+            headers=admin_headers(),
+        )
+
+        removed_resp = await router_client.post(
+            "/route",
+            json={"model": "ext-2"},
+            headers=admin_headers(),
+        )
+        assert removed_resp.status_code == 404
+        assert removed_resp.json()["detail"] == "Model 'ext-2' not found"
+
+        unknown_resp = await router_client.post(
+            "/route",
+            json={"model": "nope"},
+            headers=admin_headers(),
+        )
+        assert unknown_resp.status_code == 404
+        assert unknown_resp.json()["detail"] == "Model 'nope' not found"
+
+    @pytest.mark.asyncio
     async def test_list_models_empty(self, router_client):
         resp = await router_client.get("/models", headers=admin_headers())
         assert resp.status_code == 200
