@@ -700,6 +700,18 @@ def allocate_balanced_mbs(
     return group_indices
 
 
+def gather_microbatch_counts(
+    count: int | None, group: dist.ProcessGroup | None
+) -> list[int]:
+    """Prepacked ranks send None in the ordinary DP count exchange."""
+    gathered: list[int | None] = [None] * dist.get_world_size(group)
+    dist.all_gather_object(gathered, count, group=group)
+    counts = [n for n in gathered if n is not None]
+    if counts and len(counts) != len(gathered):
+        raise ValueError("Cannot mix prepacked and ordinary inputs across DP ranks")
+    return counts
+
+
 def allocate_balanced_mbs_synced(
     mb_spec: MicroBatchSpec,
     lens: list[int],
@@ -709,8 +721,7 @@ def allocate_balanced_mbs_synced(
     group_indices = allocate_balanced_mbs(mb_spec, lens, padded=padded)
     if not dist.is_initialized():
         return group_indices
-    all_n_mbs = [None for _ in range(dist.get_world_size(group))]
-    dist.all_gather_object(all_n_mbs, len(group_indices), group=group)
+    all_n_mbs = gather_microbatch_counts(len(group_indices), group)
     if all(mbs == len(group_indices) for mbs in all_n_mbs):
         return group_indices
     return allocate_balanced_mbs_synced(
@@ -880,6 +891,7 @@ class MicroBatchList:
     align_to_lengths: list[int] | None = None
     old_cu_seqlens_list: list[torch.Tensor] | None = None
     transport_dummy_count: int = 0
+    prepacked: bool = False
 
     @property
     def max_seqlen(self) -> int:
@@ -951,6 +963,7 @@ class MicroBatchList:
             old_cu_seqlens_list=old_cu_seqlens_list,
             align_to_lengths=self.align_to_lengths,
             transport_dummy_count=self.transport_dummy_count,
+            prepacked=self.prepacked,
         )
 
 
@@ -1013,6 +1026,82 @@ def _pad_batch_to_min_groups(
         return data, 0
     dummies = [make_transport_dummy(data) for _ in range(pad_count)]
     return concat_padded_tensors([data, *dummies]), pad_count
+
+
+def prepacked_microbatches(
+    data: dict[str, Any],
+    mb_spec: MicroBatchSpec,
+    seq_alignment: int,
+    pack_alignment: int,
+) -> MicroBatchList:
+    """Keep one microbatch per row and reconstruct its independent THD segments.
+
+    The collator right-pads both tokens and segment lengths with zeros. Token
+    fields have shape [packs, tokens, ...], image payloads have one entry per pack.
+    """
+    mask = data["attention_mask"]
+    segments = data["segment_lengths"]
+    if (
+        segments.ndim != 2
+        or segments.shape[0] != mask.shape[0]
+        or segments.dtype not in (torch.int32, torch.int64)
+    ):
+        raise ValueError("Expected an integer segment_lengths matrix, one row per pack")
+    mbs = []
+    sizes = []
+    for i, row in enumerate(segments.tolist()):
+        lengths = row[: row.index(0)] if 0 in row else row
+        size = sum(lengths)
+        if (
+            not lengths
+            or min(lengths) <= 0
+            or any(row[len(lengths) :])
+            or size > mask.shape[1]
+            or not mask[i, :size].all()
+            or mask[i, size:].any()
+        ):
+            raise ValueError(
+                "Invalid segment lengths or right padding in prepacked input"
+            )
+        aligned = align(sum(align(n, seq_alignment) for n in lengths), pack_alignment)
+        if (
+            mb_spec.max_tokens_per_mb is not None
+            and aligned > mb_spec.max_tokens_per_mb
+        ):
+            raise ValueError(
+                f"Aligned pack of {aligned} tokens exceeds max_tokens_per_mb"
+            )
+        cu = segments.new_tensor([0, *lengths]).cumsum(0, dtype=torch.int32)
+        # LMEngine keeps the original mask before shifting next-token labels.
+        if "input_token_loss_mask" in data:
+            supervised = data["input_token_loss_mask"][i, cu[:-1]]
+        elif "loss_mask" in data:
+            supervised = data["loss_mask"][i, cu[1:] - 1]
+        else:
+            supervised = None
+        if supervised is not None and supervised.any():
+            raise ValueError("The first token of each packed segment must be masked")
+        mb = {"cu_seqlens": cu, "max_seqlen": max(lengths)}
+        for key, value in data.items():
+            if key in ("attention_mask", "segment_lengths"):
+                continue
+            if is_multi_modal_key(key):
+                mb[key] = value[i : i + 1]
+            elif torch.is_tensor(value) and value.shape[:2] == mask.shape:
+                mb[key] = value[i, :size]
+            else:
+                raise ValueError(f"Unsupported field in prepacked input: {key}")
+        mbs.append(mb)
+        sizes.append(size)
+    return MicroBatchList(
+        data={},
+        mb_spec=mb_spec,
+        mbs=mbs,
+        group_lens=sizes,
+        prepacked=True,
+        forward_indices=list(range(len(mbs))),
+        backward_indices=list(range(len(mbs))),
+    )
 
 
 def split_padded_tensor_dict_into_mb_list(
@@ -1106,9 +1195,8 @@ def split_padded_tensor_dict_into_mb_list(
         )
         if not sync_mbs or not dist.is_initialized():
             break
-        all_n_mbs: list[int | None] = [None] * dist.get_world_size(group)
-        dist.all_gather_object(all_n_mbs, len(group_indices), group=group)
-        synchronized_n_mbs = max(n for n in all_n_mbs if n is not None)
+        all_n_mbs = gather_microbatch_counts(len(group_indices), group)
+        synchronized_n_mbs = max(all_n_mbs)
         if all(n == synchronized_n_mbs for n in all_n_mbs):
             break
         target_n_mbs = synchronized_n_mbs
