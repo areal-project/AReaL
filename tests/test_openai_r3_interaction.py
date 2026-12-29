@@ -316,3 +316,116 @@ def test_serialization_configures_r3_for_cached_missing_route_leaf():
         rtol=0,
         atol=0,
     )
+
+
+def test_qwen4_concat_routes_only_materialize_exported_branches(monkeypatch):
+    from types import SimpleNamespace
+
+    from areal.experimental.openai.client import _qwen4_routing_start
+
+    class Qwen4VLProcessor:
+        pass
+
+    engine = SimpleNamespace(
+        config=SimpleNamespace(backend="sglang:d8t1", return_routed_experts=True)
+    )
+    processor = Qwen4VLProcessor()
+    monkeypatch.setenv("AREAL_QWEN4_R3_COMPACT", "1")
+
+    def tree(compact):
+        def turn(parent, prompt_len, shift):
+            node = InteractionWithTokenLogpReward(
+                parent=parent,
+                chat_template_type="concat",
+                r3_num_moe_layers=40,
+                r3_topk=8,
+                mm_token_type_ids=[1, 1] + [0] * (prompt_len - 2),
+                multi_modal_input={"image_grid_thw": torch.tensor([[1, 2, 2]])},
+            )
+            start = _qwen4_routing_start(engine, processor, node) if compact else None
+            ids = np.arange((prompt_len + 1) * 320, dtype=np.int32).reshape(-1, 40, 8)
+            routes = (ids + shift) % 256
+            node.model_response = _response(
+                input_tokens=list(range(prompt_len)),
+                output_tokens=[prompt_len, prompt_len + 1],
+                routed=routes[start:].astype(np.uint8) if compact else routes,
+            )
+            node.model_response.routed_experts_start_len = start
+            return node
+
+        root = turn(None, 6, 1)
+        child = turn(root, 11, 2)
+        return [turn(child, 15, 3), turn(root, 12, 4)]
+
+    for leaf, reference in zip(tree(True), tree(False), strict=True):
+        actual = leaf.to_tensor_dict()
+        expected = reference.to_tensor_dict()
+        assert actual["routed_experts"].dtype == torch.uint8
+        assert "routed_experts" not in leaf.parent._cache
+        assert (
+            leaf.model_response.routed_experts_start_len
+            == len(leaf.parent.seq_tokens) - 1
+        )
+        for key, tensor in expected.items():
+            if torch.is_tensor(tensor):
+                assert torch.equal(actual[key], tensor), key
+        restored = deserialize_interactions(
+            serialize_interactions({"leaf": leaf}, r3_num_moe_layers=40, r3_topk=8)
+        )
+        assert torch.equal(
+            restored["leaf"].to_tensor_dict()["routed_experts"],
+            expected["routed_experts"],
+        )
+        # Ancestors can also be exported explicitly after exporting a leaf.
+        assert torch.equal(
+            leaf.parent.to_tensor_dict()["routed_experts"],
+            reference.parent.to_tensor_dict()["routed_experts"],
+        )
+
+
+def test_qwen4_compact_routes_require_recipe_and_replay(monkeypatch):
+    from types import SimpleNamespace
+
+    from areal.experimental.openai.client import _qwen4_routing_start
+
+    class Qwen4VLProcessor:
+        pass
+
+    engine = SimpleNamespace(
+        config=SimpleNamespace(backend="sglang:d8t1", return_routed_experts=True)
+    )
+    node = InteractionWithTokenLogpReward(chat_template_type="concat")
+    processor = Qwen4VLProcessor()
+    monkeypatch.delenv("AREAL_QWEN4_R3_COMPACT", raising=False)
+    assert _qwen4_routing_start(engine, processor, node) is None
+    monkeypatch.setenv("AREAL_QWEN4_R3_COMPACT", "1")
+    assert _qwen4_routing_start(engine, processor, node) == 0
+    assert _qwen4_routing_start(engine, object(), node) is None
+    engine.config.return_routed_experts = False
+    assert _qwen4_routing_start(engine, processor, node) is None
+    engine.config.return_routed_experts = True
+    node.chat_template_type = "hf"
+    assert _qwen4_routing_start(engine, processor, node) is None
+    node.chat_template_type = "concat"
+    node.parent = InteractionWithTokenLogpReward()
+    with pytest.raises(ValueError, match="lacks sampled route history"):
+        _qwen4_routing_start(engine, processor, node)
+
+
+def test_long_concat_without_route_capture_preserves_recursion_depth():
+    # More than half the default Python recursion limit, with one sampled
+    # token per turn and no intermediate tensor exports.
+    parent = None
+    for turn in range(600):
+        parent = InteractionWithTokenLogpReward(
+            model_response=_response(
+                input_tokens=list(range(turn + 1)),
+                output_tokens=[turn + 1],
+                routed=None,
+            ),
+            parent=parent,
+            chat_template_type="concat",
+        )
+    result = parent.to_tensor_dict()
+    assert result["loss_mask"].sum().item() == 600
+    assert "routed_experts" not in result

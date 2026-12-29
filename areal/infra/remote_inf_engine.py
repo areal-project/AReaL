@@ -1410,7 +1410,11 @@ class RemoteInfEngine(InferenceEngine):
                         )
                     record_server_timing(result)
                     try:
-                        parsed = self.backend.parse_generation_response(result)
+                        parse_response = (
+                            getattr(routed_request, "response_parser", None)
+                            or self.backend.parse_generation_response
+                        )
+                        parsed = parse_response(result)
                     except ModelExecutionTimeoutError as exc:
                         return exc, "aborted"
                     if parsed.stop_reason not in (
@@ -1464,7 +1468,11 @@ class RemoteInfEngine(InferenceEngine):
                             f"Expected JSON dict response, got {type(result).__name__}"
                         )
                     record_server_timing(result)
-                    gen_result = self.backend.parse_generation_response(result)
+                    parse_response = (
+                        getattr(http_req, "response_parser", None)
+                        or self.backend.parse_generation_response
+                    )
+                    gen_result = parse_response(result)
                 except ModelExecutionTimeoutError as exc:
                     if generation_errors:
                         raise RuntimeError(
@@ -1594,6 +1602,9 @@ class RemoteInfEngine(InferenceEngine):
             routed_experts=final_routed_experts,
             sglang_server_timings=server_timings,
             sglang_worker_finished_at=time.time() if server_timings else None,
+            routed_experts_start_len=req.routed_experts_start_len
+            if final_routed_experts is not None
+            else None,
         )
         return response
 
