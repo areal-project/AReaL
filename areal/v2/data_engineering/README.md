@@ -62,9 +62,12 @@ python -m areal.v2.data_engineering inspect run
   `default_registry().register` 注册自定义算子，或在 `OperatorContext.create` 生命周期内单独消费
   `execute(inputs, ctx).records`。自定义源设置 `is_source = True`。
 - 每条内部记录采用中性结构 `DataRecord(task_id, data, files)`，不内置特定业务视图假设：文件路径相对配置文件解析；`ingest` 支持
-  `table`（JSONL/Parquet 文件或原生导出目录，含 `hf_arrow`，可选 `id_field` 与 `fields` 投影）、`directory`
-  （fail-closed，必须显式声明 `include` glob，并支持可选 `exclude`、`text_fields`、`json_file`）和
-  `harbor`（按 Harbor Task Spec 导入 `instruction.md` 与任务文件）。省略平铺行的 ID 时，以记录字段摘要作为 ID。
+  `table`（单文件、分片通配符 glob 或原生导出目录，含 `hf_arrow`，可选 `id_field`、`fields` 投影与
+  `source_path_field`）、`directory`（fail-closed，必须显式声明 `include` glob，并支持可选 `exclude`、
+  `text_fields`、`json_file`）、`harbor`（按 Harbor Task Spec 导入 `instruction.md` 与任务文件）以及
+  `harbor_trials`（读取 Harbor Job/Trial 目录中的 `result.json` 与 ATIF v1/v2 `trajectory.json`
+  / `.atif.jsonl`，严格区分正常 0 分与执行/超时故障，仅记录标量 `usage` 计数而不保存 `token_ids`，并投影为干净的
+  `messages`/`tools`）。省略平铺行的 ID 时，以记录字段摘要作为 ID。
 - `dedup_exclude` 支持 `dedup_fields`、`exclude` 文件列表、`exclude_splits` 和 `exclude_families`
   （可配置 `split_field`/`family_field`）。按 ID、规范化内容或家族任一命中排除，重复内容但字段或文件冲突时报错。
   `filter_select` 对 `data` 中字段的比较条件取交集，空值不参与比较；`group_by` + `quotas` 限定各组上限，`seed`
@@ -75,7 +78,13 @@ python -m areal.v2.data_engineering inspect run
 - `calibrate` 以关键字参数 `task_id, data, attempt, params` 调用求解函数（`attempt` 从 0 开始），可通过
   `input_fields` / `grader_fields` 显式限定求解器与评分器可见的字段；省略 `grader` 时要求求解函数返回布尔判定。`map` 调用
   `implementation(*, task_id, data, params) -> dict`（支持 `input_fields`、`replace_data` 与
-  `expand: true` 一对多展开），默认将返回字典合并回 `record.data`。
+  `expand: true` 一对多展开），默认将返回字典合并回 `record.data`。`join` 算子以声明式配置合并多路标量输入（支持
+  `join: {strategy, anchor, on}` 外键 N-to-1
+  关联、`fields`、`prefixes`、`on_conflict: error|anchor|overwrite` 与
+  `include_files`）。`pack_sft` 算子复用 `areal/dataset/swe_sft` 清洗、模板补丁与掩码逻辑，将干净的 `messages`
+  或 ATIF `steps` 打包为目标模型 tokenizer 对应的 `input_ids`/`loss_mask`（自动剔除加密/脱敏思考块、支持
+  `compaction` 切段、按回合监督列表 `supervised_turns_field`、`max_length` 过滤与 `RequestCache`
+  缓存），可直接衔接 `export(format="hf_arrow")` 输出标准预分词 SFT 数据集。
 - `BusinessFailure` 标记业务拒绝，映射时丢弃该行，标定时计一次未通过。只有 `TransientInfraError`
   触发指数退避。重试耗尽后映射中止，标定从有效分母剔除该次请求。其他异常停止调度并向上传播。重复执行原命令可以恢复已提交的请求，运行时计数见命令输出。
   请求键包含操作类型、实现及源码摘要、参数、输入载荷和尝试序号。外部状态变化需显式更新参数。
@@ -89,10 +98,11 @@ python -m areal.v2.data_engineering inspect run
   schema；`hf_arrow` 通过 HuggingFace `Dataset.save_to_disk` 导出，当包含预分词列 `input_ids` 与
   `loss_mask` 时会校验对齐性并写入 `.areal_swe_sft.json` 标记。 Harbor 与 `directory` 资产文件存入
   `BlobStore` 并按摘要引用流转，导出时按需物化。多阶段场景可通过 `steps[].id` 与 `steps[].inputs`（支持标量角色和 `[a, b]`
-  集合角色）声明扇出/扇入 DAG，通过 `join: {strategy: strict|inner|left|gate, anchor}` 显式指定多输入关联策略（默认
-  `strict`），通过 `external_tool` 算子以只读 `inputs/`、`contract/inputs.json` 与可写 `output/`
-  契约调用任意外部进程/独立环境工具（支持 `expand: true` 一对多输出）：配置类环境变量（`pass_env`）的值经单向哈希计入缓存身份，凭据仅通过
-  `secret_env` 注入且不落盘，影响算法结果的模型/提示词/版本建议显式写入 `params`；`outputs` 契约默认拒绝空产物透传（可配置
+  集合角色）声明扇出/扇入 DAG，通过 `join: {strategy: strict|inner|left|gate, anchor, on}`
+  显式指定多输入关联与外键 N-to-1 关联策略（默认 `strict`），通过 `external_tool` 算子以只读
+  `inputs/`、`contract/inputs.json` 与可写 `output/` 契约调用任意外部进程/独立环境工具（支持 `expand: true`
+  一对多输出）：配置类环境变量（`pass_env`）的值经单向哈希计入缓存身份，凭据仅通过 `secret_env`
+  注入且不落盘，影响算法结果的模型/提示词/版本建议显式写入 `params`；`outputs` 契约默认拒绝空产物透传（可配置
   `result_required`、`required_files`、`schema` 或显式 `allow_passthrough`）。多路产物可由
   `export(format="harbor")` 通过显式 `harbor` 槽位映射
   （`instruction`/`environment`/`solution`/`tests`/`task_toml`/`extra_dirs`/`metadata_files`）打包成标准
