@@ -23,7 +23,7 @@ from areal.engine.megatron_utils.fp8 import (
     quantize_params,
 )
 from areal.infra.platforms import current_platform
-from areal.models.mcore.registry import unwrap_to_gpt_model
+from areal.models.mcore.registry import bridge_hf_config, unwrap_to_gpt_model
 from areal.utils import logging
 from areal.utils.hf_utils import (
     HF_MODEL_ASSET_FILES,
@@ -78,6 +78,7 @@ def _maybe_convert_to_torch_fp8_params(
     converted_params: list,
     quantization_config,
     fp8_direct_convert: bool,
+    bridge=None,
 ):
     """Convert HF-format parameters to PyTorch FP8 format if quantization is configured.
 
@@ -98,6 +99,10 @@ def _maybe_convert_to_torch_fp8_params(
     """
     if quantization_config is None:
         return converted_names, converted_params
+
+    # Mixed storage can contain BF16 tensors even with direct conversion enabled.
+    if hasattr(bridge, "quantize_hf_weights"):
+        return bridge.quantize_hf_weights(converted_names, converted_params)
 
     if fp8_direct_convert:
         # Direct FP8 conversion: convert FP8BlockwiseTensorHelper to PyTorch FP8
@@ -315,6 +320,7 @@ def _emit_stacked_moe_expert_sd(
             last_converted_params,
             quantization_config,
             fp8_direct_convert,
+            bridge=bridge,
         )
         # Only ep_rank==0 contributes to the on-disk shard; other EP ranks
         # discard so their expert_sd stays empty (collectives have already
@@ -369,6 +375,7 @@ def _emit_per_expert_flat_expert_sd(
             converted_params,
             quantization_config,
             fp8_direct_convert,
+            bridge=bridge,
         )
         for n, p in zip(converted_names, converted_params):
             assert n not in expert_sd, n
@@ -614,6 +621,7 @@ def save_weights_to_hf_with_mbridge_fast(
             converted_params,
             quantization_config,
             fp8_direct_convert,
+            bridge=bridge,
         )
         for n, p in zip(converted_names, converted_params):
             assert n not in non_expert_sd, n
@@ -784,15 +792,19 @@ def save_weights_to_hf_with_mbridge_fast(
         for wm in weight_map_list:
             bin_index["weight_map"].update(wm)
 
-    # 7. save metadata
-    if dist.get_rank() == 0:
+    # Only the engine knows when all expert data-parallel writers are done.
+    # Return a rank-zero callback so index and asset failures are broadcast too.
+    def finalize():
         with open(os.path.join(weights_path, "model.safetensors.index.json"), "w") as f:
             json.dump(bin_index, f, indent=4)
         finalize_hf_export(
-            bridge.hf_config,
+            bridge_hf_config(bridge),
             weights_path,
             source_model_path=base_model_path,
+            weight_map=bin_index["weight_map"],
         )
+
+    return finalize
 
 
 def save_critic_value_head(models, weights_path):

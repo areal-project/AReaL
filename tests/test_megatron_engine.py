@@ -115,7 +115,7 @@ def test_native_mbridge_save_finalizes_hf_config(monkeypatch, tmp_path):
     engine.bridge_cls = "mbridge"
     engine.mcore_config = SimpleNamespace(use_mbridge_save=True)
     engine.config = SimpleNamespace(is_critic=False, path="/models/source")
-    engine.bridge = Mock(safetensor_io=object())
+    engine.bridge = Mock(safetensor_io=object(), prepare_hf_export=None)
     engine.process_group_initialized = True
     engine._cpu_group = object()
 
@@ -132,7 +132,8 @@ def test_native_mbridge_save_finalizes_hf_config(monkeypatch, tmp_path):
     )
     monkeypatch.setattr(dist, "get_rank", lambda: 0)
     monkeypatch.setattr(dist, "barrier", lambda **_kwargs: None)
-    monkeypatch.setattr(current_platform, "synchronize", lambda: None)
+    monkeypatch.setattr(dist, "broadcast_object_list", Mock())
+    monkeypatch.setattr("areal.engine.megatron_engine.current_platform", Mock())
 
     engine._save_model_to_hf(str(tmp_path), base_model_path=str(tmp_path))
 

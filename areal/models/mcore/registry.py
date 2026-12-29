@@ -345,6 +345,11 @@ def _configure_actor_output_layers(
         )
 
 
+def bridge_hf_config(bridge):
+    """Use the full checkpoint config when the bridge operates on a submodel."""
+    return getattr(bridge, "full_hf_config", bridge.hf_config)
+
+
 # Model registry for different architectures
 def make_hf_and_mcore_config(
     hf_path: str,
@@ -353,7 +358,7 @@ def make_hf_and_mcore_config(
     bridge_type: str = "mbridge",
 ) -> tuple[PretrainedConfig, TransformerConfig]:
     if bridge is not None and bridge_type == "mbridge":
-        hf_config = bridge.hf_config
+        hf_config = bridge_hf_config(bridge)
         hf_config._name_or_path = hf_path
         return hf_config, bridge.config
     elif bridge is not None and bridge_type == "megatron-bridge":

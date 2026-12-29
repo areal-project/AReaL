@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 from contextlib import contextmanager
+from dataclasses import dataclass
 from typing import Any
 
 import torch
@@ -9,6 +10,7 @@ import torch.distributed.nn.functional as dist_F
 from megatron.core import parallel_state as mpu
 from megatron.core.packed_seq_params import PackedSeqParams
 from megatron.core.transformer.multi_token_prediction import roll_tensor
+from megatron.core.utils import unwrap_model
 
 from areal.engine.core.model import SequencePackingMode
 from areal.utils.data import (
@@ -478,11 +480,22 @@ def _reconstruct_padded_2d(
     return input_ids_2d, attention_mask, seq_lens, max_seqlen
 
 
+@dataclass
+class _ModelPackedSeqParams(PackedSeqParams):
+    # The unpadded count includes prompts and is identical on all TP/CP ranks.
+    valid_tokens: torch.Tensor | None = None
+
+
 def _build_thd_packed_seq_params(
-    cu_seqlens: torch.Tensor, max_seqlen: int
-) -> PackedSeqParams:
+    cu_seqlens: torch.Tensor,
+    max_seqlen: int,
+    original_cu_seqlens: torch.Tensor | None = None,
+) -> _ModelPackedSeqParams:
     """Build THD metadata for sequences already aligned by AReaL."""
-    return PackedSeqParams(
+    return _ModelPackedSeqParams(
+        valid_tokens=original_cu_seqlens[-1]
+        if original_cu_seqlens is not None
+        else None,
         qkv_format="thd",
         cu_seqlens_q=cu_seqlens,
         max_seqlen_q=max_seqlen,
@@ -604,6 +617,22 @@ def _prepare_wrapper_packed_positions(
     )
 
 
+def build_packed_padding_mask(
+    cu_seqlens: torch.Tensor, original_cu_seqlens: torch.Tensor, num_tokens: int
+) -> torch.Tensor:
+    """Mark aligned tails in global THD order, before model-owned CP/SP splits."""
+    lengths = original_cu_seqlens.diff()
+    if cu_seqlens.numel() == original_cu_seqlens.numel() + 1:
+        # Fixed-size batches can append a segment made entirely of padding.
+        lengths = torch.nn.functional.pad(lengths, (0, 1))
+    elif cu_seqlens.shape != original_cu_seqlens.shape:
+        raise ValueError("Original and aligned packs must have the same segment count")
+    ends = cu_seqlens[:-1] + lengths
+    return torch.arange(
+        num_tokens, device=cu_seqlens.device
+    ) >= torch.repeat_interleave(ends, cu_seqlens.diff(), output_size=num_tokens)
+
+
 def packed_context_parallel_forward(
     model: torch.nn.Module,
     input_: dict[str, Any],
@@ -615,6 +644,7 @@ def packed_context_parallel_forward(
     return_hidden_states: bool = False,
     use_wrapper_packed_seq: bool = False,
     language_model_only: bool = False,
+    original_cu_seqlens: torch.Tensor | None = None,
 ):
     if use_model_packed_seq and use_wrapper_packed_seq:
         raise ValueError(
@@ -685,7 +715,9 @@ def packed_context_parallel_forward(
             input_ids, attention_mask, _, max_seqlen = _reconstruct_padded_2d(
                 input_ids, cu_seqlens, input_.get("max_seqlen")
             )
-            packed_seq_params = _build_thd_packed_seq_params(cu_seqlens, max_seqlen)
+            packed_seq_params = _build_thd_packed_seq_params(
+                cu_seqlens, max_seqlen, original_cu_seqlens
+            )
             position_ids = None
         elif use_wrapper_packed_seq or not needs_padded_form:
             if attention_mask is not None or tree_triton_data is not None:
@@ -758,10 +790,19 @@ def packed_context_parallel_forward(
     if dense_mask_text_forward:
         position_ids = None
 
+    extra_forward_kwargs: dict[str, Any] = {}
+    if (
+        use_model_packed_seq
+        and original_cu_seqlens is not None
+        and getattr(unwrap_model(model), "supports_packed_padding_mask", False) is True
+    ):
+        extra_forward_kwargs["padding_mask"] = build_packed_padding_mask(
+            cu_seqlens, original_cu_seqlens, packed_num_tokens
+        )
+
     # MTP training: convert the supervision mask to the exact layout used by
     # this forward. MCore 0.19 derives targets from input_ids and performs the
     # boundary-safe rolls internally.
-    extra_forward_kwargs: dict[str, Any] = {}
     mtp_loss_mask = input_.get("mtp_loss_mask", None)
     mtp_version_mask = input_.get("mtp_version_mask", None)
     if mtp_version_mask is not None and mtp_loss_mask is None:
