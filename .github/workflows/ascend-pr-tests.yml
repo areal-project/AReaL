@@ -499,6 +499,9 @@ jobs:
           }
           trap cleanup EXIT
 
+          source scripts/ascend_ci_inputs.sh
+          configure_megatron_locks "$compute_tmpdir"
+
           finish_log() {
             local name="$1"
             local status="$2"
@@ -865,32 +868,16 @@ jobs:
         run: |
           set -euo pipefail
 
-          prepare_dataset() {
-            python - <<'PY'
-          from datasets import load_dataset
+          source scripts/ascend_ci_inputs.sh
+          export HF_HOME="${HF_HOME:-${XDG_CACHE_HOME:-$HOME/.cache}/huggingface}"
+          configure_training_cache "${AREAL_E2E_WORK_DIR:?}"
+          prepare_geometry3k hiyouga/geometry3k train test
 
-          for split in ("train", "test"):
-              dataset = load_dataset("hiyouga/geometry3k", split=split)
-              assert len(dataset) > 0, f"Geometry3K {split} split is empty"
-              print(f"Cached Geometry3K {split}: {len(dataset)} examples")
-          PY
-          }
-
-          if HF_HUB_OFFLINE=1 HF_DATASETS_OFFLINE=1 prepare_dataset; then
-            exit 0
-          fi
-
-          for attempt in 1 2 3; do
-            if prepare_dataset; then
-              exit 0
-            fi
-            if [[ "${attempt}" -lt 3 ]]; then
-              echo "Geometry3K download attempt ${attempt} failed; retrying"
-              sleep "$((attempt * 30))"
-            fi
-          done
-          echo "::error::Geometry3K preparation failed after 3 attempts"
-          exit 1
+          # The offline training step must reuse the prepared cache and writable locks.
+          {
+            echo "HF_DATASETS_CACHE=$HF_DATASETS_CACHE"
+            echo "MEGATRON_CONFIG_LOCK_DIR=$MEGATRON_CONFIG_LOCK_DIR"
+          } >> "$GITHUB_ENV"
 
       - name: Run Geometry3K training E2E
         timeout-minutes: 32
