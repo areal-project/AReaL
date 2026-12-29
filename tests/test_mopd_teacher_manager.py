@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import threading
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -553,3 +554,428 @@ def test_mopd_phase_closes_teacher_when_any_consumer_drain_has_no_ack():
 
     assert "close" in events
     assert "release" not in events
+
+
+class _PersistentPhaseController(_PersistentController):
+    def __init__(self, initial_path: str, *, fail_first_compute_on: str | None = None):
+        super().__init__()
+        self.current_teacher = Path(initial_path).name.removesuffix(".ready")
+        self.fail_first_compute_on = fail_first_compute_on
+        self.on_compute: object = None
+
+    def load(self, meta: SaveLoadMeta) -> None:
+        super().load(meta)
+        self.current_teacher = Path(meta.path).name.removesuffix(".ready")
+
+    def assert_mopd_runtime_topology(self) -> None:
+        self.events.append(f"topology:{self.current_teacher}")
+
+    def compute_logp_padded(self, subset):
+        self.events.append(f"compute:{self.current_teacher}:{len(subset)}")
+        if callable(self.on_compute):
+            self.on_compute(self.current_teacher)
+        if self.fail_first_compute_on == self.current_teacher:
+            self.fail_first_compute_on = None
+            raise RuntimeError(f"scoring failed on {self.current_teacher}")
+        value = {"t0": 1.0, "t1": 2.0, "t2": 4.0}[self.current_teacher]
+        return [torch.full((2,), value) for _ in subset], []
+
+    def strict_clear_batches(self, *targets):
+        del targets
+        self.events.append(f"clear:{self.current_teacher}")
+        return _receipt("mopd-teacher")
+
+
+def test_mopd_phase_release_discards_unconsumed_prefetched_local_checkpoint(tmp_path):
+    """A recoverable mid-phase failure must not wedge local_memory staging on the next batch."""
+    source_root = tmp_path / "source"
+    source_root.mkdir()
+    checkpoints = {
+        tid: _write_checkpoint(source_root, tid, f"payload-{tid}".encode())
+        for tid in ("t0", "t1", "t2")
+    }
+    staging_root = tmp_path / "staging"
+    config = MOPDConfig(
+        teachers={
+            tid: MOPDTeacherSpec(path=str(path)) for tid, path in checkpoints.items()
+        },
+        teacher_groups={
+            "g01": {"t0": 1.0, "t1": 1.0},
+            "g2": {"t2": 2.0},
+        },
+        manager=MOPDTeacherManagerConfig(
+            type="local_memory",
+            staging_root=str(staging_root),
+        ),
+    )
+    created: list[_PersistentPhaseController] = []
+    manager_box: list[PersistentTeacherManager] = []
+
+    def factory(path: str) -> _PersistentPhaseController:
+        ctrl = _PersistentPhaseController(path, fail_first_compute_on="t0")
+
+        def _on_compute(teacher_id: str) -> None:
+            if teacher_id == "t0":
+                provider = manager_box[0]._provider
+                assert isinstance(provider, LocalMemoryCheckpointProvider)
+                assert provider._future is not None
+                provider._future.result(timeout=5.0)
+
+        ctrl.on_compute = _on_compute
+        created.append(ctrl)
+        return ctrl
+
+    manager = PersistentTeacherManager(config, factory)
+    manager_box.append(manager)
+    events: list[str] = []
+    phase = MOPDTeacherPhase(
+        config=config,
+        manager=manager,
+        actor=_PhaseActor(events),
+    )
+
+    try:
+        # First batch needs t0 then t1; t1 finishes prefetching before t0 scoring fails.
+        with pytest.raises(RuntimeError, match="scoring failed on t0"):
+            phase.materialize([{"mopd_route": "g01"}])
+
+        assert manager.state is TeacherManagerState.OFFLOADED
+        # Unconsumed t1 snapshot must not remain staged on disk.
+        assert not list(staging_root.rglob("*.ready"))
+
+        # Next batch needs t2; staging must not fail with "already holds ready checkpoint 't1'".
+        result = phase.materialize([{"mopd_route": "g2"}])
+        torch.testing.assert_close(
+            result[0]["mopd_teacher_logp_sum"],
+            torch.full((2,), 8.0),
+            rtol=0.0,
+            atol=0.0,
+        )
+        assert not list(staging_root.rglob("*.ready"))
+        assert len(created) == 1
+    finally:
+        phase.close()
+
+
+def test_mopd_phase_release_waits_and_discards_inflight_prefetch(tmp_path, monkeypatch):
+    """Release waits for an in-flight background copy and removes its staged directory."""
+    source_root = tmp_path / "source"
+    source_root.mkdir()
+    checkpoints = {
+        tid: _write_checkpoint(source_root, tid, f"payload-{tid}".encode())
+        for tid in ("t0", "t1", "t2")
+    }
+    staging_root = tmp_path / "staging"
+    config = MOPDConfig(
+        teachers={
+            tid: MOPDTeacherSpec(path=str(path)) for tid, path in checkpoints.items()
+        },
+        teacher_groups={
+            "g01": {"t0": 1.0, "t1": 1.0},
+            "g2": {"t2": 1.0},
+        },
+        manager=MOPDTeacherManagerConfig(
+            type="local_memory",
+            staging_root=str(staging_root),
+        ),
+    )
+
+    copy_started = threading.Event()
+    allow_copy_finish = threading.Event()
+    orig_copy = LocalMemoryCheckpointProvider._copy_snapshot
+
+    def slow_copy(self, teacher_id: str, source: Path) -> Path:
+        if teacher_id == "t1":
+            copy_started.set()
+            assert allow_copy_finish.wait(timeout=5.0)
+        return orig_copy(self, teacher_id, source)
+
+    monkeypatch.setattr(LocalMemoryCheckpointProvider, "_copy_snapshot", slow_copy)
+
+    def factory(path: str) -> _PersistentPhaseController:
+        ctrl = _PersistentPhaseController(path, fail_first_compute_on="t0")
+
+        def _on_compute(teacher_id: str) -> None:
+            if teacher_id == "t0":
+                assert copy_started.wait(timeout=5.0)
+                # Let t1 finish right after t0 raises so release() observes an in-flight future.
+                threading.Timer(0.05, allow_copy_finish.set).start()
+
+        ctrl.on_compute = _on_compute
+        return ctrl
+
+    manager = PersistentTeacherManager(config, factory)
+    phase = MOPDTeacherPhase(
+        config=config,
+        manager=manager,
+        actor=_PhaseActor([]),
+    )
+
+    try:
+        with pytest.raises(RuntimeError, match="scoring failed on t0"):
+            phase.materialize([{"mopd_route": "g01"}])
+
+        assert manager.state is TeacherManagerState.OFFLOADED
+        assert not list(staging_root.rglob("*.ready"))
+
+        result = phase.materialize([{"mopd_route": "g2"}])
+        torch.testing.assert_close(
+            result[0]["mopd_teacher_logp_sum"],
+            torch.full((2,), 4.0),
+            rtol=0.0,
+            atol=0.0,
+        )
+    finally:
+        allow_copy_finish.set()
+        phase.close()
+
+
+def test_persistent_manager_release_in_empty_state_discards_prefetched_snapshot(
+    tmp_path,
+):
+    """Release discards unconsumed staged checkpoints even before any controller is loaded."""
+    source_root = tmp_path / "source"
+    source_root.mkdir()
+    t0 = _write_checkpoint(source_root, "t0", b"first")
+    t1 = _write_checkpoint(source_root, "t1", b"second")
+    staging_root = tmp_path / "staging"
+    controller = _PersistentController()
+    manager = PersistentTeacherManager(
+        _config(
+            {"t0": t0, "t1": t1},
+            manager_type="local_memory",
+            staging_root=staging_root,
+        ),
+        lambda _: controller,
+    )
+
+    try:
+        manager.pre_fetch("t0")
+        assert isinstance(manager._provider, LocalMemoryCheckpointProvider)
+        assert manager._provider._future is not None
+        manager._provider._future.result(timeout=5.0)
+        manager.release(_receipt())
+
+        assert manager.state is TeacherManagerState.EMPTY
+        assert not list(staging_root.rglob("*.ready"))
+
+        manager.pre_fetch("t1")
+        assert manager.load("t1") is controller
+    finally:
+        manager.close()
+
+
+def test_local_memory_provider_recovers_after_transient_copy_failure(
+    tmp_path, monkeypatch
+):
+    """A failed background copy clears its future so subsequent staging retries succeed."""
+    source_root = tmp_path / "source"
+    source_root.mkdir()
+    t0 = _write_checkpoint(source_root, "t0", b"first")
+    t1 = _write_checkpoint(source_root, "t1", b"second")
+    staging_root = tmp_path / "staging"
+    provider = LocalMemoryCheckpointProvider(
+        _config(
+            {"t0": t0, "t1": t1},
+            manager_type="local_memory",
+            staging_root=staging_root,
+        )
+    )
+
+    orig_copy = LocalMemoryCheckpointProvider._copy_snapshot
+    attempts = 0
+
+    def flaky_copy(self, teacher_id: str, source: Path) -> Path:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise OSError("transient NFS read error")
+        return orig_copy(self, teacher_id, source)
+
+    monkeypatch.setattr(LocalMemoryCheckpointProvider, "_copy_snapshot", flaky_copy)
+
+    try:
+        provider.pre_fetch("t0")
+        with pytest.raises(OSError, match="transient NFS read error"):
+            provider.resolve("t0")
+
+        # Retrying the same teacher must start a fresh copy and succeed.
+        ready = provider.resolve("t0")
+        assert ready.name == "t0.ready"
+        assert (ready / "model.safetensors").read_bytes() == b"first"
+        provider.consumed("t0")
+
+        # Switching to another teacher also works cleanly.
+        provider.pre_fetch("t1")
+        ready_t1 = provider.resolve("t1")
+        assert (ready_t1 / "model.safetensors").read_bytes() == b"second"
+    finally:
+        provider.close()
+
+
+def test_local_memory_provider_prefetch_surfaces_and_clears_failed_same_teacher_future(
+    tmp_path, monkeypatch
+):
+    """Re-calling pre_fetch for a teacher whose background copy failed surfaces and clears it."""
+    source_root = tmp_path / "source"
+    source_root.mkdir()
+    t0 = _write_checkpoint(source_root, "t0", b"first")
+    staging_root = tmp_path / "staging"
+    provider = LocalMemoryCheckpointProvider(
+        _config(
+            {"t0": t0},
+            manager_type="local_memory",
+            staging_root=staging_root,
+        )
+    )
+
+    orig_copy = LocalMemoryCheckpointProvider._copy_snapshot
+    attempts = 0
+
+    def flaky_copy(self, teacher_id: str, source: Path) -> Path:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise OSError("transient copy failure")
+        return orig_copy(self, teacher_id, source)
+
+    monkeypatch.setattr(LocalMemoryCheckpointProvider, "_copy_snapshot", flaky_copy)
+
+    try:
+        provider.pre_fetch("t0")
+        assert provider._future is not None
+        with pytest.raises(OSError, match="transient copy failure"):
+            provider._future.result(timeout=5.0)
+
+        # Second pre_fetch must not silently succeed while leaving the dead future stuck.
+        with pytest.raises(OSError, match="transient copy failure"):
+            provider.pre_fetch("t0")
+
+        # Third pre_fetch retries cleanly and succeeds.
+        provider.pre_fetch("t0")
+        ready = provider.resolve("t0")
+        assert (ready / "model.safetensors").read_bytes() == b"first"
+    finally:
+        provider.close()
+
+
+def test_mopd_phase_release_discards_failed_background_prefetch_cleanly(
+    tmp_path, monkeypatch
+):
+    """Release clears a failed unused prefetch without masking recovery on the next batch."""
+    source_root = tmp_path / "source"
+    source_root.mkdir()
+    checkpoints = {
+        tid: _write_checkpoint(source_root, tid, f"payload-{tid}".encode())
+        for tid in ("t0", "t1", "t2")
+    }
+    staging_root = tmp_path / "staging"
+    config = MOPDConfig(
+        teachers={
+            tid: MOPDTeacherSpec(path=str(path)) for tid, path in checkpoints.items()
+        },
+        teacher_groups={
+            "g01": {"t0": 1.0, "t1": 1.0},
+            "g2": {"t2": 1.0},
+        },
+        manager=MOPDTeacherManagerConfig(
+            type="local_memory",
+            staging_root=str(staging_root),
+        ),
+    )
+
+    orig_copy = LocalMemoryCheckpointProvider._copy_snapshot
+    t1_failed = threading.Event()
+
+    def fail_t1_copy(self, teacher_id: str, source: Path) -> Path:
+        if teacher_id == "t1":
+            t1_failed.set()
+            raise OSError("t1 staging disk error")
+        return orig_copy(self, teacher_id, source)
+
+    monkeypatch.setattr(LocalMemoryCheckpointProvider, "_copy_snapshot", fail_t1_copy)
+
+    manager_box: list[PersistentTeacherManager] = []
+
+    def factory(path: str) -> _PersistentPhaseController:
+        ctrl = _PersistentPhaseController(path, fail_first_compute_on="t0")
+
+        def _on_compute(teacher_id: str) -> None:
+            if teacher_id == "t0":
+                assert t1_failed.wait(timeout=5.0)
+                provider = manager_box[0]._provider
+                assert isinstance(provider, LocalMemoryCheckpointProvider)
+                assert provider._future is not None
+                with pytest.raises(OSError, match="t1 staging disk error"):
+                    provider._future.result(timeout=5.0)
+
+        ctrl.on_compute = _on_compute
+        return ctrl
+
+    manager = PersistentTeacherManager(config, factory)
+    manager_box.append(manager)
+    phase = MOPDTeacherPhase(
+        config=config,
+        manager=manager,
+        actor=_PhaseActor([]),
+    )
+
+    try:
+        with pytest.raises(RuntimeError, match="scoring failed on t0"):
+            phase.materialize([{"mopd_route": "g01"}])
+
+        assert manager.state is TeacherManagerState.OFFLOADED
+
+        # Next batch for t2 must succeed without hitting t1's discarded prefetch error.
+        result = phase.materialize([{"mopd_route": "g2"}])
+        torch.testing.assert_close(
+            result[0]["mopd_teacher_logp_sum"],
+            torch.full((2,), 4.0),
+            rtol=0.0,
+            atol=0.0,
+        )
+    finally:
+        phase.close()
+
+
+def test_persistent_manager_recovers_after_transient_local_staging_failure(
+    tmp_path, monkeypatch
+):
+    """A transient staging error during load() leaves the companion usable on retry."""
+    source_root = tmp_path / "source"
+    source_root.mkdir()
+    t0 = _write_checkpoint(source_root, "t0", b"first")
+    staging_root = tmp_path / "staging"
+    controller = _PersistentController()
+    manager = PersistentTeacherManager(
+        _config(
+            {"t0": t0},
+            manager_type="local_memory",
+            staging_root=staging_root,
+        ),
+        lambda _: controller,
+    )
+
+    orig_copy = LocalMemoryCheckpointProvider._copy_snapshot
+    attempts = 0
+
+    def flaky_copy(self, teacher_id: str, source: Path) -> Path:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise OSError("transient staging io error")
+        return orig_copy(self, teacher_id, source)
+
+    monkeypatch.setattr(LocalMemoryCheckpointProvider, "_copy_snapshot", flaky_copy)
+
+    try:
+        manager.pre_fetch("t0")
+        with pytest.raises(OSError, match="transient staging io error"):
+            manager.load("t0")
+
+        assert manager.state is TeacherManagerState.EMPTY
+        assert manager.load("t0") is controller
+        assert manager.state is TeacherManagerState.RESIDENT
+        assert not list(staging_root.rglob("*.ready"))
+    finally:
+        manager.close()

@@ -71,6 +71,9 @@ class DiskCheckpointProvider:
     def consumed(self, teacher_id: str) -> None:
         del teacher_id
 
+    def discard_staged(self) -> None:
+        return
+
     def close(self) -> None:
         return
 
@@ -114,7 +117,13 @@ class LocalMemoryCheckpointProvider:
         source = self._source_path(teacher_id)
         with self._lock:
             self._ensure_open()
-            if teacher_id in self._ready_paths or self._future_teacher == teacher_id:
+            if teacher_id in self._ready_paths:
+                return
+            if self._future_teacher == teacher_id:
+                assert self._future is not None
+                if not self._future.done():
+                    return
+                self._finalize_future_locked()
                 return
             if self._ready_paths:
                 ready_teacher = next(iter(self._ready_paths))
@@ -162,6 +171,33 @@ class LocalMemoryCheckpointProvider:
         if path is not None:
             shutil.rmtree(path, ignore_errors=False)
 
+    def discard_staged(self) -> None:
+        """Drop any unconsumed ready or in-flight staged snapshot."""
+        with self._lock:
+            if self._closed:
+                return
+            ready_paths: list[Path] = []
+            if self._future is not None:
+                future = self._future
+                future.cancel()
+                try:
+                    if not future.cancelled():
+                        try:
+                            ready = future.result()
+                        except Exception:  # noqa: BLE001
+                            ready = None
+                        if ready is not None:
+                            ready_paths.append(ready)
+                finally:
+                    if future.done():
+                        self._future = None
+                        self._future_teacher = None
+            ready_paths.extend(self._ready_paths.values())
+            self._ready_paths.clear()
+            for path in dict.fromkeys(ready_paths):
+                if path.exists():
+                    shutil.rmtree(path, ignore_errors=False)
+
     def close(self) -> None:
         with self._lock:
             if self._closed:
@@ -208,14 +244,18 @@ class LocalMemoryCheckpointProvider:
     def _copy_snapshot(self, teacher_id: str, source: Path) -> Path:
         tmp = self._run_dir / f"{teacher_id}.tmp.{uuid.uuid4().hex}"
         ready = self._run_dir / f"{teacher_id}.ready"
+        published = False
         try:
             shutil.copytree(source, tmp)
             self._fsync_tree(tmp)
             os.replace(tmp, ready)
+            published = True
             self._fsync_directory(self._run_dir)
             return ready
         except BaseException:
             shutil.rmtree(tmp, ignore_errors=True)
+            if published:
+                shutil.rmtree(ready, ignore_errors=True)
             raise
 
     def _finalize_future_locked(self, expected_teacher: str | None = None) -> None:
@@ -226,11 +266,15 @@ class LocalMemoryCheckpointProvider:
             raise RuntimeError(
                 f"Checkpoint {teacher_id!r} is staged, not {expected_teacher!r}"
             )
-        ready = self._future.result()
+        future = self._future
+        try:
+            ready = future.result()
+        finally:
+            if future.done():
+                self._future = None
+                self._future_teacher = None
         assert teacher_id is not None
         self._ready_paths[teacher_id] = ready
-        self._future = None
-        self._future_teacher = None
 
     def _write_manifest(self) -> None:
         manifest = self._run_dir / "owner.json"
@@ -367,6 +411,7 @@ class PersistentTeacherManager:
             TeacherManagerState.EMPTY,
             TeacherManagerState.OFFLOADED,
         ):
+            self._provider.discard_staged()
             return
         assert self._controller is not None
         try:
@@ -375,6 +420,7 @@ class PersistentTeacherManager:
         except BaseException as exc:
             self._break_controller(exc)
             raise
+        self._provider.discard_staged()
 
     def close(self) -> None:
         if self._state is TeacherManagerState.CLOSED:
