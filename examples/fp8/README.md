@@ -28,8 +28,8 @@ KPop. The single-GPU recipe inherits these settings and reduces the generation b
 
 ## Precision and requirements
 
-- Use a CUDA environment with TransformerEngine blockwise FP8 support, such as H100,
-  H200, or Blackwell, and the repository's Megatron-Bridge, SGLang, and AWEX
+- Use a CUDA environment with TransformerEngine blockwise FP8 support (e.g., Hopper or
+  newer FP8-capable GPUs), and the repository's Megatron-Bridge, SGLang, and AWEX
   dependencies.
 - `MODEL_PATH` must contain the **complete BF16 Qwen3.5-2B VLM checkpoint**, including
   vision weights and processor/tokenizer files. Do not use a text-only export.
