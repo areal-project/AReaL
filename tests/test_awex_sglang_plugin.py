@@ -272,7 +272,10 @@ def test_memory_transitions_are_idempotent(monkeypatch):
     ]
 
 
-@pytest.mark.parametrize("sglang_version", ["0.5.10.post1", "0.5.20", "0.5.21"])
+@pytest.mark.parametrize(
+    "sglang_version",
+    ["0.5.10.post1", "0.5.20", "0.5.21", "1.0.1.dev554+gb69214f3"],
+)
 @pytest.mark.parametrize("separate_updater", [False, True])
 @pytest.mark.parametrize("frozen_visual", [False, True])
 def test_successful_flush_reencodes_images_after_weight_update(

@@ -18,7 +18,6 @@ import transformers
 from filelock import FileLock
 
 import areal.utils.logging as logging
-from areal.utils import pkg_version
 
 logger = logging.getLogger("HFUtils")
 
@@ -221,9 +220,9 @@ def apply_chat_template(
     tokenize: bool = True,
     **kwargs: Any,
 ) -> list[int] | str:
-    """Apply chat template, normalising transformers >=5.0 dict return to list[int]."""
+    """Apply a chat template and normalize tokenized mappings to token IDs."""
     result = tokenizer.apply_chat_template(messages, tokenize=tokenize, **kwargs)
-    if tokenize and pkg_version.is_version_greater_or_equal("transformers", "5.0"):
+    if tokenize and isinstance(result, Mapping):
         return list(result["input_ids"])
     return result
 

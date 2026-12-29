@@ -64,6 +64,7 @@ from areal.utils.environ import envs  # noqa: E402
 from areal.utils.logging import getLogger  # noqa: E402
 
 logger = getLogger("AwexSGLangPlugin")
+_QWEN4_DEV_SGLANG_VERSION = "1.0.1.dev554+gb69214f3"
 SUPPORTED_SGLANG_VERSIONS = (
     "0.5.9",
     "0.5.10.post1",
@@ -72,6 +73,7 @@ SUPPORTED_SGLANG_VERSIONS = (
     "0.5.20",
     "0.5.23",
     "1.0.0",
+    _QWEN4_DEV_SGLANG_VERSION,
 )
 
 
