@@ -12,6 +12,10 @@ class DataProxyConfig:
     port: int = 8082
     backend_addr: str = "http://localhost:30000"  # co-located SGLang/vLLM
     backend_type: str = "sglang"
+    # Select the versioned LoRA adapter (named by gconfig.lora_name) on every
+    # generation request. Mirrors InferenceEngineConfig.use_lora / lora_name.
+    use_lora: bool = False
+    lora_name: str = ""
     tokenizer_path: str = ""
     log_level: str = "warning"
     request_timeout: float = 120.0  # seconds per SGLang call

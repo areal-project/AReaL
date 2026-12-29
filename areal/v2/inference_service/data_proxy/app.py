@@ -254,6 +254,7 @@ def _create_inf_bridge(
         max_resubmit_retries=config.max_resubmit_retries,
         resubmit_wait=config.resubmit_wait,
         return_routed_experts=config.return_routed_experts,
+        use_lora=config.use_lora,
     )
 
 
@@ -272,6 +273,7 @@ def _create_areal_client(
         reasoning_parser=config.reasoning_parser,
         engine_max_tokens=config.engine_max_tokens,
         chat_template_type=config.chat_template_type,
+        lora_name=config.lora_name,
         require_multimodal_processor=True,
     )
 

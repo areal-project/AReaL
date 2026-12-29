@@ -510,6 +510,10 @@ class RolloutControllerV2:
                 "--generation-limits",
                 json.dumps(asdict(cfg.generation_limits)),
             ]
+        if cfg.use_lora:
+            data_proxy_base_cmd.append("--use-lora")
+            if cfg.lora_name:
+                data_proxy_base_cmd += ["--lora-name", cfg.lora_name]
         if agent_cfg.engine_max_tokens is not None:
             data_proxy_base_cmd += [
                 "--engine-max-tokens",

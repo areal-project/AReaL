@@ -141,6 +141,77 @@ class TestStandaloneChat:
 
         assert isinstance(bridge.backend, VLLMBridgeBackend)
 
+    def test_config_propagates_lora_to_bridge_and_client(self, monkeypatch):
+        """LoRA config reaches both InfBridge and the ArealOpenAI client."""
+        from types import SimpleNamespace
+
+        from areal.v2.inference_service.data_proxy import app as data_proxy_app
+        from areal.v2.inference_service.data_proxy.app import _create_inf_bridge
+        from areal.v2.inference_service.data_proxy.pause import PauseState
+
+        config = DataProxyConfig(
+            host="127.0.0.1",
+            port=18082,
+            backend_addr="http://mock-sglang:30000",
+            tokenizer_path="mock-tokenizer",
+            use_lora=True,
+            lora_name="my_lora",
+        )
+
+        bridge = _create_inf_bridge(config.backend_addr, PauseState(), config)
+        assert bridge.use_lora is True
+
+        captured = {}
+
+        class FakeArealOpenAI:
+            def __init__(self, **kwargs):
+                captured.update(kwargs)
+
+        monkeypatch.setattr(data_proxy_app, "ArealOpenAI", FakeArealOpenAI)
+        tok = SimpleNamespace(_tok=object(), processor=None)
+        data_proxy_app._create_areal_client(bridge, tok, config)
+
+        assert captured["lora_name"] == "my_lora"
+
+    def test_cli_parses_lora_options(self, monkeypatch):
+        """The data-proxy CLI forwards --use-lora/--lora-name into its config."""
+        import sys
+
+        from areal.v2.inference_service.data_proxy import __main__ as cli
+
+        captured = {}
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            [
+                "data-proxy",
+                "--tokenizer-path",
+                "mock-tokenizer",
+                "--host",
+                "127.0.0.1",
+                "--port",
+                "18123",
+                "--backend-addr",
+                "http://mock-sglang:30000",
+                "--admin-api-key",
+                "test-key",
+                "--use-lora",
+                "--lora-name",
+                "my_lora",
+            ],
+        )
+        monkeypatch.setattr(
+            cli,
+            "create_app",
+            lambda config: captured.setdefault("config", config) and object(),
+        )
+        monkeypatch.setattr(cli.uvicorn, "run", lambda *args, **kwargs: None)
+
+        cli.main()
+
+        assert captured["config"].use_lora is True
+        assert captured["config"].lora_name == "my_lora"
+
     @pytest.mark.asyncio
     async def test_no_auth_chat_completions_returns_valid_response(self, client):
         """No auth header → standalone mode, returns valid response."""

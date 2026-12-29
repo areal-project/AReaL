@@ -532,9 +532,10 @@ class TestRolloutControllerV2Construction:
 
     @pytest.mark.parametrize("deterministic_sampling", [False, True])
     @pytest.mark.parametrize("prm_enabled", [False, True])
+    @pytest.mark.parametrize("use_lora", [False, True])
     @pytest.mark.asyncio
     async def test_async_initialize_passes_config_to_data_proxy(
-        self, deterministic_sampling, prm_enabled
+        self, deterministic_sampling, prm_enabled, use_lora
     ):
         import json
         from dataclasses import asdict
@@ -556,6 +557,8 @@ class TestRolloutControllerV2Construction:
             request_timeout=15.0,
             return_routed_experts=True,
             deterministic_sampling=deterministic_sampling,
+            use_lora=use_lora,
+            lora_name="test_lora" if use_lora else "",
             agent=AgentConfig(
                 agent_cls_path="tests.experimental.openai.utils.SimpleAgent",
                 set_reward_finish_timeout=7.5,
@@ -638,6 +641,10 @@ class TestRolloutControllerV2Construction:
         assert "--r3-topk" in data_proxy_cmd
         assert "8" in data_proxy_cmd
         assert ("--deterministic-sampling" in data_proxy_cmd) is deterministic_sampling
+        assert ("--use-lora" in data_proxy_cmd) is use_lora
+        if use_lora:
+            lora_arg = data_proxy_cmd.index("--lora-name")
+            assert data_proxy_cmd[lora_arg + 1] == "test_lora"
         assert data_proxy_cmd.count("--message-preprocessor") == 2
         first = data_proxy_cmd.index("--message-preprocessor")
         second = data_proxy_cmd.index("--message-preprocessor", first + 1)

@@ -862,3 +862,89 @@ class TestVLLMBridgeBackend:
         assert bridge._send_request.call_count == 3
         assert resp.stop_reason == "length"
         assert len(resp.output_tokens) == 3  # 1 token per retry
+
+
+# =============================================================================
+# TestInfBridgeLora
+# =============================================================================
+
+
+class TestInfBridgeLora:
+    """LoRA adapter selection on the v2 InfBridge generation path."""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("backend_name", "key"),
+        [("sglang", "lora_path"), ("vllm", "model")],
+    )
+    async def test_agenerate_selects_versioned_adapter(self, backend_name, key):
+        """use_lora=True names the versioned adapter on every attempt."""
+        backend = (
+            SGLangBridgeBackend() if backend_name == "sglang" else VLLMBridgeBackend()
+        )
+        bridge = _make_bridge(backend=backend, version=3, use_lora=True)
+        payloads = []
+
+        async def mock_send(http_req, **kwargs):
+            payloads.append(dict(http_req.payload))
+            if len(payloads) == 1:
+                if backend_name == "sglang":
+                    return _make_sglang_response([(-0.5, 100)], "abort")
+                return _make_vllm_response([100], [-0.5], "abort")
+            if backend_name == "sglang":
+                return _make_sglang_response([(-0.5, 101)], "stop")
+            return _make_vllm_response([101], [-0.5], "stop")
+
+        bridge._send_request = mock_send
+        try:
+            resp = await bridge.agenerate(_make_request(lora_name="my_lora"))
+        finally:
+            await bridge.aclose()
+
+        expected = get_versioned_lora_name("my_lora", 3)
+        assert len(payloads) == 2
+        assert [payload.get(key) for payload in payloads] == [expected, expected]
+        assert resp.output_tokens == [100, 101]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("backend_name", "key"),
+        [("sglang", "lora_path"), ("vllm", "model")],
+    )
+    async def test_agenerate_without_lora_keeps_base_model(self, backend_name, key):
+        """use_lora=False (default) leaves the adapter fields unset."""
+        backend = (
+            SGLangBridgeBackend() if backend_name == "sglang" else VLLMBridgeBackend()
+        )
+        bridge = _make_bridge(backend=backend, version=3)
+        payloads = []
+
+        async def mock_send(http_req, **kwargs):
+            payloads.append(dict(http_req.payload))
+            if backend_name == "sglang":
+                return _make_sglang_response([(-0.5, 100)], "stop")
+            return _make_vllm_response([100], [-0.5], "stop")
+
+        bridge._send_request = mock_send
+        try:
+            await bridge.agenerate(_make_request(lora_name="my_lora"))
+        finally:
+            await bridge.aclose()
+
+        assert payloads[0].get(key) is None
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("backend_name", ["sglang", "vllm"])
+    async def test_agenerate_lora_requires_name(self, backend_name):
+        """use_lora=True without a request-level lora_name fails clearly."""
+        backend = (
+            SGLangBridgeBackend() if backend_name == "sglang" else VLLMBridgeBackend()
+        )
+        bridge = _make_bridge(backend=backend, use_lora=True)
+        bridge._send_request = AsyncMock()
+        try:
+            with pytest.raises(ValueError, match="lora_name"):
+                await bridge.agenerate(_make_request(lora_name=""))
+        finally:
+            await bridge.aclose()
+        bridge._send_request.assert_not_called()
