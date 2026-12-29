@@ -8,8 +8,10 @@ from .export import ExportOperator, HarborLayout, HarborSlotSource
 from .external_tool import ExternalToolOperator, OutputContract
 from .filter_select import FilterSelectOperator
 from .group_by import GroupByOperator
-from .ingest import IngestOperator
+from .ingest import IngestOperator, atif_steps_to_messages
+from .join_op import JoinOperator
 from .map import MapOperator
+from .pack_sft import PackSFTOperator
 
 
 def default_registry() -> OperatorRegistry:
@@ -19,7 +21,9 @@ def default_registry() -> OperatorRegistry:
     registry.register("calibrate", CalibrateOperator)
     registry.register("filter_select", FilterSelectOperator)
     registry.register("group_by", GroupByOperator)
+    registry.register("join", JoinOperator)
     registry.register("map", MapOperator)
+    registry.register("pack_sft", PackSFTOperator)
     registry.register("external_tool", ExternalToolOperator)
     registry.register("export", ExportOperator)
     return registry
@@ -33,9 +37,12 @@ __all__ = [
     "OutputContract",
     "FilterSelectOperator",
     "GroupByOperator",
+    "JoinOperator",
     "MapOperator",
+    "PackSFTOperator",
     "ExportOperator",
     "HarborLayout",
     "HarborSlotSource",
+    "atif_steps_to_messages",
     "default_registry",
 ]
