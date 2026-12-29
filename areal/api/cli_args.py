@@ -6,7 +6,7 @@ import math
 import os
 import re
 import warnings
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from copy import copy
 from dataclasses import MISSING as dataclass_missing
 from dataclasses import asdict, dataclass, field, fields
@@ -489,11 +489,36 @@ class OptimizerConfig:
     hysteresis: int = field(
         default=2, metadata={"help": "Hysteresis (scaling factor) for loss scaling"}
     )
+    lr_scale: float = field(
+        default=1.0,
+        metadata={
+            "help": "Megatron learning rate multiplier for matching parameters. Resume optimizer state with the same multiplier and parameter groups, or load weights only."
+        },
+    )
+    lr_scale_patterns: list[str] = field(
+        default_factory=list,
+        metadata={
+            "help": "Globs match full Megatron parameter names, including wrapper prefixes and PP/VPP/EP-local indices. Use *visual.* to match wrapped layers. Empty uses the default schedule."
+        },
+    )
     gradient_clipping: float = field(
         default=1.0, metadata={"help": "Gradient clipping threshold"}
     )
 
     def __post_init__(self) -> None:
+        if isinstance(self.lr_scale, bool) or not 0 <= self.lr_scale < math.inf:
+            raise ValueError("lr_scale must be finite and nonnegative")
+        if self.lr_scale != 1.0 and not self.lr_scale_patterns:
+            raise ValueError("lr_scale requires lr_scale_patterns")
+        patterns = self.lr_scale_patterns
+        if (
+            isinstance(patterns, str)
+            or not isinstance(patterns, Sequence)
+            or any(not isinstance(p, str) or not p or p != p.strip() for p in patterns)
+        ):
+            raise ValueError(
+                "lr_scale_patterns must be a list of nonempty strings without surrounding whitespace"
+            )
         if (
             self.warmup_steps is not None
             and self.warmup_steps_proportion != self.DEFAULT_WARMUP_STEPS_PROPORTION
@@ -1736,6 +1761,11 @@ class TrainEngineConfig:
 
     def __post_init__(self):
         """Validate scheduling_spec length and config combinations."""
+        if self.optimizer is not None and self.optimizer.lr_scale != 1.0:
+            from areal.api.alloc_mode import ModelAllocation
+
+            if ModelAllocation.from_str(self.backend).backend != "megatron":
+                raise ValueError("optimizer.lr_scale requires a Megatron backend")
         if self.logprobs_chunk_size <= 0:
             raise ValueError(
                 f"logprobs_chunk_size must be positive, got {self.logprobs_chunk_size}"
