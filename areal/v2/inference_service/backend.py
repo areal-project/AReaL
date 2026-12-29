@@ -79,10 +79,6 @@ class InfBridgeBackend(Protocol):
         """Return the HTTP request that reloads model memory on the backend."""
         ...
 
-    def get_generation_max_new_tokens(self, http_req: HttpRequest) -> int:
-        """Return the current generation budget encoded in ``http_req``."""
-        ...
-
     def patch_generation_request(
         self,
         http_req: HttpRequest,

@@ -83,6 +83,7 @@ class TestDataProxyMultimodalClient:
             tool_call_parser_allow_recovery=allow_recovery,
             reasoning_parser=config.reasoning_parser,
             engine_max_tokens=config.engine_max_tokens,
+            lora_name=config.lora_name,
             chat_template_type=config.chat_template_type,
             require_multimodal_processor=True,
         )

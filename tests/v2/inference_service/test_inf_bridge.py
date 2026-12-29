@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import copy
 from typing import Any
 from unittest.mock import AsyncMock
 
@@ -396,6 +397,59 @@ class TestInfBridge:
 
         assert resp.output_tokens == ([100, 101, 102] if interrupted else [100, 101])
         assert resp.output_versions == ([10, 10, 11] if interrupted else [10, 10])
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("use_lora", [False, True])
+    @pytest.mark.parametrize("backend_name", ["sglang", "vllm"])
+    async def test_agenerate_names_adapter_of_each_segment_version(
+        self, backend_name, use_lora
+    ):
+        """Each segment requests the adapter its tokens are attributed to."""
+        if backend_name == "sglang":
+            backend, adapter_key = SGLangBridgeBackend(), "lora_path"
+        else:
+            backend, adapter_key = VLLMBridgeBackend(), "model"
+        bridge = _make_bridge(version=3, backend=backend, use_lora=use_lora)
+        payloads: list[dict[str, Any]] = []
+
+        async def send_request(http_req):
+            # Snapshot: the payload may be mutated for the next segment.
+            payloads.append(copy.deepcopy(http_req.payload))
+            if len(payloads) == 1:
+                # A weight update aborts this segment and publishes version 4.
+                bridge.set_version(4)
+                tokens, logprobs, reason = [100, 101], [-0.5, -0.3], "abort"
+            else:
+                tokens, logprobs, reason = [102], [-0.2], "stop"
+            if backend_name == "sglang":
+                return _make_sglang_response(list(zip(logprobs, tokens)), reason)
+            return _make_vllm_response(tokens, logprobs, reason)
+
+        bridge._send_request = AsyncMock(side_effect=send_request)
+        try:
+            resp = await bridge.agenerate(_make_request(lora_name="my_lora"))
+        finally:
+            await bridge.aclose()
+
+        assert resp.output_versions == [3, 3, 4]
+        assert [p.get(adapter_key) for p in payloads] == (
+            ["my_lora-v3", "my_lora-v4"] if use_lora else [None, None]
+        )
+        # Rebuilding per segment still resumes from the accumulated tokens.
+        prompt_key = "input_ids" if backend_name == "sglang" else "prompt"
+        assert [p[prompt_key] for p in payloads] == [[1, 2, 3], [1, 2, 3, 100, 101]]
+
+    @pytest.mark.asyncio
+    async def test_agenerate_lora_without_adapter_name_raises(self):
+        """A missing adapter name fails instead of sampling the base model."""
+        bridge = _make_bridge(use_lora=True)
+        bridge._send_request = AsyncMock()
+        try:
+            with pytest.raises(ValueError, match="lora_name"):
+                await bridge.agenerate(_make_request(lora_name=""))
+        finally:
+            await bridge.aclose()
+        bridge._send_request.assert_not_awaited()
 
     # -- 10. n_samples validation ------------------------------------------------
 
