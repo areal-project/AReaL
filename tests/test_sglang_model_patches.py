@@ -4,7 +4,6 @@ import hashlib
 import json
 import sys
 from concurrent.futures import ThreadPoolExecutor
-from pathlib import Path
 
 import pytest
 
@@ -534,22 +533,6 @@ def test_launcher_wraps_selected_entrypoint_and_keeps_child_environment(monkeypa
 
     assert executions[0][0] == startup.wrap_server_command(command)
     assert executions[0][1]["env"]["AWEX_META_SERVER_ADDR"] == "meta"
-
-
-def test_recipe_uses_automatic_model_dispatch_and_preserves_group_filter():
-    import yaml
-
-    config = yaml.safe_load(
-        (
-            Path(__file__).parents[1] / "examples/swe/qwen38_flash_next/swe_mm_rl.yaml"
-        ).read_text()
-    )
-    commands = config["rollout"]["scheduling_spec"][0]["additional_bash_cmds"]
-    assert not any(
-        "patch_sglang" in command or "sglang_mm_executor" in command
-        for command in commands
-    )
-    assert config["should_accept_fn"] == "examples.swe.filter_function.filter_function"
 
 
 @pytest.mark.parametrize("model_type", sorted(startup._GDN_MODEL_TYPES - {"qwen4_exp"}))

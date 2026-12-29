@@ -57,7 +57,6 @@ from areal.infra.utils.concurrent import run_async_task
 from areal.infra.utils.exp_metadata import get_metadata_dir
 from areal.infra.utils.inference_targets import write_inference_targets
 from areal.utils import logging, perf_tracer
-from areal.utils.arena_stream_dataloader import ArenaStreamDataLoader
 from areal.utils.data import cycle_dataloader
 from areal.utils.dynamic_import import bind_filter_kwargs, import_from_string
 from areal.utils.network import find_free_ports, format_hostport, gethostip
@@ -178,7 +177,7 @@ class _RemoteRolloutTaskInput:
     reward_normalization_use_std: bool = True
     drop_incomplete_group: bool = False
     should_accept_kwargs: dict[str, Any] | None = None
-    arena_stream_dataloader: ArenaStreamDataLoader | None = None
+    on_complete: Callable[[int, bool | None], None] | None = None
 
 
 class RolloutController:
@@ -713,8 +712,6 @@ class RolloutController:
             try:
                 cleanup()
             except Exception as exc:
-                # In particular, an OOM here must not skip destroy RPCs: those
-                # cancel pending workflows and their external Arena jobs.
                 errors.append(f"{name}: {exc}")
 
         # Proxy is a logical leaf of rollout. Destroy its engines and workers
@@ -1326,6 +1323,7 @@ class RolloutController:
             task_id = pending_task.task_id
 
             manager = self.staleness_manager
+            accepted: bool | None = False
 
             try:
                 # Choose worker via round-robin.
@@ -1402,14 +1400,16 @@ class RolloutController:
                 traj = result["trajectory"] if result is not None else None
                 if traj is not None:
                     traj = self._propagate_mopd_route(pending_task.mopd_route, traj)
+                    rollout = _RolloutResult(
+                        task_id=task_id, trajectory=traj, metrics=result["metrics"]
+                    )
                     manager.on_rollout_accepted()
                     if self.config.enable_rollout_tracing:
                         logger.info(
                             f"Finish and accept rollout. {self._rollout_stats()}"
                         )
-                    return _RolloutResult(
-                        task_id=task_id, trajectory=traj, metrics=result["metrics"]
-                    )
+                    accepted = True
+                    return rollout
 
                 manager.on_rollout_rejected()
                 if self.config.enable_rollout_tracing:
@@ -1424,6 +1424,7 @@ class RolloutController:
                 self.dispatcher.fail(exc)
                 return None
             except asyncio.CancelledError:
+                accepted = None
                 with self._futures_lock:
                     self._pending_futures.pop(task_id, None)
                 raise
@@ -1446,30 +1447,11 @@ class RolloutController:
                 manager.on_rollout_rejected()
                 logger.error("Workflow execution failed: %s", exc, exc_info=True)
                 return None
-
-        if pending_task.arena_stream_dataloader is None:
-            return _submit_then_wait
-
-        async def _submit_with_arena_stream_feedback() -> WorkflowTaskResult | None:
-            accepted = None
-            try:
-                result = await _submit_then_wait()
-                accepted = (
-                    isinstance(result, _RolloutResult) and result.trajectory is not None
-                )
-                return result
-            except Exception:
-                accepted = False
-                raise
             finally:
-                # Cancellation releases a reservation without declaring an
-                # unfinished base task rejected. Feedback precedes consumption
-                # so a partial batch can immediately replenish its source.
-                pending_task.arena_stream_dataloader.complete_arena_rollout(
-                    pending_task.task_id, accepted
-                )
+                if pending_task.on_complete is not None:
+                    pending_task.on_complete(task_id, accepted)
 
-        return _submit_with_arena_stream_feedback
+        return _submit_then_wait
 
     def get_capacity(self):
         return self.staleness_manager.get_capacity()
@@ -1578,7 +1560,7 @@ class RolloutController:
     @trace_perf("rollout_controller.prepare_batch", category="scheduler")
     def prepare_batch(
         self,
-        dataloader: StatefulDataLoader | ArenaStreamDataLoader,
+        dataloader: StatefulDataLoader,
         workflow: WorkflowLike,
         workflow_kwargs: dict[str, Any] | None = None,
         should_accept_fn: str | None = None,
@@ -1606,48 +1588,36 @@ class RolloutController:
         should_accept_fn = self._resolve_should_accept_fn(
             should_accept_fn, should_accept_kwargs
         )
-        arena_stream_dataloader = (
-            dataloader if isinstance(dataloader, ArenaStreamDataLoader) else None
-        )
 
-        def task_input_generator():
-            base_items = (
-                item for data in cycle_dataloader(dataloader) for item in data
+        def make_task(task_id: int, item: dict[str, Any]) -> _RemoteRolloutTaskInput:
+            workflow_data, mopd_route = self._extract_mopd_route(
+                item, required=self._mopd_routing_enabled
             )
-            while True:
-                task_id = self._task_id_generator.next()
-                item = (
-                    arena_stream_dataloader.next_arena_rollout(task_id)
-                    if arena_stream_dataloader is not None
-                    else next(base_items)
-                )
-                try:
-                    workflow_data, mopd_route = self._extract_mopd_route(
-                        item, required=self._mopd_routing_enabled
-                    )
-                    task = _RemoteRolloutTaskInput(
-                        data=workflow_data,
-                        workflow=workflow_str,
-                        workflow_kwargs=workflow_kwargs,
-                        should_accept_fn=should_accept_fn,
-                        should_accept_kwargs=should_accept_kwargs,
-                        task_id=task_id,
-                        mopd_route=mopd_route,
-                        group_size=group_size,
-                        min_usable_group_size=min_usable_group_size,
-                        reward_normalization=reward_normalization,
-                        reward_normalization_use_std=reward_normalization_use_std,
-                        drop_incomplete_group=drop_incomplete_group,
-                        arena_stream_dataloader=arena_stream_dataloader,
-                    )
-                except BaseException:
-                    if arena_stream_dataloader is not None:
-                        arena_stream_dataloader.complete_arena_rollout(task_id, None)
-                    raise
-                yield task
+            return _RemoteRolloutTaskInput(
+                data=workflow_data,
+                workflow=workflow_str,
+                workflow_kwargs=workflow_kwargs,
+                should_accept_fn=should_accept_fn,
+                should_accept_kwargs=should_accept_kwargs,
+                task_id=task_id,
+                mopd_route=mopd_route,
+                group_size=group_size,
+                min_usable_group_size=min_usable_group_size,
+                reward_normalization=reward_normalization,
+                reward_normalization_use_std=reward_normalization_use_std,
+                drop_incomplete_group=drop_incomplete_group,
+            )
 
         if not hasattr(self, "data_generator"):
-            self.data_generator = task_input_generator()
+            next_id = self._task_id_generator.next
+            if hasattr(type(dataloader), "iter_rollout_tasks"):
+                self.data_generator = dataloader.iter_rollout_tasks(next_id, make_task)
+            else:
+                self.data_generator = (
+                    make_task(next_id(), item)
+                    for batch in cycle_dataloader(dataloader)
+                    for item in batch
+                )
 
         # Delegate to dispatcher
         assert dataloader.batch_size is not None

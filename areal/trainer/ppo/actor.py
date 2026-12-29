@@ -55,10 +55,7 @@ from areal.trainer.ppo.policy_loss import (
 from areal.trainer.ppo.policy_loss import (
     compute_prox_logp_approximations as compute_prox_logp_approximations,
 )
-from areal.trainer.ppo.stats import (
-    infer_token_denominator,
-    log_arena_stream_training_counts,
-)
+from areal.trainer.ppo.stats import infer_token_denominator
 from areal.trainer.ppo.turn_utils import align_turn_ids, turn_start_mask
 from areal.utils import logging, stats_tracker
 from areal.utils.constants import (
@@ -500,7 +497,11 @@ class PPOActor:
     ) -> None:
         batched, meta = concat_batch(data)
         self._ppo_update(batched, meta, max_head_offpolicyness=max_head_offpolicyness)
-        log_arena_stream_training_counts(meta, batched["loss_mask"])
+        # Each group type aggregates its metrics once for the successful update.
+        for group_type in {type(group) for group in meta.rollout_groups or ()}:
+            record = getattr(group_type, "record_training_metrics", None)
+            if record is not None:
+                record(meta, batched["loss_mask"])
 
     def _ppo_update(
         self,

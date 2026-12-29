@@ -371,26 +371,9 @@ jobs:
           VIRTUAL_ENV: /opt/.venv
         run: |
           export PATH="/opt/.venv/bin:$PATH"
-          shopt -s nullglob
-          top_level_tests=()
-          for f in tests/test_*.py; do
-            case "$f" in
-              *[Aa][Rr][Ee][Nn][Aa]*|\
-              tests/test_model_execution_timeout.py|\
-              tests/test_stream_training_metrics.py|\
-              tests/test_qwen_flash_next_recovery.py|\
-              tests/test_qwen_rl_submit.py)
-                continue
-                ;;
-            esac
-            top_level_tests+=("$f")
-          done
           pytest -m "(not slow or ci) and not ${EXCLUDE_BACKEND}" \
-            -k "not arena and not test_training_scopes_match_rollout_backend and not test_recipe_task_timeout_preserves_eval_defaults_and_explicit_overrides and not test_evaluation_pins_historical_version_and_preserves_stream_routing and not test_shared_mm_recipe_evaluation_disables_training_and_keeps_all_tasks" \
-            --ignore-glob='*[Aa][Rr][Ee][Nn][Aa]*' \
-            --ignore=tests/experimental/openai/test_context_overflow_recovery.py \
             --durations=20 -s -vv \
-            "${top_level_tests[@]}" tests/experimental/ tests/infra/ tests/v2/
+            tests/test_*.py tests/experimental/ tests/infra/ tests/v2/
 
   cleanup:
     name: Tear down GCP runner (${{ matrix.variant }})
