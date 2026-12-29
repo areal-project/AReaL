@@ -188,6 +188,7 @@ def test_qwen4_tool_call_parser_strict_mode_validates_and_rejects_malformed():
 
 def test_qwen4_config_and_reasoning_effort_kwargs():
     cfg = AgentConfig(
+        agent_cls_path="tests.dummy.Agent",
         tool_call_parser="qwen4",
         tool_call_parser_allow_recovery=False,
         reasoning_parser="qwen4",
