@@ -32,12 +32,12 @@ def train_primary(engine: MegatronEngine) -> MasterWeights | None:
 
 
 def resident_tensors(primary: MasterWeights) -> Iterator[torch.Tensor]:
-    """Include both die-local shards and the shared scale grid in IPC ownership."""
+    """Include the weight shards and the shared scale grid in IPC ownership."""
     for weights in primary.weights.values():
         for weight in weights:
             if hasattr(weight, "tensors"):
                 yield from weight.tensors()
-            else:  # Original Hopper adapter
+            else:  # Legacy adapter with separate data and scales
                 yield weight.data
                 yield weight.scales
 
@@ -52,8 +52,7 @@ def train_parameter(
             f"WeftMoE FP8 requires a 2D expert weight with dimensions divisible by 128, got {tuple(parameter.shape)}"
         )
     if metadata:
-        # Read the actual block grid (SM90: 128, SM103: 32) without
-        # assembling die-local FP8 bytes just to determine their shape.
+        # Read the scale grid without assembling the FP8 shards.
         layer, kind, _, _ = primary.bindings[id(parameter)]
         scales = primary.weights[layer][kind].scales
         return (
@@ -77,7 +76,7 @@ def train_meta_resolver(
 
     primary = train_primary(engine)
     assert primary is not None
-    # Offload may release both die-local shards and their scale grid.
+    # Offload may release the weight shards and their scale grid.
     primary.resume()
 
     class Resolver(McoreParamMetaResolver):

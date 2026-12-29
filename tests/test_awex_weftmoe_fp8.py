@@ -319,7 +319,9 @@ def test_sglang_fp8_metadata_does_not_touch_live_weights(
     adapter._get_weight_converter = lambda rank: WireConverter()
     adapter.prepare_weftmoe_fp8_metadata()
     monkeypatch.setattr(
-        torch.cuda, "get_device_capability", lambda: pytest.fail("CUDA call")
+        torch.cuda,
+        "get_device_capability",
+        lambda: pytest.fail("unexpected capability query"),
     )
     meta = dict(adapter._iter_hf_params(None, metadata_only=True))
     assert all(t.is_meta for t in meta.values())

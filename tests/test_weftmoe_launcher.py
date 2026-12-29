@@ -16,7 +16,7 @@ SCRIPT = Path(__file__).resolve().parents[1] / "examples/weftmoe/run.sh"
 
 @pytest.fixture
 def launcher(tmp_path, monkeypatch):
-    """Run the real shell wrapper without starting training or allocating GPUs."""
+    """Run the real shell wrapper without starting training."""
     python = tmp_path / "python"
     python.write_text(
         f"#!{sys.executable}\n"

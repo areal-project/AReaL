@@ -904,7 +904,7 @@ class AwexMegatronAdapter(AwexTrainingAdapter):
             raise RuntimeError("Legacy AWEX colocate adapter is not initialized")
         if self._pending_ipc_export is not None:
             raise RuntimeError(
-                "Previous CUDA IPC export is still awaiting reader acknowledgement"
+                "Previous IPC export is still awaiting reader acknowledgement"
             )
 
         torch.cuda.ipc_collect()

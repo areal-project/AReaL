@@ -429,7 +429,7 @@ class GPUStagedAdamW(torch.optim.AdamW):
     def set_master_writers(
         self, writers: Mapping[torch.Tensor, Callable[[torch.Tensor], None]]
     ) -> None:
-        """Replace selected BF16 writebacks with complete GPU-master consumers.
+        """Replace selected BF16 writebacks with callbacks that consume complete master weights.
 
         Consumers run on the update stream before the staging slot is recycled.
         Their tensors are borrowed and must not be retained after the callback.

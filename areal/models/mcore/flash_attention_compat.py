@@ -6,7 +6,7 @@ import inspect
 def patch_te_flash_attention_3() -> bool:
     """Adapt TE's CP calls to FA3 packages exposing the older tuple-window API.
 
-    Only TE's low-level aliases change; the public FA3 API and CUDA kernels are
+    Only TE's low-level aliases change; the public FA3 API and kernels are
     untouched. Newer FA3 interfaces and repeated calls need no adaptation.
     """
     from transformer_engine.pytorch.attention.dot_product_attention import backends

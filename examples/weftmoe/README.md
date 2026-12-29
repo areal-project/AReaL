@@ -1,8 +1,8 @@
 # WeftMoE with AReaL
 
-This v1 GRPO recipe colocates a Megatron actor and SGLang rollout on one eight-GPU B300
-node. It uses [WeftMoE](https://github.com/yulangz/WeftMoE) for routed experts and AWEX
-for weight updates. The default checkpoint is
+This v1 GRPO recipe colocates a Megatron actor and SGLang rollout for training. It uses
+[WeftMoE](https://github.com/yulangz/WeftMoE) for routed experts and AWEX for weight
+updates. The default checkpoint is
 [Qwen/Qwen3.5-35B-A3B](https://huggingface.co/Qwen/Qwen3.5-35B-A3B) with its own
 tokenizer.
 
@@ -12,20 +12,16 @@ tokenizer.
   FlashInfer, the pip `flash-attn-4` package and the OpenAI math workflow dependencies.
   FlashInfer's sampling JIT needs the cuRAND headers. If `curand.h` is missing, add a
   directory containing just the cuRAND headers to `CPATH` before starting Ray. Mixing
-  CUDA runtime headers from different toolkits can break compilation. The reference BF16
-  run used Python 3.12, PyTorch 2.13.0+cu130, Triton 3.7.1, Megatron-Core 0.19.0, SGLang
-  0.5.20 and FLA 0.4.2. This branch pins AWEX 0.9.0.
+  runtime headers from different toolkits can break compilation. This branch pins AWEX
+  0.9.0.
 - Install the [WeftMoE #24](https://github.com/yulangz/WeftMoE/pull/24) merge commit
-  (revision `768b8a006fc67e28e0b0c04dca52342fe6b9fe30`) on all workers. Follow the
-  [B300 build instructions](https://github.com/yulangz/WeftMoE/blob/768b8a006fc67e28e0b0c04dca52342fe6b9fe30/docs/blackwell.md).
-  This revision fixes FP8 training on SM103 when each Ray worker sees one GPU and
-  WeftMoE selects NCCL symmetric memory. It uses an expert-group collective to order
-  peer reads without calling the unsupported NCCL symmetric-memory handle barrier. The
-  JIT requires CUDA 13 NVCC, a C++20 host compiler, the matching CUTLASS submodule and
-  writable caches. Leave `WEFTMOE_TENSOR_EXTENSION` unset for JIT. Backends that load a
-  fixed extension validate it on the worker. Only set it to a matching binary visible to
-  all workers.
-- Use a Ray node with the same Python environment and access to the dataset, checkpoint
+  (revision `768b8a006fc67e28e0b0c04dca52342fe6b9fe30`) on all workers. This revision
+  uses an expert-group collective to order FP8 peer reads when the symmetric-memory
+  handle lacks barrier support. The JIT requires a compatible compiler toolchain, the
+  matching CUTLASS submodule and writable caches. Leave `WEFTMOE_TENSOR_EXTENSION` unset
+  for JIT. Backends that load a fixed extension validate it on the worker. Only set it
+  to a matching binary visible to all workers.
+- Use Ray workers with the same Python environment and access to the dataset, checkpoint
   and experiment directory. For a prestarted Ray instance, set the worker environment
   before startup. Check the workers' open-file limits for 512 concurrent completions.
   The native baseline also requires DeepEP.
@@ -76,12 +72,12 @@ shared DAPO entrypoint passes temperature 1.0, top-p 0.95 and top-k 50 to `MathA
 The OpenAI SDK forwards top-k through `extra_body`. There is no sampling mask,
 speculative decoding or MTP training.
 
-| Component    | Default settings                                                                                                          |
-| ------------ | ------------------------------------------------------------------------------------------------------------------------- |
-| Megatron     | BF16, TP1 × DP8, EP8, ETP1, CP1, PP1, 65,536 tokens per microbatch, full uniform recomputation, native FLA Gated DeltaNet |
-| Optimizer    | Distributed precision-aware CPU-staged AdamW, FP32 gradients and state, constant 1e-6, weight decay 0.1, betas 0.9/0.98   |
-| Rollout      | One TP8 server with DP attention, DP8, EP8, FA4, FlashInfer linear prefill, Triton linear decode and FP32 SSM state       |
-| Token limits | 8,192 new tokens, 8,191 total tokens including the prompt, 8,208 server context                                           |
+| Component    | Default settings                                                                                                        |
+| ------------ | ----------------------------------------------------------------------------------------------------------------------- |
+| Megatron     | BF16, 65,536 tokens per microbatch, full uniform recomputation, native FLA Gated DeltaNet                               |
+| Optimizer    | Distributed precision-aware CPU-staged AdamW, FP32 gradients and state, constant 1e-6, weight decay 0.1, betas 0.9/0.98 |
+| Rollout      | DP attention, FA4, FlashInfer linear prefill, Triton linear decode and FP32 SSM state                                   |
+| Token limits | 8,192 new tokens, 8,191 total tokens including the prompt, 8,208 server context                                         |
 
 SGLang 0.5.20 uses the pip FA4 implementation with `SGLANG_INKLING_FA4_USE_PIP=1`.
 FlashInfer decode does not support the reference FP32 SSM configuration. WeftMoE workers
@@ -89,12 +85,12 @@ select the Triton MoE runner to preserve the standard `w2` layout and disable SG
 shared-expert fusion. The baseline uses native SGLang MoE and explicitly selects
 Megatron Flex with DeepEP.
 
-On eligible Blackwell training layers, WeftMoE selects shared-expert fusion and direct
-gradient accumulation. It also handles symmetric-memory backend selection for isolated
-single-GPU actor workers. The wrapper forwards explicit `WEFTMOE_SHARED_EXPERT`,
-`WEFTMOE_GRAD_ADD` and `WEFTMOE_SYMM_BACKEND` overrides to the actor. Set either
-optimization to `0` to disable it. Explicit `WEFTMOE_ROOT`, `TORCH_EXTENSIONS_DIR` and
-`CUTLASS_INCLUDE_DIR` values reach both roles.
+On eligible training layers, WeftMoE selects shared-expert fusion and direct gradient
+accumulation. It also handles symmetric-memory backend selection for isolated actor
+workers. The wrapper forwards explicit `WEFTMOE_SHARED_EXPERT`, `WEFTMOE_GRAD_ADD` and
+`WEFTMOE_SYMM_BACKEND` overrides to the actor. Set either optimization to `0` to disable
+it. Explicit `WEFTMOE_ROOT`, `TORCH_EXTENSIONS_DIR` and `CUTLASS_INCLUDE_DIR` values
+reach both roles.
 
 The launcher generates a random `AREAL_PROXY_ADMIN_API_KEY` when it is unset, empty, or
 still the public `areal-admin-key` default. An explicitly configured custom key is
@@ -111,7 +107,7 @@ backends conflict with AReaL's deterministic mode and are rejected. This setting
 not select a FlashAttention generation or change SGLang rollout's separate
 `attention_backend` setting.
 
-AdamW FP8 publication consumes complete expert matrices from its GPU staging slot. Each
+AdamW FP8 publication consumes complete expert matrices from its staging slot. Each
 matrix must fit in `actor.megatron.cpu_staged_offload.bucket_size_mb`; oversized
 matrices fail at binding. Expert-only BF16 parameter buffers are released while FP32
 gradient buffers remain available. Checkpoint operations restore the original buffer
@@ -130,11 +126,9 @@ Resumed requests include the prompt and partial completion. The server context l
 room for input-length checks on resubmission. It does not increase the total token
 budget.
 
-For
-[Hopper](https://github.com/yulangz/WeftMoE/blob/768b8a006fc67e28e0b0c04dca52342fe6b9fe30/docs/usage.md),
-select compatible attention kernels and the appropriate WeftMoE build. Earlier Hopper
-adapter tests used PyTorch 2.9.1+cu129 and SGLang 0.5.10.post1. A 122B run requires the
-matching checkpoint and expert dimensions. Never reuse a fixed 35B extension for 122B.
+Select compatible attention kernels and the appropriate WeftMoE build. A 122B run
+requires the matching checkpoint and expert dimensions. Never reuse a fixed 35B
+extension for 122B.
 
 ## Integration boundaries
 
@@ -147,30 +141,29 @@ suspended before memory offload, and closed at engine teardown. Checkpoint opera
 materialize BF16 weights from FP32 masters when needed.
 
 In FP8 mode, the staged optimizer publishes expert weights from its FP32 staging slot.
-Both roles must use the same scale grid (32 × 32 on SM103, 128 × 128 on SM90). AWEX
-sends W bytes and FP32 block scales using its existing canonical parameter mapping; it
-does not send W-transpose. SGLang rebuilds its receive views after memory restoration
-and drops temporary views immediately after the transfer. If training fails before the
-update, BF16 can resume the previous weights. FP8 requires a fresh AWEX update because
-offload discards the old weights.
+Both roles must use the same scale grid. AWEX sends W bytes and FP32 block scales using
+its existing canonical parameter mapping; it does not send W-transpose. SGLang rebuilds
+its receive views after memory restoration and drops temporary views immediately after
+the transfer. If training fails before the update, BF16 can resume the previous weights.
+FP8 requires a fresh AWEX update because offload discards the old weights.
 
 ## Verification
 
 A two-layer Megatron test at AReaL
 [51bcc0dd4](https://github.com/areal-project/AReaL/commit/51bcc0dd4eb768ae60d82fe596af22d21713fd0f)
-ran two CPU-staged AdamW updates each for BF16 and FP8 on eight SM103 GPUs. In each
-mode, all 16 rank-level CUDA IPC reads passed payload and matrix checks. After each
-offload and restore, the actor reproduced its pre-offload forward output exactly. This
-test used the v1 AWEX writer with a local metadata stand-in and identity name mapping.
-The test reader emitted a CUDA IPC warning at shutdown. Explicitly releasing its views
-before exit removed the warning in a separate IPC check.
+ran two CPU-staged AdamW updates each for BF16 and FP8. In each mode, all IPC reads
+passed payload and matrix checks. After each offload and restore, the actor reproduced
+its pre-offload forward output exactly. This test used the v1 AWEX writer with a local
+metadata stand-in and identity name mapping. The test reader emitted an IPC warning at
+shutdown. Explicitly releasing its views before exit removed the warning in a separate
+IPC check.
 
-The two-layer test did not launch SGLang. In a separate full Qwen3.5-35B-A3B run on
-eight B300 GPUs, AReaL `6b4ba212b` completed two BF16 steps with the previous WeftMoE
-pin. FP8 needed a local synchronization fix on that revision. Both successful runs
-showed SGLang receiving and resuming at versions 1 and 2, generation after version 1,
-and a rollout finalization timeout during shutdown. Training stopped after the second
-update, so there was no generation check for version 2. See the
+The two-layer test did not launch SGLang. In a separate full Qwen3.5-35B-A3B run, AReaL
+`6b4ba212b` completed two BF16 steps with the previous WeftMoE pin. FP8 needed a local
+synchronization fix on that revision. Both successful runs showed SGLang receiving and
+resuming at versions 1 and 2, generation after version 1, and a rollout finalization
+timeout during shutdown. Training stopped after the second update, so there was no
+generation check for version 2. See the
 [PR validation results](https://github.com/areal-project/AReaL/pull/1891) for results by
 revision.
 

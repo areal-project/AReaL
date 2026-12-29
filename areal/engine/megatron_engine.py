@@ -1629,7 +1629,7 @@ class MegatronEngine(TrainEngine):
     @property
     def _weftmoe_masters(self):
         # The pinned adapter exposes master_weights only for FP8 serialization.
-        # Its unified accessor also covers die-local BF16 checkpoint buffers.
+        # Its unified accessor also covers sharded BF16 checkpoint buffers.
         adapter = self._weftmoe_adapter
         return adapter._masters if adapter is not None else None
 

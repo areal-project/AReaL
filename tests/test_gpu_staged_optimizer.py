@@ -1086,7 +1086,7 @@ def test_direct_read_drains_and_rejects_failed_load(cpu_slab_optimizer):
         optimizer.get_unscaled_state(params[0], "master_param")
 
 
-@pytest.mark.skipif(not CUDA_AVAILABLE, reason="CUDA is required for staged AdamW")
+@pytest.mark.skipif(not CUDA_AVAILABLE, reason="Staged AdamW runtime unavailable")
 def test_master_writer_preserves_complete_matrix_and_skips_bf16_writeback() -> None:
     """A matrix crossing the old bucket boundary is updated and consumed once."""
     torch.manual_seed(21)
@@ -1150,7 +1150,7 @@ def test_oversized_whole_parameter_rejected_before_planning():
         GPUStagedAdamW._build_units([_ParamLayout(param, 0, 0, 9)], 8, {id(param)})
 
 
-@pytest.mark.skipif(not CUDA_AVAILABLE, reason="CUDA is required for staged AdamW")
+@pytest.mark.skipif(not CUDA_AVAILABLE, reason="Staged AdamW runtime unavailable")
 def test_master_writer_removal_after_restore_preserves_slot_capacity():
     params = [torch.nn.Parameter(torch.ones(5, device="cuda")) for _ in range(2)]
     staged = GPUStagedAdamW(params, staged_config=_tiny_config(bucket_numel=8))
@@ -1166,7 +1166,7 @@ def test_master_writer_removal_after_restore_preserves_slot_capacity():
     assert all(slot.master.numel() == 8 for slot in staged._slots)
 
 
-@pytest.mark.skipif(not CUDA_AVAILABLE, reason="CUDA is required for staged AdamW")
+@pytest.mark.skipif(not CUDA_AVAILABLE, reason="Staged AdamW runtime unavailable")
 def test_partial_writer_unit_fails_with_runtime_error():
     param = torch.nn.Parameter(torch.ones(9, device="cuda", dtype=torch.bfloat16))
     staged = GPUStagedAdamW([param], staged_config=_tiny_config(bucket_numel=8))
