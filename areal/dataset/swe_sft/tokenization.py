@@ -8,7 +8,7 @@ import re
 
 from areal.utils import logging
 
-from .messages import _msg_has_thinking
+from .messages import _THINK_RE, _msg_has_thinking
 
 logger = logging.getLogger("SWESFTDataset")
 
@@ -206,23 +206,67 @@ _BAILING_V3_ASSISTANT_END_WITH_GENERATION = (
 )
 
 
-def _add_bailing_v3_generation_tags(template):
-    """Mark Bailing V3 assistant bodies without changing rendered text."""
-    if "preserved_thinking = true" not in template:
-        return None
-    if _BAILING_V3_ASSISTANT_START not in template:
-        return None
-    if template.count(_BAILING_V3_ASSISTANT_END) != 1:
-        return None
+def _split_ling_reasoning(message):
+    """Separate only the leading reasoning block. Later tags are answer text."""
+    content = message.get("content")
+    if message.get("role") != "assistant" or not isinstance(content, str):
+        return message
+    reasoning = message.get("reasoning_content") or ""
+    if not reasoning.strip():
+        reasoning = ""
+    stripped = content.lstrip()
+    if match := _THINK_RE.match(stripped):
+        inline = match.group(1)
+        if inline.strip():
+            if reasoning and inline.strip() != reasoning.strip():
+                logger.warning(
+                    "Conflicting assistant reasoning. Using the leading block."
+                )
+            reasoning = inline
+        # Match Ling's template even when the leading block is empty.
+        content = stripped[match.end() :].lstrip("\n")
+    return {**message, "content": content, "reasoning_content": reasoning}
 
-    patched = template.replace(
-        _BAILING_V3_ASSISTANT_START,
-        _BAILING_V3_ASSISTANT_START_WITH_GENERATION,
-        1,
-    ).replace(
-        _BAILING_V3_ASSISTANT_END,
-        _BAILING_V3_ASSISTANT_END_WITH_GENERATION,
-        1,
+
+def _bailing_variant(template: str) -> str | None:
+    """Identify the adaptive template without matching Qwen's optional flag."""
+    for flag, variant in (
+        ("preserved_thinking", "bailing_v3"),
+        ("preserve_thinking", "ling32"),
+    ):
+        if f"{flag} = true" in template and f"{flag} or" in template:
+            return variant
+    return None
+
+
+def _add_bailing_v3_generation_tags(template, variant):
+    """Mark Bailing V3 assistant bodies without changing rendered text."""
+    start = _BAILING_V3_ASSISTANT_START
+    replacement = _BAILING_V3_ASSISTANT_START_WITH_GENERATION
+    if variant == "ling32":
+        # Ling 3.2 renders multimodal content before processing reasoning.
+        render = "        {%- set content = render_content(message.content, true) %}\n"
+        start = start.replace("\n", "\n" + render, 1)
+        replacement = replacement.replace("\n", "\n" + render, 1)
+    if template.count(start) != 1 or template.count(_BAILING_V3_ASSISTANT_END) != 1:
+        return None
+    before, _, tail = template.partition(start)
+    body, end, after = tail.partition(_BAILING_V3_ASSISTANT_END)
+    if not end:
+        return None
+    if variant == "ling32":
+        # An explicit empty field means no reasoning. Otherwise Ling reparses
+        # the answer and discards everything through its last literal </think>.
+        body, count = re.subn(
+            r"""{%- if message\.reasoning_content is string and message\.reasoning_content != (?:''|"") %}""",
+            "{%- if message.reasoning_content is string %}",
+            body,
+        )
+        if count != 1:
+            return None
+
+    patched = (
+        before + replacement + body + _BAILING_V3_ASSISTANT_END_WITH_GENERATION + after
     )
 
     # The header is now emitted once, outside the tracked generation region.
@@ -318,8 +362,8 @@ def _patch_chat_template_for_training(tokenizer):
     # Bailing V3 adaptive already preserves thinking. Add Transformers'
     # generation tracking around assistant bodies so loss masks do not depend
     # on delimiters that may also occur literally in message payloads.
-    if "preserved_thinking = true" in template and "preserved_thinking or" in template:
-        patched = _add_bailing_v3_generation_tags(template)
+    if variant := _bailing_variant(template):
+        patched = _add_bailing_v3_generation_tags(template, variant)
         if patched is None:
             raise ValueError(
                 "Bailing V3 adaptive template preserves thinking but its "
@@ -414,6 +458,7 @@ def _prepare_chat_template_call(
     tools=None,
     *,
     parse_tool_call_args=False,
+    error_indices=None,
 ):
     """Prepare messages and keyword arguments for a chat-template call."""
     _require_generation_tracking(tokenizer)
@@ -427,11 +472,36 @@ def _prepare_chat_template_call(
     # system label. Match it to whether this sample actually contains
     # thinking. In trajectory mode this naturally becomes a per-trajectory
     # decision; in pair mode it is a per-pair decision.
-    if "enable_thinking" in template and "preserved_thinking" in template:
-        kwargs["enable_thinking"] = any(_msg_has_thinking(m) for m in messages)
+    variant = _bailing_variant(template)
+    if variant == "ling32":
+        messages = [_split_ling_reasoning(m) for m in messages]
+    if "enable_thinking" in template and variant:
+        assistants = (m for m in messages if m["role"] == "assistant")
+        kwargs["enable_thinking"] = any(
+            bool(m.get("reasoning_content"))
+            if variant == "ling32"
+            else _msg_has_thinking(m)
+            for i, m in enumerate(assistants)
+            if not error_indices or i not in error_indices
+        )
     if parse_tool_call_args:
         messages = _parse_tool_call_arguments(messages)
     return messages, kwargs
+
+
+def _generation_prompt_ids(tokenizer, enable_thinking):
+    """Derive the prefilled tokens, including the assistant header, from the template."""
+    stub = [{"role": "user", "content": ""}]
+    options = {} if enable_thinking is None else {"enable_thinking": enable_thinking}
+    context = tokenizer.apply_chat_template(
+        stub, tokenize=False, add_generation_prompt=False, **options
+    )
+    prompt = tokenizer.apply_chat_template(
+        stub, tokenize=False, add_generation_prompt=True, **options
+    )
+    if not prompt.startswith(context):
+        raise ValueError("Generation prompt does not extend the rendered context")
+    return tokenizer.encode(prompt[len(context) :], add_special_tokens=False)
 
 
 def _tokenize_and_mask(
@@ -442,6 +512,7 @@ def _tokenize_and_mask(
     split_mode="pair",
     error_indices=None,
     parse_tool_call_args=False,
+    mask_generation_prompt=False,
 ):
     """Tokenize once with native generation tracking and build ``loss_mask``.
 
@@ -462,6 +533,7 @@ def _tokenize_and_mask(
         tokenizer,
         tools,
         parse_tool_call_args=parse_tool_call_args,
+        error_indices=error_indices if split_mode == "trajectory" else None,
     )
     try:
         tracked = tokenizer.apply_chat_template(
@@ -509,7 +581,22 @@ def _tokenize_and_mask(
         )
     else:
         selected = segments[-1:] if segments else []
+    prompt = (
+        _generation_prompt_ids(tokenizer, kwargs.get("enable_thinking"))
+        if mask_generation_prompt
+        else []
+    )
     for start, end in selected:
+        # Generation tracking may already exclude part or all of the prompt.
+        # Only match at the structural boundary, never search message payloads.
+        if prompt:
+            for offset in range(min(start, len(prompt)), -1, -1):
+                stop = start - offset + len(prompt)
+                if stop <= end and input_ids[start - offset : stop] == prompt:
+                    start = stop
+                    break
+            else:
+                raise ValueError("Assistant span does not match the generation prompt")
         loss_mask[start:end] = [1] * (end - start)
     return input_ids, loss_mask
 
@@ -546,6 +633,7 @@ def _render_tokenize_mask(
         tokenizer,
         tools,
         parse_tool_call_args=parse_tool_call_args,
+        error_indices=error_indices if split_mode == "trajectory" else None,
     )
     try:
         full_text = tokenizer.apply_chat_template(messages, **kwargs, tokenize=False)
