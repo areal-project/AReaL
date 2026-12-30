@@ -175,6 +175,7 @@ def finalize_interactions(
     reset_task_reward: bool = False,
     validate_all_leaves: bool = False,
     scope_to_task: bool = False,
+    deduplicate_shared_ancestors: bool = False,
 ) -> dict[str, InteractionWithTokenLogpReward]:
     """Select retained responses, apply task policy, then propagate rewards.
 
@@ -195,6 +196,8 @@ def finalize_interactions(
     Ordinary set_last_reward calls are per-turn writes, including online.
     """
     validate_episode_reward(style, episode_reward, reset_task_reward=reset_task_reward)
+    if deduplicate_shared_ancestors and style != "concat":
+        raise EpisodeRewardError("Shared-ancestor deduplication requires concat export")
     if scope_to_task:
         task_cache = cache.task_export_view()
         if not task_cache:
@@ -237,9 +240,16 @@ def finalize_interactions(
             raise EpisodeRewardError(
                 "Episode response validation requires a final response ID"
             )
-        cache = InteractionCache.from_dict(interactions)
-        if cache.assign_episode_reward(episode_reference):
+        cache = InteractionCache.from_dict(interactions, session_id=cache._session_id)
+        if cache.assign_episode_reward(
+            episode_reference,
+            deduplicate_shared_ancestors=deduplicate_shared_ancestors,
+            terminal_id=terminal_id,
+        ):
             episode_terminal_id = terminal_id
+    elif deduplicate_shared_ancestors and interactions:
+        cache = InteractionCache.from_dict(interactions, session_id=cache._session_id)
+        cache.mask_shared_ancestors(terminal_id=terminal_id)
 
     if response_validator is not None:
         failures = _find_response_failures(

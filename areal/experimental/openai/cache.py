@@ -57,6 +57,17 @@ def _filled_reward_tensor(
     return torch.tensor([float(reward)])
 
 
+def _is_empty_assistant_output(row: InteractionWithTokenLogpReward) -> bool:
+    """Return True when response_parse recorded an empty, non-malformed reply."""
+    facts = (row.metadata or {}).get("response_parse")
+    return (
+        isinstance(facts, dict)
+        and not facts.get("tool_call_parse_failed", False)
+        and not facts.get("has_content", True)
+        and not facts.get("has_tool_calls", True)
+    )
+
+
 def _has_reward(row: InteractionWithTokenLogpReward) -> bool:
     return (
         row.reward is not None
@@ -310,6 +321,7 @@ class InteractionCache(OrderedDict[str, InteractionWithTokenLogpReward]):
             # Retry pruning must not remove live entries if export validation
             # fails and the caller retries with a different style.
             view = self.from_dict(retained, session_id=self._session_id)
+            view._prefix_matcher = self._prefix_matcher
             view._last_reward_id = self._last_reward_id
             view._task_reward_id = self._task_reward_id
             view._apply_reward_discount_called = self._apply_reward_discount_called
@@ -335,22 +347,37 @@ class InteractionCache(OrderedDict[str, InteractionWithTokenLogpReward]):
             self[target].rollout_reward = 0.0
             return True
 
-    def assign_episode_reward(self, reward: float) -> bool:
-        """Score disjoint exported concat segments and report episode scope.
+    def assign_episode_reward(
+        self,
+        reward: float,
+        *,
+        deduplicate_shared_ancestors: bool = False,
+        terminal_id: str | None = None,
+    ) -> bool:
+        """Score exported concat segments and report episode scope.
 
         Call only on a view of exported leaves, before tensor serialization.
         This is an explicit opt-in for agents with episode-level rewards, such
-        as Arena tasks whose context compaction creates independent chains.
-        Shared ancestry or explicit process/branch rewards retain their current
-        semantics: validate every chain before making any changes.
+        as tasks whose context compaction creates multiple chains. By default
+        shared ancestry or explicit process/branch rewards retain their strict
+        semantics and reject ambiguous graphs. When
+        ``deduplicate_shared_ancestors`` is enabled, shared ancestors across
+        exported leaves are assigned to a single owner leaf and masked to
+        ``loss_mask=0`` in sibling leaves so every generated turn trains once.
         Return whether the graph supports episode-level response validation,
         including when every leaf already has a score.
         """
         if not math.isfinite(reward):
             raise ValueError("Episode reward must be finite")
         restored = sum(leaf.reward is None for leaf in self.values())
-        rejection = self._episode_reward_rejection(reward)
+        rejection = (
+            self._episode_reward_rejection(reward, allow_shared_ancestor=True)
+            if deduplicate_shared_ancestors
+            else self._episode_reward_rejection(reward)
+        )
         if not restored:
+            if rejection is None and deduplicate_shared_ancestors:
+                self.mask_shared_ancestors(terminal_id=terminal_id)
             return rejection is None
 
         if rejection is not None:
@@ -367,6 +394,9 @@ class InteractionCache(OrderedDict[str, InteractionWithTokenLogpReward]):
             )
             return False
 
+        if deduplicate_shared_ancestors:
+            self.mask_shared_ancestors(terminal_id=terminal_id)
+
         for interaction_id, leaf in self.items():
             self.set_reward(interaction_id, reward)
             leaf.rollout_reward = reward
@@ -380,8 +410,70 @@ class InteractionCache(OrderedDict[str, InteractionWithTokenLogpReward]):
 
         return True
 
+    def mask_shared_ancestors(self, *, terminal_id: str | None = None) -> int:
+        """Assign each shared ancestor to one owner leaf and mask it on siblings.
+
+        Ownership prefers the terminal leaf, then deeper chains, then earlier
+        commit order (so equal-depth pre-compaction main leaves own the shared
+        prefix while reactive-compaction summary forks only train their own
+        output tokens). Returns the number of leaves with masked ancestors.
+        """
+        entries: list[tuple[int, str, InteractionWithTokenLogpReward, list[str]]] = []
+        for commit_idx, (leaf_id, leaf) in enumerate(self.items()):
+            chain_ids: list[str] = []
+            current: InteractionWithTokenLogpReward | None = leaf
+            seen_objects: set[int] = set()
+            while current is not None:
+                obj_id = id(current)
+                if obj_id in seen_objects:
+                    raise ValueError("Interaction parent chain contains a cycle")
+                seen_objects.add(obj_id)
+                if current.interaction_id is None:
+                    raise ValueError(
+                        "Interaction parent chain contains an ID-less turn"
+                    )
+                chain_ids.append(current.interaction_id)
+                current = current.parent
+            chain_ids.reverse()
+            entries.append((commit_idx, leaf_id, leaf, chain_ids))
+
+        entries.sort(
+            key=lambda item: (
+                item[1] == terminal_id,
+                len(item[3]),
+                -item[0],
+            ),
+            reverse=True,
+        )
+
+        owned_ids: set[str] = set()
+        masked_leaf_count = 0
+        for _, leaf_id, leaf, chain_ids in entries:
+            masked = frozenset(
+                node_id for node_id in chain_ids[:-1] if node_id in owned_ids
+            )
+            owned_ids.update(chain_ids)
+            if masked:
+                masked_leaf_count += 1
+            if leaf.masked_ancestor_ids != masked:
+                leaf.masked_ancestor_ids = masked
+                if leaf.model_response is not None:
+                    leaf._cache = None
+
+        if masked_leaf_count:
+            logger.info(
+                "Session %s deduplicated shared ancestors across %d/%d concat leaves.",
+                self._session_id,
+                masked_leaf_count,
+                len(entries),
+            )
+        return masked_leaf_count
+
     def _episode_reward_rejection(
-        self, reward: float
+        self,
+        reward: float,
+        *,
+        allow_shared_ancestor: bool = False,
     ) -> tuple[str, str | None, str | None] | None:
         """Identify an unsafe branch without logging messages or image payloads."""
         seen_ids: dict[str, int] = {}
@@ -397,11 +489,13 @@ class InteractionCache(OrderedDict[str, InteractionWithTokenLogpReward]):
                 elif interaction_id is None:
                     reason = "missing_id"
                 elif interaction_id in seen_ids:
-                    reason = (
-                        "shared_ancestor"
-                        if seen_ids[interaction_id] == object_id
-                        else "duplicate_id"
-                    )
+                    if seen_ids[interaction_id] != object_id:
+                        reason = "duplicate_id"
+                    elif not allow_shared_ancestor:
+                        reason = "shared_ancestor"
+                    else:
+                        # Ancestor was already validated on an earlier leaf.
+                        break
                 elif current.output_message_list is None:
                     reason = "incomplete"
                 elif current.chat_template_type != "concat":
@@ -579,6 +673,77 @@ class InteractionCache(OrderedDict[str, InteractionWithTokenLogpReward]):
                     ),
                 )
                 orphan_ids.update(c for c in cids if c != survivor)
+
+        # Second pass: prune abandoned empty-output sibling leaves (for example
+        # max_tokens reasoning truncations with no content or tool calls that
+        # the agent discarded and retried with a continuation prompt under the
+        # same parent). Never prune malformed tool calls, scored entries, or
+        # the recorded terminal task response.
+        protected_ids = {
+            cid
+            for cid in (self._task_reward_id, self._last_reward_id)
+            if cid is not None
+        }
+        insertion_order = {cid: idx for idx, cid in enumerate(self.keys())}
+        siblings_by_parent: dict[str, list[str]] = defaultdict(list)
+        root_entries: list[str] = []
+        for cid, entry in self.items():
+            if cid in orphan_ids:
+                continue
+            if entry.parent is not None and entry.parent.interaction_id is not None:
+                siblings_by_parent[entry.parent.interaction_id].append(cid)
+            elif entry.parent is None:
+                root_entries.append(cid)
+
+        for siblings in siblings_by_parent.values():
+            if len(siblings) < 2:
+                continue
+            empty_leaves = [
+                c
+                for c in siblings
+                if c not in has_children
+                and c not in protected_ids
+                and not _has_reward(self[c])
+                and _is_empty_assistant_output(self[c])
+            ]
+            if not empty_leaves:
+                continue
+            if len(empty_leaves) < len(siblings):
+                orphan_ids.update(empty_leaves)
+            else:
+                survivor = max(
+                    empty_leaves,
+                    key=lambda c: (
+                        self[c].created_at
+                        if self[c].created_at is not None
+                        else float("-inf"),
+                        insertion_order[c],
+                    ),
+                )
+                orphan_ids.update(c for c in empty_leaves if c != survivor)
+
+        # Same rule for turn-0 empty outputs followed by a continuation root
+        # whose messages strictly extend the abandoned turn's input messages.
+        if len(root_entries) >= 2:
+            for cid in root_entries:
+                if (
+                    cid in has_children
+                    or cid in protected_ids
+                    or _has_reward(self[cid])
+                    or not _is_empty_assistant_output(self[cid])
+                    or not self[cid].messages
+                ):
+                    continue
+                if any(
+                    other != cid
+                    and other not in orphan_ids
+                    and self[other].messages
+                    and len(self[other].messages) > len(self[cid].messages)
+                    and self._prefix_matcher(self[cid].messages, self[other].messages)
+                    for other in root_entries
+                ):
+                    orphan_ids.add(cid)
+
         return orphan_ids
 
     def drop_retry_orphans(self) -> list[str]:

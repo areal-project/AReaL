@@ -76,6 +76,9 @@ class InteractionWithTokenLogpReward:
 
     # Per-interaction dump metadata, kept separate from training tensors.
     metadata: dict[str, Any] = field(default_factory=dict)
+    # Ancestor interaction IDs owned by another exported sibling leaf; their
+    # generated spans remain in input_ids/routed_experts as loss_mask=0 context.
+    masked_ancestor_ids: frozenset[str] = field(default_factory=frozenset)
 
     @property
     def has_tensor_data(self) -> bool:
@@ -320,6 +323,23 @@ class InteractionWithTokenLogpReward:
                 routed_experts = current_r3["routed_experts"]
                 r3_routing_valid = current_r3["r3_routing_valid"]
             turn_ids = [-1] * resp.input_len + [0] * resp.output_len
+        if self.token_rewards is not None or parent_token_rewards_tensor is not None:
+            token_rewards = torch.zeros(len(seq), dtype=torch.float32, device="cpu")
+            if parent_token_rewards_tensor is not None and resp.input_len >= parent_len:
+                token_rewards[:parent_len] = parent_token_rewards_tensor.squeeze(0)
+            if self.token_rewards is not None:
+                token_rewards[resp.input_len :] = self.token_rewards.detach()
+        else:
+            token_rewards = None
+        if self.chat_template_type == "concat" and self.masked_ancestor_ids:
+            self._apply_masked_ancestors(
+                seq_len=len(seq),
+                logprobs=logprobs,
+                loss_mask=loss_mask,
+                versions=versions,
+                turn_ids=turn_ids,
+                token_rewards=token_rewards,
+            )
         reward = self.reward if self.reward is not None else 0.0
         original_reward = (
             self.original_reward if self.original_reward is not None else reward
@@ -352,15 +372,60 @@ class InteractionWithTokenLogpReward:
                 dtype=torch.long,
             ).unsqueeze(0)
             result["multi_modal_input"] = [self.multi_modal_input or {}]
-        if self.token_rewards is not None or parent_token_rewards_tensor is not None:
-            token_rewards = torch.zeros(len(seq), dtype=torch.float32, device="cpu")
-            if parent_token_rewards_tensor is not None and resp.input_len >= parent_len:
-                token_rewards[:parent_len] = parent_token_rewards_tensor.squeeze(0)
-            if self.token_rewards is not None:
-                token_rewards[resp.input_len :] = self.token_rewards.detach()
+        if token_rewards is not None:
             result["token_rewards"] = token_rewards.unsqueeze(0)
         self._cache = result
         return result
+
+    def _apply_masked_ancestors(
+        self,
+        *,
+        seq_len: int,
+        logprobs: list[float],
+        loss_mask: list[int],
+        versions: list[int],
+        turn_ids: list[int],
+        token_rewards: torch.Tensor | None = None,
+    ) -> None:
+        """Mask ancestor spans already owned by a sibling leaf and renumber active turns."""
+        chain: list[InteractionWithTokenLogpReward] = []
+        current: InteractionWithTokenLogpReward | None = self
+        seen_objects: set[int] = set()
+        while current is not None:
+            obj_id = id(current)
+            if obj_id in seen_objects:
+                raise ValueError("Interaction parent chain contains a cycle")
+            seen_objects.add(obj_id)
+            chain.append(current)
+            current = current.parent
+        chain.reverse()
+
+        next_turn_id = 0
+        for node in chain:
+            resp = node.model_response
+            if resp is None:
+                continue
+            start = resp.input_len
+            end = start + resp.output_len
+            if not (0 <= start <= end <= seq_len):
+                raise ValueError(
+                    f"Concat node span [{start}, {end}) out of bounds for "
+                    f"seq_len={seq_len}"
+                )
+            is_masked = (
+                node is not self and node.interaction_id in self.masked_ancestor_ids
+            )
+            if is_masked:
+                span_len = end - start
+                logprobs[start:end] = [0.0] * span_len
+                loss_mask[start:end] = [0] * span_len
+                versions[start:end] = [-1] * span_len
+                turn_ids[start:end] = [-1] * span_len
+                if token_rewards is not None:
+                    token_rewards[start:end] = 0.0
+            elif end > start:
+                turn_ids[start:end] = [next_turn_id] * (end - start)
+                next_turn_id += 1
 
     def _r3_tensor_dict(self, *, seq_len: int) -> dict[str, torch.Tensor] | None:
         resp = self.model_response

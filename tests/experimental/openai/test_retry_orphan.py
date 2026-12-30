@@ -232,3 +232,119 @@ def test_drop_updates_total_reward():
     assert dropped == ["orphan"]
     # The orphan's 5.0 must be removed from the running total, leaving retry's.
     assert cache.total_reward == pytest.approx(3.0)
+
+
+def _empty_parse_metadata(*, invalid_tool_call: bool = False) -> dict:
+    return {
+        "response_parse": {
+            "tool_call_parse_failed": invalid_tool_call,
+            "has_content": False,
+            "has_tool_calls": False,
+        }
+    }
+
+
+def test_empty_assistant_sibling_with_continuation_is_pruned():
+    """Abandoned max_tokens empty siblings under the same parent are dropped."""
+    cache = InteractionCache()
+    m1 = [_user_msg("q1")]
+    cache["t1"] = _make_interaction("t1", m1, created=1)
+
+    m2 = m1 + [_assistant_msg("out-t1"), _user_msg("q2")]
+    empty1 = _make_interaction(
+        "empty1", m2, output_messages=[_assistant_msg("")], created=2
+    )
+    empty1.metadata = _empty_parse_metadata()
+    cache["empty1"] = empty1
+
+    m2_cont = m2 + [_user_msg("Please continue")]
+    empty2 = _make_interaction(
+        "empty2", m2_cont, output_messages=[_assistant_msg("")], created=3
+    )
+    empty2.metadata = _empty_parse_metadata()
+    cache["empty2"] = empty2
+
+    cont = _make_interaction("cont", m2_cont, created=4)
+    cache["cont"] = cont
+
+    m3 = m2_cont + [_assistant_msg("out-cont"), _user_msg("q3")]
+    cache["next"] = _make_interaction("next", m3, created=5)
+
+    assert empty1.parent is cache["t1"]
+    assert empty2.parent is cache["t1"]
+    assert cont.parent is cache["t1"]
+    assert cache["next"].parent is cont
+
+    dropped = set(cache.drop_retry_orphans())
+    assert dropped == {"empty1", "empty2"}
+    assert set(cache.keys()) == {"t1", "cont", "next"}
+
+
+def test_invalid_tool_call_sibling_with_different_messages_is_not_pruned():
+    """Malformed tool calls with distinct prompts are never treated as empty orphans."""
+    cache = InteractionCache()
+    m1 = [_user_msg("q1")]
+    cache["t1"] = _make_interaction("t1", m1, created=1)
+
+    m2 = m1 + [_assistant_msg("out-t1"), _user_msg("q2")]
+    bad = _make_interaction("bad", m2, output_messages=[_assistant_msg("")], created=2)
+    bad.metadata = _empty_parse_metadata(invalid_tool_call=True)
+    cache["bad"] = bad
+
+    m2_cont = m2 + [_user_msg("Please retry")]
+    cache["cont"] = _make_interaction("cont", m2_cont, created=3)
+
+    dropped = cache.drop_retry_orphans()
+    assert dropped == []
+    assert set(cache.keys()) == {"t1", "bad", "cont"}
+
+
+def test_sole_empty_leaf_and_protected_terminal_are_not_pruned():
+    """A sole empty leaf or recorded terminal reward target is preserved."""
+    cache = InteractionCache()
+    m1 = [_user_msg("q1")]
+    cache["t1"] = _make_interaction("t1", m1, created=1)
+
+    m2 = m1 + [_assistant_msg("out-t1"), _user_msg("q2")]
+    sole_empty = _make_interaction(
+        "sole_empty", m2, output_messages=[_assistant_msg("")], created=2
+    )
+    sole_empty.metadata = _empty_parse_metadata()
+    cache["sole_empty"] = sole_empty
+
+    assert cache.drop_retry_orphans() == []
+    assert "sole_empty" in cache
+
+    # Even with a sibling, a scored terminal entry is protected.
+    cache.set_last_reward(0.0, final_task_reward=True)
+    m2_cont = m2 + [_user_msg("extra")]
+    cache["sibling"] = _make_interaction("sibling", m2_cont, created=3)
+    assert cache.drop_retry_orphans() == []
+    assert "sole_empty" in cache
+
+
+def test_root_empty_output_prunes_continuation_only():
+    """Turn-0 empty output is pruned on continuation, but unrelated roots stay."""
+    cache = InteractionCache()
+    m0 = [_user_msg("solve task")]
+    empty0 = _make_interaction(
+        "empty0", m0, output_messages=[_assistant_msg("")], created=1
+    )
+    empty0.metadata = _empty_parse_metadata()
+    cache["empty0"] = empty0
+
+    cont0 = _make_interaction("cont0", m0 + [_user_msg("continue")], created=2)
+    cache["cont0"] = cont0
+
+    unrelated_empty = _make_interaction(
+        "title",
+        [_user_msg("generate title")],
+        output_messages=[_assistant_msg("")],
+        created=3,
+    )
+    unrelated_empty.metadata = _empty_parse_metadata()
+    cache["title"] = unrelated_empty
+
+    dropped = cache.drop_retry_orphans()
+    assert dropped == ["empty0"]
+    assert set(cache.keys()) == {"cont0", "title"}
