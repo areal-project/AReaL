@@ -494,6 +494,12 @@ class Envs:
         internal=True,
     )
 
+    AREAL_USE_WEFTMOE = EnvStr(
+        "0",
+        "Training",
+        "Set exactly 1 to use WeftMoE in Megatron training and colocated SGLang rollout.",
+        "仅设为 1 时在 Megatron 训练和共置 SGLang 采样中启用 WeftMoE。",
+    )
     AREAL_FLEX_ATTENTION_BLOCK_SIZE = EnvInt(
         128,
         "Training",
@@ -767,3 +773,12 @@ class Envs:
 
 
 envs = Envs()
+
+
+def weftmoe_enabled(env: Mapping[str, str] | None = None) -> bool:
+    return envs.AREAL_USE_WEFTMOE.get(environ=env) == "1"
+
+
+def weftmoe_fp8_enabled(env: Mapping[str, str] | None = None) -> bool:
+    source = os.environ if env is None else env
+    return weftmoe_enabled(source) and source.get("WEFTMOE_FP8") == "1"

@@ -78,7 +78,7 @@ def test_preallocate_only_for_independent_parameter_storage(monkeypatch, shared)
     monkeypatch.setattr(weight_residency, "current_platform", _PlatformSpy())
     with mock.patch.object(torch, "empty_like") as allocate:
         MegatronWeightResidency(engine)._offload_model_weights()
-    buf.offload_to_cpu.assert_called_once_with()
+    buf.offload_to_cpu.assert_called_once_with(move_params=True)
     if shared:
         allocate.assert_not_called()
         assert buf.param_data_cpu is None

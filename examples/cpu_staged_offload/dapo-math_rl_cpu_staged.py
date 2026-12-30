@@ -7,7 +7,7 @@ import sys
 from examples.multi_turn_math.config import MultiTurnGRPOConfig
 
 from areal import PPOTrainer
-from areal.api.cli_args import load_expr_config
+from areal.api.cli_args import GenerationHyperparameters, load_expr_config
 from areal.dataset import get_custom_dataset
 from areal.utils.hf_utils import load_hf_tokenizer
 
@@ -36,6 +36,8 @@ def main(args: list[str]) -> None:
         "top_p": config.gconfig.top_p,
         "max_completion_tokens": config.gconfig.max_new_tokens,
     }
+    if 0 < config.gconfig.top_k < GenerationHyperparameters.top_k:
+        workflow_kwargs["extra_body"] = {"top_k": config.gconfig.top_k}
     with PPOTrainer(
         config,
         train_dataset=train_dataset,
