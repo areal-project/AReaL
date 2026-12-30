@@ -1237,7 +1237,11 @@ async def export_trajectories(
         if tensor_reference_group_id is not None
         else None
     )
-    serialized = serialize_interactions(interactions, tensor_store=tensor_store)
+    serialized = await asyncio.to_thread(
+        serialize_interactions,
+        interactions,
+        tensor_store=tensor_store,
+    )
     return ExportTrajectoriesResponse(
         interactions=serialized,
         tensor_reference_group_id=tensor_reference_group_id,

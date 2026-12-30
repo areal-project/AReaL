@@ -571,6 +571,48 @@ class TestExportTrajectories:
     """
 
     @pytest.mark.asyncio
+    async def test_slow_tensor_export_keeps_management_responsive(self, monkeypatch):
+        """Exporting long chains must not time out other session endpoints."""
+        monkeypatch.setattr(srv, "_capacity", 1)
+        started = threading.Event()
+        release = threading.Event()
+        responsive = []
+        original = srv.serialize_interactions
+
+        def serialize(*args, **kwargs):
+            started.set()
+            responsive.append(release.wait(timeout=2))
+            return original(*args, **kwargs)
+
+        monkeypatch.setattr(srv, "serialize_interactions", serialize)
+        async with _client() as client:
+            response = await client.post(
+                "/rl/start_session",
+                headers=_admin_headers(),
+                json={"task_id": "slow-export"},
+            )
+            session = response.json()
+            await client.post(
+                "/rl/end_session",
+                headers={"Authorization": f"Bearer {session['api_key']}"},
+                json={},
+            )
+            export = asyncio.create_task(
+                client.post(
+                    "/export_trajectories",
+                    headers=_admin_headers(),
+                    json={"session_id": session["session_id"]},
+                )
+            )
+            try:
+                assert await asyncio.to_thread(started.wait, 3)
+                assert (await client.get("/health")).status_code == 200
+            finally:
+                release.set()
+            assert (await export).status_code == 200
+        assert responsive == [True]
+
+    @pytest.mark.asyncio
     async def test_export_with_session_id_and_admin_auth(self, monkeypatch):
         """Export succeeds with required session_id + admin key."""
         monkeypatch.setattr(srv, "_capacity", 1)

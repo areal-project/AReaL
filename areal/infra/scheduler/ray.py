@@ -1604,7 +1604,8 @@ class RayScheduler(Scheduler):
         guard processes. Target workers are split into fixed contiguous groups
         by target group size:
         ``target_group_size = len(target_workers) // job.replicas``. CPU-only
-        forks use no visible devices; GPU forks use all devices from the
+        forks with more replicas than targets cycle through the target workers.
+        CPU-only forks use no visible devices; GPU forks use all devices from the
         target group. If a GPU group spans multiple Ray launchers, the forked
         head worker runs on the first launcher and keeps the remaining
         launchers for multi-node rollout backend workers.
@@ -1666,6 +1667,11 @@ class RayScheduler(Scheduler):
             raise WorkerNotFoundError(f"Target role '{target_role}' not found for fork")
 
         target_workers = self._workers[target_role]
+        schedulings = self._prepare_worker_specs(role, num_workers, job.tasks)
+        if num_workers > len(target_workers) and all(s.gpu == 0 for s in schedulings):
+            target_workers = [
+                target_workers[idx % len(target_workers)] for idx in range(num_workers)
+            ]
         if len(target_workers) % num_workers != 0:
             raise WorkerCreationError(
                 role,
@@ -1677,7 +1683,6 @@ class RayScheduler(Scheduler):
             )
 
         target_group_size = len(target_workers) // num_workers
-        schedulings = self._prepare_worker_specs(role, num_workers, job.tasks)
         for idx, scheduling in enumerate(schedulings):
             if scheduling.gpu > 0 and scheduling.gpu != target_group_size:
                 raise WorkerCreationError(
