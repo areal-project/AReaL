@@ -44,7 +44,11 @@ class MultiTurnWorkflow(RolloutWorkflow):
     async def arun_episode(
         self, engine: InferenceEngine, data: dict
     ) -> tuple[dict, Any]:
-        client = ArealOpenAI(engine=engine, tokenizer=self.tokenizer)
+        # Every turn extends the previous one, so build a single concatenated
+        # trajectory per episode, like the v1 MultiTurnWorkflow.
+        client = ArealOpenAI(
+            engine=engine, tokenizer=self.tokenizer, chat_template_type="concat"
+        )
         messages = deepcopy(data["messages"])
         # Run multi-turn rollout until correct
         t = reward = 0
@@ -93,4 +97,4 @@ class MultiTurnWorkflow(RolloutWorkflow):
         )
 
         client.set_reward(_comp.id, reward)
-        return client.export_interactions()
+        return client.export_interactions(style="concat")
