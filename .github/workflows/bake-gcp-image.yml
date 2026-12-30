@@ -277,7 +277,7 @@ jobs:
           | **Pre-pulled** | \`ghcr.io/areal-project/areal-runtime:${IMAGE_TAG}-sglang\`, \`ghcr.io/areal-project/areal-runtime:${IMAGE_TAG}-vllm\` |
 
           ### Next Steps
-          Update \`GCP_OS_IMAGE\` in \`.github/workflows/test-areal.yml\`:
+          Update \`GCP_OS_IMAGE\` in \`.github/workflows/test-areal.yml\` and \`.github/workflows/nightly.yml\`:
           \`\`\`yaml
           GCP_OS_IMAGE: ${IMAGE_NAME}
           \`\`\`

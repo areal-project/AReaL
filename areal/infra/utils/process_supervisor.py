@@ -14,6 +14,7 @@ import argparse
 import ctypes
 import os
 import signal
+import struct
 import subprocess
 import sys
 import time
@@ -84,7 +85,9 @@ def _cleanup_descendants(shutdown_timeout: float) -> dict[int, int]:
 
 
 def supervise(
-    command: list[str], shutdown_timeout: float = DEFAULT_SHUTDOWN_TIMEOUT
+    command: list[str],
+    shutdown_timeout: float = DEFAULT_SHUTDOWN_TIMEOUT,
+    status_fd: int | None = None,
 ) -> int:
     """Run a command and clean only this task's descendants on exit or signal."""
     _enable_subreaper()
@@ -103,10 +106,22 @@ def supervise(
     try:
         if received_signal is None:
             process = subprocess.Popen(command)
-            while returncode is None and received_signal is None:
-                returncode = _reap_children().get(process.pid)
-                if returncode is None:
-                    time.sleep(0.05)
+            # Block only in the supervisor, after spawning the target. A pending
+            # SIGCHLD then wakes sigwait even if it arrived between reap and wait.
+            watched = {*handled_signals, signal.SIGCHLD}
+            previous_mask = signal.pthread_sigmask(signal.SIG_BLOCK, watched)
+            try:
+                while returncode is None and received_signal is None:
+                    returncode = _reap_children().get(process.pid)
+                    if returncode is None:
+                        signum = signal.sigwait(watched)
+                        if signum != signal.SIGCHLD:
+                            received_signal = signum
+                if status_fd is not None and returncode is not None:
+                    # Publish the actual exit before waiting for inherited log writers.
+                    os.pwrite(status_fd, struct.pack("=ii", process.pid, returncode), 0)
+            finally:
+                signal.pthread_sigmask(signal.SIG_SETMASK, previous_mask)
     finally:
         try:
             statuses = _cleanup_descendants(shutdown_timeout)
@@ -131,6 +146,7 @@ def main() -> None:
     parser.add_argument(
         "--shutdown-timeout", type=float, default=DEFAULT_SHUTDOWN_TIMEOUT
     )
+    parser.add_argument("--status-fd", type=int)
     parser.add_argument("command", nargs=argparse.REMAINDER)
     args = parser.parse_args()
     command = args.command
@@ -138,7 +154,7 @@ def main() -> None:
         command = command[1:]
     if not command or args.shutdown_timeout < 0:
         parser.error("a command and a nonnegative shutdown timeout are required")
-    sys.exit(supervise(command, args.shutdown_timeout))
+    sys.exit(supervise(command, args.shutdown_timeout, args.status_fd))
 
 
 if __name__ == "__main__":
