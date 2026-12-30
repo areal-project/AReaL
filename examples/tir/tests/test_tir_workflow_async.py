@@ -212,3 +212,18 @@ async def test_tir_unmatched_tool_text_at_budget_keeps_generating(tir_rollout):
     tracker.scalar.assert_called_once_with(tool_call_count=1, tool_success_count=1)
     seq = FakeTokenizer().decode(result["input_ids"][0].tolist())
     assert seq.endswith(unmatched_start + unmatched_end + answer)
+
+
+@pytest.mark.asyncio
+async def test_tir_stops_once_boxed_answer_is_generated(tir_rollout):
+    """A chunk carrying a \\boxed{} answer ends the episode, even if the model
+    then opens another tool call."""
+    run, execute, tracker = tir_rollout
+    answer_then_tool = "The answer is \\boxed{4}.<calculator>"
+
+    result = await run(2, [answer_then_tool, "2+2</calculator>", "\x01"])
+
+    execute.assert_not_awaited()
+    tracker.scalar.assert_called_once_with(tool_call_count=0, tool_success_count=0)
+    seq = FakeTokenizer().decode(result["input_ids"][0].tolist())
+    assert seq == "prompt" + answer_then_tool
