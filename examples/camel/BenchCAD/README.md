@@ -8,8 +8,7 @@ End-to-end RL training recipes for **BenchCAD 2.1** using **AReaL**, **Harbor**
 ```text
 examples/camel/BenchCAD/
 ├── README.md
-├── qwen4_35b_a3b_harbor_grpo.yaml   # Primary 8-GPU Qwen4-35B-A3B (Megatron D2T4 + EP8, SGLang d8t1 AWEX)
-├── qwen35_9b_harbor_smoke.yaml      # Smaller 8-GPU Qwen3.5-9B smoke / overfit recipe
+├── qwen4_35b_a3b_harbor_grpo.yaml   # 8-GPU Qwen4-35B-A3B (Megatron D2T4 + EP8, SGLang d8t1 AWEX)
 ├── prepare_tasks.py                 # Generate Harbor schema 1.3 BenchCAD tasks
 ├── launch.sh                        # Dry-run, oracle smoke, and training launcher
 └── docker/
@@ -26,7 +25,7 @@ examples/camel/BenchCAD/
   `environment_mode = "separate"` and `network_mode = "no-network"` for the verifier,
   handing off only `/work/answer.py` (and `/work/_oracle` for oracle checks) so ground
   truth and the locked BenchCAD 2.1 scorer are never exposed to the agent container.
-- **Concat TITO & Prefix Stability**: Both configs enable `chat_template_type: concat`,
+- **Concat TITO & Prefix Stability**: The config enables `chat_template_type: concat`,
   `export_style: concat`, `swe_prefix_matcher`, and the SWE preprocessor chain starting
   with `MergeSystemMessages` (which merges only consecutive leading system messages and
   demotes mid-conversation agent reminders in place as `user`, preserving index-0 prefix
@@ -35,7 +34,7 @@ examples/camel/BenchCAD/
   `SGLANG_VLM_QWEN_LIMIT_PIXEL=false`, and `areal.engine.sglang_processors` so
   pre-rendered engineering drawings and tiles align identically between SGLang rollout
   and Megatron training.
-- **Pluggable Sandbox & Proxy Bridges**: The configs default to local Docker
+- **Pluggable Sandbox & Proxy Bridges**: The config defaults to local Docker
   (`environment_type: docker`) against AReaL's local Anthropic `/v1/messages` proxy. Any
   external Harbor `BaseEnvironment` or per-episode proxy bridge can be plugged in via
   CLI overrides without modifying the YAML.
@@ -47,7 +46,7 @@ examples/camel/BenchCAD/
 1. **BenchCAD 2.1** upstream checkout (`BenchCAD-org/benchcad-2-main`, tag `v2.1`) and a
    training dataset split (for example, `BenchCAD/benchcad-2.0-public` or the dev
    examples; note that `BenchCAD/benchcad-2.0-core` is evaluation-only per its license).
-1. **Qwen4-35B-A3B Runtime Stack** (for `qwen4_35b_a3b_harbor_grpo.yaml`):
+1. **Qwen4-35B-A3B Runtime Stack**:
    - Single-node 8-GPU environment with Python 3.12.
    - Qwen4-capable PyTorch / Transformer Engine / FlashInfer / Transformers
      (`>=5.26.0`), SGLang `1.0.1.dev554+gb69214f3`, AWEX, Megatron Core `0.19.0`, MCore
@@ -162,14 +161,3 @@ Optional overrides:
     inject_proxy_env=false \
     inject_extra_allowed_hosts=false
   ```
-
-### Qwen3.5-9B Smoke / Overfit Recipe (8 GPUs)
-
-```bash
-export QWEN35_MODEL_PATH=/path/to/Qwen3.5-9B
-export BENCHCAD_TASKS_DIR=/path/to/benchcad-harbor-tasks-subset
-export AREAL_PROXY_ADMIN_KEY="$(python3 -c 'import secrets; print(secrets.token_urlsafe(24))')"
-
-bash examples/camel/BenchCAD/launch.sh --train \
-  examples/camel/BenchCAD/qwen35_9b_harbor_smoke.yaml
-```
