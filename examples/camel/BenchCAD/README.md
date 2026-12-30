@@ -12,8 +12,7 @@ examples/camel/BenchCAD/
 ├── prepare_tasks.py                 # Generate Harbor schema 1.3 BenchCAD tasks
 ├── launch.sh                        # Dry-run, oracle smoke, and training launcher
 └── docker/
-    ├── runtime.Dockerfile           # Incremental Qwen4-35B-A3B + Harbor runtime image
-    ├── patches/                     # Four upstream Qwen4 runtime patches baked by runtime.Dockerfile
+    ├── patches/                     # Four upstream Qwen4 runtime patches baked by /Dockerfile.qwen4
     ├── agent.Dockerfile             # Generic CadQuery + Claude Code agent image
     ├── verifier.Dockerfile          # Isolated offline BenchCAD 2.1 scorer image
     └── stage_case.sh                # Idempotent per-case /work + read-only /task stager
@@ -66,7 +65,7 @@ AReaL checkout without recompiling C++ extensions):
 
 ```bash
 docker build \
-  -f examples/camel/BenchCAD/docker/runtime.Dockerfile \
+  -f Dockerfile.qwen4 \
   -t ghcr.io/areal-project/areal-runtime:dev-sglang-v100-qwen4 \
   .
 ```

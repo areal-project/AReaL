@@ -15,14 +15,14 @@
 #
 # Build from the AReaL repository root:
 #   docker build \
-#     -f examples/camel/BenchCAD/docker/runtime.Dockerfile \
+#     -f Dockerfile.qwen4 \
 #     -t ghcr.io/areal-project/areal-runtime:dev-sglang-v100-qwen4 \
 #     .
 #
 # Optional strict Megatron Core 0.19.0 parity override:
 #   docker build \
 #     --build-arg MEGATRON_CORE_VERSION=0.19.0 \
-#     -f examples/camel/BenchCAD/docker/runtime.Dockerfile \
+#     -f Dockerfile.qwen4 \
 #     -t ghcr.io/areal-project/areal-runtime:dev-sglang-v100-qwen4 \
 #     .
 
