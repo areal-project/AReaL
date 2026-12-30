@@ -559,6 +559,8 @@ class TestRolloutControllerV2Construction:
             agent=AgentConfig(
                 agent_cls_path="tests.experimental.openai.utils.SimpleAgent",
                 set_reward_finish_timeout=7.5,
+                tool_call_parser="qwen3_coder",
+                tool_call_parser_allow_recovery=False,
                 message_preprocessors=[
                     "examples.swe.preprocessors.StripAnthropicBillingHeader",
                     "examples.swe.preprocessors.StripAllSystemReminders",
@@ -630,6 +632,7 @@ class TestRolloutControllerV2Construction:
         assert "--engine-max-tokens" not in data_proxy_cmd
         assert "--set-reward-finish-timeout" in data_proxy_cmd
         assert "7.5" in data_proxy_cmd
+        assert "--no-tool-call-parser-allow-recovery" in data_proxy_cmd
         assert "--callback-server-addr" in data_proxy_cmd
         assert "http://127.0.0.1:19000" in data_proxy_cmd
         assert "--return-routed-experts" in data_proxy_cmd
