@@ -1114,6 +1114,13 @@ class HarborBackend:
             return "artifact_reward"
         return "final_response"
 
+    def get_deduplicate_shared_ancestors_for_export(
+        self, data: dict[str, Any], *, export_style: str
+    ) -> bool:
+        """Mask shared-ancestor prefixes on sibling leaves during concat export."""
+        del data
+        return export_style == "concat"
+
     async def aclose(self) -> None:
         """Close any shared proxy bridge; each Harbor trial tears down its own sandbox."""
         bridge = self._proxy_bridge

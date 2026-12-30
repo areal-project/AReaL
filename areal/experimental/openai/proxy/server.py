@@ -124,6 +124,7 @@ class ExportTrajectoriesRequest(BaseModel):
     episode_reward: float | None = Field(default=None, allow_inf_nan=False)
     response_validation_policy: ResponseValidationPolicy = "final_response"
     reset_task_reward: bool = False
+    deduplicate_shared_ancestors: bool = False
     # Consume a rejected session without finalizing or scoring its rows.
     discard: bool = False
 
@@ -338,6 +339,7 @@ class SessionData:
         episode_reward: float | None = None,
         response_validation_policy: ResponseValidationPolicy = "final_response",
         reset_task_reward: bool = False,
+        deduplicate_shared_ancestors: bool = False,
         discard: bool = False,
     ) -> dict[str, InteractionWithTokenLogpReward]:
         if response_validation_policy == "artifact_reward" and (
@@ -372,6 +374,7 @@ class SessionData:
                 response_validator=response_validator,
                 validate_all_leaves=response_validation_policy == "all_leaves",
                 drop_retry_orphans=drop_retry_orphans,
+                deduplicate_shared_ancestors=deduplicate_shared_ancestors,
             )
         except ExportValidationError:
             # A rejected request can be corrected before scoring starts.

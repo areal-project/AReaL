@@ -931,6 +931,13 @@ class OpenAIProxyWorkflow(RolloutWorkflow):
 
         if episode_reward is not None:
             export_kwargs["episode_reward"] = episode_reward
+            deduplicate_shared = await self._call_agent_hook(
+                "get_deduplicate_shared_ancestors_for_export",
+                data,
+                export_style=self.export_style,
+            )
+            if deduplicate_shared:
+                export_kwargs["deduplicate_shared_ancestors"] = True
             if not recover_model_failure:
                 policy = await self._call_agent_hook(
                     "get_response_validation_policy_for_export",

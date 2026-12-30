@@ -1246,3 +1246,13 @@ def test_harbor_backend_export_reward_hooks_for_split_concat_rollouts() -> None:
         )
         == "final_response"
     )
+    assert (
+        backend.get_deduplicate_shared_ancestors_for_export({}, export_style="concat")
+        is True
+    )
+    assert (
+        backend.get_deduplicate_shared_ancestors_for_export(
+            {}, export_style="individual"
+        )
+        is False
+    )

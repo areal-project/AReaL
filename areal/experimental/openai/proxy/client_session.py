@@ -183,6 +183,7 @@ class OpenAIProxyClient:
         episode_reward: float | None = None,
         response_validation_policy: ResponseValidationPolicy = "final_response",
         reset_task_reward: bool = False,
+        deduplicate_shared_ancestors: bool = False,
     ) -> dict[str, InteractionWithTokenLogpReward]:
         """Export interactions for this session via HTTP.
 
@@ -250,6 +251,8 @@ class OpenAIProxyClient:
             payload["episode_reward"] = episode_reward
         if reset_task_reward:
             payload["reset_task_reward"] = True
+        if deduplicate_shared_ancestors:
+            payload["deduplicate_shared_ancestors"] = True
         if response_validation_policy != "final_response":
             payload["response_validation_policy"] = response_validation_policy
         if self._final_task_reward_failed:

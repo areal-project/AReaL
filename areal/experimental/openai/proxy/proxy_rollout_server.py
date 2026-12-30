@@ -1900,6 +1900,7 @@ async def export_trajectories(
             episode_reward=request.episode_reward,
             response_validation_policy=request.response_validation_policy,
             reset_task_reward=request.reset_task_reward,
+            deduplicate_shared_ancestors=request.deduplicate_shared_ancestors,
             discard=request.discard,
         )
     except SessionExportStarted as exc:
