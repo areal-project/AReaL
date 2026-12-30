@@ -288,7 +288,10 @@ class TestDiskDisconnect:
 @pytest.mark.multi_gpu
 @pytest.mark.slow
 @pytest.mark.sglang
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
+@pytest.mark.skipif(
+    not torch.cuda.is_available() and current_platform.device_type != "xpu",
+    reason="CUDA or XPU not available",
+)
 @pytest.mark.parametrize("n_gpus", [2, 4, 8], ids=["2gpu", "4gpu", "8gpu"])
 def test_disk_e2e_weight_update(n_gpus, tmp_path_factory):
     """Full round trip: FSDPEngine save → shared disk → SGLang load.
@@ -297,6 +300,10 @@ def test_disk_e2e_weight_update(n_gpus, tmp_path_factory):
     the disk-based weight update path (``mode="disk"``).  The gateway
     orchestrates pause → FSDP save to HF → SGLang
     ``/update_weights_from_disk`` → resume.
+
+    Also runs on Intel XPU. The awex debug endpoints are not available there,
+    so the parameter randomization and the bitwise parameter comparison are
+    skipped on XPU; the rest of the round trip is still checked.
     """
     if current_platform.device_count() < n_gpus:
         pytest.skip(f"This test requires {n_gpus} GPUs")
@@ -318,6 +325,14 @@ def test_disk_e2e_weight_update(n_gpus, tmp_path_factory):
         WeightUpdateController,
         WeightUpdateControllerConfig,
     )
+
+    on_xpu = current_platform.device_type == "xpu"
+    train_engine_kwargs = {}
+    if on_xpu:
+        # "flash_attention_2" resolves to the unversioned
+        # kernels-community/flash-attn2 repo, which has no XPU build for the
+        # torch version SGLang pins. Version 3 of the kernel has one.
+        train_engine_kwargs["attn_impl"] = "kernels-community/flash-attn2@v3"
 
     n_half = n_gpus // 2
     tmp = tmp_path_factory.mktemp("disk_e2e")
@@ -350,6 +365,7 @@ def test_disk_e2e_weight_update(n_gpus, tmp_path_factory):
         optimizer=OptimizerConfig(),
         _version="v2",
         setup_timeout=300.0,
+        **train_engine_kwargs,
         scheduling_spec=(
             SchedulingSpec(
                 gpu=1,
@@ -375,9 +391,14 @@ def test_disk_e2e_weight_update(n_gpus, tmp_path_factory):
         )
         inf_worker_urls = list(inf_ctrl._inf_addrs)
 
-        for url in inf_worker_urls:
-            resp = httpx.post(f"{url}/awex/debug/randomize_parameters", timeout=120.0)
-            assert resp.status_code == 200, f"randomize_parameters failed: {resp.text}"
+        if not on_xpu:
+            for url in inf_worker_urls:
+                resp = httpx.post(
+                    f"{url}/awex/debug/randomize_parameters", timeout=120.0
+                )
+                assert resp.status_code == 200, (
+                    f"randomize_parameters failed: {resp.text}"
+                )
 
         # -- 2. FSDP engine via training controller -------------------------
         ft_spec = FinetuneSpec(
@@ -435,11 +456,12 @@ def test_disk_e2e_weight_update(n_gpus, tmp_path_factory):
         )
 
         # -- 7. Validate training ↔ inference parameter equality ----------
-        _validate_weight_update_correctness(
-            train_worker_urls=train_worker_urls,
-            inf_worker_url=inf_worker_urls[0],
-            param_dir=tmp,
-        )
+        if not on_xpu:
+            _validate_weight_update_correctness(
+                train_worker_urls=train_worker_urls,
+                inf_worker_url=inf_worker_urls[0],
+                param_dir=tmp,
+            )
 
     finally:
         if wu_ctrl is not None:
