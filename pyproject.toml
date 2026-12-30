@@ -180,7 +180,7 @@ cuda = [
     "torchvision; sys_platform == 'linux' and platform_machine == 'x86_64'",
 ]
 sandbox = [
-    "daytona>=2.13.0,<3",
+    "daytona>=2.20.0,<3",
 ]
 cli = [
     "click>=8.1",

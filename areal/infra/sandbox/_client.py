@@ -28,7 +28,7 @@ def _load_daytona_sdk() -> tuple[type[Any], type[Any]]:
         from daytona import DaytonaConfig as ImportedDaytonaConfig
     except ImportError as exc:
         raise ImportError(
-            "DaytonaClientManager requires the optional 'daytona>=2.13' dependency. Install it with `uv sync --extra sandbox`."
+            "DaytonaClientManager requires the optional 'daytona>=2.20' dependency. Install it with `uv sync --extra sandbox`."
         ) from exc
 
     AsyncDaytona = ImportedAsyncDaytona

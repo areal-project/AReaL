@@ -19,7 +19,7 @@ uv run python examples/sandbox_daytona/reward_example.py
 ## Notes
 
 - `DaytonaRunner` is the synchronous entry point for non-async user code.
-- The backend uses the Daytona v2 API (`daytona>=2.13`, `AsyncDaytona().v2`). Existing
+- The backend uses the Daytona v2 API (`daytona>=2.20`, `AsyncDaytona().v2`). Existing
   Daytona API keys work unchanged.
 - Each runner instance creates one sandbox and keeps it warm across multiple `run()`
   calls. Every `run()` executes in a fresh interpreter context, so no state is shared

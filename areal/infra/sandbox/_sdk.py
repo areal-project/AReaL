@@ -49,7 +49,7 @@ def load_daytona_v2() -> ModuleType:
         import daytona.v2 as daytona_v2
     except ImportError as exc:
         raise ImportError(
-            "The Daytona sandbox backend requires the optional 'daytona>=2.13' "
+            "The Daytona sandbox backend requires the optional 'daytona>=2.20' "
             "dependency. Install it with `uv sync --extra sandbox`."
         ) from exc
     return daytona_v2

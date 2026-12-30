@@ -472,7 +472,7 @@ requires-dist = [
     { name = "colorlog", marker = "extra == 'cli'" },
     { name = "cookiecutter", specifier = ">2.1.1" },
     { name = "datasets", specifier = ">=3.0.0" },
-    { name = "daytona", marker = "extra == 'sandbox'", specifier = ">=2.13.0,<3" },
+    { name = "daytona", marker = "extra == 'sandbox'", specifier = ">=2.20.0,<3" },
     { name = "distro-info", specifier = ">=1.0" },
     { name = "einops" },
     { name = "fastapi", specifier = ">=0.115.12" },
@@ -1405,7 +1405,7 @@ wheels = [
 
 [[package]]
 name = "daytona"
-version = "2.15.0"
+version = "2.22.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "anyio" },
@@ -1414,9 +1414,9 @@ dependencies = [
     { name = "typing-extensions" },
     { name = "websockets" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/19/b9/46654bff74c44bd69a8680a4cd2dbd0e64d781f6b9cf0d434a87d8f563dc/daytona-2.15.0.tar.gz", hash = "sha256:338204ce8da326600096767b887576f780a6f5a60a43e328e4d22d1845fb1768", size = 1610475, upload-time = "2026-12-16T12:53:35.976Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/6c/a7/0924886ea741bf05944318ddd8f98be6b6757167583f4dc5096289427abd/daytona-2.22.0.tar.gz", hash = "sha256:270ce35bb453dfcb4eb967260845e74bba17f6e7ceb29dc556902b1491be3988", size = 1756765, upload-time = "2026-12-29T13:06:44.533Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/6a/b2/f6c573955045aa23654c7f4a82019991f52e2c023233d167ad840d2f6fa1/daytona-2.15.0-py3-none-any.whl", hash = "sha256:0e49816af26e5e3379c5394925780ec4d81ee93623c73505cbfc993932039155", size = 1943945, upload-time = "2026-12-16T12:53:33.729Z" },
+    { url = "https://files.pythonhosted.org/packages/ad/60/96c0402db660eebcaeae190aeaaa23b78f3f24cf9f7f895e7de972054abb/daytona-2.22.0-py3-none-any.whl", hash = "sha256:1329954c71d7d4c4dab917325f268d4171408d5e621918ef913daca0aade9471", size = 2107262, upload-time = "2026-12-29T13:06:42.607Z" },
 ]
 
 [[package]]

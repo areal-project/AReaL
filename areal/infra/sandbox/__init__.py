@@ -3,7 +3,7 @@
 """Sandbox backends for code execution in rollouts and user scripts.
 
 Currently provides Daytona as a cloud sandbox, using the Daytona v2 API
-(``daytona>=2.13``). Install via::
+(``daytona>=2.20``). Install via::
 
     uv sync --extra sandbox
 """
