@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import math
+import sys
 import weakref
 from typing import NamedTuple
 
@@ -1088,6 +1089,13 @@ def replace_output_layer_with_areal_lm_head(
 
     try:
         from megatron.bridge.models.conversion.param_mapping import AutoMapping
-    except ImportError:
-        return
+    except (ImportError, AttributeError):
+        # Megatron-Bridge is optional (e.g. mcore-bridge / mbridge runs) and
+        # may be absent or version-mismatched with the installed Megatron-Core.
+        param_mapping = sys.modules.get(
+            "megatron.bridge.models.conversion.param_mapping"
+        )
+        AutoMapping = getattr(param_mapping, "AutoMapping", None)
+        if AutoMapping is None:
+            return
     AutoMapping.register_module_type(output_layer.__class__.__name__, "column")

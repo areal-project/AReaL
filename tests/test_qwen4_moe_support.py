@@ -462,9 +462,9 @@ def test_sglang_config_moe_runner_backend_forwarding():
         base_gpu_id=0,
     )
     assert triton_args["moe_runner_backend"] == "triton"
-    assert "--moe-runner-backend triton" in SGLangConfig.build_cmd_from_args(
-        triton_args
-    )
+    triton_cmd = SGLangConfig.build_cmd_from_args(triton_args)
+    backend_idx = triton_cmd.index("--moe-runner-backend")
+    assert triton_cmd[backend_idx + 1] == "triton"
 
 
 def test_qwen4_example_configs_enable_moe_permute_fusion():
