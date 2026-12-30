@@ -2633,6 +2633,12 @@ class AgentConfig:
     )
 
     # -- Proxy / workflow settings (formerly OpenAIProxyConfig) ----------------
+    proxy_replicas_per_worker: int = field(
+        default=1,
+        metadata={
+            "help": "Number of independent CPU proxy processes per inference worker; must be positive. Groups stay on one proxy for their entire session."
+        },
+    )
     mode: str = field(
         default="inline",
         metadata={
@@ -2720,6 +2726,8 @@ class AgentConfig:
     )
 
     def __post_init__(self) -> None:
+        if self.proxy_replicas_per_worker < 1:
+            raise ValueError("proxy_replicas_per_worker must be positive")
         if not self.agent_cls_path:
             raise ValueError("agent_cls_path must be a non-empty import path")
         if len(self.scheduling_spec) != 1:

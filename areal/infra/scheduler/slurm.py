@@ -581,13 +581,13 @@ class SlurmScheduler(Scheduler):
 
             logger.info(
                 f"Forked worker {worker_id} created at {forked_host}:{forked_port} "
-                f"(pid={forked_pid}) from {target_role}/{idx}"
+                f"(pid={forked_pid}) from {target_wi.worker.id}"
             )
 
         except aiohttp.ClientError as e:
             raise WorkerCreationError(
                 role,
-                f"Failed to fork worker {idx} from {target_role}/{idx}",
+                f"Failed to fork worker {idx} from {target_wi.worker.id}",
                 str(e),
             ) from e
 
@@ -675,12 +675,14 @@ class SlurmScheduler(Scheduler):
             tasks = []
             for worker_info in workers:
                 worker_index = int(worker_info.worker.id.split("/")[-1])
-                if worker_index < len(target_workers):
-                    tasks.append(
-                        self._kill_forked_worker(
-                            session, role, worker_index, target_workers[worker_index]
-                        )
+                tasks.append(
+                    self._kill_forked_worker(
+                        session,
+                        role,
+                        worker_index,
+                        target_workers[worker_index % len(target_workers)],
                     )
+                )
             await asyncio.gather(*tasks, return_exceptions=True)
 
     async def _create_forked_workers_async(
@@ -773,9 +775,8 @@ class SlurmScheduler(Scheduler):
         """Fork new worker processes from existing workers.
 
         The forked workers run as child processes of the target Slurm
-        workers' guard processes and are colocated one-to-one with target
-        workers. This Slurm implementation supports CPU-only forks and TP=1
-        GPU forks.
+        workers' guard processes. CPU-only forks cycle through target workers;
+        TP=1 GPU forks are colocated one-to-one with target workers.
 
         Parameters
         ----------
@@ -833,7 +834,12 @@ class SlurmScheduler(Scheduler):
         if target_role not in self._workers:
             raise WorkerNotFoundError(f"Target role '{target_role}' not found for fork")
         target_workers = self._workers[target_role]
-        if len(target_workers) != num_workers:
+        schedulings = self._prepare_worker_specs(role, num_workers, job.tasks)
+        if num_workers > len(target_workers) and all(s.gpu == 0 for s in schedulings):
+            target_workers = [
+                target_workers[idx % len(target_workers)] for idx in range(num_workers)
+            ]
+        elif len(target_workers) != num_workers:
             raise WorkerCreationError(
                 role,
                 "Unsupported fork layout",
@@ -841,7 +847,6 @@ class SlurmScheduler(Scheduler):
                 f"({len(target_workers)} target workers != {num_workers} fork workers).",
             )
 
-        schedulings = self._prepare_worker_specs(role, num_workers, job.tasks)
         for idx, scheduling in enumerate(schedulings):
             if scheduling.gpu not in (0, 1):
                 raise WorkerCreationError(
