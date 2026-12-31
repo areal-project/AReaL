@@ -255,6 +255,25 @@ def _test_prefetch_layers_worker(rank, world_size, rendezvous_file, prefetch_lay
 # ---------------------------------------------------------------------------
 
 
+def test_refresh_states_initializes_params_missing_from_checkpoint(monkeypatch):
+    """Test that a parameter without saved state gets fresh state after a load."""
+    # Pinning and streams need CUDA.
+    for name in ("_pin_states", "_init_streams_and_events"):
+        monkeypatch.setattr(PerLayerOptimWrapper, name, lambda self: None)
+    model = torch.nn.Linear(2, 2, bias=False, device="cpu")
+    optimizer = torch.optim.AdamW(model.parameters())
+    wrapper = PerLayerOptimWrapper(model, optimizer, device_id="cpu")
+    fresh = dict(optimizer.state[model.weight])
+    del optimizer.state[model.weight]
+
+    wrapper.refresh_states()
+
+    state = optimizer.state[model.weight]
+    assert state.keys() == fresh.keys() == {"step", "exp_avg", "exp_avg_sq"}
+    for key, value in fresh.items():
+        torch.testing.assert_close(state[key], value, rtol=0, atol=0)
+
+
 @pytest.mark.slow
 @pytest.mark.skipif(not CUDA_AVAILABLE, reason="CUDA not available")
 @pytest.mark.parametrize("world_size", [2])
