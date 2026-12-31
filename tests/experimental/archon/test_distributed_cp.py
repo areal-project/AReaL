@@ -46,3 +46,22 @@ def test_archon_cp_forward_2gpu():
     if current_platform.device_count() < 2:
         pytest.skip("This test requires 2 GPUs")
     _run_cp_test_with_torchrun(2, 2)
+
+
+@pytest.mark.multi_gpu
+@pytest.mark.slow
+@pytest.mark.ci
+def test_archon_cp_grad_norm():
+    """Clipping and skipped updates must agree with an unsharded optimizer."""
+    if torch.cuda.device_count() < 2:
+        pytest.skip("This test requires 2 GPUs")
+    subprocess.run(
+        [
+            "torchrun",
+            "--standalone",
+            "--nproc_per_node=2",
+            "tests/experimental/archon/torchrun/run_cp_grad_norm.py",
+        ],
+        check=True,
+        timeout=180,
+    )
