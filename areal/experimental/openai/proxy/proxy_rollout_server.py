@@ -14,6 +14,7 @@ import time
 import uuid
 from collections.abc import AsyncGenerator, Iterable, Mapping
 from contextlib import nullcontext
+from functools import partial
 from typing import TYPE_CHECKING, Any
 
 import uvicorn
@@ -40,6 +41,7 @@ from areal.experimental.openai.tool_call_parser import InvalidToolCallError
 from areal.experimental.openai.types import InteractionWithTokenLogpReward
 from areal.infra.processor_cache import ProcessorCacheRegistry
 from areal.infra.rpc.serialization import deserialize_value, serialize_value
+from areal.infra.utils.concurrent import get_executor
 from areal.infra.utils.http import (
     context_length_error_message as _backend_context_length_message,
 )
@@ -1955,12 +1957,25 @@ async def export_trajectories(
         if tensor_reference_group_id is not None
         else None
     )
-    serialized = serialize_interactions(
-        interactions,
-        tensor_store=tensor_store,
-        r3_num_moe_layers=_r3_num_moe_layers,
-        r3_topk=_r3_topk,
-    )
+    if _r3_num_moe_layers is not None:
+        # Cancelling the HTTP handler cannot stop a running serialization.
+        # Limit the workers themselves so cancelled exports still count.
+        serialized = await asyncio.get_running_loop().run_in_executor(
+            get_executor("r3_export", max_workers=2),
+            partial(
+                serialize_interactions,
+                interactions,
+                tensor_store=tensor_store,
+                r3_num_moe_layers=_r3_num_moe_layers,
+                r3_topk=_r3_topk,
+            ),
+        )
+    else:
+        serialized = serialize_interactions(interactions, tensor_store=tensor_store)
+    # Export consumes the session before awaiting. Only retirement invalidates it.
+    with _lock:
+        if session_data.processor_cache_group_id in _retired_groups:
+            raise HTTPException(status_code=410, detail="Rollout attempt has ended")
     return ExportTrajectoriesResponse(
         interactions=serialized,
         tensor_reference_group_id=tensor_reference_group_id,

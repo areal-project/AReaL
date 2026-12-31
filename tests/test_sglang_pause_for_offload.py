@@ -1,6 +1,8 @@
 from types import SimpleNamespace
 
-from areal.engine.sglang_remote import SGLangBackend
+import pytest
+
+from areal.engine.sglang_remote import ModelExecutionTimeoutError, SGLangBackend
 from areal.infra.remote_inf_engine import RemoteInfEngine
 
 
@@ -48,6 +50,58 @@ def test_pause_generation_keeps_single_request_backends_compatible():
     pause(engine)
 
     assert [request.payload for request in requests] == [{"backend": "single"}]
+
+
+def test_queued_abort_with_empty_r3_routes():
+    result = SGLangBackend().parse_generation_response(
+        dict(
+            output_ids=[],
+            meta_info=dict(
+                finish_reason=dict(type="abort", message="Abort in waiting queue"),
+                routed_experts="",
+                output_token_logprobs=[],
+            ),
+        )
+    )
+    assert (
+        result.stop_reason == "abort"
+        and not result.output_tokens
+        and not result.output_logprobs
+        and result.routed_experts is None
+    )
+
+
+def test_empty_r3_does_not_hide_execution_timeout():
+    with pytest.raises(ModelExecutionTimeoutError):
+        SGLangBackend().parse_generation_response(
+            dict(
+                meta_info=dict(
+                    finish_reason=dict(
+                        type="abort",
+                        status_code=503,
+                        message="Request running timeout reached.",
+                    ),
+                    routed_experts="",
+                )
+            )
+        )
+
+
+@pytest.mark.parametrize("reason,ids", [("stop", []), ("abort", [123])])
+def test_empty_routes_require_token_counts_for_nonempty_or_completed_requests(
+    reason, ids
+):
+    with pytest.raises(KeyError, match="prompt_tokens"):
+        SGLangBackend().parse_generation_response(
+            dict(
+                output_ids=ids,
+                meta_info=dict(
+                    finish_reason=dict(type=reason),
+                    routed_experts="",
+                    output_token_logprobs=[],
+                ),
+            )
+        )
 
 
 def test_both_pause_phases_authenticate_without_logging_credentials(monkeypatch):

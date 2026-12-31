@@ -166,3 +166,21 @@ def test_v2_advantages_unrelated_payloads_keep_existing_behavior(
 
     monkeypatch.setattr(controller, "_gateway_post_result", fake_call)
     assert controller.compute_advantages(batch) is expected
+
+
+def test_megatron_advantage_keeps_expert_references_in_original_order(monkeypatch):
+    controller = _make_controller("megatron")
+    refs = [object(), object()]
+    data = [
+        dict(input_ids=torch.tensor([i]), routed_experts=ref)
+        for i, ref in enumerate(refs)
+    ]
+
+    def rpc(method, batch, *, rpc_meta):
+        assert all("routed_experts" not in item for item in batch)
+        return [dict(item) for item in batch]
+
+    monkeypatch.setattr(controller, "_custom_function_call", rpc)
+    result = controller.compute_advantages(data)
+    for i, ref in enumerate(refs):
+        assert result[i]["routed_experts"] is data[i]["routed_experts"] is ref

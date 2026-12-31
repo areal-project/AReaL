@@ -124,7 +124,7 @@ def _nearest_valid_row(rows: np.ndarray, before: int) -> np.ndarray | None:
     return None
 
 
-def _preprocess_one(
+def preprocess_routed_experts_sample(
     routed_experts: np.ndarray | None,
     *,
     seq_len: int,
@@ -208,7 +208,7 @@ def preprocess_routed_experts_batch(
                 seq_len=seq_len,
                 max_seq_len=max_seq_len,
             )
-        sample, sample_valid = _preprocess_one(
+        sample, sample_valid = preprocess_routed_experts_sample(
             sample_routing,
             seq_len=int(seq_len),
             num_moe_layers=num_moe_layers,

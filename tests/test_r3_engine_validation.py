@@ -261,3 +261,95 @@ def test_finish_r3_forward_only_releases_native_backward_queue():
         assert replay.router_replay_action is None
     finally:
         replay.clear_global_router_replay_instances()
+
+
+def test_ragged_replay_preserves_row_views_after_forward_reorder():
+    routed = torch.ones(2, 4, 2, 2, dtype=torch.int32)
+    engine = _fake_engine(routed)
+    engine._r3_pending_routed_experts = (routed[0, :2], routed[1])
+    mb_list = SimpleNamespace(
+        forward_indices=[1, 0],
+        mbs=[{"cu_seqlens": torch.tensor([0, 4, 6])}],
+        group_lens=[6],
+        padding_lengths=[0],
+        padded_to_lengths=[6],
+    )
+    context = engine._prepare_r3_forward_context(mb_list)
+    rows = context["routed_mbs"][0]
+    assert [len(row) for row in rows] == [4, 2]
+    assert rows[0].data_ptr() == routed[1].data_ptr()
+
+
+def test_ling_r3_model_packing_with_dense_prefix_and_zigzag_cp(monkeypatch):
+    from areal.engine.core.model import resolve_sequence_packing_mode
+    from areal.engine.megatron_utils import packed_context_parallel as packing
+    from areal.engine.r3.layout import prepare_native_replay_slabs
+
+    engine = _fake_engine(
+        torch.ones(2, 64, 68, 8, dtype=torch.int32),
+        num_moe_layers=68,
+        topk=8,
+        num_moe_experts=512,
+    )
+    engine.is_vision_model = True
+    engine.bridge_cls = "mbridge"
+    engine.hf_config = SimpleNamespace(
+        model_type="bailing_moe_v3_vl",
+        architectures=["BailingMoeV3VLForConditionalGeneration"],
+        text_config=SimpleNamespace(first_k_dense_replace=4),
+    )
+    engine.tf_config = SimpleNamespace(
+        num_layers=72, moe_layer_freq=[0] * 4 + [1] * 68, moe_enable_routing_replay=True
+    )
+    engine.sequence_packing_mode = resolve_sequence_packing_mode(
+        engine.hf_config.model_type, engine.bridge_cls
+    )
+    routes = tuple(
+        torch.arange(s * 68 * 8, dtype=torch.int32).reshape(s, 68, 8) % 511
+        for s in (31, 63)
+    )
+    engine._r3_pending_routed_experts = routes
+    orig = torch.tensor([0, 31, 94], dtype=torch.int32)
+    padded = torch.tensor([0, 32, 96], dtype=torch.int32)
+    mb_list = SimpleNamespace(
+        forward_indices=None,
+        mbs=[{"cu_seqlens": orig}],
+        group_lens=[94],
+        padding_lengths=[2],
+        padded_to_lengths=[96],
+    )
+    context = engine._prepare_r3_forward_context(mb_list)
+    item = SimpleNamespace(
+        orig_mb={"cu_seqlens": orig},
+        padded_mb={"cu_seqlens": padded},
+        old_cu_seqlens=orig,
+    )
+    monkeypatch.setattr(packing.mpu, "get_context_parallel_world_size", lambda: 16)
+    expected = torch.cat([routes[0], routes[0][-1:], routes[1], routes[1][-1:]])
+    for rank in range(16):
+        monkeypatch.setattr(packing.mpu, "get_context_parallel_rank", lambda: rank)
+        indices = [
+            rank,
+            31 - rank,
+            32 + rank * 2,
+            33 + rank * 2,
+            94 - rank * 2,
+            95 - rank * 2,
+        ]
+        for start, end in [(0, 16), (16, 33), (33, 50), (50, 68)]:
+            result = prepare_native_replay_slabs(
+                context["routed_mbs"][0],
+                context["valid_mbs"][0],
+                item,
+                list(range(start, end)),
+                sequence_parallel=False,
+            )
+            torch.testing.assert_close(
+                torch.stack(result.slabs, dim=1),
+                expected[indices, start:end].long(),
+                rtol=0,
+                atol=0,
+            )
+    engine.tf_config.moe_layer_freq[0] = 1
+    with pytest.raises(R3Error, match="LingVL"):
+        engine._validate_r3_packing()

@@ -841,6 +841,48 @@ async def test_auxiliary_call_records_parent_server_timing_with_isolated_cache(
 
 
 @pytest.mark.asyncio
+async def test_cancelled_r3_export_keeps_worker_busy_until_serialization_finishes(
+    monkeypatch,
+):
+    loop = asyncio.get_running_loop()
+    started = asyncio.Queue()
+    release = threading.Event()
+
+    def serialize(interactions, **kwargs):
+        key = next(iter(interactions))
+        loop.call_soon_threadsafe(started.put_nowait, key)
+        assert release.wait(timeout=5)
+        return {key: {}}
+
+    monkeypatch.setattr(srv, "_r3_num_moe_layers", 1)
+    monkeypatch.setattr(srv, "_r3_topk", 2)
+    monkeypatch.setattr(srv, "serialize_interactions", serialize)
+
+    def export(key):
+        session = srv._session_cache[key] = SessionData(key)
+        session.completions[key] = _prm_interaction(key, [1], [2], [])
+        session.finish()
+        request = srv.ExportTrajectoriesRequest(session_id=key)
+        return asyncio.create_task(srv.export_trajectories(request))
+
+    tasks = [export("a"), export("b")]
+    try:
+        async with asyncio.timeout(5):
+            assert {await started.get(), await started.get()} == {"a", "b"}
+        tasks[0].cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await tasks[0]
+        tasks.append(export("c"))
+        with pytest.raises(asyncio.TimeoutError):
+            await asyncio.wait_for(started.get(), timeout=0.1)
+    finally:
+        release.set()
+        results = await asyncio.gather(*tasks, return_exceptions=True)
+    assert results[1].interactions == {"b": {}}
+    assert results[2].interactions == {"c": {}}
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("tensor_payload", [False, True])
 async def test_export_restores_session_and_interaction_metadata(
     monkeypatch, tensor_payload
