@@ -3079,3 +3079,191 @@ class TestExportTrajectories:
             )
             assert resp_export.status_code == 200
             assert "interactions" in resp_export.json()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("last_id", ["second", "unknown"])
+async def test_dense_reward_write(monkeypatch, last_id):
+    monkeypatch.setattr(srv, "_capacity", 1)
+    statuses = []
+    export_payloads = []
+
+    class Transport:
+        @asynccontextmanager
+        async def post(self, url, *, json, headers, **kwargs):
+            if url.endswith("/export_trajectories"):
+                export_payloads.append(dict(json))
+            response = await http.post(url, json=json, headers=headers)
+            if url.endswith("/rl/set_reward"):
+                statuses.append(response.status_code)
+
+            def check():
+                if response.status_code == 400:
+                    raise aiohttp.ClientResponseError(
+                        None, (), status=400, message=response.json()["detail"]
+                    )
+                response.raise_for_status()
+
+            yield SimpleNamespace(
+                raise_for_status=check, json=AsyncMock(return_value=response.json())
+            )
+
+    async with _client() as http:
+        client = proxy_workflow.OpenAIProxyClient(
+            Transport(), "http://testserver", "task", _ADMIN_KEY
+        )
+        async with client:
+            session = srv._session_cache[client.session_id]
+            for i, key in enumerate(("first", "second")):
+                row = _prm_interaction(
+                    key, [i + 1], [3], [{"role": "user", "content": key}]
+                )
+                row.reward = None
+                session.completions[key] = row
+            await proxy_workflow.OpenAIProxyWorkflow._assign_rewards(
+                client, {"first": 0.0, last_id: 1.0}
+            )
+        rows = await client.export_interactions(style="individual", discount=1.0)
+
+    scores = {k: row.to_tensor_dict()["rewards"].item() for k, row in rows.items()}
+    if last_id == "second":
+        assert statuses == [200, 200]
+        assert scores == {"first": 1.0, "second": 1.0}
+        assert not export_payloads[0].get("discard", False)
+    else:
+        assert statuses == [200, 400]
+        assert scores == {}
+        assert export_payloads == [{"session_id": client.session_id, "discard": True}]
+        assert not srv._session_cache
+
+
+@pytest.mark.asyncio
+async def test_dense_reward_preserves_omitted_and_allows_manual_correction(monkeypatch):
+    monkeypatch.setattr(srv, "_capacity", 2)
+    statuses = []
+
+    class Transport:
+        @asynccontextmanager
+        async def post(self, url, *, json, headers, **kwargs):
+            response = await http.post(url, json=json, headers=headers)
+            if url.endswith("/rl/set_reward"):
+                statuses.append(response.status_code)
+
+            def check():
+                if response.status_code == 400:
+                    raise aiohttp.ClientResponseError(
+                        None, (), status=400, message=response.json()["detail"]
+                    )
+                response.raise_for_status()
+
+            yield SimpleNamespace(
+                raise_for_status=check, json=AsyncMock(return_value=response.json())
+            )
+
+    async with _client() as http:
+        # 1. Intentionally omitted dense step (e.g. missing_reward_policy="ignore")
+        omitted_client = proxy_workflow.OpenAIProxyClient(
+            Transport(), "http://testserver", "task-omitted", _ADMIN_KEY
+        )
+        async with omitted_client:
+            session = srv._session_cache[omitted_client.session_id]
+            for i, key in enumerate(("first", "second")):
+                row = _prm_interaction(
+                    key, [i + 1], [3], [{"role": "user", "content": key}]
+                )
+                row.reward = None
+                session.completions[key] = row
+            await proxy_workflow.OpenAIProxyWorkflow._assign_rewards(
+                omitted_client, {"second": 1.0}
+            )
+        omitted_rows = await omitted_client.export_interactions(
+            style="individual", discount=1.0
+        )
+        assert {
+            k: row.to_tensor_dict()["rewards"].item() for k, row in omitted_rows.items()
+        } == {"first": 1.0, "second": 1.0}
+
+        # 2. Manual set_reward failure returns False and can be corrected before export
+        statuses.clear()
+        manual_client = proxy_workflow.OpenAIProxyClient(
+            Transport(), "http://testserver", "task-manual", _ADMIN_KEY
+        )
+        async with manual_client:
+            session = srv._session_cache[manual_client.session_id]
+            for i, key in enumerate(("first", "second")):
+                row = _prm_interaction(
+                    key, [i + 1], [3], [{"role": "user", "content": key}]
+                )
+                row.reward = None
+                session.completions[key] = row
+            assert await manual_client.set_reward("unknown", 1.0) is False
+            assert await manual_client.set_reward("second", 1.0) is True
+        manual_rows = await manual_client.export_interactions(
+            style="individual", discount=1.0
+        )
+        assert statuses == [400, 200]
+        assert {
+            k: row.to_tensor_dict()["rewards"].item() for k, row in manual_rows.items()
+        } == {"first": 1.0, "second": 1.0}
+
+
+@pytest.mark.asyncio
+async def test_workflow_discards_episode_when_earlier_dense_reward_is_rejected(
+    monkeypatch,
+):
+    monkeypatch.setattr(srv, "_capacity", 1)
+    monkeypatch.setattr(srv, "_prm_runner", None)
+    statuses = []
+
+    class Agent:
+        async def run(self, data, **kwargs):
+            session = next(iter(srv._session_cache.values()))
+            for i, key in enumerate(("first", "second")):
+                row = _prm_interaction(
+                    key, [i + 1], [3], [{"role": "user", "content": key}]
+                )
+                row.reward = None
+                session.completions[key] = row
+            return {"unknown": 0.5, "second": 1.0}
+
+    class Transport:
+        @asynccontextmanager
+        async def post(self, url, *, json, headers, **kwargs):
+            response = await http.post(url, json=json, headers=headers)
+            if url.endswith("/rl/set_reward"):
+                statuses.append(response.status_code)
+
+            def check():
+                if response.status_code == 400:
+                    raise aiohttp.ClientResponseError(
+                        None, (), status=400, message=response.json()["detail"]
+                    )
+                response.raise_for_status()
+
+            yield SimpleNamespace(
+                raise_for_status=check, json=AsyncMock(return_value=response.json())
+            )
+
+    workflow = proxy_workflow.OpenAIProxyWorkflow(
+        mode="inline",
+        agent=Agent(),
+        proxy_addr="http://testserver",
+        admin_api_key=_ADMIN_KEY,
+        export_style="individual",
+    )
+    monkeypatch.setattr(workflow, "_grant_capacity", AsyncMock())
+    context = proxy_workflow.workflow_context
+    monkeypatch.setattr(
+        context, "get_aiohttp_session", AsyncMock(return_value=Transport())
+    )
+    context.set(WorkflowContext(task_id=1))
+    try:
+        async with _client() as http:
+            rows = await workflow.arun_episode(None, {})
+    finally:
+        context.set(WorkflowContext())
+        stats_tracker.export_all(reset=True)
+
+    assert statuses == [400, 200]
+    assert rows is None
+    assert not srv._session_cache and not srv._api_key_to_session

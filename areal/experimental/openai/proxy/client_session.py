@@ -145,17 +145,24 @@ class OpenAIProxyClient:
             raise ValueError("Session API key is not set")
         return {"Authorization": f"Bearer {self._session_api_key}"}
 
-    async def set_reward(self, completion_id: str, reward: float):
-        """Set reward for a specific completion/response by its ID."""
+    async def set_reward(self, completion_id: str, reward: float) -> bool:
+        """Set reward for a specific completion/response by its ID.
+
+        Returns whether the write succeeded.
+        """
         if self.session_id is None:
             raise ValueError("Session ID is not set")
-        await set_interaction_reward(
+        return await set_interaction_reward(
             self._session,
             interaction_id=completion_id,
             reward=reward,
             url=f"{self.base_url}{RL_SET_REWARD_PATHNAME}",
             headers=self._session_auth_headers(),
         )
+
+    def mark_task_reward_failed(self) -> None:
+        """Mark a workflow reward write as rejected so export discards the session."""
+        self._final_task_reward_failed = True
 
     async def set_last_reward(
         self, reward: float, *, final_task_reward: bool = False
@@ -454,8 +461,8 @@ async def set_interaction_reward(
     reward: float,
     url: str = RL_SET_REWARD_PATHNAME,
     headers: dict[str, str] | None = None,
-):
-    await _set_reward(
+) -> bool:
+    return await _set_reward(
         http_session,
         interaction_id=interaction_id,
         reward=reward,
