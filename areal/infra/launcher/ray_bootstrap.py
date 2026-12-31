@@ -41,6 +41,7 @@ import psutil
 import ray
 
 import areal.utils.logging as logging
+from areal.utils.environ import envs
 
 logger = logging.getLogger("RayBootstrap")
 
@@ -54,7 +55,7 @@ WORKER_ALIVE_CHECK_INTERVAL = 30  # seconds
 # exiting, which happens by itself once the head is truly gone.
 WORKER_ALIVE_MAX_FAILURES = 20
 
-_RANK_ENVS = ("AREAL_NODE_RANK", "RANK", "OMPI_COMM_WORLD_RANK")
+_RANK_ENVS = (envs.AREAL_NODE_RANK.name, "RANK", "OMPI_COMM_WORLD_RANK")
 _ROLE_ENVS = ("PAI_CURRENT_TASK_ROLE_NAME", "AISTUDIO_TASK_ROLE_NAME")
 
 
@@ -109,7 +110,7 @@ def detect_node_rank() -> int | None:
 
 def detect_node_ip() -> str:
     """Detect the IP address other nodes can reach this node at."""
-    ip = os.environ.get("AREAL_NODE_IP") or os.environ.get("POD_IP")
+    ip = envs.AREAL_NODE_IP.get() or os.environ.get("POD_IP")
     if ip:
         return ip
     result = subprocess.run(
@@ -248,7 +249,7 @@ def bootstrap_worker(
     accelerator_resource: str = "GPU",
 ):
     """Join the Ray head as a worker and block until the head shuts down."""
-    master_addr = os.environ.get("AREAL_MASTER_ADDR") or os.environ.get("MASTER_ADDR")
+    master_addr = envs.AREAL_MASTER_ADDR.get() or os.environ.get("MASTER_ADDR")
     if not master_addr:
         raise RuntimeError(
             "Worker node cannot find the Ray head. "

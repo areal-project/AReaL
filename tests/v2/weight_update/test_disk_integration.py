@@ -5,6 +5,7 @@ import os
 from contextlib import asynccontextmanager
 from unittest.mock import AsyncMock, MagicMock
 
+import aiohttp
 import httpx
 import pytest
 import torch
@@ -70,6 +71,37 @@ def _make_mock_aiohttp_session(called_urls: list[tuple[str, str]]):
 
     mock_session.post = _fake_post
     mock_session.get = _fake_get
+    return mock_session
+
+
+def _make_lora_server_session(
+    backend: str, lora_base_url: str, posts: list[tuple[str, dict]]
+):
+    """Fake session whose inference server answers LoRA requests like *backend*."""
+    mock_session = MagicMock()
+
+    @asynccontextmanager
+    async def _fake_post(url, *, json=None, **kwargs):
+        posts.append((url, json))
+        resp = MagicMock()
+        resp.json = AsyncMock(return_value={"success": True})
+        if url.startswith("http://infer:9000"):
+            request_info = MagicMock(real_url=url)
+            if url not in (
+                f"{lora_base_url}/load_lora_adapter",
+                f"{lora_base_url}/unload_lora_adapter",
+            ):
+                resp.raise_for_status.side_effect = aiohttp.ClientResponseError(
+                    request_info, (), status=404, message="Not Found"
+                )
+            elif backend == "vllm":
+                # vLLM reports success in plain text, SGLang in JSON.
+                resp.json.side_effect = aiohttp.ContentTypeError(
+                    request_info, (), status=200, message="unexpected mimetype"
+                )
+        yield resp
+
+    mock_session.post = _fake_post
     return mock_session
 
 
@@ -172,6 +204,52 @@ class TestDiskConnect:
         assert pair.use_lora is True
         assert pair.lora_name == "my-adapter"
 
+    @pytest.mark.parametrize(
+        ("backend_field", "expected"),
+        [
+            ({}, "sglang"),
+            ({"inference_backend": "sglang"}, "sglang"),
+            ({"inference_backend": "vllm"}, "vllm"),
+        ],
+        ids=["default", "sglang", "vllm"],
+    )
+    def test_disk_connect_stores_inference_backend(
+        self, client, app, backend_field, expected
+    ):
+        resp = client.post(
+            "/connect",
+            json={
+                "pair_name": "backend_pair",
+                "train_worker_urls": ["http://train:8000"],
+                "inference_worker_urls": ["http://infer:9000"],
+                "mode": "disk",
+                "save_path": "/shared/lora",
+                **backend_field,
+            },
+            headers=ADMIN_HEADERS,
+        )
+        assert resp.status_code == 200
+
+        pair = app.state.registry.get_by_name("backend_pair")
+        assert pair.inference_backend == expected
+
+    def test_disk_connect_rejects_unknown_inference_backend(self, client, app):
+        resp = client.post(
+            "/connect",
+            json={
+                "pair_name": "unknown_backend",
+                "train_worker_urls": ["http://train:8000"],
+                "inference_worker_urls": ["http://infer:9000"],
+                "mode": "disk",
+                "save_path": "/shared/lora",
+                "inference_backend": "unknown",
+            },
+            headers=ADMIN_HEADERS,
+        )
+
+        assert resp.status_code == 422
+        assert app.state.registry.get_by_name("unknown_backend") is None
+
     def test_disk_connect_does_not_call_awex_endpoints(self, client, app):
         called_urls: list[tuple[str, str]] = []
         app.state.http_session = _make_mock_aiohttp_session(called_urls)
@@ -226,34 +304,52 @@ class TestDiskUpdateWeights:
 
 
 class TestDiskUpdateWeightsLora:
-    @pytest.fixture(autouse=True)
-    def _register_lora_pair(self, app):
-        pair_info = PairInfo(
-            pair_name="lora_disk",
-            train_worker_urls=["http://train:8000"],
-            inference_worker_urls=["http://infer:9000"],
-            mode="disk",
-            save_path="/shared/lora_weights",
-            use_lora=True,
-            lora_name="my-adapter",
+    @pytest.mark.parametrize(
+        ("backend", "lora_base_url"),
+        [("sglang", "http://infer:9000"), ("vllm", "http://infer:9000/v1")],
+        ids=["sglang", "vllm"],
+    )
+    def test_lora_update_uses_adapter_routes_of_backend(
+        self, client, app, backend, lora_base_url
+    ):
+        posts: list[tuple[str, dict]] = []
+        app.state.http_session = _make_lora_server_session(
+            backend, lora_base_url, posts
         )
-        app.state.registry.register(pair_info)
-
-    def test_lora_update_uses_load_lora_adapter(self, client, app):
-        called_urls: list[tuple[str, str]] = []
-        app.state.http_session = _make_mock_aiohttp_session(called_urls)
+        client.post(
+            "/connect",
+            json={
+                "pair_name": "lora_disk",
+                "train_worker_urls": ["http://train:8000"],
+                "inference_worker_urls": ["http://infer:9000"],
+                "mode": "disk",
+                "save_path": "/shared/lora_weights",
+                "use_lora": True,
+                "lora_name": "my-adapter",
+                "lora_keep_versions": 2,
+                "inference_backend": backend,
+            },
+            headers=ADMIN_HEADERS,
+        )
 
         resp = client.post(
             "/update_weights",
             json={"pair_name": "lora_disk", "version": 3},
             headers=ADMIN_HEADERS,
         )
-        assert resp.status_code == 200
-        assert resp.json()["status"] == "ok"
 
-        urls = [url for _, url in called_urls]
-        assert "http://infer:9000/load_lora_adapter" in urls
-        assert "http://infer:9000/update_weights_from_disk" not in urls
+        assert resp.status_code == 200
+        assert resp.json()["status"] == "ok", resp.json()["error"]
+        assert [post for post in posts if post[0].startswith("http://infer:9000")] == [
+            (
+                f"{lora_base_url}/load_lora_adapter",
+                {
+                    "lora_name": "my-adapter-v3",
+                    "lora_path": "/shared/lora_weights/weight_update_v3",
+                },
+            ),
+            (f"{lora_base_url}/unload_lora_adapter", {"lora_name": "my-adapter-v1"}),
+        ]
 
 
 class TestDiskDisconnect:
@@ -288,7 +384,10 @@ class TestDiskDisconnect:
 @pytest.mark.multi_gpu
 @pytest.mark.slow
 @pytest.mark.sglang
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
+@pytest.mark.skipif(
+    not torch.cuda.is_available() and current_platform.device_type != "xpu",
+    reason="CUDA or XPU not available",
+)
 @pytest.mark.parametrize("n_gpus", [2, 4, 8], ids=["2gpu", "4gpu", "8gpu"])
 def test_disk_e2e_weight_update(n_gpus, tmp_path_factory):
     """Full round trip: FSDPEngine save → shared disk → SGLang load.
@@ -297,6 +396,10 @@ def test_disk_e2e_weight_update(n_gpus, tmp_path_factory):
     the disk-based weight update path (``mode="disk"``).  The gateway
     orchestrates pause → FSDP save to HF → SGLang
     ``/update_weights_from_disk`` → resume.
+
+    Also runs on Intel XPU. The awex debug endpoints are not available there,
+    so the parameter randomization and the bitwise parameter comparison are
+    skipped on XPU; the rest of the round trip is still checked.
     """
     if current_platform.device_count() < n_gpus:
         pytest.skip(f"This test requires {n_gpus} GPUs")
@@ -318,6 +421,14 @@ def test_disk_e2e_weight_update(n_gpus, tmp_path_factory):
         WeightUpdateController,
         WeightUpdateControllerConfig,
     )
+
+    on_xpu = current_platform.device_type == "xpu"
+    train_engine_kwargs = {}
+    if on_xpu:
+        # "flash_attention_2" resolves to the unversioned
+        # kernels-community/flash-attn2 repo, which has no XPU build for the
+        # torch version SGLang pins. Version 3 of the kernel has one.
+        train_engine_kwargs["attn_impl"] = "kernels-community/flash-attn2@v3"
 
     n_half = n_gpus // 2
     tmp = tmp_path_factory.mktemp("disk_e2e")
@@ -350,6 +461,7 @@ def test_disk_e2e_weight_update(n_gpus, tmp_path_factory):
         optimizer=OptimizerConfig(),
         _version="v2",
         setup_timeout=300.0,
+        **train_engine_kwargs,
         scheduling_spec=(
             SchedulingSpec(
                 gpu=1,
@@ -375,9 +487,14 @@ def test_disk_e2e_weight_update(n_gpus, tmp_path_factory):
         )
         inf_worker_urls = list(inf_ctrl._inf_addrs)
 
-        for url in inf_worker_urls:
-            resp = httpx.post(f"{url}/awex/debug/randomize_parameters", timeout=120.0)
-            assert resp.status_code == 200, f"randomize_parameters failed: {resp.text}"
+        if not on_xpu:
+            for url in inf_worker_urls:
+                resp = httpx.post(
+                    f"{url}/awex/debug/randomize_parameters", timeout=120.0
+                )
+                assert resp.status_code == 200, (
+                    f"randomize_parameters failed: {resp.text}"
+                )
 
         # -- 2. FSDP engine via training controller -------------------------
         ft_spec = FinetuneSpec(
@@ -435,11 +552,12 @@ def test_disk_e2e_weight_update(n_gpus, tmp_path_factory):
         )
 
         # -- 7. Validate training ↔ inference parameter equality ----------
-        _validate_weight_update_correctness(
-            train_worker_urls=train_worker_urls,
-            inf_worker_url=inf_worker_urls[0],
-            param_dir=tmp,
-        )
+        if not on_xpu:
+            _validate_weight_update_correctness(
+                train_worker_urls=train_worker_urls,
+                inf_worker_url=inf_worker_urls[0],
+                param_dir=tmp,
+            )
 
     finally:
         if wu_ctrl is not None:

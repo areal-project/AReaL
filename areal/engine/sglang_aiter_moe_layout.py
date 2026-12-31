@@ -10,7 +10,7 @@ shuffled buffers; every MoE layer then computes garbage without raising.
 The patch makes the weight loader unshuffle the target expert, load it, and
 shuffle it back, in place. ``Dockerfile.rocm`` applies it at build time; on
 other ROCm installations run ``python -m areal.engine.sglang_aiter_moe_layout``
-once before starting SGLang. Only the validated SGLang 0.5.10.post1 sources are
+once before starting SGLang. Only the validated SGLang 0.5.20 sources are
 accepted. SGLang >= 0.5.21 re-runs post-load processing in its weight-update
 sessions instead; this patch does not apply there.
 """
@@ -26,10 +26,10 @@ from areal.engine._sglang_source_patch import (
 
 LAYER_RELATIVE = Path("srt/layers/moe/fused_moe_triton/layer.py")
 LAYER_EXPECTED_SHA256 = (
-    "fc7ff335440a4901d4756153e1225d207f67f392a33a313fcb7ac1a896623afe"
+    "77db84d73ba480a48701db635e61ce3425143146b6bc9239b0fbfaf566d93932"
 )
 LAYER_PATCHED_SHA256 = (
-    "80bb66ca5580dddcc9e3763b8fe92f9afbfeebd9a66594c703c3803872a90334"
+    "4c268cc048d94a7e1b37152996814febddf50930f829bbfe9915eedf35645bf7"
 )
 LAYER_REPLACEMENTS = [
     (
@@ -87,12 +87,20 @@ LAYER_REPLACEMENTS = [
 
 UNQUANT_RELATIVE = Path("srt/layers/quantization/unquant.py")
 UNQUANT_EXPECTED_SHA256 = (
-    "12041329003b0f0bcbe9ec84c80743d4ca053f1d6e443180cacef067b282983b"
+    "9f071f09eba9522e8d2b3e26fa0f12c0a6564da22b8062d5c8a12df9db4202bb"
 )
 UNQUANT_PATCHED_SHA256 = (
-    "6689c7984195bb3b78e52c65217c6964b7bd374cfedb5831a3cdcd8763e21f2d"
+    "472902fd25e9bd8dff0fc660954a125d92b4317d8a8391c72a7b64f0c655fc70"
 )
 UNQUANT_REPLACEMENTS = [
+    (
+        "            and not layer._skip_aiter_moe_shuffle\n        )\n",
+        "            and not layer._skip_aiter_moe_shuffle\n"
+        "            # update_weights_from_disk re-runs this after the weight loader has\n"
+        "            # already written into the shuffled layout; never shuffle twice.\n"
+        '            and not getattr(layer, "_aiter_moe_weights_shuffled", False)\n'
+        "        )\n",
+    ),
     (
         '                layer, "w2_weight", shuffle_weight(layer.w2_weight.data, (16, 16))\n'
         "            )\n"

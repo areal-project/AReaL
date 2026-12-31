@@ -17,6 +17,7 @@ from areal.api.cli_args import (
     TrainEngineConfig,
     ValidDatasetConfig,
 )
+from areal.dataset.packed_sft import prepare_sft_dataset
 from areal.infra import (
     LocalScheduler,
     RayScheduler,
@@ -35,11 +36,7 @@ from areal.utils.data import (
     tensor_container_to,
 )
 from areal.utils.dataloader import create_dataloader
-from areal.utils.environ import (
-    get_bool_env_var,
-    is_single_controller,
-    rank_in_env_filter,
-)
+from areal.utils.environ import envs, is_single_controller
 from areal.utils.evaluator import Evaluator
 from areal.utils.hf_utils import load_hf_processor_and_tokenizer
 from areal.utils.perf_tracer import Category
@@ -72,6 +69,15 @@ class SFTTrainer:
         train_dataset: Dataset,
         valid_dataset: Dataset | None = None,
     ):
+        if (
+            is_single_controller()
+            and config.valid_dataset is not None
+            and isinstance(valid_dataset, RDataset)
+            and not isinstance(train_dataset, RDataset)
+        ):
+            raise ValueError(
+                "Local SFT training requires local validation. Set valid_dataset.scheduling_spec=null."
+            )
         rank = int(os.getenv("RANK", "0"))
         if is_single_controller():
             logging.setup_file_logging(StatsLogger.get_log_path(config.stats_logger))
@@ -91,6 +97,7 @@ class SFTTrainer:
 
         self.actor_alloc = ModelAllocation.from_str(config.actor.backend, name="actor")
 
+        train_dataset = prepare_sft_dataset(train_dataset, config, self.actor_alloc)
         self.actor = self._create_actor(config.actor)
 
         if is_single_controller() and isinstance(train_dataset, RDataset):
@@ -162,12 +169,8 @@ class SFTTrainer:
     def train(self):
         config = self.config
         rank = int(os.getenv("RANK", "0"))
-        memory_profile_this_rank = rank_in_env_filter(
-            "AREAL_MEMORY_PROFILER_RANKS", rank
-        )
-        torch_profiler_profile_memory = get_bool_env_var(
-            "AREAL_TORCH_PROFILER_PROFILE_MEMORY", default="true"
-        )
+        memory_profile_this_rank = envs.AREAL_MEMORY_PROFILER_RANKS.matches(rank)
+        torch_profiler_profile_memory = envs.AREAL_TORCH_PROFILER_PROFILE_MEMORY.get()
         start_step = (
             self.recover_info.last_step_info.next().global_step
             if self.recover_info is not None
@@ -409,6 +412,12 @@ class SFTTrainer:
         )
         return batch
 
+    def _sync_spmd_workers(self) -> None:
+        # A single controller waits on RPCs and has no worker process group.
+        if not is_single_controller():
+            dist.barrier(group=self.actor.cpu_group)
+            current_platform.synchronize()
+
     def _save_hf(self, epoch: int, epoch_step: int, global_step: int):
         self.saver.save(
             self.actor,
@@ -420,8 +429,7 @@ class SFTTrainer:
         )
 
         if not self.saver.is_async:
-            dist.barrier(group=self.actor.cpu_group)
-            current_platform.synchronize()
+            self._sync_spmd_workers()
 
     def _save_recover_checkpoint(self, epoch: int, epoch_step: int, global_step: int):
         to_save: dict = dict(default=self.actor)
@@ -442,8 +450,7 @@ class SFTTrainer:
             processor=self.processor,
         )
 
-        dist.barrier(group=self.actor.cpu_group)
-        current_platform.synchronize()
+        self._sync_spmd_workers()
 
     def _evaluate_fn(self):
         data_generator = cycle_dataloader(self.valid_dataloader, num_cycles=1)
@@ -451,8 +458,7 @@ class SFTTrainer:
             data = self._load_bcast_from(data_generator)
             self.actor.evaluate_lm(data)
 
-        dist.barrier(group=self.actor.cpu_group)
-        current_platform.synchronize()
+        self._sync_spmd_workers()
 
     def _evaluate_before_train(self) -> bool:
         if self.valid_dataloader is None:
@@ -471,8 +477,7 @@ class SFTTrainer:
 
         evaluated = self.evaluator.evaluate_before_train(evaluate_fn)
         if evaluated:
-            dist.barrier(group=self.actor.cpu_group)
-            current_platform.synchronize()
+            self._sync_spmd_workers()
         return evaluated
 
     def _evaluate(
@@ -489,15 +494,13 @@ class SFTTrainer:
             epoch_step,
             global_step,
         )
-        dist.barrier(group=self.actor.cpu_group)
-        current_platform.synchronize()
+        self._sync_spmd_workers()
 
     def _export_and_commit_stats(self, epoch: int, epoch_step: int, global_step: int):
         stats = self.actor.export_stats()
         self.stats_logger.commit(epoch, epoch_step, global_step, stats)
 
-        dist.barrier(group=self.actor.cpu_group)
-        current_platform.synchronize()
+        self._sync_spmd_workers()
 
     def __enter__(self):
         return self

@@ -7,8 +7,16 @@ import httpx
 import pytest
 import torch
 
-from areal.api.cli_args import SchedulingSpec, TrainEngineConfig
+from areal.api.cli_args import (
+    InferenceEngineConfig,
+    SchedulingSpec,
+    TrainEngineConfig,
+)
+from areal.api.io_struct import WeightUpdateMeta
 from areal.infra.rpc.rtensor import RTensor, TensorShardInfo
+from areal.v2.inference_service.controller.controller import (
+    RolloutControllerV2,
+)
 from areal.v2.training_service.controller.controller import (
     GatewayTrainController,
 )
@@ -344,6 +352,45 @@ class TestGatewayTrainControllerClearBatches:
             "cancel-node": {"s-cancel": 0},
         }
         mock_gateway_post.assert_not_called()
+
+
+class TestConnectEngine:
+    @pytest.mark.parametrize("backend", ["sglang", "vllm"])
+    def test_disk_lora_connects_with_rollout_backend(self, backend):
+        controller = _make_controller()
+        controller._role = "actor"
+        controller._worker_addrs = ["http://train:8000"]
+        rollout = RolloutControllerV2(
+            config=InferenceEngineConfig(backend=f"{backend}:d1"),
+            scheduler=MagicMock(n_gpus_per_node=8),
+        )
+        rollout._inf_addrs = ["http://infer:9000"]
+        meta = WeightUpdateMeta(
+            type="disk",
+            path="/shared/weight_update",
+            use_lora=True,
+            lora_name="my-adapter",
+            lora_keep_versions=2,
+        )
+
+        with patch(
+            "areal.v2.weight_update.controller.controller.WeightUpdateController",
+            autospec=True,
+        ) as mock_ctrl_cls:
+            controller.connect_engine(rollout, meta)
+        rollout.destroy()
+
+        mock_ctrl_cls.return_value.connect.assert_called_once_with(
+            pair_name="actor-rollout",
+            train_worker_urls=["http://train:8000"],
+            inference_worker_urls=["http://infer:9000"],
+            mode="disk",
+            save_path="/shared/weight_update",
+            use_lora=True,
+            lora_name="my-adapter",
+            lora_keep_versions=2,
+            inference_backend=backend,
+        )
 
 
 class TestUpdateWeightsVersionOrdering:

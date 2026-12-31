@@ -6,6 +6,8 @@ from importlib.metadata import PackageNotFoundError, version
 import torch
 from packaging.version import InvalidVersion, Version
 
+from areal.models import ling32
+
 VALID_VISION_MODELS = [
     "qwen2_vl",
     "qwen2_5_vl",
@@ -22,7 +24,9 @@ VALID_VISION_MODELS = [
 # If you want to add a new vision model, please make sure it works with AReaL.
 
 
-def is_valid_vision_model(model_type: str) -> bool:
+def is_valid_vision_model(model_type: str, *, bridge_type: str | None = None) -> bool:
+    if model_type == ling32.MODEL_TYPE:
+        return bridge_type == "mbridge"
     return model_type in VALID_VISION_MODELS
 
 
@@ -151,6 +155,8 @@ def validate_model_packed_seq_dependencies(
 
 def supports_model_packed_seq(model_type: str, bridge_type: str) -> bool:
     """Whether the bridge model owns BSHD-to-THD packing internally."""
+    if bridge_type == "mbridge" and model_type == ling32.MODEL_TYPE:
+        return True
     return bridge_type == "megatron-bridge" and (
         is_qwen3_vl_model(model_type) or model_type in ("qwen3_5", "qwen3_5_moe")
     )

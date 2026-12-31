@@ -9,6 +9,7 @@ from packaging.version import Version
 
 from areal.infra.platforms import current_platform
 from areal.utils import logging
+from areal.utils.environ import envs
 
 logger = logging.getLogger("NCCLGroup")
 
@@ -122,7 +123,7 @@ def init_weights_update_group(
             # because the memory used is 2 * buffer_size MB.
             # second,rollout and actor must have a same buffer size for group init.
             options.hccl_config = {
-                "hccl_buffer_size": int(os.getenv("AWEX_P2P_HCCL_BUFFER_SIZE", "200"))
+                "hccl_buffer_size": envs.AWEX_P2P_HCCL_BUFFER_SIZE.get()
             }
         group = init_custom_process_group(
             backend=backend,

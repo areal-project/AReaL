@@ -211,24 +211,39 @@ class _UpdateUnit:
 
 @dataclass
 class AdamWCPUSlabs:
-    """Three flat pinned FP32 slabs authoritative between optimizer steps."""
+    """Pinned master weights and moments authoritative between optimizer steps."""
 
     master: torch.Tensor
     exp_avg: torch.Tensor
     exp_avg_sq: torch.Tensor
 
     @classmethod
-    def allocate(cls, numel: int) -> AdamWCPUSlabs:
+    def allocate(
+        cls, numel: int, exp_avg_dtype=torch.float32, exp_avg_sq_dtype=torch.float32
+    ) -> AdamWCPUSlabs:
         kwargs = {
             "size": (numel,),
-            "dtype": torch.float32,
             "device": "cpu",
             "pin_memory": True,
         }
         return cls(
-            master=torch.empty(**kwargs),
-            exp_avg=torch.zeros(**kwargs),
-            exp_avg_sq=torch.zeros(**kwargs),
+            master=torch.empty(dtype=torch.float32, **kwargs),
+            exp_avg=torch.zeros(dtype=exp_avg_dtype, **kwargs),
+            exp_avg_sq=torch.zeros(dtype=exp_avg_sq_dtype, **kwargs),
+        )
+
+
+def _validate_state_dtypes(
+    master_weight_dtype: torch.dtype,
+    exp_avg_dtype: torch.dtype,
+    exp_avg_sq_dtype: torch.dtype,
+) -> None:
+    if master_weight_dtype != torch.float32 or any(
+        dtype not in (torch.float32, torch.bfloat16)
+        for dtype in (exp_avg_dtype, exp_avg_sq_dtype)
+    ):
+        raise ValueError(
+            "GPU-staged AdamW requires FP32 master weights and FP32 or BF16 moments"
         )
 
 
@@ -261,11 +276,8 @@ class GPUStagedAdamW(torch.optim.AdamW):
             raise ValueError(
                 "GPU-staged AdamW requires precision-aware master weights and grads"
             )
-        state_dtypes = (master_weight_dtype, exp_avg_dtype, exp_avg_sq_dtype)
-        if any(dtype is not torch.float32 for dtype in state_dtypes):
-            raise ValueError(
-                "GPU-staged AdamW currently requires FP32 master and moment slabs"
-            )
+        _validate_state_dtypes(master_weight_dtype, exp_avg_dtype, exp_avg_sq_dtype)
+        self._moment_dtypes = (exp_avg_dtype, exp_avg_sq_dtype)
         unsupported_enabled = {
             name: kwargs.pop(name)
             for name in ("amsgrad", "maximize", "differentiable")
@@ -297,10 +309,12 @@ class GPUStagedAdamW(torch.optim.AdamW):
         self.cpu_slabs: AdamWCPUSlabs | None = None
         self._layouts: tuple[_ParamLayout, ...] = ()
         self._units: tuple[_UpdateUnit, ...] = ()
+        self._master_writers: dict[int, Callable[[torch.Tensor], None]] = {}
         self._runtime = StagedOptimizerRuntime(
             self.staged_config.buffer_count,
             ("master", "exp_avg", "exp_avg_sq", "grad"),
         )
+        self._slot_capacity = 0
         self._bound = False
 
     @property
@@ -378,15 +392,17 @@ class GPUStagedAdamW(torch.optim.AdamW):
                 "empty staged AdamW ownership requires an explicit CUDA device"
             )
 
-        self.cpu_slabs = AdamWCPUSlabs.allocate(total_numel)
+        self.cpu_slabs = AdamWCPUSlabs.allocate(total_numel, *self._moment_dtypes)
         self._layouts = tuple(layouts)
         self._units = self._build_units(layouts, self.staged_config.bucket_numel)
         device = next(iter(devices), empty_device)
         assert device is not None
         if device.type != "cuda":
             raise ValueError("staged AdamW device must be CUDA")
-        capacity = max((unit.numel for unit in self._units), default=None)
-        self._runtime.bind(capacity=capacity, device=device)
+        # Writer-specific boundaries can shrink temporarily. Keep the capacity
+        # of the original layout across offload and writer removal.
+        self._slot_capacity = max((unit.numel for unit in self._units), default=0)
+        self._runtime.bind(capacity=self._slot_capacity or None, device=device)
 
         self.state.clear()
         for layout in self._layouts:
@@ -410,13 +426,48 @@ class GPUStagedAdamW(torch.optim.AdamW):
             )
         self.drain()
 
+    def set_master_writers(
+        self, writers: Mapping[torch.Tensor, Callable[[torch.Tensor], None]]
+    ) -> None:
+        """Replace selected BF16 writebacks with callbacks that consume complete master weights.
+
+        Consumers run on the update stream before the staging slot is recycled.
+        Their tensors are borrowed and must not be retained after the callback.
+        """
+        if not self._bound:
+            raise RuntimeError("Bind owned parameters before installing master writers")
+        owned = {id(layout.param): layout for layout in self._layouts}
+        for param in writers:
+            layout = owned.get(id(param))
+            if layout is None or layout.numel > self.staged_config.bucket_numel:
+                raise ValueError(
+                    "Master writers require an owned matrix fitting one staging slot"
+                )
+        self.drain()
+        self._master_writers = {id(param): writer for param, writer in writers.items()}
+        self._units = self._build_units(
+            list(self._layouts),
+            self.staged_config.bucket_numel,
+            set(self._master_writers),
+        )
+
     @staticmethod
     def _build_units(
-        layouts: list[_ParamLayout], bucket_numel: int
+        layouts: list[_ParamLayout],
+        bucket_numel: int,
+        whole_params: set[int] | None = None,
     ) -> tuple[_UpdateUnit, ...]:
         units: list[_UpdateUnit] = []
         by_group: dict[int, list[_ParamLayout]] = {}
+        if bucket_numel <= 0:
+            raise ValueError("Staging bucket size must be positive")
         for layout in layouts:
+            if (
+                whole_params
+                and id(layout.param) in whole_params
+                and layout.numel > bucket_numel
+            ):
+                raise ValueError("Whole parameter exceeds the staging bucket size")
             by_group.setdefault(layout.group_index, []).append(layout)
         for group_index, group_layouts in by_group.items():
             group_start = group_layouts[0].offset
@@ -424,6 +475,14 @@ class GPUStagedAdamW(torch.optim.AdamW):
             unit_start = group_start
             while unit_start < group_end:
                 unit_end = min(unit_start + bucket_numel, group_end)
+                for layout in group_layouts:
+                    if (
+                        whole_params
+                        and id(layout.param) in whole_params
+                        and layout.offset < unit_end < layout.offset + layout.numel
+                    ):
+                        unit_end = layout.offset
+                        break
                 parts: list[_UnitPart] = []
                 for layout in group_layouts:
                     overlap_start = max(unit_start, layout.offset)
@@ -571,9 +630,17 @@ class GPUStagedAdamW(torch.optim.AdamW):
                     maximize=False,
                 )
             for part, master_part in zip(active_parts, master_parts, strict=True):
-                part.param.detach().view(-1).narrow(
-                    0, part.param_offset, part.numel
-                ).copy_(master_part)
+                writer = self._master_writers.get(id(part.param))
+                if writer is not None:
+                    if part.param_offset != 0 or part.numel != part.param.numel():
+                        raise RuntimeError(
+                            "Master writer requires a complete parameter in one staging slot"
+                        )
+                    writer(master_part)
+                else:
+                    part.param.detach().view(-1).narrow(
+                        0, part.param_offset, part.numel
+                    ).copy_(master_part)
             slot.compute_done.record(slot.compute_stream)
 
         with torch.cuda.stream(slot.d2h_stream):
@@ -627,9 +694,8 @@ class GPUStagedAdamW(torch.optim.AdamW):
     def restore_from_cpu(self) -> None:
         if not self._bound or not self._units or self._slots:
             return
-        capacity = max(unit.numel for unit in self._units)
         device = self._layouts[0].param.device
-        self._runtime.restore_slots(capacity=capacity, device=device)
+        self._runtime.restore_slots(capacity=self._slot_capacity, device=device)
 
     def prepare_checkpoint_save(self) -> None:
         """Drain GPU staging before synchronous DCP reads the CPU slabs."""
@@ -688,7 +754,14 @@ class GPUStagedAdamW(torch.optim.AdamW):
                 self.offload_to_cpu()
 
     def get_unscaled_state(self, param: torch.Tensor, key: str) -> torch.Tensor:
-        self.prepare_checkpoint_save()
+        # MCore calls state_dict() before reading individual DCP tensors. Avoid
+        # rescanning every slab view for each key, but still drain direct reads
+        # after a step and preserve the fail-stop guard after a failed load.
+        if (
+            self.residency != "CPU_RESIDENT"
+            or self._runtime.checkpoint_load_error is not None
+        ):
+            self.prepare_checkpoint_save()
         return self.state[param][key]
 
     def set_scaled_state(
@@ -703,9 +776,9 @@ class GPUStagedAdamW(torch.optim.AdamW):
             raise KeyError(f"unsupported staged AdamW checkpoint state: {key}")
         if not isinstance(value, torch.Tensor):
             raise TypeError(f"loaded {key} must be a tensor")
-        if value.device.type != "cpu" or value.dtype is not torch.float32:
-            raise TypeError(f"loaded {key} must be a CPU FP32 tensor")
         destination = self.state[param][key]
+        if value.device.type != "cpu" or value.dtype != destination.dtype:
+            raise TypeError(f"loaded {key} must be a CPU {destination.dtype} tensor")
         if destination.shape != value.shape:
             raise ValueError(
                 f"checkpoint state shape mismatch for {key}: "
@@ -844,7 +917,7 @@ class GPUStagedAdamW(torch.optim.AdamW):
                 if (
                     not isinstance(value, torch.Tensor)
                     or value.device.type != "cpu"
-                    or value.dtype is not torch.float32
+                    or value.dtype != destination.dtype
                     or value.shape != destination.shape
                 ):
                     raise ValueError(f"loaded {key} has an incompatible tensor")
@@ -880,14 +953,14 @@ class GPUStagedAdamW(torch.optim.AdamW):
                 if (
                     not isinstance(value, torch.Tensor)
                     or value.device.type != "cpu"
-                    or value.dtype is not torch.float32
+                    or value.dtype != slab.dtype
                     or value.shape != layout.param.shape
                     or value.storage_offset() != slab.storage_offset() + layout.offset
                     or value.untyped_storage().data_ptr()
                     != slab.untyped_storage().data_ptr()
                 ):
                     raise RuntimeError(
-                        f"managed optimizer {key} view lost CPU FP32 slab ownership"
+                        f"managed optimizer {key} view lost CPU slab ownership"
                     )
 
 
@@ -921,8 +994,54 @@ def bind_gpu_staged_adamw(optimizer: Any) -> int:
                 None,
             ),
         )
+        _align_staged_param_indices(megatron_optimizer)
+        inner.prepare_checkpoint_save()
         bound += 1
     return bound
+
+
+def _align_staged_param_indices(optimizer: Any) -> None:
+    """Map model parameters to their actual shard positions for MCore save/load."""
+    # Check local ranges without constructing a DCP state dict. A DP rank
+    # may own only padding in some buckets, including all of them.
+    sizes = {
+        param: ranges["param"].size
+        for buffer in optimizer.gbuf_ranges
+        for buckets in buffer.values()
+        for bucket in buckets
+        for param, ranges in bucket["param_map"].items()
+    }
+    index = optimizer.model_param_group_index_map
+    if sizes.keys() != index.keys():
+        raise RuntimeError("AdamW checkpoint index does not match local DP parameters")
+    # MCore 0.19 indexes parameters in gradient-buffer order, then places FP32
+    # shards first in each optimizer group. Mixed groups can silently swap even
+    # equal-sized Adam states. Match the final shards by identity, not shape.
+    for group_idx, (group, fp32, low, fp32_shards, low_shards) in enumerate(
+        zip(
+            optimizer.optimizer.param_groups,
+            optimizer.model_fp32_groups,
+            optimizer.model_float16_groups,
+            optimizer.shard_fp32_groups,
+            optimizer.shard_float16_groups,
+            strict=True,
+        )
+    ):
+        positions = {id(shard): i for i, shard in enumerate(group["params"])}
+        if len(positions) != len(fp32) + len(low) or len(positions) != len(
+            group["params"]
+        ):
+            raise RuntimeError("Unexpected AdamW shard count")
+        for params, shards in ((fp32, fp32_shards), (low, low_shards)):
+            for param, shard in zip(params, shards, strict=True):
+                pos = positions.get(id(shard))
+                if pos is None or sizes.pop(param, None) != shard.numel():
+                    raise RuntimeError(
+                        "AdamW shard identity or size does not match DP layout"
+                    )
+                index[param] = (group_idx, pos)
+    if sizes:
+        raise RuntimeError("Missing AdamW shards for local DP parameters")
 
 
 def _replace_metadata_optimizers_with_staged_adamw(
@@ -976,9 +1095,7 @@ def get_megatron_optimizer_with_gpu_staged_adamw(
         "bf16": True,
         "optimizer_cpu_offload": False,
         "use_precision_aware_optimizer": True,
-        "main_params_dtype": torch.float32,
-        "exp_avg_dtype": torch.float32,
-        "exp_avg_sq_dtype": torch.float32,
+        "use_precision_aware_optimizer_no_fp8_or_ds_fp8": True,
     }
     mismatches = {
         name: (getattr(mcore_config, name, None), expected)
@@ -989,10 +1106,29 @@ def get_megatron_optimizer_with_gpu_staged_adamw(
         raise ValueError(f"incompatible Megatron optimizer config: {mismatches}")
     if getattr(mcore_config, "optimizer_cuda_graph", False):
         raise ValueError("GPU-staged AdamW does not support optimizer CUDA graphs")
-    if getattr(mcore_config, "fp8_recipe", None) is not None:
-        raise ValueError("GPU-staged AdamW first stage supports BF16 without FP8")
+    _validate_state_dtypes(
+        mcore_config.main_params_dtype,
+        mcore_config.exp_avg_dtype,
+        mcore_config.exp_avg_sq_dtype,
+    )
 
     import megatron.core.optimizer as mcore_optimizer
+    from megatron.core.fp4_utils import is_nvfp4tensor
+    from megatron.core.fp8_utils import (
+        is_float8tensor,
+        is_grouped_tensor_with_quantized_storage,
+    )
+
+    if any(
+        is_float8tensor(param)
+        or is_grouped_tensor_with_quantized_storage(param)
+        or is_nvfp4tensor(param)
+        for chunk in model
+        for param in chunk.parameters()
+    ):
+        raise ValueError(
+            "GPU-staged AdamW does not support quantized parameter storage"
+        )
 
     # MCore's precision-aware Adam constructor is metadata-only here.  Let it
     # establish process groups and DP-local parameter shards, then replace only
@@ -1001,9 +1137,13 @@ def get_megatron_optimizer_with_gpu_staged_adamw(
     optimizer_kwargs = (
         {"config_overrides": config_overrides} if config_overrides is not None else {}
     )
-    optimizer = mcore_optimizer.get_megatron_optimizer(
-        mcore_config, model, **optimizer_kwargs
-    )
+    # MCore slices FP32 parameters with view() without detaching them. Build
+    # leaf views for AdamW while retaining the exact shard objects on which
+    # DistributedOptimizer later sets decoupled_grad.
+    with torch.no_grad():
+        optimizer = mcore_optimizer.get_megatron_optimizer(
+            mcore_config, model, **optimizer_kwargs
+        )
     replaced = _replace_metadata_optimizers_with_staged_adamw(
         optimizer, mcore_config, staged_config
     )

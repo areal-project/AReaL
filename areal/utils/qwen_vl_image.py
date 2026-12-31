@@ -24,6 +24,7 @@ from typing import TYPE_CHECKING, Any, NamedTuple
 import torch
 
 from areal.infra.processor_cache import ProcessorCallCache
+from areal.utils.environ import envs
 
 if TYPE_CHECKING:
     from collections.abc import Hashable, Sequence
@@ -34,12 +35,7 @@ if TYPE_CHECKING:
 
 def sglang_image_alignment_enabled() -> bool:
     """Read the AReaL image-alignment switch without changing server settings."""
-    value = os.environ.get("AREAL_VLM_ALIGN_SGLANG", "true").strip().lower()
-    if value not in ("true", "false", "1", "0", "yes", "no", "y", "n"):
-        raise ValueError(
-            "Invalid AREAL_VLM_ALIGN_SGLANG boolean value; use true or false"
-        )
-    return value in ("true", "1", "yes", "y")
+    return envs.AREAL_VLM_ALIGN_SGLANG.get()
 
 
 def qwen_image_processor_defaults(image_processor: Any) -> tuple[int, dict[str, Any]]:

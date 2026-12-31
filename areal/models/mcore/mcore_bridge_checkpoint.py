@@ -47,7 +47,8 @@ def _preserve_hf_auxiliary_files(
         if output_file.is_file():
             preserved.append(filename)
         elif source_file.is_file():
-            shutil.copy2(source_file, output_file)
+            # The trainer may overwrite worker exports from a read-only model.
+            shutil.copyfile(source_file, output_file)
             copied.append(filename)
     return {"copied": copied, "preserved_existing": preserved}
 

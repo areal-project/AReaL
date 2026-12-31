@@ -16,6 +16,8 @@ from typing import Any
 import torch
 import torch.distributed as dist
 
+from areal.utils.environ import envs
+
 
 @dataclass(frozen=True)
 class _VisionRef:
@@ -203,7 +205,7 @@ class NodeSharedVisionTransport:
                     if dist.get_rank() == leader:
                         fd, path = tempfile.mkstemp(
                             prefix=f"areal-vision-{os.environ.get('SLURM_JOB_ID', 'local')}-",
-                            dir=os.environ.get("AREAL_VISION_SHM_DIR", "/dev/shm"),
+                            dir=envs.AREAL_VISION_SHM_DIR.get(),
                         )
                         try:
                             marker = os.urandom(_MAPPING_HEADER_SIZE)

@@ -724,6 +724,252 @@ class TestExtractVisionFromMultiModal:
         assert torch.equal(padded_mb["pixel_values"], torch.cat(pixel_values, dim=0))
 
 
+@pytest.mark.parametrize("version", ["0.19.2", "0.20.0", "0.21.0+local"])
+def test_topk_router_version(monkeypatch, version):
+    mcore = pytest.importorskip("megatron.core")
+    from areal.models.mcore import common
+
+    monkeypatch.setattr(mcore, "__version__", version)
+    config = SimpleNamespace(
+        moe_z_loss_coeff=0.1,
+        context_parallel_size=1,
+        sequence_parallel=False,
+        recompute_granularity="full",
+    )
+    parts = SimpleNamespace(router=common.TopKRouter)
+    mlp = SimpleNamespace(submodules=parts)
+    layer = SimpleNamespace(
+        module=common.TransformerLayer, submodules=SimpleNamespace(mlp=mlp)
+    )
+    common.configure_packed_router(layer, config)
+    legacy = version == "0.19.2"
+    assert parts.router is (
+        common.PaddingAwareTopKRouter if legacy else common.TopKRouter
+    )
+    assert layer.module is common.TransformerLayer
+
+    config.context_parallel_size = 2
+    parts.router = common.TopKRouter
+    common.configure_packed_router(layer, config)
+    assert parts.router is (
+        common.PaddingAwareTopKRouter if legacy else common.ShardedZLossRouter
+    )
+    assert layer.module is common.PackedTransformerLayer
+
+
+def test_packed_router_preserves_custom_layer():
+    pytest.importorskip("megatron.core")
+    from areal.models.mcore import common
+
+    class CustomLayer(common.TransformerLayer):
+        pass
+
+    parts = SimpleNamespace(router=common.TopKRouter)
+    mlp = SimpleNamespace(submodules=parts)
+    layer = SimpleNamespace(module=CustomLayer, submodules=SimpleNamespace(mlp=mlp))
+    config = SimpleNamespace(
+        moe_z_loss_coeff=0.1, context_parallel_size=2, recompute_granularity="full"
+    )
+    common.configure_packed_router(layer, config)
+    assert layer.module is CustomLayer
+    assert parts.router is common.TopKRouter
+
+
+def test_router_recompute_guard():
+    from functools import partial
+
+    pytest.importorskip("megatron.core")
+    from areal.models.mcore import common
+
+    def configure(cp=2, tp=1, coeff=0.1, modules=("moe",), router=common.TopKRouter):
+        mlp = partial(object, submodules=SimpleNamespace(router=router))
+        layer = SimpleNamespace(
+            module=common.TransformerLayer, submodules=SimpleNamespace(mlp=mlp)
+        )
+        config = SimpleNamespace(
+            moe_z_loss_coeff=coeff,
+            context_parallel_size=cp,
+            sequence_parallel=tp > 1,
+            tensor_model_parallel_size=tp,
+            recompute_granularity="selective",
+            recompute_modules=modules,
+        )
+        common.configure_packed_router(layer, config)
+        assert layer.submodules.mlp is mlp
+        return layer.module
+
+    with pytest.raises(ValueError, match="full recomputation"):
+        configure()
+    with pytest.raises(ValueError, match="full recomputation"):
+        configure(cp=1, tp=2)
+    assert (
+        configure(modules=("core_attn", "layernorm")) is common.PackedTransformerLayer
+    )
+    assert configure(cp=1) is common.TransformerLayer
+    assert configure(coeff=None) is common.TransformerLayer
+    assert configure(router=object) is common.TransformerLayer
+
+
+def test_expert_counts_exclude_padding():
+    pytest.importorskip("megatron.core")
+    from areal.models.mcore.common import PaddingAwareTopKRouter
+
+    router = PaddingAwareTopKRouter.__new__(PaddingAwareTopKRouter)
+    torch.nn.Module.__init__(router)
+    router.enable_expert_bias = True
+    router.local_tokens_per_expert = torch.zeros(2)
+    routes = torch.tensor([[True, False], [False, True], [True, False]])
+    router._apply_expert_bias(routes, torch.tensor([False, True, False]))
+    assert router.local_tokens_per_expert.tolist() == [2, 0]
+
+
+def test_router_z_loss_ignores_padding():
+    pytest.importorskip("megatron.core")
+    from megatron.core.transformer.moe.moe_utils import z_loss_func
+
+    from areal.engine.megatron_utils.packed_context_parallel import (
+        build_packed_padding_mask,
+    )
+
+    mask = build_packed_padding_mask(torch.tensor([0, 4, 8]), torch.tensor([0, 3]), 8)
+    assert mask.tolist() == [False] * 3 + [True] * 5
+    logits = torch.randn(8, 3)
+    logits[mask] = 99
+    logits.requires_grad_()
+    actual = z_loss_func(logits, 1.0, padding_mask=mask)
+    ref = z_loss_func(logits[:3], 1.0)
+    torch.testing.assert_close(actual, ref)
+    torch.testing.assert_close(
+        torch.autograd.grad(actual, logits)[0], torch.autograd.grad(ref, logits)[0]
+    )
+
+
+@pytest.fixture
+def sharded_router(monkeypatch):
+    pytest.importorskip("megatron.core")
+    from areal.models.mcore import common
+
+    router = common.ShardedZLossRouter.__new__(common.ShardedZLossRouter)
+    torch.nn.Module.__init__(router)
+    router.config = SimpleNamespace(
+        moe_z_loss_coeff=0.25, num_layers=1, mtp_num_layers=None
+    )
+    router.layer_number = 1
+    router.is_mtp_layer = False
+    router.calculate_per_token_loss = False
+    router.tp_cp_group = SimpleNamespace(size=lambda: 2)
+    router.tp_dp_cp_group = object()
+    metrics = []
+
+    def record(name, value, layer, layers, avg_group):
+        assert name == "z_loss" and avg_group is router.tp_dp_cp_group
+        metrics.append(value)
+
+    def reject_collective(*args, **kwargs):
+        pytest.fail("Router must reuse the original pack's token count")
+
+    # Capture both AReaL and MCore's fallback through their shared tracker.
+    monkeypatch.setattr(common.get_moe_metrics_tracker(), "record", record)
+    monkeypatch.setattr(torch.distributed, "all_reduce", reject_collective)
+    monkeypatch.setattr(common.MoEAuxLossAutoScaler, "main_loss_backward_scale", None)
+
+    return router, metrics
+
+
+@pytest.mark.parametrize("coeff", [None, 0.0])
+@pytest.mark.parametrize("per_token", [False, True])
+def test_disabled_z_loss_skips_tracking(sharded_router, coeff, per_token):
+    router, metrics = sharded_router
+    router.config.moe_z_loss_coeff = coeff
+    router.calculate_per_token_loss = per_token
+    logits = torch.randn(2, 3, requires_grad=True)
+
+    output = router.apply_z_loss(logits, torch.tensor([False, True]))
+
+    assert metrics == []
+    assert output is logits
+
+
+@pytest.mark.parametrize(
+    "counts,per_token,prompt_len",
+    [
+        (counts, per_token, 0)
+        for counts in [(2, 3), (5, 0), (0, 0)]
+        for per_token in [False, True]
+    ]
+    + [((2, 3), True, 3), ((5, 0), True, 3)],
+)
+def test_sharded_router_z_loss(sharded_router, counts, per_token, prompt_len):
+    from areal.engine.megatron_engine import MegatronEngine
+    from areal.models.mcore import common
+
+    router, metrics = sharded_router
+    router.calculate_per_token_loss = per_token
+    # The valid logits have squared logsumexp [1, 1, 9, 9, 9].
+    valid = torch.tensor([1.0, 1.0, 3.0, 3.0, 3.0])[
+        : sum(counts), None
+    ].requires_grad_()
+    ref = valid.square().sum() / max(1, len(valid))
+    grads = []
+    for shard in valid.detach().split(counts):
+        mask = torch.arange(8) >= len(shard)
+        logits = torch.full((8, 1), 99.0)
+        logits[~mask] = shard
+        logits.requires_grad_()
+        with common._packed_token_scope(torch.tensor(sum(counts))):
+            output = router.apply_z_loss(logits, mask)
+        (output.sum() * 0).backward()
+        assert not logits.grad[mask].count_nonzero()
+        grads.append(logits.grad[~mask])
+
+    torch.testing.assert_close(torch.stack(metrics).mean(), ref)
+    grad = torch.cat(grads)
+    if per_token:
+        # SFT routes the entire sequence, but normalizes by supervised tokens.
+        inputs = {"loss_mask": torch.arange(len(valid)) >= prompt_len}
+        tokens = MegatronEngine._per_token_count(inputs, torch.tensor(1.0))
+        grad = grad / tokens.clamp_min(1)
+        ref = valid.square().sum() / max(1, len(valid) - prompt_len)
+    (ref * router.config.moe_z_loss_coeff).backward()
+    torch.testing.assert_close(grad, valid.grad)
+
+
+def test_router_recompute_uses_each_microbatch_token_count(sharded_router, monkeypatch):
+    from functools import partial
+
+    from torch.utils.checkpoint import checkpoint
+
+    from areal.models.mcore import common
+
+    router, metrics = sharded_router
+    layer = common.PackedTransformerLayer.__new__(common.PackedTransformerLayer)
+    torch.nn.Module.__init__(layer)
+
+    def forward(self, x, mask, packed_seq_params):
+        return router.apply_z_loss(x, mask.reshape(-1))
+
+    monkeypatch.setattr(common.TransformerLayer, "forward", forward)
+    # In-flight batches share backing storage. Saved tensors are copied before
+    # replay, as can happen with activation offload.
+    masks = torch.tensor([[False, False, False, True]]).expand(2, -1)
+    pending = []
+    with torch.autograd.graph.saved_tensors_hooks(lambda x: x.clone(), lambda x: x):
+        for mask, count in zip(masks, (3, 7), strict=True):
+            logits = torch.ones(4, 1, requires_grad=True)
+            params = SimpleNamespace(valid_tokens=torch.tensor(count))
+            run = partial(layer.forward, packed_seq_params=params)
+            out = checkpoint(run, logits, mask[None], use_reentrant=True)
+            pending.append((out, logits, count))
+            assert common._packed_tokens.get() is None
+
+    for out, logits, count in reversed(pending):
+        (out.sum() * 0).backward()
+        expected = torch.tensor([[0.5], [0.5], [0.5], [0.0]]) / count
+        torch.testing.assert_close(logits.grad, expected)
+        torch.testing.assert_close(metrics[-1], torch.tensor(6.0 / count))
+        assert common._packed_tokens.get() is None
+
+
 class TestPackedContextParallelForward:
     def test_wrapper_thd_padding_keeps_sequence_offsets_tp_aligned(self):
         from areal.utils.data import pad_packed_tensor_dict
@@ -795,7 +1041,7 @@ class TestPackedContextParallelForward:
         assert seq_lens.tolist() == [14_010]
         assert reconstructed.shape == expected_bshd_shape
 
-    def test_bshd_pad_to_maximum_preserves_legacy_packed_axis_behavior(self):
+    def test_bshd_pad_to_maximum_preserves_real_rows(self):
         from areal.api.cli_args import MicroBatchSpec
         from areal.engine.core.model import SequencePackingMode
         from areal.engine.megatron_utils.packed_context_parallel import (
@@ -824,7 +1070,8 @@ class TestPackedContextParallelForward:
         )
 
         assert prepared.padded_mbs is not None
-        assert prepared.padded_mbs[0]["cu_seqlens"].tolist() == [0, 14_010, 14_080]
+        assert prepared.padded_mbs[0]["cu_seqlens"].tolist() == [0, 14_010]
+        assert prepared.padded_mbs[0]["max_seqlen"] == 14_080
 
     @pytest.mark.parametrize(
         ("use_padded_seq", "expected_mask"),
@@ -1206,10 +1453,15 @@ class TestPackedContextParallelForward:
         assert call["pixel_values"].shape == (1, 4)
         assert output.shape == (5, 4)
 
-    def test_model_thd_passes_padded_inputs_and_packed_metadata(self, monkeypatch):
+    @pytest.mark.parametrize("supports_mask", [False, True])
+    def test_model_thd_passes_padded_inputs_and_packed_metadata(
+        self, monkeypatch, supports_mask
+    ):
         from areal.engine.megatron_utils import packed_context_parallel
 
         model = MagicMock(return_value=torch.ones(1, 5, 3))
+        if supports_mask:
+            model.supports_packed_padding_mask = True
         monkeypatch.setattr(
             packed_context_parallel.mpu,
             "is_pipeline_last_stage",
@@ -1230,6 +1482,7 @@ class TestPackedContextParallelForward:
             },
             is_vision_model=True,
             use_model_packed_seq=True,
+            original_cu_seqlens=torch.tensor([0, 2, 3], dtype=torch.int32),
         )
 
         call = model.call_args.kwargs
@@ -1241,6 +1494,11 @@ class TestPackedContextParallelForward:
         assert call["position_ids"] is None
         assert call["packed_seq_params"].qkv_format == "thd"
         assert call["packed_seq_params"].cu_seqlens_q.tolist() == [0, 3, 5]
+        assert call["packed_seq_params"].valid_tokens.item() == 3
+        if supports_mask:
+            assert call["padding_mask"].tolist() == [False, False, True, False, True]
+        else:
+            assert "padding_mask" not in call
         assert output.shape == (5, 3)
 
     def test_model_thd_cp_delegates_partitioning_to_bridge(self, monkeypatch):
@@ -2655,3 +2913,168 @@ class TestRemovePaddingVLM:
             151936,
         )
         assert result is param
+
+
+def _blockwise_engine(
+    monkeypatch, tp, cp, limit, mode="MODEL_THD", fixed=False, granularity=1
+):
+    from areal.engine import megatron_engine as module
+    from areal.engine.core.model import SequencePackingMode
+    from areal.utils.data import MicroBatchSpec, split_padded_tensor_dict_into_mb_list
+
+    engine = module.MegatronEngine.__new__(module.MegatronEngine)
+    engine.parallel_strategy = SimpleNamespace(
+        pipeline_parallel_size=1, context_parallel_size=cp, tensor_parallel_size=tp
+    )
+    engine.config = SimpleNamespace(
+        mb_spec=MicroBatchSpec(max_tokens_per_mb=limit, granularity=granularity),
+        pad_to_maximum=fixed,
+    )
+    engine.fp8_config = SimpleNamespace(recipe="blockwise")
+    engine.enable_fp8 = True
+    engine.bridge_cls = "mbridge"
+    engine.enable_tree_training = False
+    engine.is_vision_model = False
+    engine.sequence_packing_mode = SequencePackingMode[mode]
+    engine.logger = MagicMock()
+    monkeypatch.setattr(module.mpu, "get_data_parallel_group", lambda: None)
+    monkeypatch.setattr(
+        module,
+        "split_padded_tensor_dict_into_mb_list",
+        lambda *a, **kw: split_padded_tensor_dict_into_mb_list(
+            *a, **kw, sync_mbs=False
+        ),
+    )
+    return engine
+
+
+@pytest.mark.parametrize(
+    ("tp", "cp"),
+    [(t, c) for t in (1, 2, 4, 8) for c in (1, 2, 4, 8) if t * c <= 8] + [(1, 16)],
+)
+@pytest.mark.parametrize("limit", [2560, 4096, 2559])
+def test_blockwise_model_thd_local_rows_and_mask(monkeypatch, tp, cp, limit):
+    engine = _blockwise_engine(monkeypatch, tp, cp, limit)
+    lengths = torch.tensor([519, 521, 1501])
+    mask = torch.arange(1501)[None, :] < lengths[:, None]
+    ids = torch.arange(mask.numel()).reshape_as(mask) + 1
+    batch = engine._prepare_mb_list(
+        dict(input_ids=ids, attention_mask=mask, loss_mask=mask.clone())
+    )
+    tokens = []
+    seq_align = tp * cp * (2 if cp > 1 else 1)
+    for mb, old in zip(batch.padded_mbs, batch.old_cu_seqlens_list, strict=True):
+        cu = mb["cu_seqlens"]
+        assert cu.numel() == old.numel()
+        assert (cu.diff() % seq_align == 0).all()
+        assert (cu.diff() >= old.diff()).all()
+        total = int(cu[-1])
+        assert total <= limit and total % (16 * tp * cp) == 0
+        if tp > 1 and limit == 4096:
+            assert total % (128 * tp * cp) == 0
+        tokens.extend(mb["input_ids"][mb["loss_mask"].bool()].tolist())
+    assert sorted(tokens) == ids[mask].tolist()
+
+
+@pytest.mark.parametrize(
+    ("mode", "fixed"),
+    [("WRAPPER_THD", False), ("WRAPPER_THD", True), ("MODEL_THD", True)],
+)
+def test_blockwise_pair_fits_after_alignment(monkeypatch, mode, fixed):
+    engine = _blockwise_engine(monkeypatch, 4, 8, 4096, mode, fixed, granularity=2)
+    mask = torch.arange(2060)[None, :] < torch.tensor([[2060], [1950]])
+    batch = engine._prepare_mb_list(dict(input_ids=mask.long(), attention_mask=mask))
+    assert len(batch.mbs) == 1
+    assert sorted(batch.padded_mbs[0]["cu_seqlens"].diff().tolist()) == [1984, 2112]
+
+
+@pytest.mark.parametrize(
+    ("mode", "limit", "expected"),
+    [
+        ("PADDED", 4096, 512),
+        ("WRAPPER_THD", None, 4096),
+        ("MODEL_THD", None, 4096),
+        ("WRAPPER_THD", 4096, 4096),
+    ],
+)
+def test_blockwise_layout_alignment(monkeypatch, mode, limit, expected):
+    engine = _blockwise_engine(monkeypatch, 4, 8, limit, mode)
+    mask = torch.ones(1, 65, dtype=torch.bool)
+    batch = engine._prepare_mb_list(dict(input_ids=mask.long(), attention_mask=mask))
+    assert batch.padded_mbs[0]["input_ids"].numel() == expected
+
+
+@pytest.mark.parametrize("limit", [0, 256])
+def test_blockwise_too_small(monkeypatch, limit):
+    engine = _blockwise_engine(monkeypatch, 4, 8, limit)
+    mask = torch.ones(1, 65, dtype=torch.bool)
+    with pytest.raises(ValueError, match="alignment"):
+        engine._prepare_mb_list(dict(input_ids=mask.long(), attention_mask=mask))
+
+
+@pytest.mark.parametrize(("mode", "width"), [("MODEL_THD", 512), ("PADDED", 256)])
+def test_fixed_padding_respects_rectangular_budget(monkeypatch, mode, width):
+    from areal.engine.megatron_utils.packed_context_parallel import (
+        _reconstruct_padded_2d,
+    )
+    from areal.utils.data import unpad_logits
+
+    engine = _blockwise_engine(monkeypatch, 4, 4, 16384, mode, fixed=True)
+    ids = torch.arange(33 * 64).view(33, 64)
+    mask = torch.ones_like(ids, dtype=torch.bool)
+    batches = engine._prepare_mb_list(
+        dict(input_ids=ids, attention_mask=mask, loss_mask=mask.clone())
+    )
+    assert len(batches.mbs) == 1
+    item = next(iter(batches))
+    mb = item.padded_mb
+    cu = mb["cu_seqlens"]
+    dense, valid, _, _ = _reconstruct_padded_2d(mb["input_ids"], cu, mb["max_seqlen"])
+    assert dense.shape == (33, width)
+    assert item.padding_length == 0
+    assert int(cu[-1]) == (16384 if mode == "MODEL_THD" else 33 * 256)
+    assert mb["loss_mask"].sum() == ids.numel()
+    restored = unpad_logits(dense[valid], item.padding_length, cu, item.old_cu_seqlens)
+    torch.testing.assert_close(restored, item.orig_mb["input_ids"])
+
+
+@pytest.mark.parametrize(
+    ("recipe", "tile"),
+    [("mxfp8", 32), ("delayed", 16), ("tensorwise", 16), ("blockwise", 16)],
+)
+@pytest.mark.parametrize("mode", ["MODEL_THD", "WRAPPER_THD", "PADDED"])
+def test_fp8_local_row_alignment(monkeypatch, recipe, tile, mode):
+    engine = _blockwise_engine(monkeypatch, 2, 2, 4096, mode)
+    engine.fp8_config.recipe = recipe
+    mask = torch.ones(1, 47, dtype=torch.bool)
+    batch = engine._prepare_mb_list(dict(input_ids=mask.long(), attention_mask=mask))
+    assert batch.padded_mbs[0]["input_ids"].numel() % (tile * 2 * 2) == 0
+
+
+@pytest.mark.parametrize("mode", ["MODEL_THD", "WRAPPER_THD"])
+@pytest.mark.parametrize("fixed", [True, False])
+def test_fp8_non_page_budget(monkeypatch, mode, fixed):
+    # 1040 satisfies the local FP8 tile. Page rounding must not require 1280.
+    engine = _blockwise_engine(monkeypatch, 1, 1, 1040, mode, fixed)
+    ids = torch.arange(1031).unsqueeze(0)
+    mask = torch.ones_like(ids, dtype=torch.bool)
+    batch = engine._prepare_mb_list(dict(input_ids=ids, attention_mask=mask))
+    padded = batch.padded_mbs[0]["input_ids"].flatten()
+    assert padded.numel() == 1040
+    torch.testing.assert_close(padded[:1031], ids[0])
+
+
+def test_wrapper_fixed_budget_rejects_incomplete_fp8_tile(monkeypatch):
+    engine = _blockwise_engine(monkeypatch, 1, 1, 1041, "WRAPPER_THD", fixed=True)
+    mask = torch.ones(1, 1000, dtype=torch.bool)
+    with pytest.raises(ValueError, match="multiple of 16"):
+        engine._prepare_mb_list(dict(input_ids=mask.long(), attention_mask=mask))
+
+
+@pytest.mark.parametrize("fp8", [False, True])
+def test_wrapper_keeps_dynamic_page_padding(monkeypatch, fp8):
+    engine = _blockwise_engine(monkeypatch, 1, 1, 2048, "WRAPPER_THD")
+    engine.enable_fp8 = fp8
+    mask = torch.ones(1, 1031, dtype=torch.bool)
+    batch = engine._prepare_mb_list(dict(input_ids=mask.long(), attention_mask=mask))
+    assert batch.padded_to_lengths == [1280]

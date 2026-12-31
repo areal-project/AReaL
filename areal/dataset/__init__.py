@@ -32,6 +32,7 @@ VALID_DATASETS = [
     "torl_data",
     "dapo-math-17k",
     "swe_sft",
+    "harbor",
 ]
 
 logger = logging.getLogger("Dataset")
@@ -61,6 +62,14 @@ def _is_swe_sft_artifact(path: str) -> bool:
         and metadata.get("format") == _SWE_SFT_ARTIFACT_FORMAT
         and metadata.get("version") == _SWE_SFT_ARTIFACT_VERSION
     )
+
+
+def _is_harbor_dataset_dir(path: str) -> bool:
+    if not os.path.isdir(path):
+        return False
+    from .harbor import HarborDatasetLoader
+
+    return HarborDatasetLoader.is_dataset_dir(path)
 
 
 def _get_custom_dataset(
@@ -200,6 +209,14 @@ def _get_custom_dataset(
             cache_attempt_id=data_worker_cache_attempt_id,
             **kwargs,
         )
+    elif type == "rl" and _is_harbor_dataset_dir(path):
+        from .harbor import get_harbor_rl_dataset
+
+        return get_harbor_rl_dataset(
+            path=path,
+            split=split,
+            **kwargs,
+        )
     else:
         # Fallback: try loading as a generic HuggingFace dataset from disk.
         # This supports arbitrary datasets saved via dataset.save_to_disk().
@@ -238,6 +255,17 @@ def get_custom_dataset(
 ) -> "Dataset | RDataset":
     from areal.utils.environ import is_single_controller
 
+    packing = getattr(dataset_config, "packing", None)
+    if packing is not None and packing.enabled:
+        if (
+            dataset_config.type != "sft"
+            or dataset_config.sources
+            or (is_single_controller() and dataset_config.scheduling_spec is not None)
+        ):
+            raise ValueError(
+                "Packing requires a local Arrow SFT dataset. Set train_dataset.scheduling_spec=null "
+                "and use a single local dataset, or disable train_dataset.packing.enabled."
+            )
     if dataset_config is not None and dataset_config.sources:
         return get_routed_dataset(
             dataset_config,

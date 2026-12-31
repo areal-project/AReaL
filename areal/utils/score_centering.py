@@ -263,7 +263,8 @@ def score_centering_correction(
             weighted_head_mass = torch.minimum(p, tis_cap * q)
             alpha = (tis_cap * rho).clamp_max(1)
             residual = weighted_head_mass - alpha.unsqueeze(-1) * p
-    return (residual * train_head_logp).sum(-1)
+    # As above: a zero coefficient must not turn a -inf log p into NaN.
+    return (residual * train_head_logp.masked_fill(residual == 0, 0)).sum(-1)
 
 
 def score_centering_logprobs(

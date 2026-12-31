@@ -63,7 +63,8 @@ class Session:
     async def __aexit__(self, *args):
         pass
 
-    async def set_last_reward(self, reward):
+    async def set_last_reward(self, reward, *, final_task_reward):
+        assert final_task_reward
         self.reward = reward
 
     async def export_interactions(self, **kwargs):

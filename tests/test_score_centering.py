@@ -143,6 +143,20 @@ def test_zero_sampler_tail_matches_paper_without_artificial_mass():
     torch.testing.assert_close(head.grad, q.exp(), rtol=0, atol=0)
 
 
+def test_zero_probability_head_matches_dropping_it():
+    """A head with zero trainer and sampler probability contributes nothing."""
+    logits = [0.0, -1.0, -torch.inf, -2.0]
+    x = torch.tensor(logits, dtype=torch.float64, requires_grad=True)
+    q = torch.tensor([0.5, 0.2, 0.0], dtype=torch.float64)
+    c = score_centering_correction(x.log_softmax(-1)[:3], q.log())
+    c.backward()
+    x2 = torch.tensor(logits, dtype=torch.float64, requires_grad=True)
+    c2 = score_centering_correction(x2.log_softmax(-1)[:2], q[:2].log())
+    c2.backward()
+    torch.testing.assert_close(c, c2, rtol=0, atol=0)
+    torch.testing.assert_close(x.grad, x2.grad, rtol=0, atol=0)
+
+
 def test_on_policy_full_support_has_zero_score_gradient():
     """Full-support centering may change loss value, but not on-policy gradient."""
     torch.manual_seed(4)

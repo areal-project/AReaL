@@ -9,6 +9,7 @@ from examples.swe import train_swe_rl
 from examples.swe.utils import ArenaStreamConfig, SWEEnvConfig
 
 import areal
+from areal.api.cli_args import PPOActorConfig
 from areal.dataset.arena_stream import ArenaStreamDataset
 
 
@@ -29,6 +30,7 @@ def test_arena_entrypoint_enables_compensation_only_for_supported_training(
     ]
     rows = [{"arena_stream_name": stream.name} for stream in streams]
     config = SimpleNamespace(
+        actor=PPOActorConfig(),
         econfig=SWEEnvConfig(dataset_source="arena"),
         scheduler=SimpleNamespace(type="local"),
         rollout=SimpleNamespace(_version=version),

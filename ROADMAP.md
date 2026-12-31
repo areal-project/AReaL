@@ -305,7 +305,8 @@ Check our [contribution guide](CONTRIBUTING.md).
 
 ## Release Cycle
 
-**Minor Releases:** Bi-weekly - Bug fixes, small improvements, and new features
+**Minor Releases:** Every two weeks to a month - Bug fixes, small improvements, and new
+features
 
 **Major Releases:** Quarterly - Important milestones and significant changes
 

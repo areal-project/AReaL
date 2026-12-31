@@ -41,6 +41,7 @@ from areal.infra.utils.slurm import (
     query_jobs,
 )
 from areal.utils import name_resolve, names
+from areal.utils.environ import envs
 from areal.utils.offload import get_tms_env_vars
 from areal.utils.recover import check_if_recover
 
@@ -479,13 +480,17 @@ def slurm_main(config, run_id: int = 0):
             "sglang": {
                 "module": "areal.infra.launcher.sglang_server",
                 "seed_arg": "sglang.random_seed",
-                "prefix": "AREAL_SGLANG",
+                "rank_env": envs.AREAL_SGLANG_MULTI_NODE_RANK.name,
+                "master_addr_env": envs.AREAL_SGLANG_MULTI_NODE_MASTER_ADDR.name,
+                "master_port_env": envs.AREAL_SGLANG_MULTI_NODE_MASTER_PORT.name,
                 "set_device_env": False,
             },
             "vllm": {
                 "module": "areal.infra.launcher.vllm_server",
                 "seed_arg": "vllm.seed",
-                "prefix": "AREAL_VLLM",
+                "rank_env": envs.AREAL_VLLM_MULTI_NODE_RANK.name,
+                "master_addr_env": envs.AREAL_VLLM_MULTI_NODE_MASTER_ADDR.name,
+                "master_port_env": envs.AREAL_VLLM_MULTI_NODE_MASTER_PORT.name,
                 "set_device_env": True,  # vLLM needs `device_control_env_var` to control GPU allocation
             },
         }
@@ -533,14 +538,12 @@ def slurm_main(config, run_id: int = 0):
                 backend_cmds.append(backend_cmd)
                 if cross_nodes:
                     # master_addrs and master_ports are the IP addresses and free ports of the all nodes in the job array, obtained in the SBATCH script.
-                    prefix = spec["prefix"]
-                    env_list[i] |= dict(
-                        **{
-                            f"{prefix}_MULTI_NODE_RANK": i % node_group_size,
-                            f"{prefix}_MULTI_NODE_MASTER_ADDR": f"${{master_addrs[{i // node_group_size * node_group_size}]}}",
-                            f"{prefix}_MULTI_NODE_MASTER_PORT": f"${{master_ports[{i // node_group_size * node_group_size}]}}",
-                        }
-                    )
+                    master_index = i // node_group_size * node_group_size
+                    env_list[i] |= {
+                        spec["rank_env"]: i % node_group_size,
+                        spec["master_addr_env"]: f"${{master_addrs[{master_index}]}}",
+                        spec["master_port_env"]: f"${{master_ports[{master_index}]}}",
+                    }
 
             return backend_cmds, env_list, n_backend_nodes, n_backend_servers
 
@@ -626,9 +629,7 @@ def slurm_main(config, run_id: int = 0):
 
     if allocation_mode.type_ != AllocationType.LLM_SERVER_ONLY:
         # launch trainers
-        _env_vars = dict(
-            AREAL_LLM_SERVER_ADDRS=",".join(llm_addrs),
-        )
+        _env_vars = {envs.AREAL_LLM_SERVER_ADDRS.name: ",".join(llm_addrs)}
         if allocation_mode.gen_backend == "sglang":
             # Required by NCCL weight update group.
             _env_vars["NCCL_CUMEM_ENABLE"] = "0"
@@ -671,7 +672,7 @@ def slurm_main(config, run_id: int = 0):
                 **actor_spec.env_vars,
                 **_env_vars,
                 **tms_env_vars,
-                "AREAL_SPMD_MODE": "1",
+                envs.AREAL_SPMD_MODE.name: "1",
             },
         )
 

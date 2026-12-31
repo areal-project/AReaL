@@ -5,7 +5,8 @@
 from __future__ import annotations
 
 import argparse
-import os
+
+from areal.utils.environ import envs
 
 
 def main():
@@ -14,7 +15,7 @@ def main():
     parser.add_argument("--port", type=int, default=8081, help="Bind port")
     parser.add_argument(
         "--admin-api-key",
-        default=os.environ.get("AREAL_ROUTER_ADMIN_API_KEY", "areal-admin-key"),
+        default=envs.AREAL_ROUTER_ADMIN_API_KEY.get(),
         help="Admin API key for privileged operations",
     )
     parser.add_argument(
