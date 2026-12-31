@@ -832,14 +832,19 @@ def dpo_pair_logratios(
 
     n_seqs = seqlens.shape[0]
     seq_ids = torch.repeat_interleave(torch.arange(n_seqs, device=device), seqlens)
-    masked = shifted_mask.to(dtype=logprobs.dtype)
+    active_mask = shifted_mask.bool()
     policy_logps = torch.zeros(n_seqs, dtype=torch.float64, device=device)
     ref_logps = torch.zeros(n_seqs, dtype=torch.float64, device=device)
-    policy_logps.index_add_(0, seq_ids, (logprobs * masked).double())
-    ref_logps.index_add_(0, seq_ids, (ref_logprobs * masked).double())
+    # Select before summing so masked non-finite entries cannot produce 0 * inf = NaN.
+    policy_logps.index_add_(
+        0, seq_ids, torch.where(active_mask, logprobs, 0.0).double()
+    )
+    ref_logps.index_add_(
+        0, seq_ids, torch.where(active_mask, ref_logprobs, 0.0).double()
+    )
 
     completion_lens = torch.zeros(n_seqs, dtype=torch.float64, device=device)
-    completion_lens.index_add_(0, seq_ids, shifted_mask.double())
+    completion_lens.index_add_(0, seq_ids, active_mask.double())
 
     return (
         policy_logps.view(-1, 2)[valid_pairs],

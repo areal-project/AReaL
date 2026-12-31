@@ -516,3 +516,69 @@ class TestDPOLossIPO:
         logprobs = torch.zeros(0)
         loss = compute_dpo_loss(logprobs, None, input_, beta=0.1, loss_type="ipo")
         assert loss.item() == 0.0
+
+
+class TestDPOMaskedNonFiniteLogprobs:
+    """Masked prompt and terminal tokens must not poison DPO loss or gradients."""
+
+    @pytest.mark.parametrize("loss_type", ["sigmoid", "ipo"])
+    @pytest.mark.parametrize("bad_value", [-float("inf"), float("inf"), float("nan")])
+    @pytest.mark.parametrize("target", ["logprobs", "ref_logprobs"])
+    @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16, torch.float64])
+    def test_masked_nonfinite_values_do_not_poison_loss_or_gradients(
+        self, loss_type, bad_value, target, dtype
+    ):
+        # Two packed sequences (chosen, rejected): prompt at indices 0, 4;
+        # shifted-mask terminal tokens at indices 3, 7.
+        cu_seqlens = torch.tensor([0, 4, 8], dtype=torch.int32)
+        loss_mask = torch.tensor([0, 0, 1, 1, 0, 0, 1, 1], dtype=torch.bool)
+        masked_positions = [0, 3, 4, 7]
+
+        base_logprobs = torch.tensor(
+            [-0.1, -0.5, -1.0, -2.0, -0.2, -0.3, -1.5, -2.5], dtype=dtype
+        )
+        base_ref = torch.tensor(
+            [-0.1, -0.2, -1.0, -2.0, -0.1, -0.2, -1.5, -2.5], dtype=dtype
+        )
+
+        ref_lp = base_logprobs.clone().requires_grad_(True)
+        ref_loss = compute_dpo_loss(
+            ref_lp,
+            None,
+            {
+                "cu_seqlens": cu_seqlens,
+                "loss_mask": loss_mask,
+                "ref_logprobs": base_ref,
+            },
+            beta=0.1,
+            loss_type=loss_type,
+        )
+        ref_loss.backward()
+
+        corrupted_lp = base_logprobs.clone()
+        corrupted_ref = base_ref.clone()
+        if target == "logprobs":
+            corrupted_lp[masked_positions] = bad_value
+        else:
+            corrupted_ref[masked_positions] = bad_value
+        corrupted_lp.requires_grad_(True)
+
+        loss = compute_dpo_loss(
+            corrupted_lp,
+            None,
+            {
+                "cu_seqlens": cu_seqlens,
+                "loss_mask": loss_mask,
+                "ref_logprobs": corrupted_ref,
+            },
+            beta=0.1,
+            loss_type=loss_type,
+        )
+        loss.backward()
+
+        assert torch.isfinite(loss)
+        assert corrupted_lp.grad is not None
+        assert torch.isfinite(corrupted_lp.grad).all()
+        torch.testing.assert_close(loss, ref_loss, rtol=0, atol=0)
+        torch.testing.assert_close(corrupted_lp.grad, ref_lp.grad, rtol=0, atol=0)
+        assert torch.all(corrupted_lp.grad[masked_positions] == 0)
