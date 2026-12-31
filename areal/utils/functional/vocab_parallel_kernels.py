@@ -28,7 +28,8 @@ if TRITON_AVAILABLE:
         inv_temperature,
         BLOCK_SIZE: tl.constexpr,
     ):
-        row = tl.program_id(axis=0)
+        # int64 so that row * n_cols does not overflow for >= 2**31 elements.
+        row = tl.program_id(axis=0).to(tl.int64)
         tile = tl.program_id(axis=1)
         cols = tile * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
         mask = (row < n_rows) & (cols < n_cols)
@@ -56,7 +57,8 @@ if TRITON_AVAILABLE:
         n_cols,
         BLOCK_SIZE: tl.constexpr,
     ):
-        row = tl.program_id(axis=0)
+        # int64 so that row * n_cols does not overflow for >= 2**31 elements.
+        row = tl.program_id(axis=0).to(tl.int64)
         tile = tl.program_id(axis=1)
         cols = tile * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
         mask = (row < n_rows) & (cols < n_cols)
@@ -78,7 +80,8 @@ if TRITON_AVAILABLE:
         HAS_LOGPROBS_GRAD: tl.constexpr,
         BLOCK_SIZE: tl.constexpr,
     ):
-        row = tl.program_id(axis=0)
+        # int64 so that row * n_cols does not overflow for >= 2**31 elements.
+        row = tl.program_id(axis=0).to(tl.int64)
         tile = tl.program_id(axis=1)
         cols = tile * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
         mask = (row < n_rows) & (cols < n_cols)
@@ -110,7 +113,8 @@ if TRITON_AVAILABLE:
         HAS_LOGPROBS_GRAD: tl.constexpr,
         BLOCK_SIZE: tl.constexpr,
     ):
-        row = tl.program_id(axis=0)
+        # int64 so that row * n_cols does not overflow for >= 2**31 elements.
+        row = tl.program_id(axis=0).to(tl.int64)
         tile = tl.program_id(axis=1)
         cols = tile * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
         mask = (row < n_rows) & (cols < n_cols)
