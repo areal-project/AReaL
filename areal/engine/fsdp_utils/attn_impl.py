@@ -1,5 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
+import os
+
 import torch
 from transformers import AttentionInterface
 from transformers.integrations.hub_kernels import is_kernel
@@ -96,6 +98,10 @@ def packed_sdpa_attention_forward(
     sliding_window = getattr(module, "sliding_window", None) or kwargs.get(
         "sliding_window"
     )
+    if os.environ.get("AREAL_PACKED_ATTN_FUSED", "0") != "0":
+        fused = _packed_flex_attention(query, key, value, bounds, sliding_window)
+        if fused is not None:
+            return fused, None
     outputs = []
     for start, end in zip(bounds[:-1], bounds[1:]):
         mask = None
@@ -118,6 +124,85 @@ def packed_sdpa_attention_forward(
         )
         outputs.append(out)
     return torch.cat(outputs, dim=1), None
+
+
+_FLEX_BLOCK_MASK_CACHE: dict[tuple, object] = {}
+_COMPILED_FLEX = None
+
+
+def _get_compiled_flex(flex_attention):
+    global _COMPILED_FLEX
+    if _COMPILED_FLEX is None:
+        try:
+            _COMPILED_FLEX = torch.compile(flex_attention, dynamic=False)
+        except Exception:
+            _COMPILED_FLEX = flex_attention
+    return _COMPILED_FLEX
+
+
+def _packed_flex_attention(query, key, value, bounds, sliding_window):
+    """Fused packed attention via ``flex_attention`` + a segment-causal BlockMask.
+
+    The BlockMask encodes "same segment AND causal AND (optional) sliding window"
+    without materializing an ``O(L^2)`` dense mask, so packed sequences are handled
+    in a single fused call. Returns ``None`` when ``flex_attention`` is unavailable
+    or unsupported so the caller falls back to the per-sequence sdpa loop.
+    """
+    if query.shape[0] != 1 or query.dtype not in (torch.float16, torch.bfloat16):
+        return None
+    try:
+        from torch.nn.attention.flex_attention import (
+            create_block_mask,
+            flex_attention,
+        )
+    except Exception:
+        return None
+
+    seq_len = query.shape[2]
+    cache_key = (
+        seq_len,
+        tuple(int(b) for b in bounds),
+        None if sliding_window is None else int(sliding_window),
+        str(query.device),
+    )
+    block_mask = _FLEX_BLOCK_MASK_CACHE.get(cache_key)
+    if block_mask is None:
+        lengths = [bounds[i + 1] - bounds[i] for i in range(len(bounds) - 1)]
+        seg = torch.repeat_interleave(
+            torch.arange(len(lengths), device=query.device),
+            torch.tensor(lengths, device=query.device),
+        ).to(torch.int32)
+
+        def mask_mod(_b, _h, q_idx, kv_idx):
+            keep = (seg[q_idx] == seg[kv_idx]) & (q_idx >= kv_idx)
+            if sliding_window is not None:
+                keep = keep & ((q_idx - kv_idx) < sliding_window)
+            return keep
+
+        try:
+            block_mask = create_block_mask(
+                mask_mod,
+                B=None,
+                H=None,
+                Q_LEN=seq_len,
+                KV_LEN=seq_len,
+                device=query.device,
+            )
+        except Exception:
+            return None
+        _FLEX_BLOCK_MASK_CACHE[cache_key] = block_mask
+
+    fused = _get_compiled_flex(flex_attention)
+    try:
+        return fused(
+            query,
+            key,
+            value,
+            block_mask=block_mask,
+            enable_gqa=query.shape[1] != key.shape[1],
+        )
+    except Exception:
+        return None
 
 
 def register_packed_sdpa() -> None:
