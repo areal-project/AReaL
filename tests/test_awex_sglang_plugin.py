@@ -385,6 +385,25 @@ def test_successful_flush_accepts_uninitialized_image_cache(
     assert scheduler.flush_cache() is True
 
 
+def test_tms_preload_prefers_matching_cuda_major(tmp_path, monkeypatch):
+    from areal.utils.offload import get_tms_env_vars
+
+    package = SimpleNamespace(
+        __file__=str(tmp_path / "torch_memory_saver" / "__init__.py")
+    )
+    monkeypatch.setitem(sys.modules, "torch_memory_saver", package)
+    monkeypatch.setattr(torch.version, "cuda", "13.0")
+    base = tmp_path / "torch_memory_saver_hook_mode_preload.abi3.so"
+    matching = tmp_path / "torch_memory_saver_hook_mode_preload_cu13.abi3.so"
+    (tmp_path / "torch_memory_saver_hook_mode_preload_cu12.abi3.so").touch()
+    with pytest.raises(RuntimeError, match="does not exist"):
+        get_tms_env_vars()
+    base.touch()
+    assert get_tms_env_vars()["LD_PRELOAD"] == str(base)
+    matching.touch()
+    assert get_tms_env_vars()["LD_PRELOAD"] == str(matching)
+
+
 def test_tms_hook_mode_stays_preload_after_initialization(monkeypatch):
     import sys
 

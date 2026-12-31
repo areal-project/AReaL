@@ -48,3 +48,13 @@ def test_pause_generation_keeps_single_request_backends_compatible():
     pause(engine)
 
     assert [request.payload for request in requests] == [{"backend": "single"}]
+
+
+def test_both_pause_phases_authenticate_without_logging_credentials(monkeypatch):
+    backend = SGLangBackend()
+    monkeypatch.setenv("SGLANG_ADMIN_API_KEY", "test-only")
+    for request in backend.get_pause_requests():
+        assert request.headers == {"Authorization": "Bearer test-only"}
+        assert "test-only" not in repr(request)
+    monkeypatch.delenv("SGLANG_ADMIN_API_KEY")
+    assert backend.get_pause_request().headers == {}

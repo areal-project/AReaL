@@ -28,6 +28,24 @@ async def http_server(
 
 
 @pytest.mark.asyncio
+async def test_authenticated_redirect_is_not_an_acknowledgement() -> None:
+    calls = []
+
+    async def handler(request: web.Request) -> web.Response:
+        calls.append(request.path)
+        raise web.HTTPTemporaryRedirect("/private-target")
+
+    async with http_server(handler) as addr:
+        with pytest.raises(RuntimeError, match="HTTP 307") as error:
+            await http.arequest_with_retry(
+                addr, "/generate", headers={"Authorization": "Bearer test-only"}
+            )
+    assert calls == ["/generate"]
+    assert "private-target" not in str(error.value)
+    assert "test-only" not in str(error.value)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "body", [b"input length exceeds context limit", b"bad \xff body"]
 )

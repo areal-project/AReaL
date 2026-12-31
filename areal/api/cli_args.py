@@ -3035,6 +3035,9 @@ class SGLangConfig:
     num_continuous_decode_steps: int = 1
     load_format: str = "auto"
     enable_memory_saver: bool = False
+    disable_shared_experts_fusion: bool = False
+    enable_fp32_lm_head: bool = False
+    enable_weights_cpu_backup: bool = False
     allow_auto_truncate: bool = False
     attention_backend: str | None = "fa3"
     mm_attention_backend: str | None = None
@@ -3074,6 +3077,10 @@ class SGLangConfig:
     sampling_backend: str | None = None
     context_length: int | None = 32768
     mem_fraction_static: float | None = 0.9
+    max_total_tokens: int | None = None
+    bf16_gemm_backend: str | None = None
+    moe_runner_backend: str | None = None
+    disable_decode_cuda_graph: bool | None = None
     max_running_requests: int | None = None
     # NOTE: chunked_prefill_size is by default 8192 on GPUs with 80GB mem in SGLang,
     # but we disable it to avoid precision issues

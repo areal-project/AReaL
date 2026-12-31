@@ -349,6 +349,7 @@ class HttpRequest:
     # When True, failures are logged and ignored instead of raised. Used for
     # cleanup requests (e.g. unloading a stale LoRA adapter that may be gone).
     best_effort: bool = False
+    headers: dict[str, str] = field(default_factory=dict, repr=False)
 
 
 @dataclass
