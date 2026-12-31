@@ -146,6 +146,55 @@ def test_vlm_sft_image_grid_thw_keeps_one_row_per_image(monkeypatch, module, loa
     assert sample["multi_modal_input"][0]["image_grid_thw"] == [[1, 2, 2]]
 
 
+class _FakeMMTokenTypeProcessor(_FakeQwenVLProcessor):
+    """Qwen-VL processors in transformers >= 5.3 return ``mm_token_type_ids``."""
+
+    image_token_id = 70
+
+    def __call__(self, **kwargs):
+        processed = super().__call__(**kwargs)
+        input_ids = processed["input_ids"]
+        processed["mm_token_type_ids"] = (input_ids == self.image_token_id).long()
+        return processed
+
+
+@pytest.mark.parametrize(
+    ("module", "loader"),
+    [
+        (geometry3k, geometry3k.get_geometry3k_sft_dataset),
+        (clevr_count_70k, clevr_count_70k.get_clevr_count_70k_sft_dataset),
+    ],
+)
+def test_vlm_sft_keeps_processor_mm_token_type_ids(monkeypatch, module, loader):
+    """mm_token_type_ids from the processor reach the sample, aligned with input_ids."""
+    dataset = Dataset.from_list(
+        [
+            {
+                "images": [Image.new("RGB", (4, 4))],
+                "problem": "<image>question",
+                "answer": "answer",
+            }
+        ]
+    )
+    monkeypatch.setattr(module, "load_dataset", lambda **kwargs: dataset)
+    monkeypatch.setattr(module, "convert_image", lambda image, *args, **kwargs: image)
+    if module is clevr_count_70k:
+        monkeypatch.setattr(module.os, "cpu_count", lambda: 1)
+
+    sample = loader(
+        path="unused",
+        split="train",
+        processor=_FakeMMTokenTypeProcessor(add_bos_by_default=False),
+    )[0]
+
+    assert sample["mm_token_type_ids"] is not None
+    assert sample["mm_token_type_ids"] == [
+        int(token_id == _FakeMMTokenTypeProcessor.image_token_id)
+        for token_id in sample["input_ids"]
+    ]
+    assert sum(sample["mm_token_type_ids"]) == 1
+
+
 def test_geometry3k_convert_image_keeps_wide_diagram_edges():
     # Wide diagrams put labels near the left and right edges.
     image = Image.new("RGB", (1080, 400), "white")
