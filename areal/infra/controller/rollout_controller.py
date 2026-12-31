@@ -610,22 +610,25 @@ class RolloutController:
                     "base_gpu_id": (rank % slots_per_node) * self._gpus_per_server,
                     "_awex_gpus_per_server": self._gpus_per_server,
                 }
-                # A non-forked colocated rollout aliases the actor worker:
-                # [0] is RPC and [1] is the actor rendezvous TCPStore, so
-                # SGLang needs a separately reserved third port. A forked
-                # rollout owns its worker and can use its second port. Always
-                # override the global server argument because replicas on the
-                # same node cannot safely share one explicit NCCL port.
-                port_index = 1 if self.config.scheduling_strategy.fork else 2
-                if len(worker.worker_ports) <= port_index:
-                    required = port_index + 1
-                    raise ValueError(
-                        f"Colocated rollout worker {worker.id!r} needs at least "
-                        f"{required} allocated ports, but has "
-                        f"{len(worker.worker_ports)}. Set SchedulingSpec.port_count="
-                        f"{required} for the colocated target role."
+                if self.rollout_alloc.backend == "vllm" and server_args.get(
+                    "awex_colocate_mode"
+                ):
+                    per_worker_args["_awex_transfer_rank_base"] = (
+                        rank * self._gpus_per_server
                     )
-                per_worker_args["nccl_port"] = int(worker.worker_ports[port_index])
+                else:
+                    # SGLang needs a dedicated port after RPC and, on a shared
+                    # worker, the actor rendezvous TCPStore.
+                    port_index = 1 if self.config.scheduling_strategy.fork else 2
+                    if len(worker.worker_ports) <= port_index:
+                        required = port_index + 1
+                        raise ValueError(
+                            f"Colocated rollout worker {worker.id!r} needs at least "
+                            f"{required} allocated ports, but has "
+                            f"{len(worker.worker_ports)}. Set SchedulingSpec.port_count="
+                            f"{required} for the colocated target role."
+                        )
+                    per_worker_args["nccl_port"] = int(worker.worker_ports[port_index])
                 launch_tasks.append(
                     self.scheduler.async_call_engine(
                         worker_id=worker.id,
@@ -660,6 +663,7 @@ class RolloutController:
             if server_args.get("awex_colocate_mode", False):
                 # Isolated CUDA device IDs repeat across replicas. AWEX needs
                 # a separate dense transfer base even with separate workers.
+                # SGLang adds the node offset itself; vLLM uses global ranks.
                 slots_per_node = max(
                     1, self.scheduler.n_gpus_per_node // self._gpus_per_server
                 )
@@ -671,7 +675,10 @@ class RolloutController:
                             engine_name=self._engine_name(rank),
                             server_args={
                                 **server_args,
-                                "_awex_transfer_rank_base": (rank % slots_per_node)
+                                "_awex_transfer_rank_base": (
+                                    rank if self.rollout_alloc.backend == "vllm"
+                                    else rank % slots_per_node
+                                )
                                 * self._gpus_per_server,
                             },
                         )
@@ -717,8 +724,14 @@ class RolloutController:
                 # cancel pending workflows and their external Arena jobs.
                 errors.append(f"{name}: {exc}")
 
-        # Proxy is a logical leaf of rollout. Destroy its engines and workers
-        # while the rollout alias still resolves to the actual process owner.
+        # Cancelling workflows finalizes processor cache groups through the proxy.
+        # Keep both worker roles alive until those requests have finished.
+        try:
+            self._collective_rpc("destroy", http_timeout=60.0)
+        except Exception as exc:  # noqa: BLE001
+            errors.append(f"rollout engine destroy: {exc}")
+
+        # Delete proxy workers before removing their rollout process owner.
         if self._proxy_started or self.proxy_workers:
             if self.proxy_workers:
                 try:
@@ -751,11 +764,6 @@ class RolloutController:
                 self.proxy_addrs.clear()
                 self._proxy_started = False
                 logger.info("Proxy workers deleted")
-
-        try:
-            self._collective_rpc("destroy", http_timeout=60.0)
-        except Exception as exc:  # noqa: BLE001
-            errors.append(f"rollout engine destroy: {exc}")
 
         # Delete workers via scheduler
         if hasattr(self, "_worker_role"):

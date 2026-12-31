@@ -1,8 +1,6 @@
 import sys
 from types import ModuleType, SimpleNamespace
 
-import pytest
-
 import areal.engine.vllm_remote as vllm_remote_module
 from areal.engine.awex.plugins import vllm_plugin
 from areal.engine.vllm_remote import VLLMBackend
@@ -38,19 +36,29 @@ def test_launch_server_moves_awex_args_to_env(monkeypatch):
     assert captured["env"]["VLLM_SERVER_DEV_MODE"] == "1"
 
 
-def test_launch_server_rejects_explicit_awex_colocation(monkeypatch):
-    with pytest.raises(ValueError, match="scheduling_strategy.type=colocation"):
-        _launch(
-            monkeypatch,
-            {
-                "model": "m",
-                "awex_colocate_mode": True,
-                "awex_meta_server_addr": "10.0.0.1:1234",
-                "base_gpu_id": 0,
-                "_awex_gpus_per_server": 1,
-                "nccl_port": 5000,
-            },
-        )
+def test_launch_server_explicit_awex_colocation(monkeypatch):
+    key = "CUDA_VISIBLE_DEVICES"
+    monkeypatch.setattr(
+        vllm_remote_module,
+        "current_platform",
+        SimpleNamespace(device_type="cuda", device_control_env_var=key),
+    )
+    monkeypatch.setenv(key, "4,5,6,7")
+    monkeypatch.setenv("HIP_VISIBLE_DEVICES", "4,5,6,7")
+    captured = _launch(
+        monkeypatch,
+        {
+            "model": "m",
+            "awex_colocate_mode": True,
+            "awex_meta_server_addr": "10.0.0.1:1234",
+            "base_gpu_id": 2,
+            "_awex_transfer_rank_base": 6,
+            "_awex_gpus_per_server": 2,
+        },
+    )
+    assert captured["env"][key] == "6,7"
+    assert "HIP_VISIBLE_DEVICES" not in captured["env"]
+    assert captured["env"]["AWEX_TRANSFER_RANK_BASE"] == "6"
 
 
 def test_launch_server_without_awex_sets_no_awex_env(monkeypatch):

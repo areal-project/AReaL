@@ -271,11 +271,11 @@ def test_early_rollout_cleanup_failure_still_cancels_arena_job(
         "gateway",
         "dispatcher",
         "callback",
-        "proxy-rpc",
-        "delete-proxy-rollout",
         "job-cancel",
         "workflow-finally",
         "proxy-delete",
+        "proxy-rpc",
+        "delete-proxy-rollout",
         "delete-rollout",
     ]
     assert not controller._pending_futures

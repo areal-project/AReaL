@@ -84,6 +84,13 @@ DEVICE_CONTROL_ENV_VARS = {
 }
 
 
+def _set_visible_devices(env: dict[str, str], key: str, devices: list[str]) -> None:
+    env[key] = ",".join(devices)
+    # Ray can leave the launcher's node-wide HIP mask on each child.
+    if key == "CUDA_VISIBLE_DEVICES" and "HIP_VISIBLE_DEVICES" in env:
+        env["HIP_VISIBLE_DEVICES"] = env[key]
+
+
 def _read_log_tail(log_file: str, lines: int = 50) -> str:
     try:
         with open(log_file) as f:
@@ -148,7 +155,7 @@ class RayBackendWorkerProcessManager:
             )
 
         if self.visible_devices:
-            env[self.device_control_env_var] = ",".join(self.visible_devices)
+            _set_visible_devices(env, self.device_control_env_var, self.visible_devices)
         process = run_with_streaming_logs(
             cmd,
             self.log_file,
@@ -293,7 +300,7 @@ class RayWorkerProcessLauncher:
         env.update(self.env_vars)
         if extra_env:
             env.update(extra_env)
-        env[self.device_control_env_var] = ",".join(gpu_devices)
+        _set_visible_devices(env, self.device_control_env_var, gpu_devices)
 
         return {
             "worker_id": worker_id,

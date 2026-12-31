@@ -619,8 +619,10 @@ class PPOTrainer:
             inference_engine=self.rollout,
             weight_update_meta=self.weight_update_meta,
             # Recompute placement instead of reusing _should_offload_rollout:
-            # AWEX clears that flag because it drives the handover itself.
-            colocated_rollout=self._is_actor_rollout_colocated(config),
+            # AWEX clears that flag because it drives the handover itself. v1
+            # AWEX is always colocated, whatever the scheduling strategy says.
+            colocated_rollout=self._is_actor_rollout_colocated(config)
+            or self._is_v1_awex_colocate(config),
         )
 
         # After recovery, sync the staleness manager so its capacity formula
@@ -2154,6 +2156,20 @@ class PPOTrainer:
                 "For v1, set actor.weight_update_mode=disk or xccl. "
                 "For v2, set actor.use_lora=True to select disk adapter updates."
             )
+        if self._is_v1_awex_colocate(self.config) and (
+            self.rollout_alloc.backend == "vllm"
+        ):
+            from areal.engine.awex.plugins.vllm_plugin import (
+                AWEX_VLLM_ARCHITECTURES,
+            )
+
+            architectures = model_config.get("architectures") or []
+            if not set(architectures) & set(AWEX_VLLM_ARCHITECTURES):
+                raise ValueError(
+                    "weight_update_mode='awex' with a vLLM rollout supports only "
+                    f"{', '.join(AWEX_VLLM_ARCHITECTURES)}, got {architectures}. "
+                    "Use an SGLang rollout or another actor.weight_update_mode."
+                )
 
     def _resolve_actor_r3_moe_config(self) -> R3MoEConfig:
         if self._r3_moe_config is None:
@@ -2271,6 +2287,19 @@ class PPOTrainer:
                     "parameters. Use another actor.weight_update_mode, or disable "
                     "actor.use_lora."
                 )
+            if rollout_backend == "vllm" and not self._is_actor_rollout_colocated(
+                self.config
+            ):
+                if self.config.cluster.n_nodes > 1 or self.config.scheduler.type in (
+                    "slurm",
+                    "ray",
+                ):
+                    raise ValueError(
+                        "vLLM AWEX requires explicit rollout colocation with actor "
+                        "outside single-node local scheduling, got "
+                        f"cluster.n_nodes={self.config.cluster.n_nodes} and "
+                        f"scheduler.type={self.config.scheduler.type!r}."
+                    )
 
         if rollout_backend == "vllm" and self.config.rollout.return_routed_experts:
             raise ValueError(

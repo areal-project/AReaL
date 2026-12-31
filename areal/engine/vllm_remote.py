@@ -319,22 +319,41 @@ class VLLMBackend:
         awex_meta_addr = server_args.pop("awex_meta_server_addr", None)
         awex_colocate = server_args.pop("awex_colocate_mode", False)
         awex_transfer_rank_base = server_args.pop("_awex_transfer_rank_base", None)
-        cmd = vLLMConfig.build_cmd_from_args(server_args)
         _env = self.build_server_env(os.environ)
+        if awex_colocate and "_awex_gpus_per_server" in server_args:
+            width = int(server_args.pop("_awex_gpus_per_server"))
+            base = int(server_args.pop("base_gpu_id"))
+            key = current_platform.device_control_env_var
+            # An isolated worker already sees its assigned devices in order.
+            visible = _env.get(key)
+            if key == "CUDA_VISIBLE_DEVICES" and visible is None:
+                visible = _env.get("HIP_VISIBLE_DEVICES")
+            if visible is None:
+                selected = [str(i) for i in range(base, base + width)]
+            else:
+                devices = [item.strip() for item in visible.split(",")]
+                selected = (
+                    devices if len(devices) == width else devices[base : base + width]
+                )
+            if width < 1 or len(set(selected)) != width or not all(selected):
+                raise ValueError(f"Cannot place {width} vLLM GPUs with {key}={visible}")
+            _env[key] = ",".join(selected)
+        cmd = vLLMConfig.build_cmd_from_args(server_args)
         if awex_colocate:
             if not awex_meta_addr:
                 raise ValueError("AWEX colocate mode requires awex_meta_server_addr")
-            if "_awex_gpus_per_server" in server_args:
-                # The controller adds SGLang placement args for this layout.
-                raise ValueError(
-                    "AWEX with a vLLM rollout does not support an explicit "
-                    "rollout.scheduling_strategy.type=colocation. Remove it to use "
-                    "the default separation strategy, as in "
-                    "examples/math/gsm8k_grpo_awex_colocate.yaml."
-                )
+            if awex_transfer_rank_base is None:
+                raise ValueError("AWEX requires a global transfer rank base")
+            # HIP otherwise overrides the narrower per-server CUDA mask.
+            if "CUDA_VISIBLE_DEVICES" in _env:
+                _env.pop("HIP_VISIBLE_DEVICES", None)
             # areal_vllm_server starts the AWEX receive driver from these.
             _env["AWEX_META_SERVER_ADDR"] = awex_meta_addr
-            _env["AWEX_TRANSFER_RANK_BASE"] = str(awex_transfer_rank_base or 0)
+            _env["AWEX_TRANSFER_RANK_BASE"] = str(awex_transfer_rank_base)
+            # The scheduler preloads torch_memory_saver for the training side when
+            # enable_offload is set. vLLM's sleep mode has its own allocator.
+            for key in ("LD_PRELOAD", "TMS_INIT_ENABLE", "TMS_INIT_ENABLE_CPU_BACKUP"):
+                _env.pop(key, None)
             # AWEX hands the GPU over through /sleep and /wake_up, which vLLM
             # only registers with its development endpoints enabled.
             if _env.get("VLLM_SERVER_DEV_MODE", "1").strip() in ("", "0"):

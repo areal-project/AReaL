@@ -118,6 +118,7 @@ class SGLangBackend:
 
     def __init__(self) -> None:
         self._readiness_endpoint = "/health"
+        self._drain_before_pause = False
 
     @staticmethod
     def generation_error(status: int, error_body: str) -> Exception | None:
@@ -527,10 +528,10 @@ class SGLangBackend:
 
         The first request keeps SGLang's default mode, which aborts in-flight
         requests and returns their partial output so the client resumes them by
-        extending the prompt. That also leaves the scheduler fully idle, which
-        SGLang requires before releasing memory.
+        extending the prompt. AWEX colocation also waits for scheduler-side
+        health probes to finish before releasing memory.
 
-        The second request looks redundant because Scheduler.pause_generation
+        The final request looks redundant because Scheduler.pause_generation
         sets its paused flag unconditionally, but the abort path never reaches
         the scheduler: TokenizerManager forwards the request only for non-abort
         modes, and otherwise just drains via abort_request(). Abort therefore
@@ -539,10 +540,16 @@ class SGLangBackend:
         watches before it services awex work, and by then the abort has already
         left nothing for that mode to retain.
         """
-        return [
-            self.get_pause_request(),
-            self.get_pause_request(mode="in_place"),
-        ]
+        requests = [self.get_pause_request()]
+        if self._drain_before_pause:
+            # /health generates a token that the abort above does not wait for,
+            # and an in-place pause would freeze it in the running batch. Memory
+            # release then kills the server, so wait until the scheduler is idle.
+            requests.append(
+                HttpRequest(endpoint="/flush_cache?timeout=300", payload={})
+            )
+        requests.append(self.get_pause_request(mode="in_place"))
+        return requests
 
     def get_resume_request(self) -> HttpRequest:
         """Get SGLang resume request."""
@@ -621,6 +628,7 @@ class SGLangBackend:
         self._readiness_endpoint = (
             "/model_info" if awex_colocate or awex_meta_addr else "/health"
         )
+        self._drain_before_pause = bool(awex_colocate)
         # `_awex_gpus_per_server` is injected by the controller exclusively for
         # real colocation. Resolve base_gpu_id in the worker because scheduler
         # device isolation is only observable here, after Local/Slurm/Ray launch.

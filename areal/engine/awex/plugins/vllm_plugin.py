@@ -35,7 +35,8 @@ logger = logging.getLogger("AwexVLLMPlugin")
 # and ``gate_up_proj``, per-head ``q_norm``/``k_norm``, ``experts.w13_weight``).
 # AWEX registers only a SGLang converter for them, so vLLM would fall back to the
 # generic converter, whose Ling-style attention names never match Megatron's.
-_VLLM_REUSES_SGLANG_CONVERTER = ("Qwen3ForCausalLM", "Qwen3MoeForCausalLM")
+# No other model has a vLLM converter, so the trainer rejects them at startup.
+AWEX_VLLM_ARCHITECTURES = ("Qwen3ForCausalLM", "Qwen3MoeForCausalLM")
 
 
 def load_awex_vllm_plugin() -> None:
@@ -62,7 +63,7 @@ def register_vllm_converters() -> None:
     """Give AWEX a vLLM converter for models whose SGLang converter fits vLLM."""
     from awex.models.registry import ModelRegistry
 
-    for name in _VLLM_REUSES_SGLANG_CONVERTER:
+    for name in AWEX_VLLM_ARCHITECTURES:
         config = ModelRegistry.models.get(name)
         if isinstance(config, dict) and config.get("vllm_converter") is None:
             if config.get("sglang_converter") is not None:
@@ -185,7 +186,12 @@ class AwexVLLMColocateDriver:
             parallel_config.tensor_parallel_size
             * parallel_config.pipeline_parallel_size
         )
-        transfer_rank_base = int(os.environ.get("AWEX_TRANSFER_RANK_BASE", "0"))
+        transfer_rank_base = int(os.environ["AWEX_TRANSFER_RANK_BASE"])
+        if transfer_rank_base < 0 or transfer_rank_base % self._instance_world_size:
+            raise ValueError(
+                f"Invalid AWEX transfer rank base {transfer_rank_base} for "
+                f"instance size {self._instance_world_size}"
+            )
         self._engine_rank = transfer_rank_base // self._instance_world_size
         host, port = self._meta_server_addr.rsplit(":", 1)
         self._client = MetaServerClient(host, int(port))
