@@ -696,6 +696,185 @@ class TestRouterEndpoints:
         )
         assert resp.status_code == 404
 
+    @pytest.mark.asyncio
+    async def test_route_by_session_id_unknown_returns_404_when_model_registered(
+        self, client
+    ):
+        """Unknown session_id must return 404 even when a model is registered."""
+        headers = admin_headers()
+        await client.post("/register", json={"worker_addr": WORKER_1}, headers=headers)
+        await client.post(
+            "/register_model",
+            json={"model": "test-model", "data_proxy_addrs": [WORKER_1]},
+            headers=headers,
+        )
+
+        resp = await client.post(
+            "/route",
+            json={"session_id": "nonexistent"},
+            headers=headers,
+        )
+        assert resp.status_code == 404
+        assert resp.json()["detail"] == "Session not found"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("revoke_via", ["remove_session", "unregister"])
+    async def test_route_by_revoked_session_id_returns_404_when_model_registered(
+        self, client, revoke_via
+    ):
+        """Revoked session_id must not fall through to another registered worker."""
+        headers = admin_headers()
+        for worker_addr in (WORKER_1, WORKER_2):
+            await client.post(
+                "/register", json={"worker_addr": worker_addr}, headers=headers
+            )
+        await client.post(
+            "/register_model",
+            json={"model": "test-model", "data_proxy_addrs": [WORKER_1, WORKER_2]},
+            headers=headers,
+        )
+        await client.post(
+            "/register_session",
+            json={
+                "sessions": [
+                    {"session_api_key": "sess-key-1", "session_id": "task-0-0"}
+                ],
+                "worker_addr": WORKER_1,
+                "group_id": "grp-revoked-1",
+            },
+            headers=headers,
+        )
+
+        found = await client.post(
+            "/route",
+            json={"session_id": "task-0-0"},
+            headers=headers,
+        )
+        assert found.status_code == 200
+        assert found.json()["worker_addr"] == WORKER_1
+
+        if revoke_via == "remove_session":
+            await client.post(
+                "/remove_session",
+                json={"group_id": "grp-revoked-1"},
+                headers=headers,
+            )
+        else:
+            await client.post(
+                "/unregister",
+                json={"worker_addr": WORKER_1},
+                headers=headers,
+            )
+
+        resp = await client.post(
+            "/route",
+            json={"session_id": "task-0-0"},
+            headers=headers,
+        )
+        assert resp.status_code == 404
+        assert resp.json()["detail"] == "Session not found"
+
+    @pytest.mark.asyncio
+    async def test_route_by_unknown_session_id_with_admin_key_returns_404_without_pinning(
+        self, client
+    ):
+        """An explicit unknown session_id must fail with 404 instead of pinning HITL."""
+        headers = admin_headers()
+        await client.post("/register", json={"worker_addr": WORKER_1}, headers=headers)
+        await client.post(
+            "/register_model",
+            json={"model": "test-model", "data_proxy_addrs": [WORKER_1]},
+            headers=headers,
+        )
+
+        resp = await client.post(
+            "/route",
+            json={"session_id": "nonexistent", "api_key": ADMIN_KEY},
+            headers=headers,
+        )
+        assert resp.status_code == 404
+        assert resp.json()["detail"] == "Session not found"
+
+        sr: SessionRegistry = client._transport.app.state.session_registry  # type: ignore[attr-defined]
+        assert await sr.lookup_by_key(ADMIN_KEY) is None
+
+    @pytest.mark.asyncio
+    async def test_route_unknown_model_returns_404_when_other_model_registered(
+        self, client
+    ):
+        """Explicit model-only routing must not fall back to another registered model."""
+        headers = admin_headers()
+        await client.post("/register", json={"worker_addr": WORKER_1}, headers=headers)
+        await client.post(
+            "/register_model",
+            json={
+                "model": "registered-model",
+                "url": "http://ext-api",
+                "data_proxy_addrs": [WORKER_1],
+            },
+            headers=headers,
+        )
+
+        resp = await client.post(
+            "/route",
+            json={"model": "unknown-model"},
+            headers=headers,
+        )
+        assert resp.status_code == 404
+        assert resp.json()["detail"] == "Model 'unknown-model' not found"
+
+    @pytest.mark.asyncio
+    async def test_route_start_session_without_model_uses_default_registered_model(
+        self, client
+    ):
+        """Unbound /rl/start_session routing (no model, no api_key) still balances across default model workers."""
+        headers = admin_headers()
+        for worker_addr in (WORKER_1, WORKER_2):
+            await client.post(
+                "/register", json={"worker_addr": worker_addr}, headers=headers
+            )
+        await client.post(
+            "/register_model",
+            json={"model": "default-model", "data_proxy_addrs": [WORKER_1, WORKER_2]},
+            headers=headers,
+        )
+
+        routed = []
+        for _ in range(2):
+            resp = await client.post(
+                "/route",
+                json={"path": "/rl/start_session"},
+                headers=headers,
+            )
+            assert resp.status_code == 200
+            routed.append(resp.json()["worker_addr"])
+        assert routed == [WORKER_1, WORKER_2]
+
+    @pytest.mark.asyncio
+    async def test_route_admin_key_with_unregistered_model_falls_back_to_default_model(
+        self, client
+    ):
+        """HITL admin-key routing preserves fallback when request model is not registered."""
+        headers = admin_headers()
+        await client.post("/register", json={"worker_addr": WORKER_1}, headers=headers)
+        await client.post(
+            "/register_model",
+            json={"model": "registered-model", "data_proxy_addrs": [WORKER_1]},
+            headers=headers,
+        )
+
+        resp = await client.post(
+            "/route",
+            json={
+                "api_key": ADMIN_KEY,
+                "model": "unregistered-model",
+                "path": "/chat/completions",
+            },
+            headers=headers,
+        )
+        assert resp.status_code == 200
+        assert resp.json()["worker_addr"] == WORKER_1
+
     # ----- /route — missing both api_key and session_id -----
 
     @pytest.mark.asyncio

@@ -426,57 +426,50 @@ def create_app(config: RouterConfig) -> FastAPI:
                 )
             )
 
-        # Step A: resolve model → candidate worker addrs
-        model_addrs: list[str] | None = None
-        if body.model is not None:
-            info = await model_registry.get(body.model)
-            if info is not None:
-                model_addrs = info.data_proxy_addrs
-        if model_addrs is None:
-            first = await model_registry.first()
-            if first is not None:
-                model_addrs = first.data_proxy_addrs
-
-        # Step B: session_id lookup
+        # Step 1: session_id lookup (exact match only; never fall back to model routing)
         if body.session_id is not None:
             worker = await session_registry.lookup_by_id(body.session_id)
             if worker is not None:
                 return RouteResponse(worker_addr=worker)
-            if model_addrs is None:
-                raise HTTPException(status_code=404, detail="Session not found")
+            raise HTTPException(status_code=404, detail="Session not found")
 
-        # Step C: model-only routing (no api_key/session_id)
-        if body.api_key is None and model_addrs is not None:
-            worker_addr = await _pick_new_worker_addr(model_addrs)
-            info = (
-                await model_registry.get(body.model)
-                if body.model
-                else await model_registry.first()
-            )
+        # Step 2: model-only / unbound routing (no api_key or session_id)
+        if body.api_key is None:
+            if body.model is not None:
+                info = await model_registry.get(body.model)
+                if info is None:
+                    raise HTTPException(
+                        status_code=404, detail=f"Model '{body.model}' not found"
+                    )
+            else:
+                info = await model_registry.first()
+                if info is None:
+                    raise HTTPException(
+                        status_code=422,
+                        detail="Either 'api_key' or 'session_id' must be provided",
+                    )
+            worker_addr = await _pick_new_worker_addr(info.data_proxy_addrs)
             return RouteResponse(
                 worker_addr=worker_addr,
-                url=info.url if info else None,
-                api_key=info.api_key if info else None,
+                url=info.url,
+                api_key=info.api_key,
             )
 
-        if body.api_key is None and body.model is not None and model_addrs is None:
-            raise HTTPException(
-                status_code=404, detail=f"Model '{body.model}' not found"
-            )
-
-        if body.api_key is None:
-            raise HTTPException(
-                status_code=422,
-                detail="Either 'api_key' or 'session_id' must be provided",
-            )
-
-        # Step C: Session key → pinned worker
+        # Step 3: Session key → pinned worker
         pinned = await session_registry.lookup_by_key(body.api_key)
         if pinned is not None:
             return RouteResponse(worker_addr=pinned)
 
-        # Step D: Admin key → pick from model addrs
+        # Step 4: Admin key (HITL) → pick from requested model or default model pool
         if hmac.compare_digest(body.api_key, config.admin_api_key):
+            model_info = (
+                await model_registry.get(body.model) if body.model is not None else None
+            )
+            if model_info is None:
+                model_info = await model_registry.first()
+            model_addrs = (
+                model_info.data_proxy_addrs if model_info is not None else None
+            )
             worker_addr = await _pick_new_worker_addr(model_addrs)
             await session_registry.register_session(
                 body.api_key,
@@ -485,7 +478,7 @@ def create_app(config: RouterConfig) -> FastAPI:
             )
             return RouteResponse(worker_addr=worker_addr)
 
-        # Step E: Unknown key
+        # Step 5: Unknown key
         raise HTTPException(status_code=404, detail="Unknown API key")
 
     # =========================================================================
