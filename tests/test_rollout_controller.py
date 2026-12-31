@@ -293,8 +293,45 @@ class TestRolloutControllerInitialization:
             call for call in scheduler.engine_calls if call[1] == "launch_server"
         ]
         assert len(launch_calls) == 2
+        base_gpu_ids = []
         for _, _, _, kwargs in launch_calls:
-            assert kwargs["server_args"]["nccl_port"] == 8001
+            server_args = kwargs["server_args"]
+            assert server_args["nccl_port"] == 8001
+            assert server_args["_awex_gpus_per_server"] == 1
+            base_gpu_ids.append(server_args["base_gpu_id"])
+        assert base_gpu_ids == [0, 1]
+
+        controller.destroy()
+
+    def test_awex_separated_tp_servers_get_distinct_transfer_rank_bases(self):
+        config = create_test_config(backend="sglang:d4t2p1")
+        scheduler = MockScheduler()
+        scheduler.n_gpus_per_node = 8
+        controller = RolloutController(
+            inf_engine=MockInferenceEngine,
+            config=config,
+            scheduler=scheduler,
+        )
+
+        controller.initialize(
+            role="rollout",
+            server_args={"awex_colocate_mode": True, "base_gpu_id": 0},
+        )
+
+        launch_calls = [
+            call for call in scheduler.engine_calls if call[1] == "launch_server"
+        ]
+        assert len(launch_calls) == 4
+        assert [call[3]["server_args"]["base_gpu_id"] for call in launch_calls] == [
+            0,
+            2,
+            4,
+            6,
+        ]
+        assert all(
+            call[3]["server_args"]["_awex_gpus_per_server"] == 2
+            for call in launch_calls
+        )
 
         controller.destroy()
 
