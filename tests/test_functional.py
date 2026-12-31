@@ -1237,3 +1237,25 @@ class TestSAPOLossFn:
         expected_loss = -(gate * advantages[:, :2]).sum() / 2
 
         assert torch.allclose(loss, expected_loss, atol=1e-5)
+
+
+def test_ppo_critic_loss_fn_empty_loss_mask_zero_without_nan() -> None:
+    from areal.utils.functional import ppo_critic_loss_fn
+
+    value = torch.tensor([1.0, 2.0], dtype=torch.float32, requires_grad=True)
+    old_value = torch.zeros(2, dtype=torch.float32)
+    target_value = torch.ones(2, dtype=torch.float32)
+    loss_mask = torch.zeros(2, dtype=torch.bool)
+
+    loss, _ = ppo_critic_loss_fn(
+        value=value,
+        old_value=old_value,
+        target_value=target_value,
+        value_eps_clip=0.2,
+        loss_mask=loss_mask,
+    )
+    assert torch.isfinite(loss)
+    torch.testing.assert_close(loss, torch.tensor(0.0))
+    loss.backward()
+    assert value.grad is not None
+    torch.testing.assert_close(value.grad, torch.zeros_like(value))
