@@ -30,6 +30,7 @@ from areal.api.io_struct import (
     detect_image_mime,
     get_versioned_lora_name,
 )
+from areal.engine.sglang_remote import _resolve_colocated_base_gpu_id
 from areal.infra import RemoteInfEngine, RolloutController, WorkflowExecutor
 from areal.infra.platforms import current_platform
 from areal.infra.utils.launcher import TRITON_CACHE_PATH
@@ -307,14 +308,55 @@ class VLLMBackend:
             endpoint = "/wake_up"
         return HttpRequest(endpoint=endpoint, payload={}, method="POST")
 
+    def _consume_colocation_placement(
+        self, server_args: dict[str, Any], env: dict[str, str]
+    ) -> dict[str, Any]:
+        """Turn the controller's colocation placement into vLLM's device mask.
+
+        The rollout controller adds ``base_gpu_id``, ``nccl_port`` and
+        ``_awex_gpus_per_server`` for colocated servers. vLLM has no flags for
+        them and exits 2 with ``unrecognized arguments``, so they are consumed
+        here: the base GPU is resolved exactly as for SGLang and applied through
+        the device-visibility variable, and ``nccl_port`` becomes ``VLLM_PORT``.
+        """
+        args = dict(server_args)
+        gpus_per_server = args.pop("_awex_gpus_per_server", None)
+        base_gpu_id = args.pop("base_gpu_id", None)
+        nccl_port = args.pop("nccl_port", None)
+        if nccl_port is not None and not env.get("VLLM_PORT"):
+            # The per-replica reserved port; vLLM otherwise probes a random
+            # port and races the other replicas starting on the node.
+            env["VLLM_PORT"] = str(nccl_port)
+        if gpus_per_server is None:
+            return args
+        width = int(gpus_per_server)
+        start, _ = _resolve_colocated_base_gpu_id(env, width, int(base_gpu_id or 0))
+        visible_var = current_platform.device_control_env_var
+        visible = env.get(visible_var, "")
+        visible_ids = [part.strip() for part in visible.split(",") if part.strip()]
+        if not visible_ids:
+            visible_ids = [str(i) for i in range(start + width)]
+        if start + width > len(visible_ids):
+            raise ValueError(
+                f"A vLLM server needs devices {start}..{start + width - 1} but "
+                f"this process sees {visible_var}={visible!r}."
+            )
+        env[visible_var] = ",".join(visible_ids[start : start + width])
+        return args
+
     def launch_server(self, server_args: dict[str, Any]) -> subprocess.Popen:
         """Launch vLLM server subprocess."""
         if current_platform.device_type == "xpu":
             # XPU workers see every device of the node, so vLLM needs a worker
             # that starts at the device the scheduler assigned.
             server_args = {"worker_cls": _XPU_WORKER_CLS, **server_args}
-        cmd = vLLMConfig.build_cmd_from_args(server_args)
         _env = self.build_server_env(os.environ)
+        server_args = self._consume_colocation_placement(server_args, _env)
+        if server_args.get("enable_sleep_mode"):
+            # Colocation offloads the server through /sleep and /wake_up, which
+            # vLLM only registers with its development endpoints enabled.
+            _env.setdefault("VLLM_SERVER_DEV_MODE", "1")
+        cmd = vLLMConfig.build_cmd_from_args(server_args)
 
         logger.info(f"Launching vLLM server with command: {' '.join(cmd)}")
         return subprocess.Popen(
