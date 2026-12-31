@@ -6,7 +6,7 @@ import os
 import socket
 import time
 from contextlib import asynccontextmanager
-from typing import Any
+from typing import Any, Literal
 
 import aiohttp  # pyright: ignore[reportMissingImports]
 from fastapi import FastAPI, Request  # pyright: ignore[reportMissingImports]
@@ -27,6 +27,8 @@ from areal.v2.weight_update.gateway.pair_registry import PairRegistry
 
 logger = logging.getLogger("WeightUpdateGateway")
 
+_LORA_ROUTE_PREFIX = {"sglang": "", "vllm": "/v1"}
+
 
 class ConnectRequest(BaseModel):
     pair_name: str
@@ -39,6 +41,7 @@ class ConnectRequest(BaseModel):
     use_lora: bool = False
     lora_name: str = ""
     lora_keep_versions: int = 0
+    inference_backend: Literal["sglang", "vllm"] = "sglang"
     colocate: bool = False
 
 
@@ -268,15 +271,17 @@ def create_app(config: WeightUpdateConfig | None = None) -> FastAPI:
                 use_lora=body.use_lora,
                 lora_name=body.lora_name,
                 lora_keep_versions=body.lora_keep_versions,
+                inference_backend=body.inference_backend,
             )
             registry.register(pair_info)
             logger.info(
                 "Connected disk pair '%s' (save_path=%s, use_lora=%s, "
-                "lora_keep_versions=%d)",
+                "lora_keep_versions=%d, inference_backend=%s)",
                 pair_name,
                 body.save_path,
                 body.use_lora,
                 body.lora_keep_versions,
+                body.inference_backend,
             )
             return ConnectResponse(pair_name=pair_name)
 
@@ -687,12 +692,14 @@ def create_app(config: WeightUpdateConfig | None = None) -> FastAPI:
         )
 
         if pair_info.use_lora:
+            route_prefix = _LORA_ROUTE_PREFIX[pair_info.inference_backend]
             lora_name = get_versioned_lora_name(pair_info.lora_name, version)
+            # Check only the status: vLLM reports success in plain text, not JSON.
             await asyncio.gather(
                 *[
-                    _post_json(
+                    _post(
                         session,
-                        f"{url}/load_lora_adapter",
+                        f"{url}{route_prefix}/load_lora_adapter",
                         timeout_s,
                         json_data={
                             "lora_name": lora_name,
@@ -714,9 +721,9 @@ def create_app(config: WeightUpdateConfig | None = None) -> FastAPI:
 
                 async def _unload(url: str) -> None:
                     try:
-                        await _post_json(
+                        await _post(
                             session,
-                            f"{url}/unload_lora_adapter",
+                            f"{url}{route_prefix}/unload_lora_adapter",
                             timeout_s,
                             json_data={"lora_name": stale_name},
                         )
