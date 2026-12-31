@@ -232,10 +232,34 @@ def _gather_vision_embeddings(
     return GatherVisionEmbeddings.apply(local_embeddings, dp_group, all_counts)
 
 
+def _get_vision_output_dtype(
+    model: torch.nn.Module, hidden_states: torch.Tensor
+) -> torch.dtype:
+    """Return the dtype the vision encoder produces for its outputs.
+
+    Empty SP ranks allocate placeholder tensors from this dtype — not the raw
+    pixel_values dtype — so all_gather / all_reduce collectives see identical
+    dtypes and byte sizes on every rank.
+    """
+    # Under torch.autocast the encoder returns low-precision outputs even
+    # when pixel_values arrive as float32.
+    device_type = hidden_states.device.type
+    if torch.is_autocast_enabled(device_type):
+        return torch.get_autocast_dtype(device_type)
+
+    # Vision modules carry the compute dtype as a `.dtype` property
+    # (HF PreTrainedModel) or on their parameters (bf16/fp16 weights).
+    model_dtype = getattr(model, "dtype", None)
+    if model_dtype is None:
+        for param in model.parameters():
+            model_dtype = param.dtype
+            break
+    return model_dtype if model_dtype is not None else hidden_states.dtype
+
+
 def _unpack_deepstack(
     model,
     local_embeddings: torch.Tensor | tuple,
-    hidden_states: torch.Tensor,
 ) -> tuple[torch.Tensor, list[torch.Tensor]] | None:
     """Unpack Qwen3-VL deepstack from forward output, or return None."""
     if not hasattr(model, "deepstack_merger_list"):
@@ -244,12 +268,14 @@ def _unpack_deepstack(
     if isinstance(local_embeddings, tuple):
         return local_embeddings[0], local_embeddings[1]
 
-    # Empty rank: create matching empty deepstack tensors
+    # Empty rank: create matching empty deepstack tensors. Inherit the
+    # embeddings placeholder's dtype so gathered deepstack tensors match the
+    # encoder output dtype on every SP rank.
     num_deepstack = len(model.deepstack_merger_list)
     h = local_embeddings.shape[1]
     deepstack = [
         torch.empty(
-            (0, h), dtype=hidden_states.dtype, device=hidden_states.device
+            (0, h), dtype=local_embeddings.dtype, device=local_embeddings.device
         ).requires_grad_()
         for _ in range(num_deepstack)
     ]
@@ -331,16 +357,19 @@ def create_dp_vision_forward(original_forward):
                     f"Model type: {type(self).__name__}"
                 )
 
+            # Match the encoder's output dtype (autocast / model dtype), not
+            # pixel_values.dtype: the all_gather below must see the same
+            # dtype and byte size on every SP rank.
             local_embeddings = torch.empty(
                 (0, hidden_size),
-                dtype=hidden_states.dtype,
+                dtype=_get_vision_output_dtype(self, hidden_states),
                 device=hidden_states.device,
             )
             # Empty rank must participate in autograd for backward all_reduce
             local_embeddings.requires_grad_()
 
         # Step 4: Unpack deepstack if present (Qwen3-VL returns (embeddings, list[Tensor]))
-        local_deepstack = _unpack_deepstack(self, local_embeddings, hidden_states)
+        local_deepstack = _unpack_deepstack(self, local_embeddings)
         if local_deepstack is not None:
             local_embeddings = local_deepstack[0]
 
