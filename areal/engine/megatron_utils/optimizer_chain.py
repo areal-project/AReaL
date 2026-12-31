@@ -122,6 +122,8 @@ def checkpoint_awex_residency(
         leased_tags.append("optimizer")
     if leased_tags:
         adapter.resume_memory(tags=leased_tags)
-    yield
-    if leased_tags:
-        adapter.release_memory(tags=leased_tags)
+    try:
+        yield
+    finally:
+        if leased_tags:
+            adapter.release_memory(tags=leased_tags)

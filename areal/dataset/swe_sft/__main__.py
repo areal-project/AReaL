@@ -5,6 +5,8 @@
 import json
 import os
 
+from areal.dataset.tokenization import patch_chat_template_for_training
+
 from .pipeline import (
     _load_full_trajectories,
     _load_presplit_pairs,
@@ -15,7 +17,6 @@ from .pipeline import (
 from .tokenization import (
     DATASET_NUM_PROC,
     _dump_samples,
-    _patch_chat_template_for_training,
 )
 
 
@@ -220,7 +221,7 @@ def main():
         sys.exit(0)
 
     tok = AutoTokenizer.from_pretrained(args.tokenizer, trust_remote_code=True)
-    _patch_chat_template_for_training(tok)
+    patch_chat_template_for_training(tok)
     if args.dump_n is not None:
         dump_n = args.dump_n
     elif args.dump_samples:

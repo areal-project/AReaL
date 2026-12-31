@@ -53,6 +53,87 @@ def _wait_for_file(path):
     raise AssertionError("worker did not publish its PID")
 
 
+@pytest.mark.parametrize("stopping", [False, True])
+def test_supervisor_reaps_worker_tree_when_launcher_is_killed(tmp_path, stopping):
+    pid_file = tmp_path / "pids.json"
+    worker = "import os; os.environ['WORKER_PID'] = str(os.getpid());\n" + WORKER
+    launcher = """
+import os, subprocess, sys, time
+owner_read, owner_write = os.pipe()
+command = [sys.executable, sys.argv[1], "--owner-fd", str(owner_read), "--",
+           sys.executable, "-c", sys.argv[2], sys.argv[3], "wait"]
+supervisor = subprocess.Popen(command, pass_fds=(owner_read,))
+os.close(owner_read)
+print(supervisor.pid, flush=True)
+time.sleep(30)
+"""
+    process = subprocess.Popen(
+        [sys.executable, "-c", launcher, str(SUPERVISOR), worker, str(pid_file)],
+        stdout=subprocess.PIPE,
+        text=True,
+    )
+    pids = {}
+    supervisor = None
+    try:
+        pids = _wait_for_file(pid_file)
+        supervisor = psutil.Process(int(process.stdout.readline()))
+        assert process.poll() is None
+        if stopping:
+            supervisor.terminate()
+            time.sleep(1.2)
+            # A live launcher still gets the normal graceful timeout.
+            assert psutil.pid_exists(pids["orphan"])
+        process.kill()
+        assert process.wait(timeout=5) == -signal.SIGKILL
+        deadline = time.monotonic() + 4
+        while time.monotonic() < deadline and any(
+            psutil.pid_exists(pid) for pid in pids.values()
+        ):
+            time.sleep(0.02)
+        assert not psutil.pid_exists(pids["orphan"])
+        assert not psutil.pid_exists(pids["worker"])
+    finally:
+        if process.poll() is None:
+            process.kill()
+        process.wait(timeout=5)
+        if supervisor is not None:
+            try:
+                supervisor.terminate()
+            except psutil.NoSuchProcess:
+                pass
+        for pid in pids.values():
+            try:
+                psutil.Process(pid).kill()
+            except psutil.NoSuchProcess:
+                pass
+
+
+def test_supervisor_skips_launch_when_owner_pipe_is_already_closed(tmp_path):
+    owner_read, owner_write = os.pipe()
+    os.close(owner_write)
+    marker = tmp_path / "started"
+    try:
+        result = subprocess.run(
+            [
+                sys.executable,
+                str(SUPERVISOR),
+                "--owner-fd",
+                str(owner_read),
+                "--",
+                sys.executable,
+                "-c",
+                "import pathlib, sys; pathlib.Path(sys.argv[1]).touch()",
+                str(marker),
+            ],
+            pass_fds=(owner_read,),
+            timeout=5,
+        )
+    finally:
+        os.close(owner_read)
+    assert result.returncode == 128 + signal.SIGTERM
+    assert not marker.exists()
+
+
 @pytest.mark.parametrize("shutdown", ["exit", "worker_kill", "term", "int", "hup"])
 def test_supervisor_cleans_daemonized_descendants_and_preserves_status(
     tmp_path, shutdown

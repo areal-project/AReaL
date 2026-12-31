@@ -3,190 +3,68 @@ package: peft
 github: huggingface/peft
 branch_template: v${VERSION}
 upstream_paths:
-  - src/peft/peft_model.py
-  - src/peft/tuners/lora/config.py
-  - src/peft/utils/peft_types.py
+  - peft/peft_model.py
+  - peft/tuners/lora/config.py
+  - peft/utils/peft_types.py
+  - peft/mapping_func.py
+  - peft/utils/save_and_load.py
 ---
+
+# PEFT compatibility checklist
 
 ## Affected Files
 
-### Primary (engine layer — most likely to break)
-
-| File                          | Imports / Usage                            |
-| ----------------------------- | ------------------------------------------ |
-| `areal/engine/fsdp_engine.py` | `LoraConfig`, `TaskType`, `get_peft_model` |
-
-### Secondary (model / infra layer)
-
-| File                                             | Imports / Usage                                                                                                                                                     |
-| ------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `areal/engine/megatron_engine.py`                | indirect — consumes PEFT config dict schema (`r`, `lora_alpha`, `target_modules`, `bias`) via `megatron.bridge.peft.lora`; stores in `WeightUpdateMeta.peft_config` |
-| `areal/engine/megatron_utils/megatron_lora.py`   | no direct import — generates `adapter_config.json` in PEFT format; parses PEFT weight key format (`base_model.model.layers.N.self_attn.q_proj.lora_A.weight`)       |
-| `areal/engine/vllm_ext/vllm_worker_extension.py` | indirect — uses `vllm.lora.peft_helper.PEFTHelper`, not direct peft import                                                                                          |
-| `areal/engine/vllm_remote.py`                    | builds HTTP payloads containing `peft_config` dict for distributed LoRA updates                                                                                     |
-| `areal/api/cli_args.py`                          | config fields only: `use_lora`, `lora_rank`, `lora_alpha`, `target_modules`, `peft_type`                                                                            |
-| `areal/api/io_struct.py`                         | `WeightUpdateMeta.peft_config: dict` — schema `{"r": rank, "lora_alpha": alpha, "target_modules": [...], "bias": "none"}`                                           |
-
-### Tertiary (tests, config)
-
-| File                                               | Imports / Usage                                                                     |
-| -------------------------------------------------- | ----------------------------------------------------------------------------------- |
-| `tests/torchrun/run_fsdp_memory_efficient_lora.py` | integration test with `use_lora=True, lora_rank=8, lora_alpha=16, peft_type="lora"` |
-
-______________________________________________________________________
+Run `python .agents/skills/upgrade-deps/scripts/inspect_deps.py --imports peft`. Only
+direct imports appear there. Follow the disk JSON and distributed adapter contracts
+through training, transport and inference. Compare both backend locks and the Megatron
+Bridge wheel requirements.
 
 ## API Usage Catalog
 
-For each function/class below, verify the call signature against the upstream source at
-the target version. Focus on: **missing new required parameters**, **removed old
-parameters**, **renamed parameters**, **changed return types**, **changed method
-signatures on returned objects**, and **moved/renamed modules**.
+### 1. FSDP wrapping and disk export
 
-### 1. `peft.LoraConfig` and `peft.TaskType.CAUSAL_LM`
+In `areal/engine/fsdp_engine.py` check `_apply_peft_wrapper` against `LoraConfig`,
+`TaskType.CAUSAL_LM` and `get_peft_model`. Verify rank, alpha, `bias="none"`, the
+`"all-linear"` shorthand vs a module list, input gradients,
+`autocast_adapter_dtype=False` and trainable parameter reporting. Check adapter dtype
+before wrapping and during FSDP mixed precision. Full-model optimizer dtype tests alone
+do not cover LoRA with FP32 masters.
 
-**Source:** `src/peft/tuners/lora/config.py`, `src/peft/utils/peft_types.py`
+Follow HF save through trainable parameter gathering, adapter key normalization and
+`peft_config["default"].save_pretrained`. Verify that the saved adapter configuration
+and tensors reload on the intended base model. Check
+`tests/test_fsdp_memory_efficient_lora.py` for the loader and memory path.
 
-Called in `areal/engine/fsdp_engine.py` (`_apply_peft_wrapper`, lines 930–946):
+### 2. Megatron conversion and adapter JSON
 
-```python
-from peft import LoraConfig, TaskType, get_peft_model
+In `areal/engine/megatron_utils/megatron_lora.py` check QKV, gate/up and expert
+splitting, TP shard order, transposes, `lora_A` vs `lora_B` and the distinction between
+runtime `.default.weight` names and exported names. Check both native and patched
+`AutoBridge.save_hf_adapter` paths against [Megatron Bridge](megatron-bridge.md).
 
-peft_config = {
-    "task_type": TaskType.CAUSAL_LM,
-    "r": config.lora_rank,
-    "lora_alpha": config.lora_alpha,
-    "target_modules": target_modules,  # str "all-linear" or list[str]
-    "bias": "none",
-}
-if self.config.peft_type == "lora":
-    peft_config = LoraConfig(**peft_config)
-else:
-    raise NotImplementedError()
-```
+For the fallback verify `_build_adapter_config_dict` maps Bridge dim, alpha and dropout
+to PEFT fields. Check base model path, target modules inferred from keys, task and PEFT
+types, initialization and bias. Compare the emitted `adapter_config.json` with the
+target PEFT loader.
 
-**Check:** Verify `LoraConfig.__init__` still accepts `task_type`, `r`, `lora_alpha`,
-`target_modules`, and `bias` as keyword arguments with the same types. Check whether any
-new required parameters were added. Confirm `bias="none"` is still a valid string choice
-(not renamed or replaced with an enum). Confirm `target_modules` still accepts both a
-string (`"all-linear"`) and a `list[str]`. Verify `TaskType` is still an enum importable
-from `peft` and `TaskType.CAUSAL_LM` still exists. Verify the class is still importable
-directly from `peft` (not moved to `peft.tuners.lora` only).
+### 3. Serving and transfer
 
-______________________________________________________________________
-
-### 2. `peft.get_peft_model`
-
-**Source:** `src/peft/peft_model.py`
-
-Called in `areal/engine/fsdp_engine.py` (`_apply_peft_wrapper`, lines 948–953), after
-`model.enable_input_require_grads()` and before FSDP sharding:
-
-```python
-self.model.enable_input_require_grads()
-self.model = get_peft_model(
-    self.model,
-    peft_config,
-    autocast_adapter_dtype=False,
-)
-```
-
-**Check:** Confirm `get_peft_model` is still exported at the top-level `peft` namespace.
-Verify its signature is `get_peft_model(model, peft_config, ...)` with
-`autocast_adapter_dtype` still an accepted keyword argument (it was added in a mid-cycle
-release and could be renamed or removed). Confirm the return type is still a `PeftModel`
-wrapping the original model. Check whether the returned model's `.parameters()`,
-`.named_modules()`, and FSDP-compatibility hooks remain intact — the call site
-immediately passes the result into FSDP2 sharding.
-
-______________________________________________________________________
-
-### 3. PEFT weight key format and `adapter_config.json` schema (indirectly consumed)
-
-**Source:** `src/peft/tuners/lora/` (weight saving conventions)
-
-Parsed in `areal/engine/megatron_utils/megatron_lora.py`
-(`_infer_target_modules_from_adapter_weights`, lines 124–150):
-
-```python
-# Expected key pattern for LoRA weights:
-# "base_model.model.layers.0.self_attn.q_proj.lora_A.weight" -> q_proj
-# "base_model.model.layers.1.mlp.gate_proj.lora_B.weight"   -> gate_proj
-for key in weight_keys:
-    key = key.replace("base_model.model.", "")
-    if ".lora_A.weight" in key:
-        module_name = key.replace(".lora_A.weight", "").split(".")[-1]
-    elif ".lora_B.weight" in key:
-        module_name = key.replace(".lora_B.weight", "").split(".")[-1]
-```
-
-Also used in `_build_adapter_config_dict` (lines 153–178) to emit an
-`adapter_config.json`:
-
-```python
-{
-    "base_model_name_or_path": base_model_name_or_path,
-    "peft_type": "LORA",
-    "task_type": "CAUSAL_LM",
-    "inference_mode": False,
-    "r": peft_config.dim,
-    "lora_alpha": peft_config.alpha,
-    "lora_dropout": peft_config.dropout,
-    "target_modules": target_modules,
-    "bias": "none",
-    "fan_in_fan_out": False,
-    "modules_to_save": None,
-    "init_lora_weights": True,
-    "layers_to_transform": None,
-    "layers_pattern": None,
-}
-```
-
-**Check:** Confirm the saved weight key format (`base_model.model.<...>.lora_A.weight` /
-`lora_B.weight`) hasn't changed. Check whether new LoRA variants (e.g.,
-`lora_magnitude_vector` for DoRA) added extra keys that the parser doesn't handle.
-Verify all `adapter_config.json` fields (`peft_type`, `task_type`, `r`, `lora_alpha`,
-`lora_dropout`, `target_modules`, `bias`, `fan_in_fan_out`, etc.) still match what
-PEFT's `LoraConfig.from_pretrained()` expects when loading. This schema is also used for
-vLLM LoRA hot-swap via `WeightUpdateMeta.peft_config`.
-
-______________________________________________________________________
-
-### 4. `WeightUpdateMeta.peft_config` dict schema (cross-engine contract)
-
-**Source:** PEFT conventions (not a direct import, but a schema contract)
-
-Populated in `areal/engine/megatron_engine.py` (lines 1196–1203) and
-`areal/engine/fsdp_engine.py` (lines 1148–1153):
-
-```python
-meta.peft_config = {
-    "r": self.config.lora_rank,
-    "lora_alpha": self.config.lora_alpha,
-    "target_modules": target_modules,  # list[str] or str
-    "bias": "none",
-}
-```
-
-Consumed in `areal/engine/vllm_remote.py` (lines 169–172):
-
-```python
-"lora_target_modules": meta.peft_config["target_modules"],
-"lora_rank": meta.peft_config["r"],
-"lora_alpha": meta.peft_config["lora_alpha"],
-"lora_bias": meta.peft_config["bias"],
-```
-
-And in `areal/engine/vllm_ext/vllm_worker_extension.py` (lines 243–246) to reconstruct a
-`PEFTHelper` for vLLM's LoRA manager.
-
-**Check:** This dict is the **contract** between AReaL's training engines and inference
-backends. If PEFT changes its config field names (`r` → `rank`, `lora_alpha` → `alpha`,
-etc.), all three sites must be updated in sync. Verify that vLLM's
-`PEFTHelper.from_dict` still accepts the same key names as what PEFT's `LoraConfig`
-uses.
-
-______________________________________________________________________
+- Inspect `WeightUpdateMeta` and `get_versioned_lora_name` in `areal/api/io_struct.py`.
+  The vLLM XCCL path consumes `r`, `lora_alpha`, `target_modules` and `bias` from the
+  PEFT dictionary, with name, ID and base model sent separately. This mapping is smaller
+  than the disk JSON.
+- Check `areal/engine/vllm_remote.py` and
+  `areal/engine/vllm_ext/vllm_worker_extension.py` for PP group completion, normalized
+  names, reconstruction with `PEFTHelper` and activation. Check SGLang's disk load and
+  stale-adapter eviction in `areal/engine/sglang_remote.py` and
+  `tests/test_sglang_lora_unload.py`.
+- For V2 follow disk selection in `areal/trainer/rl_trainer.py` and versioned adapter
+  lifecycle in `areal/v2/weight_update/gateway/app.py`. Preserve the rejection of
+  unsupported AWEX LoRA updates.
 
 ## Version-Guarded Code
 
-No known version-guarded code exists in AReaL for `peft`.
+Check both manifest constraints independently. The fallback in
+`apply_megatron_bridge_lora_patch` probes a Bridge method, not the PEFT version.
+Validate both branches when Bridge changes and round-trip each affected producer with
+its actual inference consumer.

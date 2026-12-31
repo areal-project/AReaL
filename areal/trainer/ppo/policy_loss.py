@@ -50,7 +50,9 @@ def compute_policy_surrogate(
     advantages = input_data["advantages"]
     prox_logp_gt = input_data.get("prox_logp")  # Could be None if skipped
 
-    if ProxLogpMethod(prox_logp_method) == ProxLogpMethod.REUSE_TRAIN_LOGP:
+    # Ordinary PPO clips against the fixed logprobs prepared before the update.
+    method = ProxLogpMethod(prox_logp_method)
+    if use_decoupled_loss and method == ProxLogpMethod.REUSE_TRAIN_LOGP:
         prox_logp_gt = logprobs.detach()
 
     # Resolve proximal log-probabilities based on method

@@ -1140,6 +1140,7 @@ class GatewayTrainController:
                 use_lora=meta.use_lora,
                 lora_name=meta.lora_name,
                 lora_keep_versions=meta.lora_keep_versions,
+                inference_backend=rollout.rollout_alloc.backend,
             )
         self._weight_update_ctrl = ctrl
         logger.info(

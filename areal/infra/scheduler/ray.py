@@ -58,6 +58,7 @@ from areal.infra.utils.launcher import (
     get_thread_env_vars,
 )
 from areal.infra.utils.proc import kill_process_tree, run_with_streaming_logs
+from areal.infra.utils.process_supervisor import DEFAULT_SHUTDOWN_TIMEOUT, KILL_TIMEOUT
 from areal.infra.utils.ray import (
     create_resource_spec,
     initialize_ray,
@@ -73,6 +74,9 @@ from areal.utils.network import (
 from areal.utils.offload import get_tms_env_vars
 
 logger = logging.getLogger("RayScheduler")
+
+# A graceful stop must give the subreaper time to terminate and reap workers.
+_WORKER_SHUTDOWN_TIMEOUT = DEFAULT_SHUTDOWN_TIMEOUT + KILL_TIMEOUT + 1
 
 DEVICE_CONTROL_ENV_VARS = {
     "GPU": "CUDA_VISIBLE_DEVICES",
@@ -99,6 +103,7 @@ class RayBackendWorkerProcessManager:
         env_vars: dict[str, str],
         visible_devices: list[str],
         host: str,
+        owner_fd: int | None,
     ):
         self.role = role
         self.log_file = log_file
@@ -107,6 +112,7 @@ class RayBackendWorkerProcessManager:
         self.env_vars = env_vars
         self.visible_devices = visible_devices
         self.host = host
+        self.owner_fd = owner_fd
         self.backend_worker_processes: dict[tuple[tuple[str, str], str, int], Any] = {}
 
     def start_backend_worker(
@@ -137,7 +143,9 @@ class RayBackendWorkerProcessManager:
         process_key = (group_key, backend, node_rank)
         old_process = self.backend_worker_processes.pop(process_key, None)
         if old_process is not None and old_process.poll() is None:
-            kill_process_tree(old_process.pid, timeout=5, graceful=True)
+            kill_process_tree(
+                old_process.pid, timeout=_WORKER_SHUTDOWN_TIMEOUT, graceful=True
+            )
 
         if self.visible_devices:
             env[self.device_control_env_var] = ",".join(self.visible_devices)
@@ -147,6 +155,7 @@ class RayBackendWorkerProcessManager:
             self.merged_log,
             self.role,
             env=env,
+            owner_fd=self.owner_fd,
         )
         time.sleep(0.1)
         if process.poll() is not None:
@@ -189,8 +198,20 @@ class RayWorkerProcessLauncher:
         self.host = gethostip()
         self.worker_processes: dict[str, Any] = {}
         self._guard_status_files = {}
+        self._owner_pipe_reader = None
+        self._owner_pipe_writer = None
+        if sys.platform == "linux":
+            # Only the launcher keeps the non-inheritable write end. All
+            # supervisors see EOF when the launcher exits, even on SIGKILL.
+            read_fd, write_fd = os.pipe()
+            self._owner_pipe_reader = os.fdopen(read_fd, "rb")
+            self._owner_pipe_writer = os.fdopen(write_fd, "wb")
         self.visible_devices = self._get_visible_devices()
         self.backend_process_manager: RayBackendWorkerProcessManager | None = None
+
+    @property
+    def _owner_fd(self) -> int | None:
+        return self._owner_pipe_reader.fileno() if self._owner_pipe_reader else None
 
     def _get_visible_devices(self) -> list[str]:
         devices = []
@@ -307,6 +328,7 @@ class RayWorkerProcessLauncher:
                     worker["role"],
                     env=worker["env"],
                     status_fd=status_fd,
+                    owner_fd=self._owner_fd,
                 )
                 started.append(worker)
 
@@ -334,7 +356,9 @@ class RayWorkerProcessLauncher:
                 process = worker.get("process")
                 if process is not None and process.poll() is None:
                     try:
-                        kill_process_tree(process.pid, timeout=5, graceful=True)
+                        kill_process_tree(
+                            process.pid, timeout=_WORKER_SHUTDOWN_TIMEOUT, graceful=True
+                        )
                     except Exception:
                         logger.warning(
                             "Failed to stop partially started Ray worker",
@@ -381,6 +405,7 @@ class RayWorkerProcessLauncher:
                 self.env_vars,
                 self.visible_devices,
                 self.host,
+                self._owner_fd,
             )
         return self.backend_process_manager.start_backend_worker(
             group_key, backend, server_args
@@ -391,7 +416,10 @@ class RayWorkerProcessLauncher:
             try:
                 if process.poll() is None:
                     await asyncio.to_thread(
-                        kill_process_tree, process.pid, timeout=5, graceful=True
+                        kill_process_tree,
+                        process.pid,
+                        timeout=_WORKER_SHUTDOWN_TIMEOUT,
+                        graceful=True,
                     )
             except Exception:
                 logger.warning("Failed to stop Ray-managed %s", name, exc_info=True)

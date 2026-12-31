@@ -6,7 +6,8 @@ import math
 import os
 import re
 import warnings
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
+from copy import copy
 from dataclasses import MISSING as dataclass_missing
 from dataclasses import asdict, dataclass, field, fields
 from enum import Enum
@@ -31,6 +32,9 @@ from areal.utils.constants import (
     PROX_LOGP_METHOD_RECOMPUTE,
     PROX_LOGP_METHODS_ALL,
 )
+from areal.utils.environ import weftmoe_enabled
+from areal.utils.generation_context import GenerationLimits as _GenerationLimits
+from areal.utils.generation_context import resolve_generation_limits
 from areal.utils.seqpack import PACKING_ALGORITHMS
 
 if TYPE_CHECKING:
@@ -486,11 +490,36 @@ class OptimizerConfig:
     hysteresis: int = field(
         default=2, metadata={"help": "Hysteresis (scaling factor) for loss scaling"}
     )
+    lr_scale: float = field(
+        default=1.0,
+        metadata={
+            "help": "Megatron learning rate multiplier for matching parameters. Resume optimizer state with the same multiplier and parameter groups, or load weights only."
+        },
+    )
+    lr_scale_patterns: list[str] = field(
+        default_factory=list,
+        metadata={
+            "help": "Globs match full Megatron parameter names, including wrapper prefixes and PP/VPP/EP-local indices. Use *visual.* to match wrapped layers. Empty uses the default schedule."
+        },
+    )
     gradient_clipping: float = field(
         default=1.0, metadata={"help": "Gradient clipping threshold"}
     )
 
     def __post_init__(self) -> None:
+        if isinstance(self.lr_scale, bool) or not 0 <= self.lr_scale < math.inf:
+            raise ValueError("lr_scale must be finite and nonnegative")
+        if self.lr_scale != 1.0 and not self.lr_scale_patterns:
+            raise ValueError("lr_scale requires lr_scale_patterns")
+        patterns = self.lr_scale_patterns
+        if (
+            isinstance(patterns, str)
+            or not isinstance(patterns, Sequence)
+            or any(not isinstance(p, str) or not p or p != p.strip() for p in patterns)
+        ):
+            raise ValueError(
+                "lr_scale_patterns must be a list of nonempty strings without surrounding whitespace"
+            )
         if (
             self.warmup_steps is not None
             and self.warmup_steps_proportion != self.DEFAULT_WARMUP_STEPS_PROPORTION
@@ -1061,6 +1090,18 @@ class MegatronEngineConfig:
     )
     use_checkpoint_opt_param_scheduler: bool = True
 
+    # Keep a string annotation: OmegaConf structured configs do not support Literal.
+    attention_backend: str | None = field(
+        default=None,
+        metadata={
+            "help": "Megatron attention backend for both SFT and RL training: "
+            "'auto', 'flash', 'fused', or 'unfused'. None preserves the model "
+            "bridge and deterministic-mode defaults. 'flash' disables cuDNN "
+            "fused attention without enabling deterministic mode. This does "
+            "not configure rollout attention or pin a FlashAttention version.",
+        },
+    )
+
     # Deterministic Option
     # NOTE: This option forces torch to use deterministic algorithms,
     # which makes sure that two forward passes with the same input
@@ -1202,6 +1243,13 @@ class MegatronEngineConfig:
         },
     )
 
+    disable_parameter_transpose_cache: bool = field(
+        default=False,
+        metadata={
+            "help": "Requantize mbridge TE weights per microbatch to reduce GPU memory."
+        },
+    )
+
     disable_grad_buffers_cpu_backup: bool = field(
         default=False,
         metadata={
@@ -1225,7 +1273,7 @@ class MegatronEngineConfig:
         metadata={
             "help": (
                 "Freeze the vision encoder before DDP/optimizer construction "
-                "(megatron-bridge only). Set freeze_vision_projection=True as well "
+                "(megatron-bridge or Ling VL mbridge). Set freeze_vision_projection=True as well "
                 "to freeze the complete visual feature path. None freezes "
                 "Qwen3-VL/Qwen3.5 vision by default and preserves other providers' "
                 "defaults. Set False explicitly to train the encoder."
@@ -1238,7 +1286,7 @@ class MegatronEngineConfig:
         metadata={
             "help": (
                 "Freeze the vision projector/merger, including deepstack mergers, "
-                "before DDP/optimizer construction (megatron-bridge only). "
+                "before DDP/optimizer construction (megatron-bridge or Ling VL mbridge). "
                 "None freezes Qwen3-VL/Qwen3.5 mergers by default and preserves "
                 "other providers' defaults. Set False explicitly to train them."
             )
@@ -1289,13 +1337,26 @@ class MegatronEngineConfig:
     )
 
     def __post_init__(self) -> None:
+        if self.attention_backend not in (None, "auto", "flash", "fused", "unfused"):
+            raise ValueError(
+                "megatron.attention_backend must be one of "
+                "None, 'auto', 'flash', 'fused', or 'unfused'"
+            )
+        if self.use_deterministic_algorithms and self.attention_backend not in (
+            None,
+            "flash",
+        ):
+            raise ValueError(
+                "megatron.use_deterministic_algorithms=True requires "
+                "attention_backend=None or 'flash'"
+            )
         if (
             self.freeze_vision_model is not None
             or self.freeze_vision_projection is not None
-        ) and self.bridge_type != "megatron-bridge":
+        ) and self.bridge_type not in ("megatron-bridge", "mbridge"):
             raise ValueError(
                 "freeze_vision_model and freeze_vision_projection require "
-                "bridge_type='megatron-bridge'; Qwen4-Exp with mcore-bridge "
+                "bridge_type='megatron-bridge' or Ling VL mbridge; Qwen4-Exp with mcore-bridge "
                 "already freezes its complete visual module by default"
             )
         if self.cpu_staged_offload.enabled and self.async_save:
@@ -1371,11 +1432,14 @@ class MegatronEngineConfig:
             raise ValueError(
                 "lm_head_loss_chunk_size does not support enable_mtp_training=True"
             )
-        if self.moe_enable_deepep and self.bridge_type == "megatron-bridge":
+        if (
+            self.bridge_type == "megatron-bridge"
+            and self.moe_enable_deepep
+            and self.moe_token_dispatcher_type != "flex"
+        ):
             raise ValueError(
                 "megatron.moe_enable_deepep=True is not supported for "
-                "bridge_type='megatron-bridge' because it forces "
-                "moe_token_dispatcher_type='alltoall' (DeepEP requires 'flex')."
+                "bridge_type='megatron-bridge' without moe_token_dispatcher_type='flex'."
             )
 
 
@@ -1726,6 +1790,11 @@ class TrainEngineConfig:
 
     def __post_init__(self):
         """Validate scheduling_spec length and config combinations."""
+        if self.optimizer is not None and self.optimizer.lr_scale != 1.0:
+            from areal.api.alloc_mode import ModelAllocation
+
+            if ModelAllocation.from_str(self.backend).backend != "megatron":
+                raise ValueError("optimizer.lr_scale requires a Megatron backend")
         if self.logprobs_chunk_size <= 0:
             raise ValueError(
                 f"logprobs_chunk_size must be positive, got {self.logprobs_chunk_size}"
@@ -1747,6 +1816,18 @@ class TrainEngineConfig:
             raise ValueError(
                 f"_version must be either 'v1' or 'v2', got '{self._version}'"
             )
+        # OmegaConf instantiates the schema before composing the actor settings.
+        if (self.backend != MISSING and weftmoe_enabled()) or any(
+            weftmoe_enabled(spec.env_vars) for spec in self.scheduling_spec
+        ):
+            if self._version != "v1" or self.weight_update_mode != "awex":
+                raise ValueError(
+                    "WeftMoE requires _version='v1' and weight_update_mode='awex'"
+                )
+            if self.enable_delta_weight_update:
+                raise ValueError("WeftMoE does not support enable_delta_weight_update")
+            if self.use_lora:
+                raise ValueError("WeftMoE does not support use_lora")
         if self.weight_update_mode == "awex" and not self.megatron.wrap_with_ddp:
             raise ValueError(
                 "weight_update_mode='awex' requires megatron.wrap_with_ddp=true "
@@ -2036,7 +2117,7 @@ class LossTermConfig:
     implementation: str = field(
         default="policy",
         metadata={
-            "help": "Built-in key (policy, entropy, mopd) or trusted dotted callable path."
+            "help": "Built-in key (policy, entropy, mopd, reference_kl) or trusted dotted callable path."
         },
     )
     enabled: bool = field(
@@ -2075,6 +2156,19 @@ class LossTermConfig:
         },
     )
 
+    @property
+    def is_active_reference_kl(self) -> bool:
+        """Plan reference scoring without importing user plugins."""
+        return (
+            self.enabled
+            and self.coefficient > 0
+            and self.implementation
+            in (
+                "reference_kl",
+                "areal.trainer.ppo.loss_functions.reference_kl_loss",
+            )
+        )
+
     def __post_init__(self) -> None:
         if not isinstance(self.implementation, str) or not self.implementation.strip():
             raise ValueError("loss implementation must be a nonempty string")
@@ -2109,6 +2203,25 @@ class LossTermConfig:
             raise ValueError("loss kwargs must be JSON-serializable") from exc
 
 
+def validate_kl_loss_options(kl_loss_type: str, kl_loss_clip: float | None) -> None:
+    """Validate the estimator and cap shared by both explicit reference KL paths."""
+    if kl_loss_type not in ("low_var_kl", "k3", "k2", "mse"):
+        raise ValueError(
+            f"Unsupported kl_loss_type: {kl_loss_type!r}. "
+            "Expected one of 'low_var_kl', 'k3', 'k2', 'mse'."
+        )
+    if kl_loss_clip is not None and (
+        isinstance(kl_loss_clip, bool)
+        or not isinstance(kl_loss_clip, int | float)
+        or not math.isfinite(kl_loss_clip)
+        or kl_loss_clip <= 0
+    ):
+        raise ValueError(
+            "kl_loss_clip must be None or a finite positive number, "
+            f"got {kl_loss_clip!r}."
+        )
+
+
 @dataclass
 class PPOActorConfig(TrainEngineConfig):
     """Configuration for PPO actor model, a subclass of a TrainEngine."""
@@ -2123,7 +2236,7 @@ class PPOActorConfig(TrainEngineConfig):
     losses: dict[str, LossTermConfig] = field(
         default_factory=dict,
         metadata={
-            "help": "Named token losses with independent support and reduction. Empty preserves the existing objective; a nonempty mapping replaces it."
+            "help": "Named losses with independent masks, reductions, and coefficients. A nonempty mapping replaces the default objective."
         },
     )
 
@@ -2247,10 +2360,53 @@ class PPOActorConfig(TrainEngineConfig):
     )
 
     # KL Control
-    kl_ctl: float = field(default=0.1, metadata={"help": "KL divergence coefficient"})
+    kl_ctl: float = field(
+        default=0.1,
+        metadata={
+            "help": "Reward-level KL coefficient. Set to 0.0 for use_kl_loss or named reference_kl."
+        },
+    )
     kl_estimator: str = field(
         default="k1",
-        metadata={"help": "KL divergence estimator", "choices": ["k1", "k2", "k3"]},
+        metadata={"help": "Reward-level KL estimator.", "choices": ["k1", "k2", "k3"]},
+    )
+    use_kl_loss: bool = field(
+        default=False,
+        metadata={
+            "help": "Add per-token reference KL directly to the actor loss. "
+            "Requires ref, kl_ctl=0.0, and empty actor.losses. For named losses, "
+            "use implementation=reference_kl."
+        },
+    )
+    kl_loss_coef: float = field(
+        default=0.0,
+        metadata={
+            "help": "Coefficient for use_kl_loss. Zero logs KL without applying a penalty. "
+            "Tune separately from kl_ctl. "
+            "Must be finite and non-negative."
+        },
+    )
+    kl_loss_type: str = field(
+        default="low_var_kl",
+        metadata={
+            "help": "Estimator for explicit reference-policy KL loss. "
+            "'low_var_kl' / 'k3': Schulman non-negative k3 estimator "
+            "(exp(r) - r - 1, r = log pi_ref - log pi_theta). "
+            "'k2' / 'mse': 0.5 * (log pi_theta - log pi_ref)^2. "
+            "For on-policy samples without clipping, the expected gradients "
+            "correspond to KL(ref ‖ policy) for k3 and KL(policy ‖ ref) for k2.",
+            "choices": ["low_var_kl", "k3", "k2", "mse"],
+        },
+    )
+    kl_loss_clip: float | None = field(
+        default=10.0,
+        metadata={
+            "help": "Upper cap applied to per-token k3/low_var_kl explicit KL loss "
+            "output before reduction (tokens exceeding the cap receive zero KL "
+            "gradient). Defaults to 10.0; set to null to disable output capping "
+            "(the internal pre-exp log-ratio clamp remains active). Ignored for "
+            "k2/mse."
+        },
     )
 
     # SAPO (Soft Adaptive Policy Optimization) - https://arxiv.org/abs/2511.20347
@@ -2400,6 +2556,12 @@ class PPOActorConfig(TrainEngineConfig):
             return min(2, target_group_size)
         return 1
 
+    def uses_explicit_kl_loss(self) -> bool:
+        """The standalone switch also supports logging at zero coefficient."""
+        return self.use_kl_loss or any(
+            spec.is_active_reference_kl for spec in self.losses.values()
+        )
+
     def should_compute_prox_logp(self) -> bool:
         """Determine if forward pass is needed for proximal log-probabilities.
 
@@ -2492,8 +2654,10 @@ class PPOActorConfig(TrainEngineConfig):
 
         from areal.utils.constants import ProxLogpMethod
 
+        method = ProxLogpMethod(self.prox_logp_method)
         if (
-            ProxLogpMethod(self.prox_logp_method) == ProxLogpMethod.REUSE_TRAIN_LOGP
+            self.use_decoupled_loss
+            and method == ProxLogpMethod.REUSE_TRAIN_LOGP
             and self.ppo_n_minibatches > 1
         ):
             logger.warning(
@@ -2520,7 +2684,7 @@ class PPOActorConfig(TrainEngineConfig):
         ):
             logger.warning(
                 "rejection_sampling is configured but use_decoupled_loss=False. "
-                "Filtering will be ignored. Set use_decoupled_loss=True to enable."
+                "Filtering will be ignored by the policy loss. Set use_decoupled_loss=True to enable it."
             )
         # Warn if decoupled loss is enabled but no rejection sampling configured.
         # The old default (behave_imp_weight_cap=5.0, mode=token_mask) enabled
@@ -2537,6 +2701,43 @@ class PPOActorConfig(TrainEngineConfig):
                 "    action: mask\n"
                 "    metric: ratio\n"
                 "    upper: 5.0"
+            )
+
+        # Validate explicit KL loss configuration
+        validate_kl_loss_options(self.kl_loss_type, self.kl_loss_clip)
+        for spec in self.losses.values():
+            if spec.is_active_reference_kl:
+                validate_kl_loss_options(
+                    spec.kwargs.get("kl_loss_type", self.kl_loss_type),
+                    spec.kwargs.get("kl_loss_clip", self.kl_loss_clip),
+                )
+        if (
+            isinstance(self.kl_loss_coef, bool)
+            or not isinstance(self.kl_loss_coef, int | float)
+            or not math.isfinite(self.kl_loss_coef)
+            or self.kl_loss_coef < 0
+        ):
+            raise ValueError(
+                "kl_loss_coef must be a finite non-negative number, "
+                f"got {self.kl_loss_coef!r}."
+            )
+        if self.use_kl_loss and self.losses:
+            raise ValueError(
+                "actor.use_kl_loss=True is not supported with explicit named "
+                "actor.losses. Use implementation='reference_kl' or leave actor.losses empty."
+            )
+        if self.uses_explicit_kl_loss() and (
+            isinstance(self.kl_ctl, bool) or self.kl_ctl != 0
+        ):
+            raise ValueError(
+                "Explicit reference KL cannot be combined with "
+                f"actor.kl_ctl={self.kl_ctl!r}. Set actor.kl_ctl=0.0 to avoid "
+                "applying KL in both advantages and the actor loss."
+            )
+        if self.use_kl_loss and self.kl_loss_coef == 0:
+            logger.warning(
+                "actor.use_kl_loss=True with actor.kl_loss_coef=0.0: reference KL "
+                "will be computed and logged, but adds zero penalty to the actor loss."
             )
 
         # Validate SAPO configuration
@@ -2701,7 +2902,9 @@ class vLLMConfig:
     # original
     max_num_seqs: int = 256
     # kv_cache_type: str = "auto"
-    block_size: int = 16
+    # None lets vLLM pick the attention backend's block size. XPU needs this:
+    # its prebuilt paged-decode kernels do not cover block size 16.
+    block_size: int | None = None
     cpu_offload_gb: float = 0
     disable_sliding_window: bool = True
     max_model_len: int | None = 32768
@@ -3677,6 +3880,28 @@ class InferenceEngineConfig:
         metadata={"help": "API key for the external OpenAI-compatible provider."},
     )
 
+    # Derived on the controller and carried to workers by dataclass RPC.
+    generation_limits: _GenerationLimits = field(
+        default_factory=_GenerationLimits, init=False, repr=False, compare=False
+    )
+
+    @property
+    def effective_context_length(self) -> int | None:
+        return self.generation_limits.context_length
+
+    def with_server_context(
+        self, server_args: Mapping[str, Any] | None
+    ) -> "InferenceEngineConfig":
+        """Resolve the server window without changing a shared rollout config."""
+        from areal.api.alloc_mode import ModelAllocation
+
+        config = copy(self)
+        backend = None
+        if server_args and self.backend != MISSING:
+            backend = ModelAllocation.from_str(self.backend).backend
+        config.generation_limits = resolve_generation_limits(backend, server_args)
+        return config
+
     def __post_init__(self):
         """Validate scheduling_spec length."""
         if len(self.scheduling_spec) not in (1, 2):
@@ -4270,8 +4495,38 @@ class _DatasetConfig:
 
 
 @dataclass
+class SFTPackingConfig:
+    """Pack rows of a local Arrow SFT dataset before Megatron dispatch."""
+
+    enabled: bool = field(
+        default=False,
+        metadata={
+            "help": "Enable local SFT packing. Requires shuffle=false and num_workers=0."
+        },
+    )
+    window_size: int = field(
+        default=8,
+        metadata={"help": "Positive number of shuffled rows per packing window."},
+    )
+    fixed_token_budget: int | None = field(
+        default=None,
+        metadata={
+            "help": "Optional raw token limit for reproducible pack membership. By default placement includes padding."
+        },
+    )
+
+    def __post_init__(self):
+        if type(self.window_size) is not int or self.window_size <= 0:
+            raise ValueError("packing.window_size must be a positive integer")
+        if self.fixed_token_budget is not None and self.fixed_token_budget <= 0:
+            raise ValueError("packing.fixed_token_budget must be positive")
+
+
+@dataclass
 class TrainDatasetConfig(_DatasetConfig):
     """Configuration for training dataset loading and preprocessing."""
+
+    packing: SFTPackingConfig = field(default_factory=SFTPackingConfig)
 
 
 @dataclass
@@ -4733,6 +4988,28 @@ class PPOConfig(BaseExperimentConfig):
 
     def __post_init__(self):
         """Validate the eval generation config."""
+        if self.actor.uses_explicit_kl_loss() and self.ref is None:
+            raise ValueError(
+                "Explicit reference KL requires a reference model ('ref' config)."
+            )
+        # Ordinary advantage preparation replaces behavior scores when
+        # recomputing. Pure MOPD keeps both scores and can still filter.
+        pure_mopd = self.mopd is not None and self.mopd.loss.rl_coefficient == 0
+        if not self.actor.use_decoupled_loss and not (
+            pure_mopd and self.actor.recompute_logprob
+        ):
+            for spec in self.actor.losses.values():
+                if not spec.is_active_reference_kl:
+                    continue
+                rejection = spec.kwargs.get("rejection_sampling")
+                if (
+                    isinstance(rejection, Mapping)
+                    and rejection.get("action", "mask") == "mask"
+                ):
+                    raise ValueError(
+                        "Named reference_kl rejection_sampling requires "
+                        "actor.use_decoupled_loss or pure MOPD with actor.recompute_logprob"
+                    )
         if self.teacher is not None and self.mopd is not None:
             raise ValueError("teacher and mopd cannot be configured at the same time")
         if self.mopd is not None:
@@ -4846,6 +5123,16 @@ class PPOConfig(BaseExperimentConfig):
             raise ValueError("mopd.teacher_engine backend must be Megatron")
         if teacher_engine._version != "v1":
             raise ValueError("mopd.teacher_engine currently requires _version='v1'")
+        requires_rl = self.mopd.loss.rl_coefficient > 0
+        requires_ref = self.ref is not None and (
+            (requires_rl and self.actor.kl_ctl > 0)
+            or self.actor.uses_explicit_kl_loss()
+        )
+        if requires_ref and self.ref._version != "v1":
+            raise ValueError(
+                "mopd with both teacher scoring and reference scoring currently "
+                "requires ref._version='v1'"
+            )
         if not self.rollout.backend.startswith("sglang:"):
             raise ValueError("mopd requires an SGLang rollout backend")
         if self.actor.weight_update_mode != "awex":

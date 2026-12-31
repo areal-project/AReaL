@@ -82,6 +82,7 @@ class TestConnect:
                 "use_lora": False,
                 "lora_name": "",
                 "lora_keep_versions": 0,
+                "inference_backend": "sglang",
                 "colocate": False,
                 "nccl_master_addr": "",
                 "nccl_master_port": 0,
@@ -102,6 +103,7 @@ class TestConnect:
             save_path="/shared/weights",
             use_lora=True,
             lora_name="my-lora",
+            inference_backend="vllm",
         )
 
         ctrl._session.post.assert_called_once_with(
@@ -115,6 +117,7 @@ class TestConnect:
                 "use_lora": True,
                 "lora_name": "my-lora",
                 "lora_keep_versions": 0,
+                "inference_backend": "vllm",
                 "colocate": False,
                 "nccl_master_addr": "",
                 "nccl_master_port": 0,

@@ -605,6 +605,39 @@ def test_turn_level_gae_rejects_non_integral_ids():
         )
 
 
+@pytest.mark.parametrize("gae_timestep_unit", ["token", "turn"])
+@pytest.mark.parametrize("mask_no_eos_with_zero", [False, True])
+def test_outcome_reward_credits_last_generated_token(
+    gae_timestep_unit, mask_no_eos_with_zero
+):
+    actor = _make_actor(gae_timestep_unit=gae_timestep_unit)
+    actor.advantage_fn.mask_no_eos_with_zero = mask_no_eos_with_zero
+    batch = {
+        "input_ids": torch.zeros(4, 5, dtype=torch.long),
+        "loss_mask": torch.tensor([[0, 1, 1, 0, 0]] * 3 + [[0] * 5]),
+        "turn_ids": torch.tensor([[-1, 0, 0, -1, -1]] * 3 + [[-1] * 5]),
+        "logprobs": torch.zeros(4, 5),
+        "attention_mask": torch.tensor([[1, 1, 1, 0, 0]] + [[1] * 5] * 3),
+        "rewards": torch.tensor([1.0, 2.0, 3.0, 4.0]),
+        "is_truncated": torch.tensor([False, False, True, False]),
+        "values": torch.zeros(4, 5),
+    }
+    batch["values"][2, -1] = 7.0
+
+    result = actor._compute_advantages(batch)
+
+    expected_rewards = torch.zeros(4, 5)
+    expected_rewards[:3, 1] = torch.tensor(
+        [1.0, 2.0, 0.0 if mask_no_eos_with_zero else 3.0]
+    )
+    torch.testing.assert_close(result["tot_rewards"], expected_rewards, rtol=0, atol=0)
+    active = result["loss_mask"].bool()
+    truncated_return = 7.0 if mask_no_eos_with_zero else 3.0
+    expected = torch.tensor([1.0, 1.0, 2.0, 2.0, truncated_return, truncated_return])
+    for field in ("advantages", "returns"):
+        torch.testing.assert_close(result[field][active], expected, rtol=0, atol=0)
+
+
 def test_turn_level_main_path_keeps_kl_token_local_and_returns_task_only():
     """Token KL affects actor advantages but does not enter critic targets."""
     actor = _make_actor(gae_timestep_unit="turn", kl_ctl=1.0)

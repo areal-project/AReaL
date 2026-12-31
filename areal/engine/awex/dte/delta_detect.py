@@ -67,34 +67,18 @@ from collections.abc import Iterator
 import torch
 
 from areal.utils import logging
-from areal.utils.environ import get_bool_env_var, get_env_var
+from areal.utils.environ import envs
 
 logger = logging.getLogger("AwexDeltaDetect")
 
-_DTE_TRUTHY_VALUES = ("1", "true", "yes", "on")
-_DTE_FALSY_VALUES = ("0", "false", "no", "off")
-
-
-def _dte_bool_env(name: str, legacy_name: str, default: bool = False) -> bool:
-    return get_bool_env_var(
-        name,
-        "true" if default else "false",
-        fallback_names=(legacy_name,),
-        truthy_values=_DTE_TRUTHY_VALUES,
-        falsy_values=_DTE_FALSY_VALUES,
-        strip_value=True,
-    )
-
 
 def _inversion_debug_enabled() -> bool:
-    return _dte_bool_env("DTE_DELTA_INVERSION_DEBUG", "AWEX_DELTA_INVERSION_DEBUG")
+    return envs.DTE_DELTA_INVERSION_DEBUG.get()
 
 
 def _streaming_reconstruct_enabled() -> bool:
     """Whether to reconstruct pre-step tensors lazily during HF conversion."""
-    return _dte_bool_env(
-        "DTE_STREAMING_RECONSTRUCT", "PYQ_STREAMING_RECONSTRUCT", False
-    )
+    return envs.DTE_STREAMING_RECONSTRUCT.get()
 
 
 def _inversion_allreduce_window_bytes() -> int:
@@ -104,13 +88,7 @@ def _inversion_allreduce_window_bytes() -> int:
     ``async_op=True`` and only waits once this many correction bytes are in
     flight. ``0`` restores the fully synchronous per-param path (A/B knob).
     """
-    mb = float(
-        get_env_var(
-            "DTE_INVERSION_ALLREDUCE_WINDOW_MB",
-            "512",
-            fallback_names=("AWEX_INVERSION_ALLREDUCE_WINDOW_MB",),
-        )
-    )
+    mb = envs.DTE_INVERSION_ALLREDUCE_WINDOW_MB.get()
     return max(int(mb * 1024 * 1024), 0)
 
 
@@ -125,19 +103,13 @@ def _inversion_compute_device(flat_t: torch.Tensor) -> torch.device:
     operands there. Set DTE_INVERSION_COMPUTE_ON_CPU=1 to restore the legacy
     behaviour of computing wherever the fp32 main shard lives.
     """
-    if _dte_bool_env("DTE_INVERSION_COMPUTE_ON_CPU", "AWEX_INVERSION_COMPUTE_ON_CPU"):
+    if envs.DTE_INVERSION_COMPUTE_ON_CPU.get():
         return torch.device("cpu")
     return flat_t.device
 
 
 def _inversion_bf16_margin_rel() -> float:
-    return float(
-        get_env_var(
-            "DTE_DELTA_INVERSION_BF16_MARGIN_REL",
-            "1e-4",
-            fallback_names=("AWEX_DELTA_INVERSION_BF16_MARGIN_REL",),
-        )
-    )
+    return envs.DTE_DELTA_INVERSION_BF16_MARGIN_REL.get()
 
 
 def _inversion_dense_param_suffixes() -> tuple[str, ...]:
@@ -148,12 +120,7 @@ def _inversion_dense_param_suffixes() -> tuple[str, ...]:
     payloads, so sending them dense is the conservative default. Set the env to
     an empty string to disable, or to a comma-separated suffix list to override.
     """
-    value = get_env_var(
-        "DTE_DELTA_INVERSION_DENSE_PARAM_SUFFIXES",
-        ".mlp.gate.weight",
-        fallback_names=("AWEX_DELTA_INVERSION_DENSE_PARAM_SUFFIXES",),
-        allow_empty=True,
-    )
+    value = envs.DTE_DELTA_INVERSION_DENSE_PARAM_SUFFIXES.get()
     assert value is not None
     return tuple(item.strip() for item in value.split(",") if item.strip())
 
@@ -325,13 +292,7 @@ def _bf16_rounding_boundary_mask_chunked(
     old_fp32: torch.Tensor, cur_bf16: torch.Tensor
 ) -> torch.Tensor:
     """Bound boundary-check temporaries by processing large tensors in chunks."""
-    chunk_elems = int(
-        get_env_var(
-            "DTE_BOUNDARY_CHUNK_ELEMS",
-            str(50_000_000),
-            fallback_names=("PYQ_BOUNDARY_CHUNK_ELEMS",),
-        )
-    )
+    chunk_elems = envs.DTE_BOUNDARY_CHUNK_ELEMS.get()
     if chunk_elems <= 0 or cur_bf16.numel() <= chunk_elems:
         return _bf16_rounding_boundary_mask(old_fp32, cur_bf16)
 

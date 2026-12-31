@@ -362,7 +362,7 @@ class BailingV3Bridge(LLMBridge):
     def _deinterleave_and_split(
         self, tensor: torch.Tensor, sections: list[int]
     ) -> list[torch.Tensor]:
-        """Split a TP-merged (rank-interleaved) fused tensor into full components.
+        """Split a local or TP-merged fused tensor into its projection components.
 
         After the default cross-TP merge, a fused ColumnParallel weight is laid out
         rank-major: [c0_r0, c1_r0, ..., c0_r1, c1_r1, ...]. Deinterleave back into
@@ -371,19 +371,27 @@ class BailingV3Bridge(LLMBridge):
         """
         from megatron.core import parallel_state as mpu
 
+        from areal.engine.megatron_utils.fp8 import FP8BlockwiseTensorHelper
+
         try:
             tp_size = mpu.get_tensor_model_parallel_world_size()
         except (RuntimeError, AssertionError):
             tp_size = 1
-        if tp_size <= 1:
-            return list(torch.split(tensor, sections, dim=0))
 
-        per_rank = [s // tp_size for s in sections]
-        components = [[] for _ in sections]
-        for chunk in torch.split(tensor, sum(per_rank), dim=0):
-            for i, part in enumerate(torch.split(chunk, per_rank, dim=0)):
-                components[i].append(part)
-        return [torch.cat(c, dim=0).contiguous() for c in components]
+        # Online updates pass a single TP shard. HF export passes all shards.
+        per_rank = [size // tp_size for size in sections]
+        shards = 1 if tensor.size(0) == sum(per_rank) else tp_size
+        sizes = per_rank * shards
+        if isinstance(tensor, FP8BlockwiseTensorHelper):
+            parts = tensor.split_rows(sizes)
+        else:
+            parts = torch.split(tensor, sizes, dim=0)
+        if shards == 1:
+            return list(parts)
+        return [
+            torch.cat(parts[i :: len(sections)], dim=0).contiguous()
+            for i in range(len(sections))
+        ]
 
     def _weight_to_hf_format(
         self, mcore_weights_name: str, mcore_weights: torch.Tensor

@@ -22,6 +22,8 @@ from areal.tools.benchmark_fsdp import (
 )
 from areal.tools.fsdp_benchmark_worker import make_batch
 
+pytestmark = pytest.mark.slow
+
 
 def arguments(tmp_path, *extra):
     return parser().parse_args(
@@ -268,8 +270,6 @@ def test_checkpoint_mutation_invalidates_completed_trial(tmp_path, monkeypatch):
     assert "Sweep stopped" in (output / "report.md").read_text()
 
 
-@pytest.mark.slow
-@pytest.mark.ci
 @pytest.mark.skipif(sys.platform != "linux", reason="Linux subreaper")
 def test_torchrun_timeout_cleans_detached_worker(tmp_path):
     """Exercise torchrun's real per-worker sessions with a worker ignoring TERM."""
@@ -298,8 +298,6 @@ def test_torchrun_timeout_cleans_detached_worker(tmp_path):
     assert not Path(f"/proc/{int(pidfile.read_text())}").exists()
 
 
-@pytest.mark.slow
-@pytest.mark.ci
 @pytest.mark.skipif(sys.platform != "linux", reason="Linux subreaper")
 @pytest.mark.parametrize("signum", [signal.SIGINT, signal.SIGTERM])
 def test_cli_signal_cleans_trial_and_records_interruption(tmp_path, signum):

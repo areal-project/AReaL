@@ -351,6 +351,18 @@ class Qwen35FP8Receiver:
     def config(self) -> Any:
         return self.model.config
 
+    _IGNORED_KV_SCALE_SUFFIXES = (".attn.k_scale", ".attn.v_scale", ".attn.q_scale")
+
+    @classmethod
+    def _is_ignored_kv_scale(cls, name: str, parameter: torch.Tensor) -> bool:
+        # SGLang >= 0.5.20 registers static scalar KV-cache scales on RadixAttention
+        # for FP8 models; Megatron BF16 training never owns or updates them.
+        return (
+            name.endswith(cls._IGNORED_KV_SCALE_SUFFIXES)
+            and parameter.dtype != torch.float8_e4m3fn
+            and parameter.numel() == 1
+        )
+
     def parameters(self) -> Iterator[torch.nn.Parameter]:
         # The device-bound reader must inspect real parameters, never meta scales.
         return self.model.parameters()
@@ -359,6 +371,8 @@ class Qwen35FP8Receiver:
         self, *, metadata_only: bool = False
     ) -> Iterator[tuple[str, torch.Tensor]]:
         for name, parameter in self.model.named_parameters():
+            if self._is_ignored_kv_scale(name, parameter):
+                continue
             target = self._targets.get(name.removesuffix("_scale_inv"))
             if name.endswith("_scale_inv") and target is not None:
                 weight, _ = target
@@ -377,6 +391,8 @@ class Qwen35FP8Receiver:
         """Export runtime weights with matching block scales, never stale wire scales."""
         self.validate_storage()
         for name, parameter in self.model.named_parameters():
+            if self._is_ignored_kv_scale(name, parameter):
+                continue
             target = self._targets.get(name.removesuffix("_scale_inv"))
             if name.endswith("_scale_inv") and target is not None:
                 from sglang.srt.layers.quantization.fp8_utils import (

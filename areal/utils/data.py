@@ -171,6 +171,78 @@ def pad_sequences_to_tensors(
     return result
 
 
+def validate_image_patch_count(
+    grid: torch.Tensor, count: int | None, row: int, *, video: bool = False
+) -> None:
+    """Validate the grid and, for flattened patches, its expected row count."""
+    if (
+        grid.ndim != 2
+        or grid.size(1) != 3
+        or grid.is_floating_point()
+        or grid.is_complex()
+        or grid.dtype == torch.bool
+        or (grid <= 0).any()
+        or (count is not None and grid.prod(dim=1).sum() != count)
+    ):
+        if video:
+            raise ValueError(
+                f"video_grid_thw and pixel_values_videos disagree in row {row}"
+            )
+        raise ValueError(f"image_grid_thw and pixel_values disagree in row {row}")
+
+
+def _collate_media(
+    records: list[dict[str, Any]], row: int, grid_modes: dict[str, bool]
+) -> dict[str, Any]:
+    """Keep one media slot per sample, including text-only rows."""
+    if not records:
+        return {}
+    for record in records:
+        if not isinstance(record, dict):
+            raise TypeError(
+                f"Expected multi_modal_input records to be dicts in row {row}"
+            )
+        for grid_key, pixel_key in (
+            ("image_grid_thw", "pixel_values"),
+            ("video_grid_thw", "pixel_values_videos"),
+        ):
+            grid, pixels = record.get(grid_key), record.get(pixel_key)
+            if grid is None and pixels is None:
+                continue
+            # Grid-free processors are valid, but each modality must be
+            # consistent across all records and rows in the batch.
+            has_grid = grid is not None
+            if pixels is None or grid_modes.setdefault(grid_key, has_grid) != has_grid:
+                raise ValueError(
+                    f"Inconsistent {grid_key} and {pixel_key} in row {row}"
+                )
+            if grid is not None:
+                validate_image_patch_count(
+                    grid,
+                    len(pixels) if pixels.ndim == 2 else None,
+                    row,
+                    video=grid_key == "video_grid_thw",
+                )
+    if len(records) == 1:
+        return records[0]
+
+    # Only image/video inputs share an axis. Keep other metadata in record order.
+    result: dict[str, Any] = {}
+    for name in dict.fromkeys(key for record in records for key in record):
+        if name in (
+            "pixel_values",
+            "image_grid_thw",
+            "pixel_values_videos",
+            "video_grid_thw",
+        ):
+            result[name] = torch.cat(
+                [record[name] for record in records if name in record]
+            )
+        else:
+            result[name] = [record.get(name) for record in records]
+    return result
+
+
 def collate_samples_to_list(
     sequence_list: list[dict[str, Any]],
 ) -> list[dict[str, Any]]:
@@ -182,18 +254,25 @@ def collate_samples_to_list(
     :func:`concat_batch`.
     """
     result: list[dict[str, Any]] = []
-    for item in sequence_list:
+    grid_modes: dict[str, bool] = {}
+    for row, item in enumerate(sequence_list):
         sample: dict[str, Any] = {}
         seqlen: int | None = None
         for key, value in item.items():
             if is_multi_modal_key(key):
-                if isinstance(value, list):
-                    for v in value:
-                        if isinstance(v, dict):
-                            for k, t in v.items():
-                                if not torch.is_tensor(t):
-                                    v[k] = torch.tensor(t)
-                sample[key] = value if isinstance(value, list) else [value]
+                if not isinstance(value, list):
+                    value = [value]
+                records = [
+                    {k: torch.as_tensor(v) for k, v in record.items() if v is not None}
+                    if isinstance(record, dict)
+                    else record
+                    for record in value
+                    if record is not None
+                ]
+                if key == "multi_modal_input":
+                    sample[key] = [_collate_media(records, row, grid_modes)]
+                else:
+                    sample[key] = records or [{}]
                 continue
             if not torch.is_tensor(value):
                 value = torch.tensor(value)
@@ -621,6 +700,18 @@ def allocate_balanced_mbs(
     return group_indices
 
 
+def gather_microbatch_counts(
+    count: int | None, group: dist.ProcessGroup | None
+) -> list[int]:
+    """Prepacked ranks send None in the ordinary DP count exchange."""
+    gathered: list[int | None] = [None] * dist.get_world_size(group)
+    dist.all_gather_object(gathered, count, group=group)
+    counts = [n for n in gathered if n is not None]
+    if counts and len(counts) != len(gathered):
+        raise ValueError("Cannot mix prepacked and ordinary inputs across DP ranks")
+    return counts
+
+
 def allocate_balanced_mbs_synced(
     mb_spec: MicroBatchSpec,
     lens: list[int],
@@ -630,8 +721,7 @@ def allocate_balanced_mbs_synced(
     group_indices = allocate_balanced_mbs(mb_spec, lens, padded=padded)
     if not dist.is_initialized():
         return group_indices
-    all_n_mbs = [None for _ in range(dist.get_world_size(group))]
-    dist.all_gather_object(all_n_mbs, len(group_indices), group=group)
+    all_n_mbs = gather_microbatch_counts(len(group_indices), group)
     if all(mbs == len(group_indices) for mbs in all_n_mbs):
         return group_indices
     return allocate_balanced_mbs_synced(
@@ -801,6 +891,7 @@ class MicroBatchList:
     align_to_lengths: list[int] | None = None
     old_cu_seqlens_list: list[torch.Tensor] | None = None
     transport_dummy_count: int = 0
+    prepacked: bool = False
 
     @property
     def max_seqlen(self) -> int:
@@ -872,6 +963,7 @@ class MicroBatchList:
             old_cu_seqlens_list=old_cu_seqlens_list,
             align_to_lengths=self.align_to_lengths,
             transport_dummy_count=self.transport_dummy_count,
+            prepacked=self.prepacked,
         )
 
 
@@ -934,6 +1026,82 @@ def _pad_batch_to_min_groups(
         return data, 0
     dummies = [make_transport_dummy(data) for _ in range(pad_count)]
     return concat_padded_tensors([data, *dummies]), pad_count
+
+
+def prepacked_microbatches(
+    data: dict[str, Any],
+    mb_spec: MicroBatchSpec,
+    seq_alignment: int,
+    pack_alignment: int,
+) -> MicroBatchList:
+    """Keep one microbatch per row and reconstruct its independent THD segments.
+
+    The collator right-pads both tokens and segment lengths with zeros. Token
+    fields have shape [packs, tokens, ...], image payloads have one entry per pack.
+    """
+    mask = data["attention_mask"]
+    segments = data["segment_lengths"]
+    if (
+        segments.ndim != 2
+        or segments.shape[0] != mask.shape[0]
+        or segments.dtype not in (torch.int32, torch.int64)
+    ):
+        raise ValueError("Expected an integer segment_lengths matrix, one row per pack")
+    mbs = []
+    sizes = []
+    for i, row in enumerate(segments.tolist()):
+        lengths = row[: row.index(0)] if 0 in row else row
+        size = sum(lengths)
+        if (
+            not lengths
+            or min(lengths) <= 0
+            or any(row[len(lengths) :])
+            or size > mask.shape[1]
+            or not mask[i, :size].all()
+            or mask[i, size:].any()
+        ):
+            raise ValueError(
+                "Invalid segment lengths or right padding in prepacked input"
+            )
+        aligned = align(sum(align(n, seq_alignment) for n in lengths), pack_alignment)
+        if (
+            mb_spec.max_tokens_per_mb is not None
+            and aligned > mb_spec.max_tokens_per_mb
+        ):
+            raise ValueError(
+                f"Aligned pack of {aligned} tokens exceeds max_tokens_per_mb"
+            )
+        cu = segments.new_tensor([0, *lengths]).cumsum(0, dtype=torch.int32)
+        # LMEngine keeps the original mask before shifting next-token labels.
+        if "input_token_loss_mask" in data:
+            supervised = data["input_token_loss_mask"][i, cu[:-1]]
+        elif "loss_mask" in data:
+            supervised = data["loss_mask"][i, cu[1:] - 1]
+        else:
+            supervised = None
+        if supervised is not None and supervised.any():
+            raise ValueError("The first token of each packed segment must be masked")
+        mb = {"cu_seqlens": cu, "max_seqlen": max(lengths)}
+        for key, value in data.items():
+            if key in ("attention_mask", "segment_lengths"):
+                continue
+            if is_multi_modal_key(key):
+                mb[key] = value[i : i + 1]
+            elif torch.is_tensor(value) and value.shape[:2] == mask.shape:
+                mb[key] = value[i, :size]
+            else:
+                raise ValueError(f"Unsupported field in prepacked input: {key}")
+        mbs.append(mb)
+        sizes.append(size)
+    return MicroBatchList(
+        data={},
+        mb_spec=mb_spec,
+        mbs=mbs,
+        group_lens=sizes,
+        prepacked=True,
+        forward_indices=list(range(len(mbs))),
+        backward_indices=list(range(len(mbs))),
+    )
 
 
 def split_padded_tensor_dict_into_mb_list(
@@ -1027,9 +1195,8 @@ def split_padded_tensor_dict_into_mb_list(
         )
         if not sync_mbs or not dist.is_initialized():
             break
-        all_n_mbs: list[int | None] = [None] * dist.get_world_size(group)
-        dist.all_gather_object(all_n_mbs, len(group_indices), group=group)
-        synchronized_n_mbs = max(n for n in all_n_mbs if n is not None)
+        all_n_mbs = gather_microbatch_counts(len(group_indices), group)
+        synchronized_n_mbs = max(all_n_mbs)
         if all(n == synchronized_n_mbs for n in all_n_mbs):
             break
         target_n_mbs = synchronized_n_mbs
@@ -1205,6 +1372,7 @@ def pad_packed_tensor_dict(
     pad_to_length: int | None,
     pad_value: float = 0.0,
     seq_align_to: int | None = None,
+    pack_align_to: int | None = None,
 ) -> tuple[dict[str, Any], int, torch.Tensor, int | None]:
     """Pad a packed dict of tensors to a specified length.
     This function assumes that the input data contains "cu_seqlens" and "max_seqlen" key,
@@ -1229,6 +1397,16 @@ def pad_packed_tensor_dict(
     max_seqlen = data["max_seqlen"]
     old_cu_seqlens = cu_seqlens.clone()
     total_length = data["cu_seqlens"][-1].item()
+    if pack_align_to is not None:
+        if (
+            seq_align_to is None
+            or seq_align_to <= 0
+            or pack_align_to <= 0
+            or pack_align_to % seq_align_to
+        ):
+            raise ValueError(
+                "pack_align_to must be a positive multiple of seq_align_to"
+            )
     # First pad sequences
     sequence_padded_data = {}
     align_to_length = None
@@ -1238,6 +1416,19 @@ def pad_packed_tensor_dict(
         # Align sequences to an integer multiple of seq_align_to
         pad_size = (-input_lens) % seq_align_to
         input_lens_padded = input_lens + pad_size
+        if pack_align_to is not None and pad_to_length is None:
+            # Water-fill the shortest MODEL_THD rows in aligned units. The
+            # highest affordable floor is bounded by every sorted prefix.
+            units = input_lens_padded // seq_align_to
+            extra = (-units.sum()) % (pack_align_to // seq_align_to)
+            prefix = units.sort().values.cumsum(0)
+            counts = torch.arange(1, batch_size + 1, device=units.device)
+            level = ((prefix + extra) // counts).min()
+            filled = units.clamp_min(level)
+            left = extra - (filled - units).sum()
+            shortest = filled == level
+            filled += shortest & (shortest.cumsum(0) <= left)
+            input_lens_padded = (filled * seq_align_to).to(input_lens.dtype)
         cu_seqlens_padded = torch.zeros(
             batch_size + 1, dtype=torch.int32, device=cu_seqlens.device
         )
@@ -1314,14 +1505,10 @@ def pad_packed_tensor_dict(
         max_seqlen = data["max_seqlen"]
         total_length = data["cu_seqlens"][-1].item()
         if pad_to_length is not None:
-            # Ensure pad_to_length is an integer multiple of both
-            # seq_align_to and N_TOKENS_PER_PAGE.
-            lcm = np.lcm(seq_align_to, N_TOKENS_PER_PAGE).item()
-            pad_to_length = (pad_to_length + lcm - 1) // lcm * lcm
-            if pad_to_length < total_length:
-                # Sequence alignment can make the total exceed the original
-                # target, especially when sequences are short.
-                pad_to_length = (total_length + lcm - 1) // lcm * lcm
+            # The batch target already includes page padding. An explicit
+            # pack alignment takes precedence when the budget caps that target.
+            multiple = pack_align_to or math.lcm(seq_align_to, N_TOKENS_PER_PAGE)
+            pad_to_length = align(max(pad_to_length, total_length), multiple)
 
     if pad_to_length is None:
         return data, 0, old_cu_seqlens, align_to_length
@@ -1384,6 +1571,7 @@ def align_mb_list_sequences(
     mb_list: MicroBatchList,
     pad_value: float = 0.0,
     seq_align_to: int = 1,
+    pack_align_to: int | None = None,
 ) -> MicroBatchList:
     """Align real sequences without adding a synthetic padding sequence.
 
@@ -1400,6 +1588,7 @@ def align_mb_list_sequences(
             pad_to_length=None,
             pad_value=pad_value,
             seq_align_to=seq_align_to,
+            pack_align_to=pack_align_to,
         )
         assert align_to_length is not None
         padded_mb = {
@@ -1423,6 +1612,8 @@ def pad_mb_list(
     pad_to_maximum: bool = False,
     batch_align_to: int | None = None,
     seq_align_to: int | None = None,
+    *,
+    pack_align_to: int | None = None,
 ) -> MicroBatchList:
     """Pad the micro-batch list to the maximum length or to a specific size to:
         1. Reduce memory fragmentation.
@@ -1436,6 +1627,8 @@ def pad_mb_list(
         pad_to_maximum (bool, optional): Whether to pad to the maximum length specified in `mb_spec`. Defaults to False.
         batch_align_to (int, optional): The size to align batch total length to. Defaults to None.
         seq_align_to (int, optional): The size to align each sequence length to. Defaults to None.
+        pack_align_to: Required whole-pack multiple. The planner must align
+            the token budget to this multiple.
 
     Returns:
         MicroBatchList: The padded micro-batch list.
@@ -1444,29 +1637,31 @@ def pad_mb_list(
     pad_to_lengths = []
     old_cu_seqlens_list = []
     align_to_lengths = []
-    if pad_to_maximum and (
-        mb_list.mb_spec.max_tokens_per_mb is None
-        or mb_list.mb_spec.max_tokens_per_mb == DEFAULT_MAX_TOKENS_PER_MB
-    ):
+    limit = mb_list.mb_spec.max_tokens_per_mb
+    if pad_to_maximum and (limit is None or limit == DEFAULT_MAX_TOKENS_PER_MB):
         logger.warning(
             "Unable to pad to maximum because max_tokens_per_mb is not properly set."
         )
         pad_to_maximum = False
+    if batch_align_to is not None and batch_align_to <= 0:
+        raise ValueError("batch_align_to must be positive")
     for mb, length in zip(mb_list.mbs, mb_list.group_lens):
-        if pad_to_maximum and mb_list.mb_spec.max_tokens_per_mb is not None:
-            pad_to_length = mb_list.mb_spec.max_tokens_per_mb
+        if pad_to_maximum and limit is not None:
+            pad_to_length = limit
         else:
-            # NOTE: GPU page size is 2MB
-            # Take hidden size 4096 with bf16 dtype as an example,
-            # the batch size of a page is 256
+            # A backend may supply a model-specific page size. Round in
+            # stages so it need not share a multiple with the default page.
             pad_to_length = align(length, N_TOKENS_PER_PAGE)
             if batch_align_to is not None:
                 pad_to_length = align(pad_to_length, batch_align_to)
+            if pack_align_to is not None and limit is not None:
+                pad_to_length = min(pad_to_length, limit)
         padded_mb, pad_len, old_cu_seqlens, align_to_length = pad_packed_tensor_dict(
             mb,
             pad_to_length,
             pad_value=pad_value,
             seq_align_to=seq_align_to,
+            pack_align_to=pack_align_to,
         )
         padded_mb = {
             key: value for key, value in padded_mb.items() if key != TRANSPORT_DUMMY_KEY

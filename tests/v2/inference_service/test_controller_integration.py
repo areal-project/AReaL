@@ -598,7 +598,10 @@ def gateway_controller_full_init_vlm(request, vlm_model_path, tmp_path_factory):
         tmp_path_factory, f"gateway_controller_full_init_vlm_{backend}"
     )
     ctrl = RolloutControllerV2(config=config, scheduler=local_scheduler)
-    server_args = _server_args_for_backend(backend, vlm_model_path, mem=0.25)
+    # vLLM >= 0.21 enables CUDA graph memory profiling by default, which lowers
+    # effective KV cache memory; 0.25 leaves only ~3.31 GiB on a 40 GiB A100
+    # while Qwen3-VL-2B-Instruct at max_model_len=32768 requires >= 3.5 GiB.
+    server_args = _server_args_for_backend(backend, vlm_model_path, mem=0.35)
     if backend == "sglang":
         # Native /v1/chat/completions needs the server tokenizer. This fixture
         # covers native image inference and text-only gateway sessions only.

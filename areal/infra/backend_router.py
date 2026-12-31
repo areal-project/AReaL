@@ -20,6 +20,7 @@ import requests
 from areal.api.cli_args import BackendRoutingConfig
 from areal.infra.utils.proc import kill_process_tree
 from areal.utils import logging
+from areal.utils.environ import envs
 from areal.utils.network import find_free_ports, format_hostport, gethostip
 from areal.v2.inference_service.router.backend import RoutingError
 
@@ -57,7 +58,7 @@ class BackendRouterService:
             host = gethostip()
             self.address = f"http://{format_hostport(host, port)}"
             env = os.environ.copy()
-            env["AREAL_ROUTER_ADMIN_API_KEY"] = self.admin_key
+            env[envs.AREAL_ROUTER_ADMIN_API_KEY.name] = self.admin_key
             self.log_file = (self.log_dir / f"{self.role}-backend-router.log").open("a")
             self.process = subprocess.Popen(
                 [

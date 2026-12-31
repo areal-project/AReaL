@@ -107,6 +107,21 @@ class FP8BlockwiseTensorHelper(torch.Tensor):
             for data, scale_inv in zip(data_chunks, scale_inv_chunks)
         )
 
+    def split_rows(self, sections: list[int]):
+        """Split a fused matrix without requantizing complete FP8 blocks."""
+        if self.ndim != 2 or any(n % self._block_size for n in sections):
+            raise ValueError(
+                f"FP8 row splits must align to {self._block_size}: {sections}"
+            )
+        data, scales = self.to_pytorch_fp8(scale_inv_dtype=torch.float32)
+        blocks = [n // self._block_size for n in sections]
+        return [
+            type(self)(weight, scale, self._block_size)
+            for weight, scale in zip(
+                data.split(sections), scales.split(blocks), strict=True
+            )
+        ]
+
     def split(self, split_size_or_sections, dim: int = 0):
         """Split operation: split both data and scale_inv along the same dimension."""
         assert self._rowwise_data.ndim == self._rowwise_scale_inv.ndim, (
@@ -334,7 +349,16 @@ class FP8BlockwiseTensorHelper(torch.Tensor):
             )
 
         rowwise_data = tensor._rowwise_data.clone()
-        rowwise_scale_inv = tensor._rowwise_scale_inv.clone()
+        rowwise_scale_inv = tensor._rowwise_scale_inv
+        # Drop TE padding before TP concatenation. Trimming the merged tensor
+        # would leave padding between shards and discard later ranks' scales.
+        if rowwise_data.ndim == 2:
+            rows, cols = rowwise_data.shape
+            rowwise_scale_inv = rowwise_scale_inv[
+                : (rows + block_size - 1) // block_size,
+                : (cols + block_size - 1) // block_size,
+            ]
+        rowwise_scale_inv = rowwise_scale_inv.clone()
 
         return cls(rowwise_data, rowwise_scale_inv, block_size)
 

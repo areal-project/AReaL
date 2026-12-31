@@ -128,11 +128,33 @@ CLI 不会校验这些 key 是否合法；driver 加载配置时 hydra 会报告
 
 driver 内部抛出的异常 **CLI 不做捕获** —— 走 Python 默认行为（打印 traceback、退出进程）。
 
-### 尚未实现
+### 远程 Ray 任务管理（`submit` / `list` / `info` / `logs` / `stop`）
 
-`areal train` 目前只实现了 `run`。下列子命令是合理的未来扩展，但当前版本 **未包含**：
+安装纯 CPU 包 `areal-cli`（`packages/areal-cli`）或在源码检出目录下运行时，`areal train` 还提供基于 Ray
+Dashboard Jobs API 的远程任务管理子命令，无需本地安装 `torch`、CUDA 或 `ray` 客户端：
 
-- `areal train ps` / `status` / `stop` —— 训练任务生命周期管理（需要先引入训练服务的状态概念）。
+```bash
+export AREAL_RAY_ADDRESS=http://<ray-head-ip>:8265
+# 若集群容器用户名（如 root）与本地不一致，可设置该变量以解析日志路径
+export AREAL_REMOTE_USER=root
+
+areal train submit examples/math/gsm8k_rl.py \
+  --config examples/math/gsm8k_grpo.yaml \
+  scheduler.type=ray \
+  experiment_name=gsm8k_grpo \
+  trial_name=t1
+
+areal train list
+areal train info <job_id>
+areal train logs <job_id> -n 200 -f
+areal train stop <job_id>
+```
+
+- `submit` / `list` / `info` / `stop` 默认直接输出 JSON；
+- `logs` 会先向 stderr 打印实验日志目录与 `main.log` 路径，再输出 driver（`main.log`） 日志：本地挂载共享存储时直接倒序读
+  `main.log`，否则自动走 Ray Dashboard 流式拉取；
+- 在未安装完整 `areal` 主包的纯 CPU 客户端机器上，执行 `pip install ./packages/areal-cli` 即可（不要与完整 `areal`
+  主包共装在同一环境，两者 共用 `areal` 命令入口）。
 
 ## 推理服务 CLI（`areal inf`）
 

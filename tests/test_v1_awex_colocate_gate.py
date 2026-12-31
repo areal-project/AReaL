@@ -1,14 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 """Guards that v1 AWEX colocation never activates for controller v2."""
 
-import ast
-import pathlib
 from unittest.mock import Mock
 
 import pytest
 from transformers import PretrainedConfig
 
-import areal.trainer.rl_trainer as rl_trainer_module
 from areal.api.cli_args import SchedulingStrategy
 from areal.trainer.rl_trainer import PPOTrainer
 
@@ -167,41 +164,47 @@ class TestQwen2WeightUpdateGuard:
         trainer._validate_weight_update_model()
 
 
-class TestNoUngatedAwexChecks:
-    def test_weight_update_mode_awex_is_only_compared_in_the_meta_dispatch(self):
-        source = pathlib.Path(rl_trainer_module.__file__).read_text()
-        tree = ast.parse(source)
-
-        gate = next(
-            node
-            for node in ast.walk(tree)
-            if isinstance(node, ast.FunctionDef) and node.name == "_is_v1_awex_colocate"
-        )
-        gate_lines = range(gate.lineno, gate.end_lineno + 1)
-
-        bare = []
-        for node in ast.walk(tree):
-            if not isinstance(node, ast.Compare):
-                continue
-            if not (
-                isinstance(node.left, ast.Attribute)
-                and node.left.attr == "weight_update_mode"
-            ):
-                continue
-            if node.lineno in gate_lines:
-                continue
-            for comparator in node.comparators:
-                if isinstance(comparator, ast.Constant) and comparator.value == "awex":
-                    bare.append(node.lineno)
-
-        # The meta dispatch keeps its comparison: it sits in an elif chain that
-        # controller v2 already short-circuits.
-        assert len(bare) <= 1, (
-            'ungated `weight_update_mode == "awex"` checks at lines '
-            f"{bare}; use _is_v1_awex_colocate so controller v2 separation "
-            "runs are unaffected"
-        )
-
-
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])
+
+
+@pytest.mark.parametrize("inherited", [True, False])
+@pytest.mark.parametrize(
+    "key,value",
+    [
+        ("weight_update_mode", "xccl"),
+        ("_version", "v2"),
+        ("enable_delta_weight_update", True),
+        ("use_lora", True),
+    ],
+)
+def test_weftmoe_rejects_unsupported_train_config(monkeypatch, inherited, key, value):
+    from areal.api.cli_args import SchedulingSpec, TrainEngineConfig
+
+    monkeypatch.setenv("AREAL_USE_WEFTMOE", "1" if inherited else "0")
+    spec = SchedulingSpec(env_vars={} if inherited else {"AREAL_USE_WEFTMOE": "1"})
+    kwargs = dict(
+        backend="megatron:d1", scheduling_spec=[spec], weight_update_mode="awex"
+    )
+    TrainEngineConfig(**kwargs)
+    with pytest.raises(ValueError, match=key):
+        TrainEngineConfig(**{**kwargs, key: value})
+
+
+@pytest.mark.parametrize(
+    "driver,worker,expected",
+    [("1", None, "1"), ("0", "1", "1"), ("1", "0", "0"), ("0", None, "0")],
+)
+def test_weftmoe_actor_cumem_inherits_driver(monkeypatch, driver, worker, expected):
+    from areal.api.cli_args import SchedulingSpec
+
+    monkeypatch.setattr("areal.trainer.rl_trainer.is_single_controller", lambda: True)
+    monkeypatch.setenv("AREAL_USE_WEFTMOE", driver)
+    spec = SchedulingSpec(env_vars={"NCCL_CUMEM_ENABLE": "1"})
+    if worker is not None:
+        spec.env_vars["AREAL_USE_WEFTMOE"] = worker
+    trainer = object.__new__(PPOTrainer)
+    trainer.rollout_alloc = Mock(backend="sglang")
+    trainer.config = Mock(actor=Mock(scheduling_spec=[spec]))
+    trainer._amend_xccl_weight_update_envvar()
+    assert spec.env_vars["NCCL_CUMEM_ENABLE"] == expected

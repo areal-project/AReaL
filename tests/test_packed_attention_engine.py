@@ -11,6 +11,7 @@ from transformers import (
     AttentionInterface,
     AutoModelForCausalLM,
     Gemma3Config,
+    LlamaConfig,
     Qwen3Config,
 )
 from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
@@ -96,13 +97,29 @@ def _sequence_loss(logits, sequences):
 def test_engine_packed_training_matches_separate(
     monkeypatch, attn_impl, checkpointing, sliding
 ):
+    _assert_packed_training_matches_separate(
+        monkeypatch, "qwen3", attn_impl, checkpointing, sliding
+    )
+
+
+def test_engine_packed_llama_sdpa_matches_separate(monkeypatch):
+    _assert_packed_training_matches_separate(monkeypatch, "llama", "sdpa", False, False)
+
+
+def test_engine_packed_llama_sdpa_checkpointing_matches_separate(monkeypatch):
+    _assert_packed_training_matches_separate(monkeypatch, "llama", "sdpa", True, False)
+
+
+def _assert_packed_training_matches_separate(
+    monkeypatch, model_type, attn_impl, checkpointing, sliding
+):
     torch.manual_seed(17)
     layer_types = (
         ["full_attention", "sliding_attention"]
         if sliding
         else ["full_attention", "full_attention"]
     )
-    config = Qwen3Config(
+    model_kwargs = dict(
         vocab_size=64,
         hidden_size=32,
         intermediate_size=64,
@@ -112,10 +129,16 @@ def test_engine_packed_training_matches_separate(
         head_dim=8,
         attention_dropout=0.0,
         use_cache=False,
-        use_sliding_window=sliding,
-        sliding_window=3 if sliding else None,
-        layer_types=layer_types,
     )
+    if model_type == "llama":
+        config = LlamaConfig(**model_kwargs)
+    else:
+        config = Qwen3Config(
+            **model_kwargs,
+            use_sliding_window=sliding,
+            sliding_window=3 if sliding else None,
+            layer_types=layer_types,
+        )
     model = AutoModelForCausalLM.from_config(config, attn_implementation=attn_impl)
     reference = deepcopy(model)
 

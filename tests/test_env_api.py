@@ -47,7 +47,8 @@ class _FakeProxyClient:
     async def __aexit__(self, exc_type, exc_val, exc_tb) -> None:
         return None
 
-    async def set_last_reward(self, reward: float) -> None:
+    async def set_last_reward(self, reward: float, *, final_task_reward: bool) -> None:
+        assert final_task_reward
         self.last_reward = reward
         self.interaction.reward = reward
 

@@ -4,6 +4,7 @@ import importlib.util
 import json
 import sys
 import time
+from dataclasses import dataclass
 from datetime import timedelta
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
@@ -346,22 +347,63 @@ def test_qwen_mcore_optimizer_groups_train_embeddings_with_ple_zero_decay(
     torch.testing.assert_close(ple_table.weight[0], before_ple[0], atol=0, rtol=0)
 
 
+@dataclass
+class _PackedSeqParamsStub:
+    qkv_format: str | None = None
+    cu_seqlens_q: torch.Tensor | None = None
+    cu_seqlens_kv: torch.Tensor | None = None
+    cu_seqlens_q_padded: torch.Tensor | None = None
+    cu_seqlens_kv_padded: torch.Tensor | None = None
+    max_seqlen_q: int | None = None
+    max_seqlen_kv: int | None = None
+    total_tokens: int | None = None
+    seq_idx: torch.Tensor | None = None
+
+
 @pytest.fixture
 def packed_forward(monkeypatch):
+    def _unwrap_model(model, module_instances=()):
+        if isinstance(model, list):
+            return [_unwrap_model(item, module_instances) for item in model]
+        while module_instances and isinstance(model, module_instances):
+            model = model.module
+        return model
+
     mpu = SimpleNamespace(
         get_tensor_model_parallel_world_size=lambda: 1,
         get_context_parallel_world_size=lambda: 1,
         get_context_parallel_rank=lambda: 0,
+        get_context_parallel_group=lambda: None,
         is_pipeline_last_stage=lambda **_kwargs: True,
     )
+    megatron = ModuleType("megatron")
+    megatron.__path__ = []
     core = ModuleType("megatron.core")
+    core.__path__ = []
     core.parallel_state = mpu
     metadata = ModuleType("megatron.core.packed_seq_params")
-    metadata.PackedSeqParams = SimpleNamespace
+    metadata.PackedSeqParams = _PackedSeqParamsStub
+    transformer = ModuleType("megatron.core.transformer")
+    transformer.__path__ = []
+    mtp = ModuleType("megatron.core.transformer.multi_token_prediction")
+    mtp.roll_tensor = lambda tensor, shifts=0, dims=-1, **_kwargs: (
+        torch.roll(tensor, shifts=shifts, dims=dims),
+        None,
+    )
+    transformer.multi_token_prediction = mtp
+    utils = ModuleType("megatron.core.utils")
+    utils.unwrap_model = _unwrap_model
+    core.packed_seq_params = metadata
+    core.transformer = transformer
+    core.utils = utils
+    megatron.core = core
     for name, module in (
-        ("megatron", ModuleType("megatron")),
+        ("megatron", megatron),
         ("megatron.core", core),
         ("megatron.core.packed_seq_params", metadata),
+        ("megatron.core.transformer", transformer),
+        ("megatron.core.transformer.multi_token_prediction", mtp),
+        ("megatron.core.utils", utils),
     ):
         monkeypatch.setitem(sys.modules, name, module)
     path = (
@@ -445,11 +487,12 @@ def test_model_owned_thd_keeps_full_ids_and_video_payload(packed_forward):
     module = packed_forward
     model = MagicMock(return_value=torch.ones(1, 8, 2))
     pixels = torch.ones(2, 4)
+    cu_seqlens = torch.tensor([0, 4, 8], dtype=torch.int32)
     module.packed_context_parallel_forward(
         model,
         {
             "input_ids": torch.arange(8),
-            "cu_seqlens": torch.tensor([0, 4, 8], dtype=torch.int32),
+            "cu_seqlens": cu_seqlens,
             "pixel_values_videos": pixels,
         },
         gather_cp_output=False,
@@ -461,6 +504,11 @@ def test_model_owned_thd_keeps_full_ids_and_video_payload(packed_forward):
     assert inputs["position_ids"] is None
     assert inputs["attention_mask"].all()
     assert inputs["pixel_values_videos"] is pixels
+    metadata = inputs["packed_seq_params"]
+    assert metadata.qkv_format == "thd"
+    assert metadata.max_seqlen_q == 4
+    assert metadata.valid_tokens is None
+    torch.testing.assert_close(metadata.cu_seqlens_q, cu_seqlens, atol=0, rtol=0)
 
 
 def test_wrapper_mtp_preserves_thd_supervision_without_padding_mask(packed_forward):

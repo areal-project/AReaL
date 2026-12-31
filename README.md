@@ -183,6 +183,7 @@ For Megatron MoE router replay experiments, see the
 | Task                                                     | Description                                                               | Performance                                                                  |
 | -------------------------------------------------------- | ------------------------------------------------------------------------- | ---------------------------------------------------------------------------- |
 | **[General Agent](examples/agent_workflow/)**            | General agentic training with any agentic frameworks                      | [Guide](docs/en/tutorial/agentic_rl.md)                                      |
+| **[OpenEnv](examples/openenv/)**                         | Check connectivity with Echo or train a GridWorld agent on step rewards   | [Guide](examples/openenv/README.md)                                          |
 | **[Hermes Online RL](examples/hermes/)**                 | End-to-end Online RL loop with Hermes agent under AReaL 2.0               | [Guide](examples/hermes/README.md)                                           |
 | **[Coding Agent RL](examples/swe/)**                     | End-to-end coding-agent RL training with AReaL-SWEAgent/Claude Code Agent | [Guide](examples/swe/README.md)                                              |
 | **[Tau2 Customer Service](examples/tau2/)**              | Customer service agent on Tau2-Bench (retail, airline, telecom)           | [Paper](https://arxiv.org/abs/2601.22607)                                    |

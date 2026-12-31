@@ -10,6 +10,7 @@ import time
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
 from contextlib import asynccontextmanager, contextmanager
 from contextvars import ContextVar
+from functools import partial
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import IO, Any
@@ -31,6 +32,7 @@ from areal.infra.group_recovery import (
     CALLBACK_CLOCK,
     GroupRecoveryPolicy,
     replay_progress_path,
+    retry_stale_recovery_io,
 )
 from areal.infra.workflow_executor import WorkflowContractError
 from areal.utils import logging
@@ -68,6 +70,7 @@ class ArenaRecovery(GroupRecoveryPolicy):
     # Each trainer creates a fresh directory. No state is inherited on restart.
     interval = 1.0
     max_backoff = 60.0
+    confirmation_delay = 5.0
 
     def __init__(
         self,
@@ -88,7 +91,9 @@ class ArenaRecovery(GroupRecoveryPolicy):
 
     def state(self) -> tuple[int, float, float, str, str]:
         try:
-            record = json.loads((self.directory / "state").read_text())
+            record = json.loads(
+                retry_stale_recovery_io((self.directory / "state").read_text)
+            )
         except FileNotFoundError:
             return 0, 0, 0, "", ""
         if record["fatal"]:
@@ -105,20 +110,23 @@ class ArenaRecovery(GroupRecoveryPolicy):
         self, epoch: int, delay: float, fatal: str = "", reference: str = ""
     ) -> None:
         tmp = self.directory / uuid4().hex
-        tmp.write_text(
-            json.dumps(
-                {
-                    "generation": epoch,
-                    "paused": bool(delay),
-                    "delay": delay,
-                    "due": time.time() + delay,
-                    "fatal": fatal,
-                    "revision": uuid4().hex,
-                    "reference": reference,
-                }
-            )
+        payload = json.dumps(
+            {
+                "generation": epoch,
+                "paused": bool(delay),
+                "delay": delay,
+                "due": time.time() + delay,
+                "fatal": fatal,
+                "revision": uuid4().hex,
+                "reference": reference,
+            }
         )
-        os.replace(tmp, self.directory / "state")
+
+        def write_and_replace() -> None:
+            tmp.write_text(payload)
+            os.replace(tmp, self.directory / "state")
+
+        retry_stale_recovery_io(write_and_replace)
 
     async def _publish_locked(
         self, epoch: int, delay: float, fatal: str = "", reference: str = ""
@@ -139,11 +147,14 @@ class ArenaRecovery(GroupRecoveryPolicy):
         except BlockingIOError:
             lock.close()
             return None
+        except OSError:
+            lock.close()
+            raise
         return lock
 
     @asynccontextmanager
     async def probe_lease(self) -> AsyncIterator[bool]:
-        lock = await asyncio.to_thread(self._acquire_lease)
+        lock = await asyncio.to_thread(retry_stale_recovery_io, self._acquire_lease)
         try:
             yield lock is not None
         finally:
@@ -155,6 +166,15 @@ class ArenaRecovery(GroupRecoveryPolicy):
             self._slot_data.get({}), reference=self.client.last_readable_result or ""
         ):
             raise ArenaUnavailable
+
+    async def _probe_service(self, stream: str | None, reference: str) -> bool:
+        if not await self.client.probe_stream(stream):
+            return False
+        if not reference:
+            return True
+        if reference.startswith("/openapi/v1/"):
+            return await self.client.probe_route(reference)
+        return await self.client.probe_known_result(reference)
 
     async def diagnose(
         self, data: dict, *, recovery: bool = False, reference: str = ""
@@ -189,15 +209,18 @@ class ArenaRecovery(GroupRecoveryPolicy):
                         )
                         if not stream and len(self.stream_ids) == 1:
                             stream = next(iter(self.stream_ids.values()))
-                        healthy = await self.client.probe_stream(stream)
                         if recovery:
                             reference = previous_reference
-                        if healthy and reference:
-                            if reference.startswith("/openapi/v1/"):
-                                healthy = await self.client.probe_route(reference)
-                            else:
-                                healthy = await self.client.probe_known_result(
-                                    reference
+                        healthy = await self._probe_service(stream, reference)
+                        if not healthy and not recovery:
+                            # Keep in-flight work in its generation during brief
+                            # gateway failures. The lease serializes confirmation.
+                            await asyncio.sleep(self.confirmation_delay)
+                            healthy = await self._probe_service(stream, reference)
+                            if healthy:
+                                logger.info(
+                                    "Arena service healthy on confirmation, generation=%d",
+                                    epoch,
                                 )
                     except WorkflowContractError as exc:
                         await self._publish_locked(epoch + 1, 0, str(exc))
@@ -251,7 +274,7 @@ class ArenaRecovery(GroupRecoveryPolicy):
     async def note_replay_progress(self) -> None:
         path = self._progress.get()
         if path is not None:
-            await asyncio.to_thread(os.utime, path)
+            await asyncio.to_thread(retry_stale_recovery_io, partial(os.utime, path))
 
     async def run_slot(self, data: dict, episode: Awaitable[Any]) -> Any:
         token = self._slot_data.set(data)
@@ -304,20 +327,25 @@ class ArenaRecovery(GroupRecoveryPolicy):
                     progress = replay_progress_path(
                         str(self.directory / "state"), ctx.task_id, ctx.is_eval
                     )
-                    await asyncio.to_thread(progress.touch)
+                    await asyncio.to_thread(retry_stale_recovery_io, progress.touch)
                     self._progress.set(progress)
                 accepted, value = await self._run_in_epoch(epoch, run_attempt)
                 if accepted:
                     return value
                 replaying = True
         except OSError as exc:
+            logger.exception(
+                "Arena recovery filesystem operation failed (errno=%s)", exc.errno
+            )
             raise WorkflowContractError(
-                "Arena recovery coordination or cleanup failed"
+                f"Arena recovery coordination or cleanup failed (errno={exc.errno})"
             ) from exc
         finally:
             self._progress.reset(token)
             if progress is not None:
-                await asyncio.to_thread(progress.unlink, missing_ok=True)
+                await asyncio.to_thread(
+                    retry_stale_recovery_io, partial(progress.unlink, missing_ok=True)
+                )
 
     async def _run_in_epoch(
         self, epoch: int, run_attempt: Callable[[str], Awaitable[Any]]

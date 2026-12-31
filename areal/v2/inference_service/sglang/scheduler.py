@@ -14,8 +14,9 @@ import zmq
 from sglang.srt.server_args import PortArgs, ServerArgs
 
 from areal.infra.rpc.serialization import serialize_value
+from areal.utils.environ import envs
 
-RESULT_IPC_ENV = "AREAL_AWEX_RESULT_IPC"
+RESULT_IPC_ENV = envs.AREAL_AWEX_RESULT_IPC.name
 
 
 class AwexSchedulerBridge:
@@ -186,7 +187,7 @@ def areal_run_scheduler_process(
 
     import psutil
     from sglang.srt.distributed.parallel_state import abort_distributed_environment
-    from sglang.srt.environ import envs
+    from sglang.srt.environ import envs as sglang_envs
     from sglang.srt.managers.scheduler import Scheduler, configure_scheduler_process
     from sglang.srt.observability.trace import (
         process_tracing_init,
@@ -276,7 +277,7 @@ def areal_run_scheduler_process(
         traceback = get_exception_traceback()
         logger.error(f"Scheduler hit an exception: {traceback}")
         parent_process.send_signal(signal.SIGQUIT)
-        if envs.SGLANG_KILLPG_ON_SCHEDULER_EXCEPTION.get():
+        if sglang_envs.SGLANG_KILLPG_ON_SCHEDULER_EXCEPTION.get():
             try:
                 os.killpg(os.getpgrp(), signal.SIGKILL)
             except Exception:

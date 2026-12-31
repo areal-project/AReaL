@@ -1540,6 +1540,22 @@ class WorkflowExecutor:
             except (WorkflowContractError, RoutingError) as exc:
                 manager.on_rollout_rejected()
                 record_arena_stream_disposition(False)
+                if isinstance(exc, RoutingError) and (
+                    exc.code == "ACQUIRE_CANCELLED"
+                    or (
+                        exc.code == "CONTROL_TIMEOUT"
+                        and exc.retry_key is not None
+                        and exc.retry_key.startswith("backend:")
+                    )
+                ):
+                    trace_session_event(
+                        "mark_finalized",
+                        task_id=task_id,
+                        status="rejected",
+                        reason=exc.code.lower(),
+                    )
+                    await self._clear_rejected_trajectory(traj)
+                    return None
                 trace_session_event(
                     "mark_finalized",
                     task_id=task_id,

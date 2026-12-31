@@ -20,9 +20,48 @@ actor:
 ```
 
 The built-ins are `policy` (PPO, SAPO, or CISPO using the actor defaults), `entropy`
-(negative entropy), and `mopd` (multi-teacher distillation). Entropy must be
-differentiable; for Megatron enable `entropy_requires_grad` and use a compatible LM-head
-configuration. Loss plugins are resolved once on each actor worker.
+(negative entropy), `mopd` (multi-teacher distillation), and `reference_kl` (reference
+policy penalty). Entropy must be differentiable. For Megatron enable
+`entropy_requires_grad` and use a compatible LM-head configuration. Loss plugins are
+resolved once on each actor worker.
+
+(reference-kl)=
+
+## Reference KL
+
+To regularize a named policy, configure `ref`, set `kl_ctl: 0.0`, and leave
+`use_kl_loss` off. An active `reference_kl` term requests reference scoring.
+
+```yaml
+actor:
+  kl_ctl: 0.0
+  losses:
+    policy:
+      implementation: policy
+    reference_kl:
+      implementation: reference_kl
+      coefficient: 0.001
+```
+
+The term uses its own `coefficient` and inherits `kl_loss_type`, `kl_loss_clip`, and
+`rejection_sampling` from the actor. Override inherited values in the term's `kwargs`.
+The k3 estimator clamps the log-ratio and supports an optional output cap. The k2
+estimator uses the full log-ratio.
+
+With `use_decoupled_loss: false`, RL and joint MOPD ignore an inherited `action: mask`,
+even with `recompute_logprob: true`. Pure MOPD can still filter tokens with
+`recompute_logprob: true`. SAPO and score centering skip inherited masks. Explicitly
+requesting an unavailable mask in `kwargs` raises an error. `action: clamp` and
+`rejection_sampling: null` both keep all eligible KL tokens.
+
+Under `ppo_actor/update/`, the example logs the following metrics.
+
+- `reference_kl/loss/avg` is the weighted contribution to the actor loss.
+- `reference_kl/explicit_kl_loss/avg` averages KL over retained tokens.
+- `reference_kl/explicit_kl_clip_ratio/avg` is the fraction of retained tokens whose k3
+  penalty exceeds `kl_loss_clip`. It excludes the internal log-ratio clamp.
+
+The prefix follows the term name. Disabled or zero-coefficient terms emit no metrics.
 
 ## Configuration and precedence
 

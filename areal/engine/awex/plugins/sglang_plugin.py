@@ -60,7 +60,11 @@ def assert_alloc_conf_supports_memory_saver(conf: str) -> None:
 assert_alloc_conf_supports_memory_saver(os.environ.get("PYTORCH_CUDA_ALLOC_CONF", ""))
 
 from areal.utils import pkg_version  # noqa: E402
-from areal.utils.environ import get_float_env_var  # noqa: E402
+from areal.utils.environ import (  # noqa: E402
+    envs,
+    weftmoe_enabled,
+    weftmoe_fp8_enabled,
+)
 from areal.utils.logging import getLogger  # noqa: E402
 
 logger = getLogger("AwexSGLangPlugin")
@@ -177,11 +181,11 @@ def _resolve_transfer_rank(
     multi-GPU server, every TP/PP scheduler inherits the same environment.
     Subtract the server's logical base GPU before adding the dense transfer base.
     """
-    explicit_rank = os.environ.get("AWEX_TRANSFER_RANK")
+    explicit_rank = envs.AWEX_TRANSFER_RANK.get()
     if explicit_rank is not None:
-        transfer_rank = int(explicit_rank)
+        transfer_rank = explicit_rank
     else:
-        explicit_base = os.environ.get("AWEX_TRANSFER_RANK_BASE")
+        explicit_base = os.environ.get(envs.AWEX_TRANSFER_RANK_BASE.name)
         env_rank = os.environ.get("RANK")
         env_world_size = os.environ.get("WORLD_SIZE")
         if (
@@ -243,13 +247,15 @@ class AwexSchedulerPlugin:
         self._initialization_error: Exception | None = None
         self._weight_queue: queue.Queue = queue.Queue()
         self._version = 0
+        self._weftmoe_released: set[str] = set()
+        self._weftmoe_waiting_for_weights = False
+        self._weftmoe_suspended = False
+        self._weftmoe_fp8_discarded = False
         # Positive actor-side proof is published during receiver initialization.
         # Unknown/legacy senders retain conservative visual-cache invalidation.
         self._visual_embeddings_frozen = False
         self._visual_embeddings_initialized = False
-        self._paused_poll_interval_s = max(
-            0.0, get_float_env_var("AWEX_PAUSED_POLL_INTERVAL_S", 0.01)
-        )
+        self._paused_poll_interval_s = max(0.0, envs.AWEX_PAUSED_POLL_INTERVAL_S.get())
 
     @staticmethod
     def _int_attr(scheduler: Any, name: str, default: int) -> int:
@@ -321,7 +327,7 @@ class AwexSchedulerPlugin:
             f"[AWEX] AwexSchedulerPlugin bound {len(methods)} methods to scheduler",
         )
 
-        meta_server_addr = os.environ.get("AWEX_META_SERVER_ADDR")
+        meta_server_addr = envs.AWEX_META_SERVER_ADDR.get()
         if meta_server_addr:
             model = getattr(
                 getattr(
@@ -332,6 +338,8 @@ class AwexSchedulerPlugin:
             )
             if type(model).__name__ == "Qwen4ExpForConditionalGeneration":
                 self._require_receiver().prepare_frozen_weights(meta_server_addr)
+            if weftmoe_fp8_enabled():
+                self._require_receiver().prepare_weftmoe_fp8_metadata()
             self._start_background_worker(meta_server_addr)
             self._patch_event_loop()
 
@@ -402,7 +410,39 @@ class AwexSchedulerPlugin:
                             frozen_draft.tensor_count,
                             frozen_draft.nbytes,
                         )
-                return original_release(filtered, *args, **kwargs)
+                if not weftmoe_enabled():
+                    return original_release(filtered, *args, **kwargs)
+                from sglang.srt.constants import GPU_MEMORY_ALL_TYPES
+
+                # KV and graph requests do not transfer ownership of weights.
+                # The trainer releases KV first, then weights, then graphs.
+                if _includes_weights(filtered) and not self._weftmoe_suspended:
+                    from weftmoe.sglang import suspend
+
+                    idle = getattr(owner, "is_fully_idle", None)
+                    if callable(idle) and not idle():
+                        raise RuntimeError(
+                            "WeftMoE weight release requires an idle scheduler"
+                        )
+                    if self._receiver is not None:
+                        self._receiver.release_fp8_bindings()
+                    discard = weftmoe_fp8_enabled()
+                    suspend(scheduler.tp_worker.model_runner, discard_fp8=discard)
+                    self._weftmoe_suspended = True
+                    self._weftmoe_fp8_discarded = discard
+                try:
+                    result = original_release(filtered, *args, **kwargs)
+                except BaseException:
+                    # SGLang can mark tags before failing partway through release.
+                    self._weftmoe_released.update(
+                        getattr(owner, "offload_tags", None) or ()
+                    )
+                    self._resume_weftmoe_if_ready()
+                    raise
+                self._weftmoe_released.update(
+                    getattr(filtered, "tags", None) or GPU_MEMORY_ALL_TYPES
+                )
+                return result
 
         def _resume(request: Any, *args: Any, **kwargs: Any) -> Any:
             filtered = _filtered_request(request, release=False)
@@ -416,6 +456,13 @@ class AwexSchedulerPlugin:
             if _includes_weights(filtered) and frozen_draft is not None:
                 frozen_draft.restore()
                 logger.info("[AWEX] restored frozen draft weights and buffers")
+            if weftmoe_enabled():
+                tags = getattr(filtered, "tags", None)
+                if tags:
+                    self._weftmoe_released.difference_update(tags)
+                else:
+                    self._weftmoe_released.clear()
+                self._resume_weftmoe_if_ready()
             return result
 
         scheduler.release_memory_occupation = _release
@@ -468,11 +515,29 @@ class AwexSchedulerPlugin:
                 mapping[request_type] = scheduler.flush_cache
         scheduler._areal_awex_memory_transitions_patched = True
 
+    def _resume_weftmoe_if_ready(self) -> None:
+        if (
+            self._weftmoe_suspended
+            and not self._weftmoe_waiting_for_weights
+            and not self._weftmoe_released
+        ):
+            if self._weftmoe_fp8_discarded:
+                raise RuntimeError(
+                    "Cannot resume discarded WeftMoE FP8 weights without an AWEX update"
+                )
+            from weftmoe.sglang import resume
+
+            resume(self._scheduler.tp_worker.model_runner)
+            self._weftmoe_suspended = False
+
     def awex_init_receiver(self, **kwargs: Any) -> None:
         self._require_receiver().initialize(**kwargs)
 
     def awex_receive_weights(self, version: int = 0) -> None:
         self._require_receiver().update_weights(version)
+        self._weftmoe_fp8_discarded = False
+        self._weftmoe_waiting_for_weights = False
+        self._resume_weftmoe_if_ready()
 
     def awex_release_memory(self, tags: list[str] | None = None) -> None:
         self._require_receiver().release_memory(tags)
@@ -571,6 +636,9 @@ class AwexSchedulerPlugin:
         resume_memory_occupation = self._callable(
             self._scheduler, "resume_memory_occupation"
         )
+        # Only a queued update must defer graph restoration until receipt.
+        # A direct onload can also be a rollback with no writer pending.
+        self._weftmoe_waiting_for_weights = self._weftmoe_suspended
         resume_memory_occupation(resume_req)
         logger.info(
             f"[AWEX] main loop: resumed weight memory for v{version} (gpu_id={gpu_id})",
@@ -580,7 +648,7 @@ class AwexSchedulerPlugin:
         # handshake (put weights_update_finished + barrier + get_then_delete
         # write_finished + flush_cache) to the awex-native worker reader.
         try:
-            receiver.update_weights(version)
+            self.awex_receive_weights(version)
             logger.info(
                 f"[AWEX] main loop: weight update done for v{version} (gpu_id={gpu_id})",
             )
@@ -678,7 +746,7 @@ class AwexSchedulerPlugin:
             )
 
         def _maybe_restore_decode_metrics(stage, batch, result):
-            if os.environ.get("AREAL_AWEX_FORCE_SGLANG_METRICS", "1") != "1":
+            if envs.AREAL_AWEX_FORCE_SGLANG_METRICS.get() != "1":
                 return
             if stage != "after_process_batch_result" or batch is None:
                 return
@@ -923,11 +991,11 @@ class AwexSchedulerPlugin:
         _ver_key = _writer_version_key(_get_ip(), physical_gpu_id)
         writer_version_poll_timeout_s = max(
             0.1,
-            get_float_env_var("AWEX_WRITER_VERSION_POLL_TIMEOUT_S", 5.0),
+            envs.AWEX_WRITER_VERSION_POLL_TIMEOUT_S.get(),
         )
         writer_version_log_interval_s = max(
             writer_version_poll_timeout_s,
-            get_float_env_var("AWEX_WRITER_VERSION_LOG_INTERVAL_S", 60.0),
+            envs.AWEX_WRITER_VERSION_LOG_INTERVAL_S.get(),
         )
         last_writer_wait_log_s = 0.0
         version = None
@@ -956,7 +1024,7 @@ class AwexSchedulerPlugin:
         retries = 0
         # Slow online environments can spend tens of minutes between updates.
         # Keep the reader alive across transient wait timeouts.
-        max_retries = int(os.environ.get("AWEX_READER_MAX_RETRIES", "1000"))
+        max_retries = envs.AWEX_READER_MAX_RETRIES.get()
 
         while True:
             try:
@@ -1156,7 +1224,7 @@ def register_awex_plugin() -> None:
             "(pid=%s, CUDA_VISIBLE_DEVICES=%s, AWEX_META_SERVER_ADDR=%s)",
             os.getpid(),
             os.environ.get("CUDA_VISIBLE_DEVICES", ""),
-            os.environ.get("AWEX_META_SERVER_ADDR", ""),
+            envs.AWEX_META_SERVER_ADDR.get(""),
         )
         try:
             _orig_init(self, *args, **kwargs)
@@ -1241,7 +1309,13 @@ def awex_run_scheduler_process(*args, **kwargs):
     """
     import os
 
-    meta_addr = os.environ.get("AWEX_META_SERVER_ADDR")
+    meta_addr = envs.AWEX_META_SERVER_ADDR.get()
+    if weftmoe_enabled():
+        if not meta_addr:
+            raise ValueError("WeftMoE requires AWEX_META_SERVER_ADDR")
+        from weftmoe.sglang import install
+
+        install()
     logger.info(
         "[AWEX] awex_run_scheduler_process starting "
         "(pid=%s, meta_server=%s, CUDA_VISIBLE_DEVICES=%s)",
@@ -1273,7 +1347,7 @@ if __name__ == "__main__":
         "(pid=%s, CUDA_VISIBLE_DEVICES=%s, AWEX_META_SERVER_ADDR=%s)",
         os.getpid(),
         os.environ.get("CUDA_VISIBLE_DEVICES", ""),
-        os.environ.get("AWEX_META_SERVER_ADDR", ""),
+        envs.AWEX_META_SERVER_ADDR.get(""),
     )
 
     from sglang.srt.entrypoints.http_server import launch_server

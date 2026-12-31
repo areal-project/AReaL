@@ -1,5 +1,9 @@
 # Terminal Agent Training with Terminal Bench 1.0
 
+For a one-GPU example using Harbor to manage Docker workspaces, see
+[Terminal-Bench 1.0 with Harbor](harbor/README.md). It has its own entry point, task
+preparation and dependencies.
+
 ## Overview
 
 This example demonstrates how to train terminal agents with AReaL's PPO/GRPO-style

@@ -1092,9 +1092,14 @@ class ArenaOpenAPIClient:
                 "Arena recovery requires the configured stream ID"
             )
         url = f"{self.base_url}/openapi/v1/streams/{quote(stream_id, safe='')}"
+        # The stream-detail API also computes statistics. Allow it to finish
+        # without treating a slow detail read as a stream outage.
+        probe_timeout = 15.0
         try:
-            async with asyncio.timeout(5.0):
-                response = await client.get(url, headers=self._headers, timeout=5.0)
+            async with asyncio.timeout(probe_timeout):
+                response = await client.get(
+                    url, headers=self._headers, timeout=probe_timeout
+                )
         except TimeoutError:
             return False
         except (httpx.InvalidURL, httpx.UnsupportedProtocol) as exc:

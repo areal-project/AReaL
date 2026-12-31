@@ -35,6 +35,26 @@ def test_wait_for_server_dead_process_raises_runtime_error_with_returncode():
 
 
 @pytest.mark.parametrize(
+    ("backend", "server_args", "expected"),
+    [
+        ("vllm:d1", {"max_model_len": 64}, 64),
+        ("sglang:d1", {"context_length": 128}, 128),
+    ],
+)
+def test_local_server_context_limit(backend, server_args, expected, monkeypatch):
+    engine = RemoteInfEngine(
+        InferenceEngineConfig(backend=backend), backend=mock.Mock()
+    )
+    monkeypatch.setattr(remote_inf_engine, "gethostip", lambda: "127.0.0.1")
+    monkeypatch.setattr(remote_inf_engine, "find_free_ports", lambda n: [30000])
+    monkeypatch.setattr(engine, "_wait_for_server", mock.Mock())
+
+    engine.launch_server(server_args)
+
+    assert engine.config.effective_context_length == expected
+
+
+@pytest.mark.parametrize(
     "failure", [TimeoutError("timed out"), RuntimeError("process died")]
 )
 def test_launch_server_shuts_down_the_server_on_any_launch_failure(failure):
@@ -86,13 +106,16 @@ async def test_agenerate_correlates_only_issued_physical_sends(monkeypatch, rout
         )
         response = mock.MagicMock(status=200, content_type="application/json")
         response.json = mock.AsyncMock(return_value=result)
-        context = mock.MagicMock()
-        context.__aenter__.return_value = response
-        return context
+        response.__aenter__.return_value = response
+        return response
+
+    async def request(method, url, *, json, timeout, allow_redirects):
+        assert not allow_redirects
+        return send(url, json=json, timeout=timeout)
 
     session = mock.Mock()
     session.post.side_effect = send
-    session.request.side_effect = lambda method, *args, **kwargs: send(*args, **kwargs)
+    session.request = mock.AsyncMock(side_effect=request)
     monkeypatch.setattr(
         remote_inf_engine.workflow_context,
         "get_aiohttp_session",

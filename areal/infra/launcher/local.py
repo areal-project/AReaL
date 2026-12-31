@@ -37,6 +37,7 @@ from areal.infra.utils.launcher import (
 )
 from areal.infra.utils.proc import build_target_cmd
 from areal.utils import logging, name_resolve, names
+from areal.utils.environ import envs
 from areal.utils.network import find_free_ports
 from areal.utils.offload import get_tms_env_vars
 from areal.utils.recover import check_if_recover
@@ -382,9 +383,7 @@ def local_main(config, run_id: int = 0):
     # Launch trainer entrypoint
     if alloc_mode.type_ != AllocationType.LLM_SERVER_ONLY:
         gpu = nprocs = alloc_mode.train.world_size
-        _env_vars = dict(
-            AREAL_LLM_SERVER_ADDRS=",".join(server_addrs),
-        )
+        _env_vars = {envs.AREAL_LLM_SERVER_ADDRS.name: ",".join(server_addrs)}
         if alloc_mode.gen_backend == "sglang":
             # Required by NCCL weight update group.
             _env_vars["NCCL_CUMEM_ENABLE"] = "0"
@@ -415,7 +414,7 @@ def local_main(config, run_id: int = 0):
                 **actor_env_vars,
                 **_env_vars,
                 **tms_env_vars,
-                "AREAL_SPMD_MODE": "1",
+                envs.AREAL_SPMD_MODE.name: "1",
             },
         )
 

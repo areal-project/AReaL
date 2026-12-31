@@ -352,8 +352,6 @@ class RecoverHandler:
                         name=name,
                     ),
                     name=name,
-                    tokenizer=tokenizer,
-                    processor=processor,
                     base_model_path=base_model_path,
                 )
             recover_info.dump(
@@ -393,8 +391,6 @@ class RecoverHandler:
                 engine_,
                 path=checkpoint_pointer.payload_dir(generation, name),
                 name=name,
-                tokenizer=tokenizer,
-                processor=processor,
                 base_model_path=base_model_path,
                 checkpoint_pointer_path=(
                     checkpoint_pointer.latest_path(save_root)
@@ -564,8 +560,6 @@ class RecoverHandler:
         engine: TrainEngine,
         path: str,
         name: str = "default",
-        tokenizer: PreTrainedTokenizerFast | None = None,
-        processor: AutoProcessor | None = None,
         base_model_path: str | None = None,
         checkpoint_pointer_path: str | None = None,
         checkpoint_pointer_value: str | None = None,
@@ -577,8 +571,6 @@ class RecoverHandler:
             path=path,
             weight_format=weight_format,
             with_optim=with_optim,
-            tokenizer=tokenizer,
-            processor=processor,
             base_model_path=base_model_path,
             checkpoint_pointer_path=checkpoint_pointer_path,
             checkpoint_pointer_value=checkpoint_pointer_value,

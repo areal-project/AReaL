@@ -178,3 +178,34 @@ def test_colocated_launch_preserves_explicit_dense_transfer_base(
 
     assert launch.call_args.kwargs["env"]["AWEX_TRANSFER_RANK_BASE"] == "4"
     assert "_awex_transfer_rank_base" not in build_cmd.call_args.args[0]
+
+
+@pytest.mark.parametrize(
+    ("args", "offset", "expected_base_gpu_id"),
+    [
+        ({"base_gpu_id": 1}, 2, 3),
+        ({}, 2, 2),
+        ({"base_gpu_id": 1}, 0, 1),
+        ({}, 0, None),
+    ],
+)
+def test_launch_server_offsets_base_gpu_id_by_local_device_index(
+    monkeypatch, args, offset, expected_base_gpu_id
+):
+    """Test that a non-colocated server starts on the worker's own device."""
+    platform_cls = type(sglang_remote.current_platform._ensure_initialized())
+    monkeypatch.setattr(
+        platform_cls,
+        "local_device_index",
+        classmethod(lambda cls, local_rank: offset + local_rank),
+    )
+    build_cmd = MagicMock(return_value=["sglang-server"])
+    monkeypatch.setattr(sglang_remote.SGLangConfig, "build_cmd_from_args", build_cmd)
+    monkeypatch.setattr(sglang_remote.subprocess, "Popen", MagicMock())
+
+    sglang_remote.SGLangBackend().launch_server(
+        {"port": 19000, "nccl_port": 19001, **args}
+    )
+
+    launched_args = build_cmd.call_args.args[0]
+    assert launched_args.get("base_gpu_id") == expected_base_gpu_id

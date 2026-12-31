@@ -731,7 +731,7 @@ class DistributedStatsTracker:
             x = self._placeholder_scalar(fill=float("inf"), group=effective_group)
             if effective_group is not None:
                 x = self._all_reduce(x, group=effective_group, op=dist.ReduceOp.MIN)
-            if torch.isinf(x):
+            if torch.isposinf(x):
                 return None
             return float(x)
 
@@ -747,7 +747,7 @@ class DistributedStatsTracker:
         )
         if effective_group is not None:
             x = self._all_reduce(x, group=effective_group, op=dist.ReduceOp.MIN)
-        if torch.isinf(x):
+        if torch.isposinf(x):
             return None
         return float(x)
 
@@ -766,7 +766,7 @@ class DistributedStatsTracker:
             x = self._placeholder_scalar(fill=-float("inf"), group=effective_group)
             if effective_group is not None:
                 x = self._all_reduce(x, group=effective_group, op=dist.ReduceOp.MAX)
-            if torch.isinf(x):
+            if torch.isneginf(x):
                 return None
             return float(x)
 
@@ -782,7 +782,7 @@ class DistributedStatsTracker:
         )
         if effective_group is not None:
             x = self._all_reduce(x, group=effective_group, op=dist.ReduceOp.MAX)
-        if torch.isinf(x):
+        if torch.isneginf(x):
             return None
         return float(x)
 
