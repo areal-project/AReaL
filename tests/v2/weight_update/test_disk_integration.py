@@ -17,6 +17,7 @@ from tests.v2.weight_update.test_nccl_integration import (
 )
 
 from areal.infra.platforms import current_platform
+from areal.infra.rpc.serialization import deserialize_value
 from areal.v2.weight_update.gateway.app import create_app
 from areal.v2.weight_update.gateway.config import (
     PairInfo,
@@ -281,18 +282,52 @@ class TestDiskUpdateWeights:
         )
         app.state.registry.register(pair_info)
 
-    def test_disk_update_versioned_save_path(self, client, app):
-        called_urls: list[tuple[str, str]] = []
-        app.state.http_session = _make_mock_aiohttp_session(called_urls)
+    @pytest.mark.parametrize(
+        ("backend", "route", "extra_args"),
+        [
+            ("sglang", "/update_weights_from_disk", {"abort_all_requests": True}),
+            ("vllm", "/areal_update_weights", {}),
+        ],
+    )
+    def test_full_weight_update_uses_backend_route(
+        self, client, app, backend, route, extra_args
+    ):
+        pair = app.state.registry.get_by_name("test_disk")
+        pair.inference_backend = backend
+        posts = []
 
-        client.post(
+        @asynccontextmanager
+        async def fake_post(url, *, json, **kwargs):
+            posts.append((url, json))
+            resp = MagicMock()
+            resp.json = AsyncMock(return_value={"success": True, "message": "ok"})
+            if (
+                url.startswith("http://infer:9000")
+                and url != f"http://infer:9000{route}"
+            ):
+                resp.raise_for_status.side_effect = aiohttp.ClientResponseError(
+                    MagicMock(real_url=url), (), status=404, message="Not Found"
+                )
+            yield resp
+
+        app.state.http_session = MagicMock(post=fake_post)
+        resp = client.post(
             "/update_weights",
             json={"pair_name": "test_disk", "version": 42},
             headers=ADMIN_HEADERS,
         )
-
-        save_url = next(url for _, url in called_urls if "/save" in url)
+        assert resp.status_code == 200
+        assert resp.json()["status"] == "ok", resp.json()["error"]
+        (save_url, save_payload), reload_post = posts
         assert save_url == "http://train:8000/save"
+        (meta,) = deserialize_value(save_payload["args"])
+        assert meta.path == "/shared/weights/weight_update_v42"
+        assert meta.weight_format == "hf"
+        assert meta.with_optim is False
+        assert reload_post == (
+            f"http://infer:9000{route}",
+            {"model_path": meta.path, **extra_args},
+        )
 
     def test_disk_update_not_found_pair(self, client, app):
         resp = client.post(

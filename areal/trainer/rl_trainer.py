@@ -528,52 +528,10 @@ class PPOTrainer:
         # Proxy worker initialization (lazy, for AgentWorkflow support)
         self._proxy_started = False
 
-        # Prepare weight update meta and connect to inference engine.
-        # v2 controllers pick transport from use_lora: LoRA must go through
-        # disk (P2P transports cannot carry PEFT-wrapped tensors); non-LoRA
-        # uses awex. v1 keeps the legacy weight_update_mode dispatch.
-        if self.config.actor._version == "v2":
-            if config.actor.use_lora:
-                disk_kwargs: dict[str, Any] = {
-                    "experiment_name": config.experiment_name,
-                    "trial_name": config.trial_name,
-                    "file_root": config.cluster.fileroot,
-                    "name": "default",
-                    "clear_checkpoint_after_load": True,
-                    "use_lora": config.actor.use_lora,
-                    "lora_name": config.gconfig.lora_name,
-                    "base_model_name": config.actor.path,
-                    # Keep enough recent adapter versions for off-policy
-                    # rollouts (max_head_offpolicyness) plus a safety margin;
-                    # older versions are unloaded to bound sglang VRAM and
-                    # avoid the adapter-accumulation hang.
-                    "lora_keep_versions": config.rollout.max_head_offpolicyness + 2,
-                }
-                self.weight_update_meta = WeightUpdateMeta.from_disk(**disk_kwargs)
-            else:
-                self.weight_update_meta = WeightUpdateMeta.from_awex()
-        elif self.config.actor.weight_update_mode == "disk":
-            disk_kwargs = {
-                "experiment_name": config.experiment_name,
-                "trial_name": config.trial_name,
-                "file_root": config.cluster.fileroot,
-                "name": "default",
-                "clear_checkpoint_after_load": True,
-            }
-            if config.actor.use_lora:
-                disk_kwargs.update(
-                    {
-                        "use_lora": config.actor.use_lora,
-                        "lora_name": config.gconfig.lora_name,
-                        "base_model_name": config.actor.path,
-                        # Keep enough recent adapter versions for off-policy
-                        # rollouts (max_head_offpolicyness) plus a safety margin;
-                        # older versions are unloaded to bound sglang VRAM and
-                        # avoid the adapter-accumulation hang.
-                        "lora_keep_versions": config.rollout.max_head_offpolicyness + 2,
-                    }
-                )
-            self.weight_update_meta = WeightUpdateMeta.from_disk(**disk_kwargs)
+        if config.actor._version == "v2":
+            self.weight_update_meta = self._build_v2_weight_update_meta()
+        elif config.actor.weight_update_mode == "disk":
+            self.weight_update_meta = self._build_disk_weight_update_meta()
         elif self.config.actor.weight_update_mode == "xccl":
             # NCCL/XCCL weight update (v1 only)
             xccl_kwargs: dict[str, Any] = {
@@ -644,6 +602,38 @@ class PPOTrainer:
         self._config_perf_tracer()
         self._apply_initial_offload_policy()
 
+    def _v2_uses_disk_weight_update(self) -> bool:
+        actor = self.config.actor
+        # V2 has no XCCL transport. Keep AWEX as the SGLang full-weight default.
+        return (
+            actor.use_lora
+            or actor.weight_update_mode == "disk"
+            or self.rollout_alloc.backend == "vllm"
+        )
+
+    def _build_v2_weight_update_meta(self) -> WeightUpdateMeta:
+        if self._v2_uses_disk_weight_update():
+            return self._build_disk_weight_update_meta()
+        return WeightUpdateMeta.from_awex()
+
+    def _build_disk_weight_update_meta(self) -> WeightUpdateMeta:
+        config = self.config
+        lora_kwargs: dict[str, Any] = {}
+        if config.actor.use_lora:
+            lora_kwargs = {
+                "use_lora": True,
+                "lora_name": config.gconfig.lora_name,
+                "base_model_name": config.actor.path,
+                # Retain adapters for off-policy rollouts plus a safety margin.
+                "lora_keep_versions": config.rollout.max_head_offpolicyness + 2,
+            }
+        return WeightUpdateMeta.from_disk(
+            experiment_name=config.experiment_name,
+            trial_name=config.trial_name,
+            file_root=config.cluster.fileroot,
+            **lora_kwargs,
+        )
+
     def _should_initialize_eval_rollout(self) -> bool:
         """Return whether this trainer has evaluation data to serve."""
         return not self._online_mode and self.valid_dataloader is not None
@@ -668,10 +658,8 @@ class PPOTrainer:
     def _is_v1_awex_colocate(self, config: PPOConfig) -> bool:
         """Whether this run is the v1 AWEX colocated actor-rollout setup.
 
-        ``weight_update_mode`` alone is not enough: controller v2 selects AWEX
-        from ``use_lora`` and never reads that field, so a v2 separation run may
-        legitimately carry ``weight_update_mode="awex"`` and would otherwise
-        take the v1 colocation handover.
+        A v2 separation run may also specify ``weight_update_mode="awex"``
+        and must not take the v1 colocation handover.
 
         The scheduling strategy is deliberately not part of this check. v1 AWEX
         only exists colocated and runs opt in through ``weight_update_mode``
@@ -2166,11 +2154,8 @@ class PPOTrainer:
     def _validate_weight_update_model(self) -> None:
         """Reject Qwen2/Qwen2.5 text models on the Megatron AWEX path."""
         actor = self.config.actor
-        # Controller v2 selects disk for LoRA and AWEX otherwise, regardless
-        # of weight_update_mode. FSDP uses HF parameter layout and bypasses
-        # the Megatron model converter. Controller v1 dispatches on the field.
         if actor._version == "v2" and (
-            actor.use_lora or self.actor_alloc.backend != "megatron"
+            self.actor_alloc.backend != "megatron" or self._v2_uses_disk_weight_update()
         ):
             return
         if actor._version == "v1" and actor.weight_update_mode in ("disk", "xccl"):
@@ -2186,8 +2171,7 @@ class PPOTrainer:
         ):
             raise ValueError(
                 "Qwen2/Qwen2.5 text models do not support Megatron AWEX weight updates. "
-                "For v1, set actor.weight_update_mode=disk or xccl. "
-                "For v2, set actor.use_lora=True to select disk adapter updates."
+                "Set actor.weight_update_mode=disk or, for v1, use xccl."
             )
 
     def _resolve_actor_r3_moe_config(self) -> R3MoEConfig:
@@ -2323,6 +2307,15 @@ class PPOTrainer:
             raise ValueError(
                 f"actor._version ('{actor_version}') and rollout._version "
                 f"('{rollout_version}') must match. Both must be 'v1' or both 'v2'."
+            )
+        if (
+            actor_version == "v2"
+            and rollout_backend == "vllm"
+            and self.config.actor.weight_update_mode == "awex"
+        ):
+            raise ValueError(
+                "vLLM does not support AWEX weight updates. "
+                "Set actor.weight_update_mode=disk."
             )
         self._validate_weight_update_model()
         if self.config.mopd is not None:

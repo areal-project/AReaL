@@ -739,17 +739,15 @@ def create_app(config: WeightUpdateConfig | None = None) -> FastAPI:
                     *[_unload(url) for url in pair_info.inference_worker_urls]
                 )
         else:
+            if pair_info.inference_backend == "vllm":
+                route = "/areal_update_weights"
+                payload = {"model_path": save_path}
+            else:
+                route = "/update_weights_from_disk"
+                payload = {"model_path": save_path, "abort_all_requests": True}
             await asyncio.gather(
                 *[
-                    _post_json(
-                        session,
-                        f"{url}/update_weights_from_disk",
-                        timeout_s,
-                        json_data={
-                            "model_path": save_path,
-                            "abort_all_requests": True,
-                        },
-                    )
+                    _post_json(session, f"{url}{route}", timeout_s, json_data=payload)
                     for url in pair_info.inference_worker_urls
                 ]
             )

@@ -355,8 +355,9 @@ class TestGatewayTrainControllerClearBatches:
 
 
 class TestConnectEngine:
+    @pytest.mark.parametrize("use_lora", [False, True])
     @pytest.mark.parametrize("backend", ["sglang", "vllm"])
-    def test_disk_lora_connects_with_rollout_backend(self, backend):
+    def test_disk_connects_with_rollout_backend(self, backend, use_lora):
         controller = _make_controller()
         controller._role = "actor"
         controller._worker_addrs = ["http://train:8000"]
@@ -368,9 +369,9 @@ class TestConnectEngine:
         meta = WeightUpdateMeta(
             type="disk",
             path="/shared/weight_update",
-            use_lora=True,
-            lora_name="my-adapter",
-            lora_keep_versions=2,
+            use_lora=use_lora,
+            lora_name="my-adapter" if use_lora else "",
+            lora_keep_versions=2 if use_lora else 0,
         )
 
         with patch(
@@ -386,9 +387,9 @@ class TestConnectEngine:
             inference_worker_urls=["http://infer:9000"],
             mode="disk",
             save_path="/shared/weight_update",
-            use_lora=True,
-            lora_name="my-adapter",
-            lora_keep_versions=2,
+            use_lora=use_lora,
+            lora_name=meta.lora_name,
+            lora_keep_versions=meta.lora_keep_versions,
             inference_backend=backend,
         )
 
