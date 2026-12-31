@@ -37,7 +37,7 @@ from areal.experimental.engine.archon_engine import ArchonEngine
 
 # Use a small model for testing
 DEFAULT_MODEL_PATH = get_model_path(
-    "/storage/openpsi/models/Qwen__Qwen3-0.6B/", "Qwen/Qwen3-0.6B"
+    "/path/to/models/Qwen__Qwen3-0.6B/", "Qwen/Qwen3-0.6B"
 )
 
 

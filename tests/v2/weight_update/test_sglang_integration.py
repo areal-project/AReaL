@@ -32,7 +32,7 @@ SERVER_STARTUP_TIMEOUT = 180
 
 def _get_test_model_path() -> str:
     """Get a small model path for testing — prefer local, fall back to HF."""
-    local = "/storage/openpsi/models/Qwen__Qwen3-0.6B/"
+    local = "/path/to/models/Qwen__Qwen3-0.6B/"
     if os.path.isdir(local):
         return local
     return "Qwen/Qwen3-0.6B"

@@ -162,10 +162,10 @@ def test_pp_e2e_train(tmp_path_factory, engine_type):
     experiments_path = tmp_path_factory.mktemp("experiments")
     name_resolve_path = tmp_path_factory.mktemp("name_resolve")
     model_path = get_model_path(
-        "/storage/openpsi/models/Qwen__Qwen2.5-1.5B-Instruct",
+        "/path/to/models/Qwen__Qwen2.5-1.5B-Instruct",
         "Qwen/Qwen2.5-1.5B-Instruct",
     )
-    dataset_path = get_dataset_path("/storage/openpsi/data/gsm8k", "openai/gsm8k")
+    dataset_path = get_dataset_path("/path/to/data/gsm8k", "openai/gsm8k")
 
     cfg = ENGINE_CONFIGS[engine_type]
     example_file = "examples/math/gsm8k_rl.py"

@@ -19,9 +19,7 @@ from areal.utils.hf_utils import load_hf_tokenizer
 pytestmark = pytest.mark.sglang
 EXPR_NAME = "test_openai"
 TRIAL_NAME = "trial_0"
-MODEL_PATH = get_model_path(
-    "/storage/openpsi/models/Qwen__Qwen3-0.6B/", "Qwen/Qwen3-0.6B"
-)
+MODEL_PATH = get_model_path("/path/to/models/Qwen__Qwen3-0.6B/", "Qwen/Qwen3-0.6B")
 PORT, DIST_PORT = network.find_free_ports(2)
 HOST = network.gethostip()
 # set a large timeout since we may need to download the model from hub

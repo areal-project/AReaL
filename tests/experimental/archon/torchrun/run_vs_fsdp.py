@@ -27,7 +27,7 @@ from areal.utils.hf_utils import load_hf_tokenizer
 
 MODEL_PATHS = {
     "qwen2": get_model_path(
-        "/storage/openpsi/models/Qwen__Qwen2.5-0.5B-Instruct/",
+        "/path/to/models/Qwen__Qwen2.5-0.5B-Instruct/",
         "Qwen/Qwen2.5-0.5B-Instruct",
     ),
 }
@@ -108,7 +108,7 @@ def test_archon_vs_fsdp_logits(model_type: str, output: str | None = None):
     print(f"[Rank {rank}] Testing Archon vs FSDP logits with world_size={world_size}")
 
     model_path = MODEL_PATHS[model_type]
-    gsm8k_path = get_dataset_path("/storage/openpsi/data/gsm8k", "openai/gsm8k")
+    gsm8k_path = get_dataset_path("/path/to/data/gsm8k", "openai/gsm8k")
 
     # Create batch
     batch = create_batch(model_path, gsm8k_path)

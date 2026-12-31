@@ -22,13 +22,13 @@ from huggingface_hub import snapshot_download
 # Constants
 # =============================================================================
 
-LOCAL_MODEL_PATH = "/storage/openpsi/models/Qwen__Qwen3-0.6B/"
+LOCAL_MODEL_PATH = "/path/to/models/Qwen__Qwen3-0.6B/"
 HF_MODEL_ID = "Qwen/Qwen3-0.6B"
 SERVER_STARTUP_TIMEOUT = 180  # seconds
 EXPR_NAME = "test_gateway_controller_integration"
 TRIAL_NAME = "trial_0"
 
-VLM_LOCAL_MODEL_PATH = "/storage/openpsi/models/Qwen3-VL-2B-Instruct"
+VLM_LOCAL_MODEL_PATH = "/path/to/models/Qwen3-VL-2B-Instruct"
 VLM_HF_MODEL_ID = "Qwen/Qwen3-VL-2B-Instruct"
 
 

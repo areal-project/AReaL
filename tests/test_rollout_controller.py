@@ -1286,9 +1286,7 @@ def test_rollout_controller_integration(tmp_path):
 
     from areal.engine.sglang_remote import RemoteSGLangEngine
 
-    model_path = get_model_path(
-        "/storage/openpsi/models/Qwen__Qwen3-0.6B/", "Qwen/Qwen3-0.6B"
-    )
+    model_path = get_model_path("/path/to/models/Qwen__Qwen3-0.6B/", "Qwen/Qwen3-0.6B")
     tokenizer = load_hf_tokenizer(model_path)
     fileroot = tmp_path / "fileroot"
     fileroot.mkdir()

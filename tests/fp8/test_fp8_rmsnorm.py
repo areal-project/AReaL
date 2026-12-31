@@ -27,11 +27,9 @@ from areal.utils import logging
 
 logger = logging.getLogger("FP8 BF16 RMSNorm Test")
 
-MODEL_PATH_BF16 = get_model_path(
-    "/storage/openpsi/models/Qwen__Qwen3-0.6B/", "Qwen/Qwen3-0.6B"
-)
+MODEL_PATH_BF16 = get_model_path("/path/to/models/Qwen__Qwen3-0.6B/", "Qwen/Qwen3-0.6B")
 MODEL_PATH_FP8 = get_model_path(
-    "/storage/openpsi/models/Qwen__Qwen3-0.6B-FP8/", "Qwen/Qwen3-0.6B-FP8"
+    "/path/to/models/Qwen__Qwen3-0.6B-FP8/", "Qwen/Qwen3-0.6B-FP8"
 )
 
 

@@ -41,7 +41,7 @@ def test_grpo(tmp_path: Path, backend: str, inference: str) -> None:
 
     local_model_path = config.actor.path.replace("/", "__")
     model_path = get_model_path(
-        os.path.join("/storage/openpsi/models", local_model_path),
+        os.path.join("/path/to/models", local_model_path),
         config.actor.path,
     )
     config.actor.path = model_path
@@ -52,7 +52,7 @@ def test_grpo(tmp_path: Path, backend: str, inference: str) -> None:
 
     local_dataset_path = config.train_dataset.path.replace("/", "__")
     dataset_path = get_dataset_path(
-        os.path.join("/storage/openpsi/data", local_dataset_path),
+        os.path.join("/path/to/data", local_dataset_path),
         config.train_dataset.path,
     )
     config.train_dataset.path = dataset_path

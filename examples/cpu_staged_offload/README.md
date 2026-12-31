@@ -75,8 +75,8 @@ both comparison runs. To run the baseline, repeat the command with
 `trial_name=baseline actor.megatron.cpu_staged_offload.enabled=false`.
 
 Both runs completed three PPO updates and three AWEX weight updates on a single node
-with eight L20X GPUs. They used the same fixed 512-record DAPO subset, seed, batch size
-8, two samples per prompt, and 128 generated tokens per sample. The local Base model was
+with eight GPUs. They used the same fixed 512-record DAPO subset, seed, batch size 8,
+two samples per prompt, and 128 generated tokens per sample. The local Base model was
 downloaded at revision `0f0813072d2358973511097385626f21fcb6d422`.
 
 | Peak memory per GPU (GiB) | Staged on | Staged off |

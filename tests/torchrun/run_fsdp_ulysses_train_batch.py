@@ -18,11 +18,9 @@ from areal.infra.platforms import current_platform
 from areal.utils.data import tensor_container_to
 
 MODEL_PATHS = {
-    "qwen3": get_model_path(
-        "/storage/openpsi/models/Qwen__Qwen3-0.6B/", "Qwen/Qwen3-0.6B"
-    ),
+    "qwen3": get_model_path("/path/to/models/Qwen__Qwen3-0.6B/", "Qwen/Qwen3-0.6B"),
     "qwen3moe": get_model_path(
-        "/storage/openpsi/models/Qwen__Qwen3-30B-A3B/", "Qwen/Qwen3-30B-A3B"
+        "/path/to/models/Qwen__Qwen3-30B-A3B/", "Qwen/Qwen3-30B-A3B"
     ),
 }
 

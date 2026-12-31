@@ -129,9 +129,7 @@ class TestSerializationRoundTrip:
     def test_tokenizer(self):
         """Test Hugging Face tokenizer serialization."""
         original = AutoTokenizer.from_pretrained(
-            get_model_path(
-                "/storage/openpsi/models/Qwen__Qwen3-0.6B", "Qwen/Qwen3-0.6B"
-            )
+            get_model_path("/path/to/models/Qwen__Qwen3-0.6B", "Qwen/Qwen3-0.6B")
         )
 
         serialized = serialize_value(original)
@@ -147,7 +145,7 @@ class TestSerializationRoundTrip:
 
         original = AutoProcessor.from_pretrained(
             get_model_path(
-                "/storage/openpsi/models/Qwen2.5-VL-3B-Instruct",
+                "/path/to/models/Qwen2.5-VL-3B-Instruct",
                 "Qwen/Qwen2.5-VL-3B-Instruct",
             )
         )

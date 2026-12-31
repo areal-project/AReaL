@@ -17,9 +17,7 @@ from areal.engine import FSDPEngine
 from areal.infra.platforms import current_platform
 from areal.utils import seeding
 
-MODEL_PATH = get_model_path(
-    "/storage/openpsi/models/Qwen__Qwen3-0.6B/", "Qwen/Qwen3-0.6B"
-)
+MODEL_PATH = get_model_path("/path/to/models/Qwen__Qwen3-0.6B/", "Qwen/Qwen3-0.6B")
 
 
 def write_result(out: str, succ: bool):

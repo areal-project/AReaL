@@ -30,7 +30,7 @@ pytestmark = pytest.mark.sglang
 
 EXPR_NAME = "test_proxy_integration"
 TRIAL_NAME = "trial_0"
-LOCAL_MODEL_PATH = "/storage/openpsi/models/Qwen__Qwen3-0.6B/"
+LOCAL_MODEL_PATH = "/path/to/models/Qwen__Qwen3-0.6B/"
 HF_MODEL_ID = "Qwen/Qwen3-0.6B"
 RUN_SERVER_TIMEOUT = 180
 

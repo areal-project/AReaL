@@ -89,14 +89,14 @@ def test_weight_transfer_lifecycle_2gpu(tmp_path_factory):
 
 
 def _get_test_model_path() -> str:
-    local = "/storage/openpsi/models/Qwen__Qwen3-0.6B/"
+    local = "/path/to/models/Qwen__Qwen3-0.6B/"
     if os.path.isdir(local):
         return local
     return "Qwen/Qwen3-0.6B"
 
 
 def _get_test_moe_model_path() -> str:
-    local = "/storage/openpsi/models/Qwen__Qwen3-30B-A3B/"
+    local = "/path/to/models/Qwen__Qwen3-30B-A3B/"
     if os.path.isdir(local):
         return local
     return "Qwen/Qwen3-30B-A3B"

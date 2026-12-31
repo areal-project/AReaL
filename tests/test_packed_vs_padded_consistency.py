@@ -47,12 +47,8 @@ def mock_padded_llm_data():
     )
 
 
-QWEN3_PATH = get_model_path(
-    "/storage/openpsi/models/Qwen__Qwen3-0.6B/", "Qwen/Qwen3-0.6B"
-)
-QWEN25_PATH = get_model_path(
-    "/storage/openpsi/models/Qwen__Qwen2.5-1.5B/", "Qwen/Qwen2.5-1.5B"
-)
+QWEN3_PATH = get_model_path("/path/to/models/Qwen__Qwen3-0.6B/", "Qwen/Qwen3-0.6B")
+QWEN25_PATH = get_model_path("/path/to/models/Qwen__Qwen2.5-1.5B/", "Qwen/Qwen2.5-1.5B")
 
 
 @pytest.mark.parametrize(
@@ -114,19 +110,19 @@ def test_llm_consistency(model_path, mock_padded_llm_data):
 
 
 QWEN25_VL_PATH = get_model_path(
-    "/storage/openpsi/models/Qwen2.5-VL-3B-Instruct", "Qwen/Qwen2.5-VL-3B-Instruct"
+    "/path/to/models/Qwen2.5-VL-3B-Instruct", "Qwen/Qwen2.5-VL-3B-Instruct"
 )
 QWEN3_VL_PATH = get_model_path(
-    "/storage/openpsi/models/Qwen3-VL-2B-Instruct", "Qwen/Qwen3-VL-2B-Instruct"
+    "/path/to/models/Qwen3-VL-2B-Instruct", "Qwen/Qwen3-VL-2B-Instruct"
 )
 # GEMMA3 requires special authentication to download
 # Use it if it's available, but do not make it a hard dependency for the test
 GEMMA3_PATH = None
 if os.path.exists(
-    os.getenv("AREAL_CI_GEMMA3_PATH", "/storage/openpsi/models/google__gemma-3-4b-it/")
+    os.getenv("AREAL_CI_GEMMA3_PATH", "/path/to/models/google__gemma-3-4b-it/")
 ):
     GEMMA3_PATH = get_model_path(
-        "/storage/openpsi/models/google__gemma-3-4b-it/", "google/gemma-3-4b-it"
+        "/path/to/models/google__gemma-3-4b-it/", "google/gemma-3-4b-it"
     )
 
 

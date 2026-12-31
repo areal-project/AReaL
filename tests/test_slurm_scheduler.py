@@ -26,7 +26,7 @@ if shutil.which("srun") is None:
         "srun executable not found, skipping integration tests", allow_module_level=True
     )
 
-ROOT_NFS_PATH = Path("/storage/openpsi/")
+ROOT_NFS_PATH = Path("/path/to/")
 # ============================================================================
 # Fixtures
 # ============================================================================

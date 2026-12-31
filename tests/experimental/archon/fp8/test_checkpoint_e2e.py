@@ -7,10 +7,10 @@ import torch
 from areal.utils.network import find_free_ports
 
 FP8_MODEL_PATH = os.environ.get(
-    "AREAL_FP8_MODEL_PATH", "/storage/openpsi/models/Qwen__Qwen3-1.7B-FP8"
+    "AREAL_FP8_MODEL_PATH", "/path/to/models/Qwen__Qwen3-1.7B-FP8"
 )
 BF16_MODEL_PATH = os.environ.get(
-    "AREAL_BF16_MODEL_PATH", "/storage/openpsi/models/Qwen__Qwen3-1.7B"
+    "AREAL_BF16_MODEL_PATH", "/path/to/models/Qwen__Qwen3-1.7B"
 )
 
 pytestmark = pytest.mark.skipif(

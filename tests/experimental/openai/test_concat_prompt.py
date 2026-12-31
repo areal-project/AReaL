@@ -19,7 +19,7 @@ from areal.experimental.openai.types import InteractionWithTokenLogpReward
 from areal.utils.hf_utils import apply_chat_template, load_hf_tokenizer
 
 MODEL_PATH = "Qwen/Qwen3-0.6B"
-LOCAL_MODEL_PATH = "/storage/openpsi/models/Qwen__Qwen3-0.6B"
+LOCAL_MODEL_PATH = "/path/to/models/Qwen__Qwen3-0.6B"
 
 # Fixed fake response content for testing
 FAKE_RESPONSE_CONTENT = "<think>\na\n</think>\n\n111"

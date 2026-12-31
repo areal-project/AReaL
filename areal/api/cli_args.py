@@ -1483,7 +1483,7 @@ class SchedulingSpec:
     )
     port_count: int = field(default=2, metadata={"help": "Number of ports to expose"})
     image: str = field(
-        default="/storage/openpsi/images/areal-latest.sif",
+        default="/path/to/images/areal-latest.sif",
         metadata={
             "help": "Docker/Singularity container image to use. "
             "Currently only used by Slurm. Will be potentially used by Kubernetes in the future."

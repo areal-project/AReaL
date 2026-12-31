@@ -80,7 +80,7 @@ def main():
     world_size = dist.get_world_size()
 
     model_path = _resolve_model_path(
-        "/storage/openpsi/models/Qwen__Qwen3-0.6B/", "Qwen/Qwen3-0.6B"
+        "/path/to/models/Qwen__Qwen3-0.6B/", "Qwen/Qwen3-0.6B"
     )
 
     config = TrainEngineConfig(

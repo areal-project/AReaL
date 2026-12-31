@@ -18,7 +18,7 @@ The default config enables R3:
 
 ```bash
 export MOONLIGHT_MODEL_PATH=/workspace/models/Moonlight-16B-A3B-Instruct
-export GSM8K_DATA_PATH=/storage/openpsi/data/gsm8k
+export GSM8K_DATA_PATH=/path/to/data/gsm8k
 
 python -m examples.r3.gsm8k_rlvr \
   --config examples/r3/gsm8k_rlvr_moonlight.yaml
@@ -48,8 +48,7 @@ The examples assume:
 
 - `MOONLIGHT_MODEL_PATH` points to a local Moonlight checkpoint, for example
   `/workspace/models/Moonlight-16B-A3B-Instruct`.
-- `GSM8K_DATA_PATH` points to a local GSM8K dataset, for example
-  `/storage/openpsi/data/gsm8k`.
+- `GSM8K_DATA_PATH` points to a local GSM8K dataset, for example `/path/to/data/gsm8k`.
 - SGLang supports returning routed experts for the local MoE model.
 
 The committed configs are short smoke runs (`total_train_steps=3`,

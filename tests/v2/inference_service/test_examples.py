@@ -32,7 +32,7 @@ def test_tau2_rollout(tmp_path_factory):
             f"TAU2_DATA_DIR ({tau2_data_dir}) does not exist. Skipping tau2 test."
         )
 
-    chat_template_path = "/storage/openpsi/data/qwen3_nonthinking.jinja"
+    chat_template_path = "/path/to/data/qwen3_nonthinking.jinja"
     if not os.path.exists(chat_template_path):
         pytest.skip(f"Chat template not found at {chat_template_path}")
 
@@ -43,9 +43,7 @@ def test_tau2_rollout(tmp_path_factory):
 
     experiments_path = tmp_path_factory.mktemp("experiments")
     name_resolve_path = tmp_path_factory.mktemp("name_resolve")
-    model_path = get_model_path(
-        "/storage/openpsi/models/Qwen__Qwen3-0.6B", "Qwen/Qwen3-0.6B"
-    )
+    model_path = get_model_path("/path/to/models/Qwen__Qwen3-0.6B", "Qwen/Qwen3-0.6B")
 
     visible_devices = os.getenv(
         current_platform.device_control_env_var,

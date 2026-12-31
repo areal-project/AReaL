@@ -112,23 +112,23 @@ class _LazyModelPaths(Mapping[str, str]):
 # Dense models (fast to instantiate even on meta device)
 _DENSE_MODEL_PATH_SPECS = {
     "qwen2": (
-        "/storage/openpsi/models/Qwen__Qwen2.5-0.5B-Instruct/",
+        "/path/to/models/Qwen__Qwen2.5-0.5B-Instruct/",
         "Qwen/Qwen2.5-0.5B-Instruct",
     ),
     "qwen3": (
-        "/storage/openpsi/models/Qwen__Qwen3-0.6B/",
+        "/path/to/models/Qwen__Qwen3-0.6B/",
         "Qwen/Qwen3-0.6B",
     ),
     "qwen3_5": (
-        "/storage/openpsi/models/Qwen__Qwen3.5-0.8B/",
+        "/path/to/models/Qwen__Qwen3.5-0.8B/",
         "Qwen/Qwen3.5-0.8B",
     ),
     "qwen2_5_vl": (
-        "/storage/openpsi/models/Qwen__Qwen2.5-VL-3B-Instruct/",
+        "/path/to/models/Qwen__Qwen2.5-VL-3B-Instruct/",
         "Qwen/Qwen2.5-VL-3B-Instruct",
     ),
     "qwen3_vl": (
-        "/storage/openpsi/models/Qwen__Qwen3-VL-2B-Instruct/",
+        "/path/to/models/Qwen__Qwen3-VL-2B-Instruct/",
         "Qwen/Qwen3-VL-2B-Instruct",
     ),
 }
@@ -137,15 +137,15 @@ DENSE_MODEL_PATHS = _LazyModelPaths(_DENSE_MODEL_PATH_SPECS)
 # MoE models (slow to instantiate due to large number of experts)
 _MOE_MODEL_PATH_SPECS = {
     "qwen3_moe": (
-        "/storage/openpsi/models/Qwen__Qwen3-30B-A3B/",
+        "/path/to/models/Qwen__Qwen3-30B-A3B/",
         "Qwen/Qwen3-30B-A3B",
     ),
     "qwen3_5_moe": (
-        "/storage/openpsi/models/Qwen__Qwen3.5-35B-A3B",
+        "/path/to/models/Qwen__Qwen3.5-35B-A3B",
         "Qwen/Qwen3.5-35B-A3B",
     ),
     "qwen3_vl_moe": (
-        "/storage/openpsi/models/Qwen__Qwen3-VL-30B-A3B-Instruct/",
+        "/path/to/models/Qwen__Qwen3-VL-30B-A3B-Instruct/",
         "Qwen/Qwen3-VL-30B-A3B-Instruct",
     ),
 }

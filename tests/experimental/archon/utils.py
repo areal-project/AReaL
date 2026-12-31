@@ -69,7 +69,7 @@ def get_model_path_for_type(model_type: str) -> str | None:
     return MODEL_PATHS.get(model_type)
 
 
-DATASET_PATH = get_dataset_path("/storage/openpsi/data/gsm8k", "openai/gsm8k")
+DATASET_PATH = get_dataset_path("/path/to/data/gsm8k", "openai/gsm8k")
 
 
 @dataclass
@@ -202,7 +202,7 @@ def create_test_input(
 def load_gsm8k_samples(model_path: str, num_samples: int = 5):
     """Load real samples from GSM8K dataset."""
     tokenizer = load_hf_tokenizer(model_path)
-    gsm8k_path = get_dataset_path("/storage/openpsi/data/gsm8k", "openai/gsm8k")
+    gsm8k_path = get_dataset_path("/path/to/data/gsm8k", "openai/gsm8k")
     dataset = load_dataset(path=gsm8k_path, name="main", split="train")
 
     samples = []

@@ -120,9 +120,7 @@ def test_countdown_example(tmp_path_factory):
     name_resolve_path = tmp_path_factory.mktemp("name_resolve")
     tmp_path = tmp_path_factory.mktemp("countdown_data")
     data_path = tmp_path / "data/countdown/qwen"
-    model_path = get_model_path(
-        "/storage/openpsi/models/Qwen__Qwen3-0.6B", "Qwen/Qwen3-0.6B"
-    )
+    model_path = get_model_path("/path/to/models/Qwen__Qwen3-0.6B", "Qwen/Qwen3-0.6B")
     os.makedirs(data_path, exist_ok=True)
     test_file_path = data_path / "test_e.jsonl"
     train_file_path = data_path / "train_e.jsonl"
@@ -175,10 +173,8 @@ def test_countdown_example(tmp_path_factory):
 def test_gsm8k_grpo(tmp_path_factory, _version, monkeypatch):
     experiments_path = tmp_path_factory.mktemp("experiments")
     name_resolve_path = tmp_path_factory.mktemp("name_resolve")
-    model_path = get_model_path(
-        "/storage/openpsi/models/Qwen__Qwen3-0.6B", "Qwen/Qwen3-0.6B"
-    )
-    dataset_path = get_dataset_path("/storage/openpsi/data/gsm8k", "openai/gsm8k")
+    model_path = get_model_path("/path/to/models/Qwen__Qwen3-0.6B", "Qwen/Qwen3-0.6B")
+    dataset_path = get_dataset_path("/path/to/data/gsm8k", "openai/gsm8k")
 
     example_file = "examples/math/gsm8k_rl.py"
     config_name = "examples/math/gsm8k_grpo.yaml"
@@ -224,10 +220,8 @@ def test_gsm8k_grpo(tmp_path_factory, _version, monkeypatch):
 def test_gsm8k_sft(tmp_path_factory, actor_backend):
     experiments_path = tmp_path_factory.mktemp("experiments")
     name_resolve_path = tmp_path_factory.mktemp("name_resolve")
-    model_path = get_model_path(
-        "/storage/openpsi/models/Qwen__Qwen3-0.6B", "Qwen/Qwen3-0.6B"
-    )
-    dataset_path = get_dataset_path("/storage/openpsi/data/gsm8k", "openai/gsm8k")
+    model_path = get_model_path("/path/to/models/Qwen__Qwen3-0.6B", "Qwen/Qwen3-0.6B")
+    dataset_path = get_dataset_path("/path/to/data/gsm8k", "openai/gsm8k")
 
     example_file = "examples/math/gsm8k_sft.py"
     config_name = "examples/math/gsm8k_sft.yaml"
@@ -256,10 +250,8 @@ def test_gsm8k_sft(tmp_path_factory, actor_backend):
 def test_gsm8k_eval(tmp_path_factory):
     experiments_path = tmp_path_factory.mktemp("experiments")
     name_resolve_path = tmp_path_factory.mktemp("name_resolve")
-    model_path = get_model_path(
-        "/storage/openpsi/models/Qwen__Qwen3-0.6B", "Qwen/Qwen3-0.6B"
-    )
-    dataset_path = get_dataset_path("/storage/openpsi/data/gsm8k", "openai/gsm8k")
+    model_path = get_model_path("/path/to/models/Qwen__Qwen3-0.6B", "Qwen/Qwen3-0.6B")
+    dataset_path = get_dataset_path("/path/to/data/gsm8k", "openai/gsm8k")
 
     example_file = "examples/math/gsm8k_eval.py"
     config_name = "examples/math/gsm8k_grpo.yaml"
@@ -295,11 +287,11 @@ def test_vlm_grpo(tmp_path_factory, rollout_backend, actor_backend):
     experiments_path = tmp_path_factory.mktemp("experiments")
     name_resolve_path = tmp_path_factory.mktemp("name_resolve")
     model_path = get_model_path(
-        "/storage/openpsi/models/Qwen2.5-VL-3B-Instruct",
+        "/path/to/models/Qwen2.5-VL-3B-Instruct",
         "Qwen/Qwen2.5-VL-3B-Instruct",
     )
     dataset_path = get_dataset_path(
-        "/storage/openpsi/data/hiyouga__geometry3k/",
+        "/path/to/data/hiyouga__geometry3k/",
         "hiyouga/geometry3k",
     )
 
@@ -335,11 +327,11 @@ def test_vlm_sft(tmp_path_factory):
     experiments_path = tmp_path_factory.mktemp("experiments")
     name_resolve_path = tmp_path_factory.mktemp("name_resolve")
     model_path = get_model_path(
-        "/storage/openpsi/models/Qwen2.5-VL-3B-Instruct",
+        "/path/to/models/Qwen2.5-VL-3B-Instruct",
         "Qwen/Qwen2.5-VL-3B-Instruct",
     )
     dataset_path = get_dataset_path(
-        "/storage/openpsi/data/BUAADreamer__clevr_count_70k",
+        "/path/to/data/BUAADreamer__clevr_count_70k",
         "BUAADreamer/clevr_count_70k",
     )
 
@@ -370,10 +362,8 @@ def test_vlm_sft(tmp_path_factory):
 def test_gsm8k_ppo(tmp_path_factory):
     experiments_path = tmp_path_factory.mktemp("experiments")
     name_resolve_path = tmp_path_factory.mktemp("name_resolve")
-    model_path = get_model_path(
-        "/storage/openpsi/models/Qwen__Qwen3-0.6B", "Qwen/Qwen3-0.6B"
-    )
-    dataset_path = get_dataset_path("/storage/openpsi/data/gsm8k", "openai/gsm8k")
+    model_path = get_model_path("/path/to/models/Qwen__Qwen3-0.6B", "Qwen/Qwen3-0.6B")
+    dataset_path = get_dataset_path("/path/to/data/gsm8k", "openai/gsm8k")
 
     example_file = "examples/math/gsm8k_rl.py"
     config_name = "examples/math/gsm8k_ppo.yaml"
@@ -406,10 +396,8 @@ def test_gsm8k_ppo(tmp_path_factory):
 def test_gsm8k_ppo_colocate(tmp_path_factory):
     experiments_path = tmp_path_factory.mktemp("experiments")
     name_resolve_path = tmp_path_factory.mktemp("name_resolve")
-    model_path = get_model_path(
-        "/storage/openpsi/models/Qwen__Qwen3-0.6B", "Qwen/Qwen3-0.6B"
-    )
-    dataset_path = get_dataset_path("/storage/openpsi/data/gsm8k", "openai/gsm8k")
+    model_path = get_model_path("/path/to/models/Qwen__Qwen3-0.6B", "Qwen/Qwen3-0.6B")
+    dataset_path = get_dataset_path("/path/to/data/gsm8k", "openai/gsm8k")
 
     example_file = "examples/math/gsm8k_rl.py"
     config_name = "examples/math/gsm8k_ppo.yaml"
@@ -453,10 +441,8 @@ def test_gsm8k_grpo_awex_colocate(tmp_path_factory, monkeypatch):
     """Actor and rollout time-share the GPUs, syncing weights through AWEX."""
     experiments_path = tmp_path_factory.mktemp("experiments")
     name_resolve_path = tmp_path_factory.mktemp("name_resolve")
-    model_path = get_model_path(
-        "/storage/openpsi/models/Qwen__Qwen3-0.6B", "Qwen/Qwen3-0.6B"
-    )
-    dataset_path = get_dataset_path("/storage/openpsi/data/gsm8k", "openai/gsm8k")
+    model_path = get_model_path("/path/to/models/Qwen__Qwen3-0.6B", "Qwen/Qwen3-0.6B")
+    dataset_path = get_dataset_path("/path/to/data/gsm8k", "openai/gsm8k")
 
     example_file = "examples/math/gsm8k_rl.py"
     config_name = "examples/math/gsm8k_grpo.yaml"
@@ -508,10 +494,8 @@ def test_gsm8k_grpo_awex_colocate(tmp_path_factory, monkeypatch):
 def test_gsm8k_grpo_lora(tmp_path_factory, rollout_backend, actor_backend, monkeypatch):
     experiments_path = tmp_path_factory.mktemp("experiments")
     name_resolve_path = tmp_path_factory.mktemp("name_resolve")
-    model_path = get_model_path(
-        "/storage/openpsi/models/Qwen__Qwen3-0.6B", "Qwen/Qwen3-0.6B"
-    )
-    dataset_path = get_dataset_path("/storage/openpsi/data/gsm8k", "openai/gsm8k")
+    model_path = get_model_path("/path/to/models/Qwen__Qwen3-0.6B", "Qwen/Qwen3-0.6B")
+    dataset_path = get_dataset_path("/path/to/data/gsm8k", "openai/gsm8k")
 
     example_file = "examples/math/gsm8k_rl.py"
     config_name = "examples/math/gsm8k_grpo_lora.yaml"
@@ -554,10 +538,8 @@ def test_gsm8k_grpo_lora(tmp_path_factory, rollout_backend, actor_backend, monke
 def test_multi_turn_math(tmp_path_factory):
     experiments_path = tmp_path_factory.mktemp("experiments")
     name_resolve_path = tmp_path_factory.mktemp("name_resolve")
-    model_path = get_model_path(
-        "/storage/openpsi/models/Qwen__Qwen3-0.6B", "Qwen/Qwen3-0.6B"
-    )
-    dataset_path = get_dataset_path("/storage/openpsi/data/gsm8k", "openai/gsm8k")
+    model_path = get_model_path("/path/to/models/Qwen__Qwen3-0.6B", "Qwen/Qwen3-0.6B")
+    dataset_path = get_dataset_path("/path/to/data/gsm8k", "openai/gsm8k")
 
     example_file = "examples/multi_turn_math/gsm8k_rl_mt.py"
     config_name = "examples/multi_turn_math/gsm8k_grpo_mt.yaml"
@@ -586,11 +568,9 @@ def test_multi_turn_math(tmp_path_factory):
 def test_hhrlhf_rw(tmp_path_factory):
     experiments_path = tmp_path_factory.mktemp("experiments")
     name_resolve_path = tmp_path_factory.mktemp("name_resolve")
-    model_path = get_model_path(
-        "/storage/openpsi/models/Qwen__Qwen3-0.6B", "Qwen/Qwen3-0.6B"
-    )
+    model_path = get_model_path("/path/to/models/Qwen__Qwen3-0.6B", "Qwen/Qwen3-0.6B")
     dataset_path = get_dataset_path(
-        "/storage/openpsi/data/Anthropic___hh-rlhf/", "Anthropic/hh-rlhf"
+        "/path/to/data/Anthropic___hh-rlhf/", "Anthropic/hh-rlhf"
     )
 
     example_file = "examples/alignment/hhrlhf_rw.py"
@@ -620,10 +600,8 @@ def test_hhrlhf_rw(tmp_path_factory):
 def test_tir_grpo(tmp_path_factory):
     experiments_path = tmp_path_factory.mktemp("experiments")
     name_resolve_path = tmp_path_factory.mktemp("name_resolve")
-    model_path = get_model_path(
-        "/storage/openpsi/models/Qwen__Qwen3-0.6B", "Qwen/Qwen3-0.6B"
-    )
-    dataset_path = get_dataset_path("/storage/openpsi/data/gsm8k", "openai/gsm8k")
+    model_path = get_model_path("/path/to/models/Qwen__Qwen3-0.6B", "Qwen/Qwen3-0.6B")
+    dataset_path = get_dataset_path("/path/to/data/gsm8k", "openai/gsm8k")
 
     example_file = "examples/tir/train_tir.py"
     config_name = "examples/tir/tir_math_config.yaml"
@@ -660,10 +638,12 @@ def test_search_agent_deepresearch(tmp_path_factory):
             "This test requires at least 3 GPUs (1 for LLM judge, 2 for RL) to run."
         )
     model_path = get_model_path(
-        "/storage/openpsi/models/Qwen__Qwen2.5-1.5B-Instruct",
+        "/path/to/models/Qwen__Qwen2.5-1.5B-Instruct",
         "Qwen/Qwen2.5-1.5B-Instruct",
     )
-    dataset_path = "/storage/openpsi/data/inclusionAI__Asearcher-train-data/ASearcher-LRM-35k.jsonl"
+    dataset_path = (
+        "/path/to/data/inclusionAI__Asearcher-train-data/ASearcher-LRM-35k.jsonl"
+    )
     if not os.path.exists(dataset_path):
         pytest.skip("Tongyi DeepResearch dataset not available")
 
@@ -709,10 +689,8 @@ def test_search_agent_deepresearch(tmp_path_factory):
 def test_openai_agents(tmp_path_factory):
     experiments_path = tmp_path_factory.mktemp("experiments")
     name_resolve_path = tmp_path_factory.mktemp("name_resolve")
-    model_path = get_model_path(
-        "/storage/openpsi/models/Qwen__Qwen3-0.6B", "Qwen/Qwen3-0.6B"
-    )
-    dataset_path = get_dataset_path("/storage/openpsi/data/gsm8k", "openai/gsm8k")
+    model_path = get_model_path("/path/to/models/Qwen__Qwen3-0.6B", "Qwen/Qwen3-0.6B")
+    dataset_path = get_dataset_path("/path/to/data/gsm8k", "openai/gsm8k")
     example_file = "examples/openai_agents/train_agents.py"
     config_name = "examples/openai_agents/config.yaml"
     success = run_async_task(
@@ -747,10 +725,8 @@ def test_camel(tmp_path_factory):
         pytest.skip("camel-ai is not installed. Skipping camel example test.")
     experiments_path = tmp_path_factory.mktemp("experiments")
     name_resolve_path = tmp_path_factory.mktemp("name_resolve")
-    model_path = get_model_path(
-        "/storage/openpsi/models/Qwen__Qwen3-0.6B", "Qwen/Qwen3-0.6B"
-    )
-    dataset_path = get_dataset_path("/storage/openpsi/data/gsm8k", "openai/gsm8k")
+    model_path = get_model_path("/path/to/models/Qwen__Qwen3-0.6B", "Qwen/Qwen3-0.6B")
+    dataset_path = get_dataset_path("/path/to/data/gsm8k", "openai/gsm8k")
     example_file = "examples/camel/train.py"
     config_name = "examples/camel/config.yaml"
     success = run_async_task(
@@ -780,10 +756,10 @@ def test_openai_proxy(tmp_path_factory):
     experiments_path = tmp_path_factory.mktemp("experiments")
     name_resolve_path = tmp_path_factory.mktemp("name_resolve")
     model_path = get_model_path(
-        "/storage/openpsi/models/Qwen__Qwen2.5-1.5B-Instruct",
+        "/path/to/models/Qwen__Qwen2.5-1.5B-Instruct",
         "Qwen/Qwen2.5-1.5B-Instruct",
     )
-    dataset_path = get_dataset_path("/storage/openpsi/data/gsm8k", "openai/gsm8k")
+    dataset_path = get_dataset_path("/path/to/data/gsm8k", "openai/gsm8k")
     example_file = "examples/agent_workflow/train.py"
     config_name = "examples/agent_workflow/config.yaml"
     success = run_async_task(
@@ -836,7 +812,7 @@ def test_tau2(tmp_path_factory):
         )
 
     # Check chat template exists
-    chat_template_path = "/storage/openpsi/data/qwen3_nonthinking.jinja"
+    chat_template_path = "/path/to/data/qwen3_nonthinking.jinja"
     if not os.path.exists(chat_template_path):
         pytest.skip(f"Chat template not found at {chat_template_path}")
 
@@ -847,9 +823,7 @@ def test_tau2(tmp_path_factory):
 
     experiments_path = tmp_path_factory.mktemp("experiments")
     name_resolve_path = tmp_path_factory.mktemp("name_resolve")
-    model_path = get_model_path(
-        "/storage/openpsi/models/Qwen__Qwen3-0.6B", "Qwen/Qwen3-0.6B"
-    )
+    model_path = get_model_path("/path/to/models/Qwen__Qwen3-0.6B", "Qwen/Qwen3-0.6B")
 
     # Get visible devices
     visible_devices = os.getenv(
@@ -988,9 +962,7 @@ def test_openclaw_online_rl(tmp_path_factory):
 
     experiments_path = tmp_path_factory.mktemp("experiments")
     name_resolve_path = tmp_path_factory.mktemp("name_resolve")
-    model_path = get_model_path(
-        "/storage/openpsi/models/Qwen__Qwen3-0.6B", "Qwen/Qwen3-0.6B"
-    )
+    model_path = get_model_path("/path/to/models/Qwen__Qwen3-0.6B", "Qwen/Qwen3-0.6B")
 
     admin_api_key = "test-admin-key"
     batch_size = 2

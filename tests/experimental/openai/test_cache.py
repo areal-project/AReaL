@@ -17,7 +17,7 @@ from areal.utils.hf_utils import load_hf_tokenizer
 def tokenizer():
     """Load the tokenizer once for all tests in this module."""
     return load_hf_tokenizer(
-        get_model_path("/storage/openpsi/models/Qwen__Qwen3-0.6B", "Qwen/Qwen3-0.6B")
+        get_model_path("/path/to/models/Qwen__Qwen3-0.6B", "Qwen/Qwen3-0.6B")
     )
 
 

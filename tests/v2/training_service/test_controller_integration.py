@@ -22,8 +22,8 @@ from areal.v2.training_service.controller.controller import (
     GatewayTrainController,
 )
 
-LOCAL_MODEL_PATH = "/storage/openpsi/models/Qwen__Qwen3-0.6B/"
-LOCAL_MOE_MODEL_PATH = "/storage/openpsi/models/Qwen__Qwen3-30B-A3B/"
+LOCAL_MODEL_PATH = "/path/to/models/Qwen__Qwen3-0.6B/"
+LOCAL_MOE_MODEL_PATH = "/path/to/models/Qwen__Qwen3-30B-A3B/"
 
 pytestmark = pytest.mark.skipif(
     not torch.cuda.is_available(),

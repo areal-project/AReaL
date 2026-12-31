@@ -109,20 +109,20 @@ def _unique_dataset_id(prefix: str) -> str:
 @pytest.fixture(scope="module")
 def data_service_stack(tmp_path_factory: pytest.TempPathFactory):
     dataset_path = _resolve_path(
-        "/storage/openpsi/data/gsm8k", "openai/gsm8k", repo_type="dataset"
+        "/path/to/data/gsm8k", "openai/gsm8k", repo_type="dataset"
     )
     geometry3k_path = _resolve_path(
-        "/storage/openpsi/data/hiyouga__geometry3k/",
+        "/path/to/data/hiyouga__geometry3k/",
         "hiyouga/geometry3k",
         repo_type="dataset",
     )
     model_path = _resolve_path(
-        "/storage/openpsi/models/Qwen__Qwen3-0.6B",
+        "/path/to/models/Qwen__Qwen3-0.6B",
         "Qwen/Qwen3-0.6B",
         repo_type="model",
     )
     vlm_model_path = _resolve_path(
-        "/storage/openpsi/models/Qwen2.5-VL-3B-Instruct",
+        "/path/to/models/Qwen2.5-VL-3B-Instruct",
         "Qwen/Qwen2.5-VL-3B-Instruct",
         repo_type="model",
     )

@@ -27,9 +27,7 @@ from areal.utils import logging
 logger = logging.getLogger("TreeTraining Test")
 
 
-MODEL_PATH = get_model_path(
-    "/storage/openpsi/models/Qwen__Qwen3-0.6B/", "Qwen/Qwen3-0.6B"
-)
+MODEL_PATH = get_model_path("/path/to/models/Qwen__Qwen3-0.6B/", "Qwen/Qwen3-0.6B")
 
 
 @pytest.fixture(autouse=True)

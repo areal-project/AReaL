@@ -28,9 +28,7 @@ from areal.utils.proc import kill_process_tree
 # ---------------------------------------------------------------------------
 
 EXPR_NAME = "test_scaffolding_worker"
-MODEL_PATH = get_model_path(
-    "/storage/openpsi/models/Qwen__Qwen3-0.6B/", "Qwen/Qwen3-0.6B"
-)
+MODEL_PATH = get_model_path("/path/to/models/Qwen__Qwen3-0.6B/", "Qwen/Qwen3-0.6B")
 PORT, DIST_PORT = network.find_free_ports(2)
 HOST = network.gethostip()
 RUN_SERVER_TIMEOUT = 180

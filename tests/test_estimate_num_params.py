@@ -35,7 +35,7 @@ def test_estimate_num_params(model_name_or_path):
 
         # use local model if possible
         local_path = os.path.join(
-            "/storage/openpsi/models", model_name_or_path.replace("/", "__")
+            "/path/to/models", model_name_or_path.replace("/", "__")
         )
         if os.path.exists(local_path):
             model_name_or_path = local_path

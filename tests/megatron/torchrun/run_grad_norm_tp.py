@@ -33,7 +33,7 @@ SEQLEN = 16
 
 
 def _local_model_path() -> str:
-    local = "/storage/openpsi/models/Qwen__Qwen3-0.6B/"
+    local = "/path/to/models/Qwen__Qwen3-0.6B/"
     return local if os.path.isdir(local) else "Qwen/Qwen3-0.6B"
 
 

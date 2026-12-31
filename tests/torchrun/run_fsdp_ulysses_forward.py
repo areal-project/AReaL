@@ -19,9 +19,9 @@ from areal.infra.platforms import current_platform
 # (local_path, hf_id) pairs, resolved lazily so only the selected model is
 # downloaded. Resolving at import would fetch every entry (~61 GB for the MoE).
 MODEL_PATHS = {
-    "qwen3": ("/storage/openpsi/models/Qwen__Qwen3-0.6B/", "Qwen/Qwen3-0.6B"),
+    "qwen3": ("/path/to/models/Qwen__Qwen3-0.6B/", "Qwen/Qwen3-0.6B"),
     "qwen3moe": (
-        "/storage/openpsi/models/Qwen__Qwen3-30B-A3B/",
+        "/path/to/models/Qwen__Qwen3-30B-A3B/",
         "Qwen/Qwen3-30B-A3B",
     ),
 }
