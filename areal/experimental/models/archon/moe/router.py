@@ -10,6 +10,11 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
+from areal.experimental.models.archon.moe.router_replay import (
+    ArchonRouterReplay,
+    ArchonRouterReplayAction,
+)
+
 
 class RouterGatingLinearFunction(torch.autograd.Function):
     """Custom autograd function for MoE router gate GEMM in higher precision.
@@ -155,6 +160,68 @@ class TokenChoiceTopKRouter(nn.Module):
         self.num_expert_groups = num_expert_groups
         self.num_limited_groups = num_limited_groups
         self._debug_force_load_balance = _debug_force_load_balance
+        self.router_replay: ArchonRouterReplay | None = None
+
+    def enable_router_replay(self, *, layer_name: str = "") -> ArchonRouterReplay:
+        """Attach (or reuse) an instance-local :class:`ArchonRouterReplay` controller."""
+        if self.router_replay is None:
+            self.router_replay = ArchonRouterReplay(layer_name=layer_name)
+        elif layer_name and not self.router_replay.layer_name:
+            self.router_replay.layer_name = layer_name
+        return self.router_replay
+
+    def disable_router_replay(self) -> None:
+        """Detach and reset router replay on this router."""
+        if self.router_replay is not None:
+            self.router_replay.reset()
+        self.router_replay = None
+
+    def prepare_replay_indices(
+        self, num_tokens: int, device: torch.device
+    ) -> torch.Tensor | None:
+        """Pop the active replay indices outside any ``torch.compile`` boundary."""
+        if self.router_replay is None:
+            return None
+        return self.router_replay.pop_replay_indices(
+            num_tokens=num_tokens,
+            top_k=self.top_k,
+            num_experts=self.num_experts,
+            device=device,
+        )
+
+    def prepare_replay_inputs(
+        self, num_tokens: int, device: torch.device
+    ) -> tuple[torch.Tensor, torch.Tensor] | None:
+        """Prepare unified ``(replay_indices, use_replay)`` tensors for ``MoE.forward``.
+
+        Returns ``None`` when no R3 action is active. When ``RECORD``,
+        ``REPLAY_FORWARD``, or ``REPLAY_BACKWARD`` is active, returns a pair of
+        tensors so all three R3 modes execute the exact same ``torch.compile``
+        graph (preventing mid-step recompilations and guaranteeing identical
+        saved-tensor counts across activation-checkpointing recomputation).
+        """
+        if (
+            self.router_replay is None
+            or self.router_replay.router_replay_action is None
+        ):
+            return None
+        if self.router_replay.router_replay_action is ArchonRouterReplayAction.RECORD:
+            dummy_indices = torch.zeros(
+                (num_tokens, self.top_k), dtype=torch.int64, device=device
+            )
+            return dummy_indices, self.router_replay.get_replay_flag(False, device)
+        replay_indices = self.prepare_replay_indices(num_tokens, device)
+        assert replay_indices is not None
+        return replay_indices, self.router_replay.get_replay_flag(True, device)
+
+    def post_forward_record(self, selected_indices: torch.Tensor) -> None:
+        """Record live selected indices outside ``torch.compile`` when in RECORD mode."""
+        if (
+            self.router_replay is not None
+            and self.router_replay.router_replay_action
+            is ArchonRouterReplayAction.RECORD
+        ):
+            self.router_replay.record_indices(selected_indices)
 
     def _debug_force_load_balance_routing(
         self, scores: torch.Tensor
@@ -232,13 +299,23 @@ class TokenChoiceTopKRouter(nn.Module):
         return scores_for_choice
 
     def forward(
-        self, x: torch.Tensor, expert_bias: torch.Tensor | None = None
+        self,
+        x: torch.Tensor,
+        expert_bias: torch.Tensor | None = None,
+        replay_indices: torch.Tensor | None = None,
+        use_replay: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Route tokens to experts.
 
         Args:
             x: Input tensor, shape (num_tokens, dim) or (batch_size * seq_len, dim).
             expert_bias: Optional bias tensor for load balancing, shape (num_experts,).
+            replay_indices: Optional pre-popped ``(num_tokens, top_k)`` int64 tensor
+                supplied by :class:`MoE` for R3 router replay (keeps replay FIFO
+                bookkeeping outside ``torch.compile(fullgraph=True)``).
+            use_replay: Optional 0-D ``torch.bool`` tensor selecting between
+                ``replay_indices`` and live top-k indices inside a single compiled
+                graph across ``RECORD``, ``REPLAY_FORWARD``, and ``REPLAY_BACKWARD``.
 
         Returns:
             tuple containing:
@@ -257,26 +334,78 @@ class TokenChoiceTopKRouter(nn.Module):
         else:
             raise NotImplementedError(f"Unknown score function: {self.score_func}")
 
-        # Apply expert bias for routing (not for scoring)
-        scores_for_choice = scores if expert_bias is None else scores + expert_bias
+        # Direct eager call support when router() is invoked without MoE.forward()
+        direct_record = False
+        if (
+            replay_indices is None
+            and not torch.compiler.is_compiling()
+            and self.router_replay is not None
+            and self.router_replay.router_replay_action is not None
+        ):
+            if (
+                self.router_replay.router_replay_action
+                is ArchonRouterReplayAction.RECORD
+            ):
+                direct_record = True
+            else:
+                replay_indices = self.prepare_replay_indices(x.shape[0], x.device)
 
-        # Apply node-limited routing if configured
-        if self.num_expert_groups is not None:
-            scores_for_choice = self._get_node_limited_routing_scores(scores_for_choice)
+        if replay_indices is not None and use_replay is not None:
+            # Unified single-graph R3 path: RECORD, REPLAY_FORWARD, and
+            # REPLAY_BACKWARD execute the same compiled graph with identical
+            # AOTAutograd saved tensors under Full/Selective AC.
+            with torch.no_grad():
+                scores_for_choice = (
+                    scores if expert_bias is None else scores + expert_bias
+                )
+                if self.num_expert_groups is not None:
+                    scores_for_choice = self._get_node_limited_routing_scores(
+                        scores_for_choice
+                    )
+                _, live_indices = torch.topk(
+                    scores_for_choice, k=self.top_k, dim=-1, sorted=False
+                )
+                selected_experts_indices = torch.where(
+                    use_replay, replay_indices.to(dtype=torch.int64), live_indices
+                )
+            # Gather scores for selected experts so gate weights receive gradients
+            top_scores = scores.gather(dim=1, index=selected_experts_indices)
+        elif replay_indices is not None:
+            selected_experts_indices = replay_indices.to(dtype=torch.int64)
+            # Gather scores for replayed experts so gate weights still receive gradients
+            top_scores = scores.gather(dim=1, index=selected_experts_indices)
+        else:
+            # Expert index selection is non-differentiable (gradients flow solely
+            # through scores.gather below). Running index selection under no_grad
+            # avoids dead autograd nodes and keeps saved tensor counts identical
+            # between RECORD forward and REPLAY_BACKWARD AC recomputation.
+            with torch.no_grad():
+                scores_for_choice = (
+                    scores if expert_bias is None else scores + expert_bias
+                )
 
-        # Select top-k experts
-        _, selected_experts_indices = torch.topk(
-            scores_for_choice, k=self.top_k, dim=-1, sorted=False
-        )
+                # Apply node-limited routing if configured
+                if self.num_expert_groups is not None:
+                    scores_for_choice = self._get_node_limited_routing_scores(
+                        scores_for_choice
+                    )
 
-        # Get scores for selected experts (without bias)
-        top_scores = scores.gather(dim=1, index=selected_experts_indices)
+                # Select top-k experts
+                _, selected_experts_indices = torch.topk(
+                    scores_for_choice, k=self.top_k, dim=-1, sorted=False
+                )
 
-        # Debug override: balanced round-robin routing
-        if self._debug_force_load_balance:
-            selected_experts_indices, top_scores = (
-                self._debug_force_load_balance_routing(scores)
-            )
+            # Get scores for selected experts (without bias)
+            top_scores = scores.gather(dim=1, index=selected_experts_indices)
+
+            # Debug override: balanced round-robin routing
+            if self._debug_force_load_balance:
+                selected_experts_indices, top_scores = (
+                    self._debug_force_load_balance_routing(scores)
+                )
+
+            if direct_record:
+                self.post_forward_record(selected_experts_indices)
 
         # Normalize scores if requested
         if self.route_norm:

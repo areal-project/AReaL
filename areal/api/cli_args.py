@@ -810,6 +810,14 @@ class ArchonEngineConfig:
             "choices": ["fp32", None],
         },
     )
+    enable_router_replay: bool = field(
+        default=False,
+        metadata={
+            "help": "Enable native R3 (Router Replay) for Archon MoE layers. "
+            "Replays rollout top-k expert selections during training/logprob "
+            "forward passes and activation-checkpointing backward recomputation."
+        },
+    )
 
     def __post_init__(self):
         if self.pp_layers_per_stage is not None and self.pp_layers_per_stage < 1:

@@ -53,6 +53,9 @@ from areal.engine.core.train_engine import (
     reorder_and_pad_outputs,
 )
 from areal.engine.fsdp_utils.grad import fsdp2_clip_grad_norm
+from areal.engine.r3.asserts import r3_error
+from areal.engine.r3.config import R3MoEConfig, resolve_r3_moe_config
+from areal.engine.r3.transport import localize_r3_tensor
 from areal.experimental.engine.archon_checkpoint import (
     load_from_dcp,
     load_model_from_hf,
@@ -61,7 +64,18 @@ from areal.experimental.engine.archon_checkpoint import (
     save_optimizer_state,
     save_to_dcp,
 )
-from areal.experimental.engine.archon_runner import create_runner
+from areal.experimental.engine.archon_r3 import (
+    ArchonRouterReplayRef,
+    clear_archon_router_replay_action,
+    clear_archon_router_replay_state,
+    discover_archon_router_replays,
+    enqueue_archon_recorded_indices,
+    prepare_archon_replay_slabs,
+    resolve_archon_num_moe_experts,
+    set_archon_router_replay_action,
+    set_archon_target_indices,
+)
+from areal.experimental.engine.archon_runner import R3RunnerHooks, create_runner
 from areal.experimental.engine.archon_utils import (
     create_lr_scheduler,
     create_optimizer,
@@ -83,6 +97,9 @@ from areal.experimental.models.archon import (
 )
 from areal.experimental.models.archon.activation_checkpoint import (
     ActivationCheckpointConfig,
+)
+from areal.experimental.models.archon.moe.router_replay import (
+    ArchonRouterReplayAction,
 )
 from areal.experimental.models.archon.ulysses import (
     ulysses_gather_output,
@@ -208,6 +225,15 @@ class ArchonEngine(TrainEngine):
         self._initialized = False
         self.is_offload = False
         self._offload_depth: int = 0
+
+        # R3 (Router Replay) state (populated in initialize() when enabled)
+        self._r3_enabled: bool = self.config.archon.enable_router_replay
+        self._r3_router_groups: dict[int, list[ArchonRouterReplayRef]] = {}
+        self._r3_local_moe_indices: dict[int, list[int]] = {}
+        self._r3_moe_config: R3MoEConfig | None = None
+        self._r3_num_moe_experts: int | None = None
+        self._r3_pending_routed_experts: torch.Tensor | None = None
+        self._r3_pending_valid: torch.Tensor | None = None
 
     def create_process_group(
         self,
@@ -380,6 +406,7 @@ class ArchonEngine(TrainEngine):
 
         self._materialize_and_load_weights()
         self._create_optimizer(ft_spec)
+        self._initialize_r3_router_replay()
 
         from areal.experimental.models.archon.moe import MoE
 
@@ -451,6 +478,10 @@ class ArchonEngine(TrainEngine):
 
     def destroy(self):
         """Clean up resources."""
+        if getattr(self, "_r3_enabled", False):
+            clear_archon_router_replay_state(self._all_r3_router_refs())
+            self._r3_pending_routed_experts = None
+            self._r3_pending_valid = None
         if hasattr(self, "_moe_metrics"):
             self._moe_metrics.close()
         if hasattr(self, "optimizer"):
@@ -535,6 +566,369 @@ class ArchonEngine(TrainEngine):
         assert self.lr_scheduler is not None
         self.lr_scheduler.step()
 
+    def _initialize_r3_router_replay(self) -> None:
+        if not self._r3_enabled:
+            return
+        if self.enable_tree_training:
+            raise r3_error(
+                "archon.enable_router_replay=True is not supported with "
+                "enable_tree_training=True"
+            )
+        get_text_config = getattr(self.model_config, "get_text_config", None)
+        text_cfg = (
+            get_text_config()
+            if callable(get_text_config)
+            else (getattr(self.model_config, "text_config", None) or self.model_config)
+        )
+        sparse_step = int(getattr(text_cfg, "decoder_sparse_step", 1) or 1)
+        if sparse_step != 1:
+            raise r3_error(
+                "Archon R3 does not support sparse/interleaved MoE "
+                "(decoder_sparse_step != 1)",
+                decoder_sparse_step=sparse_step,
+            )
+
+        self._r3_moe_config = resolve_r3_moe_config(self.model_config)
+        self._r3_num_moe_experts = resolve_archon_num_moe_experts(self.model_config)
+        if self._r3_moe_config.num_moe_layers <= 0:
+            raise r3_error(
+                "archon.enable_router_replay=True requires an MoE model",
+                num_layers=self._r3_moe_config.num_layers,
+                moe_layer_indices=self._r3_moe_config.moe_layer_indices,
+            )
+
+        self._r3_router_groups, self._r3_local_moe_indices = (
+            discover_archon_router_replays(
+                self.model_parts,
+                self._r3_moe_config,
+                self._r3_num_moe_experts,
+            )
+        )
+        total_local_routers = sum(len(refs) for refs in self._r3_router_groups.values())
+        if not self.parallel_dims.pp_enabled and total_local_routers == 0:
+            raise r3_error(
+                "archon.enable_router_replay=True discovered no MoE routers",
+                num_model_parts=len(self.model_parts),
+            )
+        self.logger.info(
+            "Initialized Archon R3 router replay on "
+            f"{total_local_routers} local MoE router(s) across "
+            f"{len(self._r3_router_groups)} stage(s) "
+            f"(num_moe_layers={self._r3_moe_config.num_moe_layers}, "
+            f"topk={self._r3_moe_config.topk}, "
+            f"num_experts={self._r3_num_moe_experts})"
+        )
+
+    def _all_r3_router_refs(self) -> list[ArchonRouterReplayRef]:
+        return [
+            ref
+            for refs in getattr(self, "_r3_router_groups", {}).values()
+            for ref in refs
+        ]
+
+    def _prepare_r3_forward_context(
+        self,
+        mb_list: MicroBatchList,
+    ) -> dict[str, Any] | None:
+        routed_experts = self._r3_pending_routed_experts
+        routing_valid = self._r3_pending_valid
+        has_r3_data = routed_experts is not None or routing_valid is not None
+        if not has_r3_data:
+            return None
+        if not self._r3_enabled:
+            raise r3_error("Received R3 routed_experts but router replay is disabled")
+        if self.enable_tree_training:
+            raise r3_error(
+                "R3 router replay is not supported with Archon tree training"
+            )
+        if routed_experts is None or routing_valid is None:
+            raise r3_error("Both routed_experts and r3_routing_valid are required")
+
+        routed_experts = localize_r3_tensor(routed_experts)
+        routing_valid = localize_r3_tensor(routing_valid)
+        if not torch.is_tensor(routed_experts) or not torch.is_tensor(routing_valid):
+            raise r3_error(
+                "R3 tensors must localize to torch.Tensor",
+                routed_type=type(routed_experts).__name__,
+                valid_type=type(routing_valid).__name__,
+            )
+        if routed_experts.ndim != 4:
+            raise r3_error(
+                "routed_experts must have shape [batch, seq_len, num_moe_layers, topk]",
+                shape=tuple(routed_experts.shape),
+            )
+        if routing_valid.ndim != 1:
+            raise r3_error(
+                "r3_routing_valid must have shape [batch]",
+                shape=tuple(routing_valid.shape),
+            )
+        if routed_experts.shape[0] != routing_valid.shape[0]:
+            raise r3_error(
+                "R3 routed_experts and r3_routing_valid batch size mismatch",
+                routed_batch_size=routed_experts.shape[0],
+                valid_batch_size=routing_valid.shape[0],
+            )
+        if self._r3_moe_config is None or self._r3_num_moe_experts is None:
+            raise r3_error("R3 MoE config is not initialized")
+        expected_shape_tail = (
+            self._r3_moe_config.num_moe_layers,
+            self._r3_moe_config.topk,
+        )
+        if tuple(routed_experts.shape[2:]) != expected_shape_tail:
+            raise r3_error(
+                "R3 routed_experts layer/topk dims do not match Archon MoE config",
+                routed_shape=tuple(routed_experts.shape),
+                expected_num_moe_layers=self._r3_moe_config.num_moe_layers,
+                expected_topk=self._r3_moe_config.topk,
+            )
+        if routed_experts.numel() > 0:
+            min_expert = int(routed_experts.min().item())
+            max_expert = int(routed_experts.max().item())
+            if min_expert < 0 or max_expert >= self._r3_num_moe_experts:
+                raise r3_error(
+                    "R3 routed_experts contains expert id outside Archon MoE range",
+                    min_expert=min_expert,
+                    max_expert=max_expert,
+                    num_moe_experts=self._r3_num_moe_experts,
+                )
+
+        # Keep full routing tensor on CPU; only stage/CP-local slabs move to device.
+        routed_experts = routed_experts.detach().to(device="cpu")
+        routing_valid = routing_valid.detach().to(device="cpu", dtype=torch.bool)
+
+        dummy_count = getattr(mb_list, "transport_dummy_count", 0)
+        if dummy_count:
+            routed_experts = torch.cat(
+                [
+                    routed_experts,
+                    routed_experts.new_zeros((dummy_count, *routed_experts.shape[1:])),
+                ]
+            )
+            routing_valid = torch.cat(
+                [
+                    routing_valid,
+                    torch.zeros(dummy_count, dtype=torch.bool),
+                ]
+            )
+
+        forward_indices = mb_list.forward_indices
+        if forward_indices is not None:
+            if len(forward_indices) != routed_experts.shape[0]:
+                raise r3_error(
+                    "R3 forward_indices length does not match routed_experts batch",
+                    forward_indices_len=len(forward_indices),
+                    routed_batch_size=routed_experts.shape[0],
+                )
+            routed_experts = routed_experts[forward_indices]
+            routing_valid = routing_valid[forward_indices]
+
+        routed_mbs: list[torch.Tensor] = []
+        valid_mbs: list[torch.Tensor] = []
+        offset = 0
+        for mb in mb_list.mbs:
+            cu_seqlens = mb.get("cu_seqlens")
+            if cu_seqlens is None:
+                raise r3_error("R3 micro-batch split requires packed cu_seqlens")
+            n_seqs = int(cu_seqlens.view(-1).shape[0] - 1)
+            routed_mbs.append(routed_experts[offset : offset + n_seqs])
+            valid_mbs.append(routing_valid[offset : offset + n_seqs])
+            offset += n_seqs
+        if offset != routed_experts.shape[0]:
+            raise r3_error(
+                "R3 micro-batch split did not consume all routed_experts samples",
+                consumed=offset,
+                routed_batch_size=routed_experts.shape[0],
+            )
+
+        valid_samples = int(routing_valid.sum().item())
+        total_samples = int(routing_valid.numel())
+        token_padding = (
+            int(sum(mb_list.padding_lengths))
+            if mb_list.padding_lengths is not None
+            else 0
+        )
+        padded_tokens = (
+            int(sum(mb_list.padded_to_lengths))
+            if mb_list.padded_to_lengths is not None
+            else int(sum(mb_list.group_lens))
+        )
+        return {
+            "routed_mbs": routed_mbs,
+            "valid_mbs": valid_mbs,
+            "real_tokens_by_mb": [int(x) for x in mb_list.group_lens],
+            "stats": {
+                "batches_with_side_channel": 1,
+                "logical_microbatches": len(mb_list.mbs),
+                "samples_total": total_samples,
+                "routing_valid_samples": valid_samples,
+                "routing_invalid_samples": total_samples - valid_samples,
+                "routing_valid_fraction": valid_samples / max(total_samples, 1),
+                "tokens_real": int(sum(mb_list.group_lens)),
+                "tokens_padded": padded_tokens,
+                "tokens_padding": token_padding,
+                "replayed_microbatches": 0,
+                "skipped_microbatches": 0,
+                "invalid_samples": 0,
+                "router_stage_microbatches": 0,
+                "mode_replay_microbatches": 0,
+                "mode_record_microbatches": 0,
+                "mode_live_microbatches": 0,
+                "mode_no_router_microbatches": 0,
+                "replay_real_tokens": 0,
+                "record_real_tokens": 0,
+                "live_real_tokens": 0,
+                "no_router_real_tokens": 0,
+            },
+        }
+
+    def _validate_r3_microbatch_counters(
+        self,
+        counters: dict[int, int],
+        expected_microbatches: int,
+    ) -> None:
+        expected_stages = set(range(len(self.model_parts)))
+        mismatches = {
+            stage_idx: counters.get(stage_idx, 0)
+            for stage_idx in expected_stages
+            if counters.get(stage_idx, 0) != expected_microbatches
+        }
+        extra = {
+            stage_idx: count
+            for stage_idx, count in counters.items()
+            if stage_idx not in expected_stages
+        }
+        if mismatches or extra:
+            raise r3_error(
+                "R3 micro-batch counters do not match Archon stage schedule",
+                expected_microbatches=expected_microbatches,
+                expected_stages=sorted(expected_stages),
+                counters=counters,
+                mismatches=mismatches,
+                extra=extra,
+            )
+
+    def _begin_r3_microbatch_replay(
+        self,
+        r3_context: dict[str, Any],
+        *,
+        stage_idx: int,
+        mb_idx: int,
+        mb_item: MicroBatchItem,
+        forward_only: bool,
+    ) -> tuple[list[ArchonRouterReplayRef], str] | None:
+        routed_mbs = r3_context["routed_mbs"]
+        if mb_idx >= len(routed_mbs):
+            raise r3_error(
+                "R3 micro-batch counter exceeded routed_experts split",
+                stage_idx=stage_idx,
+                mb_idx=mb_idx,
+                num_microbatches=len(routed_mbs),
+            )
+
+        refs = self._r3_router_groups.get(stage_idx, [])
+        stats = r3_context["stats"]
+        real_tokens_by_mb = r3_context["real_tokens_by_mb"]
+        real_tokens = (
+            real_tokens_by_mb[mb_idx] if mb_idx < len(real_tokens_by_mb) else 0
+        )
+        if not refs:
+            stats["mode_no_router_microbatches"] += 1
+            stats["no_router_real_tokens"] += real_tokens
+            return None
+
+        routed_experts = routed_mbs[mb_idx]
+        routing_valid = r3_context["valid_mbs"][mb_idx]
+        stats["router_stage_microbatches"] += 1
+        invalid_samples = int((~routing_valid).sum().item())
+        if invalid_samples:
+            stats["skipped_microbatches"] += 1
+            stats["invalid_samples"] += invalid_samples
+            stats["skip_invalid_sample"] = stats.get("skip_invalid_sample", 0) + 1
+            if forward_only:
+                stats["mode_live_microbatches"] += 1
+                stats["live_real_tokens"] += real_tokens
+                clear_archon_router_replay_action(refs)
+                return refs, "live"
+            stats["mode_record_microbatches"] += 1
+            stats["record_real_tokens"] += real_tokens
+            set_archon_router_replay_action(refs, ArchonRouterReplayAction.RECORD)
+            return refs, "record"
+
+        cp_size = self.parallel_dims.cp if self.parallel_dims.cp_enabled else 1
+        cp_rank = (
+            self.parallel_dims.get_mesh("cp").get_local_rank()
+            if self.parallel_dims.cp_enabled
+            else 0
+        )
+        slabs = prepare_archon_replay_slabs(
+            routed_experts,
+            routing_valid,
+            mb_item,
+            self._r3_local_moe_indices.get(stage_idx, []),
+            cp_rank=cp_rank,
+            cp_size=cp_size,
+        )
+        if slabs.skip_replay:
+            stats["skipped_microbatches"] += 1
+            reason = slabs.reason or "unknown"
+            stats[f"skip_{reason}"] = stats.get(f"skip_{reason}", 0) + 1
+            if forward_only:
+                stats["mode_live_microbatches"] += 1
+                stats["live_real_tokens"] += real_tokens
+                clear_archon_router_replay_action(refs)
+                return refs, "live"
+            stats["mode_record_microbatches"] += 1
+            stats["record_real_tokens"] += real_tokens
+            set_archon_router_replay_action(refs, ArchonRouterReplayAction.RECORD)
+            return refs, "record"
+        if len(slabs.slabs) != len(refs):
+            raise r3_error(
+                "Archon R3 layout returned a different number of slabs than local routers",
+                stage_idx=stage_idx,
+                slab_count=len(slabs.slabs),
+                router_count=len(refs),
+                local_moe_indices=self._r3_local_moe_indices.get(stage_idx, []),
+            )
+
+        targets = []
+        for slab in slabs.slabs:
+            if slab.device.type == "cpu" and self.device.type == "cuda":
+                slab = slab.pin_memory()
+            targets.append(slab.to(self.device, non_blocking=True))
+        set_archon_target_indices(refs, targets)
+        set_archon_router_replay_action(refs, ArchonRouterReplayAction.REPLAY_FORWARD)
+        stats["replayed_microbatches"] += 1
+        stats["mode_replay_microbatches"] += 1
+        stats["replay_real_tokens"] += real_tokens
+        return refs, "replay"
+
+    def _finish_r3_microbatch_forward(
+        self,
+        replay_token: tuple[list[ArchonRouterReplayRef], str] | None,
+        *,
+        forward_only: bool,
+    ) -> None:
+        if replay_token is None:
+            return
+        refs, mode = replay_token
+        if mode == "live":
+            return
+        if forward_only:
+            clear_archon_router_replay_state(refs)
+            return
+        if mode == "record":
+            enqueue_archon_recorded_indices(refs)
+        set_archon_router_replay_action(refs, ArchonRouterReplayAction.REPLAY_BACKWARD)
+
+    def _finish_r3_microbatch_backward(
+        self,
+        replay_token: tuple[list[ArchonRouterReplayRef], str] | None,
+    ) -> None:
+        if replay_token is None:
+            return
+        refs, _ = replay_token
+        clear_archon_router_replay_state(refs)
+
     def forward_backward_batch(
         self,
         mb_list: MicroBatchList,
@@ -544,7 +938,64 @@ class ArchonEngine(TrainEngine):
         forward_only: bool = False,
     ) -> list[torch.Tensor] | None:
         """Forward and optionally backward through micro-batches."""
-        return self.runner.run(mb_list, process_output_fn, forward_only)
+        r3_context: dict[str, Any] | None = None
+        r3_mb_counters: dict[int, int] = {}
+        r3_completed = False
+        try:
+            r3_context = self._prepare_r3_forward_context(mb_list)
+            r3_hooks: R3RunnerHooks | None = None
+            if r3_context is not None:
+
+                def _begin(stage_idx: int, mb_idx: int, mb_item: MicroBatchItem):
+                    r3_mb_counters[stage_idx] = r3_mb_counters.get(stage_idx, 0) + 1
+                    return self._begin_r3_microbatch_replay(
+                        r3_context,
+                        stage_idx=stage_idx,
+                        mb_idx=mb_idx,
+                        mb_item=mb_item,
+                        forward_only=forward_only,
+                    )
+
+                def _finish_fwd(token):
+                    self._finish_r3_microbatch_forward(token, forward_only=forward_only)
+
+                def _finish_bwd(token):
+                    self._finish_r3_microbatch_backward(token)
+
+                r3_hooks = R3RunnerHooks(
+                    begin_microbatch=_begin,
+                    finish_forward=_finish_fwd,
+                    finish_backward=(
+                        None if self.parallel_dims.pp_enabled else _finish_bwd
+                    ),
+                )
+
+            out = self.runner.run(
+                mb_list, process_output_fn, forward_only, r3_hooks=r3_hooks
+            )
+            if r3_context is not None:
+                self._validate_r3_microbatch_counters(r3_mb_counters, len(mb_list))
+            r3_completed = True
+            return out
+        finally:
+            if self._r3_enabled and r3_context is not None:
+                clear_archon_router_replay_state(self._all_r3_router_refs())
+            self._r3_pending_routed_experts = None
+            self._r3_pending_valid = None
+            if r3_completed and r3_context is not None:
+                r3_stats = r3_context["stats"]
+                active_mbs = r3_stats["router_stage_microbatches"]
+                r3_scalar_stats = {
+                    f"r3/{key}": value for key, value in r3_stats.items()
+                }
+                r3_scalar_stats["r3/enabled"] = 1.0
+                r3_scalar_stats["r3/replay_fraction_active"] = r3_stats[
+                    "mode_replay_microbatches"
+                ] / max(active_mbs, 1)
+                r3_scalar_stats["r3/skip_fraction_active"] = r3_stats[
+                    "skipped_microbatches"
+                ] / max(active_mbs, 1)
+                stats_tracker.scalar(**r3_scalar_stats)
 
     def train_batch(
         self,

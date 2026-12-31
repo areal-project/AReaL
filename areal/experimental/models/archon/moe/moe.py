@@ -135,13 +135,25 @@ class MoE(nn.Module):
         bs, slen, dim = x.shape
         x_flat = x.view(-1, dim)  # (bs * slen, dim)
 
-        # Route tokens to experts
+        # Route tokens to experts (keep R3 replay FIFO outside compiled router)
         # top_scores: (bs * slen, top_k)
         # selected_indices: (bs * slen, top_k)
         # num_tokens_per_expert: (num_experts,)
-        top_scores, selected_indices, num_tokens_per_expert = self.router(
-            x_flat, self.expert_bias
-        )
+        router_mod = getattr(self.router, "_orig_mod", self.router)
+        replay_inputs = router_mod.prepare_replay_inputs(x_flat.shape[0], x_flat.device)
+        if replay_inputs is not None:
+            replay_indices, use_replay = replay_inputs
+            top_scores, selected_indices, num_tokens_per_expert = self.router(
+                x_flat,
+                self.expert_bias,
+                replay_indices=replay_indices,
+                use_replay=use_replay,
+            )
+            router_mod.post_forward_record(selected_indices)
+        else:
+            top_scores, selected_indices, num_tokens_per_expert = self.router(
+                x_flat, self.expert_bias
+            )
 
         # Track expert usage for load balancing
         with torch.no_grad():

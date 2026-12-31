@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from collections.abc import Callable
+from contextlib import ExitStack
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 import torch
@@ -27,6 +29,15 @@ class _NullOutputChunks(list):
         pass
 
 
+@dataclass(frozen=True)
+class R3RunnerHooks:
+    """Lifecycle hooks for Archon R3 router replay inside a runner execution."""
+
+    begin_microbatch: Callable[[int, int, MicroBatchItem], Any]
+    finish_forward: Callable[[Any], None]
+    finish_backward: Callable[[Any], None] | None = None
+
+
 class ForwardBackwardRunner(ABC):
     """Abstract base for forward/backward execution strategies."""
 
@@ -38,6 +49,7 @@ class ForwardBackwardRunner(ABC):
             [torch.Tensor, dict[str, Any]], torch.Tensor | None
         ],
         forward_only: bool,
+        r3_hooks: R3RunnerHooks | None = None,
     ) -> list[torch.Tensor | dict[int, torch.Tensor]] | None:
         """Run forward (and optionally backward) pass over microbatches.
 
@@ -72,10 +84,11 @@ class SequentialRunner(ForwardBackwardRunner):
             [torch.Tensor, dict[str, Any]], torch.Tensor | None
         ],
         forward_only: bool,
+        r3_hooks: R3RunnerHooks | None = None,
     ) -> list[torch.Tensor | dict[int, torch.Tensor]]:
         results: list[torch.Tensor | dict[int, torch.Tensor]] = []
 
-        for mb_item in mb_list:
+        for mb_idx, mb_item in enumerate(mb_list):
             inputs, ctx = self.prepare_inputs_fn(mb_item)
 
             tree_attn_meta = None
@@ -96,6 +109,11 @@ class SequentialRunner(ForwardBackwardRunner):
                 cu_seqlens = inputs["cu_seqlens"]
                 max_seqlen = int(inputs["max_seqlen"])
 
+            r3_token = (
+                r3_hooks.begin_microbatch(0, mb_idx, mb_item)
+                if r3_hooks is not None
+                else None
+            )
             logits = self.model(
                 inputs["input_ids"],
                 inputs["position_ids"],
@@ -103,20 +121,26 @@ class SequentialRunner(ForwardBackwardRunner):
                 max_seqlen=max_seqlen,
                 tree_attn_meta=tree_attn_meta,
             )
+            if r3_hooks is not None:
+                r3_hooks.finish_forward(r3_token)
             logits = logits.squeeze(0)
             del tree_attn_meta
 
             result = process_output_fn(logits, ctx.to_dict())
 
-            if result is not None:
-                if forward_only:
-                    # Result can be a tensor or dict (for tree training)
-                    if isinstance(result, dict):
-                        results.append({k: v.detach() for k, v in result.items()})
+            try:
+                if result is not None:
+                    if forward_only:
+                        # Result can be a tensor or dict (for tree training)
+                        if isinstance(result, dict):
+                            results.append({k: v.detach() for k, v in result.items()})
+                        else:
+                            results.append(result.detach())
                     else:
-                        results.append(result.detach())
-                else:
-                    result.backward()
+                        result.backward()
+            finally:
+                if r3_hooks is not None and r3_hooks.finish_backward is not None:
+                    r3_hooks.finish_backward(r3_token)
 
         return results
 
@@ -181,6 +205,7 @@ class PipelinedRunner(ForwardBackwardRunner):
             [torch.Tensor, dict[str, Any]], torch.Tensor | None
         ],
         forward_only: bool,
+        r3_hooks: R3RunnerHooks | None = None,
     ) -> list[torch.Tensor] | None:
         if not mb_list:
             if forward_only:
@@ -189,24 +214,61 @@ class PipelinedRunner(ForwardBackwardRunner):
                 return []
 
         n_microbatches = len(mb_list)
+        mb_items = list(mb_list)
         batched_args, batched_kwargs, batched_target, contexts = self.prepare_inputs_fn(
             mb_list
         )
         args = batched_args if self.has_first_stage else ()
 
-        if forward_only:
-            return self._run_eval(
-                n_microbatches, args, batched_kwargs, contexts, process_output_fn
-            )
-        else:
-            return self._run_train(
-                n_microbatches,
-                args,
-                batched_kwargs,
-                batched_target,
-                contexts,
-                process_output_fn,
-            )
+        last_stage_fwd_chunk_id: list[int | None] = [None]
+
+        with ExitStack() as stack:
+            for stage_idx, stage in enumerate(self.pp_stages):
+                if r3_hooks is None and not (not forward_only and stage.is_last):
+                    continue
+                orig_fwd = stage.forward_one_chunk
+
+                def _make_wrapped_fwd(
+                    s_idx: int,
+                    is_last_stage: bool,
+                    orig_fn: Callable,
+                ) -> Callable:
+                    def _wrapped(fwd_chunk_id: int, *f_args, **f_kwargs):
+                        if is_last_stage:
+                            last_stage_fwd_chunk_id[0] = fwd_chunk_id
+                        r3_token = (
+                            r3_hooks.begin_microbatch(
+                                s_idx, fwd_chunk_id, mb_items[fwd_chunk_id]
+                            )
+                            if r3_hooks is not None
+                            else None
+                        )
+                        out = orig_fn(fwd_chunk_id, *f_args, **f_kwargs)
+                        if r3_hooks is not None:
+                            r3_hooks.finish_forward(r3_token)
+                        return out
+
+                    return _wrapped
+
+                stage.forward_one_chunk = _make_wrapped_fwd(
+                    stage_idx, stage.is_last, orig_fwd
+                )
+                stack.callback(setattr, stage, "forward_one_chunk", orig_fwd)
+
+            if forward_only:
+                return self._run_eval(
+                    n_microbatches, args, batched_kwargs, contexts, process_output_fn
+                )
+            else:
+                return self._run_train(
+                    n_microbatches,
+                    args,
+                    batched_kwargs,
+                    batched_target,
+                    contexts,
+                    process_output_fn,
+                    last_stage_fwd_chunk_id=last_stage_fwd_chunk_id,
+                )
 
     def _run_eval(
         self,
@@ -236,8 +298,14 @@ class PipelinedRunner(ForwardBackwardRunner):
         batched_target: torch.Tensor | None,
         contexts: list,
         process_output_fn: Callable,
+        *,
+        last_stage_fwd_chunk_id: list[int | None] | None = None,
     ) -> list[torch.Tensor]:
-        pp_loss_fn = self._create_loss_fn(contexts, process_output_fn)
+        pp_loss_fn = self._create_loss_fn(
+            contexts,
+            process_output_fn,
+            last_stage_fwd_chunk_id=last_stage_fwd_chunk_id,
+        )
         schedule = self._create_schedule(n_microbatches, loss_fn=pp_loss_fn)
         self._patch_skip_output_merge(schedule)
 
@@ -264,12 +332,23 @@ class PipelinedRunner(ForwardBackwardRunner):
         self,
         contexts: list,
         process_output_fn: Callable,
+        *,
+        last_stage_fwd_chunk_id: list[int | None] | None = None,
     ) -> Callable[[torch.Tensor, torch.Tensor], torch.Tensor]:
         if self.has_last_stage:
             ctx_iter = iter(contexts)
 
             def pp_loss_fn(pred: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
-                ctx = next(ctx_iter)
+                if last_stage_fwd_chunk_id is not None:
+                    chunk_id = last_stage_fwd_chunk_id[0]
+                    if chunk_id is None:
+                        # PyTorch >=2.13 invokes loss_fn during backward metadata
+                        # inference before any forward_one_chunk executes.
+                        return pred.mean() * 0.0
+                    last_stage_fwd_chunk_id[0] = None
+                    ctx = contexts[chunk_id]
+                else:
+                    ctx = next(ctx_iter)
                 # Squeeze batch dim: outputs (1, seq_len, vocab) -> (seq_len, vocab)
                 if pred.ndim == 3:
                     pred = pred.squeeze(0)
