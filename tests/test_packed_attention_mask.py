@@ -3,7 +3,25 @@
 import pytest
 import torch
 from torch.testing import assert_close
-from transformers import AttentionInterface, AutoConfig, AutoModelForCausalLM
+from transformers import (
+    AttentionInterface,
+    AutoConfig,
+    AutoModelForCausalLM,
+    Gemma3Config,
+    Lfm2Config,
+    Llama4TextConfig,
+    LlamaConfig,
+    MistralConfig,
+    Qwen3_5TextConfig,
+    Qwen3Config,
+    Qwen3MoeConfig,
+)
+from transformers.masking_utils import (
+    ALL_MASK_ATTENTION_FUNCTIONS,
+    create_causal_mask,
+    create_chunked_causal_mask,
+    create_sliding_window_causal_mask,
+)
 from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
 
 from areal.engine.fsdp_utils.attn_impl import (
@@ -12,6 +30,8 @@ from areal.engine.fsdp_utils.attn_impl import (
     build_packed_attention_mask,
     packed_sdpa_attention_forward,
     register_packed_sdpa,
+    suppress_packed_sdpa_mask,
+    uses_attention_mask_dict,
 )
 
 
@@ -174,3 +194,75 @@ def test_packed_sdpa_reads_sliding_window_from_kwargs():
 
     assert_close(from_kwargs, run(with_attribute), rtol=0, atol=0)
     assert not torch.allclose(from_kwargs, run(torch.nn.Module()))
+
+
+def test_uses_attention_mask_dict_classifies_hf_configs():
+    assert uses_attention_mask_dict(Qwen3Config(num_hidden_layers=2))
+    assert uses_attention_mask_dict(
+        Gemma3Config(
+            text_config={
+                "num_hidden_layers": 2,
+                "layer_types": ["full_attention", "sliding_attention"],
+            }
+        )
+    )
+    assert not uses_attention_mask_dict(LlamaConfig(num_hidden_layers=2))
+    assert not uses_attention_mask_dict(MistralConfig(num_hidden_layers=2))
+    assert not uses_attention_mask_dict(Qwen3MoeConfig(num_hidden_layers=2))
+    assert not uses_attention_mask_dict(Qwen3_5TextConfig(num_hidden_layers=2))
+    assert not uses_attention_mask_dict(
+        Lfm2Config(
+            num_hidden_layers=2, layer_types=["full_attention", "full_attention"]
+        )
+    )
+    assert not uses_attention_mask_dict(Llama4TextConfig(num_hidden_layers=2))
+
+
+def test_suppress_packed_sdpa_mask_preserves_custom_and_restores():
+    original = ALL_MASK_ATTENTION_FUNCTIONS["sdpa"]
+    embeds = torch.zeros(1, 8, 16)
+    pos = torch.tensor([[0, 1, 2, 3, 0, 1, 2, 3]])
+    llama_cfg = LlamaConfig(num_hidden_layers=1)
+    llama_cfg._attn_implementation = "sdpa"
+    mistral_cfg = MistralConfig(num_hidden_layers=1, sliding_window=3)
+    mistral_cfg._attn_implementation = "sdpa"
+    llama4_cfg = Llama4TextConfig(num_hidden_layers=1, attention_chunk_size=4)
+    llama4_cfg._attn_implementation = "sdpa"
+
+    with suppress_packed_sdpa_mask():
+        assert create_causal_mask(llama_cfg, embeds, None, None, pos) is None
+        assert (
+            create_sliding_window_causal_mask(mistral_cfg, embeds, None, None, pos)
+            is None
+        )
+        # Bidirectional image-token overlay (Gemma3) must NOT be suppressed.
+        block_ids = torch.tensor([[-1, 0, 0, -1, -1, -1, -1, -1]])
+        assert (
+            create_causal_mask(
+                llama_cfg, embeds, None, None, pos, block_sequence_ids=block_ids
+            )
+            is not None
+        )
+        # Chunked attention (Llama4) is not handled by packed_sdpa_attention_forward.
+        assert (
+            create_chunked_causal_mask(llama4_cfg, embeds, None, None, pos) is not None
+        )
+        # Custom vmap mask functions and batched calls must NOT be suppressed.
+        assert (
+            create_causal_mask(
+                llama_cfg,
+                embeds,
+                None,
+                None,
+                pos,
+                or_mask_function=lambda b, h, q, k: q == k,
+            )
+            is not None
+        )
+        assert (
+            create_causal_mask(
+                llama_cfg, embeds.expand(2, -1, -1), None, None, pos.expand(2, -1)
+            )
+            is not None
+        )
+    assert ALL_MASK_ATTENTION_FUNCTIONS["sdpa"] is original
