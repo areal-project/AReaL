@@ -1,11 +1,13 @@
 import re
 import sys
 
-from mathruler.grader import extract_boxed_content, grade_answer
-
 from areal import PPOTrainer
 from areal.api.cli_args import GRPOConfig, load_expr_config
 from areal.dataset import get_custom_dataset
+from areal.reward.geometry3k import _extract_boxed_answer
+from areal.reward.geometry3k import (
+    geometry3k_reward_fn as _geometry3k_acc_reward_fn,
+)
 from areal.utils.hf_utils import load_hf_processor_and_tokenizer
 
 
@@ -16,8 +18,9 @@ def format_reward(predict_str: str) -> float:
 
 
 def acc_reward(predict_str: str, ground_truth: str) -> float:
-    answer = extract_boxed_content(predict_str)
-    return 1.0 if grade_answer(answer, ground_truth) else 0.0
+    if not isinstance(predict_str, str) or _extract_boxed_answer(predict_str) is None:
+        return 0.0
+    return float(_geometry3k_acc_reward_fn("", predict_str, [], [], ground_truth))
 
 
 def geometry3k_reward_fn(
