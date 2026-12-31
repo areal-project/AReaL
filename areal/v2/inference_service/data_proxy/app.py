@@ -14,8 +14,8 @@ import httpx
 from anthropic.types.message import Message
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.wsgi import WSGIMiddleware
+from fastapi.responses import JSONResponse, StreamingResponse
 from fastapi.responses import Response as RawResponse
-from fastapi.responses import StreamingResponse
 from flask import Flask
 from pydantic import BaseModel
 
@@ -26,6 +26,7 @@ from areal.experimental.openai.anthropic import (
     translate_anthropic_stream,
 )
 from areal.experimental.openai.client import ArealOpenAI
+from areal.experimental.openai.tool_call_parser import InvalidToolCallError
 from areal.experimental.openai.types import (
     InteractionWithTokenLogpReward,
     concat_string_interactions,
@@ -468,6 +469,25 @@ def create_app(config: DataProxyConfig) -> FastAPI:
     app.state.prm_runner = None
     _registered_models: dict[str, dict[str, str | None]] = {}
 
+    @app.exception_handler(InvalidToolCallError)
+    async def invalid_tool_call_response(
+        _request: Request,
+        exc: InvalidToolCallError,
+    ) -> JSONResponse:
+        """Return the same non-retryable tool-protocol error as the V1 proxy."""
+        return JSONResponse(
+            status_code=422,
+            content={
+                "type": "error",
+                "error": {
+                    "type": "invalid_request_error",
+                    "code": exc.code,
+                    "message": str(exc),
+                },
+            },
+            headers={"x-should-retry": "false"},
+        )
+
     async def _create_internal_chat_result(
         body_json: dict[str, Any],
         session: SessionData | None,
@@ -505,6 +525,10 @@ def create_app(config: DataProxyConfig) -> FastAPI:
                 areal_cache=areal_cache,
                 **kwargs,
             )
+        except InvalidToolCallError:
+            # The interaction is already cached. Return V1's non-retryable
+            # 422 instead of letting this ValueError become HTTP 500.
+            raise
         except Exception as exc:
             message = context_length_error_message(exc)
             if message is not None:
