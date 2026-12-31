@@ -8,6 +8,8 @@ from typing import Any
 
 from areal.utils import logging
 
+from ._sdk import DEFAULT_CONNECTION_POOL_MAXSIZE, load_daytona_v2
+
 logger = logging.getLogger("DaytonaClientManager")
 
 AsyncDaytona = None
@@ -20,13 +22,9 @@ def _load_daytona_sdk() -> tuple[type[Any], type[Any]]:
     if AsyncDaytona is not None and DaytonaConfig is not None:
         return AsyncDaytona, DaytonaConfig
 
-    try:
-        from daytona import AsyncDaytona as ImportedAsyncDaytona
-        from daytona import DaytonaConfig as ImportedDaytonaConfig
-    except ImportError as exc:
-        raise ImportError(
-            "DaytonaClientManager requires the optional 'daytona' dependency. Install it with `uv sync --extra sandbox`."
-        ) from exc
+    load_daytona_v2()
+    from daytona import AsyncDaytona as ImportedAsyncDaytona
+    from daytona import DaytonaConfig as ImportedDaytonaConfig
 
     AsyncDaytona = ImportedAsyncDaytona
     DaytonaConfig = ImportedDaytonaConfig
@@ -37,12 +35,18 @@ class DaytonaClientManager:
     """Process-wide access point for AsyncDaytona clients.
 
     The manager keeps Daytona initialization and configuration in one place for both
-    the synchronous runner and async TIR tool. The underlying SDK client is tied to
-    the currently running event loop, so the manager recreates it when callers move
-    across loops instead of trying to reuse a closed aiohttp session.
+    the synchronous runner and async TIR tool. Callers use the client's Daytona v2
+    namespace (``client.v2``). The underlying SDK client is tied to the currently
+    running event loop, so the manager recreates it when callers move across loops
+    instead of trying to reuse a closed HTTP session.
 
-    Each client is created with ``connection_pool_maxsize=None`` to match AReaL's
-    concurrent rollout workloads.
+    ``configure()`` accepts ``daytona.DaytonaConfig`` fields such as ``api_key``,
+    ``request_timeout`` or ``connection_pool_maxsize``. SDK 2.x connects to Daytona
+    Cloud and has no API URL or target field: pass a region per sandbox instead of a
+    target. A custom API URL needs SDK 0.x. Each client is created with
+    ``connection_pool_maxsize=DEFAULT_CONNECTION_POOL_MAXSIZE`` unless configured
+    otherwise, because every concurrent code run holds one HTTP connection of the
+    shared client.
     """
 
     _client = None
@@ -61,6 +65,13 @@ class DaytonaClientManager:
     @classmethod
     def config_overrides(cls) -> dict[str, Any]:
         return dict(cls._config_overrides)
+
+    @classmethod
+    def client_config_kwargs(cls) -> dict[str, Any]:
+        return {
+            "connection_pool_maxsize": DEFAULT_CONNECTION_POOL_MAXSIZE,
+            **cls._config_overrides,
+        }
 
     @classmethod
     def active_loop(cls) -> asyncio.AbstractEventLoop | None:
@@ -89,10 +100,7 @@ class DaytonaClientManager:
                     )
 
                 async_daytona_cls, daytona_config_cls = _load_daytona_sdk()
-                config = daytona_config_cls(
-                    connection_pool_maxsize=None,
-                    **cls._config_overrides,
-                )
+                config = daytona_config_cls(**cls.client_config_kwargs())
                 cls._client = async_daytona_cls(config)
                 cls._loop = current_loop
                 if not cls._atexit_registered:
@@ -116,6 +124,10 @@ class DaytonaClientManager:
         loop = cls._loop
         cls._client = None
         cls._loop = None
+        if loop is not None and loop.is_closed():
+            # Its connections ended with their loop, and closing them now raises.
+            logger.debug("Dropped AsyncDaytona client of a closed event loop")
+            return
 
         try:
             if (

@@ -225,9 +225,18 @@ tir:
 Notes:
 
 - `daytona_python` keeps Python state across tool calls within one trajectory.
-- The stock `ToolRegistry` uses Daytona's default sandbox settings. If you want to pin a
-  snapshot or custom image, update the `daytona_python` factory in
-  `examples/tir/tool_manager.py`.
+- The tool uses the Daytona v2 API (`daytona>=2.20,<3`), which is Daytona Cloud only.
+  Each trajectory gets its own sandbox, which is deleted when the trajectory ends or, at
+  the latest, after `lifetime_seconds` (default 3600).
+- When Daytona has no free capacity, a new sandbox waits in a queue for up to
+  `create_timeout` (default 60 seconds). After that it is deleted, the tool call returns
+  an error, and the next call tries again with a new sandbox.
+- The stock `ToolRegistry` uses Daytona's default sandbox settings (the platform default
+  image). The code interpreter works out of the box, including with
+  `network_block_all=True`. If you want to pin an image registered on Daytona v2
+  (`snapshot=`), a registry image or a `daytona.v2.ImageBuilder` (`image=`), update the
+  `daytona_python` factory in `examples/tir/tool_manager.py`. Snapshots copied from
+  Daytona v0 could not be started on v2 yet, so pull or build the image there instead.
 
 ## Data engineering recipe
 
