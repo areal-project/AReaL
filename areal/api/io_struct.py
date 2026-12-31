@@ -93,6 +93,7 @@ class ModelResponse:
     sampler_head_ids: list[list[int]] | None = None
     sampler_head_logprobs: list[list[float]] | None = None
     input_videos: list[str | dict[str, Any]] | None = None
+    sampling_mask_refs: list[list[int]] | None = None
 
     # Populated by SGLang workers for v1 session tracing.
     sglang_server_timings: list[SGLangServerTiming] = field(default_factory=list)
@@ -347,6 +348,7 @@ class HttpGenerationResult:
     spec_accept_length: float | None = None
     sampler_head_ids: list[list[int]] | None = None
     sampler_head_logprobs: list[list[float]] | None = None
+    sampling_mask_refs: list[list[int]] | None = None
 
     def __post_init__(self) -> None:
         if len(self.output_tokens) != len(self.output_logprobs):
