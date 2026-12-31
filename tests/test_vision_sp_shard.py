@@ -14,6 +14,7 @@ from areal.models.transformers.vision_sp_shard import (
     _gather_vision_embeddings,
     _get_image_embedding_counts,
     _get_image_patch_counts,
+    _get_vision_output_dtype,
     _patch_vision_class,
     _prepare_local_vision_inputs,
     _unpack_deepstack,
@@ -26,6 +27,59 @@ def _assert_all_images_assigned(assignments, num_images):
     """Assert every image index in [0, num_images) appears exactly once."""
     all_idx = [i for rank in assignments for i in rank]
     assert sorted(all_idx) == list(range(num_images))
+
+
+_SP_MODULE = "areal.models.transformers.vision_sp_shard"
+
+
+class _FakeVisionModel(torch.nn.Module):
+    """Minimal VisionTransformer stand-in for the wrapped forward.
+
+    ``forward`` emulates the encoder output dtype: on non-empty ranks a real
+    encoder returns its weight dtype (bf16/fp16), which is what the empty
+    rank placeholders must match.
+    """
+
+    class config:
+        out_hidden_size = 8
+
+    def __init__(self, weight_dtype=torch.float32, deepstack=False):
+        super().__init__()
+        self.embed = torch.nn.Linear(4, 8).to(weight_dtype)
+        if deepstack:
+            self.deepstack_merger_list = [None, None]
+
+    def forward(self, hidden_states, grid_thw, **kwargs):
+        emb = torch.empty((hidden_states.shape[0], 8), dtype=self.embed.weight.dtype)
+        if getattr(self, "deepstack_merger_list", None):
+            return emb, [torch.empty_like(emb) for _ in self.deepstack_merger_list]
+        return emb
+
+
+def _run_sp_rank(model, wrapped, sp_rank, hidden_states, grid_thw, gather_log):
+    """Run the wrapped vision forward for one mocked SP rank (sp_size=2).
+
+    Records every tensor handed to _gather_vision_embeddings so tests can
+    assert the dtype contract across ranks without a real process group.
+    With a single image, the assignment leaves rank 0 empty and gives the
+    image to rank 1 (see _assign_images_to_dp_ranks).
+    """
+
+    def fake_gather(local_embeddings, dp_group, all_counts):
+        gather_log.append(local_embeddings)
+        return torch.empty(
+            (sum(all_counts), local_embeddings.shape[1]),
+            dtype=local_embeddings.dtype,
+            device=local_embeddings.device,
+        )
+
+    with (
+        patch(f"{_SP_MODULE}.get_ulysses_sequence_parallel_group", return_value=None),
+        patch(f"{_SP_MODULE}.get_ulysses_sequence_parallel_world_size", return_value=2),
+        patch(f"{_SP_MODULE}.get_ulysses_sequence_parallel_rank", return_value=sp_rank),
+        patch(f"{_SP_MODULE}._gather_vision_embeddings", fake_gather),
+    ):
+        return wrapped(model, hidden_states, grid_thw)
 
 
 class TestGetImagePatchCounts:
@@ -196,6 +250,50 @@ class TestGatherVisionEmbeddings:
         assert result.data_ptr() == embeddings.data_ptr()
 
 
+class TestGetVisionOutputDtype:
+    def test_output_dtype_autocast_enabled_returns_autocast_dtype(self):
+        """Active autocast wins: the encoder returns low-precision outputs."""
+
+        class FakeModel(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.embed = torch.nn.Linear(4, 8)  # fp32 weights
+
+        hidden = torch.randn(4, 4, dtype=torch.float32)
+        with torch.autocast(device_type="cpu", dtype=torch.bfloat16):
+            dtype = _get_vision_output_dtype(FakeModel(), hidden)
+        assert dtype == torch.bfloat16
+
+    def test_output_dtype_model_bf16_weights_returns_bf16(self):
+        """No autocast: fall back to the first parameter dtype."""
+
+        class FakeModel(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.embed = torch.nn.Linear(4, 8).to(torch.bfloat16)
+
+        hidden = torch.randn(4, 4, dtype=torch.float32)
+        assert _get_vision_output_dtype(FakeModel(), hidden) == torch.bfloat16
+
+    def test_output_dtype_dtype_property_wins_over_param_dtype(self):
+        """HF PreTrainedModel-style `.dtype` property takes precedence."""
+
+        class FakeModel:
+            dtype = torch.float16
+
+        hidden = torch.randn(4, 4, dtype=torch.float32)
+        assert _get_vision_output_dtype(FakeModel(), hidden) == torch.float16
+
+    def test_output_dtype_paramless_model_falls_back_to_input_dtype(self):
+        """Degenerate model without parameters: keep the pixel_values dtype."""
+
+        class FakeModel(torch.nn.Module):
+            pass
+
+        hidden = torch.randn(4, 4, dtype=torch.float32)
+        assert _get_vision_output_dtype(FakeModel(), hidden) == torch.float32
+
+
 class TestCreateDpVisionForward:
     def test_dp_vision_forward_sp_size_1_calls_original_directly(self):
         """When sp_size <= 1, the wrapper should call original_forward directly."""
@@ -229,6 +327,82 @@ class TestCreateDpVisionForward:
 
         assert call_log == ["original"]
         assert torch.equal(result, hidden_states)
+
+    def test_forward_fewer_images_than_ranks_placeholder_dtype_matches_encoder(self):
+        """Issue #2304: with num_images < sp_size, the empty rank's placeholder
+        must match the encoder output dtype (bf16 weights), not the raw
+        float32 pixel_values dtype fed to the all_gather."""
+        model = _FakeVisionModel(weight_dtype=torch.bfloat16)
+        wrapped = create_dp_vision_forward(_FakeVisionModel.forward)
+
+        # 1 image over sp_size=2: rank 0 gets no images, rank 1 encodes it.
+        hidden_states = torch.randn(4, 4, dtype=torch.float32)
+        grid_thw = torch.tensor([[1, 2, 2]])
+
+        empty_log, non_empty_log = [], []
+        empty_result = _run_sp_rank(
+            model, wrapped, 0, hidden_states, grid_thw, empty_log
+        )
+        non_empty_result = _run_sp_rank(
+            model, wrapped, 1, hidden_states, grid_thw, non_empty_log
+        )
+
+        # Non-empty rank: the encoder really returns bf16.
+        assert non_empty_log[0].dtype == torch.bfloat16
+        assert non_empty_result.dtype == torch.bfloat16
+        assert non_empty_result.shape == (4, 8)
+
+        # Empty rank: placeholder must be gather-compatible with the encoder
+        # output (same dtype and byte size) and join autograd.
+        assert empty_log[0].dtype == torch.bfloat16
+        assert empty_log[0].shape == (0, 8)
+        assert empty_log[0].requires_grad
+        assert empty_result.shape == (4, 8)
+
+    def test_forward_fewer_images_deepstack_placeholder_dtype_matches_encoder(self):
+        """Issue #2304 (deepstack): the empty rank's deepstack placeholders
+        must also match the encoder output dtype for their all_gather."""
+        model = _FakeVisionModel(weight_dtype=torch.bfloat16, deepstack=True)
+        wrapped = create_dp_vision_forward(_FakeVisionModel.forward)
+
+        hidden_states = torch.randn(4, 4, dtype=torch.float32)
+        grid_thw = torch.tensor([[1, 2, 2]])
+
+        empty_log = []
+        empty_result = _run_sp_rank(
+            model, wrapped, 0, hidden_states, grid_thw, empty_log
+        )
+
+        # Embeddings + 2 deepstack placeholders, all in encoder output dtype.
+        assert len(empty_log) == 3
+        for gathered in empty_log:
+            assert gathered.dtype == torch.bfloat16
+            assert gathered.shape == (0, 8)
+            assert gathered.requires_grad
+
+        all_embeddings, gathered_deepstack = empty_result
+        assert all_embeddings.dtype == torch.bfloat16
+        assert len(gathered_deepstack) == 2
+        for ds in gathered_deepstack:
+            assert ds.dtype == torch.bfloat16
+            assert ds.shape == (4, 8)
+
+    def test_forward_fewer_images_autocast_placeholder_dtype_matches_autocast(self):
+        """Issue #2304 (autocast): the placeholder must use the active autocast
+        dtype even when vision weights and pixel_values are both float32."""
+        model = _FakeVisionModel(weight_dtype=torch.float32)
+        wrapped = create_dp_vision_forward(_FakeVisionModel.forward)
+
+        hidden_states = torch.randn(4, 4, dtype=torch.float32)
+        grid_thw = torch.tensor([[1, 2, 2]])
+
+        empty_log = []
+        with torch.autocast(device_type="cpu", dtype=torch.bfloat16):
+            _run_sp_rank(model, wrapped, 0, hidden_states, grid_thw, empty_log)
+
+        assert empty_log[0].dtype == torch.bfloat16
+        assert empty_log[0].shape == (0, 8)
+        assert empty_log[0].requires_grad
 
 
 class TestPatchVisionClass:
@@ -313,8 +487,7 @@ class TestUnpackDeepstack:
             pass
 
         emb = torch.randn(10, 64)
-        hidden = torch.randn(100, 64)
-        assert _unpack_deepstack(FakeModel(), emb, hidden) is None
+        assert _unpack_deepstack(FakeModel(), emb) is None
 
     def test_unpack_tuple_input_returns_unpacked(self):
         """Qwen3-VL normal rank: forward returns (embeddings, list[Tensor])."""
@@ -324,9 +497,8 @@ class TestUnpackDeepstack:
 
         emb = torch.randn(10, 64)
         ds = [torch.randn(10, 64) for _ in range(3)]
-        hidden = torch.randn(100, 64)
 
-        result = _unpack_deepstack(FakeModel(), (emb, ds), hidden)
+        result = _unpack_deepstack(FakeModel(), (emb, ds))
         assert result is not None
         unpacked_emb, unpacked_ds = result
         assert torch.equal(unpacked_emb, emb)
@@ -335,25 +507,27 @@ class TestUnpackDeepstack:
             assert torch.equal(orig, unpacked)
 
     def test_unpack_empty_rank_creates_grad_tensors(self):
-        """Empty rank must create empty deepstack tensors with requires_grad for NCCL."""
+        """Empty rank: deepstack placeholders inherit the embeddings
+        placeholder dtype (encoder output dtype), not pixel_values dtype."""
 
         class FakeModel:
             deepstack_merger_list = [None, None]  # 2 deepstack layers
 
-        emb = torch.empty(0, 64)  # empty rank, no images
-        hidden = torch.randn(100, 64)
+        # bf16 placeholder as built by create_dp_vision_forward for a bf16
+        # encoder fed with float32 pixel_values.
+        emb = torch.empty(0, 64, dtype=torch.bfloat16)
 
-        result = _unpack_deepstack(FakeModel(), emb, hidden)
+        result = _unpack_deepstack(FakeModel(), emb)
         assert result is not None
         unpacked_emb, unpacked_ds = result
 
         # Embeddings returned as-is
         assert torch.equal(unpacked_emb, emb)
 
-        # Deepstack: correct count, empty, correct dtype/device, grad-enabled
+        # Deepstack: correct count, empty, same dtype/device, grad-enabled
         assert len(unpacked_ds) == 2
         for ds_tensor in unpacked_ds:
             assert ds_tensor.shape == (0, 64)
-            assert ds_tensor.dtype == hidden.dtype
-            assert ds_tensor.device == hidden.device
+            assert ds_tensor.dtype == emb.dtype
+            assert ds_tensor.device == emb.device
             assert ds_tensor.requires_grad
