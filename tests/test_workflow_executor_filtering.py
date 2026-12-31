@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, call
 
 import pytest
@@ -16,6 +17,7 @@ from areal.infra.workflow_executor import (
     WorkflowExecutor,
     _RolloutTaskInput,
 )
+from areal.utils.logging import get_experiment_log_path
 from areal.v2.inference_service.router.backend import RoutingError
 
 
@@ -58,8 +60,8 @@ def _executor():
 
 
 @pytest.mark.asyncio
-async def test_dump_plain_interaction_accepts_rollout_and_writes_file(tmp_path):
-    """Default interactions must not be rejected merely because dumping is enabled."""
+async def test_dump_accepted_interactions_by_mode_and_validation_suite(tmp_path):
+    """Jobs sharing a weight version keep their own output paths and identities."""
     interaction = InteractionWithTokenLogpReward(
         model_response=ModelResponse(
             input_tokens=[1],
@@ -72,23 +74,39 @@ async def test_dump_plain_interaction_accepts_rollout_and_writes_file(tmp_path):
     )
     executor, manager = _executor()
     executor.config.dump_to_file = True
-    executor._get_dump_dir = lambda _is_eval: str(tmp_path)
+    executor.config.fileroot = str(tmp_path)
+    executor.config.experiment_name = "experiment"
+    executor.config.trial_name = "trial"
+    log_dir = Path(get_experiment_log_path("experiment", "trial", str(tmp_path)))
     executor._get_tokenizer = lambda: MagicMock(
         decode=lambda ids, skip_special_tokens=False: str(ids)
     )
-    task = executor._create_workflow_task(
-        _RolloutTaskInput(
-            task_id=1, data={}, workflow=_TrajectoryWorkflow({"turn": interaction})
+    jobs = [
+        (False, None, "rollout/0"),
+        (True, None, "eval-rollout/0"),
+        (True, "math", "eval-rollout/0/math"),
+        (True, "qa.v2", "eval-rollout/0/qa%2Ev2"),
+    ]
+    for task_id, (is_eval, suite, folder) in enumerate(jobs):
+        task = _RolloutTaskInput(
+            task_id=task_id,
+            data={},
+            workflow=_TrajectoryWorkflow({"turn": interaction}),
+            is_eval=is_eval,
+            eval_suite=suite,
         )
-    )
+        result = await executor._create_workflow_task(task)()
+        assert result is not None and result.trajectory is not None
+        record = json.loads((log_dir / folder / f"{task_id}.jsonl").read_text())
+        assert record["task_id"] == task_id
+        assert record["reward"] == 1.0
+        if suite is None:
+            assert "eval_suite" not in record
+        else:
+            assert record["eval_suite"] == suite
 
-    result = await task()
-
-    assert result is not None
-    manager.on_rollout_accepted.assert_called_once_with()
+    assert manager.on_rollout_accepted.call_count == len(jobs)
     manager.on_rollout_rejected.assert_not_called()
-    record = json.loads((tmp_path / "0" / "1.jsonl").read_text())
-    assert record["reward"] == 1.0
 
 
 @pytest.mark.asyncio

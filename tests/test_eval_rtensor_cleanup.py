@@ -11,7 +11,7 @@ import pytest
 import torch
 from flask.testing import FlaskClient
 
-from areal.api.cli_args import PPOConfig
+from areal.api.cli_args import PPOConfig, ValidationSuiteConfig
 from areal.infra.controller.train_controller import TrainController
 from areal.infra.rpc import rtensor as rt
 from areal.infra.rpc.guard import engine_blueprint as eb
@@ -21,6 +21,9 @@ from areal.infra.rpc.serialization import deserialize_value
 from areal.trainer import dpo_trainer, rl_trainer
 from areal.trainer.dpo_trainer import DPOTrainer
 from areal.trainer.rl_trainer import PPOTrainer
+from areal.trainer.validation import EvaluationSuite
+from areal.utils import stats_tracker
+from areal.utils.data import RolloutGroup
 
 
 def _trajectory() -> dict[str, Any]:
@@ -37,7 +40,9 @@ def _trajectory() -> dict[str, Any]:
 class _CompletedRollout:
     def wait_for_task(self, task_id: int) -> dict[str, Any] | None:
         # Include filtered results alongside nested multimodal trajectories.
-        return _trajectory() if task_id % 2 == 0 else None
+        if task_id % 2:
+            return None
+        return {**_trajectory(), "rollout_group": RolloutGroup((1,))}
 
 
 class _EvalRollout:
@@ -125,8 +130,9 @@ def _controller(monkeypatch: pytest.MonkeyPatch) -> TrainController:
     return controller
 
 
+@pytest.mark.parametrize("named", [False, True])
 def test_ppo_evaluation_repeated_rounds_release_only_owned_shards(
-    rpc_storage: FlaskClient, monkeypatch: pytest.MonkeyPatch
+    rpc_storage: FlaskClient, monkeypatch: pytest.MonkeyPatch, named: bool
 ) -> None:
     """Real guard results are cleared, including nested images, without touching training."""
     training = rt.RTensor.remotize(_trajectory(), node_addr="training")
@@ -135,13 +141,27 @@ def test_ppo_evaluation_repeated_rounds_release_only_owned_shards(
     trainer = PPOTrainer.__new__(PPOTrainer)
     trainer.actor = _controller(monkeypatch)
     trainer.config = PPOConfig()
-    trainer.valid_dataloader = [[{}] * 4, [{}] * 2]
+    monkeypatch.setattr(stats_tracker, "TRACKERS", {})
+    suite = EvaluationSuite(
+        "math" if named else None,
+        [[{}] * 4, [{}] * 2],
+        1,
+        config=ValidationSuiteConfig() if named else None,
+    )
+    trainer._validation_suites = [suite]
     trainer.eval_rollout = _EvalRollout(rpc_storage)
 
     for _ in range(3):
-        trainer._evaluate_fn(eval_workflow=None, eval_workflow_kwargs={})
+        trainer._evaluate_fn()
         assert rt.storage_stats() == baseline
         assert set(rt._storage) == set(training_ids)
+        assert not rt._fetch_buffer
+        metrics = stats_tracker.export_all(reduce_group=None)
+        if named:
+            assert metrics["eval/math/mean_reward"] == 1
+            assert metrics["eval/math/incomplete_prompt_count"] == 3
+        else:
+            assert not any(key.startswith("eval/") for key in metrics)
 
 
 def test_ppo_evaluation_empty_loader_does_not_wait(
@@ -153,10 +173,10 @@ def test_ppo_evaluation_empty_loader_does_not_wait(
     trainer.actor = Mock()
     trainer.actor.is_data_parallel_head.return_value = True
     trainer.config = PPOConfig()
-    trainer.valid_dataloader = []
+    trainer._validation_suites = [EvaluationSuite(None, [], 1)]
     trainer.eval_rollout = Mock()
 
-    trainer._evaluate_fn(eval_workflow=None, eval_workflow_kwargs={})
+    trainer._evaluate_fn()
 
     trainer.eval_rollout.wait.assert_not_called()
     trainer.actor.clear_batches.assert_not_called()
@@ -174,11 +194,11 @@ def test_ppo_evaluation_spmd_uses_local_results_without_remote_cleanup(
     trainer.actor = Mock()
     trainer.actor.is_data_parallel_head.return_value = True
     trainer.config = PPOConfig()
-    trainer.valid_dataloader = [[{}]]
+    trainer._validation_suites = [EvaluationSuite(None, [[{}]], 1)]
     trainer.eval_rollout = Mock()
     trainer.eval_rollout.wait.return_value = [_trajectory()]
 
-    trainer._evaluate_fn(eval_workflow=None, eval_workflow_kwargs={})
+    trainer._evaluate_fn()
 
     trainer.actor.clear_batches.assert_not_called()
     barrier.assert_called_once_with(group=trainer.actor.cpu_group)

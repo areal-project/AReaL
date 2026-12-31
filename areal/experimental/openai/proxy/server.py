@@ -8,13 +8,14 @@ import hmac
 import threading
 import time
 import uuid
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any
 
 from pydantic import BaseModel, Field
 
 from areal.experimental.openai.cache import ExportValidationError, InteractionCache
 from areal.experimental.openai.finalization import (
     EpisodeRewardError,
+    ExportOptions,
     ResponseValidationPolicy,
     finalize_interactions,
     response_validator_for_policy,
@@ -111,15 +112,11 @@ class SetRewardRequest(BaseModel):
     final_task_reward: bool = False
 
 
-class ExportTrajectoriesRequest(BaseModel):
+class ExportTrajectoriesRequest(ExportOptions):
     """Request to export trajectories for a session."""
 
     session_id: str
-    discount: float = 1.0
-    style: Literal["individual", "concat"] = "individual"
-    drop_retry_orphans: bool = False
     supports_shared_tensor_references: bool = False
-    is_eval: bool = False
     # Explicit agent opt-in for episode rewards, applied before PRM scoring.
     episode_reward: float | None = Field(default=None, allow_inf_nan=False)
     response_validation_policy: ResponseValidationPolicy = "final_response"
@@ -331,7 +328,7 @@ class SessionData:
 
     def export_interactions(
         self,
-        discount: float,
+        discount: float | None,
         style: str,
         drop_retry_orphans: bool = False,
         *,

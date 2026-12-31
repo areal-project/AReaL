@@ -162,10 +162,11 @@ def test_evaluation_opens_only_its_phase_and_always_closes_it(failed):
             rollout=SimpleNamespace(backend_routing=BackendRoutingConfig(enabled=True))
         ),
         eval_rollout=rollout,
+        _validation_suites=[object()],
         _collect_eval_results=collect,
     )
     with pytest.raises(RuntimeError) if failed else nullcontext():
-        PPOTrainer._evaluate_fn(trainer, "workflow", {})
+        PPOTrainer._evaluate_fn(trainer)
     assert events == ["pause", "resume", "evaluate", "pause"]
 
 

@@ -15,11 +15,13 @@ def main(args):
         dataset_config=config.train_dataset,
         tokenizer=tokenizer,
     )
-    valid_dataset = get_custom_dataset(
-        split="test",
-        dataset_config=config.valid_dataset,
-        tokenizer=tokenizer,
-    )
+    valid_dataset = None
+    if config.valid_dataset is not None and not config.valid_dataset.suites:
+        valid_dataset = get_custom_dataset(
+            split="test",
+            dataset_config=config.valid_dataset,
+            tokenizer=tokenizer,
+        )
 
     workflow_kwargs = dict(
         temperature=config.gconfig.temperature,

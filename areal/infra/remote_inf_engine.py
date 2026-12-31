@@ -140,13 +140,12 @@ class GroupedRolloutWorkflow(RolloutWorkflow):
         )
         from areal.infra import workflow_context
         from areal.infra.processor_cache import ProcessorCallCache
-        from areal.infra.workflow_context import WorkflowContext
 
         parent = workflow_context.get()
         shared_processor_cache = ProcessorCallCache()
-        group_context = WorkflowContext(
-            is_eval=parent.is_eval,
-            task_id=parent.task_id,
+        group_context = replace(
+            parent,
+            sample_idx=None,
             group_size=self.group_size,
             processor_cache=shared_processor_cache,
             attempt_id=attempt_id if attempt_id is not None else parent.attempt_id,
@@ -1750,6 +1749,8 @@ class RemoteInfEngine(InferenceEngine):
         min_usable_group_size: int = 1,
         reward_normalization_use_std: bool = True,
         should_accept_kwargs: dict[str, Any] | None = None,
+        eval_suite: str | None = None,
+        collect_eval_scores: bool = False,
     ) -> int:
         """Submit a request to the inference engine and return immediately.
 
@@ -1806,6 +1807,8 @@ class RemoteInfEngine(InferenceEngine):
             should_accept_fn=resolved_should_accept_fn,
             task_id=task_id,
             is_eval=is_eval,
+            eval_suite=eval_suite,
+            collect_eval_scores=collect_eval_scores,
             callback_addr=callback_addr,
         )
 

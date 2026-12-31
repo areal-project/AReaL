@@ -57,6 +57,9 @@ def translate_anthropic_request(
     if translated is None:
         raise ValueError("Failed to translate request")
     openai_request = dict(translated)
+    # Some LiteLLM versions pass the Anthropic name through unchanged.
+    if "stop_sequences" in openai_request:
+        openai_request["stop"] = openai_request.pop("stop_sequences")
     messages = openai_request.get("messages")
     if isinstance(messages, list):
         _flatten_content_lists(messages)

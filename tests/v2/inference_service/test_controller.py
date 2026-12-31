@@ -10,6 +10,7 @@ import httpx
 import pytest
 
 from areal.api.cli_args import AgentConfig, InferenceEngineConfig
+from areal.infra.workflow_context import WorkflowContext
 from areal.utils import stats_tracker
 from areal.utils.rollout_metrics import ConsumedMetrics
 from areal.v2.inference_service.controller.controller import (
@@ -830,7 +831,7 @@ class TestInferenceServiceWorkflow:
         ):
             mock_http_session = AsyncMock()
             mock_wf_ctx.get_aiohttp_session = AsyncMock(return_value=mock_http_session)
-            mock_wf_ctx.get.return_value = MagicMock(task_id=42)
+            mock_wf_ctx.get.return_value = WorkflowContext(task_id=42)
             mock_wf_ctx.get_httpx_client = AsyncMock(return_value=MagicMock())
             mock_wf_ctx.stat_scope.return_value = "rollout"
             mock_st.get.return_value = tracker
@@ -954,7 +955,7 @@ class TestInferenceServiceWorkflow:
             mock_http_session.post = MagicMock(return_value=mock_cm)
 
             mock_wf_ctx.get_aiohttp_session = AsyncMock(return_value=mock_http_session)
-            mock_wf_ctx.get.return_value.is_eval = False
+            mock_wf_ctx.get.return_value = WorkflowContext()
             mock_wf_ctx.stat_scope.return_value = "rollout"
             mock_st.get.return_value = MagicMock()
 
@@ -1005,7 +1006,7 @@ class TestInferenceServiceWorkflow:
         ):
             mock_http_session = AsyncMock()
             mock_wf_ctx.get_aiohttp_session = AsyncMock(return_value=mock_http_session)
-            mock_wf_ctx.get.return_value = MagicMock(task_id=42)
+            mock_wf_ctx.get.return_value = WorkflowContext(task_id=42)
             mock_wf_ctx.get_httpx_client = AsyncMock(return_value=MagicMock())
             mock_wf_ctx.stat_scope.return_value = "rollout"
             mock_st.get.return_value = MagicMock()

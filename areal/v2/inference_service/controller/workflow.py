@@ -131,6 +131,7 @@ class InferenceServiceWorkflow(RolloutWorkflow):
         export_session_ids: list[str] | None = None,
         min_usable_group_size: int = 1,
     ) -> dict[str, Any]:
+        context = workflow_context.get()
         payload: dict[str, Any] = {
             "session_ids": session_ids,
             "group_id": group_id,
@@ -141,7 +142,7 @@ class InferenceServiceWorkflow(RolloutWorkflow):
             "drop_retry_orphans": self.drop_retry_orphans,
             "reward_normalization": self.reward_normalization,
             "discard_trajectory": discard_trajectory,
-            "is_eval": workflow_context.get().is_eval,
+            **context.export_options(),
             "min_usable_group_size": min_usable_group_size,
         }
         if export_session_ids is not None:
@@ -156,7 +157,9 @@ class InferenceServiceWorkflow(RolloutWorkflow):
             stats = TypeAdapter(PRMExportStats).validate_python(data["prm_stats"])
             # Outside the HTTP retry boundary, and before the empty-trajectory
             # check: these are scoring observations, not training acceptance stats.
-            stats.record(is_eval=payload["is_eval"])
+            stats.record(
+                is_eval=payload["is_eval"], eval_suite=payload.get("eval_suite")
+            )
         return traj
 
     @async_http_retry
@@ -186,7 +189,8 @@ class InferenceServiceWorkflow(RolloutWorkflow):
         http_session: aiohttp.ClientSession,
         data: dict[str, Any],
     ) -> dict[str, InteractionWithTokenLogpReward] | None:
-        task_id = workflow_context.get().task_id
+        context = workflow_context.get()
+        task_id = context.task_id
         group_id, sessions = await self._start_session(
             http_session, str(task_id), group_size=self.group_size
         )
@@ -210,8 +214,8 @@ class InferenceServiceWorkflow(RolloutWorkflow):
             member_index: int,
             session_id: str,
             session_api_key: str,
-        ) -> float | None:
-            """Run one agent session. Returns reward on success, ``None`` on failure."""
+        ) -> tuple[str, float | None] | None:
+            """Return the completed session and its optional reward, or None on failure."""
             logger.debug(
                 "V2 rollout member start: task_id=%s group_id=%s member=%d "
                 "session_id=%s version=%s mode=%s",
@@ -234,6 +238,9 @@ class InferenceServiceWorkflow(RolloutWorkflow):
                     if rewards:
                         step_rewards = {str(k): float(v) for k, v in rewards.items()}
                         final_reward = float(next(reversed(rewards.values())))
+                    elif context.score_responses:
+                        # Response validation may still reject an unscored reply.
+                        return session_id, None
                     else:
                         final_reward = 0.0
                 elif isinstance(rewards, (int, float)):
@@ -247,7 +254,7 @@ class InferenceServiceWorkflow(RolloutWorkflow):
                     session_api_key,
                     rewards=step_rewards,
                 )
-                return final_reward
+                return session_id, final_reward
             except Exception as exc:
                 is_conn_err = isinstance(exc, _CONNECTION_ERROR_TYPES) or (
                     exc.__cause__ is not None
@@ -298,12 +305,8 @@ class InferenceServiceWorkflow(RolloutWorkflow):
             )
 
         session_ids = [sid for sid, _ in sessions]
-        successful_session_ids = [
-            session_id
-            for session_id, result in zip(session_ids, results)
-            if result is not None
-        ]
-        n_succeeded = len(successful_session_ids)
+        completed = [result for result in results if result is not None]
+        n_succeeded = len(completed)
         n_failed = len(sessions) - n_succeeded
         discard_group = n_failed > 0 and self.drop_incomplete_group
         discard_group = discard_group or n_succeeded < self.min_usable_group_size
@@ -315,7 +318,7 @@ class InferenceServiceWorkflow(RolloutWorkflow):
             "discard_trajectory": discard_group,
         }
         if not discard_group and len(sessions) > 1:
-            export_kwargs["export_session_ids"] = successful_session_ids
+            export_kwargs["export_session_ids"] = [sid for sid, _ in completed]
             export_kwargs["min_usable_group_size"] = (
                 len(sessions)
                 if self.drop_incomplete_group
@@ -348,9 +351,11 @@ class InferenceServiceWorkflow(RolloutWorkflow):
             return None
 
         tracker = stats_tracker.get(workflow_context.stat_scope())
-        for r in results:
-            if r is not None:
-                tracker.scalar(reward=r)
+        # Prefer the retained scores after response validation.
+        scores = traj.get("eval_scores", (reward for _, reward in completed))
+        for score in scores:
+            if score is not None:
+                tracker.scalar(reward=score)
 
         return traj
 

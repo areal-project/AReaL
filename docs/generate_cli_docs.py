@@ -73,7 +73,12 @@ def categorize_dataclasses(
         "vLLMConfig",
         "GenerationHyperparameters",
     ]
-    dataset_configs = ["TrainDatasetConfig", "ValidDatasetConfig"]
+    dataset_configs = [
+        "TrainDatasetConfig",
+        "ValidDatasetConfig",
+        "RLValidDatasetConfig",
+        "ValidationSuiteConfig",
+    ]
     system_configs = [
         "ClusterSpecConfig",
         "NameResolveConfig",

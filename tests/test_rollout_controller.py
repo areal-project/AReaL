@@ -697,6 +697,8 @@ class TestRolloutControllerSubmitAndWait:
             workflow="tests.utils.TestWorkflow",
             workflow_kwargs={},
             is_eval=True,
+            eval_suite="math500",
+            collect_eval_scores=True,
             group_size=4,
         )
         controller.wait(count=1, timeout=5.0)
@@ -705,6 +707,8 @@ class TestRolloutControllerSubmitAndWait:
         assert len(submit_calls) == 1
         submit_kwargs = submit_calls[0][3]
         assert "is_eval" in submit_kwargs and submit_kwargs["is_eval"] is True
+        assert submit_kwargs["eval_suite"] == "math500"
+        assert submit_kwargs["collect_eval_scores"] is True
         assert "group_size" in submit_kwargs and submit_kwargs["group_size"] == 4
 
         controller.destroy()
@@ -1516,6 +1520,8 @@ class TestRolloutControllerExportStats:
                 "rollout/num_turns/min": 10.0,
                 "rollout/num_turns/max": 20.0,
                 "rollout/prm_metric/turn/scorer/accepted/count": 3,
+                "eval/math/workflow/prm_metric/turn/scorer/accepted/count": 2,
+                "eval/aime/workflow/prm_metric/turn/scorer/accepted/count": 7,
             },
             {
                 "rollout/reward": 0.8,
@@ -1525,6 +1531,7 @@ class TestRolloutControllerExportStats:
                 "rollout/num_turns/min": 40.0,
                 "rollout/num_turns/max": 40.0,
                 "rollout/prm_metric/turn/scorer/accepted/count": 5,
+                "eval/math/workflow/prm_metric/turn/scorer/accepted/count": 4,
             },
         ]
 
@@ -1537,6 +1544,8 @@ class TestRolloutControllerExportStats:
         assert stats["rollout/num_turns/min"] == 10.0
         assert stats["rollout/num_turns/max"] == 40.0
         assert stats["rollout/prm_metric/turn/scorer/accepted/count"] == 8
+        assert stats["eval/math/workflow/prm_metric/turn/scorer/accepted/count"] == 6
+        assert stats["eval/aime/workflow/prm_metric/turn/scorer/accepted/count"] == 7
 
     def test_merge_worker_stats_ignores_empty_distribution_workers(self):
         """Workers without a distribution do not change its extrema or average."""

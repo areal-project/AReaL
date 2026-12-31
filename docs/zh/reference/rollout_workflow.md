@@ -114,17 +114,14 @@ rollout:
 
 ### 输出位置
 
-轨迹保存到：
+轨迹保存在 `{fileroot}/logs/{user}/{experiment_name}/{trial_name}/` 下，具体路径取决于运行模式。
 
-```
-{fileroot}/{experiment_name}/{trial_name}/[rollout|eval-rollout]/{version}/{task_id}.jsonl
-```
+- 训练使用 `rollout/{version}/{task_id}.jsonl`。
+- 未命名的验证集使用 `eval-rollout/{version}/{task_id}.jsonl`。
+- 命名验证集使用 `eval-rollout/{version}/{suite}/{task_id}.jsonl`。
 
-示例：
-
-```
-/tmp/areal/my_exp/trial1/rollout/5/42.jsonl
-```
+对于命名验证集，每条 JSONL 记录的 `eval_suite` 字段都保留原始名称。目录名采用百分号编码，句点也会编码。例如，验证集 `qa.v2` 在权重版本 5
+上执行的任务 42 会写入 `eval-rollout/5/qa%2Ev2/42.jsonl`。
 
 ### 输出格式
 

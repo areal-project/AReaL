@@ -16,7 +16,7 @@ from typing import Any
 from pydantic import BaseModel
 
 from areal.experimental.openai.cache import InteractionCache, PrefixMatcher
-from areal.experimental.openai.finalization import finalize_interactions
+from areal.experimental.openai.finalization import ExportOptions, finalize_interactions
 from areal.experimental.openai.types import InteractionWithTokenLogpReward
 from areal.infra.processor_cache import ProcessorCacheRegistry, ProcessorCallCache
 from areal.reward.prm.export import PRMExportStats
@@ -66,7 +66,7 @@ class SetRewardRequest(BaseModel):
     model: str | None = None
 
 
-class ExportTrajectoriesRequest(BaseModel):
+class ExportTrajectoriesRequest(ExportOptions):
     """Request to export trajectories for one or more sessions.
 
     ``session_ids`` owns cleanup for the whole group. ``export_session_ids`` may
@@ -80,13 +80,9 @@ class ExportTrajectoriesRequest(BaseModel):
     min_usable_group_size: int = 1
     group_id: str | None = None
     trajectory_id: int | None = None
-    discount: float = 1.0
-    style: str = "individual"
     remove_session: bool = True
-    drop_retry_orphans: bool = False
     reward_normalization: bool = False
     discard_trajectory: bool = False
-    is_eval: bool = False
 
 
 class ExportTrajectoriesResponse(BaseModel):
@@ -220,20 +216,28 @@ class SessionData:
             return latest_ready
         return None
 
-    def _mark_active_trajectory_ready_locked(
-        self,
-        now: float,
-    ) -> RewardResult:
+    def _take_active_trajectory_locked(self) -> tuple[int, InteractionCache]:
+        """Detach active responses once for a ready notification or direct export."""
         completions = self._active_completions
         if len(completions) == 0:
             raise ValueError("No interactions in session")
 
+        trajectory_id = self._next_trajectory_id
+        self._next_trajectory_id += 1
+        self._active_completions = self._new_interaction_cache()
+        self._last_set_reward_time = None
+        self._last_reward_interaction_id = None
+        return trajectory_id, completions
+
+    def _mark_active_trajectory_ready_locked(
+        self,
+        now: float,
+    ) -> RewardResult:
         resolved_interaction_id = self._last_reward_interaction_id
         if resolved_interaction_id is None:
             raise ValueError("No reward has been set for the active trajectory")
 
-        trajectory_id = self._next_trajectory_id
-        self._next_trajectory_id += 1
+        trajectory_id, completions = self._take_active_trajectory_locked()
         ready = ReadyTrajectory(
             trajectory_id=trajectory_id,
             interaction_id=resolved_interaction_id,
@@ -242,9 +246,6 @@ class SessionData:
             needs_online_callback=True,
         )
         self._ready_trajectories[trajectory_id] = ready
-        self._active_completions = self._new_interaction_cache()
-        self._last_set_reward_time = None
-        self._last_reward_interaction_id = None
 
         return RewardResult(
             session_id=self.session_id,
@@ -366,18 +367,19 @@ class SessionData:
 
     def export_trajectory(
         self,
-        discount: float,
+        discount: float | None,
         style: str,
         trajectory_id: int | None = None,
         drop_retry_orphans: bool = False,
+        *,
+        include_unscored: bool = False,
     ) -> tuple[int, dict[str, InteractionWithTokenLogpReward]]:
         """Export a ready trajectory.
 
         Parameters
         ----------
-        discount : float
-            Reward discount factor passed to
-            :pymethod:`InteractionCache.export_interactions`.
+        discount : float | None
+            Turn discount. Use None to keep raw scores, including missing scores.
         style : str
             Export style (``"individual"`` or ``"concat"``).
         trajectory_id : int | None
@@ -386,6 +388,9 @@ class SessionData:
         drop_retry_orphans : bool
             Remove duplicate responses left by upstream request retries before
             reward discounting and concat export.
+        include_unscored : bool
+            Validate recorded responses even if a completed offline agent
+            returned no rewards and therefore never created a ready trajectory.
 
         Returns
         -------
@@ -395,30 +400,30 @@ class SessionData:
         Raises
         ------
         KeyError
-            If no ready trajectories exist, or the requested
-            ``trajectory_id`` is not found.
+            If no eligible trajectory exists or the requested ID is missing.
         """
         with self._lock:
-            if not self._ready_trajectories:
+            if trajectory_id is None and self._ready_trajectories:
+                trajectory_id = next(reversed(self._ready_trajectories))
+            if trajectory_id is not None:
+                ready = self._ready_trajectories.pop(trajectory_id, None)
+                if ready is None:
+                    raise KeyError(
+                        f"Trajectory {trajectory_id} not found for session {self.session_id}"
+                    )
+                completions = ready.completions
+            elif include_unscored and self._active_completions:
+                trajectory_id, completions = self._take_active_trajectory_locked()
+            else:
                 raise KeyError(f"No ready trajectories for session {self.session_id}")
 
-            target_trajectory_id = trajectory_id
-            if target_trajectory_id is None:
-                target_trajectory_id = next(reversed(self._ready_trajectories))
-
-            ready = self._ready_trajectories.pop(target_trajectory_id, None)
-            if ready is None:
-                raise KeyError(
-                    f"Trajectory {target_trajectory_id} not found for session {self.session_id}"
-                )
-
         interactions = finalize_interactions(
-            ready.completions,
+            completions,
             style=style,
             reward_discount=discount,
             drop_retry_orphans=drop_retry_orphans,
         )
-        return ready.trajectory_id, interactions
+        return trajectory_id, interactions
 
 
 # =============================================================================
