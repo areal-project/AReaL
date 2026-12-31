@@ -1166,6 +1166,30 @@ async def test_cancelling_finalizer_drains_one_group_cleanup(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_recovery_retirement_waits_for_slow_ack(monkeypatch):
+    proxy = proxy_workflow.OpenAIProxyWorkflow(
+        mode="inline", agent=SimpleNamespace(run=AsyncMock())
+    )
+    context = WorkflowContext(task_id=7, group_size=2, attempt_id="retry")
+    monkeypatch.setattr(proxy_workflow, "_GROUP_FINALIZE_TIMEOUT_SECONDS", 0.01)
+    monkeypatch.setattr(proxy_workflow, "_ATTEMPT_RETIRE_TIMEOUT_SECONDS", 1)
+    monkeypatch.setattr(
+        proxy_workflow.workflow_context, "get_aiohttp_session", AsyncMock()
+    )
+
+    async def slow_ack(*args, **kwargs):
+        assert kwargs["payload"].retire_sessions
+        await asyncio.sleep(0.03)
+        return {"message": "success"}
+
+    monkeypatch.setattr(proxy_workflow, "post_json_with_retry", slow_ack)
+    discard = MagicMock()
+    monkeypatch.setattr(proxy._shared_tensor_resolver, "discard", discard)
+    await proxy._afinalize_processor_cache_group(context)
+    discard.assert_called_once_with("attempt:train:7:retry")
+
+
+@pytest.mark.asyncio
 async def test_group_finalizer_bounds_retry_time_and_discards_local_tensors(
     monkeypatch,
 ):
