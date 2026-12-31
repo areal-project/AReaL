@@ -382,6 +382,53 @@ def test_vocab_parallel_different_shapes():
         print("✓ test_vocab_parallel_different_shapes passed")
 
 
+def test_chunked_training_logprobs_entropy():
+    """Check non-destructive CUDA training across vocab partitions and tail chunks."""
+    from areal.utils.functional.vocab_parallel_kernels import TRITON_AVAILABLE
+
+    if torch.version.cuda is None or not TRITON_AVAILABLE:
+        return
+
+    rank = dist.get_rank()
+    world_size = dist.get_world_size()
+    device = current_platform.current_device()
+    partition_size = 1537
+    vocab_size = partition_size * world_size
+    torch.manual_seed(735)
+    full = torch.randn(13, vocab_size, dtype=torch.bfloat16, device=device)
+    labels = torch.randint(0, vocab_size, (13,), device=device)
+    labels[0] = 0
+    labels[1] = partition_size
+    labels[-1] = vocab_size - 1
+    # Entire shards can be masked while another rank owns a valid target.
+    full[0, partition_size:] = -torch.inf
+    full[1, :partition_size] = -torch.inf
+    weights = torch.randn(13, 2, device=device)
+    shard = slice(rank * partition_size, (rank + 1) * partition_size)
+    original = full[:, shard].clone()
+    local = full[:, shard].detach().requires_grad_()
+    full.requires_grad_()
+
+    reference = full.float().masked_fill(full.isneginf(), -1e4)
+    expected = reference_logprobs_entropy(reference / 0.7, labels)
+    actual = gather_logprobs_entropy(
+        local, labels.int(), temperature=0.7, tp_group=get_tp_group(), chunk_size=5
+    )
+    torch.testing.assert_close(actual, expected, rtol=1e-5, atol=2e-5)
+    for lp, entropy in (actual, expected):
+        (lp * weights[:, 0] + entropy * weights[:, 1]).sum().backward()
+    torch.testing.assert_close(local.grad, full.grad[:, shard], rtol=1e-2, atol=2e-5)
+    torch.testing.assert_close(local, original, rtol=0, atol=0)
+
+    # Disabling autograd locally must not change which collectives we issue.
+    with torch.set_grad_enabled(rank != 0):
+        mixed = gather_logprobs_entropy(
+            local, labels.int(), temperature=0.7, tp_group=get_tp_group(), chunk_size=5
+        )
+    torch.testing.assert_close(mixed, expected, rtol=1e-5, atol=2e-5)
+    assert all(t.requires_grad == (rank != 0) for t in mixed)
+
+
 def test_inplace_vocab_parallel_logprobs_entropy():
     """Test the destructive fused path with real TP collectives."""
     rank = dist.get_rank()
@@ -918,6 +965,9 @@ def run_all_tests():
     dist.barrier()
 
     test_vocab_parallel_different_shapes()
+    dist.barrier()
+
+    test_chunked_training_logprobs_entropy()
     dist.barrier()
 
     test_inplace_vocab_parallel_logprobs_entropy()

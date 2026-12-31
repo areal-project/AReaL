@@ -1396,6 +1396,7 @@ class ArchonEngine(TrainEngine):
                 temperature=self.config.temperature,
                 tp_group=self._tp_group,
                 chunk_size=self.config.logprobs_chunk_size,
+                enable_fused_logprobs_entropy=self.config.enable_fused_logprobs_entropy,
             )
             return logprobs, entropy, vocab_min, vocab_max
 
@@ -1406,6 +1407,7 @@ class ArchonEngine(TrainEngine):
             temperature=self.config.temperature,
             tp_group=self._tp_group,
             chunk_size=self.config.logprobs_chunk_size,
+            enable_fused_logprobs_entropy=self.config.enable_fused_logprobs_entropy,
         )
         vocab_min, vocab_max = self._get_vocab_min_max_logits(logits)
 
