@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import importlib.util
 
 import pytest
@@ -52,6 +53,21 @@ async def test_get_client_returns_singleton():
     assert first_client.config.kwargs == {
         "connection_pool_maxsize": DEFAULT_CONNECTION_POOL_MAXSIZE
     }
+
+
+def test_get_client_on_new_loop_drops_client_of_closed_loop(monkeypatch):
+    async def close(self):
+        # What the real client raises once its connections died with their loop.
+        raise RuntimeError("Event loop is closed")
+
+    monkeypatch.setattr(FakeAsyncDaytona, "close", close)
+
+    first_client = asyncio.run(DaytonaClientManager.get_client())
+    second_client = asyncio.run(DaytonaClientManager.get_client())
+    asyncio.run(DaytonaClientManager.close())
+
+    assert second_client is not first_client
+    assert DaytonaClientManager._client is None
 
 
 @pytest.mark.asyncio

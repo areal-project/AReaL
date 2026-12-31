@@ -124,6 +124,10 @@ class DaytonaClientManager:
         loop = cls._loop
         cls._client = None
         cls._loop = None
+        if loop is not None and loop.is_closed():
+            # Its connections ended with their loop, and closing them now raises.
+            logger.debug("Dropped AsyncDaytona client of a closed event loop")
+            return
 
         try:
             if (
