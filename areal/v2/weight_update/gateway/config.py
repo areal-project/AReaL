@@ -63,6 +63,7 @@ class PairInfo:
     # worker. Older versions are unloaded after a successful load_lora_adapter
     # to bound VRAM and avoid the adapter-accumulation hang. 0 disables cleanup.
     lora_keep_versions: int = 0
+    inference_backend: str = "sglang"  # "sglang" or "vllm"
 
     # Colocated mode (training and inference share GPUs)
     colocate: bool = False
