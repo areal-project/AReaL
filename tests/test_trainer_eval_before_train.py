@@ -629,3 +629,53 @@ def test_training_scopes_match_rollout_backend(
     finally:
         trainer._workflow_scopes.close()
     assert not list(tmp_path.iterdir())
+
+
+def test_export_stats_then_restore_awex_rollout_supports_three_arg_subclass():
+    recorded = []
+
+    class ThreeArgPPOTrainer(PPOTrainer):
+        def _export_and_commit_stats(self, epoch, epoch_step, global_step):
+            recorded.append((epoch, epoch_step, global_step))
+
+    trainer = ThreeArgPPOTrainer.__new__(ThreeArgPPOTrainer)
+    trainer.config = SimpleNamespace(
+        actor=SimpleNamespace(_version="v1", weight_update_mode="xccl")
+    )
+    trainer.eval_rollout = None
+
+    trainer._export_stats_then_restore_awex_rollout(epoch=0, epoch_step=1, global_step=1)
+
+    assert recorded == [(0, 1, 1)]
+
+
+def test_export_stats_then_restore_awex_rollout_forwards_actor_stats_before_exchange():
+    recorded = []
+
+    class ExchangeAwarePPOTrainer(PPOTrainer):
+        def _export_and_commit_stats(
+            self,
+            epoch,
+            epoch_step,
+            global_step,
+            actor_stats_before_exchange=None,
+        ):
+            recorded.append(
+                (epoch, epoch_step, global_step, actor_stats_before_exchange)
+            )
+
+    trainer = ExchangeAwarePPOTrainer.__new__(ExchangeAwarePPOTrainer)
+    trainer.config = SimpleNamespace(
+        actor=SimpleNamespace(_version="v1", weight_update_mode="xccl")
+    )
+    trainer.eval_rollout = None
+
+    early_stats = {"ppo_actor/task_reward/avg": 0.5}
+    trainer._export_stats_then_restore_awex_rollout(
+        epoch=0,
+        epoch_step=1,
+        global_step=1,
+        actor_stats_before_exchange=early_stats,
+    )
+
+    assert recorded == [(0, 1, 1, early_stats)]

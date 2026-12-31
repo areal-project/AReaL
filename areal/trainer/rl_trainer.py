@@ -762,12 +762,14 @@ class PPOTrainer:
             stats.update(stats_tracker.export_all())
             self._commit_stats(epoch, epoch_step, global_step, stats)
             return
-        self._export_and_commit_stats(
-            epoch=epoch,
-            epoch_step=epoch_step,
-            global_step=global_step,
-            actor_stats_before_exchange=actor_stats_before_exchange,
-        )
+        export_kwargs: dict[str, Any] = {
+            "epoch": epoch,
+            "epoch_step": epoch_step,
+            "global_step": global_step,
+        }
+        if actor_stats_before_exchange is not None:
+            export_kwargs["actor_stats_before_exchange"] = actor_stats_before_exchange
+        self._export_and_commit_stats(**export_kwargs)
         if self.eval_rollout is None:
             self._restore_awex_rollout_after_stats()
 
