@@ -382,3 +382,12 @@ def test_stat_min_max_omitted_when_mask_is_empty():
 
     assert "x/min" not in stats
     assert "x/max" not in stats
+
+
+def test_export_single_key_with_reset():
+    tracker = DistributedStatsTracker()
+    tracker.scalar(foo=1.0)
+
+    assert tracker.export(key="foo", reset=True) == {"foo": 1.0, "foo__count": 1}
+    assert "foo" not in tracker.reduce_types
+    assert "foo" not in tracker.stats
