@@ -141,6 +141,7 @@ class VLLMBackend:
             "temperature": 0.0,
             "logprobs": 1,
             "prompt_logprobs": 1,
+            "return_token_ids": True,
             "echo": True,
         }
         if with_lora:
@@ -162,14 +163,22 @@ class VLLMBackend:
             raise ValueError(
                 f"prompt_logprobs too short: got {len(prompt_logprobs)}, need {target_len + 1}"
             )
-        sliced = prompt_logprobs[-target_len:]
+        # The first entry can be a top-1 alternative, not the sampled token.
+        token_ids = choices[0].get("prompt_token_ids")
+        if token_ids is None or len(token_ids) != len(prompt_logprobs):
+            raise ValueError("vLLM prompt_token_ids must match prompt_logprobs")
         token_logps: list[float] = []
-        for item in sliced:
-            if not item:
-                token_logps.append(0.0)
-                continue
-            top = next(iter(item.values()))
-            token_logps.append(float(top["logprob"] if isinstance(top, dict) else top))
+        for j in range(len(token_ids) - target_len, len(token_ids)):
+            item = prompt_logprobs[j]
+            key = str(token_ids[j])
+            if not item or key not in item:
+                raise ValueError(
+                    f"Missing vLLM logprob for token {key} at position {j}"
+                )
+            entry = item[key]
+            token_logps.append(
+                float(entry["logprob"] if isinstance(entry, dict) else entry)
+            )
         return token_logps
 
     def build_disk_weight_update_requests(
