@@ -50,7 +50,8 @@ def training_kwargs(fileroot: str, kwargs: dict[str, Any]) -> Iterator[dict[str,
             "recovery_directory": str(directory),
         }
         return
-    root = Path(fileroot).resolve()
+    econfig = kwargs.get("econfig") or {}
+    root = Path(econfig.get("arena_recovery_root") or fileroot).resolve()
     root.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(prefix=".arena-service-", dir=root) as directory:
         yield {

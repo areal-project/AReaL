@@ -236,6 +236,37 @@ async def test_poll_404_three_gets_one_launch_one_owned_cancel():
 
 
 @pytest.mark.asyncio
+async def test_only_stream_probes_use_longer_timeout(monkeypatch):
+    client = ArenaOpenAPIClient("https://arena.invalid", "test")
+    deadline = Mock(wraps=asyncio.timeout)
+    monkeypatch.setattr(asyncio, "timeout", deadline)
+    requests = []
+
+    def unavailable(request):
+        requests.append(
+            (request.method, request.url.path, request.extensions["timeout"])
+        )
+        # A missing Stream also triggers a control request to the Stream list.
+        return httpx.Response(404)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(unavailable)) as http:
+        monkeypatch.setattr(
+            workflow_context, "get_httpx_client", AsyncMock(return_value=http)
+        )
+        assert not await client.probe_stream("s")
+        assert not await client.probe_route("/openapi/v1/tasks/t/result")
+        assert not await client.probe_known_result("t")
+
+    deadline.assert_called_once_with(30.0)
+    assert requests == [
+        ("GET", "/openapi/v1/streams/s", httpx.Timeout(30.0).as_dict()),
+        ("GET", "/openapi/v1/streams", httpx.Timeout(30.0).as_dict()),
+        ("OPTIONS", "/openapi/v1/tasks/t/result", httpx.Timeout(5.0).as_dict()),
+        ("GET", "/openapi/v1/tasks/t/result", httpx.Timeout(5.0).as_dict()),
+    ]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("status", [401, 403])
 async def test_probe_configuration_fails_closed(status, monkeypatch, tmp_path):
     cli = ArenaOpenAPIClient("https://arena.invalid", "test")
@@ -618,6 +649,25 @@ def test_recovery_directory_ownership(tmp_path):
     ) as kw:
         provided = Path(kw["recovery_directory"])
     assert provided.is_dir()
+
+
+def test_recovery_clock_uses_configured_root(tmp_path):
+    from pathlib import Path
+
+    from examples.swe.arena_recovery import training_kwargs
+
+    from areal.infra.group_recovery import CALLBACK_CLOCK
+
+    root = tmp_path / "local-recovery"
+    kwargs = {"econfig": {"arena_recovery_root": str(root)}}
+    with training_kwargs(str(tmp_path / "training"), kwargs) as first:
+        first_directory = Path(first["recovery_directory"])
+        assert first_directory.parent == root
+        assert Path(first[CALLBACK_CLOCK]).parent == first_directory
+        with training_kwargs(str(tmp_path / "training"), kwargs) as second:
+            assert second["recovery_directory"] != first["recovery_directory"]
+
+    assert not first_directory.exists()
 
 
 @pytest.mark.asyncio

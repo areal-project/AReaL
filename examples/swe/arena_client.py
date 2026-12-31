@@ -20,6 +20,8 @@ from areal.utils import logging
 
 logger = logging.getLogger("ArenaOpenAPIClient")
 
+_STREAM_PROBE_TIMEOUT_SECONDS = 30.0
+
 LLMProtocol = Literal["anthropic", "responses", "chat_completions"]
 
 
@@ -1093,8 +1095,10 @@ class ArenaOpenAPIClient:
             )
         url = f"{self.base_url}/openapi/v1/streams/{quote(stream_id, safe='')}"
         try:
-            async with asyncio.timeout(5.0):
-                response = await client.get(url, headers=self._headers, timeout=5.0)
+            async with asyncio.timeout(_STREAM_PROBE_TIMEOUT_SECONDS):
+                response = await client.get(
+                    url, headers=self._headers, timeout=_STREAM_PROBE_TIMEOUT_SECONDS
+                )
         except TimeoutError:
             return False
         except (httpx.InvalidURL, httpx.UnsupportedProtocol) as exc:
@@ -1114,7 +1118,7 @@ class ArenaOpenAPIClient:
                     f"{self.base_url}/openapi/v1/streams",
                     params={"limit": 1},
                     headers=self._headers,
-                    timeout=5.0,
+                    timeout=_STREAM_PROBE_TIMEOUT_SECONDS,
                 )
             except httpx.TransportError:
                 return False
