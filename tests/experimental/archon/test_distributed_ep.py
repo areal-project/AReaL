@@ -58,6 +58,15 @@ def _run_ep_test_with_torchrun(n_gpus: int, test_type: str, output: str):
     assert result == "Passed", f"Test failed: {result}"
 
 
+@pytest.mark.multi_gpu
+@pytest.mark.slow
+def test_archon_moe_router_backward_4gpu(tmp_path):
+    """Compare router gradients to an unsharded model with DP2 x TP2."""
+    if current_platform.device_count() < 4:
+        pytest.skip("This test requires 4 GPUs")
+    _run_ep_test_with_torchrun(4, "router_backward", str(tmp_path / "router.out"))
+
+
 # =============================================================================
 # EP + TP Tests (ep=world_size, tp=world_size, etp=1)
 # =============================================================================

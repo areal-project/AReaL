@@ -12,6 +12,7 @@ Run with:
         --test_type=ep_tp_forward --output=/tmp/result.out
 
 Supported test types:
+    - router_backward: DP2 x TP2 router gradient parity
     - ep_tp_forward: EP+TP forward numerical correctness
     - ep_tp_weight_sync: EP+TP weight gather and roundtrip
     - ep_only_forward: EP only forward (tp=1)
@@ -505,6 +506,45 @@ def test_state_dict_update(output: str | None = None) -> bool:
 # =============================================================================
 
 
+def run_router_backward(output: str | None = None) -> bool:
+    """Check both partial and already-reduced gate gradients on four GPUs."""
+    device = torch.device("cuda", dist.get_rank())
+    for ep, etp in [(1, 1), (4, 1), (2, 2)]:
+        dims = ArchonParallelDims(
+            dp_shard=2, tp=2, ep=ep, etp=etp, world_size=dist.get_world_size()
+        )
+        for score_before in (False, True):
+            args = create_moe_model_args(n_layers=1)
+            args.moe_args.score_before_experts = score_before
+            model = create_ep_model(args, dims, device)
+            reference = create_golden_model(args, device)
+            # FSDP averages two distinct samples. TP ranks share the same sample.
+            dp_group = dims.get_group("dp")
+            inputs = create_test_input(
+                num_seqs=1,
+                seq_len_per_seq=16,
+                vocab_size=args.vocab_size,
+                device=device,
+                seed=123 + dist.get_rank(dp_group),
+            )
+            for net in (model, reference):
+                logits = net(*inputs)
+                torch.nn.functional.cross_entropy(
+                    logits[0, :-1], inputs[0][0, 1:]
+                ).backward()
+
+            for name in ("layers.0.moe.router.gate.weight", "tok_embeddings.weight"):
+                expected = reference.get_parameter(name).grad
+                dist.all_reduce(expected, group=dp_group)
+                expected.div_(dist.get_world_size(dp_group))
+                actual = model.get_parameter(name).grad.full_tensor()
+                torch.testing.assert_close(actual, expected, rtol=1e-4, atol=1e-6)
+
+    if dist.get_rank() == 0 and output:
+        write_result(output, True)
+    return True
+
+
 def run_ep_tp_forward(output: str | None = None) -> bool:
     """Run EP+TP forward test."""
     print_rank0("\n=== EP+TP Forward Test ===")
@@ -755,6 +795,7 @@ def run_etp_dtensor_checkpoint(output: str | None = None) -> bool:
 # =============================================================================
 
 TEST_REGISTRY = {
+    "router_backward": run_router_backward,
     "ep_tp_forward": run_ep_tp_forward,
     "ep_tp_weight_sync": run_ep_tp_weight_sync,
     "ep_only_forward": run_ep_only_forward,
