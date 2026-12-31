@@ -26,7 +26,7 @@ from areal.utils.functional.loss_aggregation import (
 
 PG_TOKEN_WEIGHTS = "_pg_token_weights"
 PG_TURN_STARTS = "_pg_turn_starts"
-_MODES = ("token_mean", "seq_mean", "prompt_mean", "constant", "turn_mean")
+_MODES = ("token_mean", "seq_mean", "traj_mean", "prompt_mean", "constant", "turn_mean")
 
 
 @dataclass(frozen=True, slots=True)
@@ -74,6 +74,7 @@ class _IndependentSteps:
 class _PromptMeanBatch:
     local_active_groups: torch.Tensor
     allow_empty_groups: bool = False
+    unit_name: str = "prompt groups"
 
     def for_steps(
         self,
@@ -113,7 +114,9 @@ class _PromptMeanBatch:
             dist.all_reduce(counts, group=dp_group)
         active_groups, *global_rows = counts.cpu().tolist()
         if active_groups == 0 and not self.allow_empty_groups:
-            raise ValueError("Prompt mean requires active prompt groups in the update.")
+            raise ValueError(
+                f"Unit mean requires active {self.unit_name} in the update."
+            )
         if any(rows <= 0 for rows in global_rows):
             raise ValueError("Every optimizer step must contain real responses.")
         step_scale = len(microbatches) / active_groups if active_groups else 0.0
@@ -133,6 +136,7 @@ def prepare_policy_gradient_batch(
     mode: LossAggregationMode,
     divisor: float | None = None,
     group_sizes: GroupSizes | None = None,
+    trajectory_sizes: GroupSizes | None = None,
     allow_empty_groups: bool = False,
 ) -> PreparedLossBatch:
     """Prepare loss metadata before response-level splitting.
@@ -140,6 +144,11 @@ def prepare_policy_gradient_batch(
     Token coefficients travel with the batch through splitting and packing. The
     returned context retains only configuration or the active-group scalar;
     optimizer-step constants are resolved once the schedule is known.
+
+    For traj_mean, trajectory_sizes gives the contiguous row count per rollout.
+    Unannotated rows each represent one rollout. The averaging idea and
+    coefficients are inspired by HwVanICI/AReaL commit
+    3daf152462d8b6427278884a55d2d0d16b02fb6e.
     """
     if mode not in _MODES:
         raise ValueError(f"loss_aggregation must be one of {_MODES}, got {mode!r}.")
@@ -163,7 +172,15 @@ def prepare_policy_gradient_batch(
         data[PG_TOKEN_WEIGHTS], data[PG_TURN_STARTS] = prepare_turn_weights(mask, ids)
         return _IndependentSteps(PreparedLossStep(_bind_turn_mean))
     if mask.ndim != 2:
-        raise ValueError("Preparing prompt mean requires a 2D loss_mask.")
+        raise ValueError("Preparing a unit mean requires a 2D loss_mask.")
+    if mode == "traj_mean":
+        group_sizes = (
+            trajectory_sizes if trajectory_sizes is not None else [1] * mask.shape[0]
+        )
+        if not torch.is_tensor(group_sizes) and any(
+            type(n) is not int for n in group_sizes
+        ):
+            raise TypeError("trajectory_sizes must contain integer row counts.")
     if group_sizes is None:
         raise ValueError("group_sizes are required to prepare prompt mean.")
     if torch.is_tensor(group_sizes):
@@ -182,7 +199,11 @@ def prepare_policy_gradient_batch(
     counts = torch.zeros(len(sizes), dtype=torch.int64, device=mask.device)
     counts.scatter_add_(0, ids, mask.sum(dim=-1, dtype=torch.int64))
     data[PG_TOKEN_WEIGHTS] = mask.float() / counts[ids].unsqueeze(-1).clamp_min(1)
-    return _PromptMeanBatch(counts.count_nonzero(), allow_empty_groups)
+    return _PromptMeanBatch(
+        counts.count_nonzero(),
+        allow_empty_groups,
+        "trajectories" if mode == "traj_mean" else "prompt groups",
+    )
 
 
 def _bind_token_mean(data: dict[str, Any]) -> TokenMean:
