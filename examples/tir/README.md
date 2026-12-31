@@ -225,9 +225,9 @@ tir:
 Notes:
 
 - `daytona_python` keeps Python state across tool calls within one trajectory.
-- The tool uses the Daytona v2 API (`daytona>=2.20`). Each trajectory gets its own
-  sandbox, which is deleted when the trajectory ends or, at the latest, after
-  `lifetime_seconds` (default 3600).
+- The tool uses the Daytona v2 API (`daytona>=2.20,<3`), which is Daytona Cloud only.
+  Each trajectory gets its own sandbox, which is deleted when the trajectory ends or, at
+  the latest, after `lifetime_seconds` (default 3600).
 - The stock `ToolRegistry` uses Daytona's default sandbox settings (the platform default
   image). The code interpreter works out of the box, including with
   `network_block_all=True`. If you want to pin a registered image (`snapshot=`), a

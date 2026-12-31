@@ -67,8 +67,8 @@ class DaytonaRunner:
             snapshots are available as v2 images.
         image: Registry reference (e.g. ``"python:3.12"``) or a
             ``daytona.v2.ImageBuilder``. Imported or built once per process.
-        resources: ``daytona.v2.Resources``; CPU is in cores (1 core = 2 vCPUs),
-            memory and disk in GiB.
+        resources: ``daytona.v2.Resources``; ``cpu`` is in cores (1 core = 2 vCPUs),
+            ``memory_mib`` and ``disk_mib`` in MiB.
         env_vars: Environment variables of the sandbox.
         network_block_all: Block all outbound traffic. The code interpreter
             works out of the box on stock images.

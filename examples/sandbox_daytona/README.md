@@ -19,8 +19,8 @@ uv run python examples/sandbox_daytona/reward_example.py
 ## Notes
 
 - `DaytonaRunner` is the synchronous entry point for non-async user code.
-- The backend uses the Daytona v2 API (`daytona>=2.20`, `AsyncDaytona().v2`). Existing
-  Daytona API keys work unchanged.
+- The backend uses the Daytona v2 API (`daytona>=2.20,<3`, `AsyncDaytona().v2`).
+  Existing Daytona API keys work unchanged.
 - Each runner instance creates one sandbox and keeps it warm across multiple `run()`
   calls. Every `run()` executes in a fresh interpreter context, so no state is shared
   between calls.
@@ -35,11 +35,11 @@ uv run python examples/sandbox_daytona/reward_example.py
   images).
 - The code interpreter works out of the box, including with `network_block_all=True` on
   stock images such as `python:3.12-slim`, `python:3.12`, and `python:3.12-alpine`.
-- `resources` takes `daytona.v2.Resources`: CPU in cores (1 core = 2 vCPUs), memory and
-  disk in GiB.
+- `resources` takes `daytona.v2.Resources`: `cpu` in cores (1 core = 2 vCPUs),
+  `memory_mib` and `disk_mib` in MiB.
 - `result.charts` holds the image outputs of a run (for example `plt.show()`) as
   `daytona.v2.InterpreterOutput` objects; `chart.png` is the base64-encoded PNG.
 - Runs that exceed their timeout return `exit_code=124`.
-- SDK 2.x targets Daytona Cloud and has no API URL or target setting: set
-  `DAYTONA_V2_API_URL` to select another endpoint and pass `region=` to choose where
-  sandboxes run.
+- Pass `region=` to choose where sandboxes run.
+- SDK 2.x connects to Daytona Cloud only. If you use a self-hosted Daytona or a custom
+  API URL, stay on AReaL v2.1.2, which uses SDK 0.x.

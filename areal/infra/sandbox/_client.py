@@ -8,7 +8,7 @@ from typing import Any
 
 from areal.utils import logging
 
-from ._sdk import DEFAULT_CONNECTION_POOL_MAXSIZE
+from ._sdk import DEFAULT_CONNECTION_POOL_MAXSIZE, load_daytona_v2
 
 logger = logging.getLogger("DaytonaClientManager")
 
@@ -22,14 +22,9 @@ def _load_daytona_sdk() -> tuple[type[Any], type[Any]]:
     if AsyncDaytona is not None and DaytonaConfig is not None:
         return AsyncDaytona, DaytonaConfig
 
-    try:
-        import daytona.v2  # noqa: F401  # SDK 0.x has no v2 namespace
-        from daytona import AsyncDaytona as ImportedAsyncDaytona
-        from daytona import DaytonaConfig as ImportedDaytonaConfig
-    except ImportError as exc:
-        raise ImportError(
-            "DaytonaClientManager requires the optional 'daytona>=2.20' dependency. Install it with `uv sync --extra sandbox`."
-        ) from exc
+    load_daytona_v2()
+    from daytona import AsyncDaytona as ImportedAsyncDaytona
+    from daytona import DaytonaConfig as ImportedDaytonaConfig
 
     AsyncDaytona = ImportedAsyncDaytona
     DaytonaConfig = ImportedDaytonaConfig
@@ -46,9 +41,9 @@ class DaytonaClientManager:
     instead of trying to reuse a closed HTTP session.
 
     ``configure()`` accepts ``daytona.DaytonaConfig`` fields such as ``api_key``,
-    ``request_timeout`` or ``connection_pool_maxsize``. SDK 2.x has no API URL or
-    target field: set ``DAYTONA_V2_API_URL`` to select another endpoint and pass a
-    region per sandbox instead. Each client is created with
+    ``request_timeout`` or ``connection_pool_maxsize``. SDK 2.x connects to Daytona
+    Cloud and has no API URL or target field: pass a region per sandbox instead of a
+    target. A custom API URL needs SDK 0.x. Each client is created with
     ``connection_pool_maxsize=DEFAULT_CONNECTION_POOL_MAXSIZE`` unless configured
     otherwise, because every concurrent code run holds one HTTP connection of the
     shared client.

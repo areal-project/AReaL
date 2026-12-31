@@ -14,6 +14,8 @@ import inspect
 
 import pytest
 
+from areal.infra.sandbox._sdk import load_daytona_v2
+
 daytona = pytest.importorskip("daytona")
 sdk = pytest.importorskip("daytona.v2")
 
@@ -50,17 +52,28 @@ def test_v2_exports_types_and_errors_used_by_areal():
         "LimitExceededError",
         "ServiceUnavailableError",
         "NotSupportedError",
+        "RequestTimeoutError",
         "SandboxCreateConnectionError",
         "SandboxCreateRequestTimeoutError",
+        "SandboxTerminalStateError",
+        "QueueTimeoutError",
     ):
         assert hasattr(sdk, name), name
 
     assert issubclass(sdk.NotFoundError, daytona.DaytonaNotFoundError)
     assert issubclass(sdk.ClientTimeoutError, daytona.DaytonaTimeoutError)
     assert issubclass(sdk.RequestTimeoutError, daytona.DaytonaTimeoutError)
-    assert {"cpu", "memory", "disk"} <= {
+    assert {"cpu", "memory_mib", "disk_mib"} <= {
         field.name for field in dataclasses.fields(sdk.Resources)
     }
+
+
+def test_load_daytona_v2_rejects_sdk_without_queue_timeouts(monkeypatch):
+    # SDK 2.0 to 2.19 have the v2 namespace but do not handle queued sandboxes.
+    monkeypatch.delattr(sdk, "QueueTimeoutError")
+
+    with pytest.raises(ImportError, match="daytona>=2.20,<3"):
+        load_daytona_v2()
 
 
 @pytest.mark.asyncio

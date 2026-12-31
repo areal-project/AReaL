@@ -91,7 +91,7 @@ def test_runner_creates_v2_sandbox_with_lifecycle_and_network_policy(fake_dayton
     from tests.infra.sandbox.daytona_fakes import interpreter_result
 
     fake_daytona.results.append(interpreter_result(stdout="hello\n"))
-    resources = Resources(cpu=1, memory=2)
+    resources = Resources(cpu=1, memory_mib=2048)
 
     with DaytonaRunner(
         snapshot="my-image",

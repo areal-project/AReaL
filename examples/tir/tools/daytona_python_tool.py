@@ -91,7 +91,6 @@ class DaytonaPythonTool(BaseTool):
         raise NotImplementedError("DaytonaPythonTool is async-only; use aexecute().")
 
     async def _aget_sandbox(self):
-        load_daytona_v2()
         client = await DaytonaClientManager.get_client()
 
         async with self._sandbox_lock:

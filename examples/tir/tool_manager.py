@@ -21,7 +21,7 @@ logger = logging.getLogger("Tool Manager")
 def _build_daytona_python_tool(timeout: int, debug_mode: bool) -> BaseTool:
     if importlib.util.find_spec("daytona") is None:
         raise ImportError(
-            "daytona_python requires the optional 'daytona' dependency. Install it with `uv sync --extra sandbox`."
+            "daytona_python requires the optional 'daytona>=2.20,<3' dependency. Install it with `uv sync --extra sandbox`."
         )
 
     from tools.daytona_python_tool import DaytonaPythonTool

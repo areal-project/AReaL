@@ -47,9 +47,10 @@ def load_daytona_v2() -> ModuleType:
     """Import ``daytona.v2`` lazily with an actionable error message."""
     try:
         import daytona.v2 as daytona_v2
+        from daytona.v2 import QueueTimeoutError  # noqa: F401  # new in SDK 2.20
     except ImportError as exc:
         raise ImportError(
-            "The Daytona sandbox backend requires the optional 'daytona>=2.20' "
+            "The Daytona sandbox backend requires the optional 'daytona>=2.20,<3' "
             "dependency. Install it with `uv sync --extra sandbox`."
         ) from exc
     return daytona_v2
