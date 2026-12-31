@@ -448,50 +448,41 @@ class FSDPEngine(TrainEngine):
         # Monkey patch: replace attention's forward() with tree attention.
         patch_fsdp_for_tree_training(enable=self.enable_tree_training)
 
-        if self.config.use_lora:
-            self._apply_peft_wrapper()
-
-        # sharding_strategy = ShardingStrategy.FULL_SHARD
-        # Simple auto wrap policy
-        self.cpu_offload = (
-            CPUOffloadPolicy() if self.config.fsdp.offload_params else None
-        )
         tik = time.perf_counter()
-
-        full_state = None
-        need_broadcast = False
-
         is_llm_cpu_load = (
             self.config.fsdp.memory_efficient_load
             and not self.config.init_from_scratch
             and not self.is_vision_model
         )
+        # PEFT changes parameter names, so load the original HF keys first.
+        if is_llm_cpu_load and self.rank == 0:
+            pretrained_state = get_state_dict_from_repo_id_or_path(self.config.path)
+            missing, unexpected = self.model.load_state_dict(
+                pretrained_state, strict=False
+            )
+            if missing:
+                self.logger.warning(
+                    f"Missing keys when loading pretrained weights: {missing}"
+                )
+            if unexpected:
+                self.logger.warning(
+                    f"Unexpected keys when loading pretrained weights: {unexpected}"
+                )
+            del pretrained_state
+            gc.collect()
 
+        if self.config.use_lora:
+            self._apply_peft_wrapper()
+
+        # Broadcast the same base and adapter weights to every rank.
+        full_state = None
         if is_llm_cpu_load or self.config.use_lora:
-            need_broadcast = True
-            if dist.get_rank() == 0:
-                if is_llm_cpu_load:
-                    pretrained_state = get_state_dict_from_repo_id_or_path(
-                        self.config.path
-                    )
-                    missing, unexpected = self.model.load_state_dict(
-                        pretrained_state, strict=False
-                    )
-                    if missing:
-                        self.logger.warning(
-                            f"Missing keys when loading pretrained weights: {missing}"
-                        )
-                    if unexpected:
-                        self.logger.warning(
-                            f"Unexpected keys when loading pretrained weights: {unexpected}"
-                        )
-                    del pretrained_state
-                    gc.collect()
-                full_state = self.model.state_dict()
-            else:
-                full_state = {}
+            full_state = self.model.state_dict() if self.rank == 0 else {}
 
         # NOTE: This applies FSDP2 with N-D parallelism (DP+SP+TP)
+        self.cpu_offload = (
+            CPUOffloadPolicy() if self.config.fsdp.offload_params else None
+        )
         parallelize_model(
             self.model,
             config=self.config,
@@ -502,7 +493,7 @@ class FSDPEngine(TrainEngine):
             wrap_policy=self.config.fsdp.wrap_policy,
         )
 
-        if need_broadcast:
+        if full_state is not None:
             broadcast_tik = time.perf_counter()
             fsdp2_load_full_state_dict(
                 self.model,
