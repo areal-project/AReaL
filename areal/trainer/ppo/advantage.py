@@ -448,10 +448,12 @@ class AdvantagePipeline:
             rewards = torch.zeros_like(old_logp, dtype=torch.float32)
         else:
             if ref_logp is None:
-                ref_logp = torch.zeros_like(old_logp)
+                # Missing reference log-probs mean no KL term. Using zeros as a
+                # reference would add a spurious surprisal reward.
+                rewards = torch.zeros_like(old_logp, dtype=torch.float32)
             else:
                 ref_logp = data["ref_logp"] = torch.where(active_mask, ref_logp, 0.0)
-            rewards = -self.kl_ctl * self.kl_estimator(old_logp, ref_logp)
+                rewards = -self.kl_ctl * self.kl_estimator(old_logp, ref_logp)
         kl_rewards = rewards.clone()
         # KL rewards at the next token after eos is zero.
         rewards[batch_indices, seqlens - 1] = 0
