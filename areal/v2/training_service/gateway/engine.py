@@ -152,3 +152,17 @@ def register_engine_routes(
     @app.post("/rw/evaluate")
     async def rw_evaluate(request: Request):
         return await _forward_post(request, "/rw/evaluate", config)
+
+    # -- DPO routes --------------------------------------------------------
+
+    @app.post("/dpo/train")
+    async def dpo_train(request: Request):
+        return await _forward_post(request, "/dpo/train", config)
+
+    @app.post("/dpo/evaluate")
+    async def dpo_evaluate(request: Request):
+        return await _forward_post(request, "/dpo/evaluate", config)
+
+    @app.post("/dpo/compute_logp")
+    async def dpo_compute_logp(request: Request):
+        return await _forward_post(request, "/dpo/compute_logp", config)

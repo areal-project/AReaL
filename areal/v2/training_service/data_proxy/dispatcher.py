@@ -81,7 +81,9 @@ class Dispatcher:
     # Fluent API
     # ------------------------------------------------------------------
 
-    def dispatch(self, path: str, *, pad_eval_batch: bool = False) -> DispatchRequest:
+    def dispatch(
+        self, path: str, *, pad_eval_batch: bool = False, default_group_size: int = 1
+    ) -> DispatchRequest:
         """Return a dispatch builder for *path*.
 
         Dispatch operations route tensors via DP-aware partitioning
@@ -91,7 +93,12 @@ class Dispatcher:
         intra-group collectives) and the first DP head's response is
         returned.
         """
-        return DispatchRequest(self, path, pad_eval_batch=pad_eval_batch)
+        return DispatchRequest(
+            self,
+            path,
+            pad_eval_batch=pad_eval_batch,
+            default_group_size=default_group_size,
+        )
 
     def broadcast(self, path: str) -> BroadcastRequest:
         """Return a broadcast builder for *path*.
@@ -150,14 +157,20 @@ class DispatchRequest:
     Obtain via :meth:`Dispatcher.dispatch`.
     """
 
-    __slots__ = ("_dispatcher", "_path", "_pad_eval_batch")
+    __slots__ = ("_dispatcher", "_path", "_pad_eval_batch", "_default_group_size")
 
     def __init__(
-        self, dispatcher: Dispatcher, path: str, *, pad_eval_batch: bool = False
+        self,
+        dispatcher: Dispatcher,
+        path: str,
+        *,
+        pad_eval_batch: bool = False,
+        default_group_size: int = 1,
     ) -> None:
         self._dispatcher = dispatcher
         self._path = path
         self._pad_eval_batch = pad_eval_batch
+        self._default_group_size = default_group_size
 
     async def get(self) -> bytes:
         """GET from all DP heads, return the first response."""
@@ -183,9 +196,9 @@ class DispatchRequest:
         raw_args = deserialize_value(data.get("args", []))
         raw_kwargs = deserialize_value(data.get("kwargs", {}))
 
-        group_size: int = 1
+        group_size = self._default_group_size
         if isinstance(raw_kwargs, dict):
-            group_size = raw_kwargs.pop("group_size", 1)
+            group_size = raw_kwargs.pop("group_size", group_size)
 
         if (
             _is_tensor_like(raw_args) or _is_tensor_like(raw_kwargs)
