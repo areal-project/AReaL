@@ -115,9 +115,6 @@ class VLLMBridgeBackend:
             endpoint = "/wake_up"
         return HttpRequest(endpoint=endpoint, payload={}, method="POST")
 
-    def get_generation_max_new_tokens(self, http_req: HttpRequest) -> int:
-        return int(http_req.payload["max_tokens"])
-
     def patch_generation_request(
         self,
         http_req: HttpRequest,

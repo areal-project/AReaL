@@ -532,9 +532,10 @@ class TestRolloutControllerV2Construction:
 
     @pytest.mark.parametrize("deterministic_sampling", [False, True])
     @pytest.mark.parametrize("prm_enabled", [False, True])
+    @pytest.mark.parametrize("use_lora", [False, True])
     @pytest.mark.asyncio
     async def test_async_initialize_passes_config_to_data_proxy(
-        self, deterministic_sampling, prm_enabled
+        self, deterministic_sampling, prm_enabled, use_lora
     ):
         import json
         from dataclasses import asdict
@@ -556,6 +557,8 @@ class TestRolloutControllerV2Construction:
             request_timeout=15.0,
             return_routed_experts=True,
             deterministic_sampling=deterministic_sampling,
+            use_lora=use_lora,
+            lora_name="my_lora",
             agent=AgentConfig(
                 agent_cls_path="tests.experimental.openai.utils.SimpleAgent",
                 set_reward_finish_timeout=7.5,
@@ -647,6 +650,11 @@ class TestRolloutControllerV2Construction:
         assert data_proxy_cmd[matcher + 1] == (
             "examples.swe.prefix_matchers.swe_prefix_matcher"
         )
+        assert ("--use-lora" in data_proxy_cmd) is use_lora
+        assert ("--lora-name" in data_proxy_cmd) is use_lora
+        if use_lora:
+            lora_arg = data_proxy_cmd.index("--lora-name")
+            assert data_proxy_cmd[lora_arg + 1] == "my_lora"
         assert ("--prm-config" in data_proxy_cmd) is prm_enabled
         if prm_enabled:
             encoded = data_proxy_cmd[data_proxy_cmd.index("--prm-config") + 1]

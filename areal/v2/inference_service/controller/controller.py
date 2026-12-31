@@ -515,6 +515,8 @@ class RolloutControllerV2:
                 "--engine-max-tokens",
                 str(agent_cfg.engine_max_tokens),
             ]
+        if cfg.use_lora:
+            data_proxy_base_cmd += ["--use-lora", "--lora-name", cfg.lora_name]
         if cfg.return_routed_experts:
             data_proxy_base_cmd.append("--return-routed-experts")
             if r3_num_moe_layers is not None:

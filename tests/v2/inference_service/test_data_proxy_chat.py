@@ -15,7 +15,9 @@ from areal.experimental.openai.types import InteractionWithTokenLogpReward
 from areal.infra.rpc.serialization import deserialize_value
 from areal.utils.errors import ContextLengthExceededError
 from areal.utils.seeding import derive_deterministic_seed
+from areal.v2.inference_service.data_proxy import __main__ as data_proxy_cli
 from areal.v2.inference_service.data_proxy.app import (
+    _create_areal_client,
     _create_inf_bridge,
     _flush_ready_trajectories,
     _remotize_trajectory,
@@ -182,6 +184,63 @@ def test_create_inf_bridge_requires_r3_shape_when_routing_requested(config):
 
     with pytest.raises(ValueError, match="r3_num_moe_layers and r3_topk"):
         _create_inf_bridge(config.backend_addr, PauseState(), config)
+
+
+@pytest.mark.parametrize("use_lora", [False, True])
+def test_data_proxy_cli_parses_lora_flags(monkeypatch, use_lora):
+    argv = ["data_proxy", "--host", "127.0.0.1", "--tokenizer-path", "mock"]
+    if use_lora:
+        argv += ["--use-lora", "--lora-name", "my_lora"]
+    monkeypatch.setattr("sys.argv", argv)
+    factory = MagicMock()
+    monkeypatch.setattr(data_proxy_cli, "create_app", factory)
+    monkeypatch.setattr(data_proxy_cli.uvicorn, "run", MagicMock())
+
+    data_proxy_cli.main()
+
+    received = factory.call_args.args[0]
+    assert received.use_lora is use_lora
+    assert received.lora_name == ("my_lora" if use_lora else "")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("use_lora", [False, True])
+async def test_lora_config_selects_adapter_in_generation_payload(
+    monkeypatch, config, use_lora
+):
+    """Exercise real config/client/bridge wiring, mocking only HF objects and HTTP."""
+    monkeypatch.setenv("OPENAI_API_KEY", "test-key")
+    monkeypatch.setenv("OPENAI_BASE_URL", "http://test.invalid/v1")
+    config.use_lora = use_lora
+    config.lora_name = "my_lora" if use_lora else ""
+    tokenizer = MagicMock(eos_token_id=2, pad_token_id=0)
+    tokenizer.apply_chat_template.side_effect = lambda *args, tokenize=True, **kwargs: (
+        {"input_ids": [10, 20]} if tokenize else "hi"
+    )
+    tokenizer.decode.return_value = "answer"
+    bridge = _create_inf_bridge(config.backend_addr, PauseState(), config)
+    bridge.set_version(5)
+    bridge._send_request = AsyncMock(
+        return_value={
+            "meta_info": {
+                "finish_reason": {"type": "length"},
+                "output_token_logprobs": [(-0.1, 77)],
+            }
+        }
+    )
+    client = _create_areal_client(
+        bridge, MagicMock(_tok=tokenizer, processor=None), config
+    )
+    try:
+        await client.chat.completions.create(
+            messages=[{"role": "user", "content": "hi"}], max_completion_tokens=1
+        )
+    finally:
+        await client.close()
+        await bridge.aclose()
+
+    payload = bridge._send_request.await_args.args[0].payload
+    assert payload.get("lora_path") == ("my_lora-v5" if use_lora else None)
 
 
 def anthropic_headers(api_key: str):

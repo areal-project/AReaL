@@ -57,6 +57,8 @@ class InfBridge:
         Sleep duration (seconds) between pause-state polls.
     version:
         Initial weight version.
+    use_lora:
+        Generate with the versioned LoRA adapter named by ``gconfig.lora_name``.
     generation_limits:
         Inference server limits for the prompt and the complete request.
     """
@@ -70,6 +72,7 @@ class InfBridge:
         max_resubmit_retries: int = 20,
         resubmit_wait: float = 0.5,
         version: int = 0,
+        use_lora: bool = False,
         return_routed_experts: bool = False,
         generation_limits: GenerationLimits | None = None,
     ) -> None:
@@ -81,6 +84,7 @@ class InfBridge:
         self.max_resubmit_retries = max_resubmit_retries
         self.resubmit_wait = resubmit_wait
         self._version = version
+        self.use_lora = use_lora
         self.return_routed_experts = return_routed_experts
         self._client = httpx.AsyncClient(timeout=request_timeout)
 
@@ -184,15 +188,7 @@ class InfBridge:
             req.metadata["return_routed_experts"] = True
         requested_routing = bool(req.metadata.get("return_routed_experts", False))
 
-        # Build the initial HTTP request via the backend
-        http_req = self.backend.build_generation_request(
-            req,
-            with_lora=False,
-            version=self._version,
-        )
-
-        # Extract effective max_new_tokens from the payload the backend built
-        ori_max_new_tokens = self.backend.get_generation_max_new_tokens(http_req)
+        ori_max_new_tokens = req.effective_max_new_tokens()
         if ori_max_new_tokens <= 0:
             raise ValueError(
                 f"max_new_tokens must be > 0, got {ori_max_new_tokens} "
@@ -220,6 +216,15 @@ class InfBridge:
                 stop_reason = "length"
                 break
 
+            # A weight update may complete before this segment's response arrives,
+            # so pin the version that names its adapter and stamps its tokens.
+            request_version = self._version
+            http_req = self.backend.build_generation_request(
+                req,
+                with_lora=self.use_lora,
+                version=request_version,
+            )
+
             # Patch the payload for this iteration (extend input, shrink budget)
             self.backend.patch_generation_request(
                 http_req,
@@ -228,8 +233,6 @@ class InfBridge:
                 remaining,
             )
 
-            # A weight update may complete before this segment's response arrives.
-            request_version = self._version
             data = await self._send_request(http_req)
             result = self.backend.parse_generation_response(data)
 

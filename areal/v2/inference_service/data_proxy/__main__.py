@@ -90,6 +90,15 @@ def main():
         choices=("hf", "concat"),
     )
     parser.add_argument(
+        "--use-lora",
+        action="store_true",
+        help="Generate with the LoRA adapter of the current weight version.",
+    )
+    parser.add_argument(
+        "--lora-name",
+        default="",
+    )
+    parser.add_argument(
         "--return-routed-experts",
         action="store_true",
     )
@@ -149,6 +158,8 @@ def main():
             args.generation_limits
         ),
         chat_template_type=args.chat_template_type,
+        use_lora=args.use_lora,
+        lora_name=args.lora_name,
         return_routed_experts=args.return_routed_experts,
         r3_num_moe_layers=args.r3_num_moe_layers,
         r3_topk=args.r3_topk,
