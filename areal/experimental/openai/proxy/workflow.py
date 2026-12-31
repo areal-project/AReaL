@@ -611,7 +611,12 @@ class OpenAIProxyWorkflow(RolloutWorkflow):
     async def _assign_rewards(proxy_client, rewards):
         if isinstance(rewards, dict):
             for completion_id, reward in rewards.items():
-                await proxy_client.set_reward(completion_id, reward)
+                accepted = await proxy_client.set_reward(completion_id, reward)
+                if accepted is False:
+                    if hasattr(proxy_client, "mark_task_reward_failed"):
+                        proxy_client.mark_task_reward_failed()
+                    else:
+                        proxy_client._final_task_reward_failed = True
         elif isinstance(rewards, float):
             await proxy_client.set_last_reward(rewards, final_task_reward=True)
         else:
