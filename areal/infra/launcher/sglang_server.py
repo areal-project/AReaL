@@ -65,15 +65,26 @@ def launch_server_cmd(
     )
 
 
-def wait_for_server(base_url: str, timeout: int | None = None) -> None:
+def wait_for_server(
+    base_url: str,
+    timeout: int | None = None,
+    process: subprocess.Popen | None = None,
+) -> None:
     """Wait for the server to be ready by polling the /v1/models endpoint.
 
     Args:
         base_url: The base URL of the server
         timeout: Maximum time to wait in seconds. None means wait forever.
+        process: The server process. If it exits before the server is ready,
+            raise instead of polling a port that will never open.
     """
     start_time = time.time()
     while True:
+        if process is not None and process.poll() is not None:
+            raise RuntimeError(
+                f"Server process (pid={process.pid}) exited with code "
+                f"{process.returncode} before becoming ready at {base_url}"
+            )
         try:
             response = requests.get(
                 f"{base_url}/v1/models",
@@ -82,11 +93,12 @@ def wait_for_server(base_url: str, timeout: int | None = None) -> None:
             if response.status_code == 200:
                 time.sleep(5)
                 break
-
-            if timeout and time.time() - start_time > timeout:
-                raise TimeoutError("Server did not become ready within timeout period")
         except requests.exceptions.RequestException:
-            time.sleep(1)
+            pass
+
+        if timeout and time.time() - start_time > timeout:
+            raise TimeoutError("Server did not become ready within timeout period")
+        time.sleep(1)
 
 
 class SGLangServerWrapper:
@@ -217,7 +229,10 @@ class SGLangServerWrapper:
                 for c in cmd
             ]
         server_process = launch_server_cmd(cmd, custom_env=custom_env)
-        wait_for_server(f"http://{format_hostport(host_ip, server_port)}")
+        wait_for_server(
+            f"http://{format_hostport(host_ip, server_port)}",
+            process=server_process,
+        )
         if node_rank == 0:
             name = names.gen_servers(self.experiment_name, self.trial_name)
             name_resolve.add_subentry(name, f"{host_ip}:{server_port}")
