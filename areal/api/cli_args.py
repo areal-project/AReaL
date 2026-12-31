@@ -691,6 +691,16 @@ class ArchonEngineConfig:
         metadata={"help": "Enable torch.compile for TransformerBlocks."},
     )
 
+    # Async Tensor Parallelism (requires enable_compile=True and tp > 1 on CUDA)
+    enable_async_tp: bool = field(
+        default=False,
+        metadata={
+            "help": "Enable Async Tensor Parallelism (TorchInductor micro-pipeline TP "
+            "with SymmetricMemory) to overlap TP all-gather/reduce-scatter collectives "
+            "with linear matmuls. Requires enable_compile=True and tp > 1 on CUDA."
+        },
+    )
+
     # Activation Checkpointing (enabled when gradient_checkpointing=True)
     ac_mode: str = field(
         default="selective",
@@ -837,6 +847,10 @@ class ArchonEngineConfig:
             raise ValueError(
                 f"moe_router_dtype must be one of {valid_router_dtypes}, "
                 f"got '{self.moe_router_dtype}'"
+            )
+        if self.enable_async_tp and not self.enable_compile:
+            raise ValueError(
+                "enable_async_tp=True requires enable_compile=True in ArchonEngineConfig."
             )
 
 
