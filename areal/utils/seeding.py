@@ -30,7 +30,8 @@ def derive_deterministic_seed(identity: str, request_index: int) -> int:
 def set_random_seed(base_seed: int, key: str) -> None:
     global _SEED, _BASE_SEED
     _BASE_SEED = base_seed
-    seed = base_seed + _seed_from_key(key)
+    # NumPy and PYTHONHASHSEED require a 32-bit seed even after adding the offset.
+    seed = (base_seed + _seed_from_key(key)) & 0xFFFFFFFF
     _SEED = seed
     os.environ["PYTHONHASHSEED"] = str(seed)
     transformers.set_seed(seed)
