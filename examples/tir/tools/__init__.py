@@ -38,3 +38,15 @@ if importlib.util.find_spec("daytona") is not None:
         __all__.append("DaytonaPythonTool")
 else:
     globals().pop("DaytonaPythonTool", None)
+
+if importlib.util.find_spec("blinkvm") is not None:
+    try:
+        BlinkVMPythonTool = importlib.import_module(
+            ".blinkvm_python_tool", __name__
+        ).BlinkVMPythonTool
+    except ImportError:
+        globals().pop("BlinkVMPythonTool", None)
+    else:
+        __all__.append("BlinkVMPythonTool")
+else:
+    globals().pop("BlinkVMPythonTool", None)

@@ -25,6 +25,7 @@ class ToolType(Enum):
     PYTHON = "python"
     CALCULATOR = "calculator"
     DAYTONA_PYTHON = "daytona_python"
+    BLINKVM_PYTHON = "blinkvm_python"
 
 
 @dataclass
