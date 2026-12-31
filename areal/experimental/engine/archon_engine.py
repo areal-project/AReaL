@@ -66,6 +66,7 @@ from areal.experimental.engine.archon_utils import (
     create_lr_scheduler,
     create_optimizer,
     prepare_training_config,
+    resolve_async_tp_config,
 )
 from areal.experimental.engine.archon_weight_sync import (
     WeightSyncState,
@@ -357,10 +358,17 @@ class ArchonEngine(TrainEngine):
             enable_tree_training=self.enable_tree_training,
             logger=self.logger,
         )
+        enable_async_tp = resolve_async_tp_config(
+            config=self.config,
+            parallel_dims=self.parallel_dims,
+            enable_compile=enable_compile,
+            logger=self.logger,
+        )
+        self._async_tp_enabled = enable_async_tp
 
         tik = time.perf_counter()
 
-        self._setup_parallelism(ac_config, enable_compile)
+        self._setup_parallelism(ac_config, enable_compile, enable_async_tp)
 
         # Synchronize all ranks after parallelization (especially after torch.compile)
         current_platform.synchronize()
@@ -451,6 +459,11 @@ class ArchonEngine(TrainEngine):
 
     def destroy(self):
         """Clean up resources."""
+        if getattr(self, "_async_tp_enabled", False):
+            from areal.experimental.models.archon.async_tp import disable_async_tp
+
+            disable_async_tp()
+            self._async_tp_enabled = False
         if hasattr(self, "_moe_metrics"):
             self._moe_metrics.close()
         if hasattr(self, "optimizer"):
@@ -947,16 +960,18 @@ class ArchonEngine(TrainEngine):
         self,
         ac_config: ActivationCheckpointConfig | None,
         enable_compile: bool,
+        enable_async_tp: bool = False,
     ) -> None:
         if self.parallel_dims.pp_enabled:
-            self._apply_pipeline_parallelism(ac_config, enable_compile)
+            self._apply_pipeline_parallelism(ac_config, enable_compile, enable_async_tp)
         else:
-            self._apply_parallelism(ac_config, enable_compile)
+            self._apply_parallelism(ac_config, enable_compile, enable_async_tp)
 
     def _apply_pipeline_parallelism(
         self,
         ac_config: ActivationCheckpointConfig | None,
         enable_compile: bool,
+        enable_async_tp: bool = False,
     ) -> None:
         """Apply pipeline parallelism using pipelining_fn."""
         if self.spec.pipelining_fn is None:
@@ -983,6 +998,7 @@ class ArchonEngine(TrainEngine):
             reshard_after_forward_policy=self.config.archon.reshard_after_forward_policy,
             ac_config=ac_config,
             enable_compile=enable_compile,
+            enable_async_tp=enable_async_tp,
         )
 
         # Delete original model to free memory
@@ -1009,6 +1025,7 @@ class ArchonEngine(TrainEngine):
         self,
         ac_config: ActivationCheckpointConfig | None,
         enable_compile: bool,
+        enable_async_tp: bool = False,
     ) -> None:
         """Apply parallelism using parallelize_fn."""
         self.spec.parallelize_fn(
@@ -1021,6 +1038,7 @@ class ArchonEngine(TrainEngine):
             reshard_after_forward_policy=self.config.archon.reshard_after_forward_policy,
             ac_config=ac_config,
             enable_compile=enable_compile,
+            enable_async_tp=enable_async_tp,
         )
         self.model_parts = [self.model]
 

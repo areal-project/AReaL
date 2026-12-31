@@ -49,6 +49,7 @@ class ParallelizeFn(Protocol):
         reshard_after_forward_policy: str = "default",
         ac_config: ActivationCheckpointConfig | None = None,
         enable_compile: bool = True,
+        enable_async_tp: bool = False,
     ) -> nn.Module: ...
 
 

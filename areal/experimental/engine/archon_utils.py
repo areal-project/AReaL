@@ -363,3 +363,38 @@ def prepare_training_config(
             )
 
     return ac_config, enable_compile
+
+
+def resolve_async_tp_config(
+    config: TrainEngineConfig,
+    parallel_dims: ArchonParallelDims,
+    enable_compile: bool,
+    logger: logging.Logger,
+) -> bool:
+    """Validate and resolve the effective ``enable_async_tp`` flag.
+
+    Raises ``ValueError`` when Async TP is requested with ``tp == 1`` or on a
+    non-CUDA backend. If ``enable_compile`` was automatically disabled earlier
+    (e.g., by zero-bubble PP or FP8 blockwise training), logs a warning and
+    disables Async TP cleanly.
+    """
+    if not config.archon.enable_async_tp:
+        return False
+    if not parallel_dims.tp_enabled:
+        raise ValueError(
+            f"archon.enable_async_tp=True requires tensor parallelism (tp > 1), "
+            f"got tp={parallel_dims.tp}."
+        )
+    if parallel_dims.device_type != "cuda":
+        raise ValueError(
+            f"archon.enable_async_tp=True requires CUDA devices, "
+            f"got device_type='{parallel_dims.device_type}'."
+        )
+    if not enable_compile:
+        logger.warning(
+            "archon.enable_async_tp=True requires torch.compile, which was "
+            "disabled by another incompatible setting (e.g., zero-bubble PP or FP8). "
+            "Disabling Async TP."
+        )
+        return False
+    return True

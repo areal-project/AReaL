@@ -63,6 +63,7 @@ def parallelize_qwen3_5(
     reshard_after_forward_policy: str = "default",
     ac_config: ActivationCheckpointConfig | None = None,
     enable_compile: bool = True,
+    enable_async_tp: bool = False,
 ) -> nn.Module:
     """Apply parallelization to Qwen3.5 hybrid model.
 
@@ -87,6 +88,8 @@ def parallelize_qwen3_5(
         reshard_after_forward_policy: Policy for resharding after forward pass.
         ac_config: Activation checkpointing configuration.
         enable_compile: Whether to apply torch.compile to TransformerBlocks.
+        enable_async_tp: Whether to enable Async Tensor Parallelism (not yet supported
+            for Qwen3.5 since basic TP is not yet implemented).
 
     Returns:
         The parallelized model.
@@ -96,6 +99,11 @@ def parallelize_qwen3_5(
         _get_logger().warning(
             "Qwen3.5 does not yet support Tensor Parallelism. "
             "TP will be ignored. Use FSDP-only for now."
+        )
+    if enable_async_tp:
+        _get_logger().warning(
+            "Qwen3.5 does not yet support Tensor Parallelism; "
+            "enable_async_tp will be ignored."
         )
 
     if parallel_dims.cp_enabled:

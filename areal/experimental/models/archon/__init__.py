@@ -2,6 +2,11 @@
 
 # Import model spec modules to trigger registration
 # Use direct module path to avoid triggering qwen2/qwen3 __init__.py first
+from areal.experimental.models.archon.async_tp import (
+    PackedAsyncTPCanonicalizePass,
+    apply_async_tp,
+    disable_async_tp,
+)
 from areal.experimental.models.archon.base import BaseStateDictAdapter
 from areal.experimental.models.archon.expert_parallel import (
     ExpertParallel,
@@ -39,8 +44,11 @@ __all__ = [
     "MoEConversionState",
     "MoEWeightConverter",
     "ModelSpec",
+    "PackedAsyncTPCanonicalizePass",
     "TensorParallel",
+    "apply_async_tp",
     "apply_expert_parallel",
+    "disable_async_tp",
     "generate_llm_fqn_per_model_part",
     "get_model_spec",
     "get_supported_model_types",

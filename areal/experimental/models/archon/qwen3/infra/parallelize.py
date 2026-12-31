@@ -26,6 +26,7 @@ from torch.distributed.tensor.parallel import (
 
 from areal.experimental.models.archon import moe as moe_module
 from areal.experimental.models.archon.activation_checkpoint import apply_ac
+from areal.experimental.models.archon.async_tp import apply_async_tp
 from areal.experimental.models.archon.compile import Compilable
 from areal.experimental.models.archon.expert_parallel import (
     ExpertParallel,
@@ -93,6 +94,7 @@ def parallelize_qwen3(
     reshard_after_forward_policy: str = "default",
     ac_config: ActivationCheckpointConfig | None = None,
     enable_compile: bool = True,
+    enable_async_tp: bool = False,
 ) -> nn.Module:
     """Apply parallelization to Qwen3 model.
 
@@ -120,6 +122,8 @@ def parallelize_qwen3(
             - "never": disable reshard_after_forward for all forward passes
         ac_config: Activation checkpointing configuration. If None, AC is not applied.
         enable_compile: Whether to apply torch.compile to TransformerBlocks.
+        enable_async_tp: Whether to enable Async Tensor Parallelism
+            (requires ``tp > 1`` and ``enable_compile=True`` on CUDA).
 
     Returns:
         The parallelized model.
@@ -165,8 +169,16 @@ def parallelize_qwen3(
 
     # torch.compile must be after AC, before FSDP
     if enable_compile:
+        if enable_async_tp:
+            if tp_mesh is None:
+                raise ValueError(
+                    "enable_async_tp=True requires tensor parallelism (tp > 1)."
+                )
+            apply_async_tp(tp_mesh)
         ep_enabled = parallel_dims.ep > 1
         _apply_compile(model, ep_enabled=ep_enabled)
+    elif enable_async_tp:
+        raise ValueError("enable_async_tp=True requires enable_compile=True.")
 
     # Apply FSDP
     # dp_shard_cp mesh for FSDP sharding of dense params
