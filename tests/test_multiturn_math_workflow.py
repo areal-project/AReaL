@@ -8,9 +8,7 @@ from examples.multi_turn_math import gsm8k_rl_mt
 
 @pytest.mark.parametrize("lora_name", ["", "sc30b"])
 @pytest.mark.parametrize("top_k", [0, 4])
-def test_multiturn_workflow_forwards_lora_name(
-    monkeypatch, lora_name, top_k
-):
+def test_multiturn_workflow_forwards_lora_name(monkeypatch, lora_name, top_k):
     gconfig = Mock(
         lora_name=lora_name,
         score_centering_top_k=top_k,
@@ -66,7 +64,6 @@ def test_multiturn_workflow_forwards_lora_name(
     assert result is sentinel.trajectory
 
 
-
 @pytest.mark.asyncio
 async def test_multiturn_reward_concurrency_is_bounded(monkeypatch):
     active = 0
@@ -89,9 +86,7 @@ async def test_multiturn_reward_concurrency_is_bounded(monkeypatch):
 
     factory = Mock(return_value=wrapper)
 
-    monkeypatch.setattr(
-        gsm8k_rl_mt, "AsyncRewardWrapper", factory
-    )
+    monkeypatch.setattr(gsm8k_rl_mt, "AsyncRewardWrapper", factory)
 
     gconfig = Mock()
     gconfig.to_openai_args_dict.return_value = {}
@@ -112,18 +107,14 @@ async def test_multiturn_reward_concurrency_is_bounded(monkeypatch):
     )
 
     client = Mock()
-    client.chat.completions.create = AsyncMock(
-        return_value=response
-    )
+    client.chat.completions.create = AsyncMock(return_value=response)
 
     data = {
         "messages": [{"role": "user", "content": "What is 6 * 7?"}],
         "answer": "42",
     }
 
-    results = await asyncio.gather(
-        *[agent.run_agent(data, client) for _ in range(6)]
-    )
+    results = await asyncio.gather(*[agent.run_agent(data, client) for _ in range(6)])
 
     assert results == [1.0] * 6
     assert peak == 2
@@ -167,9 +158,7 @@ async def test_multiturn_reward_timeout_is_not_scored_as_zero(
     )
 
     client = Mock()
-    client.chat.completions.create = AsyncMock(
-        return_value=response
-    )
+    client.chat.completions.create = AsyncMock(return_value=response)
 
     data = {
         "messages": [{"role": "user", "content": "What is 6 * 7?"}],

@@ -92,9 +92,7 @@ class MathVerifyWorker:
         Signal handling cannot guarantee interruption of arbitrary native
         code.
         """
-        timeout = (
-            self.timeout if timeout_seconds is None else timeout_seconds
-        )
+        timeout = self.timeout if timeout_seconds is None else timeout_seconds
 
         if timeout is None or not math.isfinite(timeout) or timeout <= 0:
             raise ValueError("A positive verifier deadline is required")
@@ -103,14 +101,10 @@ class MathVerifyWorker:
             hasattr(signal, name)
             for name in ("SIGALRM", "ITIMER_REAL", "setitimer", "getitimer")
         ):
-            raise RuntimeError(
-                "Process-local verifier deadlines require POSIX timers"
-            )
+            raise RuntimeError("Process-local verifier deadlines require POSIX timers")
 
         if threading.current_thread() is not threading.main_thread():
-            raise RuntimeError(
-                "Verifier deadline requires the process main thread"
-            )
+            raise RuntimeError("Verifier deadline requires the process main thread")
 
         if any(signal.getitimer(signal.ITIMER_REAL)):
             raise RuntimeError("Unexpected active reward timer")
@@ -121,9 +115,7 @@ class MathVerifyWorker:
         def deadline_handler(_signum, _frame):
             raise _VerifierDeadlineExpired()
 
-        previous_handler = signal.signal(
-            signal.SIGALRM, deadline_handler
-        )
+        previous_handler = signal.signal(signal.SIGALRM, deadline_handler)
 
         try:
             signal.setitimer(signal.ITIMER_REAL, timeout)

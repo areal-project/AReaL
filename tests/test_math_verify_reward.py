@@ -798,7 +798,6 @@ class TestMathVerifyWorkerTextWrappedAnswers:
         assert worker.verify(pred, gold) == 1.0
 
 
-
 @pytest.fixture
 def clean_signal_timer():
     required = ("SIGALRM", "ITIMER_REAL", "setitimer", "getitimer")
@@ -848,15 +847,11 @@ class TestVerifierDeadline:
             fast = executor.submit(_verify_in_reward_process, "fast")
             assert fast.result(timeout=15) == 1.0
 
-    def test_verifier_exception_propagates(
-        self, monkeypatch, clean_signal_timer
-    ):
+    def test_verifier_exception_propagates(self, monkeypatch, clean_signal_timer):
         def broken_verify(self, response, ground_truth):
             raise RuntimeError("Verifier failure")
 
-        monkeypatch.setattr(
-            MathVerifyWorker, "_verify_impl", broken_verify
-        )
+        monkeypatch.setattr(MathVerifyWorker, "_verify_impl", broken_verify)
 
         worker = MathVerifyWorker()
 
@@ -871,9 +866,7 @@ class TestVerifierDeadline:
         signal.setitimer(signal.ITIMER_REAL, 10.0)
 
         try:
-            with pytest.raises(
-                RuntimeError, match="Unexpected active reward timer"
-            ):
+            with pytest.raises(RuntimeError, match="Unexpected active reward timer"):
                 worker.verify_with_deadline("42", "42")
 
             assert signal.getitimer(signal.ITIMER_REAL)[0] > 0
@@ -894,6 +887,4 @@ class TestVerifierDeadline:
     ):
         worker = MathVerifyWorker()
 
-        assert worker.verify_with_deadline(
-            response, answer
-        ) == expected
+        assert worker.verify_with_deadline(response, answer) == expected

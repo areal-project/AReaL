@@ -37,10 +37,7 @@ class MultiTurnMathAgent:
         if reward_max_workers is not None and reward_max_workers < 1:
             raise ValueError("reward_max_workers must be positive")
 
-        if (
-            not math.isfinite(reward_timeout_seconds)
-            or reward_timeout_seconds <= 0
-        ):
+        if not math.isfinite(reward_timeout_seconds) or reward_timeout_seconds <= 0:
             raise ValueError("reward_timeout_seconds must be positive")
 
         self.async_reward_fn = AsyncRewardWrapper(
@@ -50,9 +47,7 @@ class MultiTurnMathAgent:
             max_retries=0,
             raise_on_timeout=True,
         )
-        self._reward_sem = asyncio.Semaphore(
-            self.async_reward_fn.max_workers
-        )
+        self._reward_sem = asyncio.Semaphore(self.async_reward_fn.max_workers)
 
     async def run_agent(self, data, client: ArealOpenAI):
         messages = data["messages"].copy()
