@@ -358,6 +358,36 @@ def test_generate_state_dict_requests_dp_reshardable_sharding(patched_checkpoint
     assert "optimizer" in state_dict
 
 
+def test_optimizer_step_state_round_trip_and_legacy_checkpoint(
+    patched_checkpointer, tmp_path
+):
+    """Replicated actor state follows optimizer recovery, independently of LR."""
+    mod, manager, _ = patched_checkpointer
+    controller = MagicMock()
+    controller.state_dict.return_value = {"level": 0.015, "coefficient": 0.0}
+    manager.optimizer_step_states["adaptive_entropy"] = controller
+    with patch("torch.distributed.barrier"):
+        saved = manager.generate_state_dict(with_model=False, with_rng=False)
+        assert saved["adaptive_entropy"] == controller.state_dict.return_value
+        assert "adaptive_entropy" not in manager.generate_state_dict(
+            with_model=False, with_rng=False, with_optimizer=False
+        )
+        with patch.object(mod, "load_dist_checkpointing", return_value=saved) as load:
+            manager.load_checkpoint(str(tmp_path), with_model=False, with_rng=False)
+            assert "adaptive_entropy" not in load.call_args.kwargs["sharded_state_dict"]
+            controller.load_state_dict.assert_called_once_with(
+                saved["adaptive_entropy"]
+            )
+            controller.reset_mock()
+            manager.load_checkpoint(
+                str(tmp_path), with_model=False, with_optimizer=False, with_rng=False
+            )
+            controller.load_state_dict.assert_not_called()
+            del saved["adaptive_entropy"]
+            manager.load_checkpoint(str(tmp_path), with_model=False, with_rng=False)
+            controller.load_state_dict.assert_called_once_with({})
+
+
 def test_load_checkpoint_builds_optimizer_template_with_is_loading(
     patched_checkpointer, tmp_path
 ):

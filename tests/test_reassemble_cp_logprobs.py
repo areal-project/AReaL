@@ -6,10 +6,15 @@ split_packed_seqs_for_context_parallel, and that gradients flow correctly
 through the differentiable all-gather.
 """
 
+from datetime import timedelta
+from functools import partial
+from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import pytest
 import torch
+import torch.distributed as dist
+import torch.multiprocessing as mp
 
 try:
     import megatron.core  # noqa: F401
@@ -476,3 +481,116 @@ class TestSplitReassembleConsistencyWithMegatron:
                 actual = split_packed_seqs_for_context_parallel(original, cu_seqlens)
 
             torch.testing.assert_close(actual, reference, rtol=0, atol=0)
+
+
+def _entropy_gate_worker(rank: int, init_method: str) -> None:
+    from areal.api.cli_args import (
+        AdaptiveEntropyConfig,
+        PPOActorConfig,
+        RejectionSamplingConfig,
+    )
+    from areal.engine.megatron_utils import packed_context_parallel as cp
+    from areal.engine.megatron_utils.loss import (
+        make_entropy_mask_sync,
+        reduce_entropy_totals,
+    )
+    from areal.trainer.ppo.entropy import AdaptiveEntropy
+    from areal.utils.functional.loss_aggregation import TokenMean
+
+    dist.init_process_group(
+        "gloo",
+        init_method=init_method,
+        rank=rank,
+        world_size=2,
+        timeout=timedelta(seconds=30),
+    )
+    try:
+        # CP=2, DP=TP=PP=1. Both ranks see the whole reconstructed sequence.
+        dp_groups = [dist.new_group([i]) for i in range(2)]
+        reduce = partial(
+            reduce_entropy_totals,
+            dp_group=dp_groups[rank],
+            context_and_model_parallel_group=dist.group.WORLD,
+        )
+        cfg = AdaptiveEntropyConfig(target=0.3)
+        controller = AdaptiveEntropy(cfg)
+        actor = PPOActorConfig(
+            backend="megatron:d1c2",
+            use_decoupled_loss=True,
+            rejection_sampling=RejectionSamplingConfig(level="sequence"),
+        )
+        assert make_entropy_mask_sync(actor, dp_groups[rank]) is None
+        controller.sync_mask = make_entropy_mask_sync(actor, dist.group.WORLD)
+        valid = torch.ones(4, dtype=torch.bool)
+        reduction = TokenMean(valid)
+        controller.begin(valid.device)
+        # Simulate different filter decisions. Only the last replica accepts
+        # the low-entropy sequence. Summing both replicas would also be wrong.
+        h = torch.tensor([0.1, 0.1, 0.9, 0.9], requires_grad=True)
+        accepted = (h < cfg.target) if rank == 1 else (h > cfg.target)
+        controller.penalty(h, accepted, reduction)
+        stats = controller.advance(True, reduce_totals=reduce)
+        # Check both gates before allowing either rank into the next backward.
+        coefficients = [torch.empty(()) for _ in range(2)]
+        dist.all_gather(
+            coefficients, stats["entropy_alpha_next"], group=dist.group.WORLD
+        )
+        assert [c.item() for c in coefficients] == pytest.approx([cfg.increment] * 2)
+        assert stats["entropy_accepted_tokens"].item() == 2
+        assert stats["entropy_accepted"].item() == pytest.approx(0.1)
+
+        # With the bonus active, disagreement must not leak a gradient from a
+        # rejected sequence. Then check a partial mask across the CP split.
+        for keep, value, alpha in (
+            (0, 0.5, cfg.increment),
+            (2, 0.1, cfg.increment),
+            (4, 0.5, 2 * cfg.increment),
+        ):
+            controller.begin(valid.device)
+            local = torch.full((2,), value, requires_grad=True)
+            with (
+                patch.object(cp.mpu, "get_context_parallel_world_size", return_value=2),
+                patch.object(
+                    cp.mpu, "get_context_parallel_group", return_value=dist.group.WORLD
+                ),
+            ):
+                entropy = cp.reassemble_cp_packed_logprobs(local, _make_cu_seqlens([4]))
+            canonical = torch.arange(4) < keep
+            mask = canonical.clone() if rank == 1 else ~canonical
+            original = mask.clone()
+            loss = controller.penalty(entropy, mask, reduction)
+            loss.backward()
+            stats = controller.advance(True, reduce_totals=reduce)
+            assert torch.equal(mask, original)
+            assert stats["entropy_accepted_tokens"].item() == keep
+            assert stats["entropy_loss"].item() == pytest.approx(
+                -alpha * value * keep / 4
+            )
+            # CP ranks hold positions [0, 3] and [1, 2]. Both replicas
+            # contribute gradients through the differentiable gather.
+            expected = canonical[[rank, 3 - rank]].float() * (-alpha * 2 / 4)
+            torch.testing.assert_close(local.grad, expected, rtol=1e-6, atol=0)
+        assert stats["entropy_alpha_next"].item() == 0
+
+        # Token-wise filtering alone needs no per-microbatch collective.
+        actor.rejection_sampling = RejectionSamplingConfig(level="token")
+        assert make_entropy_mask_sync(actor, dist.group.WORLD) is None
+        actor.rejection_sampling = None
+        assert make_entropy_mask_sync(actor, dist.group.WORLD) is None
+        actor.m2_threshold = 0.1
+        assert make_entropy_mask_sync(actor, dist.group.WORLD) is not None
+    finally:
+        dist.destroy_process_group()
+
+
+@requires_megatron
+@pytest.mark.slow
+@pytest.mark.ci
+@pytest.mark.skipif(not dist.is_gloo_available(), reason="Gloo is unavailable")
+def test_adaptive_entropy_syncs_cp_gate_before_backward(tmp_path: Path) -> None:
+    mp.spawn(
+        _entropy_gate_worker,
+        args=(f"file://{tmp_path / 'rendezvous'}",),
+        nprocs=2,
+        join=True,
+    )
