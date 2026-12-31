@@ -793,6 +793,11 @@ class TestGatewayCloseSession:
                 return httpx.Response(
                     200, json={"status": "ok"}, request=httpx.Request("POST", url)
                 )
+            if url.endswith("/remove_session"):
+                calls.append(url)
+                return httpx.Response(
+                    200, json={"status": "ok"}, request=httpx.Request("POST", url)
+                )
             return await original_post(self, url, **kwargs)
 
         return patched_post
@@ -813,7 +818,51 @@ class TestGatewayCloseSession:
                 assert resp.status_code == 200
                 assert resp.json()["status"] == "ok"
 
-        assert calls == ["http://proxy1/session/s1/close"]
+        assert calls == [
+            "http://proxy1/session/s1/close",
+            "http://fake-router/remove_session",
+        ]
+
+    @pytest.mark.asyncio
+    async def test_close_removes_session_from_router(self):
+        router_app = create_router_app(RouterConfig())
+        router_transport = httpx.ASGITransport(app=router_app)
+        app = create_gateway_app(GatewayConfig(router_addr="http://router"))
+        transport = httpx.ASGITransport(app=app)
+        original_post = httpx.AsyncClient.post
+
+        async def patched_post(self, url, **kwargs):
+            url = str(url)
+            if url.startswith("http://router"):
+                async with httpx.AsyncClient(
+                    transport=router_transport, base_url="http://router"
+                ) as rc:
+                    return await original_post(rc, url, **kwargs)
+            if url.startswith("http://proxy1") and url.endswith("/close"):
+                return httpx.Response(
+                    200, json={"status": "ok"}, request=httpx.Request("POST", url)
+                )
+            return await original_post(self, url, **kwargs)
+
+        async with httpx.AsyncClient(
+            transport=router_transport, base_url="http://router"
+        ) as router:
+            await router.post(
+                "/register", json={"addr": "http://proxy1"}, headers=_AUTH
+            )
+            await router.post("/route", json={"session_key": "s1"}, headers=_AUTH)
+            assert (await router.get("/health")).json()["active_sessions"] == 1
+
+            with patch.object(httpx.AsyncClient, "post", patched_post):
+                async with httpx.AsyncClient(
+                    transport=transport, base_url="http://gw"
+                ) as client:
+                    resp = await client.post(
+                        "/sessions/close", json={"session_key": "s1"}, headers=_AUTH
+                    )
+                    assert resp.status_code == 200
+
+            assert (await router.get("/health")).json()["active_sessions"] == 0
 
     @pytest.mark.asyncio
     async def test_close_requires_session_key(self):
