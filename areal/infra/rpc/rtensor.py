@@ -209,19 +209,11 @@ class HttpRTensorBackend:
 
         try:
             return await transport.fetch(session, node_addr, shard_ids)
-        except (
-            OSError,
-            aiohttp.ClientError,
-            transport.RTensorTransportUnavailableError,
-        ) as exc:
-            reason = (
-                str(exc)
-                if isinstance(exc, transport.RTensorTransportUnavailableError)
-                else type(exc).__name__
-            )
+        except transport.SharedMemoryTransferError as exc:
+            reason = str(exc)
             logger.warning("RTENSOR_HTTP_FALLBACK peer=%s reason=%s", node_addr, reason)
         async with transport.runtime.inflight_limit("http"):
-            # Preserve the old JSON protocol for mixed deployments. Bound the
+            # Preserve the old JSON protocol for local SHM failures. Bound the
             # amplification from encoding and decoding by fetching one at a time.
             result = []
             for sid in shard_ids:
@@ -623,8 +615,7 @@ class RTensor:
 
             # Batch-fetch only the misses from the backend.
             if to_fetch:
-                shards = [rt.shard for rt in to_fetch]
-                results = get_backend().fetch(shards)
+                results = RTensor._fetch_missing(to_fetch)
                 with _fetch_buffer_lock:
                     for rt, tensor in zip(to_fetch, results, strict=True):
                         rt.data = tensor
@@ -632,6 +623,31 @@ class RTensor:
 
         # Recursively replace RTensors with local tensors (all buffer hits now)
         return RTensor._localize_recursive(obj)
+
+    @staticmethod
+    def _fetch_missing(refs: list[RTensor]) -> list[torch.Tensor]:
+        """Bound output bytes per peer before discarding tensor shape and dtype."""
+        backend = get_backend()
+        if not transport.enabled():
+            return backend.fetch([ref.shard for ref in refs])
+
+        # Each reference needs its own output unless the caller deduplicated it.
+        peer_bytes: dict[str, int] = defaultdict(int)
+        pending: list[TensorShardInfo] = []
+        results: list[torch.Tensor] = []
+        for ref in refs:
+            peer = ref.shard.node_addr
+            size = ref.data.nbytes
+            if size > transport.MAX_BATCH_BYTES:
+                raise MemoryError("RTensor shard exceeds configured limit")
+            if peer_bytes[peer] + size > transport.MAX_BATCH_BYTES:
+                results.extend(backend.fetch(pending))
+                pending = []
+                peer_bytes.clear()
+            pending.append(ref.shard)
+            peer_bytes[peer] += size
+        results.extend(backend.fetch(pending))
+        return results
 
     @staticmethod
     def _localize_preserving_aliases(rtensors: list[RTensor]) -> None:
@@ -665,7 +681,7 @@ class RTensor:
             return
 
         representatives = [references[0] for references in misses.values()]
-        results = get_backend().fetch([rtensor.shard for rtensor in representatives])
+        results = RTensor._fetch_missing(representatives)
         with _fetch_buffer_lock:
             for references, tensor in zip(misses.values(), results, strict=True):
                 shard_id = references[0].shard.shard_id

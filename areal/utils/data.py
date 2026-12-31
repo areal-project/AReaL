@@ -2046,7 +2046,12 @@ def all_gather_ragged_tensor_container(items: list, group=None) -> list[list]:
 
 
 def broadcast_tensor_container(
-    data, src_rank=0, group=None, *, preserve_tensor_aliases: bool = False
+    data,
+    src_rank=0,
+    group=None,
+    *,
+    preserve_tensor_aliases: bool = False,
+    source_error: str | None = None,
 ):
     """Broadcast nested tensors; alias preservation is an internal VLM opt-in.
 
@@ -2054,6 +2059,10 @@ def broadcast_tensor_container(
     the opt-in. Receivers follow source metadata, even when their input is None.
     Text-only calls retain the original wire format and per-reference buffers.
     """
+    # Reuse the first metadata broadcast if the source could not prepare its input.
+    if source_error is not None and dist.get_rank() == src_rank:
+        dist.broadcast_object_list([("error", source_error)], src=src_rank, group=group)
+        raise RuntimeError(source_error)
     if (
         preserve_tensor_aliases
         and dist.get_rank() == src_rank
@@ -2067,6 +2076,8 @@ def broadcast_tensor_container(
         metadata = [None]
         dist.broadcast_object_list(metadata, src=src_rank, group=group)
         data_type, info = metadata[0]
+        if data_type == "error":
+            raise RuntimeError(info)
         if data_type == "tensor_aliases":
             return _broadcast_tensor_container_with_aliases(None, src_rank, group)
         if data_type == "none":

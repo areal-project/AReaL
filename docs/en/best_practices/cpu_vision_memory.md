@@ -37,19 +37,22 @@ for this job) on both sides. Control requests carry the token over plaintext HTT
 Workers on the same host need a common writable `/dev/shm` mount and the same effective
 user ID. This transport is separate from actor-side node-local sharing below.
 
-Check the first real cross-host fetch for `RTENSOR_TRANSFER mode=rdma` and a nonzero
-byte count. Local transfers log `mode=shm`. Missing Mooncake or a device failure can
-trigger `RTENSOR_HTTP_FALLBACK`. The fallback can reject a large shard if the encoded
-response exceeds 1 GiB. Set the three worker variables above before the first RTensor
-operation. Each worker reads these settings once. An unknown transport name is an error.
-Loopback addresses use shared memory even when the worker advertises a different network
-address.
+Set these variables before the first RTensor operation. Each worker reads them once. In
+RDMA mode, the first cross-host fetch checks the local device setting before requesting
+a window. Both peers register buffers with Mooncake on first use. Missing device access,
+registration errors and failed remote transfers stop the fetch without retrying the
+tensor over HTTP. Check for `RTENSOR_TRANSFER mode=rdma` and a nonzero byte count. Large
+tensors span multiple transfer windows.
 
-Each producer reserves two 256 MiB windows for each transport, or 1 GiB total. When all
-windows for a transport are in use, the producer immediately returns HTTP 503 with a
-retry hint. Clients back off for up to 30 seconds so the server can still process
-release requests. A completed read can release its window even if the checksum fails. If
-a native READ might still be in flight, the producer quarantines the registration until
+Same-host and loopback transfers use shared memory (`mode=shm`) and do not require an
+RDMA device. Only these transfers can trigger `RTENSOR_HTTP_FALLBACK`, which limits the
+encoded response to 1 GiB per shard.
+
+Each producer reserves two 256 MiB windows for each transport, or 1 GiB total. When a
+request needs a new window and both are busy, the producer returns HTTP 503 with a retry
+hint. Clients back off for up to 30 seconds so the server can still process release
+requests. A completed read can release its window even if the checksum fails. If a
+native READ might still be in flight, the producer quarantines the registration until
 lease expiry (90 seconds). Budget separately for import buffers, live tensors and
 actor-side mappings. Treat stored tensors as immutable. Replacing a shard invalidates
 outstanding multi-window fetches, which must restart from the beginning.
@@ -62,25 +65,44 @@ default is disabled. Local ranks must share a writable mapping directory, select
 vision tensors; the mapping remains charged to host/cgroup memory after unlinking its
 filename.
 
-Sharing applies to alias-preserving CPU vision payloads on Gloo groups, including
-independently scheduled, disjoint DP groups. Each DP group owns separate mappings on
-each node: different DP batches never share image storage. Metadata collectives and
-leader-to-leader pixel transfers reuse the existing parent group; no additional process
-groups are created, and unrelated DP ranks need not participate. Calls within each
-parent group must remain ordered. Non-Gloo groups use the original broadcast. The source
-retains its original input in addition to the shared mapping. Image tensors must be
-treated as immutable by consumers; token tensors retain their normal behavior. Pixel
-transfers fan out from the source to one leader per destination node; this preserves
-memory savings but is not a claim of improved throughput at large node counts.
+Sharing applies to CPU-staged vision RPCs on Gloo groups. Each model-parallel group
+shares one mapping per participating node for its batch. Independent DP replicas can
+progress separately. All ranks in a group must call the same collectives in order. Token
+tensors and integer image grids use the regular broadcast.
 
-Receivers open existing files without creating them and validate a per-mapping random
-header. Creation, open/validation, and preparation errors are gathered within the DP
-group so every rank raises before pixel transfers begin. This rejects private or
-mismatched container mapping directories instead of silently consuming zero images.
-Fatal process exits and operating-system signals still require distributed job failure
-handling.
+For Ling VL, only the first pipeline stage (the DP head's TP × CP group) reads image and
+video pixels. Other stages still receive grids and token types for mRoPE. Models without
+grid-only support continue to share pixels on all ranks.
 
-Mappings are unlinked after all local ranks open them, before copying data. Their
+With `AREAL_RTENSOR_TRANSPORT=rdma`, the DP head broadcasts references for image
+RTensors. One leader per participating node fetches each distinct shard directly from
+its producer and copies it into the shared mapping. Repeated image references share a
+view within the call. Leaders bypass the persistent fetch cache, so later calls can
+fetch the same shard again. Each leader releases temporary tensors before fetching the
+next group. A single large shard still needs its full size in temporary memory. Allow
+every node to reach the producer. Inline images and HTTP-only jobs still send pixels
+from the DP head to the other node leaders. Non-Gloo groups use the regular broadcast.
+
+For local multimodal SFT, configure the RTensor transport on the controller as well as
+the actor workers. The controller publishes image tensors during each training or
+evaluation RPC. The publisher rejects HTTP requests without a response size limit. If an
+actor still uses the default HTTP transport, set `AREAL_RTENSOR_TRANSPORT=rdma` on that
+actor. Image and video grids stay inline for the regular broadcast. Keep the controller
+reachable from all actor nodes on a trusted job network. SPMD and remote datasets do not
+use this publisher.
+
+Concurrent RDMA reads of the same ordered shard versions and byte range share one staged
+window on the SFT controller. The controller copies the data and computes its checksum
+once. Each reader verifies the checksum and acknowledges its own lease. A window admits
+up to 32 concurrent readers. Expiry closes admission and retires the registration after
+the last reader finishes. The controller keeps no cache across windows or training
+steps.
+
+Receivers validate the mapping header before reading. If a leader fails to fetch a shard
+or a rank cannot open the mapping, all ranks in the group raise before using the images.
+Fatal process exits still require distributed job failure handling.
+
+Mappings are unlinked after all local readers open them, before copying data. Their
 lifetime is owned by live tensor references. Do not delete active shared-memory mappings
 as an OOM workaround. This feature does not increase cgroup limits or release
 model/optimizer memory.

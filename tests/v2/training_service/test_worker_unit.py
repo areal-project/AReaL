@@ -58,6 +58,7 @@ def test_execute_compute_uses_cpu_group_for_streaming_method(
             src_rank=3,
             group="cpu_group",
             preserve_tensor_aliases=is_vision_model is True,
+            source_error=None,
         ),
         call(
             {"key": "value"},
@@ -217,6 +218,32 @@ def test_compute_endpoint_only_stores_collectable_results(
     assert deserialize_value(response.get_json()["result"]) == (
         {"value": 1} if should_store else None
     )
+
+
+@pytest.mark.parametrize("group", [None, "model-group"])
+def test_sft_fetch_failure_never_runs_engine_with_empty_inputs(
+    client, monkeypatch, group
+):
+    import areal.v2.training_service.worker.app as worker_app
+
+    engine = SimpleNamespace(
+        context_and_model_parallel_group=group,
+        data_parallel_world_size=1,
+        current_data_parallel_head=lambda: 0,
+        train_lm=MagicMock(),
+    )
+    monkeypatch.setattr(worker_app, "_engine", engine)
+    monkeypatch.setattr(worker_app, "_submit_to_engine_thread", lambda _, fn: fn())
+    with (
+        patch.object(RTensor, "localize", side_effect=RuntimeError("fetch failed")),
+        patch("torch.distributed.get_rank", return_value=0),
+        patch("torch.distributed.broadcast_object_list") as broadcast,
+    ):
+        response = client.post("/sft/train", json={"args": [[]]})
+    assert response.status_code == 400
+    assert "fetch failed" in response.get_json()["error"]
+    assert broadcast.call_count == int(group is not None)
+    engine.train_lm.assert_not_called()
 
 
 @pytest.mark.parametrize("cpu_staged", [True, False])

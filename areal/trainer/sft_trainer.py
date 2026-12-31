@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import os
-from typing import TYPE_CHECKING
+from collections.abc import Iterator
+from contextlib import contextmanager
+from typing import TYPE_CHECKING, Any
 
 import torch.distributed as dist
 from torch.utils.data import DistributedSampler
@@ -27,12 +29,16 @@ from areal.infra import (
 from areal.infra.data_service import DataController
 from areal.infra.data_service.controller.config import DataServiceConfig
 from areal.infra.data_service.rdataset import RDataset
+from areal.infra.rpc import rdma_tensor_batch
+from areal.infra.rpc.rtensor_publisher import RTensorPublisher
 from areal.utils import logging, perf_tracer, seeding, stats_tracker
 from areal.utils.cleanup import run_batch_cleanups
 from areal.utils.data import (
     broadcast_tensor_container,
     collate_samples_to_list,
     cycle_dataloader,
+    has_multi_modal_tensors,
+    is_multi_modal_key,
     tensor_container_to,
 )
 from areal.utils.dataloader import create_dataloader
@@ -89,6 +95,7 @@ class SFTTrainer:
         self.scheduler = None
         if is_single_controller():
             self.scheduler = self._init_scheduler()
+        self._publisher: RTensorPublisher | None = None
         self.data_controller: DataController | None = None
         self._train_rdataset: RDataset | None = None
         self._valid_rdataset: RDataset | None = None
@@ -235,7 +242,8 @@ class SFTTrainer:
                     args={"global_step": global_step},
                 ),
             ):
-                self.actor.train_lm(batch)
+                with self._rpc_batch(batch) as inputs:
+                    self.actor.train_lm(inputs)
                 self.actor.step_lr_scheduler()
                 self.actor.get_device_stats().log("after train step")
 
@@ -320,6 +328,9 @@ class SFTTrainer:
             self._save_perf_tracer(step=global_step)
 
     def close(self):
+        if self._publisher is not None:
+            self._publisher.close()
+            self._publisher = None
         self.saver.finalize()
         if self._train_rdataset is not None:
             self._train_rdataset.close()
@@ -398,6 +409,29 @@ class SFTTrainer:
         actor.create_process_group(parallel_strategy=self.actor_alloc.parallel)
         return actor
 
+    @contextmanager
+    def _rpc_batch(
+        self, batch: list[dict[str, Any]], *, evaluation: bool = False
+    ) -> Iterator[list[dict[str, Any]]]:
+        """Keep token fields inline for DP dispatch and publish only local media."""
+        if (
+            not is_single_controller()
+            or not rdma_tensor_batch.enabled()
+            or not has_multi_modal_tensors(batch)
+            or (evaluation and self._valid_rdataset is not None)
+            or (not evaluation and self._train_rdataset is not None)
+        ):
+            yield batch
+            return
+
+        if self._publisher is None:
+            self._publisher = RTensorPublisher()
+        media = [
+            {k: v for k, v in row.items() if is_multi_modal_key(k)} for row in batch
+        ]
+        with self._publisher.publish(media, self.actor.clear_batches) as refs:
+            yield [row | ref for row, ref in zip(batch, refs, strict=True)]
+
     def _load_bcast_from(self, data_generator):
         batch = next(data_generator)
 
@@ -456,7 +490,8 @@ class SFTTrainer:
         data_generator = cycle_dataloader(self.valid_dataloader, num_cycles=1)
         for _ in range(len(self.valid_dataloader)):
             data = self._load_bcast_from(data_generator)
-            self.actor.evaluate_lm(data)
+            with self._rpc_batch(data, evaluation=True) as inputs:
+                self.actor.evaluate_lm(inputs)
 
         self._sync_spmd_workers()
 
