@@ -76,6 +76,18 @@ def test_qwen3_grad_norm_mb_invariance(tmp_path_factory):
 
 @pytest.mark.multi_gpu
 @pytest.mark.slow
+def test_qwen3_lora_stays_equal_across_dp_ranks(tmp_path_factory):
+    """LoRA gradients must be averaged over DP, so all ranks keep one adapter."""
+    if current_platform.device_count() < 2:
+        pytest.skip("data parallel requires 2 GPUs to run")
+    output = tmp_path_factory.mktemp("test_output") / "qwen3_lora_dp_sync.out"
+    _run_test_with_torchrun(
+        "qwen3", "megatron:d2p1t1", test_type="lora_dp_sync", output=str(output)
+    )
+
+
+@pytest.mark.multi_gpu
+@pytest.mark.slow
 def test_qwen3_tp1pp1_vs_tp2pp2_grad_norm_mb_invariance(tmp_path_factory):
     """Check streamed-MB parity within and across TP/PP topologies."""
     if current_platform.device_count() < 4:
