@@ -13,6 +13,7 @@
 - **Dr.GRPO**: [论文](https://arxiv.org/abs/2503.20783)
 - **LitePPO**: [论文](https://arxiv.org/pdf/2508.08221v1)
 - **RLOO**: [论文](https://arxiv.org/abs/2402.14740)
+- **REINFORCE++-baseline**（[论文](https://arxiv.org/abs/2501.03262)）
 - **DAPO**: [论文](https://arxiv.org/abs/2503.14476)
 - **SAPO**: [论文](https://arxiv.org/abs/2511.20347)
 - **GSPO** (Qwen3): [论文](https://arxiv.org/abs/2507.18071)，
@@ -34,7 +35,8 @@ IcePop和KPop是token掩码策略，可以与上面列出的任意RL算法组合
 | **ray**   | `python3 examples/math/gsm8k_rl.py --config examples/math/gsm8k_<algo>.yaml scheduler.type=ray`   |
 | **slurm** | `python3 examples/math/gsm8k_rl.py --config examples/math/gsm8k_<algo>.yaml scheduler.type=slurm` |
 
-将 `<algo>` 替换为：`ppo`、`grpo`、`drgrpo`、`liteppo`、`rloo`、`gspo`、`dapo_dynamic_bs`、`sapo`、`icepop` 或 `kpop`。
+将 `<algo>` 替换为 `ppo`、`grpo`、`drgrpo`、`liteppo`、`rloo`、`reinforce_baseline`、
+`gspo`、`dapo_dynamic_bs`、`sapo`、`icepop` 或 `kpop`。
 
 ### 通过CLI覆盖切换算法
 
@@ -45,8 +47,9 @@ IcePop和KPop是token掩码策略，可以与上面列出的任意RL算法组合
 python3 examples/math/gsm8k_rl.py \
   --config examples/math/gsm8k_grpo.yaml \
   scheduler.type=local \
-  actor.adv_norm.mean_level=group \
-  actor.adv_norm.std_level=null
+  actor.reward_norm.std_level=null \
+  actor.reward_scaling=1.0 \
+  actor.reward_bias=0.0
 
 # GSPO (从GRPO配置)
 python3 examples/math/gsm8k_rl.py \
@@ -109,9 +112,8 @@ python3 examples/math/gsm8k_rl.py \
 `group_size`，因此即使各组大小不一（例如部分样本被过滤），仍会按提示逐组归一化；仅当该元数据不可用时，`group_size` 才作为固定步长的回退方案生效。将
 `mean_level` 或 `std_level` 设为 `None` 分别跳过均值减法或标准差缩放。
 
-如果整个字段被省略（例如YAML中的 `adv_norm: null`），则不执行归一化。
-
-示例：
+将 `adv_norm` 显式设为 `null` 可以关闭优势归一化。如果子配置省略该字段，Hydra 会保留通过 `defaults` 继承的值。下面的 GRPO
+示例在每个提示组内对结果奖励进行归一化。
 
 ```yaml
 actor:
@@ -122,10 +124,14 @@ actor:
     group_size: ${gconfig.n_samples}
 ```
 
-**AReaL默认实践**：默认配置使用 `std_level: batch`
-进行优势归一化。这已成为AReaL团队在各种RL应用中的标准实践，从游戏AI（StarCraft）到LLM训练（RLHF、推理、agent设置）。虽然
-[Dr.GRPO](https://arxiv.org/abs/2503.20783) 建议使用 `std_level: null` 以获得潜在更好的性能，但我们保留
-`std_level: batch` 以保持向后兼容性。寻求Dr.GRPO风格行为的用户应设置 `actor.adv_norm.std_level=null`。
+在 GSM8K 示例中，`actor.reward_norm` 按回答统计分数。`actor.adv_norm` 在做批次归一化时按有效 token
+统计，因此即使每组分数都已减去组内均值，较长的回答仍可能使整批优势的均值偏离零。
+
+- **GRPO** 将减去组内均值后的奖励除以组内标准差。**LitePPO** 则在整个批次内计算这些奖励的标准差。两者都关闭了 `adv_norm`。
+- **Dr.GRPO** 减去组内平均分。**RLOO** 在计算该均值时排除当前回答。两者都不再除以标准差，奖励倍率会直接影响优势的大小，因此示例使用
+  `reward_scaling: 1.0` 和 `reward_bias: 0.0`。
+- **REINFORCE++-baseline** 按算法设计先减去组内平均分，再对整个批次的优势做归一化。带 critic 的 **PPO**
+  也对整批优势做归一化，同时关闭 `reward_norm`。
 
 ### 裁剪策略（`actor.eps_clip*`）
 
@@ -154,20 +160,21 @@ actor:
 
 ## 算法配置矩阵
 
-下表展示了如何通过设置适当的参数来配置每个算法：
+`adv_norm` 列依次列出 `mean_level` 和 `std_level`。单独的 `null` 表示关闭优势归一化。
 
-| 算法        | `adv_norm.mean_level` | `adv_norm.std_level` | `adv_norm.mean_leave1out` | `importance_sampling_level` | 特殊配置             |
-| ----------- | --------------------- | -------------------- | ------------------------- | --------------------------- | -------------------- |
-| **PPO**     | `batch`               | `batch`              | `false`                   | `token`                     | 需要critic模型。     |
-| **GRPO**    | `batch`               | `batch`              | `false`                   | `token`                     | -                    |
-| **Dr.GRPO** | `group`               | `null`               | `false`                   | `token`                     | -                    |
-| **LitePPO** | `group`               | `batch`              | `false`                   | `token`                     | -                    |
-| **RLOO**    | `group`               | `null`               | `true`                    | `token`                     | -                    |
-| **GSPO**    | `batch`               | `batch`              | `false`                   | `sequence`                  | -                    |
-| **DAPO**    | `batch`               | `batch`              | `false`                   | `token`                     | 非对称裁剪，动态采样              |
-| **SAPO**    | `batch`               | `batch`              | `false`                   | `token`                     | `use_sapo_loss=true`               |
-| **IcePop**  | `batch`               | `batch`              | `false`                   | `token`                     | `rejection_sampling.metric=ratio`  |
-| **KPop**    | `batch`               | `batch`              | `false`                   | `token`                     | `rejection_sampling.metric=binary_kl` |
+| 算法                     | `reward_norm.mean_level` | `reward_norm.std_level` | `reward_norm.mean_leave1out` | `adv_norm`       | `importance_sampling_level` | 特殊配置                              |
+| ------------------------ | ------------------------ | ----------------------- | ---------------------------- | ---------------- | --------------------------- | ------------------------------------- |
+| **PPO**                  | `null`                   | `null`                  | -                            | `batch`, `batch` | `token`                     | 需要critic模型。                      |
+| **GRPO**                 | `group`                  | `group`                 | `false`                      | `null`           | `token`                     | -                                     |
+| **Dr.GRPO**              | `group`                  | `null`                  | `false`                      | `null`           | `token`                     | -                                     |
+| **LitePPO**              | `group`                  | `batch`                 | `false`                      | `null`           | `token`                     | -                                     |
+| **RLOO**                 | `group`                  | `null`                  | `true`                       | `null`           | `token`                     | -                                     |
+| **REINFORCE++-baseline** | `group`                  | `null`                  | `false`                      | `batch`, `batch` | `token`                     | `kl_estimator=k2`                     |
+| **GSPO**                 | `group`                  | `group`                 | `false`                      | `null`           | `sequence`                  | -                                     |
+| **DAPO**                 | `group`                  | `group`                 | `false`                      | `null`           | `token`                     | 非对称裁剪，动态采样                  |
+| **SAPO**                 | `group`                  | `group`                 | `false`                      | `null`           | `token`                     | `use_sapo_loss=true`                  |
+| **IcePop**               | `group`                  | `group`                 | `false`                      | `null`           | `token`                     | `rejection_sampling.metric=ratio`     |
+| **KPop**                 | `group`                  | `group`                 | `false`                      | `null`           | `token`                     | `rejection_sampling.metric=binary_kl` |
 
 **注意**："GRPO"行反映原始DeepSeekMath公式。AReaL的默认GRPO配置使用这些设置，但已移除长度归一化（见下文AReaL实现说明）。
 
@@ -196,7 +203,7 @@ $$
 
 ### RLOO (REINFORCE Leave-One-Out)
 
-RLOO通过平均**其他**采样响应的奖励（排除当前响应）来估计基线。这通过设置 `actor.adv_norm.mean_leave1out=true` 实现。
+RLOO通过平均**其他**采样响应的奖励（排除当前响应）来估计基线。这通过设置 `actor.reward_norm.mean_leave1out=true` 实现。
 
 $$ J_{\text{RLOO}}(\theta) = \mathbb{E}_{\substack{q \sim P(Q), \\ {o_i}_{i=1}^G
 \sim \pi_{\theta_{\text{old}}}(O \mid q)}} \left[ \frac{1}{G} \sum_{i=1}^G
