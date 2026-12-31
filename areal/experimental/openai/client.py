@@ -681,11 +681,33 @@ def _convert_tool_output_format(
     return item
 
 
+def _convert_function_call_format(item: dict) -> dict:
+    """Convert a Responses ``function_call`` item into an assistant message.
+
+    Converts openai.types.responses.ResponseFunctionToolCallParam
+    (``{'type': 'function_call', 'call_id': str, 'name': str,
+    'arguments': str}``) to the Chat Completions assistant message that
+    chat templates understand: ``{'role': 'assistant', 'content': '',
+    'tool_calls': [{'id': call_id, 'type': 'function', 'function':
+    {'name': name, 'arguments': arguments}}]}``.
+    """
+    tool_call: dict[str, Any] = {
+        "type": "function",
+        "function": {
+            "name": item.get("name", ""),
+            "arguments": item.get("arguments", ""),
+        },
+    }
+    if "call_id" in item:
+        tool_call["id"] = item["call_id"]
+    return {"role": "assistant", "content": "", "tool_calls": [tool_call]}
+
+
 def _build_messages_list(item: dict) -> list[dict]:
     """Convert a Responses API input item into Chat Completions message dicts.
 
-    Handles ``output_text``, ``input_text``, ``input_image``, and
-    ``function_call_output`` content types.  When the item contains at
+    Handles ``output_text``, ``input_text``, ``input_image``, ``function_call``,
+    and ``function_call_output`` item types.  When the item contains at
     least one ``input_image`` part the returned message keeps a ``list``
     content value (multimodal); otherwise each text part produces its own
     flat ``{"role": …, "content": "…"}`` message.
@@ -747,6 +769,12 @@ def _build_messages_list(item: dict) -> list[dict]:
                     )
         else:
             raise ValueError("Unsupported input item format")
+    elif item.get("type") == "function_call":
+        # A Responses ``function_call`` item (a previous assistant tool call
+        # echoed back by the caller, or one of our own ``response.output``
+        # items) has no ``role``; chat templates either reject it or drop
+        # it. Render it as a Chat Completions assistant ``tool_calls`` turn.
+        messages_list.append(_convert_function_call_format(item))
     else:
         # Convert tool output format if needed
         converted = _convert_tool_output_format(item)
