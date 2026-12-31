@@ -677,6 +677,121 @@ async def test_backend_prompt_limit_rejection(client, mock_areal_client, status)
         }
 
 
+_MALFORMED_TOOL_CALL = (
+    "<tool_call><function=read><parameter=path>README.md</function></tool_call>"
+)
+_READ_TOOL = {
+    "type": "function",
+    "function": {
+        "name": "read",
+        "parameters": {
+            "type": "object",
+            "properties": {"path": {"type": "string"}},
+        },
+    },
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+async def test_strict_invalid_tool_call_is_not_retried_by_openai_sdk(stream):
+    """A mocked engine's malformed tool call must not be retried as HTTP 500.
+
+    Recovery-disabled parsing raises InvalidToolCallError after one generation
+    and caches that interaction. The OpenAI SDK retries HTTP 500, so the data
+    proxy has to answer with V1's non-retryable HTTP 422.
+    """
+    from openai import APIStatusError, AsyncOpenAI
+
+    from areal.experimental.openai.client import ArealOpenAI
+    from areal.experimental.openai.tool_call_parser import InvalidToolCallError
+
+    tokenizer = MagicMock(eos_token_id=2, pad_token_id=0)
+    tokenizer.apply_chat_template.return_value = {"input_ids": [1]}
+    tokenizer.decode.return_value = _MALFORMED_TOOL_CALL
+
+    class Engine:
+        def __init__(self):
+            self.calls = 0
+
+        async def agenerate(self, request):
+            self.calls += 1
+            return ModelResponse(
+                input_tokens=list(request.input_ids),
+                output_tokens=[3, 2],
+                output_logprobs=[-0.1, -0.1],
+                output_versions=[0, 0],
+                stop_reason="stop",
+                tokenizer=request.tokenizer,
+            )
+
+    engine = Engine()
+    config = DataProxyConfig(
+        backend_addr="http://mock-engine",
+        tokenizer_path="mock-tokenizer",
+        tool_call_parser="qwen3_coder",
+        tool_call_parser_allow_recovery=False,
+        reasoning_parser="",
+    )
+    areal_client = ArealOpenAI(
+        engine=engine,
+        tokenizer=tokenizer,
+        api_key="test",
+        tool_call_parser=config.tool_call_parser,
+        tool_call_parser_allow_recovery=False,
+        reasoning_parser=config.reasoning_parser,
+    )
+    app = create_app(config)
+    app.state.areal_client = areal_client
+    app.state.config = config
+    store = SessionStore()
+    store.set_admin_key(config.admin_api_key)
+    app.state.session_store = store
+    app.state.version = 0
+
+    try:
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as c:
+            started = await c.post(
+                "/rl/start_session",
+                json={"task_id": "invalid-tool"},
+                headers=admin_headers(),
+            )
+            assert started.status_code == 201
+            api_key = started.json()["sessions"][0]["session_api_key"]
+            sdk = AsyncOpenAI(
+                base_url="http://test/",
+                api_key=api_key,
+                http_client=c,
+                max_retries=2,
+            )
+            with pytest.raises(APIStatusError) as error:
+                await sdk.chat.completions.create(
+                    model="default",
+                    messages=[{"role": "user", "content": "call a tool"}],
+                    tools=[_READ_TOOL],
+                    stream=stream,
+                )
+    finally:
+        await areal_client.close()
+
+    assert error.value.status_code == 422
+    assert error.value.code == InvalidToolCallError.code
+    assert error.value.response.headers["x-should-retry"] == "false"
+    assert error.value.response.json() == {
+        "type": "error",
+        "error": {
+            "type": "invalid_request_error",
+            "code": "invalid_tool_json",
+            "message": InvalidToolCallError.message,
+        },
+    }
+    assert engine.calls == 1
+    session = store.get_session_by_api_key(api_key)
+    assert session is not None
+    assert len(session.active_completions) == 1
+
+
 @pytest.mark.asyncio
 async def test_chat_completions_without_session_key(client):
     resp = await client.post(
