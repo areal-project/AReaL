@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import re
 from typing import TYPE_CHECKING, Any
 
@@ -121,7 +122,11 @@ class Qwen3_5StateDictAdapter(BaseStateDictAdapter):
             self.num_experts = num_experts
 
         # Weight tying configuration
-        self.enable_weight_tying = getattr(model_config, "tie_word_embeddings", False)
+        self.enable_weight_tying = getattr(
+            model_config,
+            "tie_word_embeddings",
+            getattr(moe_cfg, "tie_word_embeddings", False),
+        )
 
         # HF abstract key templates for MoE expert weights
         self._hf_expert_abstract_keys = {
@@ -345,12 +350,20 @@ class Qwen3_5StateDictAdapter(BaseStateDictAdapter):
 
     def _detect_composite_text_namespace(self) -> bool:
         """Detect whether source HF assets use composite Qwen3.5 text keys."""
-        if not self.fqn_to_index_mapping:
+        if self.fqn_to_index_mapping:
+            return any(
+                key.startswith(self._composite_text_prefix)
+                for key in self.fqn_to_index_mapping
+            )
+        if not self.hf_assets_path:
             return False
-        return any(
-            key.startswith(self._composite_text_prefix)
-            for key in self.fqn_to_index_mapping
-        )
+        single_file_path = os.path.join(self.hf_assets_path, "model.safetensors")
+        if not os.path.isfile(single_file_path):
+            return False
+        from safetensors import safe_open
+
+        with safe_open(single_file_path, framework="pt") as f:
+            return any(key.startswith(self._composite_text_prefix) for key in f.keys())
 
     def _find_hf_embed_tokens_key(self, hf_state_dict: dict[str, Any]) -> str | None:
         """Find the embedding weight key in text-only or composite checkpoints."""
@@ -413,7 +426,11 @@ class Qwen3_5StateDictAdapter(BaseStateDictAdapter):
             "MoE converter not initialized for MoE model"
         )
         return self._moe_converter.split_expert_weights_dtensor(
-            hf_abstract_key, archon_abstract_key, layer_id, weight_3d, self._moe_state
+            self._maybe_composite_hf_key(hf_abstract_key),
+            archon_abstract_key,
+            layer_id,
+            weight_3d,
+            self._moe_state,
         )
 
     def _split_moe_experts(
@@ -441,7 +458,7 @@ class Qwen3_5StateDictAdapter(BaseStateDictAdapter):
 
         result = {}
         for expert_id, expert_weight in enumerate(expert_weights):
-            hf_key = (
+            hf_key = self._maybe_composite_hf_key(
                 f"model.layers.{layer_num}.mlp.experts.{expert_id}.{hf_proj}.weight"
             )
             result[hf_key] = expert_weight
