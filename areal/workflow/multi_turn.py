@@ -41,8 +41,14 @@ class MultiTurnWorkflow(RolloutWorkflow):
 
         # Create tokens that should be amended if the answer is incorrect.
         # This method eliminates the encode-decode inconsistency issue and cancels system prompts.
-        messages = [{"role": "assistant", "content": "some random message."}]
-        s1 = apply_chat_template(self.tokenizer, messages, tokenize=True)
+        # The probe starts with a user turn because some chat templates (e.g.
+        # Qwen3.5) refuse to render a conversation without a user query.
+        answer = "some random message."
+        messages = [
+            {"role": "user", "content": "some random question."},
+            {"role": "assistant", "content": answer},
+        ]
+        s1 = apply_chat_template(self.tokenizer, messages, tokenize=False)
         messages += [
             {
                 "role": "user",
@@ -51,9 +57,20 @@ class MultiTurnWorkflow(RolloutWorkflow):
             }
         ]
         s2 = apply_chat_template(
-            self.tokenizer, messages, tokenize=True, add_generation_prompt=True
+            self.tokenizer, messages, tokenize=False, add_generation_prompt=True
         )
-        self.multi_turn_prompt_ids = s2[len(s1) :]
+        # Templates may render the assistant turn differently once a user turn
+        # follows it (Qwen3.5 drops the empty <think></think> block), so s1 is not
+        # always a prefix of s2. Cut s2 where the assistant turn ends instead.
+        turn_end = s1[s1.rindex(answer) + len(answer) :]
+        cut = s2.index(answer) + len(answer)
+        if not s2.startswith(turn_end, cut):
+            raise ValueError(
+                "Cannot locate the end of the assistant turn in the chat template."
+            )
+        self.multi_turn_prompt_ids = self.tokenizer.encode(
+            s2[cut + len(turn_end) :], add_special_tokens=False
+        )
 
     async def arun_episode(self, engine: InferenceEngine, data: dict[str, Any]):
         # Enforces `n_samples=1`
