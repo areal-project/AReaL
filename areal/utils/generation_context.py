@@ -62,8 +62,14 @@ def backend_context_length_message(status: int, body: str) -> str | None:
         response = json.loads(body)
     except json.JSONDecodeError:
         return None
-    detail = response.get("error") if isinstance(response, dict) else None
-    if not isinstance(detail, dict):
+    if not isinstance(response, dict):
+        return None
+    error = response.get("error")
+    if isinstance(error, dict):
+        detail = error
+    elif response.get("object") == "error":
+        detail = response
+    else:
         return None
     message = detail.get("message")
     if not isinstance(message, str):
@@ -72,9 +78,15 @@ def backend_context_length_message(status: int, body: str) -> str | None:
         detail.get("code") == "context_length_exceeded"
         or detail.get("type") == "context_length_exceeded"
         or is_sglang_context_rejection(message)
+        or is_vllm_context_rejection(message)
     ):
         return message
     return None
+
+
+def is_vllm_context_rejection(message: str) -> bool:
+    """Recognize vLLM 0.19.1 context-length validation failures."""
+    return message.startswith("This model's maximum context length is")
 
 
 def is_sglang_context_rejection(message: str) -> bool:
