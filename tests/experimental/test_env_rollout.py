@@ -214,6 +214,35 @@ async def test_run_environment_assigns_rewards_by_completion(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["episode", "dense"])
+@pytest.mark.parametrize("reward", [True, False])
+async def test_run_environment_rejects_boolean_rewards(mode, reward):
+    session_factory = FakeSessionFactory([StepResult(1, reward, terminated=True)])
+
+    with pytest.raises(ValueError, match="bool"):
+        await run_environment(
+            session_factory, {}, decide, max_turns=1, reward_mode=mode
+        )
+
+    assert session_factory.session.closed
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["episode", "dense"])
+@pytest.mark.parametrize("reward", [0, 1])
+async def test_run_environment_accepts_integer_rewards(mode, reward):
+    session_factory = FakeSessionFactory([StepResult(1, reward, terminated=True)])
+
+    result = await run_environment(
+        session_factory, {}, decide, max_turns=1, reward_mode=mode
+    )
+
+    score = result.reward if mode == "episode" else result.reward["turn-0"]
+    assert isinstance(score, float)
+    assert score == reward
+
+
+@pytest.mark.asyncio
 async def test_run_environment_ignores_all_missing_dense_rewards():
     """An episode with no assignments still has a valid proxy reward map."""
     session_factory = FakeSessionFactory(

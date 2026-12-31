@@ -141,6 +141,8 @@ async def run_environment(
             step = await session.step(action)
             if step.error is not None:
                 raise RuntimeError(f"Environment step failed: {step.error}")
+            if isinstance(step.reward, bool):
+                raise ValueError("Environment reward must be numeric, not bool")
             if step.reward is not None and not isfinite(step.reward):
                 raise ValueError("Environment reward must be finite")
             rewards[completion_id] = None if step.reward is None else float(step.reward)
