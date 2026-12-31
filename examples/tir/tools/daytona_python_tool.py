@@ -171,6 +171,14 @@ class DaytonaPythonTool(BaseTool):
             output_parts.append(format_interpreter_error(result.error))
             return "\n".join(output_parts), ToolCallStatus.ERROR
 
+        process = result.process
+        if process.reason != "exited" or process.exit_code:
+            # E.g. the kernel ran out of memory: killed, so there is no Python error.
+            output_parts.append(
+                f"Error: process ended ({process.reason}) with code {process.exit_code}"
+            )
+            return "\n".join(output_parts), ToolCallStatus.ERROR
+
         return "\n".join(output_parts), ToolCallStatus.SUCCESS
 
     async def _aclose(self) -> None:

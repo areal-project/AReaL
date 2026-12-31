@@ -141,7 +141,7 @@ async def test_daytona_python_tool_reports_timeout(fake_daytona, monkeypatch):
 
     from tests.infra.sandbox.daytona_fakes import interpreter_result
 
-    clock = iter([0.0, 0.5, 10.0, 12.0])
+    clock = iter([0.0, 0.5, 10.0, 12.0, 20.0, 21.0])
     monkeypatch.setattr(
         tool_module, "time", SimpleNamespace(monotonic=lambda: next(clock))
     )
@@ -152,13 +152,16 @@ async def test_daytona_python_tool_reports_timeout(fake_daytona, monkeypatch):
             interpreter_result(
                 stdout="start\n", stderr="\nKeyboardInterrupt\n\n", exit_code=1
             ),
+            interpreter_result(reason="signaled", exit_code=None),
         ]
     )
-    # The second run is interrupted by the SDK and only reports KeyboardInterrupt.
+    # The SDK interrupts the last two runs. The second only reports KeyboardInterrupt,
+    # and the third not even that, because its kernel was still starting.
     tool = DaytonaPythonTool(timeout=1)
 
     queued = await tool.aexecute({"code": "while True: pass"})
     interrupted = await tool.aexecute({"code": "print('start'); time.sleep(5)"})
+    not_started = await tool.aexecute({"code": "time.sleep(5)"})
     await tool.aclose()
 
     assert queued == (
@@ -167,6 +170,25 @@ async def test_daytona_python_tool_reports_timeout(fake_daytona, monkeypatch):
     )
     assert interrupted == (
         "start\nTimeout Error: execution exceeded 1 seconds",
+        ToolCallStatus.ERROR,
+    )
+    assert not_started == queued
+
+
+@requires_daytona_sdk
+@pytest.mark.asyncio
+async def test_daytona_python_tool_reports_killed_kernel(fake_daytona):
+    from tests.infra.sandbox.daytona_fakes import interpreter_result
+
+    # A killed kernel (e.g. out of memory) ends the run without a Python error.
+    fake_daytona.results.append(interpreter_result(reason="lost", exit_code=None))
+    tool = DaytonaPythonTool()
+
+    result = await tool.aexecute({"code": "x = [0] * 10**12"})
+    await tool.aclose()
+
+    assert result == (
+        "Error: process ended (lost) with code None",
         ToolCallStatus.ERROR,
     )
 

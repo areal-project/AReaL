@@ -327,16 +327,24 @@ def test_runner_maps_interpreter_error(fake_daytona):
 
 
 @requires_daytona_sdk
-def test_runner_maps_interrupted_run_to_timeout_exit_code(fake_daytona, monkeypatch):
+@pytest.mark.parametrize(
+    "interrupted_run",
+    [
+        {"stderr": "\nKeyboardInterrupt\n\n", "exit_code": 1},
+        {"reason": "signaled", "exit_code": None},
+    ],
+    ids=["running", "kernel_starting"],
+)
+def test_runner_maps_interrupted_run_to_timeout_exit_code(
+    fake_daytona, monkeypatch, interrupted_run
+):
     from tests.infra.sandbox.daytona_fakes import interpreter_result
 
     clock = iter([100.0, 102.5])
     monkeypatch.setattr(
         runner_module, "time", SimpleNamespace(monotonic=lambda: next(clock))
     )
-    fake_daytona.results.append(
-        interpreter_result(stderr="\nKeyboardInterrupt\n\n", exit_code=1)
-    )
+    fake_daytona.results.append(interpreter_result(**interrupted_run))
 
     with DaytonaRunner() as runner:
         result = runner.run("import time; time.sleep(10)", timeout=2)

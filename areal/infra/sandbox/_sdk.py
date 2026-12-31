@@ -343,13 +343,16 @@ def is_timed_out(
     """Whether a run ended because its client-side ``timeout`` expired.
 
     The SDK interrupts the kernel when the budget runs out and returns the
-    interrupted run, which reports ``KeyboardInterrupt`` rather than a timeout.
+    interrupted run. It reports ``KeyboardInterrupt`` rather than a timeout, or only
+    that it was signaled if the kernel was still starting.
     """
     if result.process.reason == "timed_out":
         return True
     if not timeout:
         return False
     interrupted = (
-        result.error is not None and result.error.name == "KeyboardInterrupt"
-    ) or "KeyboardInterrupt" in result.logs.stderr
+        result.process.reason == "signaled"
+        or (result.error is not None and result.error.name == "KeyboardInterrupt")
+        or "KeyboardInterrupt" in result.logs.stderr
+    )
     return interrupted and elapsed >= timeout
