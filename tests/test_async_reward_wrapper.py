@@ -81,6 +81,20 @@ class TestAsyncRewardWrapperTimeout:
         assert isinstance(result, float)
         assert result == 0.0
 
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("max_retries", [0, 1])
+    async def test_opt_in_timeout_raises(self, max_retries):
+        wrapper = AsyncRewardWrapper(
+            _slow_reward,
+            timeout_seconds=0.05,
+            max_workers=1,
+            max_retries=max_retries,
+            raise_on_timeout=True,
+        )
+
+        with pytest.raises(TimeoutError):
+            await wrapper(1.0)
+
 
 class TestAsyncRewardWrapperBrokenPool:
     @pytest.mark.asyncio

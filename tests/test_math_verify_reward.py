@@ -1,6 +1,17 @@
 """Shared math-verifier integration and legacy GSM8K/Geometry3K reward cases."""
 
-from areal.reward import geometry3k_reward_fn, get_math_verify_worker, gsm8k_reward_fn
+import signal
+import time
+from concurrent.futures import ProcessPoolExecutor
+
+import pytest
+
+from areal.reward import (
+    MathVerifyWorker,
+    geometry3k_reward_fn,
+    get_math_verify_worker,
+    gsm8k_reward_fn,
+)
 
 
 class TestGSM8KRewardFn:
@@ -785,3 +796,104 @@ class TestMathVerifyWorkerTextWrappedAnswers:
         pred = "Result: \\boxed{(1/2)^{2} + \\sqrt{9}}"
         gold = "answer is 0.25 + 3"
         assert worker.verify(pred, gold) == 1.0
+
+
+
+@pytest.fixture
+def clean_signal_timer():
+    required = ("SIGALRM", "ITIMER_REAL", "setitimer", "getitimer")
+
+    if not all(hasattr(signal, name) for name in required):
+        pytest.skip("POSIX signal timers are unavailable")
+
+    if any(signal.getitimer(signal.ITIMER_REAL)):
+        pytest.skip("An external signal timer is active")
+
+    previous_handler = signal.getsignal(signal.SIGALRM)
+
+    yield previous_handler
+
+    signal.setitimer(signal.ITIMER_REAL, 0)
+    signal.signal(signal.SIGALRM, previous_handler)
+
+
+class _SyntheticDeadlineWorker(MathVerifyWorker):
+    def _verify_impl(self, response, ground_truth):
+        if response == "slow":
+            time.sleep(1.0)
+        return 1.0
+
+
+def _verify_in_reward_process(response):
+    worker = _SyntheticDeadlineWorker(timeout=0.1)
+    return worker.verify_with_deadline(response, "42")
+
+
+class TestVerifierDeadline:
+    def test_deadline_releases_worker(self, clean_signal_timer):
+        worker = _SyntheticDeadlineWorker(timeout=0.1)
+
+        assert worker.verify_with_deadline("slow", "42") == 0.0
+
+        assert signal.getitimer(signal.ITIMER_REAL) == (0.0, 0.0)
+        assert signal.getsignal(signal.SIGALRM) == clean_signal_timer
+
+        assert worker.verify_with_deadline("fast", "42") == 1.0
+
+    def test_process_worker_can_be_reused(self, clean_signal_timer):
+        with ProcessPoolExecutor(max_workers=1) as executor:
+            slow = executor.submit(_verify_in_reward_process, "slow")
+            assert slow.result(timeout=15) == 0.0
+
+            fast = executor.submit(_verify_in_reward_process, "fast")
+            assert fast.result(timeout=15) == 1.0
+
+    def test_verifier_exception_propagates(
+        self, monkeypatch, clean_signal_timer
+    ):
+        def broken_verify(self, response, ground_truth):
+            raise RuntimeError("Verifier failure")
+
+        monkeypatch.setattr(
+            MathVerifyWorker, "_verify_impl", broken_verify
+        )
+
+        worker = MathVerifyWorker()
+
+        with pytest.raises(RuntimeError, match="Verifier failure"):
+            worker.verify_with_deadline("42", "42")
+
+        assert signal.getitimer(signal.ITIMER_REAL) == (0.0, 0.0)
+        assert signal.getsignal(signal.SIGALRM) == clean_signal_timer
+
+    def test_existing_timer_is_not_overwritten(self, clean_signal_timer):
+        worker = MathVerifyWorker()
+        signal.setitimer(signal.ITIMER_REAL, 10.0)
+
+        try:
+            with pytest.raises(
+                RuntimeError, match="Unexpected active reward timer"
+            ):
+                worker.verify_with_deadline("42", "42")
+
+            assert signal.getitimer(signal.ITIMER_REAL)[0] > 0
+            assert signal.getsignal(signal.SIGALRM) == clean_signal_timer
+        finally:
+            signal.setitimer(signal.ITIMER_REAL, 0)
+
+    @pytest.mark.parametrize(
+        ("response", "answer", "expected"),
+        [
+            ("The answer is 4", "4", 1.0),
+            ("The answer is 5", "4", 0.0),
+            ("", "4", 0.0),
+        ],
+    )
+    def test_real_math_verification(
+        self, clean_signal_timer, response, answer, expected
+    ):
+        worker = MathVerifyWorker()
+
+        assert worker.verify_with_deadline(
+            response, answer
+        ) == expected
