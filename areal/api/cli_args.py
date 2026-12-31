@@ -1668,7 +1668,7 @@ class TrainEngineConfig:
         default="xccl",
         metadata={
             "help": "Weight update backend type. 'awex' requires a Megatron actor "
-            "and an SGLang rollout.",
+            "and an SGLang or vLLM rollout.",
             "choices": ["disk", "xccl", "awex"],
         },
     )
