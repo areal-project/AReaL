@@ -68,6 +68,24 @@ def warmup_process_groups(*groups: dist.ProcessGroup | None) -> None:
         dist.all_reduce(tensor, group=group)
 
 
+def abort_process_groups(*groups: dist.ProcessGroup | None) -> list[str]:
+    """Abort process groups whose peers may already have exited.
+
+    ``dist.destroy_process_group()`` shuts every group down gracefully. Since NCCL 2.31
+    (and in RCCL 2.32.7), that shutdown waits on an intra-node barrier with every local
+    rank of the communicator, so a weight-update group whose rollout workers were
+    stopped first stalls for about 60 s and may raise ``ncclRemoteError``. Aborting
+    needs no peer. Returns the errors of groups that could not be aborted.
+    """
+    errors = []
+    for group in dict.fromkeys(g for g in groups if g is not None):
+        try:
+            dist.distributed_c10d._abort_process_group(group)
+        except Exception as e:  # best-effort at teardown
+            errors.append(f"{type(e).__name__}: {e}")
+    return errors
+
+
 # Copy from pytorch and OpenRLHF to allow creating multiple main groups.
 # This is needed because torch.distributed.init_process_group() only creates
 # the default global group, and torch.distributed.new_group() only creates
