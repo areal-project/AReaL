@@ -24,8 +24,10 @@ parts:
     chapters:
     - file: best_practices/algo_perf
     - file: best_practices/workflow
+    - file: best_practices/cli_guide
     - file: best_practices/debugging
     - file: best_practices/handling_oom
+    - file: best_practices/cpu_vision_memory
     - file: best_practices/perf_profiling
     - file: best_practices/fsdp_train_step_benchmark
   - caption: 定制指南
@@ -39,11 +41,13 @@ parts:
     chapters:
     - file: algorithms/async
     - file: algorithms/distillation
+    - file: algorithms/mopd
     - file: algorithms/dpo
     - file: algorithms/grpo_series
     - file: algorithms/m2po
     - file: algorithms/prm
     - file: algorithms/prox_approx
+    - file: algorithms/sequence_packing
   - caption: 参考
     chapters:
     - file: reference/checkpointing
