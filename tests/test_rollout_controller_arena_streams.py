@@ -356,8 +356,10 @@ async def test_recovery_preserves_reserved_prompt_across_deadline(tmp_path, outc
             clock.publish(1, 0)
             assert await asyncio.wait_for(work, 1) is None
     assert 1 not in controller._pending_futures
-    assert calls == (
-        [("submit", 1), ("get_rollout_result", 1)]
-        if outcome == "complete"
-        else [("submit", 1)]
-    )
+    expected_calls = {
+        "complete": [("submit", 1), ("get_rollout_result", 1)],
+        # The controller stopped waiting, so the worker is told to drop the result.
+        "timeout": [("submit", 1), ("discard_rollout_result", 1)],
+        "stop": [("submit", 1)],
+    }
+    assert calls == expected_calls[outcome]
