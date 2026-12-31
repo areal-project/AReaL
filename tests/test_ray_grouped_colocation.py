@@ -129,6 +129,7 @@ def test_grouped_launcher_env_is_role_specific_and_devices_are_physical(
     tmp_path, monkeypatch
 ):
     scheduler = _scheduler(tmp_path)
+    scheduler.enable_tms_offload = True
     target_env = {"AWEX_ACTOR_ALLOC_CONF": "expandable_segments:True"}
     target_spec = SchedulingSpec(cpu=1, gpu=1, mem=1, env_vars=target_env)
     scheduler._workers["actor"] = [
@@ -162,7 +163,7 @@ def test_grouped_launcher_env_is_role_specific_and_devices_are_physical(
 
     assert worker_ids == ["rollout/0", "rollout/1"]
     assert len(captured) == 1
-    assert captured[0]["init_args"][-1] == rollout_env
+    assert captured[0]["init_args"][-2:] == (rollout_env, True)
     assert captured[0]["options"].get("num_gpus") in (0, None)
     strategy = captured[0]["options"]["scheduling_strategy"]
     assert strategy.node_id == hex_node_id
