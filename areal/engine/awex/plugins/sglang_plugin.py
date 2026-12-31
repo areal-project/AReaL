@@ -79,7 +79,7 @@ _SOURCE_VERSIONS = {
     "733be5568b93f45cb8b6cb795c03166c8f6f30d5": "0.5.10.post1",
     "85b53914665f096aa58690d65b1a3de38c99fd80": "0.5.18.dev10+g85b539146",
 }
-SUPPORTED_SGLANG_VERSIONS = (*_SOURCE_VERSIONS.values(), "0.5.20")
+SUPPORTED_SGLANG_VERSIONS = (*_SOURCE_VERSIONS.values(), "0.5.20", "1.0.1")
 
 
 def _scheduler_is_paused(scheduler: Any) -> bool:

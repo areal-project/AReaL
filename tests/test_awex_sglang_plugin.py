@@ -274,7 +274,9 @@ def test_memory_transitions_are_idempotent(monkeypatch):
     ]
 
 
-@pytest.mark.parametrize("sglang_version", ["0.5.10.post1", "0.5.20", "0.5.21"])
+@pytest.mark.parametrize(
+    "sglang_version", ["0.5.10.post1", "0.5.20", "0.5.21", "1.0.1"]
+)
 @pytest.mark.parametrize("separate_updater", [False, True])
 @pytest.mark.parametrize("frozen_visual", [False, True])
 def test_successful_flush_reencodes_images_after_weight_update(
@@ -689,7 +691,7 @@ def test_awex_rejects_megatron_without_ddp_flat_buffers():
 
 
 @pytest.mark.parametrize(
-    "installed", ["0.5.9", "0.5.10.post1", "0.5.18.dev10+g85b539146"]
+    "installed", ["0.5.9", "0.5.10.post1", "0.5.18.dev10+g85b539146", "1.0.1"]
 )
 def test_supported_sglang_builds_are_accepted(monkeypatch, installed):
     import areal.engine.awex.plugins.sglang_plugin as plugin
@@ -699,11 +701,12 @@ def test_supported_sglang_builds_are_accepted(monkeypatch, installed):
     plugin.assert_supported_sglang_version()
 
 
-def test_unverified_sglang_build_is_rejected(monkeypatch):
+@pytest.mark.parametrize("installed", ["0.5.19.dev126", "1.0.2"])
+def test_unverified_sglang_build_is_rejected(monkeypatch, installed):
     import areal.engine.awex.plugins.sglang_plugin as plugin
 
     monkeypatch.setattr(plugin, "find_spec", lambda _: None)
-    monkeypatch.setattr(plugin.pkg_version, "get_version", lambda name: "0.5.19.dev126")
+    monkeypatch.setattr(plugin.pkg_version, "get_version", lambda name: installed)
     with pytest.raises(RuntimeError, match="Re-check Scheduler"):
         plugin.assert_supported_sglang_version()
 
