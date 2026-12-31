@@ -1203,6 +1203,16 @@ class FSDPEngine(TrainEngine):
             )
         return model
 
+    def _unwrap_base_model(self) -> nn.Module:
+        if hasattr(self.model, "get_base_model"):
+            return self.model.get_base_model()
+        return self.model
+
+    def _get_vl_inner_model(self) -> nn.Module:
+        # PEFT delegates .model to the conditional generation head, one level
+        # above the multimodal model that implements compute_3d_position_ids.
+        return self._unwrap_base_model().model
+
     @staticmethod
     def _drop_text_packing_kwargs_hook(module, args, kwargs):
         for key in FSDPEngine._TEXT_PACKING_KWARGS:
@@ -1217,6 +1227,8 @@ class FSDPEngine(TrainEngine):
         tower, whose helpers treat ``cu_seqlens``/``max_seqlen`` as precomputed
         vision values and whose attention passes ``max_length_q`` twice.
         """
+        if hasattr(model, "get_base_model"):
+            model = model.get_base_model()
         inner = getattr(model, "model", model)
         visual = getattr(inner, "visual", None)
         if visual is None:
@@ -1487,41 +1499,32 @@ class FSDPEngine(TrainEngine):
     def _get_model_name_parameters(
         self, meta: WeightUpdateMeta
     ) -> Iterator[tuple[str, nn.Parameter]]:
-        name_params_iterator = self.model.named_parameters()
         if self.is_vision_model and is_qwen_vl_model(self.model_config.model_type):
-            for name, value in name_params_iterator:
-                if meta.gen_allocation.backend == "sglang":
-                    # SGLang 0.5.9 branch
-                    # LLM part: "model.language_model.norm.weight" -> "model.norm.weight"
-                    # Vision part: "model.visual.blocks.5.mlp.gate_proj.weight" -> "visual.blocks.5.mlp.gate_proj.weight"
-                    new_name = name.replace("language_model.", "", 1)
-                    if new_name.startswith("model.visual."):
-                        new_name = new_name.replace("model.", "", 1)
-                    yield new_name, value
-                    continue
-                # vLLM 0.17.0 branch
-                new_name = name.replace("model.", "", 1)
-                if new_name.startswith("language_model."):
-                    new_name = new_name.replace(
-                        "language_model.", "language_model.model.", 1
-                    )
-                elif new_name.startswith("lm_head."):
-                    new_name = f"language_model.{new_name}"
-                yield new_name, value
+            use_sglang_names = meta.gen_allocation.backend == "sglang"
         elif self.is_vision_model and is_gemma3_model(self.model_config.model_type):
-            for name, value in name_params_iterator:
-                new_name = name.replace("model.", "", 1)
-                if new_name.startswith("language_model."):
-                    new_name = new_name.replace(
-                        "language_model.", "language_model.model.", 1
-                    )
-                elif new_name.startswith("lm_head."):
-                    new_name = new_name.replace(
-                        "lm_head.", "language_model.lm_head.", 1
-                    )
-                yield new_name, value
+            use_sglang_names = False
         else:
-            yield from name_params_iterator
+            yield from self.model.named_parameters()
+            return
+
+        peft_prefix = "base_model.model."
+        for name, value in self.model.named_parameters():
+            # Only remap the HF path. The rollout adapter loader expects the
+            # original PEFT prefix, which itself contains "model." twice.
+            prefix = peft_prefix if name.startswith(peft_prefix) else ""
+            name = name.removeprefix(prefix)
+            if use_sglang_names:
+                name = name.replace("language_model.", "", 1)
+                if name.startswith("model.visual."):
+                    name = name.removeprefix("model.")
+            else:
+                # Qwen-VL on vLLM and Gemma3 share the same mapping.
+                name = name.removeprefix("model.")
+                if name.startswith("language_model."):
+                    name = name.replace("language_model.", "language_model.model.", 1)
+                elif name.startswith("lm_head."):
+                    name = f"language_model.{name}"
+            yield prefix + name, value
 
     def _packed_attention_masks(
         self, inputs: dict[str, Any]
@@ -2186,13 +2189,14 @@ class FSDPEngine(TrainEngine):
                 if video_grid_thw_list:
                     video_grid_thw = torch.cat(video_grid_thw_list)
 
+            vl_inner = self._get_vl_inner_model()
             mrope_kwargs = {}
-            if self._mrope_takes_mm_token_type_ids(type(self.model.model)):
+            if self._mrope_takes_mm_token_type_ids(type(vl_inner)):
                 mrope_kwargs["mm_token_type_ids"] = input_["mm_token_type_ids"]
             else:
                 # Unused by this transformers version; keep it out of forward().
                 input_.pop("mm_token_type_ids", None)
-            position_ids = self.model.model.compute_3d_position_ids(
+            position_ids = vl_inner.compute_3d_position_ids(
                 input_ids=input_ids,
                 image_grid_thw=image_grid_thw,
                 video_grid_thw=video_grid_thw,
