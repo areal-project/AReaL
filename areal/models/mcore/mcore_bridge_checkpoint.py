@@ -4,6 +4,8 @@
 
 from __future__ import annotations
 
+import json
+import os
 import shutil
 from pathlib import Path
 from typing import Any
@@ -31,6 +33,86 @@ _HF_AUXILIARY_FILES = (
     "preprocessor_config.json",
     "video_preprocessor_config.json",
 )
+
+
+def _qwen4_weight_source(source_path: str, output_path: str) -> str:
+    """Bind a processor view to an explicitly trusted, indexed weight directory."""
+    override = os.environ.get("AREAL_QWEN4_HF_WEIGHTS_ROOT")
+    if override is None:
+        return source_path
+    root = Path(override)
+    if not root.is_absolute():
+        raise ValueError("Qwen4 HF weights root must be an absolute path")
+    root = root.resolve(strict=True)
+    view = Path(source_path).resolve(strict=True)
+    output = Path(output_path)
+    if output.is_symlink():
+        raise ValueError("Qwen4 HF output directory must not be a symlink")
+    output = output.resolve()
+    if output.is_relative_to(root) or output.is_relative_to(view):
+        raise ValueError("Qwen4 HF export must not overwrite the source or its view")
+
+    # Check the nearest existing ancestor before any rank creates directories.
+    ancestor = output
+    while not ancestor.exists():
+        ancestor = ancestor.parent
+    if not ancestor.is_dir():
+        raise ValueError("Qwen4 HF output or parent is not a directory")
+
+    if output.is_dir():
+        for entry in output.iterdir():
+            if entry.is_symlink() or (entry.is_file() and entry.stat().st_nlink > 1):
+                raise ValueError(f"Linked Qwen4 HF output file: {entry.name}")
+
+    def checked_file(name: str) -> Path:
+        path = root / name
+        if not path.resolve(strict=True).is_relative_to(root) or not path.is_file():
+            raise ValueError(f"Invalid Qwen4 HF source file: {name}")
+        if not (view / name).samefile(path):
+            raise ValueError(f"Qwen4 HF view does not match its source: {name}")
+        return path
+
+    checked_file("config.json")
+    index = checked_file("model.safetensors.index.json")
+    weight_map = json.loads(index.read_text()).get("weight_map")
+    if not isinstance(weight_map, dict) or not weight_map:
+        raise ValueError("Invalid Qwen4 HF source weight_map")
+    shards = set(weight_map.values())
+    for name in shards:
+        if (
+            not isinstance(name, str)
+            or Path(name).name != name
+            or not name.endswith(".safetensors")
+        ):
+            raise ValueError(f"Invalid Qwen4 HF shard name: {name!r}")
+        checked_file(name)
+    for directory in (root, view):
+        if {p.name for p in directory.glob("*.safetensors")} != shards:
+            raise ValueError("Qwen4 HF source shard set differs from the index")
+    return str(root)
+
+
+def preflight_qwen4_hf_export(
+    source_path: str, output_path: str, cpu_group: dist.ProcessGroup
+) -> None:
+    """Fail all writers together before the bridge opens any destination shard."""
+    # Do not branch on a rank-local environment variable before a collective.
+    error = None
+    override = os.environ.get("AREAL_QWEN4_HF_WEIGHTS_ROOT")
+    try:
+        if override is not None:
+            _qwen4_weight_source(source_path, output_path)
+    except Exception as exc:
+        error = f"{type(exc).__name__}: {exc}"
+    statuses = [None] * dist.get_world_size(group=cpu_group)
+    dist.all_gather_object(statuses, (override, error), group=cpu_group)
+    for rank, (root, failure) in enumerate(statuses):
+        if failure:
+            raise RuntimeError(
+                f"Qwen4 HF export preflight failed on rank {rank}: {failure}"
+            )
+        if root != statuses[0][0]:
+            raise RuntimeError("Qwen4 HF weights root differs across ranks")
 
 
 def _preserve_hf_auxiliary_files(
@@ -88,7 +170,7 @@ def finalize_mcore_bridge_checkpoint(
                 )
 
                 report = restore_qwen4_exp_fixed_assets(
-                    source_path,
+                    _qwen4_weight_source(source_path, output_path),
                     output_path,
                     language_model_only=language_model_only,
                     mtp_enabled=mtp_enabled,

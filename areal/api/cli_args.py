@@ -2366,6 +2366,15 @@ class PPOActorConfig(TrainEngineConfig):
         },
     )
 
+    ppo_update_rpc_timeout: float | None = field(
+        default=None,
+        metadata={
+            "help": "Positive timeout in seconds for v1 actor ppo_update RPCs. "
+            "Setting it limits each rank to one attempt because an update may "
+            "continue after a client timeout. None uses the scheduler defaults."
+        },
+    )
+
     def _uses_group_statistics(self) -> bool:
         for normalization in (self.reward_norm, self.adv_norm):
             if normalization is None:
@@ -2409,6 +2418,17 @@ class PPOActorConfig(TrainEngineConfig):
 
     def __post_init__(self):
         """Validate PPO actor configuration."""
+        timeout = self.ppo_update_rpc_timeout
+        if timeout is not None:
+            if self._version != "v1":
+                raise ValueError("ppo_update_rpc_timeout requires the v1 controller")
+            if (
+                isinstance(timeout, bool)
+                or not isinstance(timeout, int | float)
+                or not math.isfinite(timeout)
+                or timeout <= 0
+            ):
+                raise ValueError("ppo_update_rpc_timeout must be positive and finite")
         if not isinstance(self.losses, (dict, DictConfig)):
             raise ValueError("actor.losses must be a mapping")
         losses = {}
@@ -2837,6 +2857,15 @@ class SGLangConfig:
     enable_torch_compile: bool = False
     torch_compile_max_bs: int = 32
     cuda_graph_max_bs: int | None = None
+    cuda_graph_max_bs_decode: int | None = field(
+        default=None,
+        kw_only=True,
+        metadata={
+            "help": "Maximum batch size for decode CUDA graphs on SGLang runtimes "
+            "with separate decode and prefill limits. Set only one of "
+            "cuda_graph_max_bs_decode and cuda_graph_max_bs."
+        },
+    )
     cuda_graph_bs: list[int] | None = None
     torchao_config: str = ""
     fp8_gemm_runner_backend: str | None = field(
@@ -3047,6 +3076,12 @@ class SGLangConfig:
             )
         # Map "all-linear" to "all"
         args: dict = conf_as_dict(sglang_config)
+        if args.get("cuda_graph_max_bs_decode") is None:
+            args.pop("cuda_graph_max_bs_decode", None)
+        elif args.get("cuda_graph_max_bs") is not None:
+            raise ValueError(
+                "Set only one of cuda_graph_max_bs and cuda_graph_max_bs_decode"
+            )
         if sglang_config.fp8_gemm_runner_backend is None:
             args.pop("fp8_gemm_runner_backend")
         if sglang_config.moe_runner_backend is None:

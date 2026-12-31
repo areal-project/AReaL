@@ -154,6 +154,7 @@ from areal.models.mcore.hf_save import (
 from areal.models.mcore.mcore_bridge_adapter import MCoreBridgeAdapter
 from areal.models.mcore.mcore_bridge_checkpoint import (
     finalize_mcore_bridge_checkpoint,
+    preflight_qwen4_hf_export,
 )
 from areal.models.mcore.registry import (
     make_hf_and_mcore_config,
@@ -3763,6 +3764,10 @@ class MegatronEngine(TrainEngine):
         base_model_path: str | None = None,
     ) -> None:
         assert self.model is not None, "Model is not initialized."
+        if self.bridge_cls == "mcore-bridge" and is_qwen4_model(
+            self.hf_config.model_type
+        ):
+            preflight_qwen4_hf_export(self.bridge.model_path, path, self.cpu_group)
         os.makedirs(path, exist_ok=True)
 
         if self.bridge_cls == "megatron-bridge":

@@ -3,19 +3,24 @@
 import gc
 import sys
 import threading
+from unittest.mock import AsyncMock, MagicMock
 
+import orjson
 import pytest
 import ray
 
 import areal.infra.scheduler.ray as ray_scheduler
-from areal.api import Job, Worker
+from areal.api import Job, TrainEngine, Worker
 from areal.api.cli_args import (
     NameResolveConfig,
+    PPOActorConfig,
     SchedulingSpec,
     SchedulingStrategy,
     SchedulingStrategyType,
 )
+from areal.infra.controller.train_controller import TrainController
 from areal.infra.scheduler.exceptions import (
+    EngineCallError,
     WorkerCreationError,
     WorkerNotFoundError,
 )
@@ -73,6 +78,64 @@ def _disable_scheduler_destructor(monkeypatch):
     monkeypatch.setattr(RayScheduler, "__del__", lambda self: None)
     yield
     gc.collect()
+
+
+@pytest.fixture
+def ppo_rpc(tmp_path, monkeypatch):
+    scheduler = _scheduler(tmp_path)
+    infos = [_worker_info(f"actor/{rank}") for rank in range(8)]
+    workers = {info.worker.id: info for info in infos}
+    monkeypatch.setattr(scheduler, "_find_worker_by_id", workers.get)
+    monkeypatch.setattr(scheduler, "_check_worker_process_status", lambda role: None)
+    monkeypatch.setattr(ray_scheduler, "get_default_connector", lambda: None)
+    session = MagicMock()
+    post = MagicMock()
+    session.return_value.__aenter__.return_value.post = post
+    monkeypatch.setattr(ray_scheduler.aiohttp, "ClientSession", session)
+    config = PPOActorConfig(backend="megatron:d2t4", ppo_update_rpc_timeout=21600)
+    controller = TrainController(TrainEngine, config, scheduler)
+    controller._worker_role = "actor"
+    controller.workers = [info.worker for info in infos]
+    controller.workers_is_dp_head = [rank % 4 == 0 for rank in range(8)]
+    return controller, session, post
+
+
+@pytest.mark.asyncio
+async def test_ppo_update_rpc_sends_one_request_per_rank(ppo_rpc):
+    controller, session, post = ppo_rpc
+    response = post.return_value.__aenter__.return_value
+    response.status = 200
+    response.json = AsyncMock(return_value={"result": "ok"})
+    results = await controller._call_workers(
+        "ppo_update", [], {"data": ["first", "second"]}, rpc_meta={"broadcast": True}
+    )
+
+    assert results == ["ok"] * 8
+    assert [call.kwargs["timeout"].total for call in session.call_args_list] == [
+        21600
+    ] * 8
+    payloads = [orjson.loads(call.kwargs["data"]) for call in post.call_args_list]
+    assert len(payloads) == 8
+    assert {p["engine_name"] for p in payloads} == {f"actor/{i}" for i in range(8)}
+    heads = {"actor/0": {"data": "first"}, "actor/4": {"data": "second"}}
+    for payload in payloads:
+        assert payload["rpc_meta"] == {"broadcast": True}
+        assert payload["kwargs"] == heads.get(payload["engine_name"], {})
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("error", ["timeout", "503"])
+async def test_ppo_update_rpc_does_not_resubmit_on_failure(ppo_rpc, error):
+    controller, _, post = ppo_rpc
+    if error == "timeout":
+        post.return_value.__aenter__.side_effect = TimeoutError()
+    else:
+        post.return_value.__aenter__.return_value.status = 503
+
+    with pytest.raises(EngineCallError, match=error) as exc:
+        await controller._call_workers("ppo_update", [], {})
+    assert exc.value.attempt == 1
+    assert post.call_count == 8
 
 
 @pytest.fixture(scope="module")

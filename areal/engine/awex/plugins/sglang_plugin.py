@@ -64,6 +64,7 @@ from areal.utils.environ import get_float_env_var  # noqa: E402
 from areal.utils.logging import getLogger  # noqa: E402
 
 logger = getLogger("AwexSGLangPlugin")
+_QWEN4_DEV_SGLANG_VERSION = "1.0.1.dev554+gb69214f3"
 SUPPORTED_SGLANG_VERSIONS = (
     "0.5.9",
     "0.5.10.post1",
@@ -71,6 +72,7 @@ SUPPORTED_SGLANG_VERSIONS = (
     "0.5.19.dev125+g119b5ffe4",
     "0.5.23",
     "1.0.0",
+    _QWEN4_DEV_SGLANG_VERSION,
 )
 
 
@@ -455,6 +457,14 @@ class AwexSchedulerPlugin:
                         mm_utils = importlib.import_module(
                             "sglang.srt.managers.mm_utils"
                         )
+                        if not hasattr(mm_utils, "embedding_cache") and (
+                            pkg_version.is_version_equal(
+                                "sglang", _QWEN4_DEV_SGLANG_VERSION
+                            )
+                        ):
+                            mm_utils = importlib.import_module(
+                                "sglang.srt.managers.mm_schedule"
+                            )
                         embedding_cache = getattr(mm_utils, "embedding_cache", None)
                         if embedding_cache is not None:
                             embedding_cache.clear()

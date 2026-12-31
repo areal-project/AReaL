@@ -7,6 +7,7 @@ import sys
 import uuid
 from collections.abc import Callable, Mapping
 from concurrent.futures import Future
+from functools import partial
 from typing import Any
 
 import torch
@@ -30,7 +31,10 @@ from areal.api.io_struct import (
     WeightUpdateRequests,
     get_versioned_lora_name,
 )
-from areal.engine.r3.preprocess import decode_sglang_routed_experts
+from areal.engine.r3.preprocess import (
+    compact_qwen4_routes,
+    decode_sglang_routed_experts,
+)
 from areal.infra import RemoteInfEngine, RolloutController, WorkflowExecutor
 from areal.infra.platforms import current_platform
 from areal.infra.utils.launcher import TRITON_CACHE_PATH
@@ -236,6 +240,8 @@ class SGLangBackend:
         # Add return_routed_experts to payload if set
         if req.metadata.get("return_routed_experts", False):
             payload["return_routed_experts"] = True
+            if req.routed_experts_start_len is not None:
+                payload["routed_experts_start_len"] = req.routed_experts_start_len
         # Add LoRA if initialized
         if with_lora:
             lora_name = gconfig.lora_name
@@ -245,10 +251,16 @@ class SGLangBackend:
                 )
             payload["lora_path"] = get_versioned_lora_name(lora_name, version)
 
-        return HttpRequest(endpoint="/generate", payload=payload)
+        request = HttpRequest(endpoint="/generate", payload=payload)
+        if "routed_experts_start_len" in payload:
+            request.response_parser = partial(
+                self.parse_generation_response,
+                routed_experts_start_len=req.routed_experts_start_len,
+            )
+        return request
 
     def parse_generation_response(
-        self, response: dict[str, Any]
+        self, response: dict[str, Any], *, routed_experts_start_len: int | None = None
     ) -> HttpGenerationResult:
         """Parse SGLang generation response."""
         meta_info = response["meta_info"]
@@ -264,13 +276,35 @@ class SGLangBackend:
 
         # Extract routed_experts information if available
         routed_experts = meta_info.get("routed_experts", None)
+        if routed_experts_start_len is not None:
+            # A queued abort has no committed predictor rows. A partial decode
+            # must preserve its sampled routes even if resubmitted later.
+            if (
+                stop_reason == "abort"
+                and not routed_experts
+                and not meta_info.get("output_token_logprobs")
+            ):
+                routed_experts = None
+            elif not routed_experts:
+                raise ValueError("Missing Qwen4 R3 routes for a sampled response")
         if routed_experts is not None:
+            prompt_tokens = meta_info["prompt_tokens"]
+            if routed_experts_start_len is not None:
+                if not 0 <= routed_experts_start_len < prompt_tokens or meta_info[
+                    "completion_tokens"
+                ] != len(meta_info["output_token_logprobs"]):
+                    raise ValueError(
+                        "Inconsistent Qwen4 R3 prompt or completion length"
+                    )
+                prompt_tokens -= routed_experts_start_len
             routed_experts = decode_sglang_routed_experts(
                 routed_experts,
-                prompt_tokens=meta_info["prompt_tokens"],
+                prompt_tokens=prompt_tokens,
                 completion_tokens=meta_info["completion_tokens"],
                 source="v1 SGLangBackend",
             )
+            if routed_experts_start_len is not None:
+                routed_experts = compact_qwen4_routes(routed_experts)
 
         # Speculative-decoding acceptance metrics (present only when SGLang is
         # launched with a speculative_algorithm; None otherwise).

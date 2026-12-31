@@ -49,3 +49,17 @@ def test_global_graph_disable_still_emits_existing_flag(build_command):
     command = build_command(disable_cuda_graph=True)
     assert "--disable-cuda-graph" in command
     assert "--disable-prefill-cuda-graph" not in command
+
+
+def test_decode_limit_preserves_existing_graph_flags(build_command):
+    assert "--cuda-graph-max-bs-decode" not in build_command()
+    command = build_command(cuda_graph_max_bs=16)
+    assert command[command.index("--cuda-graph-max-bs") + 1] == "16"
+    assert "--cuda-graph-max-bs-decode" not in command
+
+
+def test_conflicting_graph_limits_are_rejected(build_command):
+    with pytest.raises(
+        ValueError, match="cuda_graph_max_bs and cuda_graph_max_bs_decode"
+    ):
+        build_command(cuda_graph_max_bs=16, cuda_graph_max_bs_decode=64)

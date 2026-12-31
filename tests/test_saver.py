@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -132,3 +133,47 @@ def test_save_applies_frequency_once_per_step_for_all_models(
 
     assert _saved_global_steps(actor) == expected_steps
     assert _saved_global_steps(critic) == expected_steps
+
+
+@pytest.mark.parametrize(
+    "setting", ["unset", "worker", "ray_runtime", "local", "other_bridge"]
+)
+def test_trusted_qwen4_saver_defers_mkdir_to_actor(tmp_path, monkeypatch, setting):
+    root_key = "AREAL_QWEN4_HF_WEIGHTS_ROOT"
+    monkeypatch.delenv(root_key, raising=False)
+    env_vars = {}
+    if setting in ("worker", "other_bridge"):
+        env_vars[root_key] = str(tmp_path)
+    if setting == "local":
+        monkeypatch.setenv(root_key, str(tmp_path))
+    actor = Mock()
+    actor.config = SimpleNamespace(
+        path=str(tmp_path),
+        megatron=SimpleNamespace(
+            bridge_type="mbridge" if setting == "other_bridge" else "mcore-bridge"
+        ),
+        scheduling_spec=(
+            SimpleNamespace(
+                env_vars=env_vars,
+                ray_runtime_env={"env_vars": {root_key: str(tmp_path)}}
+                if setting == "ray_runtime"
+                else {},
+            ),
+        ),
+    )
+    _make_saver(tmp_path).save(actor, epoch=0, step=0, global_step=0)
+    meta = actor.save.call_args.args[0]
+    assert meta.path == Saver.get_model_save_path(
+        "test_exp", "test_trial", str(tmp_path), 0, 0, 0, create=False
+    )
+    if setting in ("worker", "ray_runtime", "local"):
+        assert not (tmp_path / "checkpoints").exists()
+    else:
+        assert Path(meta.path).is_dir()
+
+
+def test_recovery_path_still_creates_directories(tmp_path, monkeypatch):
+    monkeypatch.setenv("AREAL_QWEN4_HF_WEIGHTS_ROOT", str(tmp_path / "source"))
+    path = Saver.get_recover_checkpoint_path("exp", "trial", str(tmp_path))
+    assert Path(path).is_dir()
+    assert Path(path).name == "recover_checkpoint"

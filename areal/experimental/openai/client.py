@@ -616,6 +616,35 @@ def _is_sglang_backend(engine: TRolloutEngine) -> bool:
     )
 
 
+def _qwen4_routing_start(
+    engine: TRolloutEngine,
+    processor: Any,
+    interaction: InteractionWithTokenLogpReward | None,
+) -> int | None:
+    """Opt the Qwen4 SWE recipe into dev554's suffix-only route capture."""
+    if (
+        interaction is None
+        or interaction.chat_template_type != "concat"
+        or not getattr(getattr(engine, "config", None), "return_routed_experts", False)
+        or os.environ.get("AREAL_QWEN4_R3_COMPACT") != "1"
+        or type(processor).__name__ != "Qwen4VLProcessor"
+        or not _is_sglang_backend(engine)
+    ):
+        return None
+    if interaction.parent is None:
+        return 0
+    parent = interaction.parent.model_response
+    if (
+        parent is None
+        or parent.routed_experts_start_len is None
+        or parent.routed_experts is None
+    ):
+        raise ValueError("Qwen4 R3 concat parent lacks sampled route history")
+    # The last sampled token has not been forwarded yet. Its route belongs
+    # to this child, even when an intervening weight update changes routing.
+    return parent.input_len + parent.output_len - 1
+
+
 def _validate_multimodal_agent_backend(
     engine: TRolloutEngine,
     image_data: list[str],
@@ -1430,6 +1459,9 @@ class AsyncCompletionsWithReward(BaseAsyncCompletions):
             self.processor,
         )
         model_request = ModelRequest(
+            routed_experts_start_len=_qwen4_routing_start(
+                self.engine, self.processor, interaction
+            ),
             input_ids=prompt_token_ids,
             gconfig=gconfig,
             rid=str(uuid.uuid4()),
@@ -1934,6 +1966,9 @@ class AsyncResponsesWithReward(BaseAsyncResponses):
             self.processor,
         )
         model_request = ModelRequest(
+            routed_experts_start_len=_qwen4_routing_start(
+                self.engine, self.processor, interaction
+            ),
             input_ids=prompt_token_ids,
             gconfig=gconfig,
             rid=str(uuid.uuid4()),

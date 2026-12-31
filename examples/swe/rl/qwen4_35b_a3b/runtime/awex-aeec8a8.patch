@@ -1,0 +1,24 @@
+diff --git a/awex/models/qwen4_exp.py b/awex/models/qwen4_exp.py
+index 552759e..615be63 100644
+--- a/awex/models/qwen4_exp.py
++++ b/awex/models/qwen4_exp.py
+@@ -306,4 +306,19 @@ def build_sglang_converter(binder: Callable[[object], None] | None = None):
+                 return [(canonical, parameter)]
+             return super().convert_param(name, parameter)
+
++        def _split_gate_up(self, name, parameter):
++            projections = super()._split_gate_up(name, parameter)
++            if (
++                self._cfg_value(self.infer_engine_config, "moe_runner_backend")
++                != "flashinfer_cutlass"
++                or ".experts." not in name
++                or not name.endswith(".w13_weight")
++            ):
++                return projections
++
++            # CUTLASS stores [up, gate]. Keep canonical names and expose views
++            # in that physical order so AWEX writes into the captured buffers.
++            (gate_name, first_half), (up_name, second_half) = projections
++            return [(gate_name, second_half), (up_name, first_half)]
++
+     return SGlangToHFWeightConverterQwen4Exp
