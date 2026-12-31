@@ -100,17 +100,31 @@ def create_data_proxy_app(config: DataProxyConfig) -> FastAPI:
     async def _reap_idle_sessions() -> None:
         while True:
             await asyncio.sleep(60)
-            now = time.monotonic()
-            stale = [
-                k
-                for k, s in sessions.items()
-                if now - s.last_active > config.session_timeout
-            ]
-            for k in stale:
-                del sessions[k]
-                await _close_worker_session(k)
-            if stale:
-                logger.info("Reaped %d idle sessions", len(stale))
+            try:
+                now = time.monotonic()
+                stale = [
+                    k
+                    for k, s in sessions.items()
+                    if now - s.last_active > config.session_timeout
+                ]
+                reaped = 0
+                for k in stale:
+                    # ``sessions`` can change while we await a worker close:
+                    # the client may have closed this session or sent a new
+                    # turn on it, so re-check before removing it.
+                    s = sessions.get(k)
+                    if (
+                        s is None
+                        or time.monotonic() - s.last_active <= config.session_timeout
+                    ):
+                        continue
+                    del sessions[k]
+                    reaped += 1
+                    await _close_worker_session(k)
+                if reaped:
+                    logger.info("Reaped %d idle sessions", reaped)
+            except Exception:
+                logger.exception("Idle session reaper pass failed")
 
     @app.on_event("startup")
     async def startup():
