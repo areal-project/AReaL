@@ -1540,6 +1540,10 @@ class RemoteInfEngine(InferenceEngine):
             # Update request for next iteration
             req.input_ids += gen_result.output_tokens
             req.gconfig.max_new_tokens -= len(gen_result.output_tokens)
+            # A resumed segment only owes the minimum not yet generated.
+            req.gconfig.min_new_tokens = max(
+                0, req.gconfig.min_new_tokens - len(gen_result.output_tokens)
+            )
             assert req.gconfig.max_new_tokens >= 0, (
                 req.gconfig.max_new_tokens,
                 len(gen_result.output_tokens),
