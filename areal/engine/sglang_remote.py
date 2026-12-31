@@ -43,6 +43,7 @@ from areal.utils.logging import getLogger
 from areal.utils.network import find_free_ports, format_host_for_url
 from areal.utils.sglang_image import (
     MM_PLACEHOLDER_MISMATCH,
+    image_data_for_sglang,
     image_request_kwargs,
     is_image_count_rejection,
 )
@@ -200,7 +201,7 @@ class SGLangBackend:
 
         payload = {
             **image_request_kwargs(req),
-            "image_data": req.image_data,  # ImageObject or str
+            "image_data": image_data_for_sglang(req),
             "sampling_params": sample_params,
             "return_logprob": True,
             "stream": False,

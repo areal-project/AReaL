@@ -13,7 +13,7 @@ from areal.api.io_struct import (
     HttpRequest,
     get_versioned_lora_name,
 )
-from areal.utils.sglang_image import image_request_kwargs
+from areal.utils.sglang_image import image_data_for_sglang, image_request_kwargs
 
 if TYPE_CHECKING:
     from areal.api.io_struct import ModelRequest
@@ -62,7 +62,7 @@ class SGLangBridgeBackend:
 
         payload: dict[str, Any] = {
             **image_request_kwargs(req),
-            "image_data": req.image_data,
+            "image_data": image_data_for_sglang(req),
             "sampling_params": sampling_params,
             "return_logprob": True,
             "stream": False,

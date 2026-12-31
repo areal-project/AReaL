@@ -9,6 +9,24 @@ from PIL.Image import Image as ImageObject
 from torchvision import transforms
 
 from areal.dataset.tokenization import get_multimodal_sft_loss_mask
+from areal.models import ling32
+
+
+def _image_placeholder(processor: Any) -> str:
+    if processor is None:
+        return "<image>"
+    if ling32.is_vision_processor(processor):
+        return (
+            processor.vision_start_token
+            + processor.image_token
+            + processor.vision_end_token
+        )
+    kind = processor.image_processor.image_processor_type.lower()
+    if "qwen" in kind:
+        return "<|vision_start|><|image_pad|><|vision_end|>"
+    if "gemma3" in kind:
+        return processor.boi_token
+    return processor.image_token
 
 
 def pad_to_square(img: Image.Image, fill=(0, 0, 0)) -> Image.Image:
@@ -69,13 +87,7 @@ def get_geometry3k_sft_dataset(
     def process_example(example, idx):
         # Add query_id column
         images = example["images"]
-        image_processor_type = processor.image_processor.image_processor_type.lower()
-        if "qwen" in image_processor_type:
-            image_token = "<|vision_start|><|image_pad|><|vision_end|>"
-        elif "gemma3" in image_processor_type:
-            image_token = processor.boi_token
-        else:
-            image_token = processor.image_token if processor is not None else "<image>"
+        image_token = _image_placeholder(processor)
         example["problem"] = (
             example["problem"].replace("<image>", image_token).replace("different", "")
         )
@@ -144,13 +156,7 @@ def get_geometry3k_rl_dataset(
             convert_image(image, fixed_width=448, fixed_height=448)
             for image in sample["images"]
         ]
-        image_processor_type = processor.image_processor.image_processor_type.lower()
-        if "qwen" in image_processor_type:
-            image_token = "<|vision_start|><|image_pad|><|vision_end|>"
-        elif "gemma3" in image_processor_type:
-            image_token = processor.boi_token
-        else:
-            image_token = processor.image_token if processor is not None else "<image>"
+        image_token = _image_placeholder(processor)
         instruction_following = (
             r" You FIRST think about the reasoning process as an internal monologue and then provide the final answer. "
             r"The reasoning process MUST BE enclosed within <think> </think> tags. "

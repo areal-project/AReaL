@@ -1,0 +1,79 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Keep AReaL's sampled tokens intact when SGLang expands Ling image slots."""
+
+from sglang.srt.multimodal.processors.bailing_mm import (
+    BailingMMMultimodalProcessor,
+    BailingMoeV3VLForConditionalGeneration,
+    BailingMRotaryEmbedding,
+    BaseMultiModalProcessorOutput,
+    MultimodalProcessorOutput,
+)
+
+from areal.engine.sglang_processors.ling32.images import (
+    _decode_inline_image,
+    expand_image_slots,
+    mrope_input_ids,
+)
+from areal.utils.sglang_image import IMAGE_SPANS_KEY
+
+
+class AReaLLingImageProcessor(BailingMMMultimodalProcessor):
+    models = [BailingMoeV3VLForConditionalGeneration]
+
+    async def process_mm_data_async(
+        self, image_data, audio_data, input_text, request_obj, **kwargs
+    ):
+        if (
+            not isinstance(input_text, list)
+            or not image_data
+            or audio_data
+            or getattr(request_obj, "video_data", None)
+            or getattr(request_obj, "audio_data", None)
+        ):
+            return await super().process_mm_data_async(
+                image_data, audio_data, input_text, request_obj, **kwargs
+            )
+        # Process only media through HF. Decoding and re-tokenizing sampled text
+        # would change BPE boundaries and insert a second newline after images.
+        proc = self._processor
+        placeholder = proc.vision_start_token + proc.image_token + proc.vision_end_token
+        urls = [self._request_url(item) for item in image_data]
+        if all(
+            isinstance(url, str) and url.startswith("data:image/") and ";base64," in url
+            for url in urls
+        ):
+            base = BaseMultiModalProcessorOutput(
+                images=[_decode_inline_image(url) for url in urls],
+                videos=[],
+                audios=[],
+                input_text=placeholder * len(urls),
+            )
+        else:
+            base = self._processor_fetch_mm_input(
+                placeholder * len(image_data), image_data, None
+            )
+        items, _, ret = await self.process_and_combine_mm_data_async(
+            base, self.mm_tokens
+        )
+        explicit = (getattr(request_obj, "mm_sampling_kwargs", None) or {}).get(
+            IMAGE_SPANS_KEY
+        )
+        ids = expand_image_slots(
+            input_text, self.image_token_id, items, len(image_data), explicit
+        )
+        positions, delta = (
+            BailingMRotaryEmbedding.bailing_3drope_get_input_positions_tensor(
+                mrope_input_ids(ids, self.image_token_id, explicit),
+                self.hf_config,
+                image_grid_thw=ret.get("image_grid_thw"),
+                video_grid_thw=None,
+            )
+        )
+        return MultimodalProcessorOutput(
+            mm_items=items,
+            input_ids=ids,
+            im_token_id=self.image_token_id,
+            video_token_id=self.video_token_id,
+            mrope_positions=positions.squeeze(1),
+            mrope_position_delta=delta,
+        )

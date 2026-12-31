@@ -159,11 +159,10 @@ class VisionRLVRWorkflow(RLVRWorkflow):
             )
         mm_token_type_ids = token_types.tolist()[0] if token_types is not None else None
 
-        byte_images = image2base64(data["images"])
         req = ModelRequest(
             rid=uuid.uuid4().hex,
             input_ids=input_ids,
-            image_data=byte_images,
+            image_data=image2base64(data["images"]),
             vision_msg_vllm=[data["messages_chat"]]
             if "messages_chat" in data
             else None,

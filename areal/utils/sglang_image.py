@@ -8,6 +8,8 @@ import re
 from collections.abc import Sequence
 from typing import TYPE_CHECKING, Any
 
+from areal.models import ling32
+
 if TYPE_CHECKING:
     from areal.api.io_struct import ModelRequest
 
@@ -49,6 +51,21 @@ def image_prompt_metadata(
         raise ValueError("Real image spans do not match the supplied images")
     result[IMAGE_SPANS_KEY] = spans
     return result
+
+
+def image_data_for_sglang(req: ModelRequest) -> list[str] | None:
+    """Bailing expects the raw PNGs from image2base64 as inline data URIs."""
+    images = req.image_data
+    if not images or not ling32.is_vision_processor(req.processor):
+        return images
+    from areal.api.io_struct import detect_image_mime
+
+    return [
+        "data:image/png;base64," + image
+        if isinstance(image, str) and detect_image_mime(image) == "image/png"
+        else image
+        for image in images
+    ]
 
 
 def image_request_kwargs(

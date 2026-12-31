@@ -14,6 +14,36 @@ from areal.v2.inference_service.sglang.bridge import SGLangBridgeBackend
 @pytest.mark.parametrize(
     "backend_cls", [sglang_remote.SGLangBackend, SGLangBridgeBackend]
 )
+def test_only_bailing_wraps_raw_pngs_on_the_wire(backend_cls):
+    from PIL import Image
+
+    from areal.utils.image import image2base64
+
+    (png,) = image2base64(Image.new("RGB", (1, 1)))
+    uri = "data:image/png;base64," + png
+    url = "https://example.org/image.png"
+    for kind, expected in (
+        ("BailingMM2ImageProcessor", uri),
+        ("Qwen2VLImageProcessor", png),
+    ):
+        req = ModelRequest(
+            input_ids=[1, 2, 3],
+            image_data=[png, uri, url],
+            processor=SimpleNamespace(
+                image_processor=SimpleNamespace(image_processor_type=kind)
+            ),
+            gconfig=GenerationHyperparameters(max_new_tokens=1),
+        )
+        request = backend_cls().build_generation_request(
+            req, with_lora=False, version=0
+        )
+        assert request.payload["image_data"] == [expected, uri, url]
+        assert req.image_data == [png, uri, url]
+
+
+@pytest.mark.parametrize(
+    "backend_cls", [sglang_remote.SGLangBackend, SGLangBridgeBackend]
+)
 @pytest.mark.parametrize(
     ("input_ids", "image_count", "image_token_id", "expected"),
     [
