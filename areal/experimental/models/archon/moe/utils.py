@@ -180,6 +180,7 @@ def _permute(
     num_tokens_per_expert: torch.Tensor,
     ep_degree: int,
     num_local_experts: int,
+    alignment: int | None = None,
 ) -> tuple[tuple[int, ...], torch.Tensor, torch.Tensor, torch.Tensor]:
     """Permute and pad tokens for grouped_mm alignment.
 
@@ -193,6 +194,8 @@ def _permute(
             shape (ep_degree * num_local_experts,).
         ep_degree: Expert parallelism degree (number of EP ranks).
         num_local_experts: Number of experts on each EP rank.
+        alignment: Per-expert token alignment (defaults to
+            ``TOKEN_GROUP_ALIGN_SIZE_M``). FP8 grouped GEMM passes 128.
 
     Returns:
         tuple containing:
@@ -202,8 +205,10 @@ def _permute(
             - num_tokens_per_expert: Aligned token counts per expert.
     """
     global TOKEN_GROUP_ALIGN_SIZE_M
-    x_padded_per_expert = x.shape[0] + num_local_experts * TOKEN_GROUP_ALIGN_SIZE_M
-    padded_max_len = _round_up(x_padded_per_expert, TOKEN_GROUP_ALIGN_SIZE_M)
+    if alignment is None:
+        alignment = TOKEN_GROUP_ALIGN_SIZE_M
+    x_padded_per_expert = x.shape[0] + num_local_experts * alignment
+    padded_max_len = _round_up(x_padded_per_expert, alignment)
     with torch.no_grad():
         (
             permuted_indices,
@@ -214,7 +219,7 @@ def _permute(
             num_local_experts,
             ep_degree,
             padded_max_len,
-            TOKEN_GROUP_ALIGN_SIZE_M,
+            alignment,
         )
 
     x = torch.vstack((x, x.new_zeros(x.shape[-1])))
@@ -248,7 +253,9 @@ def _unpermute(
     return out
 
 
-def indices_padding_wrapper(func: Callable) -> Callable:
+def indices_padding_wrapper(
+    func: Callable, *, alignment: int | None = None
+) -> Callable:
     """Wrapper for non-EP scenario to add padding for grouped_mm.
 
     In order to use torch._grouped_mm, we need to make sure the number of
@@ -259,6 +266,8 @@ def indices_padding_wrapper(func: Callable) -> Callable:
     Args:
         func: Expert computation function with signature
             (w1, w2, w3, x, num_tokens_per_expert) -> output.
+        alignment: Per-expert token alignment (defaults to
+            ``TOKEN_GROUP_ALIGN_SIZE_M``). FP8 grouped GEMM passes 128.
 
     Returns:
         Wrapped function that handles permutation and padding.
@@ -275,7 +284,7 @@ def indices_padding_wrapper(func: Callable) -> Callable:
         ep_degree = num_tokens_per_expert.shape[0] // num_local_experts
 
         input_shape, x, permuted_indices, num_tokens_per_expert = _permute(
-            x, num_tokens_per_expert, ep_degree, num_local_experts
+            x, num_tokens_per_expert, ep_degree, num_local_experts, alignment
         )
 
         out = func(w1, w2, w3, x, num_tokens_per_expert)

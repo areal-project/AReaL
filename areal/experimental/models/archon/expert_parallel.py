@@ -167,7 +167,20 @@ class ExpertParallel(BaseExpertParallel):
             group,
         )
 
-        # Step 3: Permute for grouped_mm alignment
+        # Step 3: Permute for grouped_mm alignment. Grouped FP8 requires 128-token
+        # expert alignment unless the call falls back to the per-expert autograd path.
+        from areal.experimental.models.archon.moe.grouped_experts import (
+            _fp8_grouped_needs_autograd_fallback,
+        )
+
+        alignment = None
+        if getattr(module, "_fp8_use_grouped", False) and not (
+            _fp8_grouped_needs_autograd_fallback(
+                module.w1, module.w2, module.w3, routed_input
+            )
+        ):
+            alignment = 128
+
         (
             self.input_shape,
             routed_input,
@@ -178,6 +191,7 @@ class ExpertParallel(BaseExpertParallel):
             num_tokens_per_expert_received,
             ep_degree,
             num_local_experts,
+            alignment,
         )
 
         return routed_input, aligned_num_tokens
