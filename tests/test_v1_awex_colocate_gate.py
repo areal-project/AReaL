@@ -81,7 +81,6 @@ class TestQwen2WeightUpdateGuard:
             ("v1", "awex"),
             ("v2", "awex"),
             ("v2", "xccl"),
-            ("v2", "disk"),
         ],
     )
     def test_qwen2_rejects_unsupported_weight_update(
@@ -90,6 +89,7 @@ class TestQwen2WeightUpdateGuard:
         trainer = object.__new__(PPOTrainer)
         trainer.config = _config(version, mode, colocated=False)
         trainer.actor_alloc = Mock(backend="megatron")
+        trainer.rollout_alloc = Mock(backend="sglang")
         trainer.config.actor.path = "renamed-checkpoint"
         load_config = Mock(return_value=(model_config, {}))
         monkeypatch.setattr(PretrainedConfig, "get_config_dict", load_config)
@@ -106,6 +106,7 @@ class TestQwen2WeightUpdateGuard:
         [
             ("v1", "xccl", False),
             ("v1", "disk", False),
+            ("v2", "disk", False),
             ("v2", "xccl", True),
             ("v2", "awex", True),
             ("v2", "disk", True),
@@ -149,6 +150,7 @@ class TestQwen2WeightUpdateGuard:
         trainer = object.__new__(PPOTrainer)
         trainer.config = _config("v2", "awex", colocated=False)
         trainer.actor_alloc = Mock(backend="megatron")
+        trainer.rollout_alloc = Mock(backend="sglang")
         trainer.config.actor.path = "checkpoint"
         monkeypatch.setattr(
             PretrainedConfig,

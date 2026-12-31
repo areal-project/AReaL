@@ -64,7 +64,7 @@ class VLLMWorkerExtension:
         return cached
 
     def areal_update_weights(self, model_path):
-        logger.info(f"start update weights, {model_path}", flush=True)
+        logger.info("Updating weights from %s", model_path)
         try:
             if self._areal_needs_layerwise_reload():
                 # reload_weights re-runs process_weights_after_loading (the aiter MoE
