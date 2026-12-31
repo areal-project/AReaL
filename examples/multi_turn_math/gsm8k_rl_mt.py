@@ -85,6 +85,7 @@ class MultiturnRLVRWorkflow(RolloutWorkflow):
         self.chat_template_type = "concat" if export_style == "concat" else "hf"
         # The SDK drops score_centering_top_k, so the client must carry it.
         self.score_centering_top_k = gconfig.score_centering_top_k
+        self.lora_name = gconfig.lora_name
 
         # Search hyper-parameters
         self.agent = MultiTurnMathAgent(
@@ -99,6 +100,7 @@ class MultiturnRLVRWorkflow(RolloutWorkflow):
             tokenizer=self.tokenizer,
             chat_template_type=self.chat_template_type,
             score_centering_top_k=self.score_centering_top_k,
+            lora_name=self.lora_name,
         )
 
         # Collect single trajectory
