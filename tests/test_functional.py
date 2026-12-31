@@ -3,6 +3,7 @@ import torch
 
 from areal.api.cli_args import RejectionSamplingConfig
 from areal.utils.functional import (
+    masked_normalization,
     ppo_actor_loss_fn,
     sapo_loss_fn,
 )
@@ -24,6 +25,19 @@ def test_ppo_token_ratio_masks_overflow_before_backward():
     torch.testing.assert_close(loss, torch.tensor(-1.0))
     torch.testing.assert_close(grad, torch.tensor([[-1.0, 0.0]]))
     torch.testing.assert_close(stats["importance_weight"], torch.tensor([[1.0, 0.0]]))
+
+
+@pytest.mark.parametrize("value", [0.7, 1 / 3, 1.1])
+@pytest.mark.parametrize("use_mask", [False, True])
+def test_masked_normalization_constant_input_is_finite(value, use_mask):
+    # The one-pass variance rounds to a tiny negative number for these inputs.
+    x = torch.full((1, 1000), value)
+    mask = torch.ones_like(x) if use_mask else None
+
+    out = masked_normalization(x, mask, all_reduce=False)
+
+    assert torch.isfinite(out).all()
+    torch.testing.assert_close(out, torch.zeros_like(out), atol=1e-6, rtol=0)
 
 
 class TestPPOActorLossFnSequenceLevel:

@@ -51,7 +51,8 @@ def masked_normalization(
         )
     mean = x_sum / factor
     meansq = x_sum_sq / factor
-    var = meansq - mean**2
+    # E[x^2] - E[x]^2 can round slightly below zero when all values are equal.
+    var = (meansq - mean**2).clamp_min(0)
     if unbiased:
         var *= factor / (factor - 1)
     return ((x - mean) / (var.sqrt() + eps)).float()
