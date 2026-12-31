@@ -165,6 +165,38 @@ class StalenessManager:
             self.rollout_stat.running -= 1
             self.rollout_stat.rejected += 1
 
+    def on_rollout_cancelled(self, *, enqueued: bool = False) -> None:
+        """Callback when a rollout is cancelled before completing.
+
+        RollPacker cancels slow candidate groups once enough groups have been
+        collected. A cancelled task must release the quota it occupies: an
+        enqueued-but-not-submitted task releases ``enqueued``; a submitted task
+        releases ``running``. Either way the rollout is counted as rejected.
+
+        Parameters
+        ----------
+        enqueued : bool
+            True when the task was cancelled while still pending in the input
+            queue (never submitted to the runner).
+        """
+        with self.lock:
+            if enqueued:
+                self.rollout_stat.enqueued -= 1
+            else:
+                self.rollout_stat.running -= 1
+            self.rollout_stat.rejected += 1
+
+    def on_rollout_discarded_accepted(self) -> None:
+        """Callback when an already-accepted rollout is discarded unused.
+
+        Used when a task completed and was accepted (incrementing ``accepted``)
+        but the result was cancelled before consumption. Releases the accepted
+        quota and counts the rollout as rejected.
+        """
+        with self.lock:
+            self.rollout_stat.accepted -= 1
+            self.rollout_stat.rejected += 1
+
     def get_stats(self) -> RolloutStat:
         """Get a snapshot of current rollout statistics.
 

@@ -386,6 +386,9 @@ class BatchTaskDispatcher(Generic[TInput, TResult]):
         self._pending_inputs: deque[TInput] = deque()
         self._pending_results: dict[int, TimedResult[TResult]] = {}
         self._active_task_ids: set[int] = set()
+        # Tasks that have a cancellation request in flight (guarded by
+        # _result_cv). Removed once the cancelled result has been cleaned up.
+        self._cancelled_task_ids: set[int] = set()
 
         # Condition variables for coordination
         self._input_lock = threading.Lock()
@@ -471,10 +474,21 @@ class BatchTaskDispatcher(Generic[TInput, TResult]):
                 if task_input is None:
                     continue
 
+                # cancel_task() may have observed this task as active after it
+                # was popped from _pending_inputs but before runner.submit()
+                # recorded it on the runner; release it here without starting
+                # the workflow.
+                if self._consume_cancelled_before_submit(task_input.task_id):
+                    continue
+
                 task_fn = self.task_factory(task_input)
                 try:
                     self.runner.submit(task_fn, task_id=task_input.task_id)
                     self.staleness_manager.on_rollout_submitted()
+                    # Close the race where cancellation arrived between the
+                    # pre-submit check and runner.submit(): the runner request
+                    # was missed then, so forward it now.
+                    self._cancel_if_requested(task_input.task_id)
                     if self.enable_tracing:
                         self.logger.info(f"Submit rollout. {self._rollout_stats()}")
                 except TaskQueueFullError:
@@ -517,6 +531,9 @@ class BatchTaskDispatcher(Generic[TInput, TResult]):
 
                 with self._result_cv:
                     for result in results:
+                        if result.task_id in self._cancelled_task_ids:
+                            self._discard_cancelled_result_locked(result)
+                            continue
                         self._pending_results[result.task_id] = result
                         # Trigger callback if registered
                         cb_addr = self._task_callbacks.get(result.task_id)
@@ -536,6 +553,25 @@ class BatchTaskDispatcher(Generic[TInput, TResult]):
                 with self._input_cv:
                     self._input_cv.notify()
                 break
+
+    def _consume_cancelled_before_submit(self, task_id: int) -> bool:
+        """Release a task cancelled after pop but before runner submission."""
+        with self._result_cv:
+            if task_id not in self._cancelled_task_ids:
+                return False
+            self._cancelled_task_ids.discard(task_id)
+            if task_id in self._active_task_ids:
+                self._active_task_ids.discard(task_id)
+                self._task_callbacks.pop(task_id, None)
+                self.staleness_manager.on_rollout_cancelled(enqueued=True)
+            self._result_cv.notify_all()
+            return True
+
+    def _cancel_if_requested(self, task_id: int) -> None:
+        with self._result_cv:
+            requested = task_id in self._cancelled_task_ids
+        if requested:
+            self.runner.request_cancel(task_id)
 
     def _get_next_task_for_submission(self) -> TInput | None:
         with self._input_cv:
@@ -587,6 +623,8 @@ class BatchTaskDispatcher(Generic[TInput, TResult]):
 
         # Clear pending callbacks to prevent memory leak
         self._task_callbacks.clear()
+        with self._result_cv:
+            self._cancelled_task_ids.clear()
 
         # Shutdown the async task runner
         self.runner.destroy()
@@ -657,6 +695,149 @@ class BatchTaskDispatcher(Generic[TInput, TResult]):
                 self.logger.info(f"Enqueue rollout. {self._rollout_stats()}")
             self._input_cv.notify()
 
+    def _discard_cancelled_result_locked(self, result: TimedResult[TResult]) -> None:
+        """Release quota and bookkeeping for a cancelled task result.
+
+        Must be called with ``_result_cv`` held. The task function does not
+        update staleness counters on the cancellation path, so the dispatcher
+        releases the quota here. If the task had already completed and updated
+        its quota before cancellation was processed, only an accepted result
+        needs to be handed back.
+        """
+        task_id = result.task_id
+        self._cancelled_task_ids.discard(task_id)
+        self._active_task_ids.discard(task_id)
+        self._task_callbacks.pop(task_id, None)
+        if result.cancelled:
+            self.staleness_manager.on_rollout_cancelled(enqueued=False)
+            return
+        data = result.data
+        if getattr(data, "trajectory", None) is not None:
+            self.staleness_manager.on_rollout_discarded_accepted()
+
+    def cancel_task(self, task_id: int) -> bool:
+        """Cancel a pending or running task.
+
+        Thread-safe. Returns True if the task was active and the cancellation
+        request was recorded. The cancellation is complete (quota released and
+        result discarded) once :meth:`wait_quiesce` observes no in-flight
+        cancellations.
+        """
+        removed_pending = False
+        with self._input_cv:
+            for index, task_input in enumerate(self._pending_inputs):
+                if task_input.task_id == task_id:
+                    del self._pending_inputs[index]
+                    removed_pending = True
+                    break
+            if removed_pending:
+                self._input_cv.notify_all()
+
+        with self._result_cv:
+            if removed_pending:
+                if task_id in self._active_task_ids:
+                    self._active_task_ids.discard(task_id)
+                    self._task_callbacks.pop(task_id, None)
+                    self.staleness_manager.on_rollout_cancelled(enqueued=True)
+                    self._result_cv.notify_all()
+                return True
+            if task_id not in self._active_task_ids:
+                return False
+            # Completed and waiting to be consumed: discard immediately.
+            if task_id in self._pending_results:
+                completed = self._pending_results.pop(task_id)
+                self._discard_cancelled_result_locked(completed)
+                self._result_cv.notify_all()
+                return True
+            self._cancelled_task_ids.add(task_id)
+            self._result_cv.notify_all()
+
+        # Ask the runner to cancel the queued/running asyncio task. If the
+        # task already finished in the runner, the fetch loop will discard its
+        # result through the _cancelled_task_ids branch above.
+        self.runner.request_cancel(task_id)
+        return True
+
+    def wait_quiesce(self, timeout: float = 30.0) -> bool:
+        """Wait until every cancelled task has been cleaned up.
+
+        Returns True when there are no in-flight cancellations, False on
+        timeout. Raises ``RuntimeError`` when a failure was recorded with
+        :meth:`fail` meanwhile: its cancelled tasks are never cleaned up, and
+        the caller must see the failure instead of a timeout.
+        """
+        deadline = time.perf_counter() + max(0.0, timeout)
+        with self._result_cv:
+            while True:
+                self._check_thread_exception()
+                if not self._cancelled_task_ids:
+                    return True
+                remaining = deadline - time.perf_counter()
+                if remaining <= 0:
+                    return False
+                self._result_cv.wait(timeout=min(remaining, 0.1))
+
+    def wait_for_any_task(
+        self,
+        task_ids: list[int] | set[int],
+        timeout: float | None = None,
+        raise_timeout: bool = True,
+    ) -> TimedResult[TResult] | None:
+        """Wait for the first completed task among ``task_ids``.
+
+        Returns the raw :class:`TimedResult` (``data`` may be ``None`` for a
+        rejected rollout) or ``None`` on timeout when ``raise_timeout`` is
+        False. Raises ``TimeoutError`` on timeout and terminal errors via
+        ``terminal_error_fn`` as in :meth:`wait_for_task`.
+        """
+        start_time = time.perf_counter()
+        if timeout is None:
+            timeout = _DEFAULT_WAIT_TIMEOUT_SECONDS
+        tracked = list(task_ids)
+        if not tracked:
+            return None
+        with self._result_cv:
+            for task_id in tracked:
+                if task_id not in self._active_task_ids:
+                    raise ValueError(f"Task {task_id} is never submitted.")
+            while True:
+                if self.health_check is not None:
+                    self.health_check()
+                self._check_thread_exception()
+                for task_id in tracked:
+                    if task_id not in self._pending_results:
+                        continue
+                    terminal_error = self._pop_terminal_error_locked(task_id)
+                    if terminal_error is not None:
+                        self._result_cv.notify_all()
+                        raise terminal_error
+                    found = self._pending_results.pop(task_id)
+                    self._active_task_ids.discard(task_id)
+                    self._task_callbacks.pop(task_id, None)
+                    self._result_cv.notify_all()
+                    break
+                else:
+                    elapsed = time.perf_counter() - start_time
+                    remaining = timeout - elapsed
+                    if remaining <= 0:
+                        if raise_timeout:
+                            raise TimeoutError(
+                                f"Timed out waiting for any of tasks {tracked}."
+                            )
+                        return None
+                    self._result_cv.wait(
+                        timeout=min(remaining, 1.0) if self.health_check else remaining
+                    )
+                    continue
+                break
+        data = self.consume_result(found.data)
+        return TimedResult(
+            create_time=found.create_time,
+            data=data,
+            task_id=found.task_id,
+            cancelled=found.cancelled,
+        )
+
     def wait_results(
         self, count: int, timeout: float | None = None, raise_timeout: bool = True
     ) -> list[TResult | None]:
@@ -711,13 +892,14 @@ class BatchTaskDispatcher(Generic[TInput, TResult]):
 
             drained: list[TimedResult[TResult]] = list(self._pending_results.values())
             self._pending_results.clear()
-
-        selected, pending = _select_results(
-            drained,
-            count,
-            self.deterministic_order,
-        )
-        with self._result_cv:
+            # Draining, selecting and putting back happens under one lock: a
+            # cancel_task() in between would find a drained result neither
+            # pending nor consumed and wait for a cleanup that never happens.
+            selected, pending = _select_results(
+                drained,
+                count,
+                self.deterministic_order,
+            )
             if pending:
                 for result in pending:
                     self._pending_results[result.task_id] = result
@@ -1349,6 +1531,29 @@ class WorkflowExecutor:
                     result,
                 )
 
+    async def _clear_rejected_trajectory_best_effort(
+        self, traj: dict[str, Any] | None
+    ) -> None:
+        """Clear what a finished rollout produced without changing its outcome.
+
+        Called once the task is already accounted for: either its staleness
+        quota was released above, or the dispatcher releases it for a task
+        whose coroutine ends with ``CancelledError``. A cancellation that
+        arrives while the shards are cleared must not leave this method, and
+        neither may a failing cleanup: the task then completes as the rollout
+        it was already counted as, instead of being rejected a second time or
+        keeping its quota for good.
+        """
+        try:
+            await self._clear_rejected_trajectory(traj)
+        except asyncio.CancelledError:
+            pass
+        except Exception as exc:
+            if self.logger is not None:
+                self.logger.warning(
+                    "Failed to clear the shards of a finished rollout: %s", exc
+                )
+
     def _create_workflow_task(
         self, pending_task: _RolloutTaskInput
     ) -> Callable[[], Awaitable[WorkflowTaskResult | None]]:
@@ -1534,9 +1739,17 @@ class WorkflowExecutor:
                     self.logger.info(
                         f"Finish but reject rollout. {self._rollout_stats()}",
                     )
-                await self._clear_rejected_trajectory(traj)
+                await self._clear_rejected_trajectory_best_effort(traj)
                 return None
 
+            except asyncio.CancelledError:
+                # RollPacker/engine cancellation: the dispatcher releases the
+                # staleness quota for cancelled tasks (see
+                # BatchTaskDispatcher._discard_cancelled_result_locked). The
+                # quota of this task is still held, so the cancellation is
+                # re-raised once what the workflow produced is cleared.
+                await self._clear_rejected_trajectory_best_effort(traj)
+                raise
             except (WorkflowContractError, RoutingError) as exc:
                 manager.on_rollout_rejected()
                 record_arena_stream_disposition(False)
@@ -1554,7 +1767,7 @@ class WorkflowExecutor:
                         status="rejected",
                         reason=exc.code.lower(),
                     )
-                    await self._clear_rejected_trajectory(traj)
+                    await self._clear_rejected_trajectory_best_effort(traj)
                     return None
                 trace_session_event(
                     "mark_finalized",
@@ -1580,7 +1793,7 @@ class WorkflowExecutor:
                     self.logger.error(
                         "Workflow execution failed: %s", exc, exc_info=True
                     )
-                await self._clear_rejected_trajectory(traj)
+                await self._clear_rejected_trajectory_best_effort(traj)
                 return None
 
         async def _execute_with_metrics() -> WorkflowTaskResult:
@@ -1679,6 +1892,37 @@ class WorkflowExecutor:
         if result is not None and self.config.enable_rollout_tracing:
             self.logger.info(f"Task {task_id} completed successfully")
         return result.trajectory if result is not None else None
+
+    def cancel_task(self, task_id: int) -> bool:
+        """Cancel a pending or running rollout task.
+
+        See :meth:`BatchTaskDispatcher.cancel_task`.
+        """
+        return self.dispatcher.cancel_task(task_id)
+
+    def wait_quiesce(self, timeout: float = 30.0) -> bool:
+        """Wait until all cancelled rollout tasks have been cleaned up."""
+        return self.dispatcher.wait_quiesce(timeout)
+
+    def wait_for_any_task(
+        self,
+        task_ids: list[int] | set[int],
+        timeout: float | None = None,
+        raise_timeout: bool = False,
+    ) -> tuple[int, dict[str, Any] | None] | None:
+        """Wait for the first completed task among ``task_ids``.
+
+        Returns ``(task_id, trajectory)`` (trajectory may be None for rejected
+        rollouts) or None on timeout when ``raise_timeout`` is False.
+        """
+        found = self.dispatcher.wait_for_any_task(
+            task_ids, timeout=timeout, raise_timeout=raise_timeout
+        )
+        if found is None:
+            return None
+        result = unwrap_workflow_result(found.data)
+        trajectory = result.trajectory if result is not None else None
+        return found.task_id, trajectory
 
     def _wait_for_task_result(
         self, task_id: int, timeout: float | None = None, raise_timeout: bool = True

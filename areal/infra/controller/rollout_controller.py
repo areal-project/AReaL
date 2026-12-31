@@ -76,6 +76,11 @@ from ..workflow_executor import (
     unwrap_workflow_result,
     validate_rollout_group_sizes,
 )
+from .worker_cancel_tracker import (
+    WorkerCancelTarget,
+    WorkerCancelTracker,
+    cancel_after_submit,
+)
 
 logger = logging.getLogger("RolloutController")
 
@@ -238,6 +243,10 @@ class RolloutController:
         # Task completion futures
         self._pending_futures: dict[int, asyncio.Future] = {}
         self._futures_lock = threading.Lock()
+        # Worker-side cleanup of cancelled rollout tasks (see ``wait_quiesce``).
+        self._worker_cancels = WorkerCancelTracker(
+            lambda *args, **kwargs: self.scheduler.call_engine(*args, **kwargs)
+        )
         self._stop_worker_monitor: Callable[[], None] | None = None
         self._confirmed_worker_failure: Exception | None = None
         self._worker_failure_waiters: set[asyncio.Future[Exception]] = set()
@@ -1318,6 +1327,60 @@ class RolloutController:
             f"rejected: {stats.rejected}."
         )
 
+    def _report_cancelled_submit_failure(self, exc: BaseException) -> None:
+        """Record the failure of a submit RPC whose task was cancelled.
+
+        An uncancelled submit that loses its worker or launcher fails the
+        dispatcher, so every later wait reports that failure. A cancelled
+        task takes another path, which consumes the exception of its submit
+        RPC; without this hook a dead worker would only be noticed as a
+        quiesce timeout while ``wait_quiesce`` polls it. Other submit errors
+        leave the dispatcher alone: the cancel that follows is still sent,
+        since a submit that failed on its way back may have been registered.
+        """
+        if isinstance(exc, (WorkerFailedError, LauncherFailedError)):
+            self.dispatcher.fail(exc)
+
+    async def _cancel_worker_task(
+        self, target: WorkerCancelTarget, task_id: int
+    ) -> None:
+        """Best-effort worker-side cancel for a cancelled rollout task.
+
+        ``target`` must already be recorded in ``_worker_cancels`` by the
+        caller, so :meth:`wait_quiesce` tracks the worker-side cleanup even if
+        a repeated cancellation interrupts this coroutine. Propagating the
+        cancellation to the worker stops the in-flight rollout workflow and
+        releases its staleness quota there. Until the worker acknowledges the
+        cancel, ``wait_quiesce`` sends it again (never before the task's
+        submit RPC has settled); the target is only dropped once the worker
+        reports the task as quiescent. Failures are logged and never mask the
+        caller's CancelledError.
+        """
+        acknowledged = False
+        try:
+            await asyncio.shield(
+                self.scheduler.async_call_engine(
+                    target.worker_id,
+                    "cancel_task",
+                    engine_name=target.engine_name,
+                    task_id=task_id,
+                    http_timeout=5.0,
+                    max_retries=3,
+                    retry_delay=0.1,
+                )
+            )
+            acknowledged = True
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.debug(
+                "Failed to cancel rollout task %s on worker %s: %s",
+                task_id,
+                target.worker_id,
+                exc,
+            )
+        target.cancel_acknowledged = acknowledged
+
     def _create_submit_callback(self, pending_task: _RemoteRolloutTaskInput):
         async def _submit_then_wait() -> WorkflowTaskResult | None:
             # NOTE: No need to call `on_rollout_submitted` here.
@@ -1326,6 +1389,9 @@ class RolloutController:
             task_id = pending_task.task_id
 
             manager = self.staleness_manager
+            worker = None
+            engine_name = None
+            submit_task: asyncio.Task | None = None
 
             try:
                 # Choose worker via round-robin.
@@ -1351,26 +1417,36 @@ class RolloutController:
                         clock_path,
                         replay_progress_path(clock_path, task_id, pending_task.is_eval),
                     )
-                engine_task_id = await self.scheduler.async_call_engine(
-                    worker.id,
-                    "submit",
-                    engine_name=engine_name,
-                    data=pending_task.data,
-                    workflow=pending_task.workflow,
-                    workflow_kwargs=worker_kwargs,
-                    should_accept_fn=pending_task.should_accept_fn,
-                    should_accept_kwargs=pending_task.should_accept_kwargs,
-                    http_timeout=self.config.request_timeout,
-                    is_eval=pending_task.is_eval,
-                    group_size=pending_task.group_size,
-                    min_usable_group_size=pending_task.min_usable_group_size,
-                    task_id=task_id,
-                    callback_addr=f"http://{self.callback_addr}/callback/rollout_complete",
-                    proxy_addr=proxy_addr,
-                    reward_normalization=pending_task.reward_normalization,
-                    reward_normalization_use_std=pending_task.reward_normalization_use_std,
-                    drop_incomplete_group=pending_task.drop_incomplete_group,
+                # The submit RPC must not be abandoned halfway: a worker that
+                # registers a task whose submit was cancelled client-side would
+                # run it uncancellable and unobserved. The RPC runs in its own
+                # task and a cancellation arriving meanwhile waits (bounded)
+                # for the registration before the cancel below is sent.
+                submit_task = asyncio.ensure_future(
+                    self.scheduler.async_call_engine(
+                        worker.id,
+                        "submit",
+                        engine_name=engine_name,
+                        data=pending_task.data,
+                        workflow=pending_task.workflow,
+                        workflow_kwargs=worker_kwargs,
+                        should_accept_fn=pending_task.should_accept_fn,
+                        should_accept_kwargs=pending_task.should_accept_kwargs,
+                        http_timeout=self.config.request_timeout,
+                        is_eval=pending_task.is_eval,
+                        group_size=pending_task.group_size,
+                        min_usable_group_size=pending_task.min_usable_group_size,
+                        task_id=task_id,
+                        callback_addr=f"http://{self.callback_addr}/callback/rollout_complete",
+                        proxy_addr=proxy_addr,
+                        reward_normalization=pending_task.reward_normalization,
+                        reward_normalization_use_std=(
+                            pending_task.reward_normalization_use_std
+                        ),
+                        drop_incomplete_group=pending_task.drop_incomplete_group,
+                    )
                 )
+                engine_task_id = await asyncio.shield(submit_task)
 
                 assert task_id == engine_task_id, (task_id, engine_task_id)
 
@@ -1426,6 +1502,33 @@ class RolloutController:
             except asyncio.CancelledError:
                 with self._futures_lock:
                     self._pending_futures.pop(task_id, None)
+                if worker is not None and engine_name is not None:
+                    # Record the target before awaiting anything, so
+                    # ``wait_quiesce`` tracks the worker-side cleanup even if a
+                    # repeated cancellation interrupts the cleanup below. While
+                    # the submit RPC is in flight the tracker must not send the
+                    # cancel itself: it could reach the worker first.
+                    target = self._worker_cancels.record(
+                        task_id,
+                        worker.id,
+                        engine_name,
+                        submit_settled=submit_task is None or submit_task.done(),
+                    )
+                    # Shielded: a repeated cancel must not skip the RPC.
+                    try:
+                        await asyncio.shield(
+                            cancel_after_submit(
+                                submit_task,
+                                target,
+                                lambda: self._cancel_worker_task(target, task_id),
+                                task_id,
+                                on_submit_failure=(
+                                    self._report_cancelled_submit_failure
+                                ),
+                            )
+                        )
+                    except asyncio.CancelledError:
+                        pass
                 raise
             except RecoveryClockError as exc:
                 with self._futures_lock:
@@ -1538,6 +1641,51 @@ class RolloutController:
             logger.info("Rollout results are ready!")
 
         return [r.trajectory if r is not None else None for r in results]
+
+    def cancel_task(self, task_id: int) -> bool:
+        """Cancel a pending or running rollout task by id.
+
+        Used by RollPacker to cancel the loser candidate groups of a round.
+        Returns True if the task was tracked and cancellation was requested.
+        """
+        return self.dispatcher.cancel_task(task_id)
+
+    def wait_quiesce(self, timeout: float = 30.0) -> bool:
+        """Wait until all cancelled rollout tasks have finished cleanup.
+
+        Returns ``True`` once the controller holds no in-flight cancellation
+        and every worker that received a cancel for one of them reports the
+        task as quiescent; ``False`` on timeout. Workers are polled with a
+        non-blocking RPC (``wait_quiesce`` with ``timeout=0``) so their engine
+        thread is never held by this wait, and a cancel the worker has not
+        acknowledged yet is sent again.
+
+        Raises ``RuntimeError`` when the dispatcher recorded a failure
+        meanwhile, e.g. the loss of a worker that was running a cancelled
+        task: that task is never cleaned up, so its failure is reported here
+        instead of a timeout.
+        """
+        return self._worker_cancels.wait(timeout, before=self.dispatcher.wait_quiesce)
+
+    def wait_for_any_task(
+        self,
+        task_ids: list[int] | set[int],
+        timeout: float | None = None,
+        raise_timeout: bool = False,
+    ) -> tuple[int, dict[str, Any] | None] | None:
+        """Wait for the first completed task among ``task_ids``.
+
+        Returns ``(task_id, trajectory)`` (trajectory is None for rejected
+        rollouts) or None on timeout when ``raise_timeout`` is False.
+        """
+        found = self.dispatcher.wait_for_any_task(
+            task_ids, timeout=timeout, raise_timeout=raise_timeout
+        )
+        if found is None:
+            return None
+        result = unwrap_workflow_result(found.data)
+        trajectory = result.trajectory if result is not None else None
+        return found.task_id, trajectory
 
     @trace_perf("rollout_controller.rollout_batch", category="scheduler")
     def rollout_batch(

@@ -26,6 +26,9 @@ T = TypeVar("T")
 # Polling configuration
 DEFAULT_POLL_WAIT_TIME = 0.05  # 50ms
 DEFAULT_POLL_SLEEP_TIME = 0.5  # 500ms
+# Time a cancelled task gets to finish its own async cleanup before the
+# cancellation is delivered again.
+DEFAULT_CANCEL_GRACE_TIME = 10.0  # 10s
 
 
 class TaskQueueFullError(RuntimeError):
@@ -49,6 +52,7 @@ class TimedResult(Generic[T]):
     create_time: int
     data: T
     task_id: int
+    cancelled: bool = False
 
 
 @dataclass
@@ -164,6 +168,7 @@ class AsyncTaskRunner(Generic[T]):
         poll_wait_time: float = DEFAULT_POLL_WAIT_TIME,
         poll_sleep_time: float = DEFAULT_POLL_SLEEP_TIME,
         enable_tracing: bool = False,
+        cancel_grace_time: float = DEFAULT_CANCEL_GRACE_TIME,
     ):
         """Initialize the AsyncTaskRunner.
 
@@ -179,6 +184,10 @@ class AsyncTaskRunner(Generic[T]):
             Default is 0.5.
         enable_tracing : bool, optional
             Enable detailed logging. Default is False.
+        cancel_grace_time : float, optional
+            Time in seconds a cancelled task is given to finish its own
+            asynchronous cleanup before its cancellation is delivered again.
+            ``0`` re-delivers on every poll iteration. Default is 10.
         """
         self.max_queue_size = max_queue_size
         self.poll_wait_time = poll_wait_time
@@ -209,6 +218,14 @@ class AsyncTaskRunner(Generic[T]):
         # Task ID tracking for duplicate detection
         self._active_task_ids: set[int] = set()
         self._active_task_ids_lock = threading.Lock()
+
+        # Cancellation requests for queued/running tasks (thread-safe)
+        self._cancel_requests: set[int] = set()
+        # task_id -> monotonic time when its cancellation may be delivered
+        # again. Guarded by ``_cancel_lock`` together with ``_cancel_requests``.
+        self._cancel_delivered: dict[int, float] = {}
+        self._cancel_lock = threading.Lock()
+        self._cancel_grace_time = max(0.0, float(cancel_grace_time))
 
         # Will be set in initialize()
         self.logger = None
@@ -330,6 +347,7 @@ class AsyncTaskRunner(Generic[T]):
 
                 # running_tasks is mutated in-place as we enqueue freshly created asyncio tasks
                 self._drain_pending_inputs(running_tasks)
+                self._apply_cancel_requests(running_tasks)
 
                 if not running_tasks:
                     await self._wait_for_new_tasks()
@@ -349,6 +367,7 @@ class AsyncTaskRunner(Generic[T]):
                 for async_task in done:
                     tid = async_task.get_name()
                     task_obj = running_tasks.pop(tid)
+                    was_cancelled = False
                     try:
                         result = await async_task
                     except asyncio.CancelledError:
@@ -357,6 +376,7 @@ class AsyncTaskRunner(Generic[T]):
                                 f"Task {tid} was cancelled. None will be returned"
                             )
                         result = None
+                        was_cancelled = True
                     except Exception as e:
                         if self.logger:
                             self.logger.error(
@@ -372,12 +392,22 @@ class AsyncTaskRunner(Generic[T]):
                             create_time=task_obj.create_time,
                             data=cast(T, result),
                             task_id=task_obj.task_input.task_id,
+                            cancelled=was_cancelled,
                         )
                         self.output_queue.put_nowait(timed_result)
 
-                        # Remove task_id from active set now that task is complete
+                        # Remove task_id from active set and clear any cancel
+                        # request atomically (same lock order as request_cancel)
+                        # so a concurrent cancel cannot leak forever.
                         with self._active_task_ids_lock:
                             self._active_task_ids.discard(task_obj.task_input.task_id)
+                            with self._cancel_lock:
+                                self._cancel_requests.discard(
+                                    task_obj.task_input.task_id
+                                )
+                                self._cancel_delivered.pop(
+                                    task_obj.task_input.task_id, None
+                                )
 
                         if self.enable_tracing and self.logger:
                             self.logger.info(
@@ -413,6 +443,42 @@ class AsyncTaskRunner(Generic[T]):
             # Clean up all remaining active task IDs
             with self._active_task_ids_lock:
                 self._active_task_ids.clear()
+            with self._cancel_lock:
+                self._cancel_requests.clear()
+                self._cancel_delivered.clear()
+
+    def _apply_cancel_requests(
+        self,
+        running_tasks: dict[str, _Task[T]],
+    ) -> None:
+        """Cancel running asyncio tasks that have a pending cancel request.
+
+        ``asyncio.Task.cancel()`` raises ``CancelledError`` inside the task at
+        its next suspension point. A request is delivered once; if the task is
+        still running ``cancel_grace_time`` seconds later the request is
+        delivered again, so a coroutine that swallows cancellation cannot
+        outlive its cancel request. Re-delivering on every poll iteration (as
+        this method used to do) interrupted the asynchronous cleanup a
+        cancelled rollout performs at its first ``await``, e.g. aborting its
+        in-flight inference requests on the serving engine.
+        """
+        now = time.monotonic()
+        with self._cancel_lock:
+            if not self._cancel_requests:
+                return
+            due = [
+                task_id
+                for task_id in self._cancel_requests
+                if self._cancel_delivered.get(task_id, 0.0) <= now
+            ]
+            deadline = now + self._cancel_grace_time
+            for task_id in due:
+                self._cancel_delivered[task_id] = deadline
+        for task_id in due:
+            tid = str(task_id)
+            task_obj = running_tasks.get(tid)
+            if task_obj is not None and not task_obj.task.done():
+                task_obj.task.cancel()
 
     def _drain_pending_inputs(
         self,
@@ -435,10 +501,24 @@ class AsyncTaskRunner(Generic[T]):
                     f"Task with this ID is already running."
                 )
 
-            coroutine: Coroutine[Any, Any, T] = cast(
-                Coroutine[Any, Any, T],
-                task_input.async_fn(*task_input.args, **task_input.kwargs),
-            )
+            with self._cancel_lock:
+                cancel_requested = task_input.task_id in self._cancel_requests
+                if cancel_requested:
+                    self._cancel_requests.discard(task_input.task_id)
+                    self._cancel_delivered.pop(task_input.task_id, None)
+
+            if cancel_requested:
+                # Task was cancelled while still queued: complete it immediately
+                # with a cancelled marker so the dispatcher can release its quota.
+                async def _cancelled_placeholder() -> T:
+                    raise asyncio.CancelledError()
+
+                coroutine: Coroutine[Any, Any, T] = _cancelled_placeholder()
+            else:
+                coroutine = cast(
+                    Coroutine[Any, Any, T],
+                    task_input.async_fn(*task_input.args, **task_input.kwargs),
+                )
             async_task = asyncio.create_task(coroutine, name=tid)
             running_tasks[tid] = _Task(
                 create_time=time.monotonic_ns(),
@@ -543,6 +623,9 @@ class AsyncTaskRunner(Generic[T]):
             # Remove from active set if queue is full
             with self._active_task_ids_lock:
                 self._active_task_ids.discard(task_id)
+                with self._cancel_lock:
+                    self._cancel_requests.discard(task_id)
+                    self._cancel_delivered.pop(task_id, None)
             raise TaskQueueFullError(
                 "Input queue full. Please increase max_queue_size or "
                 "wait for tasks to complete."
@@ -633,6 +716,33 @@ class AsyncTaskRunner(Generic[T]):
         completion.
         """
         self.paused.set()
+
+    def request_cancel(self, task_id: int) -> bool:
+        """Request cancellation of a queued or running task.
+
+        Thread-safe. Cancelled tasks complete with a ``None`` result so the
+        caller (dispatcher) can release staleness quota and active task ids.
+        A running task receives ``CancelledError`` once and is given
+        ``cancel_grace_time`` seconds to clean up before it is cancelled
+        again; repeating the request while the task is still cleaning up does
+        not interrupt that cleanup.
+
+        Returns
+        -------
+        bool
+            True if the task was active and the cancellation request was
+            recorded, False if the task id is unknown.
+        """
+        with self._active_task_ids_lock:
+            if task_id not in self._active_task_ids:
+                return False
+            # Record the request while still holding the active lock so task
+            # completion cannot discard it before we add it (which would leak
+            # the cancellation request in the set).
+            with self._cancel_lock:
+                self._cancel_requests.add(task_id)
+        self._signal_new_input()
+        return True
 
     def resume(self):
         """Resume submission of new tasks.

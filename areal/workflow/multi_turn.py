@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 
+import asyncio
 import uuid
 from collections.abc import Callable
 from typing import Any
@@ -82,7 +83,21 @@ class MultiTurnWorkflow(RolloutWorkflow):
                 gconfig=self.gconfig.new(n_samples=1),
                 tokenizer=self.tokenizer,
             )
-            resp = await engine.agenerate(req)
+            # RollPacker session fence: reject late requests after close and
+            # close the fence when this turn is cancelled mid-generation.
+            from areal.rollpacker.cancel import (
+                current_session_fence,
+                ensure_session_open,
+            )
+
+            ensure_session_open()
+            try:
+                resp = await engine.agenerate(req)
+            except asyncio.CancelledError:
+                fence = current_session_fence()
+                if fence is not None:
+                    fence.close()
+                raise
             # Only the final turn determines whether the trajectory itself was
             # truncated; a later turn supersedes an earlier length stop.
             is_truncated = resp.stop_reason == "length"

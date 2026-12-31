@@ -1311,6 +1311,25 @@ class RolloutControllerV2:
             raise_timeout=raise_timeout,
         )
 
+    def cancel_task(self, task_id: int) -> bool:
+        """Cancel a pending or running rollout task by id (RollPacker)."""
+        return self.workflow_executor.cancel_task(task_id)
+
+    def wait_quiesce(self, timeout: float = 30.0) -> bool:
+        """Wait until all cancelled rollout tasks have finished cleanup."""
+        return self.workflow_executor.wait_quiesce(timeout)
+
+    def wait_for_any_task(
+        self,
+        task_ids: list[int] | set[int],
+        timeout: float | None = None,
+        raise_timeout: bool = False,
+    ) -> tuple[int, dict[str, Any] | None] | None:
+        """Wait for the first completed task among ``task_ids``."""
+        return self.workflow_executor.wait_for_any_task(
+            task_ids, timeout=timeout, raise_timeout=raise_timeout
+        )
+
     def rollout_batch(
         self,
         data: list[dict[str, Any]] | None,

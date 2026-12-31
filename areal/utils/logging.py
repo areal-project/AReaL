@@ -60,6 +60,12 @@ LOGGER_COLORS_EXACT = {
     "BackendRouter": "white",
     "WorkflowExecutor": "white",
     "AgentCli": "white",
+    # RollPacker plugin - white (orchestration) / purple (RL scheduling)
+    "WorkerCancelTracker": "white",
+    "RollPackerSampler": "purple",
+    "RollPackerWorkflow": "purple",
+    "RollPackerStream": "purple",
+    "RollPackerFlowControl": "purple",
     # Stats/Perf - green
     "StatsLogger": "light_green",
     "StatsTracker": "light_green",
