@@ -8,7 +8,9 @@ from openai.types.responses.response_output_text import ResponseOutputText
 
 from tests.utils import get_model_path
 
+from areal.api import ModelResponse
 from areal.experimental.openai.cache import InteractionCache
+from areal.experimental.openai.finalization import finalize_interactions
 from areal.experimental.openai.types import InteractionWithTokenLogpReward
 from areal.utils.hf_utils import load_hf_tokenizer
 
@@ -344,6 +346,78 @@ def test_export_concat_wrong_template_type(mock_interaction):
         ValueError, match="Cannot export interactions in 'concat' style"
     ):
         cache.export_interactions(style="concat")
+
+
+def _make_completed(interaction_id: str, messages: list[dict], output: str):
+    return InteractionWithTokenLogpReward(
+        _interaction_id=interaction_id,
+        messages=messages,
+        output_message_list=[{"role": "assistant", "content": output}],
+        model_response=ModelResponse(
+            input_tokens=[1],
+            output_tokens=[2],
+            output_logprobs=[-0.25],
+            output_versions=[0],
+        ),
+    )
+
+
+@pytest.mark.parametrize("via_finalize", [False, True])
+def test_apply_reward_discount_skips_incomplete_between_completed(via_finalize):
+    cache = InteractionCache()
+    a = _make_completed("a", [{"role": "user", "content": "Start"}], "Started")
+    b = _make_completed(
+        "b",
+        a.messages + a.output_message_list + [{"role": "user", "content": "Go on"}],
+        "Done",
+    )
+    cache["a"] = a
+    cache["pending_no_output"] = InteractionWithTokenLogpReward(
+        messages=[{"role": "user", "content": "pending"}]
+    )
+    cache["pending_no_id"] = InteractionWithTokenLogpReward(
+        messages=[{"role": "user", "content": "no-id"}],
+        output_message_list=[{"role": "assistant", "content": "partial"}],
+    )
+    cache["b"] = b
+    cache.set_reward("b", 1.0)
+
+    if via_finalize:
+        exported = finalize_interactions(cache, style="individual", reward_discount=0.5)
+    else:
+        exported = cache.export_interactions(style="individual", reward_discount=0.5)
+
+    assert list(exported.keys()) == ["a", "b"]
+    assert exported["a"].reward == pytest.approx(0.5)
+    assert exported["b"].reward == pytest.approx(1.0)
+    assert cache["pending_no_output"].reward is None
+    assert cache["pending_no_id"].reward is None
+
+
+def test_apply_reward_discount_skips_trailing_and_only_incomplete(caplog):
+    cache = InteractionCache()
+    cache["a"] = _make_completed("a", [{"role": "user", "content": "Start"}], "Started")
+    cache["b"] = _make_completed("b", [{"role": "user", "content": "Next"}], "Done")
+    cache["trailing"] = InteractionWithTokenLogpReward(
+        messages=[{"role": "user", "content": "in-flight"}]
+    )
+    cache.set_reward("b", 1.0)
+
+    with caplog.at_level("WARNING"):
+        cache.apply_reward_discount(turn_discount=0.5)
+
+    assert cache["a"].reward == pytest.approx(0.5)
+    assert cache["b"].reward == pytest.approx(1.0)
+    assert cache["trailing"].reward is None
+    assert "most recent interaction does not have a reward set" not in caplog.text
+
+    only_incomplete = InteractionCache()
+    only_incomplete["pending"] = InteractionWithTokenLogpReward(
+        messages=[{"role": "user", "content": "pending"}]
+    )
+    only_incomplete.apply_reward_discount(turn_discount=0.5)
+    assert only_incomplete["pending"].reward is None
+    assert only_incomplete.reward_discount_applied is True
 
 
 if __name__ == "__main__":
