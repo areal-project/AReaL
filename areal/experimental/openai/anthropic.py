@@ -33,19 +33,62 @@ MessagePreprocessor = Callable[[list[dict[str, Any]]], list[dict[str, Any]]]
 _adapter = AnthropicAdapter()
 
 
+def _inline_base64_image_part(block: Any) -> dict[str, Any] | None:
+    """Return a cleaned image_url part when *block* carries inline base64 image data.
+
+    LiteLLM's Anthropic adapter also emits ``image_url`` parts for PDF
+    ``document`` blocks (``data:application/pdf;...``) and URL-source images
+    (``https://...``). Local multimodal processing only accepts inline base64
+    images, so those parts must keep being dropped. ``cache_control`` markers
+    (kept by LiteLLM for ``claude-*`` model names) are stripped so a moving
+    cache breakpoint cannot change the stored message between turns.
+    """
+    if not isinstance(block, dict) or block.get("type") != "image_url":
+        return None
+    image_url = block.get("image_url")
+    url = image_url.get("url") if isinstance(image_url, dict) else None
+    if not isinstance(url, str):
+        return None
+    media_type, semicolon, encoding = url.partition(";")
+    if (
+        not semicolon
+        or not media_type.startswith("data:image/")
+        or not encoding.startswith("base64,")
+    ):
+        return None
+    return {"type": "image_url", "image_url": {"url": url}}
+
+
 def _flatten_content_lists(messages: list[dict[str, Any]]) -> None:
-    """Flatten Anthropic text content blocks to strings in place."""
+    """Flatten Anthropic text content blocks to strings in place.
+
+    Messages whose content contains inline base64 ``image_url`` parts keep the
+    OpenAI multimodal list form so the images reach the processor; pure-text
+    content is still joined into a single string.
+    """
     for message in messages:
         content = message.get("content")
         if not isinstance(content, list):
             continue
         text_parts: list[str] = []
+        flattened_parts: list[dict[str, Any]] = []
+        has_image = False
         for block in content:
-            if isinstance(block, dict) and block.get("type") == "text":
-                text_parts.append(str(block.get("text", "")))
+            image_part = _inline_base64_image_part(block)
+            if image_part is not None:
+                has_image = True
+                flattened_parts.append(image_part)
+            elif isinstance(block, dict) and block.get("type") == "text":
+                text = str(block.get("text", ""))
+                text_parts.append(text)
+                flattened_parts.append({"type": "text", "text": text})
             elif isinstance(block, str):
                 text_parts.append(block)
-        message["content"] = "\n".join(text_parts)
+                flattened_parts.append({"type": "text", "text": block})
+        if has_image:
+            message["content"] = flattened_parts
+        else:
+            message["content"] = "\n".join(text_parts)
 
 
 def translate_anthropic_request(

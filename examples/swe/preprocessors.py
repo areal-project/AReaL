@@ -31,6 +31,25 @@ class StripAnthropicBillingHeader:
         return messages
 
 
+def _rewrite_text_content(msg: dict, pattern: re.Pattern[str], marker: str) -> None:
+    """Apply *pattern* in place to string content and text parts of list content.
+
+    Messages translated from Anthropic keep the OpenAI multimodal list form
+    when they contain images; reminders inside their text parts must be
+    rewritten too, otherwise volatile text breaks prefix-based parent linking.
+    """
+    content = msg.get("content")
+    if isinstance(content, str):
+        if marker in content:
+            msg["content"] = pattern.sub("", content)
+    elif isinstance(content, list):
+        for part in content:
+            if isinstance(part, dict) and part.get("type") == "text":
+                text = part.get("text")
+                if isinstance(text, str) and marker in text:
+                    part["text"] = pattern.sub("", text)
+
+
 class NormalizeSystemReminder:
     """Remove volatile ``currentDate`` lines from system reminders."""
 
@@ -40,9 +59,7 @@ class NormalizeSystemReminder:
 
     def __call__(self, messages: list[dict]) -> list[dict]:
         for msg in messages:
-            content = msg.get("content")
-            if isinstance(content, str) and "currentDate" in content:
-                msg["content"] = self._PATTERN.sub("", content)
+            _rewrite_text_content(msg, self._PATTERN, "currentDate")
         return messages
 
 
@@ -53,9 +70,7 @@ class StripAllSystemReminders:
 
     def __call__(self, messages: list[dict]) -> list[dict]:
         for msg in messages:
-            content = msg.get("content")
-            if isinstance(content, str) and "<system-reminder>" in content:
-                msg["content"] = self._PATTERN.sub("", content)
+            _rewrite_text_content(msg, self._PATTERN, "<system-reminder>")
         return messages
 
 
