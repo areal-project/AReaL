@@ -139,8 +139,9 @@ async def aresolve_image(
 ) -> str | None:
     """Return the v2 image name or id that ``daytona.create`` accepts.
 
-    - ``snapshot``: a registered v2 image name or ``img_`` id (v0 snapshots are
-      available as v2 images), used as is.
+    - ``snapshot``: the name or ``img_`` id of an image registered on v2 (pulled,
+      built or captured there), used as is. Snapshots copied from v0 could not be
+      started yet.
     - ``image`` string: a registry reference (e.g. ``python:3.12``), imported once
       per process with ``images.pull``.
     - ``image`` builder: a ``daytona.v2.ImageBuilder``, built once per process with

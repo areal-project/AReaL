@@ -34,9 +34,10 @@ uv run python examples/sandbox_daytona/reward_example.py
 - Without `image` or `snapshot`, sandboxes boot the Daytona platform default image
   (Debian, Python 3.12, no matplotlib). Pass a registry reference
   (`image="python:3.12"`), a `daytona.v2.ImageBuilder` (for example
-  `ImageBuilder.debian_slim("3.12").pip_install("matplotlib")`), or the name of a
-  registered Daytona image (`snapshot=...`; Daytona v0 snapshots are available as v2
-  images).
+  `ImageBuilder.debian_slim("3.12").pip_install("matplotlib")`), or the name or id of an
+  image that you pulled, built or captured on Daytona v2 (`snapshot=...`).
+- Daytona copies v0 snapshots to v2 as images, but as of December 2026 they could not be
+  started there yet. Pull or build the image on v2 instead.
 - The code interpreter works out of the box, including with `network_block_all=True` on
   stock images such as `python:3.12-slim`, `python:3.12`, and `python:3.12-alpine`.
 - `resources` takes `daytona.v2.Resources`: `cpu` in cores (1 core = 2 vCPUs),

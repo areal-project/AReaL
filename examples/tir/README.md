@@ -233,9 +233,10 @@ Notes:
   an error, and the next call tries again with a new sandbox.
 - The stock `ToolRegistry` uses Daytona's default sandbox settings (the platform default
   image). The code interpreter works out of the box, including with
-  `network_block_all=True`. If you want to pin a registered image (`snapshot=`), a
-  registry image or a `daytona.v2.ImageBuilder` (`image=`), update the `daytona_python`
-  factory in `examples/tir/tool_manager.py`.
+  `network_block_all=True`. If you want to pin an image registered on Daytona v2
+  (`snapshot=`), a registry image or a `daytona.v2.ImageBuilder` (`image=`), update the
+  `daytona_python` factory in `examples/tir/tool_manager.py`. Snapshots copied from
+  Daytona v0 could not be started on v2 yet, so pull or build the image there instead.
 
 ## Data engineering recipe
 

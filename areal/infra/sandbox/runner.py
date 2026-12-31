@@ -63,8 +63,9 @@ class DaytonaRunner:
     no state leaks between calls.
 
     Args:
-        snapshot: Name or ``img_`` id of a registered Daytona image. Daytona v0
-            snapshots are available as v2 images.
+        snapshot: Name or ``img_`` id of an image registered on Daytona v2 (pulled,
+            built or captured there). Snapshots copied from v0 could not be started
+            yet; pull or build the image on v2 instead.
         image: Registry reference (e.g. ``"python:3.12"``) or a
             ``daytona.v2.ImageBuilder``. Imported or built once per process.
         resources: ``daytona.v2.Resources``; ``cpu`` is in cores (1 core = 2 vCPUs),
