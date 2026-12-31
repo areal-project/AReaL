@@ -90,7 +90,6 @@ def get_clevr_count_70k_sft_dataset(
 
             return example
 
-        num_proc = max(1, min(os.cpu_count(), 16))
         dataset = dataset.map(
             lambda example: process_example(example),
             num_proc=num_proc,

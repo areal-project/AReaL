@@ -159,3 +159,38 @@ def test_geometry3k_convert_image_keeps_wide_diagram_edges():
     assert left[0] > 200 and left[2] < 80
     assert right[2] > 200 and right[0] < 80
     assert image.size == (1080, 400)
+
+
+def test_clevr_sft_without_distributed_maps_in_process(monkeypatch):
+    """Without torch.distributed, CLEVR SFT preprocessing stays single-process."""
+    dataset = Dataset.from_list(
+        [
+            {
+                "images": [Image.new("RGB", (4, 4))],
+                "problem": "<image>question",
+                "answer": "answer",
+            }
+        ]
+    )
+    map_num_procs = []
+    real_map = Dataset.map
+
+    def recording_map(self, *args, **kwargs):
+        map_num_procs.append(kwargs.get("num_proc"))
+        return real_map(self, *args, **kwargs)
+
+    monkeypatch.setattr(Dataset, "map", recording_map)
+    monkeypatch.setattr(clevr_count_70k, "load_dataset", lambda **kwargs: dataset)
+    monkeypatch.setattr(
+        clevr_count_70k, "convert_image", lambda image, *args, **kwargs: image
+    )
+    monkeypatch.setattr(clevr_count_70k.dist, "is_initialized", lambda: False)
+    monkeypatch.setattr(clevr_count_70k.os, "cpu_count", lambda: 8)
+
+    clevr_count_70k.get_clevr_count_70k_sft_dataset(
+        path="unused",
+        split="train",
+        processor=_FakeProcessor(add_bos_by_default=False),
+    )
+
+    assert map_num_procs == [None, None]
