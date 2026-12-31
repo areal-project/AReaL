@@ -21,17 +21,22 @@ def get_state_dict_from_repo_id_or_path(repo_id_or_path: str) -> dict:
 
     state_dict = {}
 
-    # Step 1: Identify if the input is a Hugging Face repo ID or local path
-    try:
-        from huggingface_hub.utils import HFValidationError, validate_repo_id
-
-        try:
-            validate_repo_id(repo_id_or_path)
-            is_hf_repo = True
-        except HFValidationError:
-            is_hf_repo = False
-    except ImportError:
+    # Step 1: Identify if the input is a Hugging Face repo ID or local path.
+    # An existing path wins: relative paths such as "ckpt" or "outputs/ckpt"
+    # are also syntactically valid repo IDs.
+    if os.path.exists(repo_id_or_path):
         is_hf_repo = False
+    else:
+        try:
+            from huggingface_hub.utils import HFValidationError, validate_repo_id
+
+            try:
+                validate_repo_id(repo_id_or_path)
+                is_hf_repo = True
+            except HFValidationError:
+                is_hf_repo = False
+        except ImportError:
+            is_hf_repo = False
 
     if is_hf_repo:
         from huggingface_hub import snapshot_download
