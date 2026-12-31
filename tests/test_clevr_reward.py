@@ -30,6 +30,11 @@ def test_clevr_non_string_answer_scored_correctly():
         ("The answer is 3.", "3", 0.0),
         ("[four]", "four", 0.0),
         ("[2.5]", "2.5", 1.0),
+        ("[3.0]", "3", 1.0),
+        ("[3.]", "3", 1.0),
+        ("[03]", "3", 1.0),
+        ("[2.50]", "2.5", 1.0),
+        ("[3.5]", "3", 0.0),
     ],
 )
 def test_clevr_scores_final_bracketed_answer(completion, answer, expected):
