@@ -321,6 +321,14 @@ class PPOTrainer:
                 "(agent.mode='online')."
             )
 
+        # Propagate R3 router replay to actor config before creating/initializing
+        # the actor engine so router replay controllers are attached during init.
+        if config.rollout.return_routed_experts:
+            if self.actor_alloc.backend == "megatron":
+                config.actor.megatron.enable_router_replay = True
+            elif self.actor_alloc.backend == "archon":
+                config.actor.archon.enable_router_replay = True
+
         # Create models: actor, critic, ref — each with its own allocation.
         self.actor = self._create_train_engine(config.actor, self.actor_alloc)
         self.critic = None
@@ -1806,7 +1814,10 @@ class PPOTrainer:
         if rollout_backend == "sglang":
             if self.config.rollout.return_routed_experts:
                 self.config.sglang.enable_return_routed_experts = True
-                self.config.actor.megatron.enable_router_replay = True
+                if self.actor_alloc.backend == "megatron":
+                    self.config.actor.megatron.enable_router_replay = True
+                elif self.actor_alloc.backend == "archon":
+                    self.config.actor.archon.enable_router_replay = True
             if lora_path is not None and self.config.actor.use_lora:
                 self.config.sglang.lora_paths = [
                     f"{self.config.gconfig.lora_name}-v0={lora_path}"
@@ -2300,10 +2311,13 @@ class PPOTrainer:
                 "return_routed_experts is only supported with SGLang backend. "
                 "Please disable return_routed_experts or switch to SGLang backend."
             )
-        if self.config.rollout.return_routed_experts and actor_backend != "megatron":
+        if self.config.rollout.return_routed_experts and actor_backend not in (
+            "megatron",
+            "archon",
+        ):
             raise ValueError(
-                "return_routed_experts requires actor.backend='megatron' because "
-                "R3 training replay is only supported by Megatron actors."
+                "return_routed_experts requires actor.backend in ('megatron', 'archon') "
+                "because R3 training replay is only supported by Megatron and Archon actors."
             )
         if (
             actor_backend == "megatron"
