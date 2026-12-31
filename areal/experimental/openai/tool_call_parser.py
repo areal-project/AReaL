@@ -82,8 +82,10 @@ _QWEN3_CODER_PROTOCOL_MARKER_RE = re.compile(
 )
 
 _SGLANG_TO_VLLM_TOOL_PARSER: dict[str, str] = {
-    "qwen": "qwen3_xml",
-    "qwen25": "qwen3_xml",
+    # Qwen2.5 and Qwen3 emit JSON tool calls, which SGLang parses under these
+    # names. vLLM's "qwen3_xml" only accepts <function=...> and drops them.
+    "qwen": "hermes",
+    "qwen25": "hermes",
     "qwen3": "qwen3_xml",
     "qwen3_xml": "qwen3_xml",
     "qwen3_coder": "qwen3_coder",
@@ -617,16 +619,14 @@ def _process_tool_calls_vllm(
                 reasoning_parser
             )
             reasoning_parser_inst = reasoning_parser_cls(tokenizer)
-            if hasattr(reasoning_parser_inst, "start_token") and hasattr(
-                reasoning_parser_inst, "end_token"
-            ):
-                reasoning_text, content_text = _detect_think_and_return_ori_think(
-                    text,
-                    reasoning_parser_inst.start_token,
-                    reasoning_parser_inst.end_token,
-                )
-            else:
-                reasoning_text, content_text = "", text
+            # Some vLLM parsers, "qwen3" among them, do not expose these tokens.
+            # Without the fallback, calls written inside <think> would be
+            # returned as real tool calls.
+            reasoning_text, content_text = _detect_think_and_return_ori_think(
+                text,
+                getattr(reasoning_parser_inst, "start_token", None) or "<think>",
+                getattr(reasoning_parser_inst, "end_token", None) or "</think>",
+            )
         except Exception as e:
             logger.warning(
                 "Failed to initialize vLLM reasoning parser '%s': %s. "

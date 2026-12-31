@@ -136,15 +136,17 @@ def _assert_tool_calls(tool_calls, new_text: str, new_finish_reason: str) -> Non
     )
 
 
-def _run_process_tool_calls(text: str):
+def _run_process_tool_calls(
+    text: str, tool_call_parser: str = "qwen25", tokenizer=None
+):
     return parser_module.process_tool_calls(
         text=text,
         tools=TOOLS,
-        tool_call_parser="qwen25",
+        tool_call_parser=tool_call_parser,
         reasoning_parser="qwen3",
         finish_reason="tool_calls",
         use_responses=False,
-        tokenizer=object(),
+        tokenizer=object() if tokenizer is None else tokenizer,
     )
 
 
@@ -615,6 +617,34 @@ def test_process_tool_calls_qwen25_chat_completions_with_tool_call_in_thinking_v
 
     _assert_tool_calls(tool_calls, new_text, new_finish_reason)
     assert "<tool_call>" in new_text
+
+
+@pytest.mark.vllm
+@pytest.mark.parametrize("tool_call_parser", ["qwen", "qwen25", "hermes"])
+@pytest.mark.parametrize(
+    "text",
+    [TEXT, TEXT_WITH_TOOL_CALL_IN_THINKING],
+    ids=["calls_after_thinking", "extra_call_in_thinking"],
+)
+def test_process_tool_calls_json_with_real_vllm_parsers(
+    monkeypatch: pytest.MonkeyPatch, text: str, tool_call_parser: str
+):
+    """Use vLLM's own parsers: fakes hide a wrong name mapping or token lookup."""
+    pytest.importorskip("vllm.tool_parsers")
+    monkeypatch.setattr(
+        parser_module, "_process_tool_calls_sglang", _raise_module_not_found
+    )
+    vocab = {"<think>": 0, "</think>": 1, "<tool_call>": 2, "</tool_call>": 3}
+    tokenizer = SimpleNamespace(get_vocab=lambda: vocab)
+
+    tool_calls, new_text, new_finish_reason = _run_process_tool_calls(
+        text, tool_call_parser=tool_call_parser, tokenizer=tokenizer
+    )
+
+    _assert_tool_calls(tool_calls, new_text, new_finish_reason)
+    thinking = text[: text.index("</think>") + len("</think>")]
+    assert new_text.startswith(thinking)
+    assert "<tool_call>" not in new_text[len(thinking) :]
 
 
 @pytest.mark.parametrize("use_responses", [False, True])
