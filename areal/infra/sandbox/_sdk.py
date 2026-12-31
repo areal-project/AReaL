@@ -18,7 +18,13 @@ from typing import TYPE_CHECKING, Any
 from areal.utils import logging
 
 if TYPE_CHECKING:
-    from daytona.v2 import ImageBuilder, InterpreterError, InterpreterResult, Resources
+    from daytona.v2 import (
+        AsyncSandbox,
+        ImageBuilder,
+        InterpreterError,
+        InterpreterResult,
+        Resources,
+    )
 
 logger = logging.getLogger("DaytonaSandbox")
 
@@ -151,7 +157,8 @@ async def aresolve_image(
     if isinstance(image, str) and image.startswith("img_"):
         return image
 
-    key = _cache_key(image, region)
+    # Hashes the builder's local files, which can take a while.
+    key = await asyncio.to_thread(_cache_key, image, region)
     cached = _IMAGE_IDS.get(key)
     if cached is not None:
         return cached
@@ -199,7 +206,7 @@ async def acreate_sandbox(
     persistent: bool,
     region: str | None,
     create_timeout: float,
-):
+) -> AsyncSandbox:
     """Create a v2 sandbox and wait until it is started.
 
     Without free capacity Daytona queues the create. ``create_timeout`` bounds the

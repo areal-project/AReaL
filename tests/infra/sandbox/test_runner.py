@@ -8,6 +8,7 @@ import asyncio
 import contextlib
 import importlib.util
 import os
+import threading
 import time
 from types import SimpleNamespace
 
@@ -285,6 +286,32 @@ def test_runner_rebuilds_image_when_requirements_files_differ(fake_daytona, tmp_
         runner.run("pass")
 
     assert len(fake_daytona.images.builds) == 2
+
+
+@requires_daytona_sdk
+@pytest.mark.asyncio
+async def test_aresolve_image_hashes_local_files_off_event_loop(
+    fake_daytona, monkeypatch, tmp_path
+):
+    from daytona.v2 import ImageBuilder
+
+    source = tmp_path / "data.txt"
+    source.write_text("one\n")
+    builder = ImageBuilder.from_registry("python:3.12").add_local_file(
+        source, "/app/data.txt"
+    )
+    hash_local_source = sdk_module._hash_local_source
+    threads = []
+
+    def record_thread(path, kind):
+        threads.append(threading.current_thread())
+        return hash_local_source(path, kind)
+
+    monkeypatch.setattr(sdk_module, "_hash_local_source", record_thread)
+    await sdk_module.aresolve_image(fake_daytona, image=builder, snapshot=None)
+
+    assert threads
+    assert threading.current_thread() not in threads
 
 
 @requires_daytona_sdk
