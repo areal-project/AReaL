@@ -83,10 +83,12 @@ from areal.engine.core.model import (
     disable_dropout_in_model,
     is_gemma3_model,
     is_qwen3_5_model,
+    is_qwen3_5_vl_model,
     is_qwen3_moe_model,
     is_qwen3_vl_model,
     is_qwen_vl_model,
     is_valid_vision_model,
+    uses_qwen_vl_mrope,
 )
 from areal.engine.fsdp_utils import (
     fsdp2_load_full_state_dict,
@@ -1296,7 +1298,7 @@ class FSDPEngine(TrainEngine):
                 )
                 if self.config.disable_dropout:
                     disable_dropout_in_model(model)
-            if is_qwen_vl_model(self.model_config.model_type):
+            if uses_qwen_vl_mrope(self.model_config.model_type):
                 self._isolate_vision_tower_from_text_packing_kwargs(model)
         else:
             self.tokenizer = load_hf_tokenizer(self.config.path)
@@ -2157,7 +2159,7 @@ class FSDPEngine(TrainEngine):
             )
             return mb_list
 
-        if is_qwen_vl_model(self.model_config.model_type):
+        if uses_qwen_vl_mrope(self.model_config.model_type):
             attn_mask = input_["attention_mask"]
             input_ids = input_["input_ids"]
             # NOTE: Qwen-VL get_rope_index performs indexed assignment where
@@ -2201,6 +2203,16 @@ class FSDPEngine(TrainEngine):
                 past_key_values=None,
                 **mrope_kwargs,
             )
+            if is_qwen3_5_vl_model(self.model_config.model_type):
+                # Qwen3.5 takes per-sample 1-D text positions as an extra leading
+                # row. Without it, HF cannot recover packed-sequence boundaries
+                # from mRoPE ids, and the sdpa causal mask spans all samples.
+                text_position_ids = amend_position_ids(dict(attention_mask=attn_mask))[
+                    "position_ids"
+                ]
+                position_ids = torch.cat(
+                    [text_position_ids.unsqueeze(0).to(position_ids), position_ids]
+                )
             position_ids = torch.einsum("ijk->jki", position_ids)
             input_["position_ids"] = position_ids
         else:
@@ -2223,7 +2235,7 @@ class FSDPEngine(TrainEngine):
             f"padded to: {mb_list.padded_to_lengths}, padding lengths: {mb_list.padding_lengths}"
         )
         mb_list = unsqueeze_mb_list(mb_list)
-        if is_qwen_vl_model(self.model_config.model_type):
+        if uses_qwen_vl_mrope(self.model_config.model_type):
             assert mb_list.padded_mbs is not None
             for mb in mb_list.padded_mbs:
                 mb["position_ids"] = torch.einsum("ijk->kij", mb["position_ids"])
