@@ -81,6 +81,7 @@ from areal.utils.functional.loss_aggregation import (
     LossAggregationMode,
     TokenMean,
 )
+from areal.utils.memory import report_peak_memory
 from areal.utils.perf_tracer import trace_perf
 from areal.utils.score_centering import resolve_score_centering_rejection
 from areal.utils.stats_tracker import ReduceType
@@ -281,8 +282,14 @@ class PPOActor:
 
     @trace_perf("ppo_actor.compute_logp", category="compute")
     @torch.no_grad()
-    def compute_logp(self, data: list[dict[str, Any]]) -> list[torch.Tensor] | None:
-        return batched_call(self._compute_logp, data)
+    def compute_logp(
+        self,
+        data: list[dict[str, Any]],
+        *,
+        peak_memory_phase: str = "compute logp",
+    ) -> list[torch.Tensor] | None:
+        with report_peak_memory(peak_memory_phase):
+            return batched_call(self._compute_logp, data)
 
     def _engine_r3_enabled(self) -> bool:
         return bool(getattr(self.engine, "_r3_enabled", False))
@@ -497,10 +504,14 @@ class PPOActor:
         data: list[dict[str, Any]],
         *,
         max_head_offpolicyness: int | None = None,
+        peak_memory_phase: str = "actor ppo update",
     ) -> None:
-        batched, meta = concat_batch(data)
-        self._ppo_update(batched, meta, max_head_offpolicyness=max_head_offpolicyness)
-        log_arena_stream_training_counts(meta, batched["loss_mask"])
+        with report_peak_memory(peak_memory_phase):
+            batched, meta = concat_batch(data)
+            self._ppo_update(
+                batched, meta, max_head_offpolicyness=max_head_offpolicyness
+            )
+            log_arena_stream_training_counts(meta, batched["loss_mask"])
 
     def _ppo_update(
         self,
