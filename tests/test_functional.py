@@ -26,6 +26,46 @@ def test_ppo_token_ratio_masks_overflow_before_backward():
     torch.testing.assert_close(stats["importance_weight"], torch.tensor([[1.0, 0.0]]))
 
 
+def test_ppo_actor_loss_fn_without_rejection_sampling_drops_behavior_weight():
+    """With the default None, old_logprobs affects neither loss nor gradient."""
+    proximal = torch.log(
+        torch.tensor([[0.30, 0.25, 0.30, 0.20, 0.30, 0.20]], dtype=torch.float64)
+    )
+    behavior = torch.log(
+        torch.tensor([[0.50, 0.20, 0.10, 0.40, 0.30, 0.05]], dtype=torch.float64)
+    )
+    advantages = torch.tensor([[1.0, -1.0, 1.0, 0.5, -0.5, 1.0]], dtype=torch.float64)
+    n = advantages.numel()
+    loss_mask = torch.ones_like(advantages, dtype=torch.bool)
+    logprobs = proximal.clone().requires_grad_(True)
+
+    # The current-to-proximal ratio is one for both behavior policies.
+    for old_logprobs in (behavior, behavior.flip(-1)):
+        loss, stat = ppo_actor_loss_fn(
+            logprobs, proximal, old_logprobs, advantages, 0.2, loss_mask
+        )
+        (grad,) = torch.autograd.grad(loss, logprobs)
+        torch.testing.assert_close(loss, -advantages.mean(), rtol=0, atol=0)
+        torch.testing.assert_close(grad, -advantages / n, rtol=0, atol=0)
+        assert "behave_imp_weight" not in stat
+
+    # A wide clamp leaves all tokens intact but still applies pi_proximal/pi_behave.
+    loss, stat = ppo_actor_loss_fn(
+        logprobs,
+        proximal,
+        behavior,
+        advantages,
+        0.2,
+        loss_mask,
+        rejection_sampling=RejectionSamplingConfig(action="clamp", upper=1e9),
+    )
+    (grad,) = torch.autograd.grad(loss, logprobs)
+    weighted = advantages * (proximal - behavior).exp()
+    assert stat["filtered_fraction"] == 0.0
+    torch.testing.assert_close(loss, -weighted.mean(), rtol=1e-6, atol=0)
+    torch.testing.assert_close(grad, -weighted / n, rtol=1e-6, atol=0)
+
+
 class TestPPOActorLossFnSequenceLevel:
     """Test cases for ppo_actor_loss_fn with importance_sampling_level='sequence'."""
 
