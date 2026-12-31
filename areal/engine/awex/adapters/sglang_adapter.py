@@ -8,6 +8,8 @@ import gc
 import math
 import os
 import time
+from functools import cached_property
+from types import SimpleNamespace
 from typing import Any
 
 import httpx
@@ -78,11 +80,14 @@ logger = logging.getLogger("AwexSGLangAdapter")
 class _DeviceBoundWeightsReader(NCCLWorkerWeightsReader):
     """Bind colocate communication to the model's logical CUDA device."""
 
-    def __init__(self, *args, model: torch.nn.Module, **kwargs):
+    def __init__(
+        self, *args, model: torch.nn.Module, mixed_dtype_experts: bool = False, **kwargs
+    ):
         device = next(model.parameters()).device
         if device.type != "cuda" or device.index is None:
             raise RuntimeError("AWEX reader requires model weights resumed on CUDA")
         self._model_device = device
+        self._mixed_dtype_experts = mixed_dtype_experts
         super().__init__(*args, model=model, **kwargs)
 
     def create_colocate_transport(self):
@@ -90,9 +95,14 @@ class _DeviceBoundWeightsReader(NCCLWorkerWeightsReader):
             BoundedMemoryNcclColocateStreamBatchTransport,
         )
 
-        return BoundedMemoryNcclColocateStreamBatchTransport(
-            self.transfer_rank, self.infer_world_size
-        )
+        transport_class = BoundedMemoryNcclColocateStreamBatchTransport
+        if self._mixed_dtype_experts:
+            from areal.engine.awex.transport.expert_bytes import (
+                MixedDtypeExpertTransport,
+            )
+
+            transport_class = MixedDtypeExpertTransport
+        return transport_class(self.transfer_rank, self.infer_world_size)
 
     def _set_device(self) -> None:
         torch.cuda.set_device(self._model_device)
@@ -360,6 +370,24 @@ class AwexSGLangAdapter(AwexInferenceAdapter):
     def _get_model_arch_name(self) -> str:
         return type(self._get_model()).__name__
 
+    @property
+    def _uses_ling_layout(self) -> bool:
+        from areal.models.ling32 import ARCH
+
+        # The packed receiver wraps the original model and has a different class.
+        return self._get_model_arch_name() == ARCH
+
+    @cached_property
+    def _awex_server_args(self):
+        args = self._scheduler.server_args
+        if not hasattr(args, "enable_dp_attention") and callable(
+            getattr(args, "resolved_dict", None)
+        ):
+            # The native Ling runtime publishes legacy parallelism fields in
+            # resolved_dict(). Its immutable input record omits those fields.
+            return SimpleNamespace(**args.resolved_dict())
+        return args
+
     def _get_model_context(self) -> dict[str, Any]:
         server_args = self._scheduler.server_args
         tp_size = int(getattr(server_args, "tp_size", 1))
@@ -418,7 +446,7 @@ class AwexSGLangAdapter(AwexInferenceAdapter):
 
         return {
             "scheduler": self._scheduler,
-            "infer_engine_config": server_args,
+            "infer_engine_config": self._awex_server_args,
             "tp_rank": tp_rank,
             "tp_size": tp_size,
             "pp_rank": pp_rank,
@@ -572,7 +600,7 @@ class AwexSGLangAdapter(AwexInferenceAdapter):
             architectures = getattr(self._get_model().config, "architectures", None)
             if architectures:
                 model_name = architectures[0]
-        infer_engine_config = self._scheduler.server_args
+        infer_engine_config = self._awex_server_args
         return get_sglang_sharding_strategy(model_name, infer_engine_config, rank_info)
 
     def _get_weight_converter(self, rank_info: RankInfo):
@@ -582,7 +610,7 @@ class AwexSGLangAdapter(AwexInferenceAdapter):
                 self._get_model_arch_name(),
                 self._get_model().config,
                 rank_info,
-                self._scheduler.server_args,
+                self._awex_server_args,
             )
         return self._weight_converter
 
@@ -653,7 +681,7 @@ class AwexSGLangAdapter(AwexInferenceAdapter):
             }
         return InferParamMetaResolver._get_model_param_info(
             "sglang",
-            self._scheduler.server_args,
+            self._awex_server_args,
             convert_params=True,
             engine_rank=self._legacy_engine_rank or 0,
             model=self._get_model(),
@@ -662,6 +690,14 @@ class AwexSGLangAdapter(AwexInferenceAdapter):
 
     def _build_legacy_instance_params_meta(self):
         local_raw = self._compute_legacy_local_raw_meta()
+        if self._uses_ling_layout:
+            from areal.engine.awex.ling32 import validate_rollout_precision
+
+            validate_rollout_precision(
+                local_raw["params_meta"],
+                self._scheduler.server_args.model_path,
+                fp8_end=getattr(self._get_model(), "ling_fp8_end", None),
+            )
         instance_world = self._legacy_instance_world_size or 1
         if instance_world > 1:
             client = self._legacy_meta_server_client
@@ -682,7 +718,7 @@ class AwexSGLangAdapter(AwexInferenceAdapter):
         resolver = _SingleInstanceMetaResolver(
             self._get_model().config,
             "sglang",
-            self._scheduler.server_args,
+            self._awex_server_args,
             raw_meta_list,
         )
         return resolver.get_parameters_meta()
@@ -1207,6 +1243,13 @@ class AwexSGLangAdapter(AwexInferenceAdapter):
         self._legacy_meta_server_client = MetaServerClient(host, int(port))
         if type(self._get_model()).__name__ == "Qwen4ExpForConditionalGeneration":
             self._bind_qwen4_frozen_contract(timeout_s)
+        if self._uses_ling_layout:
+            from areal.engine.awex import ling32
+
+            ling32.register()
+            self._qwen35_fp8_receiver = ling32.packed_fp8_receiver(self._get_model())
+            if self._qwen35_fp8_receiver is not None and self._dte_config.enabled:
+                raise ValueError("Ling packed FP8 requires full AWEX weight transfer")
         self._get_legacy_weight_metadata()
 
         model_runner = self._scheduler.tp_worker.model_runner
@@ -1222,6 +1265,10 @@ class AwexSGLangAdapter(AwexInferenceAdapter):
         if self._qwen4_frozen_contract is not None:
             infer_conf["qwen4_exp_frozen_contract"] = (
                 self._qwen4_frozen_contract.to_dict()
+            )
+        if self._uses_ling_layout:
+            infer_conf["ling_fp8_end"] = getattr(
+                self._get_model(), "ling_fp8_end", None
             )
         self._legacy_infer_conf = infer_conf
         if transfer_rank == 0:
@@ -1250,9 +1297,14 @@ class AwexSGLangAdapter(AwexInferenceAdapter):
         training_params_meta = self._legacy_meta_server_client.get_object(
             "training_params_meta", timeout=10000.0
         )
+        if self._uses_ling_layout:
+            from areal.engine.awex.ling32 import validate_metadata
+
+            validate_metadata(training_params_meta, self._legacy_infer_params_meta)
         reader = _DeviceBoundWeightsReader(
             engine_name="sglang",
             model=self._qwen35_fp8_receiver or self._get_model(),
+            mixed_dtype_experts=self._uses_ling_layout,
             model_context=self._get_model_context(),
             infer_conf=self._legacy_infer_conf,
             engine_rank=self._legacy_engine_rank,
@@ -1304,13 +1356,18 @@ class AwexSGLangAdapter(AwexInferenceAdapter):
             return
         self._qwen35_fp8_receiver.finish_update()
         logger.info(
-            "Qwen3.5 FP8 runtime ready: version=%d backend=%s",
+            "Packed FP8 runtime ready: version=%d backend=%s",
             version,
             self._scheduler.server_args.fp8_gemm_runner_backend,
         )
 
     def _rebuild_derived_weights(self) -> None:
         model = self._get_model()
+        if self._uses_ling_layout:
+            from areal.engine.awex.ling32 import rebuild_mla_weights
+
+            rebuild_mla_weights(model.model)
+            torch.cuda.synchronize()
         reshuffled = _reapply_aiter_moe_layout(model)
         if reshuffled:
             logger.info(

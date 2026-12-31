@@ -33,9 +33,11 @@ def _mock_sglang_embedding_cache(monkeypatch, version, cache):
 
     cache_module = (
         "sglang.srt.managers.mm_schedule"
-        if plugin_module.pkg_version.compare_versions(version, "0.5.20") >= 0
+        if version == "0.5.19.dev125+g119b5ffe4"
+        or plugin_module.pkg_version.compare_versions(version, "0.5.20") >= 0
         else "sglang.srt.managers.mm_utils"
     )
+    monkeypatch.setattr(plugin_module, "find_spec", lambda _: None)
     monkeypatch.setattr(plugin_module.pkg_version, "get_version", lambda name: version)
     monkeypatch.setitem(
         sys.modules, cache_module, SimpleNamespace(embedding_cache=cache)
@@ -370,7 +372,9 @@ def test_unsuccessful_flush_preserves_image_embeddings(
     assert embeddings == before
 
 
-@pytest.mark.parametrize("sglang_version", ["0.5.10.post1", "0.5.20", "0.5.21"])
+@pytest.mark.parametrize(
+    "sglang_version", ["0.5.10.post1", "0.5.19.dev125+g119b5ffe4", "0.5.20", "0.5.21"]
+)
 def test_successful_flush_accepts_uninitialized_image_cache(
     monkeypatch, sglang_version
 ):
@@ -474,6 +478,8 @@ def test_awex_weight_update_runs_without_grad_tracking():
         update_weights=lambda step_id: grad_modes.append(torch.is_grad_enabled())
     )
     instance = object.__new__(AwexSGLangAdapter)
+    instance._legacy_engine_rank = 0
+    instance._legacy_local_gpu_id = 0
     instance._initialized = True
     instance._qwen4_frozen_contract = None
     instance._qwen35_fp8_receiver = None
@@ -510,6 +516,8 @@ def test_awex_update_refreshes_gemma_buffer_in_place(monkeypatch, has_post_load,
     address = buffer.data_ptr()
     unrelated_weight = model[1].weight.detach().clone()
     instance = object.__new__(adapter.AwexSGLangAdapter)
+    instance._legacy_engine_rank = 0
+    instance._legacy_local_gpu_id = 0
     instance._initialized = True
     instance._qwen4_frozen_contract = None
     instance._qwen35_fp8_receiver = None
@@ -686,6 +694,7 @@ def test_awex_rejects_megatron_without_ddp_flat_buffers():
 def test_supported_sglang_builds_are_accepted(monkeypatch, installed):
     import areal.engine.awex.plugins.sglang_plugin as plugin
 
+    monkeypatch.setattr(plugin, "find_spec", lambda _: None)
     monkeypatch.setattr(plugin.pkg_version, "get_version", lambda name: installed)
     plugin.assert_supported_sglang_version()
 
@@ -693,9 +702,33 @@ def test_supported_sglang_builds_are_accepted(monkeypatch, installed):
 def test_unverified_sglang_build_is_rejected(monkeypatch):
     import areal.engine.awex.plugins.sglang_plugin as plugin
 
+    monkeypatch.setattr(plugin, "find_spec", lambda _: None)
     monkeypatch.setattr(plugin.pkg_version, "get_version", lambda name: "0.5.19.dev126")
     with pytest.raises(RuntimeError, match="Re-check Scheduler"):
         plugin.assert_supported_sglang_version()
+
+
+def test_source_revision_takes_precedence_over_wheel_metadata(tmp_path, monkeypatch):
+    from areal.engine.awex.plugins import sglang_plugin
+
+    origin = tmp_path / "python" / "sglang" / "__init__.py"
+    monkeypatch.setattr(
+        sglang_plugin, "find_spec", lambda _: SimpleNamespace(origin=origin)
+    )
+    monkeypatch.setattr(sglang_plugin.pkg_version, "get_version", lambda _: "0.5.20")
+    assert sglang_plugin._sglang_version() == "0.5.20"
+    revision = tmp_path / "REVISION"
+    for sha, version in (
+        ("40ed760b140fdd70c9438becbd7f3d14a3f4519f", "0.0.0.dev0+g40ed760b"),
+        ("11249fb587ad0d909e34990020a59767751e98da", "0.0.0.dev1+g11249fb58"),
+        ("85b53914665f096aa58690d65b1a3de38c99fd80", "0.5.18.dev10+g85b539146"),
+    ):
+        revision.write_text(sha + "\n")
+        assert sglang_plugin._sglang_version() == version
+        sglang_plugin.assert_supported_sglang_version()
+    revision.write_text("40ed760b" + "0" * 32)
+    with pytest.raises(RuntimeError, match="source revision"):
+        sglang_plugin.assert_supported_sglang_version()
 
 
 @pytest.mark.parametrize(
@@ -1023,3 +1056,40 @@ def test_native_memory_dispatch_restores_frozen_draft(separate_updater, tags):
         torch.testing.assert_close(draft.derived, derived, rtol=0, atol=0)
         torch.testing.assert_close(draft.shared, target.weight, rtol=0, atol=0)
         assert pointers == (draft.weight.data_ptr(), draft.derived.data_ptr())
+
+
+@pytest.mark.parametrize(
+    "arch, mixed",
+    [("BailingMoeV3VLForConditionalGeneration", True), ("OtherModel", False)],
+)
+def test_packed_reader_selects_transport_from_underlying_model(
+    monkeypatch, arch, mixed
+):
+    from areal.engine.awex import ling32
+    from areal.engine.awex.adapters import sglang_adapter
+
+    adapter = AwexSGLangAdapter.__new__(AwexSGLangAdapter)
+    adapter._legacy_reader = None
+    adapter._legacy_meta_server_client = SimpleNamespace(get_object=lambda *a, **kw: {})
+    adapter._legacy_infer_params_meta = {}
+    adapter._legacy_infer_conf = {}
+    adapter._legacy_engine_rank = 0
+    adapter._legacy_num_infer_engines = 1
+    adapter._legacy_meta_server_addr = "localhost:1234"
+    adapter._legacy_local_gpu_id = 0
+    adapter._qwen4_frozen_contract = None
+    adapter._qwen35_fp8_receiver = object()
+    adapter._get_model = lambda: type(arch, (), {})()
+    adapter._get_model_context = lambda: {}
+    monkeypatch.setattr(ling32, "validate_metadata", lambda *_: None)
+    monkeypatch.setattr(
+        sglang_adapter,
+        "_DeviceBoundWeightsReader",
+        lambda **kw: SimpleNamespace(
+            **kw, meta_server_client=None, initialize=lambda: None
+        ),
+    )
+
+    reader = adapter._ensure_reader()
+    assert reader.model is adapter._qwen35_fp8_receiver
+    assert reader.mixed_dtype_experts is mixed

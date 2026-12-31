@@ -1,11 +1,27 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Lightweight device and timeout helpers for AWEX colocated transfer."""
+"""Shared helpers for AWEX colocated transfer."""
 
 from __future__ import annotations
 
 import os
 
+import torch
+
 from areal.utils.environ import envs
+
+
+def unpack_ue8m0_scale(
+    scale: torch.Tensor, weight_shape: torch.Size, block_size: list[int]
+) -> torch.Tensor:
+    from sglang.srt.layers.quantization.fp8_utils import (
+        _unpack_ue8m0_scale_for_triton,
+    )
+
+    # SGLang calls contiguous().view(uint8). A transposed [N, 1] is already
+    # contiguous, but its last stride can still be N instead of 1.
+    if scale.shape[-1] == 1 and scale.stride(-1) != 1:
+        scale = scale.clone(memory_format=torch.contiguous_format)
+    return _unpack_ue8m0_scale_for_triton(scale, weight_shape, block_size)
 
 
 def resolve_physical_gpu_id(relative_gpu_id: int) -> int:

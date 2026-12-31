@@ -13,6 +13,8 @@ from typing import Any
 
 import torch
 
+from areal.engine.awex.utils import unpack_ue8m0_scale
+
 
 class Qwen35FP8Policy:
     """E4M3 weights with dynamic activations and ordinary FP32 128x128 scales."""
@@ -376,7 +378,8 @@ class Qwen35FP8Receiver:
             target = self._targets.get(name.removesuffix("_scale_inv"))
             if name.endswith("_scale_inv") and target is not None:
                 weight, _ = target
-                shape = (weight.shape[0] // 128, weight.shape[1] // 128)
+                # Ling MLA has partial blocks (e.g. 2112 rows -> 17 scales).
+                shape = tuple((dim + 127) // 128 for dim in weight.shape)
                 if metadata_only:
                     parameter = torch.empty(shape, dtype=torch.float32, device="meta")
                 else:
@@ -395,13 +398,7 @@ class Qwen35FP8Receiver:
                 continue
             target = self._targets.get(name.removesuffix("_scale_inv"))
             if name.endswith("_scale_inv") and target is not None:
-                from sglang.srt.layers.quantization.fp8_utils import (
-                    _unpack_ue8m0_scale_for_triton,
-                )
-
-                parameter = _unpack_ue8m0_scale_for_triton(
-                    parameter, target[0].shape, [128, 128]
-                )
+                parameter = unpack_ue8m0_scale(parameter, target[0].shape, [128, 128])
             yield name, parameter
 
     def validate_storage(self, model: torch.nn.Module | None = None) -> None:
