@@ -125,6 +125,9 @@ class Qwen3_5ModelArgs(BaseModelArgs):
         moe_args = None
         if moe_enabled:
             moe_args = MoEArgs.from_hf_config(hf_config)
+            # HF Qwen3.5 always renormalizes the selected experts after top-k.
+            moe_args.route_norm = True
+            moe_args.router_dtype = kwargs.get("router_dtype")
             # Shared expert configuration (Qwen3.5 MoE uses explicit intermediate size + gate)
             shared_inter = getattr(hf_config, "shared_expert_intermediate_size", 0)
             if shared_inter > 0:
