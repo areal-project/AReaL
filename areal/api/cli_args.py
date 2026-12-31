@@ -961,6 +961,11 @@ class FP8EngineConfig:
         },
     )
 
+    only_routed_experts_fp8: bool = field(
+        default=False,
+        metadata={"help": "Run only routed MoE expert FC1 and FC2 GEMMs in FP8."},
+    )
+
     def apply_to(self, transformer_config: Any) -> None:
         """Apply the same precision settings to MCore and Bridge providers."""
         unprefixed = {
@@ -969,9 +974,41 @@ class FP8EngineConfig:
             "num_layers_at_start_in_bf16",
             "num_layers_at_end_in_bf16",
         }
+        if self.only_routed_experts_fp8:
+            if self.param or self.multi_head_attention or self.dot_product_attention:
+                raise ValueError(
+                    "Routed-expert FP8 requires high-precision parameters and attention"
+                )
+            if not hasattr(transformer_config, "quant_recipe"):
+                raise ValueError(
+                    "Routed-expert FP8 requires Megatron Core per-module quantization"
+                )
+            from megatron.core.quantization.quant_config import (
+                GlobMatcher,
+                RecipeConfig,
+            )
+
+            # Retain the model's outer FP8 context and MoE token padding. Every
+            # other TE linear overrides that context for its own GEMM.
+            kind = {"transformer_engine_config_type": "TEQuantizationParams"}
+            transformer_config.quant_recipe = RecipeConfig(
+                [
+                    GlobMatcher("*.mlp.experts.linear_fc[12]", "routed"),
+                    GlobMatcher(
+                        "*.mlp.experts.local_experts.*.linear_fc[12]", "routed"
+                    ),
+                    GlobMatcher("*", "high_precision"),
+                ],
+                {
+                    "routed": {
+                        **kind,
+                        "training_recipe": {"override_quantized_autocast": False},
+                    },
+                    "high_precision": {**kind, "training_recipe": {}},
+                },
+            )
         for option in fields(self):
-            if option.name == "direct_convert":
-                # AReaL's export policy, not a TransformerEngine option.
+            if option.name in {"direct_convert", "only_routed_experts_fp8"}:
                 continue
             target = (
                 "fp8"

@@ -787,6 +787,31 @@ class MegatronEngine(TrainEngine):
                         )
 
         self.model = _MegatronModelList(models)
+        if self.enable_fp8 and self.fp8_config.only_routed_experts_fp8:
+            routed_linears = 0
+            high_precision_linears = 0
+            for model in models:
+                for name, module in model.named_modules():
+                    if not hasattr(module, "te_quant_params"):
+                        continue
+                    params = module.te_quant_params
+                    routed = ".mlp.experts." in name and name.endswith(
+                        (".linear_fc1", ".linear_fc2")
+                    )
+                    if (
+                        params is None
+                        or params.training_recipe.override_quantized_autocast == routed
+                    ):
+                        raise RuntimeError(f"Unexpected routed FP8 recipe for {name}")
+                    if routed:
+                        routed_linears += 1
+                    else:
+                        high_precision_linears += 1
+            self.logger.info(
+                "Verified TransformerEngine recipes on %d routed FP8 and %d high-precision linears",
+                routed_linears,
+                high_precision_linears,
+            )
         _warn_if_areal_lm_head_entropy_is_nondifferentiable(
             self.logger,
             global_rank=self.rank,

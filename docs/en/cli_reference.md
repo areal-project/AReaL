@@ -1251,6 +1251,7 @@ is disabled.
 | `num_layers_at_start_in_bf16` | integer | `1`             | Number of layers at start to keep in BF16 when first_last_layers_bf16 is True.                                                                                                                              |
 | `num_layers_at_end_in_bf16`   | integer | `1`             | Number of layers at end to keep in BF16 when first_last_layers_bf16 is True.                                                                                                                                |
 | `direct_convert`              | boolean | `True`          | Whether to use direct FP8 conversion during weight updates and save/load. When True, FP8 parameters are directly converted between TE FP8 and PyTorch FP8 without intermediate dequantization/quantization. |
+| `only_routed_experts_fp8`     | boolean | `False`         | Run only routed MoE expert FC1 and FC2 GEMMs in FP8.                                                                                                                                                        |
 
 (section-loss-term)=
 
