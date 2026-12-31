@@ -16,3 +16,9 @@ python -m examples.vlm.ling32_flash.request \
 
 Pass `--image /path/to/input.png --prompt "What is shown in the image?"` to send an
 image through the same AReaL client.
+
+## Checkpoints and training data
+
+To export a Megatron checkpoint for inference, follow the
+[DCP to Hugging Face guide](DCP_EXPORT.md). For multimodal SFT, follow the
+[Bailing data preparation guide](../../bailing/sft/README.md).
