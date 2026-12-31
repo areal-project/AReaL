@@ -134,7 +134,7 @@ def retrieve_batch_data(shard_id: str):
 
 
 @data_bp.route("/data/batch", methods=["POST"])
-def retrieve_batch_data_many():
+def retrieve_batch_data_many(*, fallback_only: bool = False):
     """Retrieve multiple batch data shards in one request."""
     try:
         raw_payload = request.get_json(silent=True) or {}
@@ -154,6 +154,12 @@ def retrieve_batch_data_many():
                         "message": "Expected JSON body with string list field 'shard_ids'",
                     }
                 ),
+                400,
+            )
+        limit = payload_model.max_response_bytes
+        if fallback_only and limit is None:
+            return _error(
+                "RTensor delivery requires AREAL_RTENSOR_TRANSPORT=rdma on the actor",
                 400,
             )
         shard_ids = payload_model.shard_ids  # use the validated data
@@ -178,7 +184,6 @@ def retrieve_batch_data_many():
                 400,
             )
 
-        limit = payload_model.max_response_bytes
         if limit is not None:
             limit = min(limit, transport.HTTP_MAX_BYTES)
             # Legacy JSON expands BF16 to FP32, then base64-encodes the bytes.
@@ -242,7 +247,7 @@ def clear_batch_data():
 
 
 @data_bp.route("/data/rdma/resolve", methods=["POST"])
-def resolve_rdma_batch():
+def resolve_rdma_batch(*, share_window: bool = False):
     """Offer one window of a batch on the requested data plane."""
     if not transport.authorized(request.headers.get(transport.AUTH_HEADER, "")):
         return _error("transport not available", 404)
@@ -259,7 +264,11 @@ def resolve_rdma_batch():
         return _error("shard version changed", 409)
     try:
         offer = transport.runtime.exports.offer(
-            tensors, payload.mode, payload.offset, payload.capacity
+            tensors,
+            payload.mode,
+            payload.offset,
+            payload.capacity,
+            versions=tuple(versions) if share_window else None,
         )
     except ValueError:
         return _error("invalid requested window", 400)
@@ -268,7 +277,11 @@ def resolve_rdma_batch():
         response.headers["Retry-After"] = "0"
         return response, status
     except (OSError, transport.RTensorTransportUnavailableError) as exc:
-        logger.warning("RTENSOR_OFFER_FAILED reason=%s", type(exc).__name__)
+        logger.warning(
+            "RTENSOR_OFFER_FAILED mode=%s reason=%s",
+            payload.mode,
+            transport.transfer_error_reason(exc),
+        )
         return _error("no transfer window available", 503)
     return jsonify(dict(offer, ids=ids, versions=versions))
 

@@ -262,6 +262,25 @@ def test_mla_recompute_keeps_each_microbatch_positions(monkeypatch):
     torch.testing.assert_close(layer.rotary_pos_emb(probe), probe)
 
 
+def test_ling_pixel_readers_are_the_heads_tp_cp_group(monkeypatch):
+    pytest.importorskip("megatron.core")
+    from areal.engine import megatron_engine as engine
+    from areal.models.mcore.ling_vl_bridge import LingVLGPTModel
+
+    actor = engine.MegatronEngine.__new__(engine.MegatronEngine)
+    actor.process_group_initialized = True
+    monkeypatch.setattr(engine.mpu, "get_pipeline_model_parallel_rank", lambda: 0)
+    group = object()
+    monkeypatch.setattr(
+        engine.mpu, "get_tensor_and_context_parallel_group", lambda: group
+    )
+    monkeypatch.setattr(engine.dist, "get_process_group_ranks", {group: [4, 5]}.get)
+    actor.model = [LingVLGPTModel.__new__(LingVLGPTModel)]
+    assert actor.vision_pixel_ranks == (4, 5)
+    actor.model = [SimpleNamespace(pre_process=True)]
+    assert actor.vision_pixel_ranks is None
+
+
 @pytest.mark.parametrize("supplied", [False, True])
 def test_mixed_visual_embeds_only_real_positions(monkeypatch, supplied):
     pytest.importorskip("megatron.core")
@@ -294,7 +313,9 @@ def test_mixed_visual_embeds_only_real_positions(monkeypatch, supplied):
         module, "split_packed_seqs_for_context_parallel", lambda tensor, cu: tensor
     )
     monkeypatch.setattr(
-        GPTModel, "forward", lambda self, *args, **kw: kw["decoder_input"]
+        GPTModel,
+        "forward",
+        lambda self, ids, pos, mask, **kw: (pos, kw["decoder_input"]),
     )
     with pytest.raises(RuntimeError, match="visual placeholders"):
         model(ids, None, None)
@@ -309,18 +330,21 @@ def test_mixed_visual_embeds_only_real_positions(monkeypatch, supplied):
         del model._vl_config.image_token_id, model._vl_config.video_token_id
         with pytest.raises(ValueError, match="must match input_ids"):
             model(ids, None, None, mm_token_type_ids=types[:, :-1])
-    result = model(
-        ids,
-        None,
-        None,
+    metadata = dict(
         mm_token_type_ids=types,
-        pixel_values=image,
         image_grid_thw=torch.tensor([[1, 2, 2]]),
-        pixel_values_videos=video,
         video_grid_thw=torch.tensor([[1, 2, 4]]),
         packed_seq_params=SimpleNamespace(cu_seqlens_q=torch.tensor([0, 3, 8])),
+    )
+    positions, result = model(
+        ids, None, None, pixel_values=image, pixel_values_videos=video, **metadata
     )
     assert result.flatten().tolist() == [1, 8, 2, 3, 9, 10, 4, 5]
     result.sum().backward()
     torch.testing.assert_close(image.grad, torch.ones_like(image))
     torch.testing.assert_close(video.grad, torch.ones_like(video))
+
+    model.pre_process = False
+    later_positions, hidden = model(ids, None, None, **metadata)
+    assert hidden is None
+    torch.testing.assert_close(later_positions, positions, rtol=0, atol=0)

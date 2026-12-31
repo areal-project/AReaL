@@ -5,8 +5,8 @@ Set AREAL_RTENSOR_TRANSPORT=rdma on trusted Linux peers. Set
 AREAL_RTENSOR_RDMA_TOKEN_FILE to a private file containing the same random
 ASCII token on each worker. Control requests carry it over plaintext HTTP.
 Remote hosts need Mooncake TransferEngine and accessible RDMA devices. Local
-workers need a shared /dev/shm mount. The original HTTP backend remains the
-default and handles failed transfers subject to a per-shard wire budget.
+workers need a shared /dev/shm mount. HTTP remains the default. In RDMA mode
+only local SHM transfers may fall back to bounded HTTP.
 """
 
 from __future__ import annotations
@@ -28,8 +28,9 @@ import uuid
 import zlib
 from collections import Counter, deque
 from collections.abc import AsyncIterator, Iterator
-from contextlib import asynccontextmanager, contextmanager
-from dataclasses import dataclass
+from concurrent.futures import Future
+from contextlib import asynccontextmanager, contextmanager, suppress
+from dataclasses import dataclass, field
 from functools import cached_property, lru_cache
 from ipaddress import ip_address
 from pathlib import Path
@@ -45,6 +46,7 @@ from areal.utils.network import format_hostport, gethostip, split_hostport
 logger = logging.getLogger("RTensorTransport")
 AUTH_HEADER = "X-AReaL-RTensor-Job"
 MAX_SHARDS = 32
+MAX_WINDOW_READERS = 32  # Bound the number of independent ACK timers per slot.
 MAX_BATCH_BYTES = 16384 * 1024**2
 HTTP_MAX_BYTES = 1024 * 1024**2
 BUFFER_BYTES = 512 * 1024**2
@@ -93,7 +95,11 @@ DTYPES = {
 
 
 class RTensorTransportUnavailableError(Exception):
-    """Use the original HTTP backend for this group."""
+    """The requested transfer window is unavailable or invalid."""
+
+
+class SharedMemoryTransferError(RTensorTransportUnavailableError):
+    """Only confirmed same-host transfers can fall back to HTTP."""
 
 
 class ExportBusy(RTensorTransportUnavailableError):
@@ -104,6 +110,15 @@ class ReadUncertain(Exception):
     """A native read may still be accessing the producer."""
 
 
+def transfer_error_reason(exc: Exception) -> str:
+    """Avoid exposing paths or request details from OS and HTTP exceptions."""
+    return (
+        str(exc)
+        if isinstance(exc, RTensorTransportUnavailableError)
+        else type(exc).__name__
+    )
+
+
 @dataclass(frozen=True)
 class WorkerSettings:
     """Read once per worker, after its job environment has been installed."""
@@ -111,6 +126,13 @@ class WorkerSettings:
     mode: Literal["http", "rdma"]
     device: str | None
     token_file: str | None
+
+    def require_device(self) -> str:
+        if not self.device or not self.device.strip():
+            raise RTensorTransportUnavailableError(
+                "Cross-host RTensor RDMA requires AREAL_RTENSOR_RDMA_DEVICE"
+            )
+        return self.device
 
 
 def enabled() -> bool:
@@ -207,9 +229,7 @@ class RegisteredBuffer:
             if self.process.poll() is None and self.channel is not None:
                 return
             self.close()
-        device = runtime.settings.device
-        if not device:
-            raise RTensorTransportUnavailableError("Missing RTensor RDMA device")
+        device = runtime.settings.require_device()
         worker = Path(__file__).with_name("_rdma_worker.py")
         ip = local_ip()
         fd = os.memfd_create("rtensor")
@@ -251,11 +271,16 @@ class RegisteredBuffer:
             self.close()
             raise
 
-    def close(self) -> None:
+    def close(self, *, graceful: bool = False) -> None:
         if self.channel is not None:
             self.channel.close()
             self.channel = None
         if self.process is not None:
+            # On shutdown, EOF lets the helper unregister its memory before exit.
+            # Failed reads and expired leases still need immediate termination.
+            if graceful:
+                with suppress(subprocess.TimeoutExpired):
+                    self.process.wait(timeout=TIMEOUT_S)
             if self.process.poll() is None:
                 self.process.kill()
             try:
@@ -358,6 +383,14 @@ def _copy_window(
         raise RTensorTransportUnavailableError("Incomplete tensor window")
 
 
+@dataclass
+class _SharedWindow:
+    key: tuple[tuple[str, ...], int, int]
+    readers: int = 1
+    expired: bool = False
+    crc: Future[int] = field(default_factory=Future)
+
+
 class ExportLease(NamedTuple):
     slot: RegisteredBuffer | None
     path: Path | None
@@ -372,26 +405,62 @@ class RTensorExportManager:
         self.lock = threading.Lock()
         self.live: dict[str, ExportLease] = {}
         self.released: deque[str] = deque(maxlen=1024)
-        # Split the fixed staging budget and never wait on a WSGI thread:
-        # release requests share the same executor as resolve.
+        self._shared: dict[RegisteredBuffer, _SharedWindow] = {}
+        # Never wait for a free slot. ACKs share the executor with resolve.
         self.rdma = SlotPool(capacity // 2, count)
         self.shm = threading.BoundedSemaphore(count)
 
-    def _reserve(self, mode: Mode) -> RegisteredBuffer | None:
-        if mode == "rdma":
-            return self.rdma.take(wait=False)
-        if not self.shm.acquire(blocking=False):
-            raise ExportBusy("SHM export busy")
-        return None
+    def _reserve(
+        self, mode: Mode, versions: tuple[str, ...] | None, offset: int, length: int
+    ) -> tuple[RegisteredBuffer | None, _SharedWindow | None, bool]:
+        if mode == "shm":
+            if not self.shm.acquire(blocking=False):
+                raise ExportBusy("SHM export busy")
+            return None, None, False
+        if not versions or not length:
+            return self.rdma.take(wait=False), None, True
 
-    def _return(self, slot: RegisteredBuffer | None) -> None:
+        # Ordered generations come from fetch_versioned, never from the client.
+        key = (versions, offset, length)
+        with self.lock:
+            for slot, window in self._shared.items():
+                if window.key == key and not window.expired:
+                    if window.readers >= MAX_WINDOW_READERS:
+                        raise ExportBusy("RDMA window busy")
+                    window.readers += 1
+                    return slot, window, False
+            slot = self.rdma.take(wait=False)
+            window = self._shared[slot] = _SharedWindow(key)
+            return slot, window, True
+
+    def _return(self, slot: RegisteredBuffer | None, *, expired: bool = False) -> None:
         if slot is None:
             self.shm.release()
-        else:
+            return
+        with self.lock:
+            window = self._shared.get(slot)
+            if window is not None:
+                window.readers -= 1
+                if window.readers:
+                    return
+                del self._shared[slot]
+                expired = window.expired
+        try:
+            # An uncertain read poisons the registration, but other readers
+            # must finish before the helper can be destroyed.
+            if expired:
+                slot.close()
+        finally:
             self.rdma.put(slot)
 
     def offer(
-        self, tensors: list[torch.Tensor], mode: Mode, offset: int, capacity: int
+        self,
+        tensors: list[torch.Tensor],
+        mode: Mode,
+        offset: int,
+        capacity: int,
+        *,
+        versions: tuple[str, ...] | None = None,
     ) -> WindowOffer:
         if mode not in ("shm", "rdma") or sys.byteorder != "little":
             raise RTensorTransportUnavailableError("Unsupported mode")
@@ -422,7 +491,7 @@ class RTensorExportManager:
             length=length,
             specs=[[str(t.dtype), list(t.shape)] for t in tensors],
         )
-        slot = self._reserve(mode)
+        slot, window, writer = self._reserve(mode, versions, offset, length)
         path = None
         try:
             if length and mode == "shm":
@@ -437,13 +506,18 @@ class RTensorExportManager:
                     os.close(fd)
             elif length:
                 assert slot is not None
-                slot.start()
-                _copy_window(slot.region, tensors, offset, length, to_region=True)
-                offer.update(
-                    endpoint=slot.endpoint,
-                    address=slot.address,
-                    crc=zlib.crc32(memoryview(slot.region)[:length]),
-                )
+                # Only the writer stages bytes. Followers wait for the copy,
+                # never for another reader's ACK or while holding the pool lock.
+                if writer:
+                    slot.start()
+                    _copy_window(slot.region, tensors, offset, length, to_region=True)
+                    crc = zlib.crc32(memoryview(slot.region)[:length])
+                    if window is not None:
+                        window.crc.set_result(crc)
+                else:
+                    assert window is not None
+                    crc = window.crc.result(timeout=TIMEOUT_S)
+                offer.update(endpoint=slot.endpoint, address=slot.address, crc=crc)
             timer = threading.Timer(
                 TIMEOUT_S * 3, self.release, args=(lease,), kwargs={"expired": True}
             )
@@ -452,7 +526,9 @@ class RTensorExportManager:
                 self.live[lease] = ExportLease(slot, path, timer, mode)
                 timer.start()
             return offer
-        except BaseException:
+        except BaseException as exc:
+            if writer and window is not None and not window.crc.done():
+                window.crc.set_exception(exc)
             with self.lock:
                 self.live.pop(lease, None)
             self._return(slot)
@@ -469,6 +545,8 @@ class RTensorExportManager:
                 return lease in self.released
             if not expired:
                 self.released.append(lease)
+            elif record.slot is not None and record.slot in self._shared:
+                self._shared[record.slot].expired = True
         slot, path, timer, mode = record
         timer.cancel()
         try:
@@ -476,10 +554,8 @@ class RTensorExportManager:
                 path.unlink(missing_ok=True)
             if expired:
                 logger.warning("RTENSOR_LEASE_EXPIRED mode=%s", mode)
-                if slot is not None:
-                    slot.close()
         finally:
-            self._return(slot)
+            self._return(slot, expired=expired)
         return True
 
 
@@ -521,7 +597,7 @@ class RTensorTransport:
                 logger.exception("Failed to reclaim RTensor export")
         for slot in (*self.imports.slots, *self.exports.rdma.slots):
             try:
-                slot.close()
+                slot.close(graceful=True)
             except Exception:
                 logger.exception("Failed to close RTensor buffer")
 
@@ -694,8 +770,19 @@ async def fetch(
 ) -> list[torch.Tensor]:
     peer, _ = _host_port(node_addr)
     mode = _mode(peer)
-    async with runtime.inflight_limit(mode):
-        return await _fetch_admitted(session, node_addr, ids, peer, mode)
+    try:
+        if mode == "rdma":
+            runtime.settings.require_device()
+        async with runtime.inflight_limit(mode):
+            return await _fetch_admitted(session, node_addr, ids, peer, mode)
+    except (OSError, aiohttp.ClientError, RTensorTransportUnavailableError) as exc:
+        reason = transfer_error_reason(exc)
+        if mode == "shm":
+            raise SharedMemoryTransferError(reason) from exc
+        raise RuntimeError(
+            f"RTensor RDMA transfer from {node_addr} failed ({reason}). "
+            "Check Mooncake, AREAL_RTENSOR_RDMA_DEVICE and device access on both peers."
+        ) from exc
 
 
 @dataclass
@@ -814,8 +901,7 @@ class WindowClient:
                 batch.validate(offer, shapes)
             timings = await asyncio.to_thread(_consume, offer, batch.tensors)
         except ReadUncertain as exc:
-            # Quarantine the remote window even for unexpected helper bugs,
-            # but only transport failures may switch to legacy HTTP.
+            # Quarantine the remote window even for unexpected helper bugs.
             cause = exc.__cause__
             if cause is not None:
                 raise cause from None

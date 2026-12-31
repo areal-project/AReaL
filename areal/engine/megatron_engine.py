@@ -35,7 +35,7 @@ from megatron.core.transformer import TransformerConfig
 from megatron.core.transformer.enums import AttnBackend
 from megatron.core.transformer.transformer_block import get_num_layers_to_build
 from megatron.core.transformer.transformer_layer import get_transformer_layer_offset
-from megatron.core.utils import get_model_config
+from megatron.core.utils import get_model_config, unwrap_model
 from torch import nn
 from torchdata.stateful_dataloader import StatefulDataLoader
 from transformers import PretrainedConfig
@@ -1248,6 +1248,19 @@ class MegatronEngine(TrainEngine):
     def context_and_model_parallel_group(self) -> dist.ProcessGroup:
         assert self.process_group_initialized
         return self._context_and_model_parallel_group
+
+    @property
+    def vision_pixel_ranks(self) -> tuple[int, ...] | None:
+        """On the DP head, the local TP × CP group is exactly PP0."""
+        if not self.model or self.pipeline_parallel_rank != 0:
+            return None
+        if not all(
+            getattr(m, "supports_grid_only_vision", False)
+            for m in unwrap_model(self.model)
+        ):
+            return None
+        group = mpu.get_tensor_and_context_parallel_group()
+        return tuple(dist.get_process_group_ranks(group))
 
     @property
     def cpu_model_parallel_group(self) -> dist.ProcessGroup:

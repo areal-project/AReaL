@@ -107,6 +107,7 @@ def _packed_layout(input_ids, positions, cu):
 
 class LingVLGPTModel(GPTModel):
     supports_packed_padding_mask = True
+    supports_grid_only_vision = True
 
     def __init__(
         self,

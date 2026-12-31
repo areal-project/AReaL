@@ -106,6 +106,7 @@ def _execute_compute(
     kwargs: Any,
     *,
     require_broadcast: bool = False,
+    source_error: str | None = None,
 ) -> Any:
     engine = _require_engine()
     method = getattr(engine, method_name, None)
@@ -147,6 +148,7 @@ def _execute_compute(
                     src_rank=engine.current_data_parallel_head(),
                     group=group,
                     preserve_tensor_aliases=preserve_broadcast_aliases,
+                    source_error=source_error,
                 )
                 kwargs = broadcast_tensor_container(
                     kwargs,
@@ -154,6 +156,8 @@ def _execute_compute(
                     group=group,
                     preserve_tensor_aliases=preserve_broadcast_aliases,
                 )
+        if source_error is not None:
+            raise RuntimeError(source_error)
         return method(*args, **kwargs)
 
     return _submit_to_engine_thread(method_name, execute)

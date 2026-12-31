@@ -1,15 +1,45 @@
 # SPDX-License-Identifier: Apache-2.0
 
+import weakref
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
 
+from areal.infra.rpc import node_shared_vision
 from areal.infra.rpc.node_shared_vision import (
     NodeSharedVisionTransport,
 )
+from areal.infra.rpc.rtensor import TensorShardInfo
+
+
+def test_leader_releases_fetched_tensors_before_next_batch(monkeypatch):
+    # A single shard can exceed the grouping budget and span multiple windows.
+    targets = [torch.empty(n) for n in (5, 2, 2, 1)]
+    shards = [TensorShardInfo(str(i), "node") for i in range(len(targets))]
+    live = weakref.WeakSet()
+    batches = []
+
+    def fetch(group):
+        assert not live
+        indices = [int(shard.shard_id) for shard in group]
+        batches.append(indices)
+        tensors = [torch.full_like(targets[i], i) for i in indices]
+        live.update(tensors)
+        return tensors
+
+    monkeypatch.setattr(node_shared_vision.rdma_tensor_batch, "BUFFER_BYTES", 16)
+    monkeypatch.setattr(
+        node_shared_vision, "get_backend", lambda: SimpleNamespace(fetch=fetch)
+    )
+    node_shared_vision._fetch_into(shards, targets)
+    assert not live
+    assert batches == [[0], [1, 2], [3]]
+    for i, target in enumerate(targets):
+        assert (target == i).all()
 
 
 def _broadcast_small_container(data, src_rank=0, group=None, **kwargs):
@@ -38,6 +68,7 @@ def _run_node_shared_vision(rank: int, init_method: str, shared_dir: str) -> Non
                         {"pixel_values": image},
                         {"pixel_values": image},
                         {"pixel_values": image.clone()},
+                        {"pixel_values": image[:1].to(torch.bfloat16)},
                     ]
             result = transport(payload, src_rank=1, preserve_tensor_aliases=rank == 1)
             torch.testing.assert_close(
@@ -48,6 +79,13 @@ def _run_node_shared_vision(rank: int, init_method: str, shared_dir: str) -> Non
                 shared = images[0]["pixel_values"]
                 assert shared is images[1]["pixel_values"]
                 assert shared is not images[2]["pixel_values"]
+                assert shared.untyped_storage().nbytes() == shared.nbytes
+                torch.testing.assert_close(
+                    images[3]["pixel_values"],
+                    shared[:1].to(torch.bfloat16),
+                    rtol=0,
+                    atol=0,
+                )
                 expected = torch.arange(12, dtype=torch.float32).reshape(3, 4).t()
                 torch.testing.assert_close(shared, expected, rtol=0, atol=0)
                 # A write in the test proves that same-node ranks map the
@@ -64,6 +102,28 @@ def _run_node_shared_vision(rank: int, init_method: str, shared_dir: str) -> Non
                 dist.barrier()
                 assert list(Path(shared_dir).iterdir()) == []
             dist.barrier()
+
+        # Even a non-reader can be the inline sender. Other floating-point
+        # metadata must remain available for position computation on all ranks.
+        grids = {
+            "image_grid_thw": torch.tensor([[1, 2, 2]]),
+            "video_grid_thw": torch.tensor([[2, 2, 2]]),
+            "second_per_grid_ts": torch.tensor([0.5]),
+        }
+        media = dict(
+            **grids,
+            pixel_values=torch.arange(12, dtype=torch.float32).view(3, 4).t(),
+            pixel_values_videos=torch.arange(24, dtype=torch.uint8).view(8, 3),
+        )
+        result = transport(
+            {"multi_modal_input": [media]} if rank == 1 else None,
+            src_rank=1,
+            pixel_ranks=(0, 2) if rank == 1 else None,
+        )
+        expected = media if rank in (0, 2) else grids
+        torch.testing.assert_close(
+            result["multi_modal_input"], [expected], rtol=0, atol=0
+        )
     finally:
         dist.destroy_process_group()
 
@@ -72,7 +132,7 @@ def _run_node_shared_vision(rank: int, init_method: str, shared_dir: str) -> Non
 def test_vision_broadcast_shares_storage_per_node_preserving_values_and_aliases(
     tmp_path,
 ):
-    """Real Gloo collectives cover two node groups, caching, and text fallback."""
+    """Real Gloo collectives cover two node groups, selective pixels, and text fallback."""
     shared_dir = tmp_path / "shared"
     shared_dir.mkdir()
     mp.spawn(
@@ -234,7 +294,7 @@ def _run_mapping_failures(rank: int, init_method: str, shared_dir: str) -> None:
         )
 
     try:
-        for failure in ("creation", "missing", "wrong-store", "unlink"):
+        for failure in ("creation", "capacity", "missing", "wrong-store", "unlink"):
             with pytest.MonkeyPatch.context() as patch:
                 if failure == "creation" and rank == 0:
 
@@ -242,6 +302,12 @@ def _run_mapping_failures(rank: int, init_method: str, shared_dir: str) -> None:
                         raise OSError("injected creation failure")
 
                     patch.setattr(module.tempfile, "mkstemp", fail_create)
+                elif failure == "capacity" and rank == 0:
+
+                    def no_space(*args):
+                        raise OSError("not enough shared memory")
+
+                    patch.setattr(module.os, "posix_fallocate", no_space)
                 elif failure in ("missing", "wrong-store") and rank == 1:
                     real_open = os.open
                     real_from_file = torch.from_file

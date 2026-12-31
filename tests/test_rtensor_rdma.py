@@ -8,6 +8,8 @@ import subprocess
 import sys
 import threading
 import uuid
+import zlib
+from concurrent.futures import ThreadPoolExecutor
 from unittest.mock import AsyncMock, Mock
 
 import pytest
@@ -18,6 +20,7 @@ from areal.infra.rpc import rdma_tensor_batch as transport
 from areal.infra.rpc import rtensor
 from areal.infra.rpc.guard import data_blueprint
 from areal.infra.rpc.rtensor import HttpRTensorBackend, TensorShardInfo
+from areal.infra.rpc.serialization import deserialize_value, serialize_value
 
 
 @pytest.fixture
@@ -47,6 +50,20 @@ def app(configured):
     app = Flask(__name__)
     app.register_blueprint(data_blueprint.data_bp)
     return app
+
+
+@pytest.fixture
+def data_server(app):
+    from werkzeug.serving import make_server
+
+    with make_server("127.0.0.1", 0, app, threaded=True) as server:
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            yield f"127.0.0.1:{server.server_port}"
+        finally:
+            server.shutdown()
+            thread.join(timeout=5)
 
 
 def test_empty_credentials_fail_closed(configured):
@@ -90,6 +107,55 @@ def test_expired_shm_lease_cannot_release_new_payload(configured):
 
 
 @linux_only
+def test_shutdown_allows_helper_to_unregister_on_eof(configured):
+    slot = transport.runtime.exports.rdma.slots[0]
+    slot.channel, child = socket.socketpair(type=socket.SOCK_SEQPACKET)
+    with child:
+        fd = child.fileno()
+        worker = subprocess.Popen(
+            [
+                sys.executable,
+                "-c",
+                "import socket, sys; s = socket.socket(fileno=int(sys.argv[1])); "
+                "s.send(b'ready'); assert s.recv(1) == b''",
+                str(fd),
+            ],
+            pass_fds=(fd,),
+        )
+        slot.process = worker
+    try:
+        slot.channel.settimeout(5)
+        assert slot.channel.recv(5) == b"ready"
+        transport.runtime.shutdown()
+        assert worker.returncode == 0
+        assert slot.channel is None and slot.process is None
+    finally:
+        if worker.poll() is None:
+            worker.kill()
+            worker.wait(timeout=5)
+
+
+def test_shutdown_kills_stuck_helper_before_unmapping():
+    slot = transport.RegisteredBuffer()
+    process = slot.process = Mock()
+    region = slot.region = Mock()
+    process.poll.return_value = None
+    timeout = subprocess.TimeoutExpired("helper", 1)
+    process.wait.side_effect = [timeout, timeout]
+    with pytest.raises(
+        transport.RTensorTransportUnavailableError, match="still draining"
+    ):
+        slot.close(graceful=True)
+    process.kill.assert_called_once()
+    region.close.assert_not_called()
+    assert slot.process is process
+    process.poll.return_value = -9
+    process.wait.side_effect = [-9]
+    slot.close()
+    region.close.assert_called_once()
+
+
+@linux_only
 def test_stalled_native_read_is_reaped_before_reuse(configured):
     slot = transport.RegisteredBuffer()
     slot.channel, child = socket.socketpair(type=socket.SOCK_SEQPACKET)
@@ -117,18 +183,55 @@ def test_stalled_native_read_is_reaped_before_reuse(configured):
         transport.RTensorTransportUnavailableError("resolve_503"),
     ],
 )
-def test_failed_transfer_falls_back_to_legacy(configured, monkeypatch, error):
+def test_failed_shm_transfer_falls_back_to_legacy(configured, monkeypatch, error):
     backend = HttpRTensorBackend()
-    monkeypatch.setattr(transport, "fetch", AsyncMock(side_effect=error))
+    monkeypatch.setattr(transport, "_fetch_admitted", AsyncMock(side_effect=error))
     fallback = AsyncMock(return_value=[torch.ones(1)])
     monkeypatch.setattr(backend, "_fetch_http", fallback)
     before = transport.runtime.stats().get("http_bytes", 0)
+    addr = "127.0.0.1:4321"
     result = asyncio.run(
-        backend._fetch_shard_group(None, "test", [(0, TensorShardInfo("s", "test"))])
+        backend._fetch_shard_group(None, addr, [(0, TensorShardInfo("s", addr))])
     )
     fallback.assert_awaited_once()
     torch.testing.assert_close(result[0], torch.ones(1), rtol=0, atol=0)
     assert transport.runtime.stats()["http_bytes"] == before + 4
+
+
+@pytest.mark.asyncio
+async def test_remote_requires_device_before_resolve(configured, monkeypatch):
+    monkeypatch.delenv("AREAL_RTENSOR_RDMA_DEVICE", raising=False)
+    monkeypatch.setattr(transport, "local_ip", lambda: "192.0.2.1")
+    addr = "192.0.2.2:4321"
+    session = Mock()
+    with pytest.raises(RuntimeError, match="AREAL_RTENSOR_RDMA_DEVICE"):
+        await HttpRTensorBackend()._fetch_shard_group(
+            session, addr, [(0, TensorShardInfo("s", addr))]
+        )
+    session.post.assert_not_called()
+
+
+@pytest.mark.parametrize("side", ["producer", "consumer"])
+def test_rdma_registration_failure_never_fetches_http(data_server, monkeypatch, side):
+    monkeypatch.setenv("AREAL_RTENSOR_RDMA_DEVICE", "test-device")
+    monkeypatch.setattr(transport, "_mode", lambda peer: "rdma")
+    rtensor.store("s", torch.ones(1))
+
+    def start(slot):
+        if side == "consumer" and slot in transport.runtime.exports.rdma.slots:
+            _fake_registration(slot)
+            slot.endpoint = data_server
+            return
+        raise OSError("registration failed")
+
+    monkeypatch.setattr(transport.RegisteredBuffer, "start", start)
+    backend = HttpRTensorBackend()
+    fallback = AsyncMock()
+    monkeypatch.setattr(backend, "_fetch_http", fallback)
+    with pytest.raises(RuntimeError, match=f"RDMA.*{data_server}"):
+        backend.fetch([TensorShardInfo("s", data_server)])
+    fallback.assert_not_awaited()
+    assert not transport.runtime.exports.live
 
 
 def test_descriptor_rejects_wrong_peer_and_overflow(configured):
@@ -250,6 +353,7 @@ async def test_saturated_rdma_allows_shm_and_releases_on_cancel(
     configured, monkeypatch
 ):
     """Different transports must make progress even with slow remote peers."""
+    monkeypatch.setenv("AREAL_RTENSOR_RDMA_DEVICE", "test-device")
     release = asyncio.Event()
     saturated = asyncio.Event()
     ongoing = 0
@@ -313,9 +417,40 @@ def test_large_readonly_shm_window_keeps_exact_bfloat16_bits(configured):
 
 
 @linux_only
-def test_local_fetch_spans_windows_and_releases_leases(app):
-    from werkzeug.serving import make_server
+@pytest.mark.parametrize(
+    "preserve_aliases,budget,requests",
+    [(False, 12, 2), (True, 12, 1), (True, 11, 2)],
+)
+def test_localize_respects_byte_budget(
+    data_server, monkeypatch, preserve_aliases, budget, requests
+):
+    """Count output bytes, including repeated shards unless aliases are preserved."""
+    monkeypatch.setattr(transport, "MAX_BATCH_BYTES", budget)
+    monkeypatch.setattr(rtensor, "_fetch_buffer", {})
+    a = torch.tensor([1, 2], dtype=torch.int32)
+    b = torch.tensor([3, 4], dtype=torch.int16)
+    refs = rtensor.RTensor.remotize(
+        [a, b, a], data_server, preserve_tensor_aliases=True
+    )
+    refs = deserialize_value(serialize_value(refs))
+    result = rtensor.RTensor.localize(refs, preserve_tensor_aliases=preserve_aliases)
+    torch.testing.assert_close(result, [a, b, a], rtol=0, atol=0)
+    assert (result[0] is result[2]) == preserve_aliases
+    assert transport.runtime.stats()["ack_count"] == requests
+    assert not transport.runtime.exports.live
 
+
+@linux_only
+def test_localize_rejects_single_oversized_shard(data_server, monkeypatch):
+    monkeypatch.setattr(transport, "MAX_BATCH_BYTES", 4)
+    ref = rtensor.RTensor.remotize(torch.ones(2, dtype=torch.float32), data_server)
+    with pytest.raises(MemoryError, match="shard exceeds"):
+        rtensor.RTensor.localize(ref)
+    assert not transport.runtime.exports.live
+
+
+@linux_only
+def test_local_fetch_spans_windows_and_releases_leases(app, data_server):
     data = {
         "a": torch.tensor(7, dtype=torch.int8),
         "b": torch.arange(1024 * 513).reshape(1024, 513).to(torch.bfloat16).T,
@@ -326,16 +461,8 @@ def test_local_fetch_spans_windows_and_releases_leases(app):
         for action in ("resolve", "release"):
             assert client.post(f"/data/rdma/{action}", json={}).status_code == 404
     before = transport.runtime.stats()
-    with make_server("127.0.0.1", 0, app, threaded=True) as server:
-        thread = threading.Thread(target=server.serve_forever, daemon=True)
-        thread.start()
-        try:
-            addr = f"127.0.0.1:{server.server_port}"
-            shards = [TensorShardInfo(s, addr) for s in ("a", "b", "a")]
-            result = HttpRTensorBackend().fetch(shards)
-        finally:
-            server.shutdown()
-            thread.join(timeout=5)
+    shards = [TensorShardInfo(s, data_server) for s in ("a", "b", "a")]
+    result = HttpRTensorBackend().fetch(shards)
 
     for actual, shard in zip(result, shards, strict=True):
         torch.testing.assert_close(actual, data[shard.shard_id], rtol=0, atol=0)
@@ -668,6 +795,26 @@ async def test_retry_busy_producer_without_legacy_fallback(configured):
     assert transport.runtime.exports.release(offer["lease"])
 
 
+def test_only_publisher_requires_bounded_http_fallback(app, monkeypatch):
+    from areal.infra.rpc import rtensor_publisher
+
+    monkeypatch.setattr(rtensor_publisher, "gethostip", lambda: "127.0.0.1")
+    publisher = rtensor_publisher.RTensorPublisher()
+    try:
+        client = publisher._server.app.test_client()
+        payload = {"shard_ids": [rtensor.get_backend().store(torch.ones(1))]}
+        response = client.post("/data/batch", json=payload)
+        assert response.status_code == 400
+        assert "AREAL_RTENSOR_TRANSPORT=rdma" in response.json["message"]
+        assert app.test_client().post("/data/batch", json=payload).status_code == 200
+        payload["max_response_bytes"] = transport.HTTP_MAX_BYTES
+        assert client.post("/data/batch", json=payload).status_code == 200
+        payload["max_response_bytes"] = 1
+        assert client.post("/data/batch", json=payload).status_code == 413
+    finally:
+        publisher.close()
+
+
 def test_unknown_transport_fails_fast(configured, monkeypatch):
     monkeypatch.setenv("AREAL_RTENSOR_TRANSPORT", "rmda")
     with pytest.raises(ValueError, match="http or rdma"):
@@ -683,3 +830,110 @@ def test_worker_configuration_is_consistent(configured, monkeypatch):
     assert transport.runtime.settings.device == "first"
     assert transport.enabled()
     assert transport.job_token() == configured.read_text()
+
+
+@linux_only
+def test_sft_publisher_shares_window_but_not_leases(configured, monkeypatch):
+    from areal.infra.rpc import rtensor_publisher
+
+    monkeypatch.setattr(rtensor_publisher, "gethostip", lambda: "127.0.0.1")
+    monkeypatch.setattr(transport.RegisteredBuffer, "start", _fake_registration)
+    copy = Mock(wraps=transport._copy_window)
+    monkeypatch.setattr(transport, "_copy_window", copy)
+    exports = transport.runtime.exports
+    source = torch.arange(4096, dtype=torch.int32)
+    rtensor.store("pixels", source)
+    publisher = rtensor_publisher.RTensorPublisher()
+    try:
+
+        def resolve(_):
+            client = publisher._server.app.test_client()
+            response = client.post(
+                "/data/rdma/resolve",
+                headers={transport.AUTH_HEADER: transport.job_token()},
+                json=dict(
+                    shard_ids=["pixels"], mode="rdma", offset=0, capacity=source.nbytes
+                ),
+            )
+            assert response.status_code == 200
+            return response.get_json()
+
+        with ThreadPoolExecutor(max_workers=7) as readers:
+            offers = list(readers.map(resolve, range(7)))
+        leases = [o["lease"] for o in offers]
+        assert len(set(leases)) == 7
+        assert len({exports.live[k].slot for k in leases}) == 1
+        assert {o["crc"] for o in offers} == {zlib.crc32(source.numpy())}
+        copy.assert_called_once()
+        # Reusing an ID creates a new generation even when the shape is unchanged.
+        rtensor.store("pixels", source + 1)
+        replacement = resolve(None)
+        assert replacement["crc"] != offers[0]["crc"]
+        assert exports.release(leases[0]) and exports.release(leases[0])
+        with pytest.raises(transport.ExportBusy):
+            exports.offer([source], "rdma", 0, source.nbytes)
+        for lease in leases[1:] + [replacement["lease"]]:
+            assert exports.release(lease)
+        assert not exports.live and not exports._shared
+    finally:
+        publisher.close()
+
+
+@linux_only
+def test_shared_window_expiry_retires_slot_after_last_reader(configured, monkeypatch):
+    monkeypatch.setattr(transport.RegisteredBuffer, "start", _fake_registration)
+    source = torch.arange(16, dtype=torch.uint8)
+    exports = transport.runtime.exports
+
+    def offer(offset=0, length=4):
+        return exports.offer([source], "rdma", offset, length, versions=("v1",))
+
+    a, b = offer(), offer()
+    slot = exports.live[a["lease"]].slot
+    for offset, length in ((1, 4), (0, 3)):
+        other = offer(offset, length)
+        assert exports.live[other["lease"]].slot is not slot
+        assert exports.release(other["lease"])
+    assert exports.release(a["lease"], expired=True)
+    assert slot.region[:4] == bytes(range(4))
+    fresh = offer()
+    assert exports.live[fresh["lease"]].slot is not slot
+    assert exports.release(b["lease"])
+    assert slot.region is None
+    assert exports.release(fresh["lease"])
+
+
+@linux_only
+def test_failed_shared_window_can_be_retried(configured, monkeypatch):
+    monkeypatch.setattr(transport.RegisteredBuffer, "start", _fake_registration)
+    exports = transport.runtime.exports
+    source = torch.tensor([1])
+    copying = threading.Event()
+    following = threading.Event()
+    reserve = exports._reserve
+
+    def observe_reserve(*args):
+        reservation = reserve(*args)
+        if not reservation[2]:
+            following.set()
+        return reservation
+
+    def fail_copy(*args, **kwargs):
+        copying.set()
+        assert following.wait(timeout=5)
+        raise OSError("copy failed")
+
+    def offer():
+        return exports.offer([source], "rdma", 0, 8, versions=("v1",))
+
+    with monkeypatch.context() as patch, ThreadPoolExecutor(max_workers=2) as pool:
+        patch.setattr(exports, "_reserve", observe_reserve)
+        patch.setattr(transport, "_copy_window", fail_copy)
+        writer = pool.submit(offer)
+        assert copying.wait(timeout=5)
+        reader = pool.submit(offer)
+        for future in (writer, reader):
+            with pytest.raises(OSError, match="copy failed"):
+                future.result(timeout=10)
+    assert not exports._shared and not exports.live
+    assert exports.release(offer()["lease"])

@@ -178,18 +178,27 @@ def create_engine_module(
             preserve_tensor_aliases = method_name in getattr(
                 engine, "cpu_staged_rpc_methods", ()
             )
-            if preserve_tensor_aliases:
-                args, kwargs = RTensor.localize(
-                    (raw_args, raw_kwargs), preserve_tensor_aliases=True
+            source_error = None
+            try:
+                if preserve_tensor_aliases:
+                    args, kwargs = RTensor.localize(
+                        (raw_args, raw_kwargs), preserve_tensor_aliases=True
+                    )
+                else:
+                    args = RTensor.localize(raw_args)
+                    kwargs = RTensor.localize(raw_kwargs)
+            except Exception as exc:
+                # The DP head still owes its peers the first broadcast.
+                source_error = (
+                    f"RTensor localization failed: {type(exc).__name__}: {exc}"
                 )
-            else:
-                args = RTensor.localize(raw_args)
-                kwargs = RTensor.localize(raw_kwargs)
+                args, kwargs = [], {}
             result = execute_compute(
                 method_name,
                 args,
                 kwargs,
                 require_broadcast=True,
+                source_error=source_error,
             )
             engine = require_engine()
             if (

@@ -514,48 +514,61 @@ def call_engine_method():
         preserve_input_tensor_aliases = _should_stage_rpc_payload_on_cpu(
             engine, method_name
         )
-        args, kwargs = RTensor.localize(
-            (raw_args, raw_kwargs),
-            preserve_tensor_aliases=preserve_input_tensor_aliases,
+        should_broadcast = _should_broadcast_payload(engine=engine, rpc_meta=rpc_meta)
+        preserve_broadcast_aliases = preserve_input_tensor_aliases and getattr(
+            engine, "is_vision_model", False
         )
+        # Only the DP head has inputs. Select the same path on all ranks, before
+        # localization would turn the head's image references into pixel buffers.
+        share_vision = (
+            should_broadcast
+            and preserve_broadcast_aliases
+            and envs.AREAL_NODE_SHARED_VISION.get() == "1"
+        )
+        source_error = None
+        if not share_vision:
+            try:
+                raw_args, raw_kwargs = RTensor.localize(
+                    (raw_args, raw_kwargs),
+                    preserve_tensor_aliases=preserve_input_tensor_aliases,
+                )
+            except Exception as exc:
+                if not should_broadcast:
+                    raise
+                # Peers are already waiting for the DP head's first broadcast.
+                source_error = (
+                    f"RTensor localization failed: {type(exc).__name__}: {exc}"
+                )
+                raw_args, raw_kwargs = [], {}
 
         def execute_in_engine_thread():
             try:
-                args_bcast = args
-                kwargs_bcast = kwargs
-                should_broadcast = _should_broadcast_payload(
-                    engine=engine, rpc_meta=rpc_meta
-                )
+                args_bcast, kwargs_bcast = raw_args, raw_kwargs
                 if should_broadcast:
                     logger.debug(f"Broadcasting RPC payload for method: {method_name}")
                     bcast_group, bcast_device = resolve_broadcast_target(
                         engine, current_platform.current_device(), method_name
                     )
-                    # Model capability is identical on every rank; inspecting
-                    # the local payload would disagree on non-source ranks.
-                    preserve_broadcast_aliases = (
-                        preserve_input_tensor_aliases
-                        and getattr(engine, "is_vision_model", False)
-                    )
-                    broadcast_payload = (
-                        _node_shared_vision
-                        if envs.AREAL_NODE_SHARED_VISION.get() == "1"
-                        else broadcast_tensor_container
-                    )
-                    args_bcast = tensor_container_to(args, bcast_device)
-                    args_bcast = broadcast_payload(
-                        args_bcast,
-                        src_rank=engine.current_data_parallel_head(),
-                        group=bcast_group,
-                        preserve_tensor_aliases=preserve_broadcast_aliases,
-                    )
-                    kwargs_bcast = tensor_container_to(kwargs, bcast_device)
-                    kwargs_bcast = broadcast_payload(
-                        kwargs_bcast,
-                        src_rank=engine.current_data_parallel_head(),
-                        group=bcast_group,
-                        preserve_tensor_aliases=preserve_broadcast_aliases,
-                    )
+                    src_rank = engine.current_data_parallel_head()
+                    if share_vision:
+                        args_bcast, kwargs_bcast = _node_shared_vision(
+                            (raw_args, raw_kwargs),
+                            src_rank=src_rank,
+                            group=bcast_group,
+                            preserve_tensor_aliases=True,
+                            pixel_ranks=getattr(engine, "vision_pixel_ranks", None),
+                        )
+                    else:
+                        args_bcast, kwargs_bcast = (
+                            broadcast_tensor_container(
+                                tensor_container_to(value, bcast_device),
+                                src_rank=src_rank,
+                                group=bcast_group,
+                                preserve_tensor_aliases=preserve_broadcast_aliases,
+                                source_error=source_error,
+                            )
+                            for value in (raw_args, raw_kwargs)
+                        )
                     logger.debug("Broadcasting RPC payload done.")
 
                 logger.debug(f"Calling engine '{engine_name}' method: {method_name}")
