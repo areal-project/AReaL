@@ -75,6 +75,7 @@ LOGGER_COLORS_EXACT = {
     "SGLangMTPBridge": "white",
     "VLLMWrapper": "white",
     "RemoteInfEngine": "white",
+    "SeerRouter": "white",
     "vLLMEngine": "white",
     # Dataset - green
     "Dataset": "light_green",

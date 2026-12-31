@@ -348,6 +348,36 @@ async def areal_set_weight_meta_xccl_lora(
     return build_response(ret_list)
 
 
+@router.get("/areal_get_scheduler_load")
+async def areal_get_scheduler_load(raw_request: Request):
+    """Return live scheduler load metrics for SEER length-aware routing.
+
+    Response: ``{"running_output_tokens": int, "kv_cache_usage": float,
+    "running_requests": int}``. Any unsupported engine state returns an
+    ``{"error": ...}`` payload so callers silently fall back to EMA estimates.
+    """
+    llm = getattr(raw_request.app.state, "engine_client", None)
+    if llm is None:
+        return JSONResponse({"error": "engine_client unavailable"})
+    try:
+        ret_list = await llm.collective_rpc("areal_get_scheduler_load")
+    except Exception as exc:  # noqa: BLE001 - read-only best-effort probe
+        return JSONResponse({"error": str(exc)})
+    for item in ret_list or []:
+        if isinstance(item, dict) and item.get("error") is None:
+            return JSONResponse(
+                {
+                    "running_output_tokens": int(
+                        item.get("running_output_tokens", 0) or 0
+                    ),
+                    "kv_cache_usage": float(item.get("kv_cache_usage", 0.0) or 0.0),
+                    "running_requests": int(item.get("running_requests", 0) or 0),
+                }
+            )
+    errors = [item.get("error") for item in ret_list or [] if isinstance(item, dict)]
+    return JSONResponse({"error": errors[0] if errors else "no scheduler load data"})
+
+
 @router.post("/areal_pause_generation")
 async def areal_pause_generation(raw_request: Request):
     logger.info("API server starts areal_pause_generation and aborts all requests")

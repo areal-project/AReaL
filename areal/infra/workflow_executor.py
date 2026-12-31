@@ -1398,7 +1398,11 @@ class WorkflowExecutor:
 
             # Set workflow execution context
             workflow_context.set(
-                WorkflowContext(is_eval=pending_task.is_eval, task_id=task_id)
+                WorkflowContext(
+                    is_eval=pending_task.is_eval,
+                    task_id=task_id,
+                    prompt_id=str(task_id),
+                )
             )
 
             manager = self.staleness_manager
