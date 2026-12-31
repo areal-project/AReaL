@@ -952,19 +952,20 @@ class LocalScheduler(Scheduler):
 
             self._workers[role] = workers
 
+            if self.exp_config is not None:
+                for worker_rank, worker_info in enumerate(workers):
+                    self._configure_worker(worker_info, worker_rank)
+
             logger.info(
                 f"Successfully created {len(workers)} workers for role '{role}'"
             )
 
         except Exception as e:
+            self._workers.pop(role, None)
             self._cleanup_workers(workers)
             if isinstance(e, SchedulerError):
                 raise
             raise WorkerCreationError(role, "Unexpected error", str(e)) from e
-
-        if self.exp_config is not None:
-            for worker_rank, worker_info in enumerate(workers):
-                self._configure_worker(worker_info, worker_rank)
 
         return worker_ids
 
@@ -1012,57 +1013,45 @@ class LocalScheduler(Scheduler):
         workers = self._workers[role]
         timeout = timeout if timeout is not None else self.startup_timeout
 
-        self._check_worker_health(role)
-
-        start_time = time.time()
-        ready_workers = set()
-
-        while len(ready_workers) < len(workers):
-            if time.time() - start_time > timeout:
-                raise WorkerTimeoutError(
-                    role,
-                    timeout,
-                )
-
-            for worker_info in workers:
-                if worker_info.worker.id in ready_workers:
-                    continue
-
-                # Forked workers have process=None - skip process check for them
-                if (
-                    worker_info.process is not None
-                    and worker_info.process.poll() is not None
-                ):
-                    stderr = self._read_log_tail(worker_info.log_file)
-                    raise WorkerFailedError(
-                        worker_info.worker.id,
-                        worker_info.process.returncode,
-                        stderr,
-                    )
-
-                if self._is_worker_ready(worker_info):
-                    ready_workers.add(worker_info.worker.id)
-                    logger.debug(f"Worker {worker_info.worker.id} is ready")
-
-            if len(ready_workers) < len(workers):
-                time.sleep(self.health_check_interval)
-
+        self._wait_for_workers(role, workers, timeout, self.health_check_interval)
         logger.info(f"All {len(workers)} workers for role '{role}' are ready")
         return [w.worker for w in workers]
 
-    def _is_worker_ready(self, worker_info: WorkerInfo) -> bool:
+    def _wait_for_workers(
+        self, role: str, workers: list[WorkerInfo], timeout: float, interval: float
+    ) -> None:
+        deadline = time.monotonic() + timeout
+        pending = list(workers)
+        self._check_worker_health(role)
+        while pending:
+            waiting = []
+            for info in pending:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise WorkerTimeoutError(role, timeout)
+                if not self._is_worker_ready(info, timeout=min(2.0, remaining)):
+                    waiting.append(info)
+
+            # A previously ready process can exit while its peers are starting.
+            self._check_worker_health(role)
+            pending = waiting
+            if pending:
+                time.sleep(min(interval, max(0.0, deadline - time.monotonic())))
+
+    def _is_worker_ready(self, worker_info: WorkerInfo, timeout: float = 2.0) -> bool:
         port = int(worker_info.worker.worker_ports[0])
         url = f"http://{format_hostport(worker_info.worker.ip, port)}/health"
 
         try:
-            response = requests.get(url, timeout=2.0)
+            response = requests.get(url, timeout=timeout)
             return response.status_code == 200
         except Exception:
             return False
 
     def _configure_worker(self, worker_info: WorkerInfo, worker_rank: int):
-        while not self._is_worker_ready(worker_info):
-            time.sleep(0.1)
+        self._wait_for_workers(
+            worker_info.role, [worker_info], self.startup_timeout, 0.1
+        )
 
         worker_id = worker_info.worker.id
         port = int(worker_info.worker.worker_ports[0])
