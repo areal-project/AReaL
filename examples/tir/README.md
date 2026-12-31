@@ -228,6 +228,9 @@ Notes:
 - The tool uses the Daytona v2 API (`daytona>=2.20,<3`), which is Daytona Cloud only.
   Each trajectory gets its own sandbox, which is deleted when the trajectory ends or, at
   the latest, after `lifetime_seconds` (default 3600).
+- When Daytona has no free capacity, a new sandbox waits in a queue for up to
+  `create_timeout` (default 60 seconds). After that it is deleted, the tool call returns
+  an error, and the next call tries again with a new sandbox.
 - The stock `ToolRegistry` uses Daytona's default sandbox settings (the platform default
   image). The code interpreter works out of the box, including with
   `network_block_all=True`. If you want to pin a registered image (`snapshot=`), a

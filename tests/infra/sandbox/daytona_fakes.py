@@ -91,21 +91,18 @@ class FakeImages:
 
 
 class FakeSandbox:
-    def __init__(self, sandbox_id: str, results: list[Any]):
+    def __init__(self, sandbox_id: str, client: FakeV2Client):
         self.id = sandbox_id
-        self.state = "started"
-        self._results = results
+        self.state = client.sandbox_state
+        self._client = client
         self.run_calls: list[tuple[str, dict[str, Any]]] = []
         self.wait_calls: list[dict[str, Any]] = []
-        self.wait_error: BaseException | None = None
         self.wait_started = asyncio.Event()
-        self.hang_on_wait = False
-        self.deleted = False
 
     async def run_code(self, code: str, /, **kwargs: Any) -> sdk.InterpreterResult:
         _bind("sandbox", "run_code", code, **kwargs)
         self.run_calls.append((code, kwargs))
-        result = self._results.pop(0)
+        result = self._client.results.pop(0)
         if isinstance(result, BaseException):
             raise result
         return result
@@ -114,15 +111,11 @@ class FakeSandbox:
         _bind("sandbox", "wait", **kwargs)
         self.wait_calls.append(kwargs)
         self.wait_started.set()
-        if self.hang_on_wait:
+        if self._client.hang_on_wait:
             await asyncio.Future()
-        if self.wait_error is not None:
-            raise self.wait_error
+        if self._client.wait_error is not None:
+            raise self._client.wait_error
         return self
-
-    async def delete(self, **kwargs: Any) -> None:
-        _bind("sandbox", "delete", **kwargs)
-        self.deleted = True
 
 
 class FakeV2Client:
@@ -134,19 +127,32 @@ class FakeV2Client:
         self.deleted: list[str] = []
         self.sandboxes: dict[str, FakeSandbox] = {}
         self.created: list[FakeSandbox] = []
+        self.sandbox_state = "started"
         self.wait_error: BaseException | None = None
         self.hang_on_wait = False
+        # Set to hold back the response of an accepted create, or a delete.
+        self.hold_create: asyncio.Event | None = None
+        self.hold_delete: asyncio.Event | None = None
+        self.closed = False
+
+    def _add_sandbox(self, sandbox_id: str) -> FakeSandbox:
+        sandbox = FakeSandbox(sandbox_id, self)
+        self.sandboxes[sandbox_id] = sandbox
+        self.created.append(sandbox)
+        return sandbox
 
     async def create(self, image: str | None = None, /, **kwargs: Any) -> FakeSandbox:
         _bind("client", "create", image, **kwargs)
         self.create_calls.append((image, kwargs))
         if self.create_errors:
-            raise self.create_errors.pop(0)
-        sandbox = FakeSandbox(f"sbx_fake{len(self.sandboxes) + 1}", self.results)
-        sandbox.wait_error = self.wait_error
-        sandbox.hang_on_wait = self.hang_on_wait
-        self.sandboxes[sandbox.id] = sandbox
-        self.created.append(sandbox)
+            error = self.create_errors.pop(0)
+            if isinstance(error, sdk.SandboxTerminalStateError):
+                # Accepted, then failed: the sandbox exists.
+                self._add_sandbox(error.sandbox_id)
+            raise error
+        sandbox = self._add_sandbox(f"sbx_fake{len(self.created) + 1}")
+        if self.hold_create is not None:
+            await self.hold_create.wait()
         return sandbox
 
     async def get(self, sandbox_id: str, /, **kwargs: Any) -> FakeSandbox:
@@ -155,11 +161,17 @@ class FakeV2Client:
 
     async def delete(self, sandbox: Any, /, **kwargs: Any) -> None:
         _bind("client", "delete", sandbox, **kwargs)
+        # A request takes a moment; a client closed meanwhile refuses it.
+        await asyncio.sleep(0.01)
+        if self.hold_delete is not None:
+            await self.hold_delete.wait()
+        if self.closed:
+            raise sdk.ClientClosedError()
         sandbox_id = sandbox if isinstance(sandbox, str) else sandbox.id
         if sandbox_id not in self.sandboxes:
             raise sdk.NotFoundError("not found", status_code=404, code="NOT_FOUND")
         self.deleted.append(sandbox_id)
-        self.sandboxes.pop(sandbox_id).deleted = True
+        del self.sandboxes[sandbox_id]
 
 
 class FakeAsyncDaytona:
@@ -170,7 +182,9 @@ class FakeAsyncDaytona:
     def __init__(self, config: Any = None):
         self.config = config
         self.v2 = FakeAsyncDaytona.v2_client or FakeV2Client()
+        self.v2.closed = False
         self.close_calls = 0
 
     async def close(self) -> None:
         self.close_calls += 1
+        self.v2.closed = True

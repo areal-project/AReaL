@@ -10,7 +10,7 @@ import math
 import os
 import re
 import uuid
-from collections.abc import Mapping
+from collections.abc import Coroutine, Mapping
 from pathlib import Path
 from types import ModuleType
 from typing import TYPE_CHECKING, Any
@@ -33,9 +33,9 @@ DEFAULT_CONNECTION_POOL_MAXSIZE = 1024
 
 _CREATE_ATTEMPTS = 3
 _CREATE_RETRY_MAX_DELAY_SECONDS = 10.0
-# Cleanup after a cancelled start wait must finish even though the caller is
-# already cancelled; bound it so a stuck delete cannot hang the waiter.
-_CANCELLED_DELETE_TIMEOUT_SECONDS = 10.0
+# Bounds the cleanup of a sandbox that did not start, so a stuck delete cannot hang
+# the caller.
+_CLEANUP_TIMEOUT_SECONDS = 10.0
 _ANSI_ESCAPE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
 _IPYTHON_RULE = re.compile(r"-{10,}")
 _IPYTHON_HEADER = re.compile(r"\S+\s+Traceback \(most recent call last\)")
@@ -202,12 +202,19 @@ async def acreate_sandbox(
 ):
     """Create a v2 sandbox and wait until it is started.
 
+    Without free capacity Daytona queues the create. ``create_timeout`` bounds the
+    queue and our own wait. A sandbox that has not started by then is deleted, so it
+    cannot start unnoticed later, and ``QueueTimeoutError`` is raised if it never
+    left the queue. A cancelled caller leaves no sandbox behind either.
+
     Transient create failures are retried with one idempotency key, so an
     ambiguous failure (the API committed the sandbox but the response was lost)
-    cannot create a second sandbox. A sandbox that does not start is deleted,
-    including when the waiter is cancelled before the caller records its id.
+    cannot create a second sandbox. Every call uses a new key, because Daytona
+    returns a failed sandbox again for its old key.
     """
     sdk = load_daytona_v2()
+    # Whole seconds for the API; at least 1, because the SDK reads 0 as no limit.
+    start_timeout = max(1, math.ceil(create_timeout))
     lifecycle_policy = {
         "timeout_seconds": lifetime_seconds,
         "on_timeout": "stop" if persistent else "delete",
@@ -220,70 +227,87 @@ async def acreate_sandbox(
         "lifecycle_policy": lifecycle_policy,
         "region": region,
         "idempotency_key": uuid.uuid4().hex,
+        # Return at once: a cancelled caller needs the id to delete the sandbox.
         "wait_seconds": 0,
-        "create_timeout_seconds": max(1, math.ceil(create_timeout)),
+        "create_timeout_seconds": start_timeout,
     }
     if network_block_all:
         kwargs["network_policy"] = {"block_all": True}
 
-    for attempt in range(1, _CREATE_ATTEMPTS + 1):
-        try:
-            sandbox = await daytona.create(image, **kwargs)
-            break
-        except Exception as exc:
-            if attempt == _CREATE_ATTEMPTS or not _is_retryable_create_error(exc, sdk):
-                raise
-            delay = getattr(exc, "retry_after_seconds", None) or 2**attempt
-            logger.warning(
-                "Daytona sandbox create failed (%s); retrying in %ss", exc, delay
-            )
-            await asyncio.sleep(min(delay, _CREATE_RETRY_MAX_DELAY_SECONDS))
-
     try:
-        await sandbox.wait(until="started", timeout=create_timeout)
-    except asyncio.CancelledError:
-        await _adelete_sandbox_after_cancel(sandbox)
-        raise
-    except Exception:
-        try:
-            await sandbox.delete(timeout=create_timeout)
-        except Exception as exc:
-            logger.warning("Failed to delete Daytona sandbox %s: %s", sandbox.id, exc)
+        for attempt in range(1, _CREATE_ATTEMPTS + 1):
+            # Shielded, because a cancelled request may still create a sandbox and
+            # only the response says which one to delete.
+            create = asyncio.ensure_future(daytona.create(image, **kwargs))
+            try:
+                sandbox = await asyncio.shield(create)
+                break
+            except Exception as exc:
+                if attempt == _CREATE_ATTEMPTS or not _is_retryable_create_error(
+                    exc, sdk
+                ):
+                    raise
+                delay = getattr(exc, "retry_after_seconds", None) or 2**attempt
+                logger.warning(
+                    "Daytona sandbox create failed (%s); retrying in %ss", exc, delay
+                )
+                await asyncio.sleep(min(delay, _CREATE_RETRY_MAX_DELAY_SECONDS))
+        await _await_started(sandbox, start_timeout, sdk)
+    except (Exception, asyncio.CancelledError):
+        await _afinish(_adelete_created(daytona, create))
         raise
     return sandbox
 
 
-async def _adelete_sandbox_after_cancel(sandbox: Any) -> None:
-    """Delete ``sandbox`` while the current task is being cancelled.
+async def _await_started(sandbox: Any, timeout: int, sdk: ModuleType) -> None:
+    """Wait until ``sandbox`` is started; raise ``QueueTimeoutError`` if never placed.
 
-    ``asyncio.shield`` keeps the delete running if this waiter is cancelled
-    again; the wait is bounded so cleanup cannot hang indefinitely.
+    ``create()`` raises that error itself, but ``wait()`` raises the same errors for a
+    sandbox that never left the queue as for one that did not boot.
     """
-    timeout = _CANCELLED_DELETE_TIMEOUT_SECONDS
-    delete_task = asyncio.create_task(sandbox.delete(timeout=timeout))
     try:
-        await asyncio.wait_for(asyncio.shield(delete_task), timeout=timeout)
-    except TimeoutError:
-        delete_task.cancel()
-        logger.warning(
-            "Timed out deleting Daytona sandbox %s after start was cancelled",
-            sandbox.id,
+        await sandbox.wait(until="started", timeout=timeout)
+    except (sdk.RequestTimeoutError, sdk.SandboxTerminalStateError) as exc:
+        never_placed = (
+            sandbox.state == "queued"
+            or getattr(exc, "reason", None) == "queue_timed_out"
         )
+        if not never_placed:
+            raise
+        raise sdk.QueueTimeoutError(
+            sandbox.id, "error", reason="queue_timed_out", operation="create"
+        ) from exc
+
+
+async def _adelete_created(daytona: Any, create: asyncio.Future) -> None:
+    """Delete the sandbox that ``create`` made, if it made one."""
+    sandbox_id = None
+    try:
+        async with asyncio.timeout(_CLEANUP_TIMEOUT_SECONDS):
+            try:
+                sandbox_id = (await create).id
+            except Exception as exc:
+                # Only a create that was accepted and then failed names a sandbox.
+                sandbox_id = getattr(exc, "sandbox_id", None)
+            if sandbox_id is not None:
+                await daytona.delete(sandbox_id)
     except Exception as exc:
-        logger.warning("Failed to delete Daytona sandbox %s: %s", sandbox.id, exc)
-    except asyncio.CancelledError:
+        logger.warning(
+            "Failed to delete Daytona sandbox %s: %r", sandbox_id or "(unknown id)", exc
+        )
+
+
+async def _afinish(cleanup: Coroutine[Any, Any, None]) -> None:
+    """Run ``cleanup`` to its end, even if the caller is cancelled meanwhile."""
+    task = asyncio.ensure_future(cleanup)
+    cancelled = None
+    while not task.done():
         try:
-            await asyncio.wait_for(asyncio.shield(delete_task), timeout=timeout)
-        except TimeoutError:
-            if not delete_task.done():
-                delete_task.cancel()
-            logger.warning(
-                "Timed out deleting Daytona sandbox %s after start was cancelled",
-                sandbox.id,
-            )
-        except Exception as exc:
-            logger.warning("Failed to delete Daytona sandbox %s: %s", sandbox.id, exc)
-        raise
+            await asyncio.wait({task})
+        except asyncio.CancelledError as exc:
+            cancelled = exc
+    if cancelled is not None:
+        raise cancelled
 
 
 def strip_ansi(text: str) -> str:

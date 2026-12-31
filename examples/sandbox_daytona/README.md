@@ -27,6 +27,10 @@ uv run python examples/sandbox_daytona/reward_example.py
 - Sandboxes are deleted on `close()` and, at the latest, when `lifetime_seconds`
   (default 3600) expires. The lifetime is wall-clock time and is not extended by
   activity, so raise it for long-lived runners.
+- When Daytona has no free capacity, a new sandbox waits in a queue. `create_timeout`
+  (default 60 seconds) limits the wait: a sandbox that has not started by then is
+  deleted. If it never left the queue, `start()` raises `daytona.v2.QueueTimeoutError`
+  and `run()` returns `exit_code=124`. The next `run()` tries again with a new sandbox.
 - Without `image` or `snapshot`, sandboxes boot the Daytona platform default image
   (Debian, Python 3.12, no matplotlib). Pass a registry reference
   (`image="python:3.12"`), a `daytona.v2.ImageBuilder` (for example

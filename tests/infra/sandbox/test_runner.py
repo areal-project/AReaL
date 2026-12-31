@@ -5,8 +5,10 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import importlib.util
 import os
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -444,37 +446,181 @@ def test_runner_retries_transient_create_with_same_idempotency_key(
 
 
 @requires_daytona_sdk
-def test_runner_deletes_sandbox_that_fails_to_start(fake_daytona):
-    from daytona.v2 import RequestTimeoutError
+def test_runner_stops_retrying_create_after_bounded_attempts(fake_daytona, monkeypatch):
+    from daytona.v2 import ServiceUnavailableError
 
-    fake_daytona.wait_error = RequestTimeoutError("not started", status_code=408)
-    runner = DaytonaRunner()
+    monkeypatch.setattr(sdk_module, "_CREATE_RETRY_MAX_DELAY_SECONDS", 0.0)
+    fake_daytona.create_errors.extend(
+        ServiceUnavailableError("unavailable", status_code=503) for _ in range(10)
+    )
 
-    with pytest.raises(RequestTimeoutError):
-        runner.start()
+    with pytest.raises(ServiceUnavailableError):
+        DaytonaRunner().start()
 
-    assert fake_daytona.created[0].deleted
-    assert fake_daytona.deleted == []
+    assert len(fake_daytona.create_calls) == 3
+
+
+@requires_daytona_sdk
+def test_runner_does_not_retry_create_over_organization_limit(fake_daytona):
+    from daytona.v2 import LimitExceededError
+
+    fake_daytona.create_errors.append(
+        LimitExceededError("limit reached", status_code=429, limit="max_queued_vms")
+    )
+
+    with pytest.raises(LimitExceededError):
+        DaytonaRunner().start()
+
+    assert len(fake_daytona.create_calls) == 1
+
+
+@requires_daytona_sdk
+def test_runner_bounds_queue_and_wait_with_create_timeout(fake_daytona):
+    with DaytonaRunner(create_timeout=7.2):
+        pass
+
+    assert fake_daytona.create_calls[0][1]["create_timeout_seconds"] == 8
+    assert fake_daytona.created[0].wait_calls == [{"until": "started", "timeout": 8}]
+
+
+@requires_daytona_sdk
+@pytest.mark.parametrize(
+    "error",
+    [
+        lambda sdk: sdk.RequestTimeoutError("not started", status_code=408),
+        lambda sdk: sdk.SandboxTerminalStateError(
+            "sbx_fake1", "error", raw_state="failed", reason="boot_timed_out"
+        ),
+    ],
+    ids=["own_timeout", "boot_timed_out"],
+)
+def test_runner_deletes_sandbox_that_fails_to_start(fake_daytona, error):
+    import daytona.v2 as sdk
+
+    fake_daytona.sandbox_state = "starting"
+    fake_daytona.wait_error = error(sdk)
+
+    with pytest.raises(type(fake_daytona.wait_error)) as raised:
+        DaytonaRunner().start()
+
+    assert raised.value is fake_daytona.wait_error
+    assert fake_daytona.deleted == ["sbx_fake1"]
+
+
+def _queue_our_timeout(client, sdk):
+    """Our own wait ends while the sandbox is still queued."""
+    client.sandbox_state = "queued"
+    client.wait_error = sdk.RequestTimeoutError("not started", status_code=408)
+
+
+def _queue_platform_gives_up(client, sdk):
+    """Daytona gives up first: ``wait()`` only reports the failed state."""
+    client.wait_error = sdk.SandboxTerminalStateError(
+        "sbx_fake1", "error", raw_state="failed", reason="queue_timed_out"
+    )
+
+
+def _queue_create_raises(client, sdk):
+    """A replayed create returns the sandbox that already timed out."""
+    client.create_errors.append(
+        sdk.QueueTimeoutError(
+            "sbx_fake1", "error", raw_state="failed", reason="queue_timed_out"
+        )
+    )
+
+
+queue_timeouts = pytest.mark.parametrize(
+    "queue_timeout",
+    [_queue_our_timeout, _queue_platform_gives_up, _queue_create_raises],
+)
+
+
+@requires_daytona_sdk
+@queue_timeouts
+def test_runner_raises_queue_timeout_and_deletes_sandbox(fake_daytona, queue_timeout):
+    import daytona.v2 as sdk
+
+    queue_timeout(fake_daytona, sdk)
+
+    with pytest.raises(sdk.QueueTimeoutError, match="timed out in the queue"):
+        DaytonaRunner().start()
+
+    assert len(fake_daytona.create_calls) == 1
+    assert fake_daytona.deleted == ["sbx_fake1"]
+
+
+@requires_daytona_sdk
+@queue_timeouts
+def test_runner_uses_new_idempotency_key_after_queue_timeout(
+    fake_daytona, queue_timeout
+):
+    import daytona.v2 as sdk
+
+    from tests.infra.sandbox.daytona_fakes import interpreter_result
+
+    queue_timeout(fake_daytona, sdk)
+    fake_daytona.results.append(interpreter_result(stdout="ok\n"))
+
+    with contextlib.closing(DaytonaRunner()) as runner:
+        queued = runner.run("print('ok')")
+        fake_daytona.wait_error = None
+        started = runner.run("print('ok')")
+
+    assert queued.exit_code == 124
+    assert "timed out in the queue" in queued.error
+    assert started == DaytonaRunResult(stdout="ok\n")
+    keys = [kwargs["idempotency_key"] for _, kwargs in fake_daytona.create_calls]
+    assert len(set(keys)) == len(keys) == 2
+    assert fake_daytona.deleted == ["sbx_fake1", "sbx_fake2"]
+
+
+@requires_daytona_sdk
+def test_runner_deletes_sandbox_when_start_is_interrupted(fake_daytona, monkeypatch):
+    fake_daytona.hang_on_wait = True
+    submit = asyncio.run_coroutine_threadsafe
+
+    def submit_start_then_interrupt(coro, loop):
+        future = submit(coro, loop)
+        monkeypatch.setattr(runner_module.asyncio, "run_coroutine_threadsafe", submit)
+
+        def result():
+            while not (fake_daytona.created and fake_daytona.created[0].wait_calls):
+                time.sleep(0.001)
+            raise KeyboardInterrupt
+
+        future.result = result
+        return future
+
+    monkeypatch.setattr(
+        runner_module.asyncio, "run_coroutine_threadsafe", submit_start_then_interrupt
+    )
+
+    with pytest.raises(KeyboardInterrupt):
+        DaytonaRunner().start()
+
+    assert fake_daytona.deleted == ["sbx_fake1"]
+
+
+def _acreate_sandbox(client):
+    return sdk_module.acreate_sandbox(
+        client,
+        image=None,
+        resources=None,
+        env=None,
+        labels=None,
+        network_block_all=False,
+        lifetime_seconds=60,
+        persistent=False,
+        region=None,
+        create_timeout=5,
+    )
 
 
 @requires_daytona_sdk
 @pytest.mark.asyncio
 async def test_acreate_sandbox_deletes_sandbox_when_wait_is_cancelled(fake_daytona):
     fake_daytona.hang_on_wait = True
-    task = asyncio.create_task(
-        sdk_module.acreate_sandbox(
-            fake_daytona,
-            image=None,
-            resources=None,
-            env=None,
-            labels=None,
-            network_block_all=False,
-            lifetime_seconds=60,
-            persistent=False,
-            region=None,
-            create_timeout=5,
-        )
-    )
+    task = asyncio.create_task(_acreate_sandbox(fake_daytona))
 
     while not fake_daytona.created:
         await asyncio.sleep(0)
@@ -484,7 +630,48 @@ async def test_acreate_sandbox_deletes_sandbox_when_wait_is_cancelled(fake_dayto
     with pytest.raises(asyncio.CancelledError):
         await task
 
-    assert fake_daytona.created[0].deleted
+    assert fake_daytona.deleted == ["sbx_fake1"]
+
+
+@requires_daytona_sdk
+@pytest.mark.asyncio
+async def test_acreate_sandbox_deletes_sandbox_when_create_is_cancelled(fake_daytona):
+    # Daytona accepted the create, but its response has not arrived yet.
+    fake_daytona.hold_create = asyncio.Event()
+    task = asyncio.create_task(_acreate_sandbox(fake_daytona))
+
+    while not fake_daytona.created:
+        await asyncio.sleep(0)
+    task.cancel()
+    await asyncio.sleep(0.01)
+    fake_daytona.hold_create.set()
+
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    assert fake_daytona.deleted == ["sbx_fake1"]
+
+
+@requires_daytona_sdk
+@pytest.mark.asyncio
+async def test_acreate_sandbox_finishes_delete_when_cancelled_meanwhile(fake_daytona):
+    from daytona.v2 import RequestTimeoutError
+
+    fake_daytona.wait_error = RequestTimeoutError("not started", status_code=408)
+    fake_daytona.hold_delete = asyncio.Event()
+    task = asyncio.create_task(_acreate_sandbox(fake_daytona))
+
+    await asyncio.sleep(0.05)
+    task.cancel()
+    await asyncio.sleep(0.01)
+    task.cancel()
+    await asyncio.sleep(0.01)
+    fake_daytona.hold_delete.set()
+
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    assert fake_daytona.deleted == ["sbx_fake1"]
 
 
 @pytest.mark.integration

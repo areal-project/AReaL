@@ -212,6 +212,31 @@ async def test_daytona_python_tool_returns_sdk_errors(fake_daytona):
     assert "kernel unavailable" in result
 
 
+@requires_daytona_sdk
+@pytest.mark.asyncio
+async def test_daytona_python_tool_starts_new_sandbox_after_queue_timeout(fake_daytona):
+    from daytona.v2 import RequestTimeoutError
+
+    from tests.infra.sandbox.daytona_fakes import interpreter_result
+
+    fake_daytona.sandbox_state = "queued"
+    fake_daytona.wait_error = RequestTimeoutError("not started", status_code=408)
+    fake_daytona.results.append(interpreter_result(stdout="1\n"))
+    tool = DaytonaPythonTool()
+
+    queued_result, queued_status = await tool.aexecute({"code": "print(1)"})
+    fake_daytona.wait_error = None
+    started = await tool.aexecute({"code": "print(1)"})
+    await tool.aclose()
+
+    assert queued_status == ToolCallStatus.ERROR
+    assert "timed out in the queue" in queued_result
+    assert started == ("1", ToolCallStatus.SUCCESS)
+    keys = [kwargs["idempotency_key"] for _, kwargs in fake_daytona.create_calls]
+    assert len(set(keys)) == len(keys) == 2
+    assert fake_daytona.deleted == ["sbx_fake1", "sbx_fake2"]
+
+
 @pytest.mark.integration
 @pytest.mark.skipif(
     not _has_daytona_credentials(), reason="DAYTONA_API_KEY is required"

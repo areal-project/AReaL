@@ -68,6 +68,16 @@ def test_v2_exports_types_and_errors_used_by_areal():
     }
 
 
+def test_queue_timeout_error_is_a_timeout_that_names_the_sandbox():
+    error = sdk.QueueTimeoutError(
+        "sbx_1", "error", reason="queue_timed_out", operation="create"
+    )
+
+    assert isinstance(error, daytona.DaytonaTimeoutError)
+    assert isinstance(error, sdk.SandboxTerminalStateError)
+    assert (error.sandbox_id, error.reason) == ("sbx_1", "queue_timed_out")
+
+
 def test_load_daytona_v2_rejects_sdk_without_queue_timeouts(monkeypatch):
     # SDK 2.0 to 2.19 have the v2 namespace but do not handle queued sandboxes.
     monkeypatch.delattr(sdk, "QueueTimeoutError")
@@ -110,7 +120,6 @@ def test_sandbox_and_interpreter_result_shapes():
         sdk.AsyncSandbox.run_code
     )
     assert {"until", "timeout"} <= _parameters(sdk.AsyncSandbox.wait)
-    assert {"timeout"} <= _parameters(sdk.AsyncSandbox.delete)
 
     result_fields = {field.name for field in dataclasses.fields(sdk.InterpreterResult)}
     assert {"process", "results", "logs", "error"} <= result_fields

@@ -73,7 +73,10 @@ class DaytonaRunner:
         network_block_all: Block all outbound traffic. The code interpreter
             works out of the box on stock images.
         labels: Sandbox labels.
-        create_timeout: Seconds to wait for the image and for the sandbox to start.
+        create_timeout: Seconds to wait for the image, and then for the sandbox to
+            start. Without free capacity the sandbox waits in Daytona's queue. If it
+            has not started in time it is deleted, and ``start()`` raises
+            ``daytona.v2.QueueTimeoutError`` if it never left the queue.
         default_timeout: Default ``run()`` timeout in seconds.
         language: ``"python"``, ``"typescript"`` or ``"javascript"``.
         ephemeral: Delete the sandbox when its lifetime ends. ``False`` creates a
@@ -124,7 +127,7 @@ class DaytonaRunner:
         self._loop: asyncio.AbstractEventLoop | None = None
         self._thread: threading.Thread | None = None
         self._loop_lock = threading.Lock()
-        self._sandbox_lock: asyncio.Lock | None = None
+        self._sandbox_lock = asyncio.Lock()
 
     def _ensure_loop(self) -> asyncio.AbstractEventLoop:
         if self._closed:
@@ -205,8 +208,6 @@ class DaytonaRunner:
     async def _aget_sandbox(self):
         if self._sandbox is not None:
             return self._sandbox
-        if self._sandbox_lock is None:
-            self._sandbox_lock = asyncio.Lock()
         async with self._sandbox_lock:
             if self._sandbox is not None:
                 return self._sandbox
@@ -258,9 +259,10 @@ class DaytonaRunner:
             elapsed = time.monotonic() - started
         except self._sdk.DaytonaError as exc:
             # Timeouts of the setup requests are reported like run timeouts.
-            if exc.status_code == 408:
-                return failed(str(exc), TIMEOUT_EXIT_CODE)
-            return failed(str(exc), 1)
+            timed_out = exc.status_code == 408 or isinstance(
+                exc, self._sdk.QueueTimeoutError
+            )
+            return failed(str(exc), TIMEOUT_EXIT_CODE if timed_out else 1)
 
         return self._to_result(
             response,
@@ -337,9 +339,12 @@ class DaytonaRunner:
             self._stop_loop()
 
     async def _aclose(self) -> None:
-        sandbox_id = self._sandbox_id
-        self._sandbox_id = None
-        self._sandbox = None
+        # A start in flight (e.g. interrupted by Ctrl-C) holds the lock until its
+        # sandbox is recorded or deleted, and it needs the open client for that.
+        async with self._sandbox_lock:
+            sandbox_id = self._sandbox_id
+            self._sandbox_id = None
+            self._sandbox = None
 
         try:
             if sandbox_id is not None:
