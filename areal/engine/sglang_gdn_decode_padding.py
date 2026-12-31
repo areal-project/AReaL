@@ -123,6 +123,12 @@ DYNAMIC_NEW = """\
 """
 
 _PATCHES = {
+    # SGLang 0.5.20 with the FP32 GDN verify patch.
+    "d7c4837f2f04bfdd6d6e7afd0b5f6824b9a19a5d8c6220ee9eda370061b57df5": (
+        DYNAMIC_OLD,
+        DYNAMIC_NEW,
+        "1e5b391141506b8df5df7b1f687a25a69ac9267de8f4ce9713070f8890cfa9d9",
+    ),
     # SGLang 0.5.19.dev125+g119b5ffe4, FlashInfer 0.6.17.
     "bf788d1a19d71cdb5ff05909a5725a47b7c487d6d06fd4ec1a1c4e551efd984a": (
         PINNED_OLD,
@@ -162,6 +168,30 @@ def patched_source(source: bytes) -> bytes:
         target_relative=TARGET_RELATIVE,
         replacements_by_sha256={digest: [(old, new)]},
         patched_sha256=patched_digest,
+    )
+
+
+def supports_flashinfer_fp32_gdn() -> bool:
+    """Check the indexed state and verification paths used by the opt-in patch."""
+    try:
+        from sglang.srt.layers.attention.linear.kernels.gdn_flashinfer import (
+            FlashInferGDNKernel,
+        )
+
+        kernel = FlashInferGDNKernel()
+        from flashinfer import gdn_decode
+    except (ImportError, OSError, RuntimeError):
+        return False
+
+    # The public wrappers can exist even when FlashInfer failed to import
+    # their optional implementations. Require both implementations as well.
+    return (
+        bool(getattr(kernel, "use_state_pool", False))
+        and bool(getattr(kernel, "supports_target_verify", False))
+        and callable(getattr(kernel, "_decode_fn", None))
+        and callable(getattr(kernel, "_mtp_fp32_fn", None))
+        and callable(getattr(gdn_decode, "run_pretranspose_decode", None))
+        and callable(getattr(gdn_decode, "run_mtp_decode", None))
     )
 
 
