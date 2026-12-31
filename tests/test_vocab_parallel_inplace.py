@@ -91,6 +91,85 @@ def test_regular_entropy_path_remains_differentiable():
     )
 
 
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16, torch.float64])
+@pytest.mark.parametrize("temperature", [0.7, 1.0, 1.5])
+def test_regular_entropy_ignores_neginf_logits(dtype: torch.dtype, temperature: float):
+    """Masked -inf vocabulary logits must match dropping those columns."""
+    base_values = torch.tensor([[1.0, 2.0, -0.5], [0.2, -1.3, 0.7]], dtype=dtype)
+    padded_values = torch.cat(
+        [base_values, torch.full((2, 1), -float("inf"), dtype=dtype)], dim=-1
+    )
+    labels = torch.tensor([0, 2])
+
+    base_logits = base_values.clone().requires_grad_(True)
+    base_lp, base_ent = gather_logprobs_entropy(
+        base_logits, labels, temperature=temperature, reuse_logits=False
+    )
+    (base_lp.sum() + base_ent.sum()).backward()
+
+    padded_logits = padded_values.clone().requires_grad_(True)
+    padded_lp, padded_ent = gather_logprobs_entropy(
+        padded_logits, labels, temperature=temperature, reuse_logits=False
+    )
+    (padded_lp.sum() + padded_ent.sum()).backward()
+
+    assert torch.isfinite(padded_lp).all()
+    assert torch.isfinite(padded_ent).all()
+    assert torch.isfinite(padded_logits.grad).all()
+    torch.testing.assert_close(padded_lp, base_lp, rtol=1e-6, atol=1e-6)
+    torch.testing.assert_close(padded_ent, base_ent, rtol=1e-6, atol=1e-6)
+    torch.testing.assert_close(
+        padded_logits.grad[:, :3], base_logits.grad, rtol=1e-6, atol=1e-6
+    )
+    assert torch.all(padded_logits.grad[:, 3] == 0)
+
+
+def test_regular_entropy_propagates_nan_logits():
+    """Real NaN logits must not be silently replaced with zero entropy."""
+    logits = torch.tensor([[1.0, float("nan"), 2.0]])
+    labels = torch.tensor([0])
+    _, entropy = gather_logprobs_entropy(logits, labels, reuse_logits=False)
+    assert torch.isnan(entropy).all()
+
+
+def test_vocab_parallel_entropy_ignores_neginf_logits(monkeypatch: pytest.MonkeyPatch):
+    """_VocabParallelLogProbsEntropy must match dropping -inf vocab entries."""
+    monkeypatch.setattr(vocab_parallel.dist, "get_rank", lambda group=None: 0)
+    monkeypatch.setattr(
+        vocab_parallel.dist, "all_reduce", lambda tensor, op=None, group=None: None
+    )
+
+    base_values = torch.tensor(
+        [[1.0, 2.0, -0.5], [0.2, -1.3, 0.7]], dtype=torch.float32
+    )
+    padded_values = torch.cat(
+        [base_values, torch.full((2, 1), -float("inf"), dtype=torch.float32)], dim=-1
+    )
+    labels = torch.tensor([0, 2])
+
+    base_logits = base_values.clone().requires_grad_(True)
+    base_lp, base_ent = vocab_parallel._VocabParallelLogProbsEntropy.apply(
+        base_logits, labels, None
+    )
+    (base_lp.sum() + base_ent.sum()).backward()
+
+    padded_logits = padded_values.clone().requires_grad_(True)
+    padded_lp, padded_ent = vocab_parallel._VocabParallelLogProbsEntropy.apply(
+        padded_logits, labels, None
+    )
+    (padded_lp.sum() + padded_ent.sum()).backward()
+
+    assert torch.isfinite(padded_lp).all()
+    assert torch.isfinite(padded_ent).all()
+    assert torch.isfinite(padded_logits.grad).all()
+    torch.testing.assert_close(padded_lp, base_lp, rtol=1e-6, atol=1e-6)
+    torch.testing.assert_close(padded_ent, base_ent, rtol=1e-6, atol=1e-6)
+    torch.testing.assert_close(
+        padded_logits.grad[:, :3], base_logits.grad, rtol=1e-6, atol=1e-6
+    )
+    assert torch.all(padded_logits.grad[:, 3] == 0)
+
+
 @pytest.mark.skipif(not CUDA_AVAILABLE, reason="CUDA is required for Triton kernels")
 @pytest.mark.parametrize("temperature", [0.7, 1.0, 1.5])
 def test_inplace_vocab_parallel_matches_reference_and_reuses_storage(
