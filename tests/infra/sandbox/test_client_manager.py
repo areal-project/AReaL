@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import importlib.util
 
 import pytest
 
@@ -82,10 +81,8 @@ async def test_configure_before_first_use_applies_overrides():
     }
 
 
-@pytest.mark.skipif(
-    importlib.util.find_spec("daytona") is None, reason="daytona package is required"
-)
 def test_client_config_kwargs_are_valid_daytona_config_fields():
+    pytest.importorskip("daytona.v2")  # SDK 0.x has other config fields
     from daytona import DaytonaConfig
 
     DaytonaClientManager.configure(request_timeout=120)
