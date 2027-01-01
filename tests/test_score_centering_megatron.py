@@ -117,6 +117,7 @@ class _StubEngine:
         vocab_size: int = 256,
     ):
         self.config = types.SimpleNamespace(
+            is_critic=False,
             temperature=temperature,
             logprobs_chunk_size=8,
             sc_mode="none",
