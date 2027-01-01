@@ -13,6 +13,7 @@ _MTP_BATCH = contextvars.ContextVar("areal_mtp_batch", default=None)
 
 _MTP_TRAIN_LABELS = contextvars.ContextVar("areal_mtp_labels", default=None)
 _MTP_TRAIN_LOSS_MASK = contextvars.ContextVar("areal_mtp_mask", default=None)
+_MTP_IN_CHAIN_PASS2 = contextvars.ContextVar("areal_mtp_in_chain_pass2", default=False)
 
 
 def _wrap_forward_for_mtp_kwargs(model_cls) -> None:
@@ -43,6 +44,12 @@ def _wrap_forward_for_mtp_kwargs(model_cls) -> None:
             _MTP_TRAIN_LOSS_MASK.reset(mask_token)
             _MTP_TRAIN_LABELS.reset(labels_token)
             _MTP_BATCH.reset(batch_token)
+            try:
+                from areal.engine.megatron_utils.mtp_tv import _MTP_PASS2_HIDDEN
+
+                _MTP_PASS2_HIDDEN.set(None)
+            except Exception:
+                pass
 
     model_cls.forward = _patched_forward
 
@@ -224,6 +231,13 @@ def patch_mtp_training() -> None:
     def process_loss(*args, **kwargs):
         if _MTP_TRAIN_LABELS.get() is None:
             return original_loss(*args, **kwargs)
+        from areal.engine.megatron_utils.mtp_tv import (
+            compute_mtp_tv_loss,
+            is_mtp_tv_active,
+        )
+
+        if is_mtp_tv_active():
+            return compute_mtp_tv_loss(*args, **kwargs)
         return _mtp_loss(*args, **kwargs)
 
     original_embeddings = MultiTokenPredictionLayer._get_embeddings
@@ -234,10 +248,17 @@ def patch_mtp_training() -> None:
         if _MTP_TRAIN_LABELS.get() is None:
             return result
         # MCore 0.18 also returns padding_mask before the last two tensors.
+        # In two-step chained Pass 2, result[-1] is Pass 1's output h1 and must
+        # stay attached for single-graph BPTT (Pass 1 already isolated trunk).
+        hidden_in = (
+            result[-1]
+            if _MTP_IN_CHAIN_PASS2.get()
+            else result[-1].detach().requires_grad_(True)
+        )
         return (
             *result[:-2],
             _IsolatedEmbedding.apply(result[-2]),
-            result[-1].detach().requires_grad_(True),
+            hidden_in,
         )
 
     MultiTokenPredictionLayer._get_embeddings = get_embeddings

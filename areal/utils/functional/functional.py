@@ -465,6 +465,7 @@ def ppo_actor_loss_fn(
     cu_seqlens: torch.Tensor | None = None,
     pg_reduction: PolicyGradientReduction | None = None,
     denominator_mask: torch.Tensor | None = None,
+    denominator_override: torch.Tensor | None = None,
     unit_weights: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, dict]:
     """PPO actor loss function with optional rejection sampling.
@@ -616,6 +617,7 @@ def ppo_actor_loss_fn(
         pg_loss,
         loss_mask,
         denominator_mask=orig_loss_mask,
+        denominator_override=denominator_override,
         cu_seqlens=cu_seqlens,
         unit_weights=unit_weights,
     )
@@ -651,6 +653,7 @@ def sapo_loss_fn(
     cu_seqlens: torch.Tensor | None = None,
     pg_reduction: PolicyGradientReduction | None = None,
     denominator_mask: torch.Tensor | None = None,
+    denominator_override: torch.Tensor | None = None,
     unit_weights: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, dict]:
     """SAPO (Soft Adaptive Policy Optimization) loss with asymmetric sigmoid gates.
@@ -711,6 +714,7 @@ def sapo_loss_fn(
         pg_loss,
         loss_mask,
         denominator_mask=denominator_mask,
+        denominator_override=denominator_override,
         cu_seqlens=cu_seqlens,
         unit_weights=unit_weights,
     )
