@@ -317,6 +317,10 @@ class RecoverHandler:
             self._normalize_recover_engines(engine)
         )
         self.last_step_info = step_info
+        # The evaluator state is snapshotted below. Make this step's evaluation
+        # decision first so the snapshot includes it; otherwise a resumed run
+        # replays it and shifts the evaluation cadence by one step.
+        evaluator.should_evaluate(step_info.epoch_step, step_info.global_step)
         dataloader_info = dataloader.state_dict()
         sampler = getattr(dataloader, "sampler", None)
         if isinstance(sampler, DistributedSampler):

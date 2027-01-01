@@ -131,3 +131,19 @@ def test_load_legacy_state_does_not_rearm_initial_evaluation():
     assert initial_ran is False
     assert calls == []
     assert legacy_state["epoch"]["initial_value"] is True
+
+
+def test_should_evaluate_advances_frequency_once_per_step():
+    """Repeated checks for one step must reuse the first decision."""
+    evaluator = _make_evaluator(eval_before_train=False, freq_steps=2)
+
+    assert evaluator.should_evaluate(step=0, global_step=0) is False
+    state = evaluator.state_dict()
+    assert evaluator.should_evaluate(step=0, global_step=0) is False
+    assert evaluator.state_dict() == state
+
+    assert evaluator.should_evaluate(step=1, global_step=1) is True
+    calls: list[int] = []
+    evaluator.evaluate(lambda: calls.append(1), epoch=0, step=1, global_step=1)
+    assert calls == [1]
+    assert evaluator.should_evaluate(step=2, global_step=2) is False
