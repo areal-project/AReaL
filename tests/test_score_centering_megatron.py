@@ -239,7 +239,7 @@ def test_engine_sc_cp_transforms_correction_and_metrics(engine_cls, monkeypatch)
 
     engine = engine_cls(vocab_size=8)
     rows = 3
-    logits = torch.randn(rows, 8, dtype=torch.float64)
+    logits = torch.randn(rows, 8, dtype=torch.float32)
     labels = torch.tensor([1, 2, 3])
     heads = torch.tensor([[1, 2], [2, 3], [3, 4]])
     sampler = torch.tensor([[0.5, 0.3], [0.4, 0.3], [0.45, 0.35]]).log()
