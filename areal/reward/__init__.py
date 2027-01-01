@@ -1,6 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import concurrent.futures
+import math
+import signal
+import threading
 
 from math_verify.grader import verify as math_verify_verify
 from math_verify.parser import ExprExtractionConfig, LatexExtractionConfig, parse
@@ -17,7 +20,9 @@ class MathVerifyWorker:
     so that signal-based timeouts can be disabled (``parsing_timeout=None``,
     ``timeout_seconds=None``). This avoids ``signal.alarm()`` which only
     works in the main thread. A thread-safe timeout is enforced via
-    ``concurrent.futures`` instead.
+    ``concurrent.futures`` instead. The thread-based timeout does not
+    interrupt a running verification. Use ``verify_with_deadline``
+    when running in a dedicated POSIX reward process's main thread.
 
     Args:
         try_extract_without_anchor: When False, only answers with explicit anchors
@@ -69,6 +74,66 @@ class MathVerifyWorker:
             timeout_seconds=None,
         )
         return 1.0 if result else 0.0
+
+    def verify_with_deadline(
+        self,
+        response: str,
+        ground_truth: str,
+        *,
+        timeout_seconds: float | None = None,
+    ) -> float:
+        """Verify with a process-local deadline using POSIX signal timers.
+
+        This method must run in the main thread of a reward worker process.
+        A verification deadline returns zero, while other exceptions
+        propagate to the caller.
+
+        The timer and previous signal handler are restored after each call.
+        Signal handling cannot guarantee interruption of arbitrary native
+        code.
+        """
+        timeout = self.timeout if timeout_seconds is None else timeout_seconds
+
+        if timeout is None or not math.isfinite(timeout) or timeout <= 0:
+            raise ValueError("A positive verifier deadline is required")
+
+        if not all(
+            hasattr(signal, name)
+            for name in ("SIGALRM", "ITIMER_REAL", "setitimer", "getitimer")
+        ):
+            raise RuntimeError("Process-local verifier deadlines require POSIX timers")
+
+        if threading.current_thread() is not threading.main_thread():
+            raise RuntimeError("Verifier deadline requires the process main thread")
+
+        if any(signal.getitimer(signal.ITIMER_REAL)):
+            raise RuntimeError("Unexpected active reward timer")
+
+        class _VerifierDeadlineExpired(BaseException):
+            pass
+
+        def deadline_handler(_signum, _frame):
+            raise _VerifierDeadlineExpired()
+
+        previous_handler = signal.signal(signal.SIGALRM, deadline_handler)
+
+        try:
+            signal.setitimer(signal.ITIMER_REAL, timeout)
+            return self._verify_impl(response, ground_truth)
+
+        except _VerifierDeadlineExpired:
+            logger.warning(
+                f"REWARD-VERIFY-DEADLINE: {timeout}s verifier deadline reached"
+            )
+            return 0.0
+
+        except Exception:
+            logger.exception("REWARD-VERIFY-ERROR")
+            raise
+
+        finally:
+            signal.setitimer(signal.ITIMER_REAL, 0)
+            signal.signal(signal.SIGALRM, previous_handler)
 
     def verify(self, response: str, ground_truth: str) -> float:
         try:
