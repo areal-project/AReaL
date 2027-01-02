@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 from abc import ABC, abstractmethod
@@ -13,6 +14,7 @@ import torch
 import torch.nn as nn
 from torch.distributed.checkpoint import HuggingFaceStorageReader
 
+from areal.experimental.models.archon.rope_utils import normalize_rope_scaling
 from areal.utils import logging
 
 if TYPE_CHECKING:
@@ -29,6 +31,11 @@ class BaseModelArgs(ABC):
 
     # Attention backend type: "sdpa" or "varlen"
     attn_type: str = "varlen"
+    rope_scaling: dict[str, Any] | None = None
+
+    def __post_init__(self) -> None:
+        if self.rope_scaling is not None:
+            self.rope_scaling = normalize_rope_scaling(self.rope_scaling)
 
     @staticmethod
     def _get_rope_theta(hf_config: PretrainedConfig, default: float = 10000.0) -> float:
@@ -43,6 +50,56 @@ class BaseModelArgs(ABC):
             return rope_params["rope_theta"]
         # v4: rope_theta is a direct attribute
         return getattr(hf_config, "rope_theta", default)
+
+    @staticmethod
+    def _get_rope_scaling(hf_config: PretrainedConfig) -> dict[str, Any] | None:
+        """Extract normalized rope_scaling from HF config (transformers v4 and v5+)."""
+        orig_max_pos = getattr(hf_config, "original_max_position_embeddings", None)
+        raw_params = getattr(hf_config, "rope_parameters", None)
+        normalized = normalize_rope_scaling(
+            raw_params,
+            original_max_position_embeddings=orig_max_pos,
+        )
+        if normalized is not None:
+            return normalized
+
+        # Handle custom/v4-style configs where rope_parameters only carries
+        # rope_theta/"default" while a separate rope_scaling dict specifies scaling.
+        raw_scaling = getattr(hf_config, "rope_scaling", None)
+        if raw_scaling is not None and raw_scaling is not raw_params:
+            return normalize_rope_scaling(
+                raw_scaling,
+                original_max_position_embeddings=orig_max_pos,
+            )
+        return None
+
+    @staticmethod
+    def _get_max_seq_len(
+        hf_config: PretrainedConfig,
+        rope_scaling: dict[str, Any] | None,
+        default: int,
+    ) -> int:
+        """Return the RoPE cache length, expanding for scaled configs when needed.
+
+        Some checkpoints (e.g. Qwen2.5/Qwen3 YaRN model cards) set ``rope_scaling``
+        with explicit ``original_max_position_embeddings`` and ``factor > 1`` without
+        bumping ``max_position_embeddings``. Expanding ``max_seq_len`` to cover
+        ``ceil(original_max_position_embeddings * factor)`` prevents static cache
+        out-of-bounds indexing while leaving ``inv_freq`` and ``attention_scaling``
+        identical (since both fields are already explicit).
+        """
+        max_seq_len = getattr(hf_config, "max_position_embeddings", None)
+        if max_seq_len is None:
+            max_seq_len = default
+        if rope_scaling is not None and rope_scaling.get("rope_type") in (
+            "yarn",
+            "llama3",
+        ):
+            orig_max_pos = rope_scaling.get("original_max_position_embeddings")
+            factor = rope_scaling.get("factor")
+            if orig_max_pos is not None and factor is not None and factor > 1:
+                max_seq_len = max(max_seq_len, math.ceil(orig_max_pos * factor))
+        return max_seq_len
 
     @classmethod
     @abstractmethod

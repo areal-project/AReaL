@@ -89,6 +89,7 @@ class Qwen3_5ModelArgs(BaseModelArgs):
     moe_args: MoEArgs | None = None
 
     def __post_init__(self):
+        super().__post_init__()
         if self.layer_types and len(self.layer_types) != self.n_layers:
             raise ValueError(
                 f"layer_types length ({len(self.layer_types)}) must equal "
@@ -105,6 +106,9 @@ class Qwen3_5ModelArgs(BaseModelArgs):
         # Handle composite VLM config (model_type="qwen3_5" or "qwen3_5_moe")
         if hasattr(hf_config, "text_config"):
             hf_config = hf_config.text_config
+
+        # Validate/extract rope_scaling first so non-dict rope_parameters fail fast
+        rope_scaling = cls._get_rope_scaling(hf_config)
 
         # Extract partial_rotary_factor (may be top-level or inside rope_parameters)
         partial_rotary_factor = getattr(hf_config, "partial_rotary_factor", None)
@@ -152,8 +156,9 @@ class Qwen3_5ModelArgs(BaseModelArgs):
             hidden_dim=getattr(hf_config, "intermediate_size", 0),
             norm_eps=hf_config.rms_norm_eps,
             rope_theta=rope_theta,
+            rope_scaling=rope_scaling,
             partial_rotary_factor=partial_rotary_factor,
-            max_seq_len=getattr(hf_config, "max_position_embeddings", 131072),
+            max_seq_len=cls._get_max_seq_len(hf_config, rope_scaling, default=131072),
             eos_id=getattr(hf_config, "eos_token_id", 151645),
             enable_weight_tying=getattr(hf_config, "tie_word_embeddings", False),
             is_critic=is_critic,

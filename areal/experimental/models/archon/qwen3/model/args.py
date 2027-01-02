@@ -78,6 +78,7 @@ class Qwen3ModelArgs(BaseModelArgs):
 
         # Get decoder_sparse_step (default to 1 = all MoE layers)
         decoder_sparse_step = getattr(hf_config, "decoder_sparse_step", 1)
+        rope_scaling = cls._get_rope_scaling(hf_config)
 
         return cls(
             dim=hf_config.hidden_size,
@@ -95,8 +96,9 @@ class Qwen3ModelArgs(BaseModelArgs):
             hidden_dim=hf_config.intermediate_size,
             norm_eps=hf_config.rms_norm_eps,
             rope_theta=cls._get_rope_theta(hf_config, default=1000000.0),
+            rope_scaling=rope_scaling,
             qk_norm=getattr(hf_config, "qk_norm", True),
-            max_seq_len=getattr(hf_config, "max_position_embeddings", 4096),
+            max_seq_len=cls._get_max_seq_len(hf_config, rope_scaling, default=4096),
             eos_id=getattr(hf_config, "eos_token_id", 151645),
             enable_weight_tying=getattr(hf_config, "tie_word_embeddings", False),
             is_critic=is_critic,

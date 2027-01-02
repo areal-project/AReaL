@@ -1,7 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 
+from __future__ import annotations
+
+from typing import Any
+
 import torch
 from torch.distributed.tensor import DTensor
+
+from areal.experimental.models.archon.rope_utils import build_rope_cache
 
 
 def _maybe_to_local(x: torch.Tensor) -> torch.Tensor:
@@ -16,6 +22,7 @@ def precompute_rope_cache(
     max_seq_len: int,
     partial_rotary_factor: float = 1.0,
     base: float = 10_000.0,
+    rope_scaling: dict[str, Any] | None = None,
 ) -> torch.Tensor:
     """Precompute partial RoPE cos/sin cache.
 
@@ -24,21 +31,15 @@ def precompute_rope_cache(
         max_seq_len: Maximum sequence length.
         partial_rotary_factor: Fraction of head_dim for RoPE (e.g. 0.25).
         base: RoPE base frequency.
+        rope_scaling: Optional HuggingFace RoPE scaling config dict.
 
     Returns:
         RoPE cache tensor of shape ``[max_seq_len, rotary_dim * 2]`` where
         ``rotary_dim = int(head_dim * partial_rotary_factor)``.
-        First half is cos, second half is sin.
+        First half is cos, second half is sin (scaled by attention_scaling when applicable).
     """
     rotary_dim = int(head_dim * partial_rotary_factor)
-    freqs = 1.0 / (
-        base
-        ** (torch.arange(0, rotary_dim, 2)[: (rotary_dim // 2)].float() / rotary_dim)
-    )
-    t = torch.arange(max_seq_len, dtype=freqs.dtype)
-    idx_theta = torch.outer(t, freqs).float()
-    freqs = torch.cat([idx_theta, idx_theta], dim=-1)
-    return torch.cat([freqs.cos(), freqs.sin()], dim=-1)
+    return build_rope_cache(rotary_dim, max_seq_len, base, rope_scaling=rope_scaling)
 
 
 def rotate_half(x: torch.Tensor) -> torch.Tensor:
