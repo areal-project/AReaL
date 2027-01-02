@@ -28,7 +28,7 @@ cost-effective** for a broad community of developers and researchers.
 
 - ⚡ **Flexibility**: Seamless customization for
   [agentic RL](https://areal-project.github.io/AReaL/en/tutorial/agentic_rl.html) and
-  [online RL training](https://areal-ai.io/en/tutorial/online_proxy.html) for
+  [online RL training](https://areal-project.github.io/AReaL/en/tutorial/online_proxy.html) for
   **black-box agent applications** by simply replacing the `base_url`.
 - 📈 **Scalability**: **Stable** fully asynchronous RL training with **industry-leading
   speed**.
@@ -88,7 +88,7 @@ the [paper](https://arxiv.org/pdf/2601.22607),
 **\[2026/01/15\]** Congrats to our friends at [CAMEL-AI](https://www.camel-ai.org/) for
 open-sourcing [SETA](https://github.com/camel-ai/seta), their terminal agent RL project
 trained with AReaL! Check out
-[their training workflow](https://github.com/camel-ai/seta/tree/main/training/tbench_areal_workflow)
+[their training workflow](https://github.com/camel-ai/seta/tree/main/scripts/areal)
 and the [announcement on X](https://x.com/guohao_li/status/2009678513574408636).
 
 **\[2026/01/01\]** Happy New Year! Thanks to the outstanding contribution from
