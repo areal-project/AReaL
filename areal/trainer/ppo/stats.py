@@ -13,6 +13,30 @@ from areal.utils.data import TrajBatchMeta
 from areal.utils.stats_tracker import ReduceType
 
 
+def log_fipo_stats(stat: dict[str, Any], loss_mask: torch.Tensor) -> None:
+    """Report influence on the same post-rejection support used by the scan."""
+    stats_tracker.denominator(
+        n_fipo_tokens=stat.get("rejection_loss_mask", loss_mask).bool()
+    )
+    stats_tracker.stat(
+        fipo_future_kl=stat["fipo_future_kl"].float(),
+        fipo_influence_weight=stat["fipo_influence_weight"].float(),
+        fipo_clip_mask=stat["fipo_clip_mask"].float(),
+        fipo_safety_mask=stat["fipo_safety_mask"].float(),
+        fipo_participation_mask=stat["fipo_participation_mask"].float(),
+        denominator="n_fipo_tokens",
+    )
+    # Microbatches and ranks can retain different numbers of tokens.
+    stats_tracker.stat(
+        fipo_future_kl_mean=stat["fipo_future_kl"].float(),
+        fipo_influence_weight_mean=stat["fipo_influence_weight"].float(),
+        fipo_safety_keep_ratio=(~stat["fipo_safety_mask"]).float(),
+        fipo_clipfrac=stat["fipo_clip_mask"].float(),
+        denominator="n_fipo_tokens",
+        reduce_type=ReduceType.AVG,
+    )
+
+
 def log_arena_stream_training_counts(
     meta: TrajBatchMeta, loss_mask: torch.Tensor
 ) -> None:

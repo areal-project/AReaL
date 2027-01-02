@@ -8,7 +8,12 @@ from typing import Any
 import torch
 
 from areal.api import TrainEngine
-from areal.api.cli_args import MOPDLossConfig, PPOActorConfig, RejectionSamplingConfig
+from areal.api.cli_args import (
+    FipoConfig,
+    MOPDLossConfig,
+    PPOActorConfig,
+    RejectionSamplingConfig,
+)
 from areal.engine.core import stage_batch_for_engine
 from areal.engine.r3.transport import (
     clear_engine_r3_side_channel,
@@ -58,6 +63,7 @@ from areal.trainer.ppo.policy_loss import (
 from areal.trainer.ppo.stats import (
     infer_token_denominator,
     log_arena_stream_training_counts,
+    log_fipo_stats,
 )
 from areal.trainer.ppo.turn_utils import align_turn_ids, turn_start_mask
 from areal.utils import logging, stats_tracker
@@ -768,6 +774,8 @@ class PPOActor:
                         sapo_tau_pos=self.config.sapo_tau_pos,
                         sapo_tau_neg=self.config.sapo_tau_neg,
                         use_cispo_loss=self.config.use_cispo_loss,
+                        use_fipo_loss=self.config.use_fipo_loss,
+                        fipo=self.config.fipo,
                         use_decoupled_loss=self.config.use_decoupled_loss,
                         use_kl_loss=self.config.use_kl_loss,
                         kl_loss_coef=self.config.kl_loss_coef,
@@ -1032,6 +1040,8 @@ def grpo_loss_fn(
     vocab_norm_logits: torch.Tensor | None = None,
     use_score_centering: bool = False,
     sc_correction: torch.Tensor | None = None,
+    use_fipo_loss: bool = False,
+    fipo: FipoConfig | None = None,
 ):
     """Compute loss and logging stats using the actor's assembled reduction."""
     if use_score_centering and (
@@ -1150,6 +1160,8 @@ def grpo_loss_fn(
         sapo_tau_pos=sapo_tau_pos,
         sapo_tau_neg=sapo_tau_neg,
         use_cispo_loss=use_cispo_loss,
+        use_fipo_loss=use_fipo_loss,
+        fipo=fipo,
         use_decoupled_loss=use_decoupled_loss,
     )
 
@@ -1305,6 +1317,9 @@ def grpo_loss_fn(
             denominator="n_tokens",
         )
 
+    if use_fipo_loss:
+        log_fipo_stats(stat, loss_mask)
+
     # Log SAPO-specific statistics
     if use_sapo_loss:
         stats_tracker.stat(
@@ -1314,7 +1329,7 @@ def grpo_loss_fn(
             denominator="n_valid_tokens",
         )
     else:
-        # Log clipping statistics (PPO only)
+        # Log clipping statistics, including FIPO's PPO clip.
         clip_mask = stat["clip_mask"]
         clipped_new_logp = torch.where(clip_mask, logprobs.detach(), 0.0)
         clipped_old_logp = torch.where(clip_mask, old_logp, 0.0)
