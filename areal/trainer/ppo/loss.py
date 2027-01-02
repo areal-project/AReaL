@@ -4,7 +4,7 @@
 
 import math
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import asdict, dataclass, replace
 from functools import partial
 from inspect import Parameter, signature
 from types import MappingProxyType
@@ -14,9 +14,11 @@ import torch
 from omegaconf import DictConfig, OmegaConf
 
 from areal.api.cli_args import (
+    FipoConfig,
     LossTermConfig,
     PPOActorConfig,
     RejectionSamplingConfig,
+    validate_fipo_options,
     validate_kl_loss_options,
 )
 from areal.api.loss import named_loss_normalizer
@@ -66,6 +68,8 @@ def _bind_loss_function(
                 "sapo_tau_pos",
                 "sapo_tau_neg",
                 "use_cispo_loss",
+                "use_fipo_loss",
+                "fipo",
                 "use_decoupled_loss",
                 "use_score_centering",
             )
@@ -147,7 +151,13 @@ def _bind_loss_function(
             raise ValueError(
                 "Loss advantages are runtime targets; configure advantages_key instead"
             )
-        _validate_policy_options(options)
+        if isinstance(kwargs.get("fipo"), Mapping):
+            inherited = FipoConfig.from_config(config.fipo)
+            options["fipo"] = asdict(inherited) | dict(kwargs["fipo"])
+        options["fipo"] = FipoConfig.from_config(options["fipo"])
+        _validate_policy_options(
+            options, enable_tree_training=config.enable_tree_training
+        )
         if config.use_score_centering:
             if (
                 options["use_sapo_loss"]
@@ -185,8 +195,19 @@ def _bind_loss_function(
     return partial(function, **options)
 
 
-def _validate_policy_options(options: dict[str, Any]) -> None:
+def _validate_policy_options(
+    options: dict[str, Any], *, enable_tree_training: bool
+) -> None:
     """Validate the effective per-term surrogate, not only actor defaults."""
+    validate_fipo_options(
+        use_fipo_loss=options["use_fipo_loss"],
+        use_sapo_loss=options["use_sapo_loss"],
+        use_cispo_loss=options["use_cispo_loss"],
+        use_score_centering=options["use_score_centering"],
+        enable_tree_training=enable_tree_training,
+        importance_sampling_level=options["importance_sampling_level"],
+        c_clip=options["c_clip"],
+    )
     for name in (
         "use_sapo_loss",
         "use_cispo_loss",

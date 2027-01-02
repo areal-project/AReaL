@@ -19,9 +19,9 @@ actor:
     entropy_requires_grad: true
 ```
 
-The built-ins are `policy` (PPO, SAPO, or CISPO using the actor defaults), `entropy`
-(negative entropy), `mopd` (multi-teacher distillation), and `reference_kl` (reference
-policy penalty). Entropy must be differentiable. For Megatron enable
+The built-ins are `policy` (PPO, SAPO, CISPO, or FIPO using the actor defaults),
+`entropy` (negative entropy), `mopd` (multi-teacher distillation), and `reference_kl`
+(reference policy penalty). Entropy must be differentiable. For Megatron enable
 `entropy_requires_grad` and use a compatible LM-head configuration. Loss plugins are
 resolved once on each actor worker.
 
@@ -73,6 +73,11 @@ JSON-serializable and cannot override runtime arguments.
 An omitted `reduction` inherits `actor.loss_aggregation`. Explicit built-in kwargs
 override actor defaults, except settings that control actor preprocessing
 (`prox_logp_method` and `use_decoupled_loss`), which must agree with the actor.
+
+For a FIPO policy, set `use_fipo_loss: true` on the actor or in the term's `kwargs`. The
+term inherits `actor.fipo` field by field. For example, `fipo: {clip_range: null}`
+disables influence clipping and keeps the actor's half-life. Omit `fipo` to inherit all
+fields. The settings must be a mapping if supplied.
 
 `mask_key` defaults to `loss_mask`. It selects a binary token-shaped batch tensor,
 intersected with `loss_mask` before optimizer splitting. The resulting support fixes
@@ -150,7 +155,8 @@ callback may receive padded or packed tensors and must handle both layouts.
   diagnostic only in score centering, so active entropy terms are unsupported.
 - Legacy single-teacher `teacher_logp` and forward-dependent M2PO selection are
   unsupported with explicit named losses; their unnamed paths remain available.
-- Tree-packed training supports only `token_mean` terms.
+- Tree-packed training supports only `token_mean` terms. FIPO also requires sequence
+  boundaries, which tree-packed batches lack.
 - Separate process-reward loss routing, efficiency presets, and turn-reward ingestion
   are outside this interface. Existing PRM advantage shaping remains available through
   the advantage pipeline.

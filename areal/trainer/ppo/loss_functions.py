@@ -7,12 +7,17 @@ from typing import Any
 
 import torch
 
-from areal.api.cli_args import RejectionSamplingConfig, validate_kl_loss_options
+from areal.api.cli_args import (
+    FipoConfig,
+    RejectionSamplingConfig,
+    validate_kl_loss_options,
+)
 from areal.trainer.mopd.loss import mopd_loss_fn
 from areal.trainer.ppo.policy_loss import (
     _resolve_proximal_logp,
     compute_policy_surrogate,
 )
+from areal.trainer.ppo.stats import log_fipo_stats
 from areal.utils import stats_tracker
 from areal.utils.constants import PROX_LOGP_METHOD_RECOMPUTE, ProxLogpMethod
 from areal.utils.functional.functional import compute_rejection_mask
@@ -34,6 +39,8 @@ def policy_loss(
     sapo_tau_pos: float = 1.0,
     sapo_tau_neg: float = 1.05,
     use_cispo_loss: bool = False,
+    use_fipo_loss: bool = False,
+    fipo: FipoConfig | None = None,
     use_decoupled_loss: bool = False,
     use_score_centering: bool = False,
     advantages_key: str = "advantages",
@@ -76,6 +83,8 @@ def policy_loss(
         sapo_tau_pos=sapo_tau_pos,
         sapo_tau_neg=sapo_tau_neg,
         use_cispo_loss=use_cispo_loss,
+        use_fipo_loss=use_fipo_loss,
+        fipo=fipo,
         use_decoupled_loss=use_decoupled_loss,
         use_score_centering=use_score_centering,
         sc_correction=correction,
@@ -88,6 +97,8 @@ def policy_loss(
         dual_clip_ratio=stat["dual_clip_mask"].float(),
         denominator="n_valid_tokens",
     )
+    if use_fipo_loss:
+        log_fipo_stats(stat, effective_mask)
     if correction is not None:
         stats_tracker.stat(
             sc_correction=correction.detach().float(), denominator="n_valid_tokens"

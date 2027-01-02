@@ -499,16 +499,7 @@ def ppo_actor_loss_fn(
         pg_reduction: PolicyGradientReduction pairing loss aggregation with its
             engine weight. None uses the default token-mean reduction.
     """
-    # Rejection masking narrows the numerator but keeps the original denominator.
-    orig_loss_mask = loss_mask
-    # Pre-filter mask kept for ratio/clip statistics: rejection sampling below
-    # narrows loss_mask for the loss, but stats stay on the original mask so
-    # importance_weight/avg reads 1.0 under proximal reuse instead of
-    # 1 - filtered_fraction. Gradients are unaffected: the final loss still
-    # zeroes filtered tokens through the narrowed mask.
-    stat_loss_mask = loss_mask
-
-    # === Apply rejection sampling (replaces old compute_behave_imp_weight) ===
+    rs_result = None
     if rejection_sampling is not None:
         rs_result = apply_rejection_sampling(
             proximal_logprobs=proximal_logprobs,
@@ -517,12 +508,46 @@ def ppo_actor_loss_fn(
             cu_seqlens=cu_seqlens,
             config=rejection_sampling,
         )
-        # mask mode updates loss_mask; clamp mode keeps it unchanged
+    return _ppo_loss_after_rejection(
+        logprobs=logprobs,
+        proximal_logprobs=proximal_logprobs,
+        old_logprobs=old_logprobs,
+        advantages=advantages,
+        eps_clip=eps_clip,
+        eps_clip_higher=eps_clip_higher,
+        c_clip=c_clip,
+        orig_loss_mask=loss_mask,
+        rs_result=rs_result,
+        importance_sampling_level=importance_sampling_level,
+        cu_seqlens=cu_seqlens,
+        pg_reduction=pg_reduction,
+    )
+
+
+def _ppo_loss_after_rejection(
+    *,
+    logprobs: torch.Tensor,
+    proximal_logprobs: torch.Tensor,
+    old_logprobs: torch.Tensor,
+    advantages: torch.Tensor,
+    eps_clip: float,
+    eps_clip_higher: float | None,
+    c_clip: float | None,
+    orig_loss_mask: torch.Tensor,
+    rs_result: RejectionSamplingResult | None,
+    importance_sampling_level: str,
+    cu_seqlens: torch.Tensor | None,
+    pg_reduction: PolicyGradientReduction | None,
+    max_log_ratio: float | None = None,
+) -> tuple[torch.Tensor, dict[str, Any]]:
+    """Apply PPO clipping and reduction to ordinary or FIPO-weighted advantages."""
+    # Rejection only narrows the numerator. Ratio statistics and the denominator
+    # retain the original support so proximal reuse still reports mean weight 1.
+    stat_loss_mask = orig_loss_mask
+    loss_mask = orig_loss_mask
+    if rs_result is not None:
         loss_mask = rs_result.loss_mask
         behave_imp_weight = rs_result.behave_imp_weight
-        filtered_fraction = rs_result.filtered_fraction
-    else:
-        filtered_fraction = 0.0
 
     if importance_sampling_level == "sequence":
         # GSPO: Compute sequence-level geometric mean of probability ratios
@@ -533,6 +558,9 @@ def ppo_actor_loss_fn(
     elif importance_sampling_level == "token":
         # Standard PPO: per-token ratio
         log_ratio = torch.where(stat_loss_mask, logprobs - proximal_logprobs, 0.0)
+        if max_log_ratio is not None:
+            # Even a clipped token backpropagates 0 * inf through an overflowing exp.
+            log_ratio = log_ratio.clamp_max(max_log_ratio)
         ratio = torch.where(stat_loss_mask, log_ratio.exp(), 0.0)
     else:
         raise ValueError(
@@ -559,7 +587,7 @@ def ppo_actor_loss_fn(
         dual_clip_mask = torch.zeros_like(clip_mask)
 
     # Apply behavioural importance weight from rejection sampling
-    if rejection_sampling is not None:
+    if rs_result is not None:
         behave_approx_kl = proximal_logprobs.detach() - old_logprobs.detach()
         behave_mask = (behave_imp_weight > 0).logical_and(loss_mask.bool())
         behave_approx_kl = torch.where(behave_mask, behave_approx_kl, 0.0)
@@ -585,13 +613,13 @@ def ppo_actor_loss_fn(
         masked_token_ratio=1.0 - n_stat_valid / max(n_stat_total, 1),
     )
 
-    if rejection_sampling is not None:
+    if rs_result is not None:
         stat.update(
             behave_approx_kl=behave_approx_kl.detach(),
             behave_imp_weight=behave_imp_weight.detach(),
             behave_mask=behave_mask,
             rejection_loss_mask=loss_mask,
-            filtered_fraction=filtered_fraction,
+            filtered_fraction=rs_result.filtered_fraction,
         )
     return pg_loss, stat
 

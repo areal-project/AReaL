@@ -17,6 +17,7 @@ training, including:
 - **REINFORCE++-baseline** ([paper](https://arxiv.org/abs/2501.03262))
 - **DAPO**: [Paper](https://arxiv.org/abs/2503.14476)
 - **SAPO**: [Paper](https://arxiv.org/abs/2511.20347)
+- **FIPO** (Qwen Pilot Team) [Paper](https://arxiv.org/abs/2603.19835)
 - **GSPO** (Qwen3): [Paper](https://arxiv.org/abs/2507.18071),
   [Blog](https://qwenlm.github.io/blog/gspo/)
 - **IcePop**: [Blog](https://ringtech.notion.site/icepop) — Importance-ratio-based token masking (composable with other RL algorithms)
@@ -201,6 +202,7 @@ disables advantage normalization.
 | **GSPO**                 | `group`                  | `group`                 | `false`                      | `null`           | `sequence`                  | -                                     |
 | **DAPO**                 | `group`                  | `group`                 | `false`                      | `null`           | `token`                     | asymmetric clip, dynamic sampling     |
 | **SAPO**                 | `group`                  | `group`                 | `false`                      | `null`           | `token`                     | `use_sapo_loss=true`                  |
+| **FIPO**                 | `group`                  | `group`                 | `false`                      | `null`           | `token`                     | `use_fipo_loss=true`                  |
 | **IcePop**               | `group`                  | `group`                 | `false`                      | `null`           | `token`                     | `rejection_sampling.metric=ratio`     |
 | **KPop**                 | `group`                  | `group`                 | `false`                      | `null`           | `token`                     | `rejection_sampling.metric=binary_kl` |
 
@@ -299,6 +301,63 @@ actor:
   use_decoupled_loss: false
 ```
 
+### FIPO (Future-KL Influenced Policy Optimization)
+
+FIPO weights each token's advantage using the change in policy probabilities from
+that token through the end of its response. The weight is detached, so gradients
+flow through the usual clipped PPO ratio. When the current and proximal policies
+agree, every active token has weight 1 and the loss equals PPO.
+
+Let $r_t = \pi_\theta(a_t \mid s_t) / \pi_{\mathrm{prox}}(a_t \mid s_t)$,
+$\tau$ be the half-life, and $B$ be `max_future_kl`. For a response of length $L$,
+
+$$
+F_t = \sum_{k=t}^{L-1} 2^{-(k-t)/\tau} m_k\,
+      \operatorname{clip}(\log r_k, -B, B), \qquad
+w_t^{\mathrm{raw}} = \exp(\operatorname{clip}(F_t, -B, B)).
+$$
+
+The participation mask $m_k$ excludes padding and rejected tokens. Masked gaps
+still count toward the discount. By default, tokens above the Dual-Clip threshold
+also contribute zero to the sum, but still receive influence from later tokens.
+Both Dual-Clip participation and the safety check use the original log ratio,
+even when `max_future_kl` is smaller than either log threshold.
+After clipping and safety checks, PPO uses $A_t\,\mathrm{stopgrad}(w_t)$.
+Rejection sampling retains the original reduction denominator.
+
+Enable `actor.use_fipo_loss` (default `false`) with token-level importance sampling.
+SAPO, CISPO and score centering are incompatible with FIPO. A named `policy` term
+inherits the actor settings and can override `use_fipo_loss` and `fipo` in `kwargs`.
+Packed inputs require sequence boundaries in `cu_seqlens`.
+
+| `actor.fipo` field              | Default | Effect |
+| ------------------------------- | ------- | ------ |
+| `decay_rate`                    | `32.0`  | Half-life in token positions. |
+| `clip_range`                    | `0.2`   | Clip width around 1. Set to `null` to disable influence clipping. |
+| `clip_high_only`                | `true`  | Clip to $[1, 1 + d]$ for width $d$. If false, the lower bound is $\max(0, 1 - d)$. |
+| `safety_threshold`              | `2.0`   | When the advantage is negative and the ratio exceeds this threshold, clamp the weight between `safety_min_weight` and 1. Set to `null` to disable. |
+| `safety_min_weight`             | `0.8`   | Minimum weight when the safety rule applies. |
+| `dual_clip_participation_mask`  | `true`  | Exclude contributions with ratios above `c_clip` when Dual-Clip is active. |
+| `max_future_kl`                 | `20.0`  | Symmetric bound for log ratios and sums in the influence calculation. |
+| `chunk_size`                    | `128`   | Tokens per scan block. Changing this preserves the discount horizon. |
+
+The [GSM8K recipe](../../../examples/math/gsm8k_fipo.yaml) uses multiple minibatches
+so later updates can differ from the fixed proximal policy.
+
+```yaml
+actor:
+  use_fipo_loss: true
+  importance_sampling_level: token
+  eps_clip: 0.2
+  eps_clip_higher: 0.28
+  c_clip: 10.0
+  ppo_n_minibatches: 4
+  fipo:
+    decay_rate: 32.0
+    clip_range: 0.2
+    clip_high_only: true
+```
+
 ### DAPO
 
 DAPO introduces asymmetric clipping and dynamic sampling, which excludes samples where
@@ -377,7 +436,7 @@ actor:
 policy gradient. With the default loss path (empty `actor.losses`), AReaL keeps
 the original denominator and applies `action: mask` as follows.
 
-- **PPO and CISPO** require `actor.use_decoupled_loss: true`. Rejected tokens
+- **PPO, CISPO and FIPO** require `actor.use_decoupled_loss: true`. Rejected tokens
   contribute to neither the policy gradient nor explicit KL.
 - **Pure MOPD** excludes rejected tokens from both distillation and explicit KL.
 - **Score centering** zeros only the sampled weight. The correction and explicit KL

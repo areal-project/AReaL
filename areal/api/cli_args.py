@@ -2197,6 +2197,13 @@ class LossTermConfig:
             self.kwargs = OmegaConf.to_container(self.kwargs, resolve=False)
         if not isinstance(self.kwargs, dict):
             raise ValueError("loss kwargs must be a mapping")
+        # Programmatic callers can supply a nested DictConfig in plain kwargs.
+        self.kwargs = {
+            key: OmegaConf.to_container(value, resolve=False)
+            if isinstance(value, DictConfig)
+            else value
+            for key, value in self.kwargs.items()
+        }
         try:
             json.dumps(self.kwargs, allow_nan=False)
         except (TypeError, ValueError) as exc:
@@ -2220,6 +2227,141 @@ def validate_kl_loss_options(kl_loss_type: str, kl_loss_clip: float | None) -> N
             "kl_loss_clip must be None or a finite positive number, "
             f"got {kl_loss_clip!r}."
         )
+
+
+@dataclass
+class FipoConfig:
+    """Future-KL Influenced Policy Optimization (FIPO) for token-level PPO."""
+
+    decay_rate: float = field(
+        default=32.0, metadata={"help": "Positive half-life in token positions."}
+    )
+    clip_range: float | None = field(
+        default=0.2,
+        metadata={
+            "help": "Nonnegative influence clip width around 1. "
+            "Set null to disable clipping."
+        },
+    )
+    clip_high_only: bool = field(
+        default=True,
+        metadata={"help": "Use a lower bound of 1 instead of max(0, 1 - clip_range)."},
+    )
+    safety_threshold: float | None = field(
+        default=2.0,
+        metadata={
+            "help": "If the advantage is negative and the policy ratio exceeds "
+            "this positive threshold, cap influence at 1. Set null to disable."
+        },
+    )
+    safety_min_weight: float = field(
+        default=0.8,
+        metadata={"help": "Minimum influence in [0, 1] when the safety cap applies."},
+    )
+    dual_clip_participation_mask: bool = field(
+        default=True,
+        metadata={
+            "help": "Exclude ratios above c_clip from future-KL sums "
+            "when Dual-Clip is enabled."
+        },
+    )
+    max_future_kl: float = field(
+        default=20.0,
+        metadata={
+            "help": "Positive absolute bound on log ratios and future KL "
+            "before exponentiation in the influence calculation."
+        },
+    )
+    chunk_size: int = field(
+        default=128,
+        metadata={"help": "Positive block size for the discounted suffix scan."},
+    )
+
+    def __post_init__(self) -> None:
+        self.validate_scan(self.decay_rate, self.chunk_size)
+        if self.clip_range is not None:
+            self._validate_number("clip_range", self.clip_range, allow_zero=True)
+        if self.safety_threshold is not None:
+            self._validate_number("safety_threshold", self.safety_threshold)
+        self._validate_number("max_future_kl", self.max_future_kl)
+        self._validate_number(
+            "safety_min_weight", self.safety_min_weight, allow_zero=True
+        )
+        if self.safety_min_weight > 1:
+            raise ValueError("FIPO safety_min_weight must be in [0, 1]")
+        for name in ("clip_high_only", "dual_clip_participation_mask"):
+            if not isinstance(getattr(self, name), bool):
+                raise ValueError(f"FIPO {name} must be boolean")
+
+    @staticmethod
+    def _validate_number(name: str, value: float, *, allow_zero: bool = False) -> None:
+        if (
+            isinstance(value, bool)
+            or not isinstance(value, (int, float))
+            or not math.isfinite(value)
+            or (value < 0 if allow_zero else value <= 0)
+        ):
+            bound = "nonnegative" if allow_zero else "positive"
+            raise ValueError(f"FIPO {name} must be finite and {bound}")
+
+    @staticmethod
+    def validate_scan(decay_rate: float, chunk_size: int) -> None:
+        FipoConfig._validate_number("decay_rate", decay_rate)
+        if (
+            isinstance(chunk_size, bool)
+            or not isinstance(chunk_size, int)
+            or chunk_size < 1
+        ):
+            raise ValueError("FIPO chunk_size must be a positive integer")
+
+    @classmethod
+    def from_config(cls, value: object) -> "FipoConfig":
+        """Restore nested settings after YAML or RPC serialization."""
+        if isinstance(value, Mapping):
+            try:
+                return cls(**dict(value))
+            except TypeError as exc:
+                raise ValueError(f"Invalid FIPO settings: {exc}") from exc
+        if not isinstance(value, cls):
+            raise ValueError("fipo must be a FipoConfig or mapping")
+        return value
+
+    @property
+    def gamma(self) -> float:
+        """Discount per token position."""
+        return 2.0 ** (-1.0 / self.decay_rate)
+
+
+def validate_fipo_options(
+    *,
+    c_clip: float | None,
+    use_fipo_loss: bool = True,
+    use_sapo_loss: bool = False,
+    use_cispo_loss: bool = False,
+    use_score_centering: bool = False,
+    enable_tree_training: bool = False,
+    importance_sampling_level: str = "token",
+) -> None:
+    """Check actor defaults and effective policy term overrides consistently."""
+    if not isinstance(use_fipo_loss, bool):
+        raise ValueError("use_fipo_loss must be boolean")
+    if not use_fipo_loss:
+        return
+    if use_sapo_loss or use_cispo_loss:
+        raise ValueError("FIPO, SAPO and CISPO are mutually exclusive surrogates")
+    if use_score_centering:
+        raise ValueError("Score centering is incompatible with FIPO")
+    if enable_tree_training:
+        raise ValueError("FIPO requires sequence boundaries missing from tree batches")
+    if importance_sampling_level != "token":
+        raise ValueError("FIPO only supports importance_sampling_level='token'")
+    if c_clip is not None and (
+        isinstance(c_clip, bool)
+        or not isinstance(c_clip, (int, float))
+        or not math.isfinite(c_clip)
+        or c_clip <= 1
+    ):
+        raise ValueError("FIPO c_clip must be finite and greater than one")
 
 
 @dataclass
@@ -2435,6 +2577,20 @@ class PPOActorConfig(TrainEngineConfig):
         },
     )
 
+    use_fipo_loss: bool = field(
+        default=False,
+        kw_only=True,
+        metadata={
+            "help": "Weight token-level PPO advantages by detached future-KL "
+            "influence. Incompatible with SAPO, CISPO and score centering."
+        },
+    )
+    fipo: FipoConfig = field(
+        default_factory=FipoConfig,
+        kw_only=True,
+        metadata={"help": "Influence settings used when use_fipo_loss is enabled."},
+    )
+
     loss_aggregation: str = field(
         default="token_mean",
         metadata={
@@ -2577,6 +2733,15 @@ class PPOActorConfig(TrainEngineConfig):
 
     def __post_init__(self):
         """Validate PPO actor configuration."""
+        self.fipo = FipoConfig.from_config(self.fipo)
+        validate_fipo_options(
+            use_fipo_loss=self.use_fipo_loss,
+            use_sapo_loss=self.use_sapo_loss,
+            use_cispo_loss=self.use_cispo_loss,
+            enable_tree_training=self.enable_tree_training and not self.losses,
+            importance_sampling_level=self.importance_sampling_level,
+            c_clip=self.c_clip,
+        )
         if not isinstance(self.losses, (dict, DictConfig)):
             raise ValueError("actor.losses must be a mapping")
         losses = {}
@@ -2839,6 +3004,7 @@ class PPOActorConfig(TrainEngineConfig):
             if (
                 self.use_sapo_loss
                 or self.use_cispo_loss
+                or self.use_fipo_loss
                 or self.use_decoupled_loss
                 or self.m2_threshold is not None
                 or self.importance_sampling_level != "token"

@@ -7,7 +7,12 @@ from typing import Any
 
 import torch
 
-from areal.api.cli_args import RejectionSamplingConfig
+from areal.api.cli_args import (
+    FipoConfig,
+    RejectionSamplingConfig,
+    validate_fipo_options,
+)
+from areal.trainer.ppo.fipo import fipo_loss_fn
 from areal.utils.constants import (
     PROX_APPROX_METHOD_LINEAR,
     PROX_APPROX_METHOD_LOGLINEAR,
@@ -41,14 +46,32 @@ def compute_policy_surrogate(
     sapo_tau_pos: float = 1.0,
     sapo_tau_neg: float = 1.05,
     use_cispo_loss: bool = False,
+    use_fipo_loss: bool = False,
+    fipo: FipoConfig | None = None,
     use_decoupled_loss: bool = False,
     use_score_centering: bool = False,
     sc_correction: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, dict[str, Any], torch.Tensor, torch.Tensor | None]:
     """Compute the current main surrogate with the supplied reduction."""
+    validate_fipo_options(
+        use_fipo_loss=use_fipo_loss,
+        use_sapo_loss=use_sapo_loss,
+        use_cispo_loss=use_cispo_loss,
+        use_score_centering=use_score_centering,
+        importance_sampling_level=importance_sampling_level,
+        c_clip=c_clip,
+    )
     old_logp = input_data["logprobs"]
     advantages = input_data["advantages"]
     prox_logp_gt = input_data.get("prox_logp")  # Could be None if skipped
+
+    # The resolver checks finiteness before FIPO can discard padding.
+    if use_fipo_loss:
+        valid = loss_mask.bool()
+        logprobs = torch.where(valid, logprobs, 0.0)
+        old_logp = torch.where(valid, old_logp, 0.0)
+        if prox_logp_gt is not None:
+            prox_logp_gt = torch.where(valid, prox_logp_gt, 0.0)
 
     # Ordinary PPO clips against the fixed logprobs prepared before the update.
     method = ProxLogpMethod(prox_logp_method)
@@ -125,6 +148,22 @@ def compute_policy_surrogate(
             approx_kl=old_logp - logprobs.detach(),
             clip_mask=sc_clipped,
             dual_clip_mask=torch.zeros_like(loss_mask),
+        )
+    elif use_fipo_loss:
+        loss, stat = fipo_loss_fn(
+            logprobs=logprobs,
+            proximal_logprobs=prox_logp,
+            old_logprobs=old_logp,
+            advantages=advantages,
+            eps_clip=eps_clip,
+            eps_clip_higher=eps_clip_higher,
+            loss_mask=loss_mask,
+            c_clip=c_clip,
+            rejection_sampling=rejection_sampling,
+            importance_sampling_level=importance_sampling_level,
+            cu_seqlens=input_data.get("cu_seqlens"),
+            pg_reduction=pg_reduction,
+            fipo_config=fipo,
         )
     elif use_cispo_loss:
         if use_sapo_loss:
@@ -375,8 +414,8 @@ def _apply_m2po_masking(
     """
     delta = old_logp - prox_logp
     m2 = delta * delta
-    mask_flat = loss_mask.view(-1)
-    m2_selected = m2.view(-1)[mask_flat]
+    mask_flat = loss_mask.reshape(-1)
+    m2_selected = m2.reshape(-1)[mask_flat]
 
     if m2_selected.numel() == 0:
         return loss_mask
