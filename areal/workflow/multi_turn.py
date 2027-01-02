@@ -43,6 +43,16 @@ class MultiTurnWorkflow(RolloutWorkflow):
         # This method eliminates the encode-decode inconsistency issue and cancels system prompts.
         messages = [{"role": "assistant", "content": "some random message."}]
         s1 = apply_chat_template(self.tokenizer, messages, tokenize=True)
+        # The model's turn ends at EOS, and EOS (or the one appended below) is already
+        # in `input_ids`. Whitespace the template renders after it, such as the "\n"
+        # after Qwen's "<|im_end|>", is never generated, so it belongs to the feedback
+        # prompt. Only move the boundary in that case: a template may also render EOS
+        # earlier (e.g. in a message prefix) and end the turn with another token.
+        eos_token_id = self.tokenizer.eos_token_id
+        if eos_token_id in s1:
+            eos_end = len(s1) - s1[::-1].index(eos_token_id)
+            if not self.tokenizer.decode(s1[eos_end:]).strip():
+                s1 = s1[:eos_end]
         messages += [
             {
                 "role": "user",
