@@ -2,8 +2,14 @@
 
 # Adapted from torchtitan: torchtitan/models/qwen3/model/model.py
 
+from __future__ import annotations
+
+from typing import Any
+
 import torch
 from torch.distributed.tensor import DTensor
+
+from areal.experimental.models.archon.rope_utils import build_rope_cache
 
 
 def _maybe_to_local(x: torch.Tensor) -> torch.Tensor:
@@ -14,7 +20,10 @@ def _maybe_to_local(x: torch.Tensor) -> torch.Tensor:
 
 
 def precompute_rope_cache(
-    dim: int, max_seq_len: int, base: float = 10_000.0
+    dim: int,
+    max_seq_len: int,
+    base: float = 10_000.0,
+    rope_scaling: dict[str, Any] | None = None,
 ) -> torch.Tensor:
     """Precompute RoPE cos/sin cache.
 
@@ -22,25 +31,13 @@ def precompute_rope_cache(
         dim: Head dimension.
         max_seq_len: Maximum sequence length.
         base: RoPE base frequency. Defaults to 10_000.0 (Qwen2 default).
+        rope_scaling: Optional HuggingFace RoPE scaling config dict.
 
     Returns:
         RoPE cache tensor of shape [max_seq_len, dim * 2].
-        First half is cos, second half is sin.
+        First half is cos, second half is sin (scaled by attention_scaling when applicable).
     """
-    freqs = 1.0 / (base ** (torch.arange(0, dim, 2)[: (dim // 2)].float() / dim))
-    # Create position indexes `[0, 1, ..., max_seq_len - 1]`
-    t = torch.arange(max_seq_len, dtype=freqs.dtype, device=freqs.device)
-
-    # Outer product of theta and position index; output tensor has
-    # a shape of [max_seq_len, dim // 2]
-    idx_theta = torch.outer(t, freqs).float()
-
-    # We cache the cos and sin embeddings instead of the IDs. This helps
-    # ensure we have correct behavior when training with bf16
-    # Size: [max_seq_len, (dim * 2)]
-    freqs = torch.cat([idx_theta, idx_theta], dim=-1)
-    rope_cache = torch.cat([freqs.cos(), freqs.sin()], dim=-1)
-    return rope_cache
+    return build_rope_cache(dim, max_seq_len, base, rope_scaling=rope_scaling)
 
 
 def rotate_half(x: torch.Tensor) -> torch.Tensor:

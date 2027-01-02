@@ -405,6 +405,7 @@ class Qwen3Model(BaseArchonModel):
             self.model_args.head_dim,
             self.model_args.max_seq_len,
             self.model_args.rope_theta,
+            rope_scaling=self.model_args.rope_scaling,
         )
 
     def init_weights(self):

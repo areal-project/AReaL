@@ -42,6 +42,7 @@ class Qwen2ModelArgs(BaseModelArgs):
         is_critic: bool = False,
         **kwargs,
     ) -> Qwen2ModelArgs:
+        rope_scaling = cls._get_rope_scaling(hf_config)
         return cls(
             dim=hf_config.hidden_size,
             n_layers=hf_config.num_hidden_layers,
@@ -58,7 +59,8 @@ class Qwen2ModelArgs(BaseModelArgs):
             hidden_dim=hf_config.intermediate_size,
             norm_eps=hf_config.rms_norm_eps,
             rope_theta=cls._get_rope_theta(hf_config, default=10000.0),
-            max_seq_len=getattr(hf_config, "max_position_embeddings", 32768),
+            rope_scaling=rope_scaling,
+            max_seq_len=cls._get_max_seq_len(hf_config, rope_scaling, default=32768),
             attention_bias=getattr(hf_config, "attention_bias", True),
             eos_id=getattr(hf_config, "eos_token_id", 151645),
             enable_weight_tying=getattr(hf_config, "tie_word_embeddings", False),
