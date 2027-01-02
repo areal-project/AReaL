@@ -2,6 +2,8 @@
 
 # Adapted from verl
 
+from collections.abc import Iterable
+
 import torch
 from transformers.modeling_flash_attention_utils import _flash_attention_forward
 from transformers.modeling_utils import PreTrainedModel
@@ -70,6 +72,47 @@ def _ulysses_flash_attention_forward(
     return attn_output
 
 
+def _slice_deepstack_visual_embeds(
+    deepstack_visual_embeds: Iterable[torch.Tensor],
+    visual_pos_masks: torch.Tensor,
+    sp_rank: int,
+    sp_world_size: int,
+) -> list[torch.Tensor]:
+    """Select the flattened deepstack visual embeddings belonging to this SP shard.
+
+    ``deepstack_visual_embeds`` entries are flattened in row-major order over the
+    ``True`` positions of ``visual_pos_masks`` (shape ``[B, S]``). For ``B > 1``,
+    the tokens in ``[:, start_idx:end_idx]`` are non-contiguous in the flattened
+    tensor, so we index them by their sequence coordinate rather than taking a
+    single contiguous slice.
+    """
+    embeds = list(deepstack_visual_embeds)
+    if not embeds:
+        return []
+
+    mask_bool = visual_pos_masks.to(torch.bool)
+    # Mirror slice_input_tensor(..., dim=1, padding=False) window bounds.
+    local_seq_len = mask_bool.shape[1] // sp_world_size
+    start_idx = sp_rank * local_seq_len
+    end_idx = start_idx + local_seq_len
+
+    col_indices = torch.nonzero(mask_bool, as_tuple=True)[1]
+    embed_indices = torch.nonzero(
+        (col_indices >= start_idx) & (col_indices < end_idx), as_tuple=True
+    )[0]
+    num_visual = col_indices.shape[0]
+
+    sliced_embeds: list[torch.Tensor] = []
+    for embed in embeds:
+        if embed.shape[0] != num_visual:
+            raise ValueError(
+                f"deepstack_visual_embeds entry length ({embed.shape[0]}) does not "
+                f"match visual_pos_masks count ({num_visual})"
+            )
+        sliced_embeds.append(embed.index_select(0, embed_indices.to(embed.device)))
+    return sliced_embeds
+
+
 # NOTE: For vision models, inputs_embeds will be sliced instead of input_ids.
 def patch_vlm_for_ulysses_input_slicing(model_class: type):
     def _create_ulysses_wrapped_decoder_forward(original_forward):
@@ -92,45 +135,19 @@ def patch_vlm_for_ulysses_input_slicing(model_class: type):
                 )
                 # Slice visual_pos_masks and deepstack_visual_embeds for Qwen3-VL models (adapted from verl)
                 if visual_pos_masks is not None:
-                    original_visual_mask = visual_pos_masks
-                    sliced_visual_mask = slice_input_tensor(
+                    call_kwargs["visual_pos_masks"] = slice_input_tensor(
                         visual_pos_masks, dim=1, padding=False
                     )
-                    call_kwargs["visual_pos_masks"] = sliced_visual_mask
 
                     if deepstack_visual_embeds is not None:
-                        sliced_embeds = []
-
-                        num_visual_before = original_visual_mask.sum().item()
-                        num_visual_in_shard = sliced_visual_mask.sum().item()
-
-                        if num_visual_in_shard > 0 and num_visual_before > 0:
-                            # Calculate which visual embeddings belong to this shard
-                            # We need to find the offset of visual tokens in this shard
-
-                            rank = get_ulysses_sequence_parallel_rank()
-                            seq_len = original_visual_mask.shape[1]
-                            local_seq_len = seq_len // current_ulysses_sp_size
-                            start_idx = rank * local_seq_len
-                            end_idx = start_idx + local_seq_len
-
-                            # Get total visual tokens before and up to the end of the shard's sequence slice
-                            # This correctly handles batches by summing across all samples
-                            visual_start = (
-                                original_visual_mask[:, :start_idx].sum().item()
-                                if start_idx > 0
-                                else 0
+                        call_kwargs["deepstack_visual_embeds"] = (
+                            _slice_deepstack_visual_embeds(
+                                deepstack_visual_embeds,
+                                visual_pos_masks,
+                                sp_rank=get_ulysses_sequence_parallel_rank(),
+                                sp_world_size=current_ulysses_sp_size,
                             )
-                            visual_end = original_visual_mask[:, :end_idx].sum().item()
-
-                            # Slice each tensor in deepstack_visual_embeds
-                            for embed in deepstack_visual_embeds:
-                                sliced_embeds.append(embed[visual_start:visual_end])
-                        else:
-                            # No visual tokens in this shard, create empty tensors to maintain gradient flow
-                            for embed in deepstack_visual_embeds:
-                                sliced_embeds.append(embed[:0])
-                        call_kwargs["deepstack_visual_embeds"] = sliced_embeds
+                        )
                 self._needs_initial_slice = False
             try:
                 return original_forward(self, *args, **call_kwargs)
